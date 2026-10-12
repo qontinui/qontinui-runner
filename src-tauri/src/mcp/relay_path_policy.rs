@@ -68,9 +68,10 @@
 //!   clients. Each one below is a measured call site, not a guess.
 //! * **qontinui-web's own frontend.** `runnerProxyGet`
 //!   (`digital-twin/_lib/runner-relay.ts`) for `useUiBridge`'s four reads —
-//!   the spec list, the spec graph and the snapshot are listed below, while
-//!   the fourth, `useRunnerApps`'s `GET /apps`, is on no entry, so this arm
-//!   answers it 403 — and the co-pilot planner's `POST prompt-home/plan`
+//!   the spec list, the spec graph, the snapshot and `useRunnerApps`'s
+//!   `GET /apps` app picker (added with plan
+//!   `2026-10-12-digital-twin-runner-panels-end-to-end`), all listed below —
+//!   and the co-pilot planner's `POST prompt-home/plan`
 //!   (`lib/co-pilot/planClient.ts`).
 //!   The console's UI Bridge dashboard (`/admin/coord/ui-bridge`, plan
 //!   `2026-10-23-console-presentation-spaces` Phase 6) reuses those hooks and
@@ -85,8 +86,7 @@
 //!   `fetchRunnerVisibility` (`POST /ui-bridge/control/visibility`, the
 //!   occlusion sweep, through `runnerProxyPost`), the three entries listed for
 //!   it. A runner build that predates an entry answers its call 403, which
-//!   the dashboard renders as a labelled UNKNOWN. The "One web call"
-//!   paragraph below says why `GET /apps` is refused.
+//!   the dashboard renders as a labelled UNKNOWN.
 //!
 //! Nothing else in the workspace sends an `http_request` frame: the proxy
 //! route with these callers, and the saved-session-lists capture with its one
@@ -101,25 +101,20 @@
 //! this module's own registration tripwire, and refusing a 404 with a 403
 //! changes nothing a client can observe. Add the entry WITH the route.
 //!
-//! One web call to a route the runner DOES register is refused as well:
+//! One web call to a route the runner DOES register is OPEN, and its exposure
+//! is a decision rather than an accident:
 //!
 //! * `GET /apps` (`useRunnerApps`) answers with whole `App` records
 //!   (`qontinui_types::apps::App`): each registered app's `repo_root` and
-//!   `ui_bridge_url`, and its `build_command` and `start_command`. Phase 6
-//!   was briefed to add the first two dashboard entries above, and the plan's app
-//!   registry is the web's own `/api/v1/fleet/apps`, which needs no relay. So
-//!   opening `GET /apps` was not Phase 6's decision to make.
+//!   `ui_bridge_url`, and its `build_command` and `start_command`. That is the
+//!   same audience that already reads `/task-runs/{id}/output` over this arm.
 //!   qontinui-runner#2178 (plan `2026-10-12-digital-twin-runner-panels-end-to-end`)
-//!   proposes the entry, together with its reasoning about that exposure.
+//!   opens the entry; `GET /apps/{app_id}` and the registry's writes stay off.
 //!
 //! The occlusion sweep was refused here until its entry landed, after an
 //! end-to-end review of `screenshots::ui_bridge_visibility_handler` and an
 //! egress arm (coord finding `99796499`); its entry says what the review
 //! established.
-//!
-//! `the_web_calls_the_docs_name_as_refused_stay_refused` pins the refusal, so
-//! an entry that opens `GET /apps` fails that test until this paragraph and
-//! the bullet above are updated with it.
 //!
 //! # What a relayed request looks like to the local API
 //!
@@ -188,6 +183,12 @@ pub const RELAY_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/health"),
     ("GET", "/status"),
     // -- qontinui-web: digital-twin UI Bridge panel (`useUiBridge`) -----
+    // `GET /apps` is the panel's app picker (`useRunnerApps`). It returns
+    // full `App` records — repo_root, ui_bridge_url, build/start commands —
+    // the same audience that already reads `/task-runs/{id}/output`.
+    // `GET /apps/{app_id}` (and the registry's writes) stay OFF: no client
+    // calls them over this arm.
+    ("GET", "/apps"),
     ("GET", "/apps/{app_id}/spec/list"),
     ("GET", "/apps/{app_id}/spec/graph"),
     ("GET", "/ui-bridge/control/snapshot"),
@@ -1055,24 +1056,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// The module docs name one web call to a REGISTERED route that this arm
-    /// refuses, and say why: `useRunnerApps`'s `GET /apps`. This pins it, so
-    /// the prose cannot outlive the fact it states. An entry that opens it
-    /// turns this red, including an entry a rebase carries in
-    /// (qontinui-runner#2178 proposes one). Whoever adds such an entry updates
-    /// the docs' qontinui-web bullet and their "One web call" paragraph
-    /// together with this list.
+    /// `GET /apps` is open (the app picker); the per-app record and the
+    /// registry's writes are not.
     #[test]
-    fn the_web_calls_the_docs_name_as_refused_stay_refused() {
-        for (method, path) in [("GET", "/apps")] {
-            assert_eq!(
-                relay_path_verdict(method, path),
-                RelayPathVerdict::NotAllowed,
-                "{method} {path} is relayable now, so the module docs that call it \
-                 refused are wrong: update the qontinui-web bullet and the \"One web \
-                 call\" paragraph, then this list"
-            );
-        }
+    fn apps_list_is_open_but_the_per_app_record_is_not() {
+        assert_eq!(relay_path_verdict("GET", "/apps"), RelayPathVerdict::Allow);
+        assert_eq!(
+            relay_path_verdict("GET", "/apps/qontinui-web"),
+            RelayPathVerdict::NotAllowed
+        );
     }
 
     /// The matcher itself, against a synthetic table.
