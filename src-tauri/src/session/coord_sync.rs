@@ -863,6 +863,11 @@ pub(crate) struct SessionOutboxHealth {
     /// [`super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_DROPPED`] as of
     /// this snapshot.
     pub finished_unconfirmed: u64,
+    /// `usage_totals` rows ACK-dropped on a 4xx since this process started
+    /// ([`USAGE_TOTALS_DROPPED_4XX`]). Such a drop is ACKed inside the usage
+    /// arm, so it never reaches `last_failure`; without this field it would be
+    /// visible only in the log.
+    pub usage_totals_dropped_4xx: u64,
 }
 
 /// Copy the heartbeat-drop totals and the sidecar rotation count into a health snapshot. Both snapshot
@@ -906,6 +911,10 @@ pub(crate) fn session_outbox_health_json() -> JsonValue {
         .lock()
         .map(|h| h.clone())
         .unwrap_or_default();
+    let snapshot = SessionOutboxHealth {
+        usage_totals_dropped_4xx: USAGE_TOTALS_DROPPED_4XX.load(Ordering::Relaxed),
+        ..snapshot
+    };
     let mut block = render_session_outbox_health(&snapshot);
     // The gate-continuation outcome rows' own count and ceiling, read live
     // from the store: they are exempt from the cap trim, so nothing else
@@ -957,6 +966,8 @@ pub(crate) fn render_session_outbox_health(h: &SessionOutboxHealth) -> JsonValue
         // `finished`, retried to the bound and then ACK-dropped UNSTAMPED
         // (process lifetime). The marks stay `finishSynced: false`.
         "finishedUnconfirmed": counted(h.finished_unconfirmed),
+        // A process counter, not a drain observation: 0 is a real zero.
+        "usageTotalsDropped4xx": h.usage_totals_dropped_4xx,
         "observedAt": h.observed_at,
     })
 }
@@ -8882,7 +8893,7 @@ mod tests {
         // renders are compared against it EXACTLY: indexing an absent key
         // yields `Null`, so an `is_null()` check on a key the render no longer
         // emits passes forever. A renamed, added or deleted key must red here.
-        const KEYS: [&str; 12] = [
+        const KEYS: [&str; 13] = [
             "pending",
             "oldestUnackedAt",
             "lastAckAt",
@@ -8894,6 +8905,7 @@ mod tests {
             "heartbeatsDroppedOnFailureByKind",
             "quarantineRotations",
             "finishedUnconfirmed",
+            "usageTotalsDropped4xx",
             "observedAt",
         ];
         let expected_keys: std::collections::BTreeSet<String> =
@@ -8912,7 +8924,7 @@ mod tests {
             expected_keys,
             "the unobserved sessionOutbox key set"
         );
-        for key in KEYS {
+        for key in KEYS.into_iter().filter(|k| *k != "usageTotalsDropped4xx") {
             // The counters are gated on `observed_at` (UNKNOWN, not zero,
             // before the first tick); the timestamps and `lastFailure` are
             // `None` in a default snapshot. Either way the render is null.
@@ -8948,6 +8960,7 @@ mod tests {
             ]),
             quarantine_rotations: 7,
             finished_unconfirmed: 8,
+            usage_totals_dropped_4xx: 9,
         });
         assert_eq!(
             rendered_keys(&observed),
@@ -9001,6 +9014,11 @@ mod tests {
             assert!(quiet[key].is_null(), "an unset sessionOutbox.{key} is null");
         }
         assert_eq!(quiet["observedAt"], json!(observed_at));
+        // A process counter, not a drain observation: 0 is a real zero even
+        // before the first tick, and it renders from its own field.
+        assert_eq!(observed["usageTotalsDropped4xx"], 9);
+        assert_eq!(unobserved["usageTotalsDropped4xx"], 0);
+        assert_eq!(quiet["usageTotalsDropped4xx"], 0);
     }
 
     /// Item 1: a confirmed registration — coord 2xx → the id is returned, the
