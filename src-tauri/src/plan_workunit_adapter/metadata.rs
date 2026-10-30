@@ -110,6 +110,20 @@ const SCANNER_OWNED_KEYS: &[ScannerKey] = &[
         name: "depends_on",
         absent_rule: AbsentRule::AlwaysSent,
     },
+    // The plan file's own delivery CLAIM: its parsed status word, verbatim
+    // (`"shipped"`). Metadata, never a status. Plan
+    // `2026-09-20-coord-reads-a-clean-not-delivered-for-work-that-landed-without-a-plan-trailer`
+    // Phase 4.
+    ScannerKey {
+        name: "file_status",
+        absent_rule: AbsentRule::AlwaysSent,
+    },
+    // The PRs the status blockquote names, `[{"repo","pr_number"}]` (`[]` when
+    // none). Part of the same claim.
+    ScannerKey {
+        name: "file_pr_refs",
+        absent_rule: AbsentRule::AlwaysSent,
+    },
     // Status-block `Area:`.
     ScannerKey {
         name: "area",
@@ -228,6 +242,8 @@ fn build_metadata(u: &ParsedWorkUnit) -> Map<String, Value> {
         Value::String(u.source_path.clone()),
     );
     m.insert("depends_on".to_string(), serde_json::json!(u.depends_on));
+    m.insert("file_status".to_string(), Value::String(u.status.clone()));
+    m.insert("file_pr_refs".to_string(), serde_json::json!(u.pr_refs));
     // AbsentRule::OmitJointlyWhenNothingDeclared: all three, or none.
     if let Some(Value::Object(declaration)) = phase_declaration(u) {
         m.extend(declaration);
@@ -279,6 +295,27 @@ pub fn active_dir_patch(u: &ParsedWorkUnit) -> Value {
 /// `source_path` and `depends_on`.
 pub fn archive_dir_patch(u: &ParsedWorkUnit) -> Value {
     let built = build_metadata(u);
+    let mut patch = archive_stamp_keys(u, &built);
+    // The archived file's own claim: an archived plan stamped SHIPPED is
+    // exactly the unit whose claim coord most needs to see.
+    for k in CLAIM_KEYS {
+        patch.insert((*k).to_string(), built[*k].clone());
+    }
+    Value::Object(patch)
+}
+
+/// The two keys that make up the plan file's delivery claim.
+const CLAIM_KEYS: &[&str] = &["file_status", "file_pr_refs"];
+
+/// [`archive_dir_patch`] without the claim, for a slug the active directory
+/// holds (or might hold). The archive pass runs after the active one, so a
+/// stale archived SHIPPED would otherwise overwrite the active copy's claim
+/// every cycle. Omitting the keys leaves the stored claim in place (RFC 7396).
+pub fn archive_dir_patch_without_claim(u: &ParsedWorkUnit) -> Value {
+    Value::Object(archive_stamp_keys(u, &build_metadata(u)))
+}
+
+fn archive_stamp_keys(u: &ParsedWorkUnit, built: &Map<String, Value>) -> Map<String, Value> {
     let mut patch = Map::new();
     for key in SCANNER_OWNED_KEYS {
         match key.absent_rule {
@@ -299,7 +336,7 @@ pub fn archive_dir_patch(u: &ParsedWorkUnit) -> Value {
             | AbsentRule::OmitJointlyWhenNothingDeclared => {}
         }
     }
-    Value::Object(patch)
+    patch
 }
 
 #[cfg(test)]

@@ -1048,8 +1048,8 @@ pub async fn push_work_unit_with_status_write<S: WorkUnitSink + ?Sized>(
 ///
 /// This is the D4 guard expressed in code: the archive scan is a metadata-only
 /// writer. It records where a plan was archived to (`u.source_path`, the
-/// archived file's filesystem path) as provenance and does **nothing else**. In
-/// particular it never emits a status transition — not even when the archived
+/// archived file's filesystem path) as provenance, plus the plan's `area` and its
+/// own claim, all as metadata. It never emits a status transition — not even when the archived
 /// file's `> **Status:` line parses to `shipped` (coord-derived, not settable)
 /// or the non-vocabulary `archived` (which coord would silently classify `Free`
 /// and *accept*). Terminal state is owned by coord's derive engine; a second
@@ -1063,13 +1063,35 @@ pub async fn push_archive_metadata<S: WorkUnitSink + ?Sized>(
     u: &ParsedWorkUnit,
     scope: TenantScope,
 ) -> Result<()> {
+    upsert_archive_stamp(sink, u, scope, super::metadata::archive_dir_patch(u)).await
+}
+
+/// [`push_archive_metadata`] for a slug whose claim the active directory owns, or
+/// might own. The archive pass runs after the active one, so a stale archive copy
+/// reading SHIPPED would otherwise overwrite the active copy's `in_progress` claim
+/// every cycle and make coord read a delivery claim the current plan file does not
+/// make. Omitting the keys leaves the stored claim in place (RFC 7396).
+pub async fn push_archive_metadata_without_claim<S: WorkUnitSink + ?Sized>(
+    sink: &S,
+    u: &ParsedWorkUnit,
+    scope: TenantScope,
+) -> Result<()> {
+    upsert_archive_stamp(sink, u, scope, super::metadata::archive_dir_patch_without_claim(u)).await
+}
+
+async fn upsert_archive_stamp<S: WorkUnitSink + ?Sized>(
+    sink: &S,
+    u: &ParsedWorkUnit,
+    scope: TenantScope,
+    patch: serde_json::Value,
+) -> Result<()> {
     sink.upsert(
         &UpsertBody {
             slug: u.slug.clone(),
             title: u.title.clone(),
             // NEVER a status write from the archive scan (D4).
             status: None,
-            metadata_patch: Some(super::metadata::archive_dir_patch(u)),
+            metadata_patch: Some(patch),
             by_actor: Some(ADAPTER_ACTOR.to_string()),
             // Harmless under coord's COALESCE, and it means a plan that only ever
             // exists in the archive still gets dated.
@@ -1444,7 +1466,7 @@ impl WorkUnitSink for HttpWorkUnitSink {
 
 #[cfg(test)]
 mod tests {
-    use super::super::parser::{ParsedPhase, ParsedWorkUnit};
+    use super::super::parser::{ParsedPhase, ParsedWorkUnit, PrRef};
     use super::*;
     use std::sync::Mutex;
 
@@ -1458,6 +1480,7 @@ mod tests {
             area_rejected: None,
             initiative_item: None,
             initiative_item_rejected: None,
+            pr_refs: vec![],
             phases: vec![ParsedPhase {
                 index: 1,
                 name: "Phase 1 — x".to_string(),
