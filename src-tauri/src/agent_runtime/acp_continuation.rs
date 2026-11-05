@@ -221,7 +221,7 @@ pub(crate) async fn acp_launch_env(
         Some(var) => {
             let _ = super::spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
             let ai = crate::settings::get_ai_settings();
-            crate::ai_provider::get_effective_config_dir_with_override(&ai.claude_cli, None)
+            crate::ai_provider::get_effective_config_dir(&ai.claude_cli)
                 .0
                 .map(|dir| (var.clone(), dir))
         }
