@@ -219,10 +219,11 @@ pub(crate) async fn acp_launch_env(
     let account = match &agent.env_account_var {
         None => None,
         Some(var) => {
-            let _ = super::spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
-            let ai = crate::settings::get_ai_settings();
-            crate::ai_provider::get_effective_config_dir(&ai.claude_cli)
-                .0
+            // This spawn's own pick, resolved once — never the shared
+            // resolved dir a concurrent sibling's pick can rewrite.
+            super::resolve_account_for_spawn(None)
+                .await
+                .dir
                 .map(|dir| (var.clone(), dir))
         }
     };
