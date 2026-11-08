@@ -1019,6 +1019,10 @@ pub(crate) fn coord_exit_hook(
         if let Some(store) = &binding_store {
             store.remove_terminal(&terminal_id);
         }
+        // A coord launch running in this pane (plan
+        // 2026-11-08-coord-fixers-open-terminal-tabs-and-spawn-kinds-are-capped)
+        // ends its run task, heartbeat and agent token with the tab.
+        crate::agent_runtime::notify_agent_terminal_exit(&terminal_id, exit);
         crate::agent_runtime::notify_continuation_terminal_exit(
             &terminal_id,
             rt.as_ref(),
