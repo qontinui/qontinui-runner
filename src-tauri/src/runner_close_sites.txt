@@ -115,6 +115,7 @@ terminal/respawn_liveness.rs | retire | exempt | a pane superseded by the pane t
 terminal/respawn_liveness.rs | end_failed | exempt | the end of a respawn that did NOT prove alive: with the old pane running it rolls back (`retire`); otherwise it closes a pane whose resumed CLI was judged `Died` (its child exited, or its exit-close is already held — `judged`), or one the USER closed while under proof, whose close it applies to the row; no live claude is ended on the respawn's own say-so
 terminal/respawn_liveness.rs | abort_for_closed_old | product | the USER closed the OLD pane mid-migration: the migration is abandoned and the pane under proof (which may host the resumed claude) is closed, so the session ends as the user asked rather than living on unseen in a pane they never chose; the respawn's own lifecycle close, not a door
 terminal/respawn_liveness.rs | drop | product | a CANCELLED respawn's close hold: with the old pane running, the session is restored EXACTLY onto it and the pane under proof is closed (a second `claude --resume` on one session id otherwise runs on untracked); with the old pane closed by the USER, the pane under proof is closed and the session ends as they asked; the respawn's own lifecycle close, not a door
+agent_runtime.rs | close_agent_terminal_on_stop | product | a coord launch's own close of the terminal tab it runs (`run_agent_terminal`) on coord's `events.agent.stop_requested`: the `TerminalManager::close` tree kill, as the headless arm's `child.kill()` is a hard kill on the same stop; no graceful stop-by-id exists (no production CloseAuthority). A close driven by a remote coord command is not a lifecycle close or a relaunch, so its door class is an open question for R0b-1 (Phase 15), like supervise_one's
 
 # ── the session transports' teardown, and the registry close that drives it
 session/transport/pty.rs | close | helper | transport.close(
@@ -126,6 +127,7 @@ commands/terminal/coord_wiring.rs | close_session | exempt | `SessionRegistry`'s
 commands/terminal/coord_wiring.rs | wire_coord_session_decided | exempt | closes the pane's coord registry row when its PTY exited between the create's liveness read and the bind's on-exit hook; External row — reaches no terminal
 commands/terminal/coord_wiring.rs | close_unbound_pane | exempt | closes the coord registry row of a pane that exited or was closed during the create's waits (the tenant decision, a resume probe), before any on-exit hook was installed, after draining its buffered output; External row — reaches no terminal
 commands/terminal.rs | adoption_bind_resumed | exempt | an adopted holder pane that really exited (its exit snapshot recorded) before its coord exit hook was installed: closes the coord registry row the adoption just resumed; External row — reaches no terminal
+agent_runtime.rs | run_agent_terminal | exempt | a never-started coord-launch pane: closes its coord registry row after the start verdict saw no session start; External row — reaches no terminal
 
 # ── runner exit
 mcp/ai_session.rs | run_teardown | runner_exit | `TerminalManager::close_all` at shutdown, under the teardown budget (NC5-7)
