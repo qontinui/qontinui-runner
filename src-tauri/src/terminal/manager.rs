@@ -217,6 +217,71 @@ pub enum TrustArm {
     AccountChosenLater,
 }
 
+/// The directories a launch argv hands the CLI as `--add-dir`, in order.
+///
+/// The CLI raises its own startup dialog ("Adding a new directory: … Yes, add
+/// it / No, exit") for every `--add-dir` target that is not already trusted, and
+/// it keys that on the path itself. A gate-continuation allocates sibling
+/// worktrees at fresh paths each time, so nothing ever vouched for them and every
+/// multi-repo spawn hit the dialog with nobody to answer it. The cwd is derived
+/// through the trust gate by [`apply_trust_arm`]; these targets are the same kind
+/// of path and take the same gate.
+///
+/// Reads the argv rather than the `IsolatedEditContext`: several launch surfaces
+/// compose their own `claude` line, and the argv is what the CLI actually reads.
+/// Handles the attached form the runner emits (`--add-dir=<p>`) and the spaced
+/// form an operator template may carry (`--add-dir <p>`, first value only —
+/// the flag is variadic and a later token is the prompt). Only absolute paths
+/// count; anything else could not name a trust key anyway.
+fn add_dir_targets(command: Option<&[String]>) -> Vec<String> {
+    let Some(argv) = command else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut it = argv.iter().peekable();
+    while let Some(tok) = it.next() {
+        if tok == "--" {
+            break; // everything after is the positional prompt
+        }
+        let value = if let Some(v) = tok.strip_prefix("--add-dir=") {
+            Some(v.to_string())
+        } else if tok == "--add-dir" {
+            it.peek()
+                .filter(|n| !n.starts_with('-'))
+                .map(|n| (*n).clone())
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            if !std::path::Path::new(&v).is_absolute() {
+                // Never silent: the CLI resolves it against the cwd and will
+                // still raise its dialog for it.
+                debug!(add_dir = %v, "terminal: relative --add-dir target not pre-accepted");
+            } else if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// The scope fence for an `--add-dir` target: [`trust_scope_for`], except that
+/// the workspace root itself (or an ancestor of it) is NOT in scope. The cwd of
+/// a spawn may legitimately be the root, but a sibling directory handed to the
+/// CLI must be a STRICT child — trust on the root would reach every repo beneath
+/// it through the CLI's parent-directory inheritance, the same reason the
+/// looping-agent root is excluded in [`trust_scope_for`].
+fn add_dir_scope_for(
+    dir: &str,
+    workspace_root: Option<&str>,
+    looping_agent_root: &std::path::Path,
+) -> Option<&'static str> {
+    if workspace_root.is_some_and(|root| is_within(root, dir)) {
+        return None;
+    }
+    trust_scope_for(dir, workspace_root, looping_agent_root)
+}
+
 /// Apply one [`TrustArm`] to `working_dir`, BEFORE the PTY exists.
 ///
 /// `child_pin` is the `CLAUDE_CONFIG_DIR` the caller actually put on the PTY
@@ -263,6 +328,42 @@ fn apply_trust_arm(
             Ok(())
         }
     }
+}
+
+/// Derive trust for each `--add-dir` target of `command`, through the same arm
+/// and scope fence as the cwd. A target outside the fence is left alone (and
+/// logged at `info`, since the CLI will then raise its dialog); a refusal on any
+/// in-scope target refuses the spawn, as for the cwd — a dialog nobody can
+/// answer is a hang, and a refusal is the visible alternative the trust gate
+/// already prefers.
+fn apply_trust_to_add_dirs(
+    working_dir: &str,
+    command: Option<&[String]>,
+    trust: &TrustArm,
+    child_pin: Option<&str>,
+) -> Result<(), String> {
+    for dir in add_dir_targets(command) {
+        if dir == working_dir {
+            continue;
+        }
+        let scope = add_dir_scope_for(
+            &dir,
+            crate::mcp::shared::current_project_path().as_deref(),
+            &qontinui_runner_lib::looping_agent::home_root(),
+        );
+        match scope {
+            Some(scope) => {
+                debug!(add_dir = %dir, scope, "terminal: --add-dir target in trust scope");
+                apply_trust_arm(&dir, trust, child_pin)?;
+            }
+            None => info!(
+                add_dir = %dir,
+                "terminal: --add-dir target NOT pre-accepted — outside the workspace root and \
+                 the looping-agent homes; the CLI may raise its added-folder trust dialog"
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Containment test on canonicalized paths, so `..` segments and Windows
@@ -532,6 +633,13 @@ impl TerminalManager {
                 );
                 apply_trust_arm(
                     &working_dir,
+                    &trust,
+                    TerminalSession::caller_pinned_config_dir(extra_env.as_deref()),
+                )
+                .map_err(SpawnFailure::before_child)?;
+                apply_trust_to_add_dirs(
+                    &working_dir,
+                    command.as_deref(),
                     &trust,
                     TerminalSession::caller_pinned_config_dir(extra_env.as_deref()),
                 )
@@ -1986,6 +2094,80 @@ mod tests {
     // every account config on the box (the real roster), which no unit test
     // may touch. Its never-fatal property is `ensure_workspace_trusted`'s own
     // contract, tested beside it.
+
+    #[test]
+    fn add_dir_targets_reads_attached_and_spaced_forms_and_stops_at_the_prompt() {
+        let a = argv(&[
+            "claude",
+            "--add-dir=/wt/coord",
+            "--add-dir",
+            "/wt/web",
+            "--add-dir=/wt/coord",
+            "--add-dir=relative/skip",
+            "--",
+            "--add-dir=/wt/in-the-prompt",
+        ]);
+        assert_eq!(
+            super::add_dir_targets(Some(&a)),
+            vec!["/wt/coord".to_string(), "/wt/web".to_string()]
+        );
+        assert!(super::add_dir_targets(None).is_empty());
+        let b = argv(&["claude", "--add-dir", "--flag"]);
+        assert!(super::add_dir_targets(Some(&b)).is_empty());
+    }
+
+    /// The fence for `--add-dir` siblings: strict children of the workspace root
+    /// are in scope; the root itself, `..` escapes and outside dirs are not.
+    #[test]
+    fn add_dir_fence_admits_strict_children_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_path = tmp.path().join("workspace");
+        let wt = ws_path.join("agent-worktrees").join("a1").join("coord");
+        let outside = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let la_root = tmp.path().join("runner").join("looping-agents");
+        let ws = ws_path.to_string_lossy().to_string();
+        let scope = |d: &std::path::Path| {
+            super::add_dir_scope_for(&d.to_string_lossy(), Some(&ws), &la_root)
+        };
+
+        assert_eq!(scope(&wt), Some("workspace-root"));
+        // The root itself and its parent never get minted trust.
+        assert_eq!(scope(&ws_path), None);
+        assert_eq!(scope(tmp.path()), None);
+        // Outside, and a `..` walk out of the root.
+        assert_eq!(scope(&outside), None);
+        assert_eq!(scope(&ws_path.join("..").join("elsewhere")), None);
+        // A path that does not exist cannot be canonicalized: fail closed.
+        assert_eq!(scope(&ws_path.join("not-there")), None);
+    }
+
+    #[test]
+    fn add_dir_targets_edge_shapes() {
+        // Trailing flag with no value, and a flag followed by the `--` prompt
+        // separator, name no target.
+        assert!(super::add_dir_targets(Some(&argv(&["claude", "--add-dir"]))).is_empty());
+        assert!(
+            super::add_dir_targets(Some(&argv(&["claude", "--add-dir", "--", "/wt/x"]))).is_empty()
+        );
+        // The flag is variadic: only the first value is a target.
+        assert_eq!(
+            super::add_dir_targets(Some(&argv(&["claude", "--add-dir", "/wt/a", "/wt/b"]))),
+            vec!["/wt/a".to_string()]
+        );
+    }
+
+    /// With nothing to apply, the helper is a no-op that succeeds and touches no
+    /// trust store (the pinned arm is never reached).
+    #[test]
+    fn apply_trust_to_add_dirs_is_a_noop_without_in_scope_targets() {
+        let trust = TrustArm::Pinned(None);
+        assert!(super::apply_trust_to_add_dirs("/wt/cwd", None, &trust, None).is_ok());
+        let a = argv(&["claude", "--add-dir=/wt/cwd", "--add-dir=relative"]);
+        // The cwd itself and a relative path are both skipped.
+        assert!(super::apply_trust_to_add_dirs("/wt/cwd", Some(&a), &trust, None).is_ok());
+    }
 
     fn argv(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
