@@ -32,12 +32,12 @@
 
 /// `@qontinui/ui-bridge` is pinned exactly to the version the runner itself
 /// ships with (the version `pnpm-lock.yaml` resolves for the repo-root
-/// `package.json` range, never below that range's floor), so a scaffold built
+/// `package.json` range, never below that range's floor). It must also equal
+/// the kit tool's pin (`design/kit/package.json`) and satisfy the design-kit
+/// tag's peer range, as `kit_chain_violations` enforces, so a scaffold built
 /// without a lockfile cannot drift onto a newer contract; the template's tests
-/// assert it is exact and not below the runner's pin. The design-kit tag below
-/// declares an OPTIONAL exact `@qontinui/ui-bridge` peer that lags this pin;
-/// npm does not enforce an optional peer the root already pins, so it does not
-/// block an install. `@qontinui/design-kit` is installed by git tag (no
+/// assert it is exact and not below the runner's pin. `@qontinui/design-kit` is
+/// installed by git tag (no
 /// registry credential; `prepare` builds `dist/`).
 pub(super) const PACKAGE_JSON: &str = include_str!("react-ui-bridge/package.json.tmpl");
 pub(super) const VITE_CONFIG: &str = include_str!("react-ui-bridge/vite.config.ts.tmpl");
