@@ -109,7 +109,14 @@
 pub mod classify;
 pub mod gate;
 pub mod precontext;
+mod session_choice;
 pub mod shim_materializer;
+
+/// Parity of the identity shim scripts with
+/// `claude_env::claude_argv_chooses_session` (plan
+/// `2026-11-22-runner-one-shot-claude-spawns-carry-a-session-id-and-the-identity-shims-share-one-token-list`).
+#[cfg(test)]
+mod identity_shim_session_choice_tests;
 
 /// The bash identity shim's launch-failure beacon, run against a loopback
 /// listener (plan `2026-11-10-migration-holds-for-missing-claude-cli`, Phase 2).

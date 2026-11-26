@@ -71,37 +71,91 @@ pub fn inherited_markers_detail(markers: &[&str]) -> String {
     )
 }
 
+/// The bare argv tokens that choose a session, compared case-insensitively:
+/// `--session-id`, `--resume`, `-r`, the `resume` subcommand, `--continue`,
+/// `-c`. Spelled ONCE, here; the identity shim scripts are generated from it
+/// (`install_effects_producer::intercept::session_choice`).
+pub const SESSION_CHOICE_TOKENS: &[&str] = &[
+    "--session-id",
+    "--resume",
+    "-r",
+    "resume",
+    "--continue",
+    "-c",
+];
+
+/// The inline `flag=value` prefixes that choose a session, compared
+/// case-insensitively. A bare `--session-id=` with nothing after it still
+/// matches; a merely-prefixed flag (`--session-id-ish`) does not.
+pub const SESSION_CHOICE_INLINE_PREFIXES: &[&str] = &["--session-id=", "--resume="];
+
 /// Did a `claude` argv (everything after the program) already choose a
 /// session? Then nothing may add a second one. Exact token match,
-/// case-insensitive: `--session-id`, `--resume`, `-r`, the `resume`
-/// subcommand, `--continue`, `-c`, plus the `--session-id=…` / `--resume=…`
-/// inline forms. A merely-prefixed token (`--session-id-ish`) does NOT match,
-/// and neither does anything after a `--`, which is positional.
+/// case-insensitive, over [`SESSION_CHOICE_TOKENS`], plus the
+/// [`SESSION_CHOICE_INLINE_PREFIXES`] forms. A merely-prefixed token
+/// (`--session-id-ish`) does NOT match, and neither does anything after a
+/// `--`, which is positional.
 ///
-/// The Rust spelling of that set, shared by every Rust reader: the native
-/// identity shim (`bin/qontinui_shim.rs`) decides from it whether to append
+/// The one spelling of that set: the native identity shim
+/// (`bin/qontinui_shim.rs`) decides from it whether to append
 /// `--session-id $QONTINUI_PINNED_SESSION_ID`, the runner's terminal seam
-/// decides from it whether a pane started without that shim lost its pin, and
-/// the launch-template composer (`claude_session::launch_spec`) drops a
-/// template unit it matches when the spec pins the session (plan
-/// `2026-11-21-a-live-claude-session-loses-its-sessions-pid-json-record`,
-/// Phase 2). It is NOT yet the only spelling: the `.bash` and `.cmd` script
-/// shims (`resources/intercept/identity_shim.bash` / `.cmd`) carry their own
-/// copies of the list — a recorded follow-up, plan-library edge
-/// `2ce2a5a6-da43-4585-a372-d533fb50b7e7`.
+/// decides from it whether a pane started without that shim lost its pin, the
+/// launch-template composer (`claude_session::launch_spec`) drops a template
+/// unit it matches when the spec pins the session, and the `.bash` / `.cmd`
+/// script shims are GENERATED from the two consts above (plan
+/// `2026-11-22-runner-one-shot-claude-spawns-carry-a-session-id-and-the-identity-shims-share-one-token-list`),
+/// then proven against this function by [`SESSION_CHOICE_ARGV_CASES`].
 pub fn claude_argv_chooses_session<S: AsRef<str>>(args: &[S]) -> bool {
     args.iter()
         .map(AsRef::as_ref)
         .take_while(|a| *a != "--")
         .any(|a| {
             let t = a.to_ascii_lowercase();
-            matches!(
-                t.as_str(),
-                "--session-id" | "--resume" | "-r" | "resume" | "--continue" | "-c"
-            ) || t.starts_with("--session-id=")
-                || t.starts_with("--resume=")
+            SESSION_CHOICE_TOKENS.contains(&t.as_str())
+                || SESSION_CHOICE_INLINE_PREFIXES
+                    .iter()
+                    .any(|prefix| t.starts_with(prefix))
         })
 }
+
+/// The argv table every spelling of "did the user already choose a session"
+/// is held to: `(argv after the program, expected answer)`. The expected
+/// booleans are literals, never computed from the consts above. Read by this
+/// module's own test and by the identity-shim parity tests, which run the same
+/// rows through the rendered `.bash` and `.cmd` scripts.
+pub const SESSION_CHOICE_ARGV_CASES: &[(&[&str], bool)] = &[
+    (&[], false),
+    (&["--print", "hello"], false),
+    (&["--model", "opus", "--print"], false),
+    (&["--session-id"], true),
+    (&["--resume"], true),
+    (&["-r"], true),
+    (&["resume"], true),
+    (&["--continue"], true),
+    (&["-c"], true),
+    (&["--session-id=abc"], true),
+    (&["--resume=abc"], true),
+    (&["--session-id", "abc"], true),
+    (&["--resume", "sess-1"], true),
+    (&["--RESUME"], true),
+    (&["-R"], true),
+    (&["Resume"], true),
+    (&["--SESSION-ID"], true),
+    (&["--Continue"], true),
+    (&["-C"], true),
+    (&["--Session-Id=abc"], true),
+    (&["--session-id-ish"], false),
+    (&["--session-id-ish=abc"], false),
+    (&["--resumed"], false),
+    (&["--continued"], false),
+    (&["resumes"], false),
+    (&["--", "--resume"], false),
+    (&["--", "resume"], false),
+    (&["-p", "hi", "--", "-c"], false),
+    (&["--print", "--", "--session-id=abc"], false),
+    (&["--model", "-c"], true),
+    (&["--print", "--resume", "--", "x"], true),
+];
 
 #[cfg(test)]
 mod tests {
@@ -160,5 +214,38 @@ mod tests {
         let detail = inherited_markers_detail(&[CLAUDECODE_ENV, CLAUDE_CHILD_SESSION_ENV]);
         assert!(detail.contains(CLAUDECODE_ENV));
         assert!(detail.contains(CLAUDE_CHILD_SESSION_ENV));
+    }
+
+    #[test]
+    fn session_choice_table_has_the_literal_answers() {
+        for (argv, expected) in SESSION_CHOICE_ARGV_CASES {
+            assert_eq!(
+                claude_argv_chooses_session(argv),
+                *expected,
+                "argv {argv:?}"
+            );
+        }
+        // The table must exercise both answers, or it pins nothing.
+        assert!(SESSION_CHOICE_ARGV_CASES.iter().any(|(_, e)| *e));
+        assert!(SESSION_CHOICE_ARGV_CASES.iter().any(|(_, e)| !*e));
+    }
+
+    #[test]
+    fn session_choice_consts_are_the_cli_spellings() {
+        assert_eq!(
+            SESSION_CHOICE_TOKENS,
+            [
+                "--session-id",
+                "--resume",
+                "-r",
+                "resume",
+                "--continue",
+                "-c"
+            ]
+        );
+        assert_eq!(
+            SESSION_CHOICE_INLINE_PREFIXES,
+            ["--session-id=", "--resume="]
+        );
     }
 }

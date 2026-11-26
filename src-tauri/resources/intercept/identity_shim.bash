@@ -43,6 +43,9 @@
 #   @@TOOL@@      the wrapped provider program name (claude/gemini)
 #   @@SHIM_DIR@@  absolute path of this shim's own bin dir (skipped in the
 #                 real-tool PATH scan to avoid recursion)
+#   SESSION_CHOICE_CASE  (double-@ delimited, like the others) the `case` pattern list of the argv tokens that mean
+#                 "the user already chose a session", generated from
+#                 claude_env::SESSION_CHOICE_TOKENS (one source; do not hand-edit)
 set -u
 
 TOOL="@@TOOL@@"
@@ -444,7 +447,7 @@ user_chose_session=0
 for a in "$@"; do
   case "$a" in
     --) break ;;
-    --session-id|--session-id=*|--resume|--resume=*|-r|resume|--continue|-c)
+    @@SESSION_CHOICE_CASE@@)
       user_chose_session=1; break ;;
   esac
 done

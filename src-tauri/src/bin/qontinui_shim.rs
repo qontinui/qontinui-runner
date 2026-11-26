@@ -295,8 +295,8 @@ pub fn detect_identity_tool(argv0: Option<&str>) -> Option<IdentityTool> {
 /// (`--session-id-ish`) does NOT match, and neither does anything after a `--`,
 /// which is positional. The token set itself is the Rust spelling
 /// `qontinui_runner_lib::claude_env::claude_argv_chooses_session`, shared with
-/// the runner's terminal seam; the `.bash` / `.cmd` script shims still carry
-/// copies (plan-library follow-up edge `2ce2a5a6-da43-4585-a372-d533fb50b7e7`).
+/// the runner's terminal seam; the `.bash` / `.cmd` script shims are generated
+/// from the same token list (`install_effects_producer::intercept::session_choice`).
 pub fn user_chose_session(args: &[String]) -> bool {
     qontinui_runner_lib::claude_env::claude_argv_chooses_session(args)
 }

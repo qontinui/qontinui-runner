@@ -454,11 +454,13 @@ fn identity_build_tag() -> &'static str {
     static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TAG.get_or_init(|| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        // Template + tool-set identity.
-        IDENTITY_SHIM_BASH.hash(&mut h);
-        #[cfg(target_os = "windows")]
-        IDENTITY_SHIM_CMD.hash(&mut h);
-        IDENTITY_TOOLS.hash(&mut h);
+        // Template + tool-set identity, and the session-choice blocks the
+        // templates only name by placeholder.
+        hash_identity_templates(
+            &mut h,
+            qontinui_runner_lib::claude_env::SESSION_CHOICE_TOKENS,
+            qontinui_runner_lib::claude_env::SESSION_CHOICE_INLINE_PREFIXES,
+        );
         SESSION_CLI_BIN.hash(&mut h);
         // Runner build identity + every binary copied into the dir.
         if let Ok(exe) = std::env::current_exe() {
@@ -1310,18 +1312,46 @@ fn session_cli_delivery_observation(
     }
 }
 
+/// The identity templates' contribution to [`identity_build_tag`]: the
+/// template bodies, the tool list, and the RENDERED session-choice blocks for
+/// the given token list (the templates carry only placeholders for them, so
+/// hashing the bodies alone would miss a changed token).
+fn hash_identity_templates<H: std::hash::Hasher>(
+    h: &mut H,
+    session_tokens: &[&str],
+    session_inline_prefixes: &[&str],
+) {
+    use std::hash::Hash;
+    IDENTITY_SHIM_BASH.hash(h);
+    #[cfg(target_os = "windows")]
+    IDENTITY_SHIM_CMD.hash(h);
+    IDENTITY_TOOLS.hash(h);
+    super::session_choice::hash_rendered_blocks(h, session_tokens, session_inline_prefixes);
+}
+
 /// Render an identity shim template by substituting its `@@…@@` placeholders.
 /// Pure. Keys: `@@TOOL@@` (provider program), `@@SHIM_DIR@@` (own dir, skipped
-/// in the real-tool scan).
+/// in the real-tool scan), `@@SESSION_CHOICE_CASE@@` (the bash `case` pattern
+/// list) and `@@SESSION_CHOICE_CMD@@` (the cmd `if /I` lines), both rendered
+/// from `claude_env`'s token list by [`super::session_choice`].
 fn render_identity(body: &str, tool: &str, shim_dir: &Path) -> String {
-    body.replace("@@TOOL@@", tool)
-        .replace("@@SHIM_DIR@@", &shim_dir.to_string_lossy())
+    super::session_choice::substitute(
+        &body
+            .replace("@@TOOL@@", tool)
+            .replace("@@SHIM_DIR@@", &shim_dir.to_string_lossy()),
+    )
 }
 
 /// Test-only accessor for [`render_identity`].
 #[cfg(test)]
 pub fn render_identity_for_test(tool: &str, shim_dir: &Path) -> String {
     render_identity(IDENTITY_SHIM_BASH, tool, shim_dir)
+}
+
+/// Test-only: the compiled-in `.cmd` identity shim, rendered for `shim_dir`.
+#[cfg(all(test, windows))]
+pub fn render_identity_cmd_for_test(tool: &str, shim_dir: &Path) -> String {
+    render_identity(IDENTITY_SHIM_CMD, tool, shim_dir)
 }
 
 /// [`render_identity_for_test`] over a template `body` other than the
@@ -1947,6 +1977,60 @@ mod tests {
         assert!(!out.contains("@@SHIM_DIR@@"));
         assert!(out.contains("TOOL=\"claude\""));
         assert!(out.contains("/tmp/qontinui-identity-x"));
+        // Each template names its placeholder exactly once: a second mention
+        // (a comment) would be replaced by the whole generated block.
+        assert_eq!(
+            IDENTITY_SHIM_BASH
+                .matches(super::super::session_choice::BASH_PLACEHOLDER)
+                .count(),
+            1
+        );
+        assert_eq!(
+            IDENTITY_SHIM_CMD
+                .matches(super::super::session_choice::CMD_PLACEHOLDER)
+                .count(),
+            1
+        );
+        // The session-choice placeholders are rendered in BOTH templates.
+        assert!(!out.contains("@@SESSION_CHOICE_"));
+        assert!(
+            out.contains("--[rR][eE][sS][uU][mM][eE]=*"),
+            "the bash shim carries the generated case patterns"
+        );
+        let cmd = render_identity_body_for_test(IDENTITY_SHIM_CMD, "claude", dir);
+        assert!(
+            !cmd.contains("@@SESSION_CHOICE_")
+                && !cmd.contains("@@TOOL@@")
+                && !cmd.contains("@@SHIM_DIR@@"),
+            "no placeholder survives in the cmd shim"
+        );
+        assert!(
+            cmd.contains(
+                "if not defined SEEN_DD if /I \"!TOK!\"==\"--resume\" set \"USER_CHOSE=1\""
+            ),
+            "the cmd shim carries the generated guarded lines"
+        );
+        assert!(cmd.contains("set \"SEEN_DD=1\""));
+    }
+
+    /// The build tag is moved by the session-choice token list, which the
+    /// templates reference only through placeholders: a token added to
+    /// `claude_env` must yield a different materialised directory name.
+    #[test]
+    fn identity_template_hash_moves_with_the_session_choice_tokens() {
+        use qontinui_runner_lib::claude_env::{
+            SESSION_CHOICE_INLINE_PREFIXES, SESSION_CHOICE_TOKENS,
+        };
+        use std::hash::Hasher;
+        let hash = |tokens: &[&str]| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_identity_templates(&mut h, tokens, SESSION_CHOICE_INLINE_PREFIXES);
+            h.finish()
+        };
+        let mut more: Vec<&str> = SESSION_CHOICE_TOKENS.to_vec();
+        more.push("--zz-probe");
+        assert_eq!(hash(SESSION_CHOICE_TOKENS), hash(SESSION_CHOICE_TOKENS));
+        assert_ne!(hash(SESSION_CHOICE_TOKENS), hash(&more));
     }
 
     /// Q5(a). The identity dir is SHARED across every terminal of this runner

@@ -20,6 +20,9 @@ rem
 rem Placeholders:
 rem   @@TOOL@@      the wrapped provider program name (claude/gemini)
 rem   @@SHIM_DIR@@  absolute path of this shim's own bin dir
+rem   SESSION_CHOICE_CMD  (double-@ delimited, like the others) the guarded `if /I` lines for the argv tokens that mean "the
+rem                 user already chose a session", generated from
+rem                 claude_env::SESSION_CHOICE_TOKENS (one source; do not hand-edit)
 
 set "TOOL=@@TOOL@@"
 set "SHIM_DIR=@@SHIM_DIR@@"
@@ -104,14 +107,10 @@ set "USER_CHOSE=0"
 set "KEEP_POLICY_SHA=0"
 set "PREV_APF=0"
 set "REPLACEMENT_PROMPT=0"
+set "SEEN_DD="
 for %%A in (%*) do (
   set "TOK=%%~A"
-  if /I "!TOK!"=="--session-id" set "USER_CHOSE=1"
-  if /I "!TOK!"=="--resume" set "USER_CHOSE=1"
-  if /I "!TOK!"=="-r" set "USER_CHOSE=1"
-  if /I "!TOK!"=="resume" set "USER_CHOSE=1"
-  if /I "!TOK!"=="--continue" set "USER_CHOSE=1"
-  if /I "!TOK!"=="-c" set "USER_CHOSE=1"
+  @@SESSION_CHOICE_CMD@@
   if "!PREV_APF!"=="1" if defined QONTINUI_POLICY_DELIVERED_FILE if /I "!TOK!"=="!QONTINUI_POLICY_DELIVERED_FILE!" set "KEEP_POLICY_SHA=1"
   set "PREV_APF=0"
   if /I "!TOK!"=="--append-system-prompt-file" set "PREV_APF=1"
