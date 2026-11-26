@@ -4364,6 +4364,7 @@ mod tests {
                     message_id: "m1".to_string(),
                     to_session: "s-t-finished".to_string(),
                     owner: Some("s-t-finished".to_string()),
+                    session_filtered: false,
                 }])
             }),
             ("undelivered_messages unknown", |e| {
