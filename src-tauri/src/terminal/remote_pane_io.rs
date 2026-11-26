@@ -324,6 +324,11 @@ struct InteractivityState {
     /// ever increments, under this lock, so seq is strictly increasing per
     /// grant (one pane == one grant) whichever writer sends.
     next_seq: u64,
+    /// The [`PtyWriteCaller`](crate::terminal::session::PtyWriteCaller) tag of
+    /// the write in flight (`PaneIo::note_writer`), stamped onto the frame as
+    /// `writer`. Diagnostic only. `None` for a write that did not come through
+    /// the session funnel.
+    writer_tag: Option<String>,
     snapshot: RemoteInteractivity,
     /// `Some` from a grant swap until the new grant is bound: input typed in
     /// that window would carry a jti the relay does not yet know
@@ -409,7 +414,8 @@ fn lost_input_notice(bytes: usize, why: &str) -> Vec<u8> {
 }
 
 /// Queue one `remote_terminal_input` frame under the caller's `interactivity`
-/// guard, so seq order on the wire is seq order here. A seq whose frame
+/// guard, so seq order on the wire is seq order here. `writer` is the
+/// producing `PtyWriteCaller` tag, stamped by [`input_frame`]. A seq whose frame
 /// failed to queue is consumed anyway: seq need only be strictly increasing,
 /// and reusing one would let a late ack for it acknowledge a different
 /// keystroke.
@@ -419,16 +425,11 @@ fn send_input_frame(
     jti: &str,
     terminal_id: &str,
     buf: &[u8],
+    writer: Option<&str>,
 ) -> Result<(), String> {
     let seq = g.next_seq;
     g.next_seq = g.next_seq.saturating_add(1);
-    sink.send_frame(json!({
-        "type": "remote_terminal_input",
-        "grant_jti": jti,
-        "terminal_id": terminal_id,
-        "data": STANDARD.encode(buf),
-        "seq": seq,
-    }))?;
+    sink.send_frame(input_frame(jti, terminal_id, buf, seq, writer))?;
     g.snapshot.last_input_sent = Some(InputSent {
         seq,
         at_ms: now_epoch_ms(),
@@ -563,6 +564,7 @@ impl RemotePaneIo {
             interactivity: Arc::new(Mutex::new(InteractivityState {
                 next_seq: 1,
                 parked: None,
+                writer_tag: None,
                 snapshot: RemoteInteractivity {
                     attached_at_ms: now_epoch_ms(),
                     last_input_sent: None,
@@ -741,7 +743,7 @@ impl RemotePaneIo {
                 why = "were lost: the tab could not send them";
                 continue;
             }
-            if let Err(e) = send_input_frame(g, &self.sink, &jti, &self.terminal_id, &chunk) {
+            if let Err(e) = send_input_frame(g, &self.sink, &jti, &self.terminal_id, &chunk, None) {
                 warn!(grant_jti = %jti, error = %e, "remote pane: parked input could not be sent");
                 lost += chunk.len();
                 why = "were lost: the tab could not send them, and further input is not \
@@ -1279,6 +1281,23 @@ impl RemotePaneIo {
     }
 }
 
+/// One `remote_terminal_input` frame. `writer` is the producing
+/// `PtyWriteCaller` tag when the write came through the session funnel —
+/// diagnostic only (the draft's writer, metrics), never authority.
+fn input_frame(jti: &str, terminal_id: &str, buf: &[u8], seq: u64, writer: Option<&str>) -> Value {
+    let mut frame = json!({
+        "type": "remote_terminal_input",
+        "grant_jti": jti,
+        "terminal_id": terminal_id,
+        "data": STANDARD.encode(buf),
+        "seq": seq,
+    });
+    if let Some(w) = writer {
+        frame["writer"] = json!(w);
+    }
+    frame
+}
+
 /// `Write` that ships each write as one `remote_terminal_input` frame,
 /// stamped with the pane's next `seq`.
 struct FrameWriter {
@@ -1310,6 +1329,11 @@ impl Write for FrameWriter {
         #[cfg(test)]
         self.attempts.fetch_add(1, Ordering::AcqRel);
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+        // One tag per write, taken before anything can refuse it, so a later
+        // write that skips the funnel is unstamped. A parked write's tag is
+        // dropped with it: the flush after the bind sends its chunks unstamped
+        // (the tag is diagnostic only, and parked chunks may be merged).
+        let writer = g.writer_tag.take();
         let jti = self
             .ident
             .read()
@@ -1346,7 +1370,7 @@ impl Write for FrameWriter {
                 }
             };
         }
-        send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf)
+        send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf, writer.as_deref())
             .map_err(std::io::Error::other)?;
         Ok(buf.len())
     }
@@ -1357,6 +1381,11 @@ impl Write for FrameWriter {
 }
 
 impl PaneIo for RemotePaneIo {
+    fn note_writer(&self, tag: &str) {
+        let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+        g.writer_tag = Some(tag.to_string());
+    }
+
     fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
         self.out.take_reader()
     }
@@ -1511,6 +1540,35 @@ pub(crate) mod tests {
         assert_eq!(frames[0]["grant_jti"], "jti-1");
         assert_eq!(frames[0]["terminal_id"], "term-9");
         assert_eq!(frames[0]["data"], STANDARD.encode(b"ls -la\r"));
+    }
+
+    /// Phase 16 (c) step 4: every relayed input frame carries the tag of the
+    /// `PtyWriteCaller` that produced it, one per write; a write that skipped
+    /// the funnel is unstamped.
+    #[test]
+    fn input_frames_are_stamped_with_the_writer_per_caller() {
+        use crate::terminal::session::PtyWriteCaller as C;
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        let mut w = pane.writer().expect("writer");
+        let callers = [
+            C::TauriTerminalWrite,
+            C::TauriInvokeProxy,
+            C::HttpWrite,
+            C::WebSocketInput,
+            C::RemoteTerminalInput(Default::default()),
+        ];
+        for c in &callers {
+            pane.note_writer(&c.tag());
+            w.write_all(b"x").unwrap();
+        }
+        w.write_all(b"y").unwrap(); // no funnel
+        let frames = sink.frames();
+        assert_eq!(frames.len(), callers.len() + 1);
+        for (frame, c) in frames.iter().zip(&callers) {
+            assert_eq!(frame["writer"], c.tag().as_ref());
+        }
+        assert!(frames.last().unwrap().get("writer").is_none());
     }
 
     /// A1: every input frame carries a strictly increasing `seq` — across
