@@ -3349,12 +3349,13 @@ async fn poll_and_record_session<F>(
     }
 }
 
-/// Durably record a PRE-PINNED session (`--session-id <id>` /
-/// account-migration `--resume <id>` in the spawn argv) the instant the PTY
-/// exists — no transcript mtime race to lose.
+/// The record [`record_pinned_session_open`] writes: AUTHORITATIVE (the runner
+/// knows the id), unconfirmed, with the D1 account stamp derived from
+/// `config_dir`. Split out so a caller that must write it under a condition
+/// (the reconcile tick's resume adoption) builds the same record the hook and
+/// the spawn path do.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_pinned_session_open(
-    store: &SessionLifecycleStore,
+pub(crate) fn pinned_session_record(
     claude_session_id: String,
     terminal_id: String,
     config_dir: Option<String>,
@@ -3364,7 +3365,7 @@ pub(crate) fn record_pinned_session_open(
     zone_index: i32,
     provider: String,
     gate: Option<GateIdentity>,
-) {
+) -> TerminalSessionRecord {
     let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
     // D1 account stamp at spawn. The runner genuinely knows the ACCOUNT here —
     // it just placed `config_dir` into the PTY env — so derive the label +
@@ -3384,7 +3385,7 @@ pub(crate) fn record_pinned_session_open(
     let account = config_dir
         .as_deref()
         .map(|d| crate::session::past_sessions::account_from_config_dir(Some(d)));
-    store.record_open(TerminalSessionRecord {
+    TerminalSessionRecord {
         claude_session_id: claude_session_id.clone(),
         config_dir,
         working_dir: Some(working_dir),
@@ -3430,7 +3431,36 @@ pub(crate) fn record_pinned_session_open(
         gate_id,
         gate_consuming_device_id,
         gate_bound_boot_ms,
-    });
+    }
+}
+
+/// Durably record a PRE-PINNED session (`--session-id <id>` /
+/// account-migration `--resume <id>` in the spawn argv) the instant the PTY
+/// exists — no transcript mtime race to lose.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_pinned_session_open(
+    store: &SessionLifecycleStore,
+    claude_session_id: String,
+    terminal_id: String,
+    config_dir: Option<String>,
+    working_dir: String,
+    title: String,
+    page_id: String,
+    zone_index: i32,
+    provider: String,
+    gate: Option<GateIdentity>,
+) {
+    store.record_open(pinned_session_record(
+        claude_session_id.clone(),
+        terminal_id.clone(),
+        config_dir,
+        working_dir,
+        title,
+        page_id,
+        zone_index,
+        provider,
+        gate,
+    ));
     info!(
         terminal_id = %terminal_id,
         claude_session = %claude_session_id,

@@ -1258,12 +1258,36 @@ fn normalize_msys_cwd(cwd: &str) -> String {
 /// row opened before the pane was moved, or created with no prior at all,
 /// otherwise names a page the pane is not on (`/sessions/history` disagreeing
 /// with `/terminals`). `None` (no live pane known) keeps the inheritance above.
-fn record_session_open_into(
+pub(crate) fn record_session_open_into(
     store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
     req: &SessionOpenRequest,
     provider: &str,
     live_page: Option<&str>,
 ) {
+    record_session_open(store, req, provider, live_page, None);
+}
+
+/// The ONE write of "the provider runs `req.session_id` on `req.terminal_id`
+/// now", shared by the SessionStart hook route ([`record_session_open_into`],
+/// `guard` `None`: unconditional) and the reconcile tick's resume adoption
+/// (`session::reconcile::resume_adoption`, `guard` `Some`: the write lands only
+/// while the terminal's ranked open row and the target's own row are what the
+/// tick decided against). Sharing it is what keeps the two from diverging on
+/// layout inheritance, the account, the confirmation, the stamp or the name.
+///
+/// Returns the record as written, or `None` when the guard no longer held (or
+/// the store was unreadable) and NOTHING was written. Everything after the
+/// durable write (page follow, `/clear` predecessor, name stamp, the restored
+/// continuation's generation) runs only on a write that landed.
+pub(crate) fn record_session_open(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    req: &SessionOpenRequest,
+    provider: &str,
+    live_page: Option<&str>,
+    guard: Option<&crate::session::session_lifecycle_store::AdoptionGuard>,
+) -> Option<crate::session::session_lifecycle_store::TerminalSessionRecord> {
+    use crate::session::session_lifecycle_store::OpenConfirmed;
+
     let existing = store.get(&req.session_id);
     // The most recent OTHER session open on this terminal, read before
     // `record_open` below can supersede it. Deterministic, not a first match:
@@ -1277,30 +1301,39 @@ fn record_session_open_into(
         .is_none()
         .then(|| terminal_latest.clone())
         .flatten();
-    let (page_id, zone_index, working_dir, title) =
-        match existing.as_ref().or(terminal_prior.as_ref()) {
-            Some(prior) => (
-                prior.page_id.clone(),
-                prior.zone_index,
-                prior.working_dir.clone().unwrap_or_default(),
-                prior.title.clone().unwrap_or_else(|| provider.to_string()),
-            ),
-            None => {
-                let raw_cwd = req.cwd.clone().unwrap_or_default();
-                #[cfg(windows)]
-                let working_dir = normalize_msys_cwd(&raw_cwd);
-                #[cfg(not(windows))]
-                let working_dir = raw_cwd;
-                let title = req
-                    .cwd
-                    .as_deref()
-                    .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(provider)
-                    .to_string();
-                ("default".to_string(), 0, working_dir, title)
-            }
-        };
+    // The hook inherits from the session's own record first (it may have been
+    // written by the spawn seam or the frontend with the truthful layout). An
+    // ADOPTION (`guard` set) inherits from the pane's own ranked row first: the
+    // adopted id may be an older record from another page or zone, and the
+    // pane is the authority on where it sits now.
+    let layout_prior = if guard.is_some() {
+        terminal_latest.as_ref().or(existing.as_ref())
+    } else {
+        existing.as_ref().or(terminal_prior.as_ref())
+    };
+    let (page_id, zone_index, working_dir, title) = match layout_prior {
+        Some(prior) => (
+            prior.page_id.clone(),
+            prior.zone_index,
+            prior.working_dir.clone().unwrap_or_default(),
+            prior.title.clone().unwrap_or_else(|| provider.to_string()),
+        ),
+        None => {
+            let raw_cwd = req.cwd.clone().unwrap_or_default();
+            #[cfg(windows)]
+            let working_dir = normalize_msys_cwd(&raw_cwd);
+            #[cfg(not(windows))]
+            let working_dir = raw_cwd;
+            let title = req
+                .cwd
+                .as_deref()
+                .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(provider)
+                .to_string();
+            ("default".to_string(), 0, working_dir, title)
+        }
+    };
     let page_id = live_page.map(str::to_string).unwrap_or(page_id);
     // config_dir: the hook DOES know the real account (CLAUDE_CONFIG_DIR) —
     // take it when present, but never erase a known one with None. The terminal
@@ -1314,8 +1347,16 @@ fn record_session_open_into(
         .clone()
         .or_else(|| existing.as_ref().and_then(|r| r.config_dir.clone()))
         .or_else(|| terminal_prior.as_ref().and_then(|r| r.config_dir.clone()));
-    crate::commands::terminal::record_pinned_session_open(
-        store,
+    // The record is the one the spawn path writes (authoritative, unconfirmed,
+    // account stamped from `config_dir`). Opening it, confirming it and
+    // stamping it as the process now running in the terminal are ONE store
+    // write: this route is hit ONLY by a provider's SessionStart hook (or, for
+    // the tick, backed by the provider's own pid file), which is the observable
+    // proof a REAL provider session runs in this terminal — so the record is
+    // confirmed, and a plain shell that never ran a provider (never hooked,
+    // never read) stays provisional and is not `--resume`d as a phantom. The
+    // stamp is the order `latest_open_on_terminal` ranks by.
+    let record = crate::commands::terminal::pinned_session_record(
         req.session_id.clone(),
         req.terminal_id.clone(),
         config_dir,
@@ -1326,25 +1367,19 @@ fn record_session_open_into(
         provider.to_string(),
         None,
     );
+    let written = match store.record_open_confirmed(record, guard) {
+        OpenConfirmed::Written(rec) => *rec,
+        OpenConfirmed::Stale | OpenConfirmed::Unavailable => return None,
+    };
+    // A restored gated continuation re-recorded here belongs to this boot's
+    // generation now (plan 2026-10-03 D3); a no-op for any other record.
+    crate::commands::terminal::adopt_restored_continuation(store, &req.session_id);
     // Every OTHER open row on this pane follows it too (a session resumed into
     // a pane pinned to another id keeps both rows open) — the same move the
     // boot-restore rebind makes, so no row on the pane names a stale page.
     if let Some(live_page) = live_page {
         store.update_page_by_terminal(&req.terminal_id, live_page);
     }
-    // CONFIRM the record (session-restore-redesign Phase 2 coordinator
-    // refinement). This route is hit ONLY by a provider's SessionStart hook,
-    // which fires only when a REAL provider session actually started in this
-    // terminal — so a POST here is the observable proof that flips the
-    // (provisional, spawn-time) record to confirmed. The spawn-time writer in
-    // `apply_identity_seam` leaves it provisional; a plain shell that never runs
-    // a provider therefore never gets a hook and stays provisional, so Phase 4's
-    // restore classifier won't try to `--resume` a phantom shell "session".
-    store.confirm_session(&req.session_id);
-    // This id's process is now the one running in the terminal — the order
-    // `latest_open_on_terminal` ranks by. Stamped AFTER `terminal_latest` was
-    // read (which excludes this id anyway).
-    store.note_session_start_hook(&req.session_id);
 
     // ADOPTION marker. `source: "clear"` is the provider reporting that
     // `/clear` minted a NEW harness id inside the process already running on
@@ -1385,6 +1420,7 @@ fn record_session_open_into(
     {
         store.update_identity(&req.session_id, &live.identity_update());
     }
+    Some(written)
 }
 
 /// `POST /install-effects/run`.

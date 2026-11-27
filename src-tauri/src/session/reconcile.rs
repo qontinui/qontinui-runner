@@ -88,6 +88,7 @@ use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 /// provider row (D2 of plan
 /// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`).
 pub mod config_dir_repair;
+pub mod resume_adoption;
 
 /// One live PTY the reconcile considers, projected from
 /// [`crate::terminal::manager::TerminalManager::list`].
@@ -1588,9 +1589,14 @@ pub struct SessionBoundPayload {
     /// runner PREDICTED and passed in, so it is worth nothing as a correction:
     /// letting it overwrite would clobber a true id with the guess.
     ///
-    /// Only `POST /control/session-open` — the provider's own SessionStart hook,
-    /// reporting the id it actually adopted — sets this `true`. Everything this
-    /// module produces is an inference and leaves it `false`.
+    /// Two writers set this `true`: `POST /control/session-open` — the provider's
+    /// own SessionStart hook, reporting the id it actually adopted — and the
+    /// resume adoption ([`resume_adoption`]), whose id is read from the
+    /// provider's own `<config>/sessions/<pid>.json` for the pane's claude
+    /// process, i.e. what the provider says that process runs NOW (after an
+    /// in-pane `/resume`, which the runner never typed and so never predicted).
+    /// Everything else this module produces is an inference and leaves it
+    /// `false` — including the rung-2 bind and the config-dir repair.
     pub provider_reported: bool,
 }
 

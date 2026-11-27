@@ -84,7 +84,8 @@ pub enum RekeySource {
     /// Rung 2: the id the anchor claude's own argv names.
     Rung2,
     /// The provider's `<config>/sessions/<pid>.json` for the anchor pid
-    /// (Phase 1b; no caller on this build).
+    /// (Phase 1b; called from every reconcile tick and the boot pass through
+    /// `apply_reconcile_tick_in_app`).
     ProviderRegistry,
     /// An R2 pane resume, re-keyed to the pane's current pin (Phase 2).
     R2Resume,
