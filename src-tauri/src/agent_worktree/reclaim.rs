@@ -249,6 +249,8 @@ thread_local! {
 }
 
 /// This thread's [`last_good_pull`] read count. See [`LAST_GOOD_PULL_READS`].
+/// Only meaningful under a `current_thread` runtime, where the code under test
+/// runs on the test's own thread.
 #[cfg(test)]
 pub(super) fn last_good_pull_reads_on_this_thread() -> usize {
     LAST_GOOD_PULL_READS.with(|c| c.get())
