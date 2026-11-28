@@ -50,11 +50,11 @@ fn retired_fixture() -> (&'static str, String) {
 
 /// `git status --porcelain --untracked-files=all` of `dir`.
 fn agent_defs_git_status(dir: &Path) -> String {
-    let out = crate::process_helpers::no_window("git")
-        .arg("-C")
+    let mut cmd = crate::process_helpers::no_window("git");
+    cmd.arg("-C")
         .arg(dir)
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .output()
+        .args(["status", "--porcelain", "--untracked-files=all"]);
+    let out = crate::process_helpers::output_with_timeout(cmd, std::time::Duration::from_secs(30))
         .expect("git status");
     assert!(out.status.success(), "git status should succeed");
     String::from_utf8(out.stdout).unwrap()
