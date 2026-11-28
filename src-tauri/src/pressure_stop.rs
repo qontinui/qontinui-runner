@@ -1390,7 +1390,7 @@ mod tests {
     fn prod_src(rel: &str) -> String {
         let s = src(rel);
         match s.find("#[cfg(test)]") {
-            Some(i) => s[..i].to_string(),
+            Some(i) => s.split_at(i).0.to_string(),
             None => s,
         }
     }
@@ -1431,7 +1431,7 @@ mod tests {
         let refusing = guard
             .find("refusing to spawn past the session critical limit")
             .expect("the refusal log line");
-        let tail = &guard[refusing..];
+        let tail = guard.split_at(refusing).1;
         let hook = tail.find("pressure_stop::record_gate(").expect("hook after the log");
         let ret = tail.find("Err(critical_refusal(").expect("the refusal return");
         assert!(hook < ret, "the hook runs after the verdict and before the refusal returns");
