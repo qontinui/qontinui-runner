@@ -754,14 +754,14 @@ pub async fn get_tenant_slugs() -> Result<CommandResponse, String> {
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| format!("tenant slugs: build http client: {e}"))?;
-    let rb = client
-        .post(&url)
+    // coord-tenant-scope(device): `coord_query_identity` lists THIS machine's tenant bindings -- a device property, with no session and no artifact in scope.
+    let rb = crate::auth::attach_device_auth(client.post(&url));
+    let resp = rb
         .header("Accept", "application/json, text/event-stream")
         .json(&serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "coord_query_identity", "arguments": {}}
-        }));
-    let resp = crate::auth::attach_device_auth(rb)
+        }))
         .send()
         .await
         .map_err(|e| format!("tenant slugs: POST /mcp coord_query_identity: {e}"))?;
