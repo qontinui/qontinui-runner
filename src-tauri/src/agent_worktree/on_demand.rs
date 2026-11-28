@@ -182,7 +182,7 @@ enum PullChoice {
 /// `(device_id, coord_base)` this runner would pull from right now; `None`
 /// (unconfigured) never matches a snapshot. A snapshot is used only under
 /// [`PullPolicy::SnapshotFirst`], when its key matches `current`, and when
-/// its age is in `0..=COORD_PULL_STALE_AFTER_SECS * 1000` milliseconds — a
+/// its exact age is in `0..=COORD_PULL_STALE_AFTER_SECS` seconds — a
 /// `taken_at` in the future (a wall clock that stepped back), by any amount,
 /// is not trusted either.
 fn choose_pull(
@@ -200,21 +200,20 @@ fn choose_pull(
     if snap.device_id != device_id || snap.coord_base != base {
         return PullChoice::Live;
     }
-    // Any future `taken_at` is refused outright, before the age is truncated
-    // to whole milliseconds (a sub-millisecond step back would truncate to 0).
+    // Any future `taken_at` is refused outright, by any amount.
     if snap.taken_at > now {
         return PullChoice::Live;
     }
-    // The bound is compared in MILLISECONDS: `num_seconds()` truncates, so a
-    // seconds comparison admitted anything up to 600.999 s old.
-    let age_ms = (now - snap.taken_at).num_milliseconds();
-    if age_ms < 0 || age_ms as u64 > COORD_PULL_STALE_AFTER_SECS * 1000 {
+    // The bound compares the exact `TimeDelta`: truncating to whole seconds
+    // (or milliseconds) first would admit an age just past 600 s.
+    let age = now - snap.taken_at;
+    if age > chrono::Duration::seconds(COORD_PULL_STALE_AFTER_SECS as i64) {
         return PullChoice::Live;
     }
-    // Reported in whole seconds; `age_ms <= 600_000` keeps it `<= 600`.
+    // Reported in whole seconds, truncated; `age <= 600 s` keeps it `<= 600`.
     PullChoice::Snapshot {
         snap,
-        age_secs: age_ms as u64 / 1000,
+        age_secs: age.num_seconds().max(0) as u64,
     }
 }
 
@@ -4738,13 +4737,30 @@ mod tests {
         assert_eq!(age_secs, 600);
     }
 
-    /// 600 001 ms is past the bound. A whole-seconds comparison truncated it
-    /// to 600 and admitted it.
+    /// 600 001 ms — or 600 000 ms and 1 µs — is past the bound. A
+    /// whole-seconds comparison truncated it to 600 and admitted it.
     #[test]
     fn a_snapshot_aged_600_001_ms_is_refused() {
         let now = chrono::Utc::now();
         assert!(matches!(choose_ms(now, 600_001), PullChoice::Live));
         assert!(matches!(choose_ms(now, 600_999), PullChoice::Live));
+        // Sub-millisecond past the bound too: a millisecond comparison
+        // truncated 600 000.001 ms to 600 000 and admitted it.
+        let snap = reclaim::LastGoodPull {
+            taken_at: now
+                - chrono::Duration::milliseconds(600_000)
+                - chrono::Duration::microseconds(1),
+            ..last_good_ms(now, 0)
+        };
+        assert!(matches!(
+            choose_pull(
+                PullPolicy::SnapshotFirst,
+                Some(snap),
+                Some((device(), SNAP_BASE)),
+                now
+            ),
+            PullChoice::Live
+        ));
     }
 
     /// A `taken_at` 1 ms in the future is refused. A whole-seconds comparison
@@ -4857,7 +4873,11 @@ mod tests {
     /// the `(device_id, coord_base)` the survey resolves, the answer's coord
     /// half comes from that snapshot and NO reclaim pull reaches coord. The
     /// coord here fails every request, so a live pull would read unreachable.
-    #[tokio::test]
+    // `current_thread` is load-bearing, not a default: the store's read
+    // counter (`reclaim::last_good_pull_reads_on_this_thread`) is
+    // thread-local, so it only sees the survey's read when the survey runs on
+    // this test's thread. A multi-thread runtime could run it elsewhere.
+    #[tokio::test(flavor = "current_thread")]
     async fn snapshot_first_survey_serves_the_seeded_pull_and_makes_no_live_pull() {
         let amb = crate::test_env::isolated_ambient();
         let _pull_lock = reclaim::LAST_GOOD_PULL_TEST_LOCK
@@ -4897,9 +4917,13 @@ mod tests {
         assert_eq!(s.coord_pull_source, Some(PullSource::PollerSnapshot));
         assert_eq!(s.coord_pull_taken_at, Some(taken_at.to_rfc3339()));
         let age = s.coord_pull_age_secs.expect("a snapshot carries its age");
+        // Selection happens inside the survey, so the age is at least the
+        // seeded 42 s and at most the elapsed time once it returns — a
+        // bound that holds however long a loaded box takes.
+        let elapsed_after = (chrono::Utc::now() - taken_at).num_seconds() as u64;
         assert!(
-            (42..=45).contains(&age),
-            "age at selection should be ~42 s, got {age}"
+            (42..=elapsed_after).contains(&age),
+            "age at selection must be in 42..={elapsed_after} s, got {age}"
         );
         // The store was not overwritten by a live pull.
         let after = reclaim::last_good_pull().expect("the seeded pull is still there");
@@ -4914,7 +4938,11 @@ mod tests {
     /// failing coord must make a live pull and read unreachable. Removing the
     /// short-circuit in `survey` turns the read-count assertion red; removing
     /// `choose_pull`'s early return as well turns the answer assertions red.
-    #[tokio::test]
+    // `current_thread` is load-bearing, not a default: the store's read
+    // counter (`reclaim::last_good_pull_reads_on_this_thread`) is
+    // thread-local, so it only sees the survey's read when the survey runs on
+    // this test's thread. A multi-thread runtime could run it elsewhere.
+    #[tokio::test(flavor = "current_thread")]
     async fn live_only_survey_never_reads_the_last_good_store() {
         let amb = crate::test_env::isolated_ambient();
         let _pull_lock = reclaim::LAST_GOOD_PULL_TEST_LOCK
