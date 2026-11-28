@@ -355,9 +355,19 @@ of plan `2026-05-21-coordination-improvements.md` — Phase 1.1 added the
 `tenant_id` column on `coord.device_status`; Phase 1.3 wires the
 dashboard's `MachineCard` to render it. This step fills the row.
 
-The UPSERT is keyed on `device_id`, so each call overwrites the prior
-row for this machine. Skip-and-warn if `device_id` cannot be resolved —
-status publication is observability, not gating.
+The UPSERT is keyed on `(device_id, tenant_id)`, so there is one row per
+machine and tenant (coord falls back to `device_id` alone only against a
+database without that composite key). The
+row's typed columns are `current_task`, `current_repo`, `current_branch`
+and `free_text`; this skill never writes `free_text`, so it never needs
+to clear it. Once coord keeps omitted fields (plan
+`2026-11-27-coord-status-upsert-blanks-omitted-typed-columns` Phase 4),
+a post is a per-field write, not an overwrite: a typed field it omits is
+left as stored, and only an explicit JSON `null` clears it. Until then an
+omitted field is cleared. So both posts below send the three they write,
+as a value or as `null`, which is correct either way. Skip-and-warn if
+`device_id` cannot be resolved — status publication is observability,
+not gating.
 
 **Resolution chain:**
 
@@ -376,12 +386,18 @@ status publication is observability, not gating.
    `--git-common-dir` resolves to the main checkout's `.git` from a worktree and
    from the canonical checkout alike, and `--path-format=absolute` (git >= 2.31)
    keeps it from returning a relative `.git`. **If it prints nothing or `.`** —
-   not a git tree — omit `current_repo` rather than sending what the expression
+   not a git tree — send `"current_repo": null` rather than what the expression
    then evaluates to (the parent directory's name, a wrong-but-plausible repo).
-   (Inside a git submodule it yields `modules`; no submodules exist here.)
-3. **`current_branch`.** `git symbolic-ref --short HEAD`.
+   Never omit the field: once coord keeps omitted fields, an omitted one keeps
+   the PREVIOUS task's repo beside this one. (Inside a git submodule it yields
+   `modules`; no submodules exist here.)
+3. **`current_branch`.** `git symbolic-ref --short HEAD`. If it fails (a
+   detached HEAD, or not a git tree), send `"current_branch": null`, for the
+   same reason.
 4. **`tenant_id`.** Env `QONTINUI_TENANT_ID` if set; otherwise omit
-   the field (coord column is nullable).
+   the field (coord then uses the device's sole binding, else its legacy
+   `coord.devices.tenant_id` pointer; a `tenant_id` the device is not
+   bound to is refused 422 `tenant_not_bound`).
 5. **Coord HTTP base.** Env `COORD_HTTP_URL` first, else
    `https://coord.qontinui.io`.
 
@@ -399,8 +415,8 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
   "current_task": "vet-plan: <plan-stem>",
   "current_repo": "<repo basename>",
   "current_branch": "<branch name>",
-  "details": {},
-  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>"
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
+  "details": {}
 }
 EOF
 )"
@@ -411,8 +427,9 @@ warning (`⚠️ coord status publish failed: <status> <body>`) and the
 skill continues. NEVER abort vetting on a status publication error.
 
 **Clear on completion (Step 6).** After Step 5 stamps the plan as
-VETTED, fire a clearing UPSERT with `current_task: null` so the
-dashboard tile stops showing this vet session as in-flight:
+VETTED, fire a clearing UPSERT with `current_task`, `current_repo` and
+`current_branch` all `null` so the dashboard tile stops showing this vet
+session as in-flight:
 
 ```bash
 curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
@@ -421,18 +438,38 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
 {
   "device_id": "<device_id>",
   "current_task": null,
-  "current_repo": "<repo basename>",
-  "current_branch": "<branch name>",
+  "current_repo": null,
+  "current_branch": null,
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
   "details": {}
 }
 EOF
 )"
 ```
 
+The three typed fields this skill writes go as `null`, not their
+values: re-sending `current_repo` and `current_branch` would keep a
+finished session's repo and branch on the row, where coord's
+`repo_pull` timing reads `current_repo` as a session still active on
+that repo. `tenant_id` goes
+as the initial post sent it: without it coord resolves the tenant
+itself, and on a device bound to more than one tenant that can be a
+different row from the one this run wrote.
+
+**The trade-off this clear makes.** It is unconditional, so if another
+session of this tenant on this device posted after this run, the clear
+nulls that session's later task too (on a database without the composite
+key, any tenant's session on the device). Not clearing would instead
+leave this run's finished task on the row for up to about an hour
+(until coord keeps omitted fields, the next post to the row clears it
+sooner). A coord-side conditional clear (null a column only while it
+still holds this run's value) would remove the trade-off; until coord
+offers one, this run clears.
+
 If the skill aborts before Step 5 (e.g. the plan was already SHIPPED
 and the user declined to overwrite), fire the clearing POST
-best-effort. If that also fails, `prune_stale()` TTLs the row within
-an hour.
+best-effort. If that also fails, coord clears a typed column about an
+hour after its last write.
 
 ### 0.2. Reserve the PLAN in coord (before the first edit)
 
@@ -2726,8 +2763,9 @@ report the exit and the failure it names, and do not describe the plan as
 VETTED-on-`origin` until a later run prints the line.
 
 After stamping, fire the clearing `POST /coord/status` documented in
-Step 0 with `current_task: null` so the dashboard tile stops showing
-this vet session as in-flight.
+Step 0 with `current_task`, `current_repo` and `current_branch` all
+`null` so the dashboard tile stops showing this vet session as
+in-flight.
 
 **Then release the plan reserve — only if THIS run acquired it.** In the same
 try/finally (so it fires on every abort path too, including the step 0.2 conflict
