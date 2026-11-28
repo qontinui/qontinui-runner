@@ -194,6 +194,7 @@ fn gate_round_trip(ir: &IrPageSpec) -> Result<(), ValidatorError> {
 /// Gate 3: coverage floor. Floor is configurable via
 /// `QONTINUI_SPEC_COVERAGE_FLOOR` (default `0.80`). Denominator floored at
 /// 1 so a degenerate IR (no reachable states) doesn't divide by zero.
+#[allow(clippy::result_large_err)] // pre-existing signature; the Phase 1 import-path edit puts it in clippy-diff's context
 pub(crate) fn gate_coverage(ir: &IrPageSpec) -> Result<f64, ValidatorError> {
     use crate::spec_api::coverage::{coverage_of, generate_regression_suite};
     let suite = generate_regression_suite(ir);
