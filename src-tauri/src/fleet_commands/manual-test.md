@@ -807,7 +807,7 @@ which is why this recipe is safe to re-run unattended.
 
 Key architecture facts (do not violate):
 
-- **The runner cannot launch Chromium** — it's a Tauri app. The Node-side `ui-bridge-inject` CLI does all the browser work; the skill drives the resulting tab purely through the relay `/control/*` HTTP API.
+- **The runner cannot launch Chromium** — it's a Tauri app. The Node-side `ui-bridge-inject` CLI does all the browser work; the skill drives the resulting tab purely through the web relay's `/control/*` HTTP API (on a temp-runner relay, only `POST /ui-bridge/relay/dispatch` reaches the tab; see Step 1.5).
 - **`--relay` is the qontinui-web relay on the TARGET PAGE's origin** (`<origin>/api/ui-bridge`), NOT a runner and NOT a bare `/ui-bridge` path. The injected bundle's `startRelayClient` POSTs to `--relay` to register the tab. Pointing `--relay` at a temp runner (`http://127.0.0.1:<TEST_PORT>/ui-bridge`) is **no longer a mistake in itself** — a runner has served the relay-tab protocol since qontinui-runner #560 — but it is the wrong relay *for a prod page*, which can only reach its own origin. Use a temp-runner relay when you are driving a LOCAL or CI page; use the web relay for anything on `https://qontinui.io`. The #2 mistake is `https://qontinui.io/ui-bridge` (missing the `/api` prefix) — the relay lives under `/api/ui-bridge`. Nothing is injected into the prod artifact; what prod DOES need is relay auth: pass `--auth-token <Cognito operator IdToken>` and send `Authorization: Bearer` on every `/control/*` call (the prod relay is Bearer-gated).
 - **PASS = the authed DOM observed ON THE PAGE.** After you fill creds and submit, the PASS gate is a `snapshot`/`find` showing the post-login authed DOM rendered in the tab (e.g. a known post-login nav item). A 2xx / redirect / registration / log signal is NOT a PASS (see the Phase 5 verification binding block).
 - **Prod safety.** Filling creds into `qontinui.io/login` is read-ish, but **NEVER** complete a destructive register/signup, and gate any prod-`--target-url` run behind explicit operator confirmation (honor production-only-work + read-only-nav rules). Credentials come from SSM (`/qontinui/operator/*`), same pattern the rest of this skill family uses.
@@ -885,7 +885,7 @@ common operations. **When in doubt, defer to the canonical reference**.
 | | `POST /ai/bookmarks {name}` then `GET /ai/bookmarks/:name/diff` | ❌ | named-snapshot diff |
 | Components | `GET /control/components` and `/control/component/:id` | ⚠ | high-level actions with paramSchema. Mobile registers very few — `/control/components` typically returns 0 |
 | | `POST /control/component/:id/action/:actionName` | ⚠ | ⭐ prefer over fighting button-* IDs (web/runner) |
-| Eval (runner) | `POST /control/page/evaluate {expression}` | ❌ | rejects literal `fetch(` — use `window["fet"+"ch"]` |
+| Eval (runner) | `POST /control/page/evaluate {expression}` | ❌ | agent-issued, so **never user evidence**; rejects an expression whose source matches `fetch(`, `XMLHttpRequest`, `navigator.sendBeacon` or `WebSocket` unless the body sets `allowNetworkRequests: true`. To stub a page `window.fetch`: `/control/network/stubs` + `verify-stub` (gotcha 3) |
 | Console / SDK | `GET /control/console-errors` and `/sdk/network-requests` | ⚠ | observability; mobile coverage partial |
 | Control / power | `POST /control/keep-awake {enabled}` | ⚠ | mobile-only feature; returns `NOT_SUPPORTED` unless a `KeepAwakeProvider` is registered by the host app (qontinui-mobile registers one as of `master@77c2417`) |
 | Design | `POST /ai/design-audit` | ❌ | requires style guide; flat HTTP 400 if none |
@@ -913,7 +913,81 @@ If a feature you need is in the right-hand column, do not file a remediation; if
    the Tauri runner, both modes use `pushState` (a full reload would
    kill the webview); on the supervisor dashboard / Next.js, hard does
    reload and wipes injected fetch patches / bookmarks.
-3. **`page/evaluate` rejects `fetch(`.** Dodge via `window["fet"+"ch"]`.
+3. **An agent-issued `page/evaluate` is never user evidence.** It runs
+   your code inside the page's own session — not something a user does
+   through the UI — so a state it produces or a request it sends proves
+   nothing about the UI. The runner's evaluate rejects an expression
+   whose source matches `fetch(`, `XMLHttpRequest`,
+   `navigator.sendBeacon` or `WebSocket` unless the request body carries
+   `allowNetworkRequests: true`: a text match on the expression, not a
+   network sandbox, and an opt-in for plumbing, never a way to
+   manufacture a pass. Both of the runner's evaluate paths apply it:
+   the frontend gate, and the direct-eval fallback the runner takes when
+   its IPC evaluate to the main window fails, which refuses with the same
+   message and `hint`.
+
+   To stub a request the page makes through `window.fetch` (the runner's
+   routes; a matched stub's body replaces the real response):
+   - **Register** with `POST /control/network/stubs`, body
+     `{"urlPattern": "<part of the request URL>", "method": "GET", "response": {"status": 200, "bodyJson": {}}}`
+     (or `"body": "<text>"` in place of `bodyJson`; exactly one of the
+     two). Leave `times` at its default `"always"`: a `times: 1` stub is
+     removed once matched. Keep the `data.id` it returns, and register
+     before your first `GET /control/network-requests` read (last bullet).
+   - **Read** with `POST /control/network/verify-stub`, a non-consuming
+     peek, body
+     `{"urlPattern": "<the request's FULL URL>", "method": "<the method you registered>"}`.
+     Despite its name, `urlPattern` here carries the request's own URL:
+     verify-stub tests `url.includes(stub.urlPattern)` and answers with
+     the FIRST-registered stub that matches, so passing your stub's
+     pattern can match an earlier, broader stub. The registry is one per
+     page (on a shared runner, that can be another session's stub), and a
+     probe without `method` matches only a `*` stub. Accept the read only
+     when `data.stubEntry.id` equals your `data.id`; any other answer is
+     UNKNOWN.
+   - **Count** with the entry's `hitCount`. It accumulates from
+     registration and counts every matching page `window.fetch`,
+     background polling included, so read it before driving the UI and
+     again after, use the change, and only for a URL nothing else on the
+     page fetches. XHR, `sendBeacon`, `WebSocket` and `EventSource`
+     traffic never reaches a stub, and neither does a Tauri `invoke()`
+     (the runner UI's main channel), a request the Rust side makes, or a
+     call through a `fetch` reference captured before any stub-matching
+     interceptor wrapped `window.fetch` (the first stub registration
+     installs one; the tracker `network-requests` installs matches no
+     stub), so a change of 0 is UNKNOWN, not "the UI sent nothing".
+   - **Clean up** when done: `DELETE /control/network/stubs/<data.id>`
+     (never the clear-all `DELETE /control/network/stubs`), then confirm
+     it is gone with `GET /control/network/stubs`. An `"always"` stub
+     stays in the page-wide registry and answers every later matching
+     fetch, for every session (served policy `production-and-cost`
+     `exercising-a-live-surface-is-state-neutral`).
+   - **What the page sent** (fetch and XHR): `GET /control/network-requests`,
+     whose first read installs the tracker. The stub interceptor, installed
+     by the first stub registration, answers a matched request without
+     calling the fetch it wrapped. So if the tracker went in first (your
+     read, or another session's), a stub-answered request is absent from
+     `network-requests`: read its `hitCount` instead.
+
+   Under `--transport=injected` the HTTP stub routes never reach the
+   injected page. The web relay answers `/control/network/*` with
+   `404 UNKNOWN_ROUTE`; there the Bridge cannot answer, so extend it, do
+   not route around it. A temp runner used as the relay serves those
+   routes, and `network-requests`, from its OWN webview. To reach the
+   injected page's own stub registry through a runner relay, send
+   `POST /ui-bridge/relay/dispatch` with the SDK's relay action ids
+   `registerNetworkStub`, `verifyNetworkStub`, `listNetworkStubs`,
+   `deleteNetworkStub` and `getNetworkRequests` (its `executeCommand`,
+   `react/commandHandlers.ts`). The command's own answer sits under
+   `data.result`, so the register's id is `data.result.id` (not
+   `data.id`), the list is `data.result.stubs`, the requests are
+   `data.result.requests`, and verify's entry is
+   `data.result.data.stubEntry`: `verifyNetworkStub` nests its answer in
+   a `data` of its own, which the runner passes through whole. The injected
+   SDK stubs and tracks requests in ONE interceptor
+   (`installNetworkInterceptor`), so the tracker-ordering note above does
+   not carry over as written: compare `getNetworkRequests` with the
+   stub's `hitCount` before relying on either.
 4. **`ai/find` is text-based.** Use phrases the user actually sees on
    screen — labels, placeholders, button text. Don't search by abstract
    words like "prompt input" if those words don't appear anywhere.
@@ -1228,7 +1302,7 @@ done
 
 Skip this step unless `--transport=injected` was passed. **This recipe drives a PROD page, so it registers against the qontinui-web relay on the target page's own origin** (`<origin>/api/ui-bridge`) — a prod page can only reach its own origin, so the Step-1 temp runner is not part of *this* drive path. You may skip the Step-1 spawn entirely for a pure injected prod run, or keep the temp runner for the other phases.
 
-> **For a LOCAL or CI page, the temp runner IS a supported relay** — `--relay http://127.0.0.1:<TEST_PORT>/ui-bridge`, served since qontinui-runner #560 (see the note under "Injected transport" above). That is the per-runner-isolated path: no prod relay, no Cognito `--auth-token`, and the runner's heartbeat is lenient. Substitute that for `$RELAY_BASE` below and drop the `CURL_AUTH` header; everything else in the recipe is unchanged.
+> **For a LOCAL or CI page, the temp runner IS a supported relay** — `--relay http://127.0.0.1:<TEST_PORT>/ui-bridge`, served since qontinui-runner #560 (see the note under "Injected transport" above). That is the per-runner-isolated path: no prod relay, no Cognito `--auth-token`, and the runner's heartbeat is lenient. Substitute that for `$RELAY_BASE` in the inject-cli launch and the `$RELAY_BASE/tabs` registration read below, and drop the `CURL_AUTH` header. **Do not drive the tab through `$RELAY_BASE/control/*` or `/ai/*` on a runner, though:** a runner's `/ui-bridge/control/*` handlers take no tab and ignore `?tabId=`, so those calls read and act on the runner's OWN webview, not the injected tab. On a runner relay the one route that reaches the injected tab is `POST /ui-bridge/relay/dispatch` with `{tabId, action, payload, timeoutMs}`, where `action` is a browser-side relay action id such as `discover`, `find` or `getControlSnapshot` (the SDK's `executeCommand` in `react/commandHandlers.ts` lists them, and an unknown id answers `Unknown command action`; runner `src-tauri/src/mcp/ui_bridge/relay.rs` is the route); the drive steps below are written for the web relay and are not translated here.
 
 **Scheme branch (from the decision point above): both schemes use relay mode — the scheme decides the relay origin and whether auth is needed.** `http://localhost:<web-port>` targets register against the local web relay with no token (local `UI_BRIDGE_REQUIRE_AUTH` gate is off); `https://` prod/staging targets register against the same-origin prod relay and REQUIRE `--auth-token` (the prod relay is Bearer-gated). <!-- runner-localhost-ok: the local web dev server's placeholder port, not a runner's or the supervisor's; that server's bind is unmeasured -->
 
@@ -1338,7 +1412,12 @@ if [ -z "$INJECT_TAB_ID" ]; then
   kill -TERM "$INJECT_PID" 2>/dev/null || true
   exit 1
 fi
-echo "Injected tab registered: tabId=$INJECT_TAB_ID — drive it via $RELAY_BASE/control/* (pin ?tabId=$INJECT_TAB_ID)"
+# A web relay lives under /api/ui-bridge; a runner relay (127.0.0.1:<port>/ui-bridge) serves
+# /control/* from its own webview, so only relay/dispatch reaches the injected tab there.
+case "$RELAY_BASE" in
+  */api/ui-bridge) echo "Injected tab registered: tabId=$INJECT_TAB_ID — drive it via $RELAY_BASE/control/* (pin ?tabId=$INJECT_TAB_ID)" ;;
+  *) echo "Injected tab registered: tabId=$INJECT_TAB_ID — $RELAY_BASE is a runner relay: drive it ONLY via POST $RELAY_BASE/relay/dispatch with tabId=$INJECT_TAB_ID (its /control/* act on the runner's own webview)" ;;
+esac
 ```
 
 Drive surface for the rest of the run (injected mode): every `snapshot` / `discover` / `element/<id>/action` / `page/navigate` / `page/evaluate` call goes to `$RELAY_BASE/control/*` (the web relay — NOT the temp runner), with `"${CURL_AUTH[@]}"` on every call when the gate is on. **Always pin `?tabId=$INJECT_TAB_ID`** — the prod relay is shared, so other tabs (the operator's own browser, a hidden primary tab) may be registered. Pinning caveat (ui-bridge plan item 1, fix in flight): a pinned read whose relay leg fails can today silently fall back to ANOTHER tab's cached elements under `success:true` — sanity-check responses against a tab-unique element (e.g. the login form) before trusting them.
