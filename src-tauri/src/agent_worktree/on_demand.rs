@@ -4873,10 +4873,11 @@ mod tests {
     /// the `(device_id, coord_base)` the survey resolves, the answer's coord
     /// half comes from that snapshot and NO reclaim pull reaches coord. The
     /// coord here fails every request, so a live pull would read unreachable.
-    // `current_thread` is load-bearing, not a default: the store's read
-    // counter (`reclaim::last_good_pull_reads_on_this_thread`) is
-    // thread-local, so it only sees the survey's read when the survey runs on
-    // this test's thread. A multi-thread runtime could run it elsewhere.
+    // The `current_thread` flavor is spelled out explicitly because the
+    // store's read counter (`reclaim::last_good_pull_reads_on_this_thread`)
+    // is thread-local and requires it: the counter sees the survey's read
+    // only when the survey runs on this test's thread. Under `multi_thread`
+    // the survey could run on a worker and the counter would be blind.
     #[tokio::test(flavor = "current_thread")]
     async fn snapshot_first_survey_serves_the_seeded_pull_and_makes_no_live_pull() {
         let amb = crate::test_env::isolated_ambient();
@@ -4938,10 +4939,11 @@ mod tests {
     /// failing coord must make a live pull and read unreachable. Removing the
     /// short-circuit in `survey` turns the read-count assertion red; removing
     /// `choose_pull`'s early return as well turns the answer assertions red.
-    // `current_thread` is load-bearing, not a default: the store's read
-    // counter (`reclaim::last_good_pull_reads_on_this_thread`) is
-    // thread-local, so it only sees the survey's read when the survey runs on
-    // this test's thread. A multi-thread runtime could run it elsewhere.
+    // The `current_thread` flavor is spelled out explicitly because the
+    // store's read counter (`reclaim::last_good_pull_reads_on_this_thread`)
+    // is thread-local and requires it: the counter sees the survey's read
+    // only when the survey runs on this test's thread. Under `multi_thread`
+    // the survey could run on a worker and the counter would be blind.
     #[tokio::test(flavor = "current_thread")]
     async fn live_only_survey_never_reads_the_last_good_store() {
         let amb = crate::test_env::isolated_ambient();
