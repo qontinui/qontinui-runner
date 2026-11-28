@@ -3811,6 +3811,14 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
     body
 }
 
+/// The `POST /sessions` body the drain would send for `rec` — the wire body a
+/// test asserts on, so a tenant the payload omits is seen as what the drain
+/// FILLS rather than as an absent key.
+#[cfg(test)]
+pub(crate) fn create_body_for_test(rec: &OutboxRecord) -> JsonValue {
+    rebuild_create_body(rec)
+}
+
 /// Body of the `closed` row's `PATCH /sessions/:id`: `{state:"closed"}` only.
 ///
 /// The state_change shape ([`state_change_body`]) carrying just the terminal
@@ -13067,5 +13075,360 @@ mod drain_tests {
             assert!(r.is_err());
             probe.assert_all_drained().await;
         }
+    }
+}
+
+// Tests for `SessionRegistry::resume_external_decided` against a coord that
+// answers (plan
+// `2026-11-27-terminal-sessions-are-registered-under-the-machine-pin-not-their-workspace-tenant`
+// Design §3): the re-home of a row filed under another tenant, the two
+// decisions that withhold a tenant, and the 404 fallback — each asserted on
+// the WIRE create body, since an intent with no tenant omits the key and
+// `rebuild_create_body` fills a missing one from the machine pin. A module of
+// its own, with its own minimal fake coord, so it can be built — and
+// removed — whole.
+#[cfg(test)]
+mod outbox_tenant_decision_tests {
+    use super::*;
+    use crate::session::local_store::OutboxWriter;
+    use crate::session::{
+        DynTransport, ExternalTransport, Intent, NewSessionTenant, RowTenant, SessionKind,
+        SessionRegistry, SessionTransports,
+    };
+    use axum::{
+        extract::{Path as AxumPath, State as AxumState},
+        http::StatusCode as AxumStatus,
+        response::IntoResponse,
+        routing::patch,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::net::TcpListener;
+
+    /// What the fake coord answers `PATCH /sessions/{id}` (the resume probe)
+    /// with, and how many such PATCHes it received.
+    #[derive(Default)]
+    struct FakeRows {
+        /// The `tenant_id` a 2xx answer names (`None` omits it).
+        tenant: Option<Uuid>,
+        /// Answer 404: the row is gone.
+        not_found: bool,
+        patches: usize,
+    }
+
+    async fn fake_coord() -> (String, Arc<StdMutex<FakeRows>>) {
+        let rows = Arc::new(StdMutex::new(FakeRows::default()));
+        let app = Router::new()
+            .route(
+                "/sessions/{id}",
+                patch(
+                    |AxumState(rows): AxumState<Arc<StdMutex<FakeRows>>>,
+                     AxumPath(id): AxumPath<Uuid>| async move {
+                        let mut g = rows.lock().unwrap();
+                        g.patches += 1;
+                        if g.not_found {
+                            return (AxumStatus::NOT_FOUND, Json(json!({"error": "not_found"})))
+                                .into_response();
+                        }
+                        let mut answer = json!({ "id": id });
+                        if let Some(t) = g.tenant {
+                            answer["tenant_id"] = json!(t.to_string());
+                        }
+                        (AxumStatus::OK, Json(answer)).into_response()
+                    },
+                ),
+            )
+            .with_state(rows.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), rows)
+    }
+
+    fn registry_over(base: String, outbox: Arc<OutboxWriter>) -> Arc<SessionRegistry> {
+        let coord = CoordSync::new_for_test(
+            outbox,
+            base,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+        );
+        let transports = SessionTransports {
+            pty: Arc::new(ExternalTransport) as DynTransport,
+            claude_cli: Arc::new(ExternalTransport) as DynTransport,
+            workflow: Arc::new(ExternalTransport) as DynTransport,
+        };
+        let registry = SessionRegistry::new(Uuid::new_v4(), transports, coord.clone());
+        coord.attach_registry(&registry);
+        registry
+    }
+
+    fn outbox_in(dir: &std::path::Path) -> Arc<OutboxWriter> {
+        Arc::new(OutboxWriter::open(dir.join("outbox.jsonl")).unwrap())
+    }
+
+    fn shell_intent() -> Intent {
+        Intent {
+            kind: SessionKind::TerminalShell,
+            purpose: "tenant decision test".into(),
+            repo: Some("qontinui-runner".into()),
+            branch: None,
+            work_unit_slug: None,
+            plan_slug: None,
+            correlation_topic: None,
+            page_id: None,
+            declared_paths: vec![],
+            share_output: false,
+            redact_secrets: None,
+            tenant_id: None,
+        }
+    }
+
+    fn started_of(outbox: &OutboxWriter, session: Uuid) -> OutboxRecord {
+        outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session_id == session && r.event_kind == SessionEventKind::Started.as_str())
+            .expect("a started row")
+    }
+
+    /// A persisted row coord says was created under A, resumed by a pane
+    /// whose workspace decided B, is RE-HOMED — a fresh row under B replaces
+    /// it (its id is what the pane store persists next) instead of the session
+    /// staying in A across every restart. A row already in B resumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_created_under_another_tenant_is_rehomed_to_the_decided_one() {
+        let _amb = crate::test_env::isolated_ambient();
+        let created_under = Uuid::new_v4();
+        let decided = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        rows.lock().unwrap().tenant = Some(created_under);
+        let registry = registry_over(base, outbox.clone());
+
+        let persisted = Uuid::new_v4();
+        let rehomed = registry
+            .resume_external_decided(
+                persisted,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Stated(decided)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(rehomed, persisted, "a foreign-tenant row is not resumed");
+        assert!(registry.describe_by_id(persisted).is_err());
+        assert_eq!(
+            registry.tenant_scope_of(rehomed),
+            crate::auth::TenantScope::Owned(decided)
+        );
+        assert_eq!(registry.row_tenant_of(rehomed), Some(RowTenant::Authored));
+        assert!(
+            outbox
+                .pending()
+                .unwrap()
+                .iter()
+                .all(|r| r.session_id != persisted),
+            "nothing is queued for the old row: it stops heartbeating"
+        );
+        assert_eq!(
+            rebuild_create_body(&started_of(&outbox, rehomed))["tenant_id"],
+            json!(decided.to_string()),
+            "coord's create body carries the decided tenant"
+        );
+
+        // Control: a row coord says is ALREADY in the decided tenant resumes.
+        rows.lock().unwrap().tenant = Some(decided);
+        let same = Uuid::new_v4();
+        let resumed = registry
+            .resume_external_decided(
+                same,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Stated(decided)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, same);
+        assert_eq!(
+            registry.row_tenant_of(same),
+            Some(RowTenant::Observed(decided))
+        );
+    }
+
+    /// A standing `Refused` never PROBES the persisted row — the probe is a
+    /// re-activating PATCH, and the row was filed under a tenant this session
+    /// was not decided to be — and registers a fresh row whose create body
+    /// names NO tenant: never the machine pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_tenant_never_probes_the_old_row_and_its_create_names_no_tenant() {
+        let amb = crate::test_env::isolated_ambient();
+        let pin = Uuid::new_v4();
+        amb.write_active_tenant_id(pin);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        let registry = registry_over(base, outbox.clone());
+        let persisted = Uuid::new_v4();
+        let fresh = registry
+            .resume_external_decided(
+                persisted,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Refused),
+            )
+            .await
+            .unwrap();
+        assert_ne!(fresh, persisted);
+        assert_eq!(
+            rows.lock().unwrap().patches,
+            0,
+            "the persisted row must not be probed"
+        );
+        assert!(registry.describe_by_id(persisted).is_err());
+        assert_eq!(
+            registry.tenant_scope_of(fresh),
+            crate::auth::TenantScope::Unresolved,
+            "no tenant, never the pin"
+        );
+        let pending = outbox.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_kind, SessionEventKind::Started.as_str());
+        let body = rebuild_create_body(&pending[0]);
+        assert_eq!(
+            body["tenant_id"],
+            JsonValue::Null,
+            "a refused session's create names no tenant"
+        );
+        assert_ne!(
+            body["tenant_id"],
+            json!(pin.to_string()),
+            "never the machine pin"
+        );
+    }
+
+    /// A transient `Undetermined` resumes the persisted row OPTIMISTICALLY,
+    /// without the probe — the arm an unreachable coord takes — so a cold read
+    /// at boot never turns a restored pane into a duplicate row: the persisted
+    /// id is kept, a `state_change` (not a `started`) is queued, nothing is
+    /// sent to coord from here, and no tenant is stamped (never the pin).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undetermined_tenant_resumes_the_persisted_row_without_the_probe() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(Uuid::new_v4());
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        let registry = registry_over(base, outbox.clone());
+        let persisted = Uuid::new_v4();
+        let resumed = registry
+            .resume_external_decided(
+                persisted,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Undetermined),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, persisted, "the persisted id is kept");
+        assert_eq!(
+            rows.lock().unwrap().patches,
+            0,
+            "the persisted row must not be probed"
+        );
+        assert_eq!(
+            registry.tenant_scope_of(persisted),
+            crate::auth::TenantScope::Unresolved,
+            "no tenant, never the pin"
+        );
+        assert_eq!(
+            registry.row_tenant_of(persisted),
+            Some(RowTenant::Unobserved)
+        );
+        let pending = outbox.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].event_kind,
+            SessionEventKind::StateChange.as_str()
+        );
+        assert_eq!(pending[0].session_id, persisted);
+    }
+
+    /// A decided `Unstated` (the machine states no tenant) is today's answer,
+    /// not a withholding one: it carries no explicit null, so the create body
+    /// is filled from the machine pin at drain time, as before. Pinned on
+    /// purpose.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unstated_decision_keeps_the_pin_fill_on_the_wire() {
+        let amb = crate::test_env::isolated_ambient();
+        let pin = Uuid::new_v4();
+        amb.write_active_tenant_id(pin);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, _rows) = fake_coord().await;
+        let registry = registry_over(base, outbox.clone());
+        let id = registry
+            .register_external_with_lineage_decided(
+                shell_intent(),
+                None,
+                None,
+                Some(NewSessionTenant::Unstated),
+            )
+            .unwrap();
+        let started = started_of(&outbox, id);
+        assert!(
+            started.payload.get("tenant_id").is_none(),
+            "no explicit null for Unstated"
+        );
+        assert_eq!(
+            rebuild_create_body(&started)["tenant_id"],
+            json!(pin.to_string()),
+            "the create body is filled from the machine pin"
+        );
+    }
+
+    /// The 404 fallback's fresh row carries the decision, on the wire too —
+    /// not the pin. Control: an undecided 404 fallback still stamps the pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_404_fallback_carries_the_decided_tenant() {
+        let amb = crate::test_env::isolated_ambient();
+        let pin = Uuid::new_v4();
+        amb.write_active_tenant_id(pin);
+        let decided = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        rows.lock().unwrap().not_found = true;
+        let registry = registry_over(base, outbox.clone());
+        let gone = Uuid::new_v4();
+        let fresh = registry
+            .resume_external_decided(
+                gone,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Stated(decided)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(fresh, gone);
+        assert_eq!(
+            registry.tenant_scope_of(fresh),
+            crate::auth::TenantScope::Owned(decided)
+        );
+        assert_eq!(
+            rebuild_create_body(&started_of(&outbox, fresh))["tenant_id"],
+            json!(decided.to_string())
+        );
+        let undecided = registry
+            .resume_external(Uuid::new_v4(), shell_intent(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.tenant_scope_of(undecided),
+            crate::auth::TenantScope::Owned(pin)
+        );
     }
 }

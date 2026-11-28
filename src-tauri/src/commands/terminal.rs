@@ -150,8 +150,10 @@ pub async fn terminal_create(
     // windows don't collide on one coord session.
     window_label: Option<String>,
     // Phase 8b / F2 — the tenant the operator picked for THIS spawn. `None`
-    // (every legacy caller) keeps the prior behavior exactly: the registry
-    // stamps the device default (`machine.json::active_tenant_id`). A
+    // (every legacy caller): nobody chose one, so the post-create wiring
+    // decides the pane's coord-row tenant from its working dir
+    // (`coord_wiring::decide_terminal_tenant`), and the registry stamps the
+    // machine pin only when nothing was decided. A
     // malformed uuid is rejected rather than silently falling back, so a
     // typo'd `/spawn-ai --tenant` can never bind the session to the wrong
     // tenant.
@@ -2819,6 +2821,14 @@ pub(crate) fn create_terminal_session_backend(
     // `create` call consumes `app_handle`. `AppHandle` is a cheap Arc clone.
     let app_state = capture_hint.as_ref().map(|_| app_handle.clone());
     let app_handle_for_spawn_name = app_handle.clone();
+    // The coord row's tenant, decided from `working_dir` as every create door
+    // decides it, and BEFORE the spawn: once the PTY runs, its output is a
+    // broadcast with no replay, so a wait between the spawn and the bind would
+    // drop what it printed from the coord output pipe. This fn is synchronous
+    // (under tokio), so the decision goes through the blocking bridge: its
+    // credential-store probe runs directly, outside the budget, and only the
+    // workspace read is bounded by the async doors' budget.
+    let tenant = coord_wiring::decide_terminal_tenant_blocking(None, Some(working_dir.as_str()));
     let info = terminal_manager.create(
         Some(title.clone()),
         Some(working_dir.clone()),
@@ -2918,8 +2928,11 @@ pub(crate) fn create_terminal_session_backend(
         declared_paths: vec![std::path::PathBuf::from(&working_dir)],
         share_output,
         redact_secrets,
-        // Gate-continuation terminal — device-default binding; the registry
-        // stamps machine.json's default-for-new-sessions.
+        // No caller-chosen tenant: a gate continuation is coord-spawned. The
+        // row's tenant was DECIDED from `working_dir` above, before the spawn
+        // (`coord_wiring::decide_terminal_tenant_blocking`), as every other
+        // create door decides it; the registry falls back to the machine pin
+        // only when nothing was decided.
         tenant_id: None,
     };
 
@@ -2928,10 +2941,11 @@ pub(crate) fn create_terminal_session_backend(
         registration_lineage_args(capture_hint.as_ref());
 
     let mut coord_session_id: Option<uuid::Uuid> = None;
-    match session_registry.register_external_with_lineage(
+    match session_registry.register_external_with_lineage_decided(
         intent,
         parent_session_id,
         claude_code_session_id_override,
+        tenant.decided,
     ) {
         Ok(coord_id) => {
             coord_session_id = Some(coord_id);
@@ -2948,7 +2962,23 @@ pub(crate) fn create_terminal_session_backend(
             info!(
                 terminal_id = %info.id,
                 coord_session = %coord_id,
-                "create_terminal_session_backend: coord session ready"
+                tenant = ?session_registry.tenant_scope_of(coord_id),
+                tenant_decision = ?tenant.decided,
+                tenant_tier = tenant.tier,
+                repo_settled = ?tenant.repo_settled,
+                "{}",
+                if matches!(
+                    tenant.decided,
+                    Some(
+                        crate::session::NewSessionTenant::Refused
+                            | crate::session::NewSessionTenant::Undetermined
+                    )
+                ) {
+                    "create_terminal_session_backend: coord row withheld — no tenant decided; \
+                     coord will refuse the create"
+                } else {
+                    "create_terminal_session_backend: coord session ready"
+                }
             );
         }
         Err(e) => {
