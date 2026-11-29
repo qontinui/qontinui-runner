@@ -53,7 +53,16 @@ let mounted: boolean;
 let eventReply: unknown;
 let inEvent: boolean;
 /** Which phase issued each `get_web_integration_status` read. */
-let readLog: ("mount" | "event" | "click")[];
+let readLog: ("mount" | "event" | "click" | "settle")[];
+/** Sign-ins that have settled and whose post-settle re-read has not been
+ *  issued yet; the next non-mount, non-event read is that re-read. */
+let settlesPending: number;
+/** The last sign-in's target and outcome, for the default settle reply. */
+let lastSignIn: { backendUrl: string; ok: boolean } | null;
+/** The reply to the post-settle re-read; `undefined` answers what the runner
+ *  would now hold: the URL a successful sign-in wrote back (`finalize_signed_in`),
+ *  or the mount status after a failed one. */
+let settleReply: unknown;
 /** The reply to `cognito_sign_in` / `cognito_sign_in_password`; `undefined`
  *  answers success. An Error rejects, a Promise is returned as-is. */
 let signInReply: unknown;
@@ -75,8 +84,49 @@ function routedRead(clickReply: () => unknown): Promise<unknown> {
     readLog.push("event");
     return replyOf(eventReply);
   }
+  if (settlesPending > 0) {
+    settlesPending -= 1;
+    readLog.push("settle");
+    return replyOf(settleReply !== undefined ? settleReply : defaultSettleReply());
+  }
   readLog.push("click");
   return replyOf(clickReply());
+}
+
+/** A saved remote the build dials — what `finalize_signed_in` leaves behind. */
+function savedRemote(backendUrl: string) {
+  return {
+    backendUrl,
+    settingsFault: null,
+    backendUrlMachineLocal: false,
+    backendUrlRefused: false,
+  };
+}
+
+function defaultSettleReply(): unknown {
+  if (lastSignIn?.ok) return savedRemote(lastSignIn.backendUrl);
+  return mountStatus === undefined ? status : mountStatus;
+}
+
+const SIGNED_IN = { userId: "u", email: null, tenantId: null, deviceId: "d" };
+
+/** Answer `cognito_sign_in` / `cognito_sign_in_password` with `signInReply`
+ *  (default: success), recording the settle so the next read routes to "settle". */
+function answerSignIn(args: unknown): Promise<unknown> {
+  const backendUrl = (args as { backendUrl: string }).backendUrl;
+  const reply = signInReply !== undefined ? replyOf(signInReply) : Promise.resolve(SIGNED_IN);
+  return reply.then(
+    (value) => {
+      lastSignIn = { backendUrl, ok: true };
+      settlesPending += 1;
+      return value;
+    },
+    (err: unknown) => {
+      lastSignIn = { backendUrl, ok: false };
+      settlesPending += 1;
+      throw err;
+    },
+  );
 }
 
 /** A pending sign-in whose browser failed to launch: PendingSignInNotice shows
@@ -98,15 +148,17 @@ beforeEach(() => {
   inEvent = false;
   readLog = [];
   signInReply = undefined;
+  settlesPending = 0;
+  lastSignIn = null;
+  settleReply = undefined;
   listeners.clear();
   invokeMock.mockReset();
-  invokeMock.mockImplementation((cmd: string) => {
+  invokeMock.mockImplementation((cmd: string, args?: unknown) => {
     if (cmd === "get_web_integration_status") {
       return routedRead(() => (statusReplies.length > 0 ? statusReplies.shift() : status));
     }
     if (cmd === "cognito_sign_in" || cmd === "cognito_sign_in_password") {
-      if (signInReply !== undefined) return replyOf(signInReply);
-      return Promise.resolve({ userId: "u", email: null, tenantId: null, deviceId: "d" });
+      return answerSignIn(args);
     }
     if (cmd === "cognito_pending_sign_in") return Promise.resolve(PENDING_NO_BROWSER);
     return Promise.resolve(undefined);
@@ -198,6 +250,11 @@ function calls(cmd: string) {
 /** `get_web_integration_status` reads the click path issued. */
 function clickReads() {
   return readLog.filter((phase) => phase === "click");
+}
+
+/** The post-settle re-reads (one per settled sign-in). */
+function settleReads() {
+  return readLog.filter((phase) => phase === "settle");
 }
 
 /** Fire `web-integration-changed`; the hook's re-read is answered by `reply`. */
@@ -393,13 +450,11 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
       }),
     ];
     // A pending Promise is passed through as the reply.
-    invokeMock.mockImplementation((cmd: string) => {
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
       if (cmd === "get_web_integration_status") {
         return routedRead(() => statusReplies.shift() ?? REMOTE);
       }
-      if (cmd === "cognito_sign_in") {
-        return Promise.resolve({ userId: "u", email: null, tenantId: null, deviceId: "d" });
-      }
+      if (cmd === "cognito_sign_in") return answerSignIn(args);
       return Promise.resolve(null);
     });
     await render();
@@ -422,10 +477,11 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
         resolveRead = r;
       }),
     ];
-    invokeMock.mockImplementation((cmd: string) => {
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
       if (cmd === "get_web_integration_status") {
         return routedRead(() => statusReplies.shift() ?? REMOTE);
       }
+      if (cmd === "cognito_sign_in_password") return answerSignIn(args);
       return Promise.resolve(null);
     });
     await render();
@@ -508,7 +564,7 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-reason")).toBeNull();
   });
 
-  it("while a click's sign-in is in flight, names the target that click decided; after it settles, the live status again", async () => {
+  it("while a click's sign-in is in flight, names the target that click decided; after it settles, the re-read status", async () => {
     // The line first names the saved remote; the click's own read answers
     // machine-local, so the gate signs in to production and, while that
     // sign-in runs, the line names production.
@@ -534,7 +590,11 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
       finishSignIn({ userId: "u", email: null, tenantId: null, deviceId: "d" }),
     );
     await settle();
-    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    // `finalize_signed_in` wrote production back; the settle re-read sees it.
+    expect(settleReads()).toHaveLength(1);
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")).toBeNull();
   });
 
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {
@@ -548,6 +608,8 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-line")).toBeNull();
     expect(q("#signin-target-reason")).toBeNull();
     expect(calls("cognito_sign_in")).toHaveLength(0);
+    // A withheld click ran no sign-in: no settle re-read.
+    expect(settleReads()).toHaveLength(0);
   });
 
   it("after a failed sign-in, a web-integration-changed re-read drives the line again", async () => {
@@ -557,6 +619,7 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     await render();
     await click('[data-testid="cognito-sign-in"]');
     expect(q("#login-error")).not.toBeNull();
+    expect(settleReads()).toHaveLength(1);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
     await fireWebIntegrationChanged(OTHER_REMOTE);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
@@ -564,7 +627,7 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     expect(readLog.filter((phase) => phase === "event")).toHaveLength(1);
   });
 
-  it("an unbounded click then 'Sign in to api.qontinui.io': no line while held or running, then the live status", async () => {
+  it("an unbounded click then 'Sign in to api.qontinui.io': no line while held or running, then the re-read status", async () => {
     let finishSignIn!: (v: unknown) => void;
     signInReply = new Promise((r) => {
       finishSignIn = r;
@@ -587,7 +650,11 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
       backendUrl: "https://api.qontinui.io",
       identityProvider: undefined,
     });
-    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    // The held sign-in settled: one re-read, which sees production written back.
+    expect(settleReads()).toHaveLength(1);
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")).toBeNull();
     await fireWebIntegrationChanged(OTHER_REMOTE);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
   });
@@ -610,7 +677,21 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
       finishSignIn({ userId: "u", email: null, tenantId: null, deviceId: "d" }),
     );
     await settle();
-    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    expect(settleReads()).toHaveLength(1);
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
     expect(q("#signin-target-reason")).toBeNull();
+  });
+
+  it("'Retry and sign in' from the notice re-reads once when its sign-in settles", async () => {
+    statusReplies = [new Error("ipc down"), new Error("ipc down"), MACHINE_LOCAL];
+    mountStatus = REMOTE;
+    await render();
+    await click('[data-testid="cognito-sign-in"]');
+    expect(q("#signin-target-line")).toBeNull();
+    await click("#signin-fallback-retry");
+    expect(clickReads()).toHaveLength(3);
+    expect(settleReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
   });
 });
