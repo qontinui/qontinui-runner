@@ -961,18 +961,33 @@ enum GateMiss {
     /// earlier holder's, unparseable, an unlistable dir, a read that failed or
     /// overran). Counted as `pty_never_idle`.
     RegistryUnknown,
+    /// Registry: the live process's record names a different session than
+    /// the message's target (a `/clear` or `/resume` moved the pane). Pasting
+    /// would hand the message to the wrong session. Counted as
+    /// `pty_never_idle`.
+    RegistrySessionMismatch,
+    /// Registry: the record names no session, so neither the target check nor
+    /// the transcript lookup has a key. Counted as `pty_never_idle`.
+    RegistrySessionUnknown,
+    /// Registry, re-read AFTER the composer check, right before the paste: it
+    /// no longer reads exactly `idle` for the same session (a turn began, or
+    /// the read failed). Counted as `pty_never_idle`.
+    RegistryChangedBeforePaste,
     /// Countdown: a usage-limit "continuing automatically" countdown is armed
     /// (E-LM1's rule over the transcript tail). Counted as `pty_never_idle`.
     CountdownArmed,
     /// Countdown: the session's transcript could not be found or read where
     /// the decision is made. Counted as `pty_never_idle`.
     CountdownUnknown,
-    /// Queued notice: a `queue-operation` `enqueue` newer than the process
-    /// start has no `dequeue` / `remove` after it — Claude Code will submit
-    /// that input itself. Counted as `pty_never_idle`.
+    /// Queued notice: a `queue-operation` `enqueue` at or after the process
+    /// start, with no other queue record since — Claude Code will submit that
+    /// input itself (the lifecycle kernel's rule; see
+    /// `transcript_facts::queued_input_outstanding`). Counted as
+    /// `pty_never_idle`.
     QueuedNotice,
     /// Queued notice: the transcript could not show the whole queue since the
-    /// process start. Counted as `pty_never_idle`.
+    /// process start, or holds a queue operation no fixture measures. Counted
+    /// as `pty_never_idle`.
     QueuedNoticeUnknown,
     /// Activity: the outermost `claude` has a child process that signals work
     /// (`tracking_health::child_signals_work_in`). Counted as `pty_never_idle`.
@@ -994,7 +1009,8 @@ impl GateMiss {
             GateMiss::NoManager => "TerminalManager unavailable",
             GateMiss::Gone => "terminal gone from TerminalManager",
             GateMiss::PlatformUnmeasured => {
-                "the paste arm is not measured on this platform (no passing E-PT1 cell)"
+                "the paste arm is DISABLED on this platform (PASTE_ARM_MEASURED_ON_WINDOWS = false: \
+                 no passing E-PT1 cell); the message waits for a pull"
             }
             GateMiss::DraftInComposer => "funnel: the composer holds an unsubmitted draft",
             GateMiss::DraftUnknown => "funnel: whether the composer holds a draft is unknown",
@@ -1005,6 +1021,13 @@ impl GateMiss {
                 "registry: the claude session record does not read exactly `idle`"
             }
             GateMiss::RegistryUnknown => "registry: the claude session record could not be read",
+            GateMiss::RegistrySessionMismatch => {
+                "registry: the pane's claude is running a different session than the target"
+            }
+            GateMiss::RegistrySessionUnknown => "registry: the claude session record names no session",
+            GateMiss::RegistryChangedBeforePaste => {
+                "registry: re-read before the paste, the record no longer reads `idle` for the target"
+            }
             GateMiss::CountdownArmed => "countdown: a usage-limit auto-continue countdown is armed",
             GateMiss::CountdownUnknown => {
                 "countdown: the transcript could not be read to rule a countdown out"
@@ -1098,8 +1121,11 @@ struct GateInputs {
     draft: DraftRead,
     /// [`claude_live`] over the pane's process probe.
     claude_live: bool,
-    /// The raw registry status of the outermost `claude`.
-    registry_status: Result<String, String>,
+    /// The session the message is addressed to.
+    target_session: String,
+    /// The outermost `claude`'s own registry record, read before the
+    /// transcript.
+    registry: Result<RegistryRecord, String>,
     /// Whether a usage-limit countdown is armed.
     countdown_armed: Result<bool, String>,
     /// Whether queued input is outstanding since the process start.
@@ -1108,6 +1134,9 @@ struct GateInputs {
     work_child: Result<bool, String>,
     /// [`typed_prompt_ready`] on the screen read last.
     composer_ready: bool,
+    /// The same record re-read after the screen check, right before the
+    /// paste.
+    registry_at_paste: Result<RegistryRecord, String>,
 }
 
 /// Platform conjunct.
@@ -1124,14 +1153,50 @@ fn funnel_admits(draft: DraftRead) -> Result<(), GateMiss> {
     }
 }
 
+use crate::terminal::graceful_exit::RegistryRecord;
+
 /// Registry conjunct: exactly `idle` admits. Never through
 /// `claude_activity::classify_from_record`, which folds `waiting` into `Idle`.
-fn registry_admits(status: &Result<String, String>) -> Result<(), GateMiss> {
-    match status.as_deref() {
+fn registry_admits(record: &Result<RegistryRecord, String>) -> Result<(), GateMiss> {
+    match record.as_ref().map(|r| r.status.as_str()) {
         Ok("idle") => Ok(()),
         Ok(_) => Err(GateMiss::RegistryNotIdle),
         Err(_) => Err(GateMiss::RegistryUnknown),
     }
+}
+
+/// Which session's transcript the countdown and queued-notice conjuncts read:
+/// the session the live process's OWN record names, and only when that is the
+/// message's target. A `/clear` or `/resume` moves a live process to another
+/// session while the lifecycle record still names the old one, so the record
+/// is the key; a record naming no session has no key at all. Session ids are
+/// compared case-insensitively (the transcript lookup lowercases them too).
+fn transcript_session(
+    record: &Result<RegistryRecord, String>,
+    target: &str,
+) -> Result<String, GateMiss> {
+    let record = record.as_ref().map_err(|_| GateMiss::RegistryUnknown)?;
+    let session = record
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(GateMiss::RegistrySessionUnknown)?;
+    if !session.eq_ignore_ascii_case(target.trim()) {
+        return Err(GateMiss::RegistrySessionMismatch);
+    }
+    Ok(session.to_string())
+}
+
+/// The re-read before the paste: still exactly `idle`, still the target
+/// session. Any other answer, an unreadable one included, refuses.
+fn registry_still_admits(
+    record: &Result<RegistryRecord, String>,
+    target: &str,
+) -> Result<(), GateMiss> {
+    registry_admits(record)
+        .and_then(|()| transcript_session(record, target).map(|_| ()))
+        .map_err(|_| GateMiss::RegistryChangedBeforePaste)
 }
 
 /// Countdown conjunct.
@@ -1165,21 +1230,23 @@ fn activity_admits(work_child: &Result<bool, String>) -> Result<(), GateMiss> {
 /// checked in the order the gate reads them — the cheap in-memory ones
 /// (platform, funnel) first, then the process probe, then the registry and
 /// transcript reads and the child census, and the composer on the screen
-/// last. The first refusal is the one reported.
+/// last, then the registry once more right before the paste. The first
+/// refusal is the one reported.
 fn admit(inputs: &GateInputs) -> Result<(), GateMiss> {
     platform_admits(inputs.platform_measured)?;
     funnel_admits(inputs.draft)?;
     if !inputs.claude_live {
         return Err(GateMiss::ClaudeNotLive);
     }
-    registry_admits(&inputs.registry_status)?;
+    registry_admits(&inputs.registry)?;
+    transcript_session(&inputs.registry, &inputs.target_session)?;
     countdown_admits(&inputs.countdown_armed)?;
     queued_admits(&inputs.queued_input)?;
     activity_admits(&inputs.work_child)?;
     if !inputs.composer_ready {
         return Err(GateMiss::PromptNotEmpty);
     }
-    Ok(())
+    registry_still_admits(&inputs.registry_at_paste, &inputs.target_session)
 }
 
 /// Does `claude` have a direct child that signals work in `snapshot`
@@ -1236,7 +1303,10 @@ fn transcript_conjuncts(
         Ok(copy) => copy.path,
         Err(why) => return (Err(why.clone()), Err(why)),
     };
-    let countdown = crate::terminal::limit_stop::transcript_countdown_armed(&path);
+    let countdown = crate::terminal::limit_stop::transcript_countdown_armed(
+        &path,
+        chrono::Utc::now().timestamp_millis(),
+    );
     let queued = match process_started_ms {
         Some(since) => crate::session::transcript_facts::queued_input_outstanding_in(&path, since),
         None => Err("the claude process's start time is unknown".to_string()),
@@ -1244,15 +1314,34 @@ fn transcript_conjuncts(
     (countdown, queued)
 }
 
+/// Transcript reads in flight, capped at
+/// [`crate::terminal::graceful_exit::MAX_REGISTRY_READS_IN_FLIGHT`]: a read
+/// that overran its budget is abandoned but cannot be cancelled, so without a
+/// cap a hung filesystem would leak a blocking-pool thread on every 10 s tick.
+static TRANSCRIPT_READS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// [`transcript_conjuncts`] off the async executor, bounded by the registry
-/// read's budget ([`crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT`]).
+/// read's budget ([`crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT`])
+/// and by [`TRANSCRIPT_READS_IN_FLIGHT`]; a full cap reads UNKNOWN.
 async fn read_transcript_conjuncts(
     claude_session_id: &str,
     claude_pid: u32,
     process_started_ms: Option<i64>,
 ) -> (Result<bool, String>, Result<bool, String>) {
+    let Some(slot) =
+        crate::terminal::graceful_exit::InFlightRead::claim(&TRANSCRIPT_READS_IN_FLIGHT)
+    else {
+        let why = format!(
+            "{} earlier transcript reads are still in flight",
+            crate::terminal::graceful_exit::MAX_REGISTRY_READS_IN_FLIGHT
+        );
+        return (Err(why.clone()), Err(why));
+    };
     let session = claude_session_id.to_string();
     let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        // Released when the read ENDS, not when the caller stops waiting.
+        let _slot = slot;
         transcript_conjuncts(&session, claude_pid, process_started_ms)
     });
     let timeout = crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT;
@@ -1270,8 +1359,9 @@ async fn read_transcript_conjuncts(
 /// and [`claude_live`], the outermost `claude`'s raw registry status, the
 /// transcript's countdown and queued notice, its work children over the
 /// probe's own snapshot, and [`typed_prompt_ready`] on a fresh screen read
-/// LAST, so the final check before the paste is the screen as it is now. A
-/// refusal stops the reads there; the full set is then decided by [`admit`].
+/// late, then the registry re-read, so the final checks before the paste see
+/// the pane as it is now. A refusal stops the reads there; the full set is
+/// then decided by [`admit`].
 /// Hands back the live terminal, which the `Terminal` arm injects into.
 async fn paste_gate(
     terminal_manager: Option<&Arc<crate::terminal::TerminalManager>>,
@@ -1303,15 +1393,17 @@ async fn paste_gate(
         return Err(GateMiss::ClaudeNotLive);
     };
 
-    // The file reads.
-    let registry_status = crate::terminal::graceful_exit::registry_status_for(top).await;
-    if let Err(why) = &registry_status {
+    // The file reads. The transcript is keyed on the session the live
+    // process's own record names, and only when that is the target.
+    let registry = crate::terminal::graceful_exit::registry_status_for(top).await;
+    if let Err(why) = &registry {
         debug!("session_message_poller: terminal {terminal_id}: registry unread: {why}");
     }
-    registry_admits(&registry_status)?;
+    registry_admits(&registry)?;
+    let session = transcript_session(&registry, claude_session_id)?;
     let started_ms = (top.started_at > 0).then(|| top.started_at * 1000);
     let (countdown_armed, queued_input) =
-        read_transcript_conjuncts(claude_session_id, top.pid, started_ms).await;
+        read_transcript_conjuncts(&session, top.pid, started_ms).await;
     for why in [&countdown_armed, &queued_input]
         .into_iter()
         .filter_map(|r| r.as_ref().err())
@@ -1323,17 +1415,25 @@ async fn paste_gate(
     let work_child = work_child_of(top.pid, look.snapshot());
     activity_admits(&work_child)?;
 
-    // The screen, last.
+    // The screen, then the registry once more: a turn that began while the
+    // reads above ran shows here (the record turns `busy`) even when the
+    // screen has not repainted yet. The re-read is one small file.
     let composer_ready = typed_prompt_ready(&term.grid_screen()).is_ok();
+    if !composer_ready {
+        return Err(GateMiss::PromptNotEmpty);
+    }
+    let registry_at_paste = crate::terminal::graceful_exit::registry_status_for(top).await;
     admit(&GateInputs {
         platform_measured,
         draft,
         claude_live: true,
-        registry_status,
+        target_session: claude_session_id.to_string(),
+        registry,
         countdown_armed,
         queued_input,
         work_child,
         composer_ready,
+        registry_at_paste,
     })?;
     Ok(term)
 }
@@ -2037,6 +2137,9 @@ fn coarse_reason(miss: GateMiss) -> Option<BlockReason> {
         | GateMiss::DraftUnknown
         | GateMiss::RegistryNotIdle
         | GateMiss::RegistryUnknown
+        | GateMiss::RegistrySessionMismatch
+        | GateMiss::RegistrySessionUnknown
+        | GateMiss::RegistryChangedBeforePaste
         | GateMiss::CountdownArmed
         | GateMiss::CountdownUnknown
         | GateMiss::QueuedNotice
@@ -3898,16 +4001,27 @@ mod tests {
     // ---- the paste gate's conjuncts (lifecycle plan Phase 81) --------------
 
     /// The input every conjunct admits.
+    fn record(status: &str, session: Option<&str>) -> Result<RegistryRecord, String> {
+        Ok(RegistryRecord {
+            status: status.to_string(),
+            session_id: session.map(str::to_string),
+        })
+    }
+
+    const TARGET: &str = "0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
+
     fn all_pass() -> GateInputs {
         GateInputs {
             platform_measured: true,
             draft: DraftRead::NoDraft,
             claude_live: true,
-            registry_status: Ok("idle".to_string()),
+            target_session: TARGET.to_string(),
+            registry: record("idle", Some(TARGET)),
             countdown_armed: Ok(false),
             queued_input: Ok(false),
             work_child: Ok(false),
             composer_ready: true,
+            registry_at_paste: record("idle", Some(TARGET)),
         }
     }
 
@@ -3923,7 +4037,7 @@ mod tests {
     #[test]
     fn each_conjunct_refuses_alone() {
         type Mutate = fn(&mut GateInputs);
-        let cases: [(&str, Mutate, GateMiss); 14] = [
+        let cases: [(&str, Mutate, GateMiss); 19] = [
             (
                 "platform",
                 |i| i.platform_measured = false,
@@ -3946,18 +4060,43 @@ mod tests {
             ),
             (
                 "registry waiting",
-                |i| i.registry_status = Ok("waiting".to_string()),
+                |i| i.registry = record("waiting", Some(TARGET)),
                 GateMiss::RegistryNotIdle,
             ),
             (
                 "registry busy",
-                |i| i.registry_status = Ok("busy".to_string()),
+                |i| i.registry = record("busy", Some(TARGET)),
                 GateMiss::RegistryNotIdle,
             ),
             (
                 "registry unknown",
-                |i| i.registry_status = Err("no record".to_string()),
+                |i| i.registry = Err("no record".to_string()),
                 GateMiss::RegistryUnknown,
+            ),
+            (
+                "registry other session",
+                |i| i.registry = record("idle", Some("11111111-2222-4333-8444-555555555555")),
+                GateMiss::RegistrySessionMismatch,
+            ),
+            (
+                "registry no session",
+                |i| i.registry = record("idle", None),
+                GateMiss::RegistrySessionUnknown,
+            ),
+            (
+                "re-read busy",
+                |i| i.registry_at_paste = record("busy", Some(TARGET)),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "re-read unreadable",
+                |i| i.registry_at_paste = Err("overran".to_string()),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "re-read other session",
+                |i| i.registry_at_paste = record("idle", Some("other")),
+                GateMiss::RegistryChangedBeforePaste,
             ),
             (
                 "countdown armed",
@@ -4008,10 +4147,10 @@ mod tests {
     /// an empty one, and `Idle` in another case are all refused.
     #[test]
     fn the_registry_admits_exactly_idle() {
-        assert_eq!(registry_admits(&Ok("idle".to_string())), Ok(()));
+        assert_eq!(registry_admits(&record("idle", Some(TARGET))), Ok(()));
         for status in ["waiting", "shell", "Idle", "", "idle ", "compacting"] {
             assert_eq!(
-                registry_admits(&Ok(status.to_string())),
+                registry_admits(&record(status, Some(TARGET))),
                 Err(GateMiss::RegistryNotIdle),
                 "{status:?}"
             );
@@ -4031,6 +4170,31 @@ mod tests {
         assert_eq!(admit(&inputs), Err(GateMiss::DraftInComposer));
         inputs.platform_measured = false;
         assert_eq!(admit(&inputs), Err(GateMiss::PlatformUnmeasured));
+    }
+
+    /// The transcript key is the record's own session, and only when it is
+    /// the target: the wiring that decides WHICH transcript the countdown and
+    /// queued-notice conjuncts read.
+    #[test]
+    fn the_transcript_is_keyed_on_the_record_s_session_when_it_is_the_target() {
+        let upper = TARGET.to_ascii_uppercase();
+        assert_eq!(
+            transcript_session(&record("idle", Some(upper.as_str())), TARGET),
+            Ok(upper.clone()),
+            "the record's own spelling is the key"
+        );
+        assert_eq!(
+            transcript_session(&record("idle", Some(TARGET)), "someone-else"),
+            Err(GateMiss::RegistrySessionMismatch)
+        );
+        assert_eq!(
+            transcript_session(&record("idle", Some("  ")), TARGET),
+            Err(GateMiss::RegistrySessionUnknown)
+        );
+        assert_eq!(
+            transcript_session(&Err("x".to_string()), TARGET),
+            Err(GateMiss::RegistryUnknown)
+        );
     }
 
     /// The funnel's three states map onto the gate's.
@@ -4066,6 +4230,9 @@ mod tests {
             GateMiss::DraftUnknown,
             GateMiss::RegistryNotIdle,
             GateMiss::RegistryUnknown,
+            GateMiss::RegistrySessionMismatch,
+            GateMiss::RegistrySessionUnknown,
+            GateMiss::RegistryChangedBeforePaste,
             GateMiss::CountdownArmed,
             GateMiss::CountdownUnknown,
             GateMiss::QueuedNotice,
@@ -4092,6 +4259,9 @@ mod tests {
             GateMiss::ClaudeNotLive,
             GateMiss::RegistryNotIdle,
             GateMiss::RegistryUnknown,
+            GateMiss::RegistrySessionMismatch,
+            GateMiss::RegistrySessionUnknown,
+            GateMiss::RegistryChangedBeforePaste,
             GateMiss::CountdownArmed,
             GateMiss::CountdownUnknown,
             GateMiss::QueuedNotice,

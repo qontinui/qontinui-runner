@@ -3472,6 +3472,7 @@ mod tests {
             status: status.to_string(),
             status_updated_at_ms: None,
             last_message_ms: msg_age_min.map(|m| ACT_NOW - m * 60_000),
+            session_id: None,
         })
     }
 
