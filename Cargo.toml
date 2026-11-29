@@ -23,6 +23,10 @@ members = [
     # slice: classify_child (plan
     # 2026-11-04-runner-finished-close-closes-nothing-on-any-box, Phase 2a).
     "crates/session-lifecycle",
+    # The interim session-lifecycle host CLI `qontinui-lifecycle` (plan
+    # 2026-10-28-one-session-lifecycle-authority, Phase 40): talks to a running
+    # runner over its loopback doors only; depends on the kernel, not on src-tauri.
+    "crates/session-lifecycle-cli",
 ]
 resolver = "2"
 

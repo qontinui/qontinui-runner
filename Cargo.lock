@@ -8324,6 +8324,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "session-lifecycle-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "serde",
+ "serde_json",
+ "session-lifecycle",
+ "toml 1.0.7+spec-1.1.0",
+ "unicode-normalization",
+ "unicode-width",
+ "ureq",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
