@@ -64,11 +64,24 @@ const SAMPLE_MIN_SECS: u64 = 10;
 /// Bound on the `wsl.exe` probe. A wedged or starting-up WSL VM must not stall
 /// the sampler loop — it just costs that tick's `wsl` lane.
 #[cfg(windows)]
-const WSL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const WSL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// HTTP timeout for one sample POST. Short on purpose: a sample that arrives
 /// after the next one was taken is worse than no sample.
-const POST_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const POST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The most this sampler's own work adds to one tick of the loop beyond its
+/// sleep: the `wsl` lane's one probe, its bound grown by the workload census's
+/// in-guest budget (where this host has a `wsl` lane), and the sample POST.
+/// The loop's other work per tick ([`crate::fleet::spawn_budget_republisher`])
+/// is not counted here.
+pub(crate) fn tick_work_bound() -> Duration {
+    #[cfg(windows)]
+    let probe = WSL_PROBE_TIMEOUT + workload_census::GUEST_CENSUS_BUDGET;
+    #[cfg(not(windows))]
+    let probe = Duration::ZERO;
+    probe + POST_TIMEOUT
+}
 
 /// Resolve the sample cadence, applying the [`SAMPLE_MIN_SECS`] floor.
 /// Overridable via `COORD_RESOURCE_SAMPLE_SECS`.
