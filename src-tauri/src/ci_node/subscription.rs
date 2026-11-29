@@ -276,7 +276,9 @@ fn handle_ci_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> {
         CiChannel::OpsTaskRequested => super::ops::handle(inner),
         CiChannel::SettingsRequested => {
             match serde_json::from_value::<super::settings_directive::CiSettingsDirective>(inner) {
-                Ok(directive) => super::settings_directive::apply(directive),
+                Ok(directive) => {
+                    super::settings_directive::apply_live(directive);
+                }
                 Err(e) => warn!("ci_node: settings_requested payload did not parse: {e}"),
             }
         }
