@@ -1287,8 +1287,9 @@ async fn cognito_sign_in_impl(
 ///   4. Binds device→user via the existing web-backend `pair-cli` flow,
 ///      presenting the Cognito access token + `sub`.
 ///   5. Persists the minted coord device JWT + paired-user file.
-///   6. Promotes the runner to Tier 2, stages the backend URL, and kicks the
-///      cloud relay + device-JWT refresher.
+///   6. Promotes the runner to Tier 2, stages the backend URL, emits
+///      `web-integration-changed`, and kicks the cloud relay + device-JWT
+///      refresher.
 ///
 /// Factored out so the two sign-in entry points cannot diverge. The
 /// `runner-tier-changed` window event is dispatched by the FRONTEND on success
@@ -1433,9 +1434,11 @@ async fn finalize_signed_in(
     };
 
     // 6. Promote to Tier 2 + stage backend, then kick the relay/refresher.
+    //    A secondary runner writes NO settings, neither in memory nor on disk:
+    //    it shares the primary's settings.json, which is the primary's to write.
     {
         if crate::instance::shares_primary_settings() {
-            warn!("finalize_signed_in: secondary runner — applying in-memory only, skipping save_settings");
+            warn!("finalize_signed_in: secondary runner — skipping the settings write (shared primary settings.json)");
         } else {
             let base_for_write = base.clone();
             let sub = login.sub.clone();
@@ -1467,6 +1470,13 @@ async fn finalize_signed_in(
             "finalize_signed_in: could not persist coord_url into profiles.json (non-fatal): {e}"
         );
     }
+
+    // 6c. Tell the UI. Every `web-integration-changed` listener re-reads
+    //     (status, tier, `device_jwt_present`, posture, tenants, coord mode),
+    //     so this comes after both the step-6 write and 6b's `coord_url`, and
+    //     on BOTH arms of step 6: a secondary runner wrote no settings, but the
+    //     sign-in still landed its credentials, which those listeners show.
+    crate::commands::web_integration::notify_web_integration_changed();
 
     tokio::spawn(async {
         crate::mcp::backend_relay::commands::kick_cloud_relay().await;
