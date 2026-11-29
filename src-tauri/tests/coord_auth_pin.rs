@@ -208,7 +208,6 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     ("mcp/device_jwt_refresher.rs", "bootstrap", 1),
     ("mcp/device_jwt_refresher.rs", "not-coord", 1),
     ("mcp/device_jwt_refresher.rs", "self-refresh", 2),
-    ("mcp/session_compliance.rs", "device-jwt-required", 1),
     ("mcp/session_message_poller.rs", "device-jwt-required", 2),
     // 3 -> 4 on 2026-09-13: the Phase-2 drift-finding POST in
     // `post_coord_mcp_drift_finding` (plan
@@ -224,7 +223,13 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     // POST arm, one of which executes — spelled as two builder calls rather
     // than `client.request(method, url)` precisely so this scan can still see
     // them.
-    ("mcp_api.rs", "forwarder", 5),
+    //
+    // 5 -> 4 + 1 with the mcp_api split (plan
+    // `2026-10-04-runner-mcp-api-rs-holds-the-http-composition-root-health-and-five-proxies-in-one-file`
+    // Phase 2): the VCS-PR forwarder moved verbatim into `mcp_api/vcs_pr.rs`.
+    // Relocated, not added: the total stays 5.
+    ("mcp_api.rs", "forwarder", 4),
+    ("mcp_api/vcs_pr.rs", "forwarder", 1),
     ("memory/memory_synthesis.rs", "not-coord", 2),
     ("memory/tenant_sync.rs", "not-coord", 1),
     (
@@ -306,6 +311,14 @@ const CFG_TEST_BRACE_WINDOW: usize = 1;
     reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
 )]
 fn cfg_test_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    // A whole-file test module — `extract-rust-test-modules.py` moves an inline
+    // `#[cfg(test)] mod tests { .. }` to `foo/tests.rs` and opens it with
+    // `#![cfg(test)]` precisely so source scans like this one can still tell it
+    // is test code. Its first code line is that inner attribute; the whole file
+    // is then one test range.
+    if is_whole_file_test_module(lines) {
+        return vec![(0, lines.len().saturating_sub(1))];
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -379,6 +392,40 @@ fn code_only(lines: &[&str], lo: usize, hi: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// True iff the file's first non-comment, non-empty line is `#![cfg(test)]` —
+/// the whole file compiles only under test. Comment-stripped, so prose quoting
+/// the attribute never opens it.
+fn is_whole_file_test_module(lines: &[&str]) -> bool {
+    (0..lines.len())
+        .map(|i| code_only(lines, i, i))
+        .find(|code| !code.trim().is_empty())
+        .is_some_and(|code| code.trim() == "#![cfg(test)]")
+}
+
+#[test]
+fn a_whole_file_test_module_is_one_test_range() {
+    let extracted = [
+        "//! Tests for foo.",
+        "",
+        "#![cfg(test)]",
+        "",
+        "fn t() {",
+        "    client.post(url);",
+        "}",
+    ];
+    assert_eq!(cfg_test_ranges(&extracted), vec![(0, extracted.len() - 1)]);
+    // Prose quoting the attribute, or the attribute anywhere but first, is not one.
+    let quoted = [
+        "// #![cfg(test)] is what the codemod writes",
+        "fn prod() {",
+        "    client.post(url);",
+        "}",
+    ];
+    assert!(!is_whole_file_test_module(&quoted));
+    let late = ["fn prod() {}", "#![cfg(test)]"];
+    assert!(!is_whole_file_test_module(&late));
 }
 
 /// The contiguous comment block immediately above the statement containing the

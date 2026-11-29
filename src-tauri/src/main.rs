@@ -54,6 +54,7 @@ mod auth;
 mod auto_commit;
 mod automation_stack; // Can this box drive a GUI? — /health `automationStack` + the shared $DISPLAY resolution
 mod backup;
+mod boot_stage; // How far the boot got toward binding the listener — read by the wedge detector
 mod build_drift;
 // Which RUNG answered for each capability this binary delivers — the spine of
 // the published-vs-development parity check
@@ -137,6 +138,9 @@ mod runner_spawn_sites;
 // path in this binary - including mcp_api.rs's /health reporting - keeps
 // resolving unchanged.
 pub(crate) use qontinui_runner_lib::embedded_pg;
+// The cargo-target marker predicate lives in the lib crate (the test harness
+// needs it there); re-bound here for the orphan-target reaper.
+pub(crate) use qontinui_runner_lib::cargo_target_marker;
 mod error;
 mod error_monitor; // Must be declared before error (error re-exports ErrorSeverity from error_monitor)
 mod event_system;
@@ -223,6 +227,10 @@ mod online_learning;
 mod orchestration_loop;
 mod orchestration_loop_configs;
 mod orchestrator;
+/// Kernel pool, kernel objects and OS process-creation latency, measured on
+/// EVERY instance by one `os-health` thread (plan
+/// `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`).
+mod os_health;
 mod otel;
 mod outbound_trace; // Plan 2026-07-08-ui-bridge-reach-and-verify-gated-flows P5 — redacted outbound-call trace
 mod paths;
@@ -232,6 +240,11 @@ mod pm_detect;
 mod process_capture;
 pub(crate) use qontinui_runner_lib::process_deadline;
 pub(crate) use qontinui_runner_lib::process_helpers;
+/// The durable record of every resource-guard refusal or deferral, posted to
+/// coord with the box's stats (plan
+/// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3). Every
+/// hook site is a `resource_guard` verdict.
+mod pressure_stop;
 /// Projects dashboard — the server-side join over the saved-project
 /// registry (`ProjectSnapshot`). See `commands::saved_projects` for the
 /// registry itself.
@@ -281,6 +294,7 @@ mod semantic_conventions;
 mod served_corpus;
 mod server_mode;
 mod session; // Plan 2026-05-22-coord-native-session-coordination Phase 2 — unified Session primitive
+mod session_placement; // Runner page/terminal/window placement on the session census + debounced early census post (plan 2026-11-16-runner-page-name-reaches-the-coord-session-identity-card, Phase 4)
 mod session_pr_reconciler; // Runner-local per-session PR attribution → project.session_prs (Terminal dropdown)
                            // Hook-free, runner-side WIP-attribution capture (mirrors fleet::tree_publisher).
                            // Reads each hosted session's transcript and POSTs file-edit attribution to
@@ -297,6 +311,10 @@ mod model_gateway;
 // pick up. Must come before any module that panics during static init.
 mod skills;
 mod slash_commands;
+/// The synchronous steps of a session spawn (the PTY create, the session-cwd
+/// provisioning), run on the blocking pool instead of an async worker. Plan
+/// 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2.
+mod spawn_off_worker;
 mod spawn_placement;
 mod spec_api;
 mod spec_experimentation;
@@ -792,8 +810,17 @@ use video_recorder::VideoRecordingService;
 /// for a restart. Fire-and-forget: an emit failure is logged and never affects
 /// the registry writes, which happened before the pass returned.
 fn emit_session_bound(handle: &tauri::AppHandle, actions: &[session::reconcile::ReconcileAction]) {
+    emit_session_bound_payloads(handle, session::reconcile::session_bound_payloads(actions));
+}
+
+/// Emit already-built `session-bound` payloads (the binds' and the config-dir
+/// repairs'). One emitter, so both log a failed emit the same way.
+fn emit_session_bound_payloads(
+    handle: &tauri::AppHandle,
+    payloads: Vec<session::reconcile::SessionBoundPayload>,
+) {
     use tauri::Emitter;
-    for payload in session::reconcile::session_bound_payloads(actions) {
+    for payload in payloads {
         if let Err(e) = handle.emit(session::reconcile::SESSION_BOUND_EVENT, payload.clone()) {
             warn!(
                 terminal = %payload.terminal_id,
@@ -830,6 +857,7 @@ const DEGRADED_PLACEHOLDER_DSN: &str = "postgresql://qontinui@127.0.0.1:1/qontin
     reason = "borrows the process-lived APP_RUNTIME during synchronous boot, predates the disallowed_types gate — migrate to a tokio::runtime::Handle; plan 2026-09-12-residual-work-from-the-april-2026-plan-audit"
 )]
 fn boot_embedded_pg(rt: &tokio::runtime::Runtime) -> Arc<crate::database::pg::PgDb> {
+    boot_stage::stamp(boot_stage::BootStage::EmbeddedPostgresBootstrap);
     // Honours `QONTINUI_EMBEDDED_PG_DIR` (blank ⇒ unset), falling back to the
     // machine-shared default. A temp/test runner sets it and gets a cluster of
     // its own — install dir, data dir, password file and attach probe all hang
@@ -1040,6 +1068,7 @@ fn select_db_arm(
         return boot_embedded_pg(rt);
     };
 
+    boot_stage::stamp(boot_stage::BootStage::ConfiguredPostgresConnect);
     info!(
         "Connecting to the configured PostgreSQL via profile '{}'",
         profile.source
@@ -1113,8 +1142,8 @@ enum ManifestMode {
     Json,
     /// `--capability-manifest-doc` — the GENERATED roster checked in at
     /// `docs/runner-capabilities.md`. A pure function of `CAPABILITY_SPECS`
-    /// and `Rung::ALL`, carrying no runtime value, which is what lets
-    /// `.github/workflows/capability-manifest-fresh.yml` gate it.
+    /// and `Rung::ALL`, carrying no runtime value, which is what lets the test
+    /// `the_checked_in_capability_doc_matches_a_fresh_render` gate it.
     Doc,
 }
 
@@ -1391,7 +1420,7 @@ static APP_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::On
 /// ## Why 16, and why not 2-4
 ///
 /// This is not an auxiliary runtime. `fleet-pub-rt` (1 worker) and `mcp-api-rt`
-/// ([`mcp_api::API_RUNTIME_WORKER_THREADS`] = 4) each serve one subsystem and
+/// (`mcp_api::serve::API_RUNTIME_WORKER_THREADS` = 4) each serve one subsystem and
 /// are sized for it. This one serves every Tauri IPC command and every
 /// `tauri::async_runtime::spawn` in the process — and `serve_on_dedicated_runtime`
 /// exists precisely BECAUSE this runtime has a history of being wedged by a
@@ -1591,7 +1620,7 @@ mod app_runtime_tests {
 /// `process::exit`, and would otherwise pay for a runtime they discard.
 ///
 /// Fail-open in both directions, the same posture
-/// `mcp_api::serve_on_dedicated_runtime` takes for the same reason — a
+/// `mcp_api::serve::serve_on_dedicated_runtime` takes for the same reason — a
 /// degraded runtime is strictly better than no runner:
 /// - a runtime we cannot BUILD leaves Tauri to build its own (today's behaviour);
 /// - a slot that is already TAKEN is caught rather than fatal, and the runtime
@@ -1685,6 +1714,13 @@ fn main() {
     // `2026-11-11-runner-glibc-arena-retention-and-whole-log-tail` Phase 1;
     // `tests/arena_cap_is_mains_first_statement.rs` keeps it first.
     qontinui_runner_lib::malloc_tuning::apply_arena_cap_at_startup();
+
+    // Anchor the process clock (`health_monitor::MONOTONIC_EPOCH`) as early as
+    // possible: every boot-stage offset and the bind latency are measured from
+    // it, and the never-answered grace starts from it. This stamp precedes
+    // `init_logging`, so its log line goes nowhere; the stage is still
+    // recorded (it is the `+0` the later stage lines are offsets from).
+    boot_stage::stamp(boot_stage::BootStage::ProcessStart);
 
     // A SUBJECT runner (`QONTINUI_INSTANCE_ROOT` set) validates its launch env
     // and roots its locations BEFORE anything below reads a path; a no-op for
@@ -1846,6 +1882,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start health monitoring to detect resource exhaustion
     health_monitor::start_health_monitor();
+    boot_stage::stamp(boot_stage::BootStage::HealthMonitorStarted);
+
+    // Kernel objects, kernel pool and OS process-creation latency (plan
+    // `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`
+    // D1): ONE `os-health` std::thread, started here on EVERY instance —
+    // primary, secondary/temp, with or without a coord credential. It is
+    // deliberately NOT behind `fleet::machine_state_publish_allowed` or the
+    // secondary-instance gate (those govern PUBLISHING, which the primary's
+    // resource sampler still alone does), and it never runs on a tokio
+    // runtime: it must keep measuring while every runtime here is starved.
+    os_health::start();
 
     // Initialize Windows Job Object so spawned AI processes are auto-killed
     // if the runner crashes (safety net for the explicit tree kill in shutdown).
@@ -1946,7 +1993,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             .build()
             .expect("Failed to create tokio runtime for PG initialization");
 
+        boot_stage::stamp(boot_stage::BootStage::DatabaseArmSelect);
         let pg = select_db_arm(&rt, &profile);
+        boot_stage::stamp(boot_stage::BootStage::DevAppsAndOnlineLearning);
 
         // Gated on `pg_available_since_boot()` rather than on the arm: before
         // P4 `bootstrap_dev_apps` sat INSIDE the external arm's success branch,
@@ -2039,6 +2088,13 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = plans_dir_migration::persist_env_plans_dir() {
         warn!("plans dir migration failed (non-fatal): {}", e);
     }
+
+    // The login-shell PATH read every hosted-session child's base PATH folds
+    // in (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path).
+    // It runs on its own thread with a hard timeout, so neither this boot nor
+    // any spawn waits for it; until it answers children get the cargo-home
+    // fallback dirs.
+    terminal::child_path::start_login_shell_read();
 
     // fleet heartbeat — see plan §5 and fleet.rs::spawn_heartbeat.
     //
@@ -2335,8 +2391,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // dodge build-lock contention. Those match no worktree pattern,
                 // so the reaper never sees them — they filled D: to 1.3% free
                 // (2026-07-23, ~1.35 TB recovered by hand). This poller reaps
-                // that population: out-of-tree cargo target roots (CACHEDIR.TAG)
-                // that are not building (no held .cargo-lock, deepest artifact
+                // that population: out-of-tree cargo target roots (a
+                // `CACHEDIR.TAG` or `.rustc_info.json` marker —
+                // `cargo_target_marker::has_cargo_marker`) that are not building (no held .cargo-lock, deepest artifact
                 // mtime past the grace) and not reparse points, junction-safe.
                 // DRY-RUN by default (logs "would reap"); armed via
                 // COORD_ORPHAN_TARGET_REAP_ENABLED. Default 900s cadence
@@ -2714,6 +2771,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // plugin — it would prevent them from starting since they share the same binary.
     let is_secondary_instance = instance::is_secondary();
 
+    boot_stage::stamp(boot_stage::BootStage::TauriBuilder);
     let mut builder = tauri::Builder::default();
 
     if !is_secondary_instance {
@@ -2886,6 +2944,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::ai_session::commit_session_progress,
             commands::ai_session::create_ai_session,
             coord_drain_state::coord_drain_state_get,
+            os_health::os_health_get,
             commands::operator_doors::operator_run_prompt,
             commands::operator_doors::operator_run_unified_workflow,
             commands::operator_doors::operator_execute_inline_workflow,
@@ -3807,6 +3866,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         // deleted as each module moves.
         .setup(|app| {
             info!("Tauri application setup starting");
+            boot_stage::stamp(boot_stage::BootStage::TauriSetup);
 
             // Capture the primary's boot instant ONCE, synchronously, before
             // anything can serve a request. It is the reference the PID-reuse
@@ -3869,6 +3929,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // heartbeats from `agent_claims`) can emit Tauri events
             // to the webview without taking an AppHandle parameter.
             tauri_app_handle::set(app.handle().clone());
+            boot_stage::stamp(boot_stage::BootStage::AppHandleSet);
 
             // Plan 2026-05-24-federation-verify-and-gitop.md Phase 4 —
             // initialize the process-wide observable-bridge registry.
@@ -4814,8 +4875,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                     use session::session_lifecycle_store::{
                         boot_restore_hold, boot_restore_phase, carries_boot_restore_hold, classify,
-                        hold_for_withheld_boot_restore, match_live_terminal, PollAction,
-                        WorkerPlane,
+                        match_live_terminal, PollAction, WorkerPlane,
                     };
 
                     // Reference instant for `PaneLook::claude_present`'s
@@ -4892,6 +4952,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                         let open = poll_lifecycle_store.open_records();
                         let live = poll_tm.list();
+
+                        // Remember what this boot has seen come back (and
+                        // each row's finished / closed-by-user reading)
+                        // before `prune` can delete the row a day after it
+                        // closes — the since-restart report reads through
+                        // this memory (plan
+                        // 2026-11-20-since-restart-back-sessions-turn-missing-when-registry-rows-prune).
+                        session::session_ledger::observe_tick(&poll_lifecycle_store, live.iter().cloned());
 
                         // Keep the SHARED always-on identity shim dir alive
                         // while any terminal is running. Materializing it is the
@@ -5300,7 +5368,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             // restore — never closed `no-terminal` meanwhile.
                             let adoption_pending =
                                 terminal::holder_boot_sweep::adoption_pending(&rec.terminal_id);
-                            let action = hold_for_withheld_boot_restore(
+                            // A respawn (account migration, resume door,
+                            // respawn receiver) is proving this session's new
+                            // pane alive or rolling it back: its row may sit
+                            // on a pane whose child already exited, and a
+                            // close here would destroy what the retry or the
+                            // rollback rebinds (plan
+                            // 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn).
+                            let action = session::in_flight::hold_poll_action(
                                 classify(
                                     live_is_alive,
                                     claude_present,
@@ -5312,6 +5387,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     worker_plane,
                                 ),
                                 held || adoption_pending,
+                                &rec.claude_session_id,
                             );
                             if adoption_pending && action == PollAction::Skip {
                                 consecutive_no_match.remove(&rec.claude_session_id);
@@ -5344,6 +5420,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                             .clear_restore_pending(&rec.claude_session_id);
                                     }
                                     poll_lifecycle_store.touch(&rec.claude_session_id);
+                                    // The one liveness writer for the
+                                    // `launch-failed` close rule (D3
+                                    // condition 3): in memory, beside the
+                                    // evidence it negates.
+                                    terminal::launch_failure::registry().note_alive(
+                                        &rec.claude_session_id,
+                                        chrono::Utc::now().timestamp_millis(),
+                                    );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
                                 }
@@ -5381,7 +5465,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     // retire it non-restorably rather than
                                     // reporting a phantom `poll-dead`.
                                     poll_lifecycle_store
-                                        .record_close(&rec.claude_session_id, "never-started");
+                                        .record_close(
+                                            &rec.claude_session_id,
+                                            crate::session::session_lifecycle_store::CLOSE_REASON_NEVER_STARTED,
+                                        );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
                                     tracing::info!(
@@ -5413,7 +5500,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     // a ghost inherited from a prior process).
                                     // `"no-terminal"` is non-restorable.
                                     poll_lifecycle_store
-                                        .record_close(&rec.claude_session_id, "no-terminal");
+                                        .record_close(
+                                            &rec.claude_session_id,
+                                            crate::session::session_lifecycle_store::CLOSE_REASON_NO_TERMINAL,
+                                        );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
                                     tracing::info!(
@@ -5485,6 +5575,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // 2026-10-23-a-hookless-resume-…, Phase 1b). A valid
                         // row pre-empts the rung-2 argv id and re-keys the
                         // pane's coord row; anything else re-keys nothing.
+                        //
+                        // The config-dir repair below decides from the store as
+                        // it stood BEFORE this evidence was read, and writes only
+                        // while a record still matches that read.
+                        let pre_evidence =
+                            session::reconcile::config_dir_repair::PreEvidenceSnapshot::take(
+                                &poll_lifecycle_store,
+                            );
                         let provider_rows =
                             session::reconcile::compute_provider_rows(&live_ptys, &look).await;
                         let actions = if needs_reconcile {
@@ -5527,6 +5625,34 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             &look,
                         );
 
+                        // Config-dir repair (plan 2026-11-16-boot-reconcile-
+                        // reverts-…, D2): write each open record's config_dir
+                        // from its own pane's valid provider row. Outside the
+                        // `needs_reconcile` guard for the title pass's reason —
+                        // a CONFIRMED row is exactly the one the bind pass leaves
+                        // alone. Same `provider_rows` as the re-key. A record
+                        // this tick's bind wrote is past `pre_evidence`, so it is
+                        // settled on the next tick, from fresh evidence. Each
+                        // landed repair stamps its tab. One targeted argv read
+                        // of the anchors (none when nothing is a candidate) lets
+                        // it skip a session another live pane was resumed with.
+                        let anchor_argv =
+                            session::reconcile::config_dir_repair::AnchorArgvIds::read(
+                                &pre_evidence,
+                                &provider_rows,
+                            )
+                            .await;
+                        let repairs = session::reconcile::config_dir_repair::repair_config_dirs(
+                            &poll_lifecycle_store,
+                            &pre_evidence,
+                            &provider_rows,
+                            &anchor_argv,
+                        );
+                        emit_session_bound_payloads(
+                            &poll_app_handle,
+                            session::reconcile::config_dir_repair::repair_bound_payloads(&repairs),
+                        );
+
                         poll_lifecycle_store.prune(
                             chrono::Utc::now().timestamp_millis(),
                             &live_terminal_ids,
@@ -5567,6 +5693,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     // The boot pass reads the provider rows too, so a pane whose
                     // claude was resumed before this runner started is re-keyed
                     // from its own registry file, not its stale argv.
+                    // Read before the provider evidence, for the config-dir
+                    // repair's compare-and-set (see the periodic tick).
+                    let pre_evidence =
+                        session::reconcile::config_dir_repair::PreEvidenceSnapshot::take(
+                            &reconcile_lifecycle_store,
+                        );
                     let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
                     let boot_look =
                         crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;
@@ -5574,7 +5706,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         session::reconcile::compute_provider_rows(&live, &boot_look).await;
                     let actions =
                         session::reconcile::run_at_boot(&reconcile_lifecycle_store, live).await;
+                    // Config-dir repair (D2), from the same provider rows. A
+                    // record the boot bind (or a migration racing it) wrote is
+                    // past `pre_evidence`, so it waits for the periodic tick.
+                    let anchor_argv = session::reconcile::config_dir_repair::AnchorArgvIds::read(
+                        &pre_evidence,
+                        &provider_rows,
+                    )
+                    .await;
+                    let repairs = session::reconcile::config_dir_repair::repair_config_dirs(
+                        &reconcile_lifecycle_store,
+                        &pre_evidence,
+                        &provider_rows,
+                        &anchor_argv,
+                    );
                     emit_session_bound(&reconcile_app_handle, &actions);
+                    emit_session_bound_payloads(
+                        &reconcile_app_handle,
+                        session::reconcile::config_dir_repair::repair_bound_payloads(&repairs),
+                    );
                     session::coord_identity::apply_reconcile_tick_in_app(
                         &reconcile_app_handle,
                         &actions,
@@ -5905,6 +6055,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         is_secondary,
                     };
 
+                    boot_stage::stamp(boot_stage::BootStage::MainWindowBuild);
                     match webview_recovery::build_main_window(app.handle(), &spec) {
                         Ok(win) => {
                             // Phase 1a: subscribe to WebView2 `ProcessFailed` so a
@@ -5991,6 +6142,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             info!("Starting MCP API server on port {}", api_port);
             let mcp_app_handle = app.handle().clone();
             let mcp_instance_manager = app.state::<Arc<instance_manager::InstanceManager>>().inner().clone();
+            boot_stage::stamp(boot_stage::BootStage::ApiServerSpawn);
             tauri::async_runtime::spawn(async move {
                 info!("MCP API server task starting...");
                 match mcp_api::start_server(mcp_app_state, mcp_rag_state, mcp_app_handle, api_port, mcp_instance_manager).await {
@@ -6452,9 +6604,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if let Err(why) = &workspace_root {
                         warn!(
-                            "Dev-mode: no Qontinui workspace root resolves, so the default \
-                             dev services (Docker/backend/frontend/embedding) were NOT \
-                             injected. {why} Dev services are injected at boot, so a \
+                            "Dev-mode: the default dev services \
+                             (Docker/backend/frontend/embedding) were NOT injected: \
+                             {why} Dev services are injected at boot, so a \
                              change takes effect at the next runner start. \
                              `workspace_paths` has already logged which probe was rejected."
                         );
@@ -6994,6 +7146,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             info!("Tauri application setup complete");
+            boot_stage::stamp(boot_stage::BootStage::SetupComplete);
             Ok(())
         })
         .on_window_event(|window, event| {
