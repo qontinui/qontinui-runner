@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { resolveSignInDecision } from "@/lib/savedBackendUrl";
+import { resolveSignInDecision, type SignInDecision } from "@/lib/savedBackendUrl";
 import { useGateSignInFallback, type GateSignInFallbackState } from "@/hooks/useGateSignInFallback";
 import { useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { SignInFallbackNotice } from "@/components/SignInFallbackNotice";
@@ -377,6 +377,9 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
   // after one re-read) starts no sign-in; SignInButton renders the choice.
   const fallback = useGateSignInFallback<null>(signInTo);
   const { withhold: withholdSignIn, clear: clearSignInFallback } = fallback;
+  // The latest click's own decision, which SignInButton's "Signs in to" line
+  // shows in place of the mount-time read once a click has decided.
+  const [clickDecision, setClickDecision] = useState<SignInDecision | null>(null);
 
   const signIn = useCallback(async () => {
     setSigningIn(true);
@@ -385,6 +388,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
     // Same target LoginScreen uses (see savedBackendUrl.ts): the command
     // writes the URL it signed in against back into settings. Never rejects.
     const decision = await resolveSignInDecision("gate");
+    setClickDecision(decision);
     if (!decision.bounded) {
       // No sign-in is in flight: "Opening browser…" and PendingSignInNotice
       // both read `signingIn`.
@@ -488,7 +492,12 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
               Same reason as the signed_out view: "Settings → Account" does not
               exist yet while the wizard owns the viewport. */}
           {isAuthLoadError(loadError ?? "") && (
-            <SignInButton signingIn={signingIn} onSignIn={signIn} fallback={fallback} />
+            <SignInButton
+              signingIn={signingIn}
+              onSignIn={signIn}
+              fallback={fallback}
+              clickDecision={clickDecision}
+            />
           )}
         </div>
         <PendingSignInNotice active={signingIn} noBrowserHint={NO_BROWSER_HINT.setupWizard} />
@@ -512,7 +521,12 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
             </p>
           </div>
         </div>
-        <SignInButton signingIn={signingIn} onSignIn={signIn} fallback={fallback} />
+        <SignInButton
+          signingIn={signingIn}
+          onSignIn={signIn}
+          fallback={fallback}
+          clickDecision={clickDecision}
+        />
         <PendingSignInNotice active={signingIn} noBrowserHint={NO_BROWSER_HINT.setupWizard} />
         {signInError && (
           <p className="text-xs text-red-300 break-words whitespace-pre-wrap">{signInError}</p>
@@ -694,10 +708,13 @@ function SignInButton({
   signingIn,
   onSignIn,
   fallback,
+  clickDecision,
 }: {
   signingIn: boolean;
   onSignIn: () => Promise<void>;
   fallback: GateSignInFallbackState<null>;
+  /** The latest click's decision; wins over the mount-time status once set. */
+  clickDecision: SignInDecision | null;
 }) {
   // Display only: `onSignIn` decides its target afresh, never from this.
   const { decisionStatus } = useSavedBackendStatus();
@@ -722,7 +739,7 @@ function SignInButton({
           </>
         )}
       </button>
-      <SignInTargetLine status={decisionStatus} />
+      <SignInTargetLine status={decisionStatus} decision={clickDecision} />
       {fallback.fallback && (
         <SignInFallbackNotice
           decision={fallback.fallback.decision}

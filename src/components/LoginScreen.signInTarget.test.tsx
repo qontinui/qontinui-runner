@@ -69,6 +69,7 @@ const PENDING_NO_BROWSER = {
 
 beforeEach(() => {
   statusReplies = [];
+  status = undefined;
   mountStatus = undefined;
   mounted = false;
   readsAtMount = 0;
@@ -463,18 +464,42 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-line")).toBeNull();
   });
 
-  it("never changes the URL cognito_sign_in receives: the click decides afresh", async () => {
-    // The line names the saved remote; the click's own read answers machine-local,
-    // so the gate signs in to production — not to the host the line named.
+  it("shows no line when the mount read is settings-faulted", async () => {
+    mountStatus = FAULTED;
+    await render();
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+  });
+
+  it("after a click, names the target the click decided, not the mount read's", async () => {
+    // The line first names the saved remote; the click's own read answers
+    // machine-local, so the gate signs in to production and the line follows.
     mountStatus = REMOTE;
     statusReplies = [MACHINE_LOCAL];
     await render();
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
     await click('[data-testid="cognito-sign-in"]');
     expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")!.textContent).toBe(
+      "The saved backend URL is machine-local, and this first-run sign-in screen does not use machine-local backends.",
+    );
     expect(calls("cognito_sign_in")).toHaveLength(1);
     expect((calls("cognito_sign_in")[0][1] as { backendUrl: string }).backendUrl).toBe(
       "https://api.qontinui.io",
     );
+  });
+
+  it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {
+    mountStatus = REMOTE;
+    statusReplies = [NO_VERDICT];
+    await render();
+    expect(q("#signin-target-line")).not.toBeNull();
+    await click('[data-testid="cognito-sign-in"]');
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-fallback-notice")).not.toBeNull();
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+    expect(calls("cognito_sign_in")).toHaveLength(0);
   });
 });
