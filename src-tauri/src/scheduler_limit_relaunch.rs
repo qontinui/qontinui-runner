@@ -109,16 +109,28 @@ impl NextAttempt {
         }
     }
 
-    fn render(&self) -> String {
+    /// `applied` is the `next_run` override actually STORED (the value
+    /// [`Self::override_for`] produced AND a write that landed); `None` means
+    /// nothing of ours is vouched for in `next_run` — the cron slot stands, or
+    /// the write was lost, failed or never happened. Only a stored time is
+    /// rendered as "next attempt at T", so the row and `next_run` never
+    /// disagree (served `verification-and-evidence`
+    /// `unknown-must-not-render-as-a-default`).
+    fn render(&self, applied: Option<DateTime<Utc>>) -> String {
         let render = crate::ai_provider::limit_hit::render_reset;
-        match (self.soonest_known, self.unknown_for.is_empty()) {
-            (Some(t), true) => format!("next attempt at {}", render(Some(t))),
-            (Some(t), false) => format!(
+        match (applied, self.soonest_known, self.unknown_for.is_empty()) {
+            (Some(t), _, true) => format!("next attempt at {}", render(Some(t))),
+            (Some(t), _, false) => format!(
+                "next attempt at {} (no known reset for: {})",
+                render(Some(t)),
+                labels(&self.unknown_for)
+            ),
+            (None, Some(t), false) => format!(
                 "next attempt UNKNOWN (no known reset for: {}; soonest known reset {})",
                 labels(&self.unknown_for),
                 render(Some(t))
             ),
-            (None, _) => "next attempt UNKNOWN".to_string(),
+            (None, _, _) => "next attempt UNKNOWN".to_string(),
         }
     }
 }
@@ -160,8 +172,10 @@ impl RelaunchDecision {
     }
 
     /// The suffix appended to the limited row's error. `limited_dir` is the
-    /// account the last attempt ran under.
-    pub fn message(&self, limited_dir: &str) -> Option<String> {
+    /// account the last attempt ran under; `applied` is the `next_run`
+    /// override actually stored (`None`: nothing of ours is vouched for in
+    /// `next_run`, so the next attempt renders UNKNOWN).
+    pub fn message(&self, limited_dir: &str, applied: Option<DateTime<Utc>>) -> Option<String> {
         match self {
             Self::Relaunch => None,
             Self::Exhausted {
@@ -187,7 +201,7 @@ impl RelaunchDecision {
                     out.push_str(&format!("; probe failed for: {}", labels(probe_failed)));
                 }
                 out.push_str("; ");
-                out.push_str(&next_attempt.render());
+                out.push_str(&next_attempt.render(applied));
                 Some(out)
             }
             Self::NotSteerable {
@@ -197,7 +211,7 @@ impl RelaunchDecision {
                 "limit hit on {limited_dir}; the account picker cannot steer in {}, so no \
                  relaunch; {}",
                 block.label(),
-                next_attempt.render()
+                next_attempt.render(applied)
             )),
         }
     }
@@ -483,7 +497,8 @@ mod tests {
         let d = decide(&roster, &["/h/.claude-paktis".into()], 1, &resets, now());
         assert_eq!(d.next_run_override(Some(now())), Some(at(14, 20)));
         assert_eq!(
-            d.message("/h/.claude-paktis").unwrap(),
+            d.message("/h/.claude-paktis", d.next_run_override(Some(now())))
+                .unwrap(),
             "all 3 accounts exhausted (tried: .claude-paktis); next attempt at 2026-11-14T20:00:00Z"
         );
     }
@@ -505,11 +520,15 @@ mod tests {
         );
         assert_eq!(d.next_run_override(Some(at(13, 18))), None);
         assert_eq!(d.next_run_override(None), None);
-        assert!(d.message("/a").unwrap().ends_with("; next attempt UNKNOWN"));
+        assert!(d
+            .message("/a", d.next_run_override(Some(at(13, 18))))
+            .unwrap()
+            .ends_with("; next attempt UNKNOWN"));
     }
 
     /// A3: with SOME returns unknown, a known reset is kept only when it is
-    /// earlier than the cron slot.
+    /// earlier than the cron slot — and the row says exactly what was stored:
+    /// "next attempt at T" when the override was stored, UNKNOWN otherwise.
     #[test]
     fn a_partly_known_pool_overrides_only_with_an_earlier_than_cron_reset() {
         let mut a = acct("/a");
@@ -518,12 +537,37 @@ mod tests {
         b.known_exhausted = true;
         let resets = HashMap::from([("/a".to_string(), at(13, 19))]);
         let d = decide(&steering(vec![a, b]), &["/a".into()], 1, &resets, now());
-        assert_eq!(d.next_run_override(Some(at(13, 20))), Some(at(13, 19)));
-        assert_eq!(d.next_run_override(Some(at(13, 18))), None);
+
+        let applied = d.next_run_override(Some(at(13, 20)));
+        assert_eq!(applied, Some(at(13, 19)));
         assert!(d
-            .message("/a")
+            .message("/a", applied)
             .unwrap()
-            .contains("next attempt UNKNOWN (no known reset for: b; soonest known reset"));
+            .ends_with("; next attempt at 2026-11-13T19:00:00Z (no known reset for: b)"));
+
+        let stands = d.next_run_override(Some(at(13, 18)));
+        assert_eq!(stands, None);
+        assert!(d.message("/a", stands).unwrap().ends_with(
+            "; next attempt UNKNOWN (no known reset for: b; soonest known reset 2026-11-13T19:00:00Z)"
+        ));
+    }
+
+    /// An all-known pool whose override was NOT stored (a lost write, a failed
+    /// one, no store) claims no time: the row says UNKNOWN, not "at T".
+    #[test]
+    fn an_unstored_override_renders_unknown_never_a_time() {
+        let mut a = acct("/a");
+        a.cooled_for = Some(Duration::from_secs(3600));
+        let resets = HashMap::from([("/a".to_string(), at(14, 20))]);
+        let d = decide(&steering(vec![a]), &["/a".into()], 1, &resets, now());
+        assert_eq!(d.next_run_override(Some(now())), Some(at(14, 20)));
+        assert!(d
+            .message("/a", Some(at(14, 20)))
+            .unwrap()
+            .ends_with("; next attempt at 2026-11-14T20:00:00Z"));
+        let lost = d.message("/a", None).unwrap();
+        assert!(lost.ends_with("; next attempt UNKNOWN"), "{lost}");
+        assert!(!lost.contains("next attempt at"), "{lost}");
     }
 
     /// A5: a probe ERROR is UNKNOWN — the account stays a relaunch target, and
@@ -550,7 +594,7 @@ mod tests {
             now(),
         );
         assert_eq!(
-            d.message("/a").unwrap(),
+            d.message("/a", None).unwrap(),
             "all 1 accounts exhausted (tried: a); probe failed for: c; next attempt UNKNOWN"
         );
     }
@@ -636,7 +680,7 @@ mod tests {
             let resets = HashMap::from([("/h/.claude".to_string(), at(14, 1))]);
             let d = decide(&roster, &["/h/.claude".into()], 1, &resets, now());
             assert!(matches!(d, RelaunchDecision::NotSteerable { .. }));
-            let msg = d.message("/h/.claude").unwrap();
+            let msg = d.message("/h/.claude", None).unwrap();
             assert!(
                 msg.starts_with(&format!(
                     "limit hit on /h/.claude; the account picker cannot steer in {label}, so no relaunch"
@@ -665,7 +709,7 @@ mod tests {
             other => panic!("expected Exhausted, got {other:?}"),
         }
         let msg = d
-            .message("/a")
+            .message("/a", None)
             .expect("an exhausted decision has a message");
         assert!(msg.starts_with("relaunch bound reached"), "{msg}");
         assert!(!msg.contains("accounts exhausted"), "{msg}");
