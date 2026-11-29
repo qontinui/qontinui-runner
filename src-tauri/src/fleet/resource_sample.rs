@@ -4715,26 +4715,20 @@ MemAvailable:   15335424 kB
     /// The census words ride the WSL lane's ONE probe, and its output is split
     /// off before the procfs parsers read the rest.
     #[test]
-    #[expect(
-        clippy::string_slice,
-        reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-    )]
     fn the_wsl_lane_takes_its_census_on_the_same_fork() {
         const SRC: &str = include_str!("resource_sample.rs");
         let prod = SRC
             .split_once("\n#[cfg(test)]")
             .map(|(a, _)| a)
             .unwrap_or(SRC);
-        let start = prod
-            .find("async fn collect_wsl_lane()")
+        // The first (cfg(windows)) collector, up to the next cfg-gated item —
+        // split, not byte-sliced, so the string_slice ratchet does not grow.
+        let (_, after) = prod
+            .split_once("async fn collect_wsl_lane()")
             .expect("the WSL lane collector must exist");
-        let body = &prod[start..];
-        let end = body[1..]
-            .find("\n#[cfg(")
-            .map(|i| i + 1)
-            .unwrap_or(body.len());
+        let lane = after.split_once("\n#[cfg(").map_or(after, |(lane, _)| lane);
         // Code only: a comment naming a call must not satisfy a pin on it.
-        let body: String = body[..end]
+        let body: String = lane
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
