@@ -452,6 +452,112 @@ pub fn facts_for_session(
     )
 }
 
+// ---------------------------------------------------------------------------
+// The unbalanced enqueue (lifecycle plan Phase 81)
+// ---------------------------------------------------------------------------
+
+/// Is input QUEUED for the session and not yet taken: a `queue-operation`
+/// `enqueue` record newer than `since_ms` (the live `claude` process's start)
+/// with no later `dequeue` / `remove` that balances it? Plan
+/// `2026-10-28-one-session-lifecycle-authority` Phase 81, the paste gate's
+/// "queued notice" conjunct: Claude Code holds such input to submit itself on
+/// the next turn boundary, so a paste on top of it is a second, racing prompt.
+///
+/// Claude Code writes `{"type":"queue-operation","operation":"enqueue"|
+/// "dequeue"|"remove"|"popAll", "timestamp":…}`. The records carry no id, so
+/// the depth is counted: an `enqueue` adds one, a `dequeue` or `remove` takes
+/// one (never below zero — it may balance an enqueue older than `since_ms`),
+/// and a `popAll` empties the queue. Records older than `since_ms` belong to
+/// an earlier process of the session and are not counted.
+///
+/// `Err` is UNKNOWN, and the caller must refuse on it:
+/// - a line of the tail is not a dated record ([`unread_lines`]): a queue
+///   record written there would be invisible;
+/// - a `queue-operation` with an operation this reader does not know, newer
+///   than `since_ms`: it may have queued input;
+/// - the window is not the whole file and does not reach back to `since_ms`:
+///   an older enqueue of this process may sit above it.
+///
+/// Pure.
+pub fn queued_input_outstanding(
+    tail: &str,
+    whole_file: bool,
+    since_ms: i64,
+) -> Result<bool, String> {
+    use serde_json::Value;
+    let unread = unread_lines(tail, whole_file);
+    if unread > 0 {
+        return Err(format!(
+            "{unread} line(s) of the transcript tail are not dated records"
+        ));
+    }
+    let mut floor: Option<i64> = None;
+    let mut depth: usize = 0;
+    for line in tail.lines() {
+        // Only a blank line or a window's partial first line fails to parse
+        // here: `unread_lines` refused every other one.
+        let Ok(e) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(at) = e
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.timestamp_millis())
+        else {
+            continue;
+        };
+        floor = Some(floor.map_or(at, |f| f.min(at)));
+        if e.get("type").and_then(Value::as_str) != Some("queue-operation") || at < since_ms {
+            continue;
+        }
+        match e.get("operation").and_then(Value::as_str) {
+            Some("enqueue") => depth += 1,
+            Some("dequeue" | "remove") => depth = depth.saturating_sub(1),
+            Some("popAll") => depth = 0,
+            other => {
+                return Err(format!(
+                    "a queue-operation record carries an operation this reader does not know \
+                     ({other:?})"
+                ))
+            }
+        }
+    }
+    if !whole_file && floor.is_none_or(|f| f > since_ms) {
+        return Err(
+            "the transcript window does not reach back to the process start, so an older \
+             enqueue may sit above it"
+                .to_string(),
+        );
+    }
+    Ok(depth > 0)
+}
+
+/// [`queued_input_outstanding`] over the transcript at `path`: the last
+/// [`TAIL_WIDE`] bytes, and the last [`TAIL_DEEP`] once when that window does
+/// not reach back to `since_ms`. `Err` (UNKNOWN) when the file cannot be read,
+/// or when neither window can answer.
+pub fn queued_input_outstanding_in(path: &Path, since_ms: i64) -> Result<bool, String> {
+    let mut last = String::new();
+    for window in [TAIL_WIDE, TAIL_DEEP] {
+        let len = std::fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .len();
+        let tail = read_tail_lossy(path, window)
+            .ok_or_else(|| format!("cannot read {}", path.display()))?;
+        // Stat again AFTER the read, as `read_facts` does: a file that grew
+        // past the window between the two calls was not read whole.
+        let len_after = std::fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .len();
+        match queued_input_outstanding(&tail, len.max(len_after) <= window, since_ms) {
+            Ok(outstanding) => return Ok(outstanding),
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,5 +997,99 @@ mod tests {
         let only = find_copies(&[a], sid).unwrap();
         assert_eq!(only.len(), 1);
         assert!(newest_copy(only).unwrap().is_some());
+    }
+
+    // ---- the unbalanced enqueue (Phase 81) ----------------------------------
+
+    fn queue_op(op: &str, sec: i64) -> String {
+        serde_json::json!({"type": "queue-operation", "operation": op, "timestamp": at(sec)})
+            .to_string()
+    }
+
+    /// An enqueue newer than the process start with nothing after it is
+    /// outstanding; its dequeue (or a `remove`) balances it — the mutation
+    /// partner: deleting the one balancing line flips the answer.
+    #[test]
+    fn an_enqueue_after_the_start_is_outstanding_until_dequeued() {
+        let start = t(10);
+        let open = [said(5, "end_turn"), queue_op("enqueue", 20)];
+        assert_eq!(
+            queued_input_outstanding(&open.join("\n"), true, start),
+            Ok(true)
+        );
+        for balance in ["dequeue", "remove", "popAll"] {
+            let closed = [
+                said(5, "end_turn"),
+                queue_op("enqueue", 20),
+                queue_op(balance, 30),
+            ];
+            assert_eq!(
+                queued_input_outstanding(&closed.join("\n"), true, start),
+                Ok(false),
+                "{balance}"
+            );
+        }
+        // Two enqueues, one dequeue: still one outstanding.
+        let two = [
+            queue_op("enqueue", 20),
+            queue_op("enqueue", 21),
+            queue_op("dequeue", 30),
+        ];
+        assert_eq!(
+            queued_input_outstanding(&two.join("\n"), true, start),
+            Ok(true)
+        );
+    }
+
+    /// An enqueue older than the process start was an earlier process's, and
+    /// a dequeue of it never drives the count below zero.
+    #[test]
+    fn an_enqueue_before_the_start_is_not_counted() {
+        let start = t(100);
+        let old = [queue_op("enqueue", 20), said(50, "end_turn")];
+        assert_eq!(
+            queued_input_outstanding(&old.join("\n"), true, start),
+            Ok(false)
+        );
+        let lines = [
+            queue_op("enqueue", 20),
+            queue_op("dequeue", 120),
+            queue_op("enqueue", 130),
+        ];
+        assert_eq!(
+            queued_input_outstanding(&lines.join("\n"), true, start),
+            Ok(true)
+        );
+    }
+
+    /// Every way the reader cannot see the whole queue is UNKNOWN.
+    #[test]
+    fn an_unreadable_queue_is_unknown() {
+        let start = t(10);
+        // An undated queue record.
+        let undated = serde_json::json!({"type": "queue-operation", "operation": "enqueue"});
+        assert!(queued_input_outstanding(&undated.to_string(), true, start).is_err());
+        // An operation this reader does not know.
+        assert!(queued_input_outstanding(&queue_op("splice", 20), true, start).is_err());
+        // A window that does not reach back to the process start.
+        let window = format!("partial\"}}\n{}", queue_op("dequeue", 30));
+        assert!(queued_input_outstanding(&window, false, start).is_err());
+        // The same window reaching back to it answers.
+        let window = format!(
+            "partial\"}}\n{}\n{}",
+            said(5, "end_turn"),
+            queue_op("dequeue", 30)
+        );
+        assert_eq!(queued_input_outstanding(&window, false, start), Ok(false));
+    }
+
+    #[test]
+    fn the_file_reader_answers_and_a_missing_file_is_unknown() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "{}", said(5, "end_turn")).unwrap();
+        writeln!(f, "{}", queue_op("enqueue", 20)).unwrap();
+        f.flush().unwrap();
+        assert_eq!(queued_input_outstanding_in(f.path(), t(10)), Ok(true));
+        assert!(queued_input_outstanding_in(Path::new("/no/such/t.jsonl"), t(10)).is_err());
     }
 }

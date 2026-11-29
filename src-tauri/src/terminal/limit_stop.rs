@@ -91,12 +91,47 @@ pub(crate) fn transcript_limit_stop(path: &Path) -> LimitStopRead {
     read_limit_stop(path).0
 }
 
+/// Is a "continuing automatically" usage-limit countdown ARMED on the session
+/// whose transcript is at `path`? Plan `2026-10-28-one-session-lifecycle-authority`
+/// Phase 81, by E-LM1's rule (Phase 8): the session is parked on a countdown
+/// when its last conversational entry is a usage-limit stop
+/// ([`LimitStopRead::Stopped`]), AND when a `<local-command-stdout>` notice
+/// saying Claude Code "will continue automatically" sits below the last
+/// conversational entry even though that entry is not a main-chain error — a
+/// countdown notice with no main-chain error is a park too (finding
+/// `adae09b3`'s class).
+///
+/// `Err` is UNKNOWN: the transcript could not be read or parsed where the
+/// decision is made. A caller that pastes into the pane must refuse on it.
+/// Same bounded read as [`transcript_limit_stop`].
+pub(crate) fn transcript_countdown_armed(path: &Path) -> Result<bool, String> {
+    let (read, notice, _) = read_limit_state(path);
+    countdown_from(read, notice)
+}
+
+/// [`transcript_countdown_armed`]'s decision over one read. Pure.
+fn countdown_from(read: LimitStopRead, countdown_notice: bool) -> Result<bool, String> {
+    match read {
+        LimitStopRead::Stopped(_) => Ok(true),
+        LimitStopRead::NotStopped => Ok(countdown_notice),
+        LimitStopRead::Unreadable(why) => Err(why),
+    }
+}
+
 fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
+    let (read, _, span) = read_limit_state(path);
+    (read, span)
+}
+
+/// The usage-limit read, whether a countdown notice sat below the deciding
+/// entry, and the span decided on.
+fn read_limit_state(path: &Path) -> (LimitStopRead, bool, ReadSpan) {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
             return (
                 LimitStopRead::Unreadable(format!("cannot open transcript: {e}")),
+                false,
                 ReadSpan::Whole,
             )
         }
@@ -106,6 +141,7 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
         Err(e) => {
             return (
                 LimitStopRead::Unreadable(format!("cannot stat transcript: {e}")),
+                false,
                 ReadSpan::Whole,
             )
         }
@@ -124,14 +160,17 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
                     .position(|&b| b == b'\n')
                     .map_or(bytes.len(), |i| i + 1);
                 match decide(&bytes[start..]) {
-                    Decision::Decided(read) => return (read, ReadSpan::Tail(window)),
+                    Decision::Decided(read, notice) => {
+                        return (read, notice, ReadSpan::Tail(window))
+                    }
                     // No conversational entry in this window: widen it.
-                    Decision::NoConversation => {}
+                    Decision::NoConversation(_) => {}
                 }
             }
             Err(e) => {
                 return (
                     LimitStopRead::Unreadable(format!("cannot read transcript tail: {e}")),
+                    false,
                     ReadSpan::Tail(window),
                 )
             }
@@ -143,6 +182,7 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
         Err(e) => {
             return (
                 LimitStopRead::Unreadable(format!("cannot read transcript: {e}")),
+                false,
                 ReadSpan::Whole,
             )
         }
@@ -150,16 +190,17 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return (
             LimitStopRead::Unreadable("transcript is empty".to_string()),
+            false,
             ReadSpan::Whole,
         );
     }
-    let read = match decide(&bytes) {
-        Decision::Decided(read) => read,
+    let (read, notice) = match decide(&bytes) {
+        Decision::Decided(read, notice) => (read, notice),
         // Every line parsed and none is a conversational entry: the session
         // never exchanged a turn, so it did not stop at a limit.
-        Decision::NoConversation => LimitStopRead::NotStopped,
+        Decision::NoConversation(notice) => (LimitStopRead::NotStopped, notice),
     };
-    (read, ReadSpan::Whole)
+    (read, notice, ReadSpan::Whole)
 }
 
 /// Bytes `offset..end` of `file`. Bounded at the `end` measured once, so a
@@ -174,8 +215,21 @@ fn read_span(file: &mut File, offset: u64, end: u64) -> std::io::Result<Vec<u8>>
 }
 
 enum Decision {
-    Decided(LimitStopRead),
-    NoConversation,
+    /// The read, and whether a countdown notice
+    /// ([`is_countdown_notice`]) sat below the deciding entry.
+    Decided(LimitStopRead, bool),
+    /// No conversational entry; whether a countdown notice was passed over.
+    NoConversation(bool),
+}
+
+/// A local command's output announcing the usage-limit countdown: "Claude
+/// Code will continue automatically at …".
+fn is_countdown_notice(entry: &Value) -> bool {
+    entry
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.to_ascii_lowercase().contains("continue automatically"))
 }
 
 /// Walk `bytes` from the end and decide on the last conversational entry.
@@ -190,14 +244,20 @@ fn decide(bytes: &[u8]) -> Decision {
     // `<command-name>` entry that ran it is passed over too (see
     // [`local_command_part`]).
     let mut in_local_command = false;
+    // Set once a countdown notice has been passed over below the deciding
+    // entry.
+    let mut countdown_notice = false;
     for (from_end, raw) in bytes.split(|&b| b == b'\n').rev().enumerate() {
         let line = match std::str::from_utf8(raw) {
             Ok(l) => l.trim(),
             Err(e) => {
-                return Decision::Decided(LimitStopRead::Unreadable(format!(
-                    "transcript line {} from the end is not UTF-8: {e}",
-                    from_end + 1
-                )))
+                return Decision::Decided(
+                    LimitStopRead::Unreadable(format!(
+                        "transcript line {} from the end is not UTF-8: {e}",
+                        from_end + 1
+                    )),
+                    countdown_notice,
+                )
             }
         };
         if line.is_empty() {
@@ -208,10 +268,13 @@ fn decide(bytes: &[u8]) -> Decision {
             // A line that does not parse may be the entry that decides (a
             // truncated final write, a corrupt record): that is UNKNOWN.
             Err(e) => {
-                return Decision::Decided(LimitStopRead::Unreadable(format!(
-                    "transcript line {} from the end does not parse: {e}",
-                    from_end + 1
-                )))
+                return Decision::Decided(
+                    LimitStopRead::Unreadable(format!(
+                        "transcript line {} from the end does not parse: {e}",
+                        from_end + 1
+                    )),
+                    countdown_notice,
+                )
             }
         };
         if !is_conversational(&entry) {
@@ -220,6 +283,7 @@ fn decide(bytes: &[u8]) -> Decision {
         match local_command_part(&entry) {
             Some(LocalCommandPart::Output) => {
                 in_local_command = true;
+                countdown_notice |= is_countdown_notice(&entry);
                 continue;
             }
             Some(LocalCommandPart::Caveat) => continue,
@@ -229,9 +293,9 @@ fn decide(bytes: &[u8]) -> Decision {
             }
             Some(LocalCommandPart::Invocation) | None => {}
         }
-        return Decision::Decided(classify(&entry));
+        return Decision::Decided(classify(&entry), countdown_notice);
     }
-    Decision::NoConversation
+    Decision::NoConversation(countdown_notice)
 }
 
 /// The pieces of a LOCAL slash command the CLI records as main-thread `user`
@@ -913,5 +977,54 @@ mod tests {
         parks.forget("t1");
         assert!(parks.get("t1").is_none());
         assert!(parks.park("t1", "s1", 9_000, "not-yet-reset"));
+    }
+
+    // ---- the armed countdown (lifecycle plan Phase 81) ---------------------
+
+    fn countdown(body: &str) -> Result<bool, String> {
+        let f = write_transcript(body.as_bytes());
+        transcript_countdown_armed(f.path())
+    }
+
+    /// A stop is armed, parked on its menu or not; the same stop answered by
+    /// a prompt is not (the mutation partner: one more line flips it).
+    #[test]
+    fn a_limit_stop_arms_the_countdown_and_a_later_prompt_disarms_it() {
+        assert_eq!(
+            countdown(&format!("{SEVEN_DAY_STOP}{RATE_LIMIT_OPTIONS_TAIL}")),
+            Ok(true)
+        );
+        assert_eq!(countdown(SEVEN_DAY_STOP), Ok(true));
+        let user = serde_json::json!({
+            "isSidechain": false, "type": "user", "uuid": "u-1",
+            "message": {"role": "user", "content": "continue"}
+        });
+        assert_eq!(
+            countdown(&format!(
+                "{SEVEN_DAY_STOP}{RATE_LIMIT_OPTIONS_TAIL}{user}\n"
+            )),
+            Ok(false)
+        );
+    }
+
+    /// E-LM1: a countdown notice with NO main-chain error above it (the error
+    /// was a subagent's, or never written) is still an armed countdown.
+    /// Mutation partner: the same transcript without the notice is not armed.
+    #[test]
+    fn a_countdown_notice_with_no_main_chain_error_is_armed() {
+        let reply = assistant_text("dddddddd-0000-4000-8000-000000000004", "Working on it.");
+        assert_eq!(
+            countdown(&format!("{reply}\n{RATE_LIMIT_OPTIONS_TAIL}")),
+            Ok(true)
+        );
+        assert_eq!(countdown(&format!("{reply}\n")), Ok(false));
+    }
+
+    /// A transcript that cannot be read is UNKNOWN, never "not armed".
+    #[test]
+    fn an_unreadable_transcript_is_an_unknown_countdown() {
+        assert!(countdown("").is_err());
+        assert!(countdown("{\"type\":\"assistant\",").is_err());
+        assert!(transcript_countdown_armed(Path::new("/no/such/transcript.jsonl")).is_err());
     }
 }
