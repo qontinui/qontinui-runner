@@ -279,6 +279,50 @@ describe("useSavedBackendStatus refresh()", () => {
   });
 });
 
+describe("useSavedBackendStatus refreshing", () => {
+  it("is true while the refresh is pending and false once it settles ok", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    expect(state.refreshing).toBe(false);
+    await refresh();
+    expect(state.refreshing).toBe(true);
+    await settle(1, { ok: OTHER });
+    expect(state.refreshing).toBe(false);
+    expect(state.decisionStatus).toEqual(OTHER);
+  });
+
+  it("is false once the refresh fails", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    await refresh();
+    expect(state.refreshing).toBe(true);
+    await settle(1, { err: "down" });
+    expect(state.refreshing).toBe(false);
+  });
+
+  it("superseded by a later read: the stale refresh settling leaves it, the superseding read settling clears it", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    await refresh(); // read 1
+    await emitChanged(); // read 2 supersedes it
+    expect(state.refreshing).toBe(true);
+    await settle(1, { ok: OTHER }); // dropped by the issue-order guard
+    expect(state.refreshing).toBe(true);
+    await settle(2, { err: "down" }); // the latest-issued read settles, even failing
+    expect(state.refreshing).toBe(false);
+  });
+
+  it("a refresh after unmount is a no-op that sets nothing", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    const live = state;
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => live.refresh());
+    expect(reads).toHaveLength(1);
+  });
+});
+
 describe("useRefreshOnSettle", () => {
   beforeEach(() => settleRefresh.mockReset());
 

@@ -389,11 +389,16 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
   // re-read on `web-integration-changed` and whenever a sign-in settles
   // (`signIn`, or one held and run from the fallback notice):
   // `finalize_signed_in` rewrites the saved URL without emitting that event.
-  const { decisionStatus, refresh: refreshSavedStatus } = useSavedBackendStatus();
+  const {
+    decisionStatus,
+    refresh: refreshSavedStatus,
+    refreshing: savedStatusRefreshing,
+  } = useSavedBackendStatus();
   useRefreshOnSettle(signingIn, fallback.fallback !== null, refreshSavedStatus);
   // The decision of the click whose sign-in is IN FLIGHT, and only while it
   // is (cleared in `signIn`'s `finally`), which SignInButton's "Signs in to"
-  // line shows; after that the re-read status drives the line.
+  // line shows. Then no line until the settle re-read answers
+  // (`savedStatusRefreshing`), and after that the re-read status drives it.
   const [inFlight, setInFlight] = useState<SignInDecision | null>(null);
 
   const signIn = useCallback(async () => {
@@ -517,6 +522,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
               fallback={fallback}
               inFlight={inFlight}
               savedStatus={decisionStatus}
+              savedStatusRefreshing={savedStatusRefreshing}
             />
           )}
         </div>
@@ -547,6 +553,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
           fallback={fallback}
           inFlight={inFlight}
           savedStatus={decisionStatus}
+          savedStatusRefreshing={savedStatusRefreshing}
         />
         <PendingSignInNotice active={signingIn} noBrowserHint={NO_BROWSER_HINT.setupWizard} />
         {signInError && (
@@ -731,6 +738,7 @@ function SignInButton({
   fallback,
   inFlight,
   savedStatus,
+  savedStatusRefreshing,
 }: {
   signingIn: boolean;
   onSignIn: () => Promise<void>;
@@ -740,6 +748,9 @@ function SignInButton({
   /** The picker's saved-backend status (`useSavedBackendStatus`
    *  `decisionStatus`); display only. */
   savedStatus: SavedBackendStatus | null;
+  /** True while the post-settle re-read is pending: `savedStatus` predates
+   *  the sign-in that just settled, so no line. */
+  savedStatusRefreshing: boolean;
 }) {
   return (
     <div className="flex flex-col gap-2 min-w-0">
@@ -765,7 +776,9 @@ function SignInButton({
       <SignInTargetLine
         status={savedStatus}
         inFlight={inFlight}
-        hidden={fallback.fallback !== null || (signingIn && inFlight === null)}
+        hidden={
+          fallback.fallback !== null || (signingIn && inFlight === null) || savedStatusRefreshing
+        }
       />
       {fallback.fallback && (
         <SignInFallbackNotice
