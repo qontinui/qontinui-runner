@@ -31,8 +31,8 @@
 //! ```
 //!
 //! * `depth1_sum_bytes` sums the depth-1 cgroups, which is the tree's total.
-//!   It is `null` when a depth-1 cgroup was not read or the root could not be
-//!   listed in full.
+//!   It is `null` when a depth-1 cgroup was not read, the root could not be
+//!   listed in full, or the sum would overflow a `u64`.
 //! * `rows` holds at most [`SWAP_ROWS_MAX`] cgroups, largest `swap_bytes`
 //!   first (ties by path), under the DEEPEST-ROW rule: a cgroup with a read
 //!   child holding at least [`DOMINANT_CHILD_PCT`] % of its swap is dropped,
@@ -45,16 +45,24 @@
 //!   its swap whose pages are also back in memory, since a page swapped in
 //!   keeps its slot charged until the slot is freed. `null` when the key is
 //!   absent or unreadable.
-//! * `cgroups_unread` counts the cgroups the walk found to `maxdepth` and did
-//!   not read, and is always published, `0` included. A cgroup goes unread
-//!   when its reading is missing or does not parse, when its name is not
-//!   UTF-8 or its path too long to publish ([`MAX_PUBLISHED_NAME_BYTES`]), or
-//!   when the walk's budget is spent; an entry or a directory that could not
-//!   be listed counts as one. A cgroup not read is not walked into, so what is
-//!   below it is not counted: the count is a floor. A row may stand for
-//!   unread cgroups beneath it. `0` is a measured complete walk to `maxdepth`
-//!   (the naming follows `cpu_attribution`'s `ci_children_omitted` and
-//!   `ci_children_unlisted`).
+//! * `cgroups_unread` counts the memory cgroups the walk found to `maxdepth`
+//!   and did not read, and is always published, `0` included. A memory cgroup
+//!   goes unread when its `memory.swap.current` is missing or does not parse,
+//!   when its name is not UTF-8 or its path too long to publish
+//!   ([`MAX_PUBLISHED_NAME_BYTES`]), or when the walk's budget is spent; an
+//!   entry or a directory that could not be listed counts as one, and so does
+//!   a cgroup whose `cgroup.controllers` could not be read. A cgroup not read
+//!   is not walked into, so what is below it is not counted: the count is a
+//!   floor. A row may stand for unread cgroups beneath it. `0` is a measured
+//!   complete walk to `maxdepth` (the naming follows `cpu_attribution`'s
+//!   `ci_children_omitted` and `ci_children_unlisted`).
+//!
+//! A cgroup whose `cgroup.controllers` does not list `memory` is not a memory
+//! cgroup: it has no `memory.swap.current` because its parent does not enable
+//! the controller for it, and its charge is wholly inside its parent's
+//! reading (merytshost's `system.slice/systemd-udevd.service/udev`, under
+//! systemd 257). It is no row and is not counted, as the swap census
+//! (qontinui-claude-config `scripts/swap-tmpfs-census.sh`) classifies it.
 //!
 //! The key is absent when no cgroup yielded a reading: swap accounting is off
 //! (no `memory.swap.current` anywhere), or the root could not be listed. It is
@@ -103,14 +111,34 @@ enum SwapRead {
     /// The cgroup was removed between its listing and the read. Its charge
     /// stays inside its parent's hierarchical reading, and nothing is unread.
     Gone,
-    /// The cgroup is there and the file is missing or does not parse: swap
-    /// accounting is off for it, or the read failed. No reading, never `0`.
+    /// The cgroup is there and is not a memory cgroup: its
+    /// `cgroup.controllers` does not list `memory`. It has no swap of its own
+    /// to read, its charge is in its parent's reading, and nothing is unread.
+    NotMemcg,
+    /// The cgroup is there and the reading could not be taken: a memory
+    /// cgroup whose file is missing or does not parse, or one whose
+    /// `cgroup.controllers` could not be read. No reading, never `0`.
     Unknown,
 }
 
 fn read_swap_current(dir: &Path) -> SwapRead {
     match fs::read_to_string(dir.join("memory.swap.current")) {
         Ok(text) => parse_bytes(&text).map_or(SwapRead::Unknown, SwapRead::Bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => without_swap_file(dir),
+        Err(_) => SwapRead::Unknown,
+    }
+}
+
+/// A cgroup directory with no `memory.swap.current`: not a memory cgroup, a
+/// memory cgroup whose file is missing, or removed since its listing (then it
+/// has no `cgroup.controllers` and no directory either). Classified by its
+/// own `cgroup.controllers`, as the swap census classifies it.
+fn without_swap_file(dir: &Path) -> SwapRead {
+    match fs::read_to_string(dir.join("cgroup.controllers")) {
+        Ok(controllers) if !controllers.split_whitespace().any(|c| c == "memory") => {
+            SwapRead::NotMemcg
+        }
+        Ok(_) => SwapRead::Unknown,
         Err(e) if e.kind() == ErrorKind::NotFound && !dir.is_dir() => SwapRead::Gone,
         Err(_) => SwapRead::Unknown,
     }
@@ -212,7 +240,7 @@ impl Walk {
             // Removed since it was read: nothing under it is left unread.
             Err(e) if e.kind() == ErrorKind::NotFound => return,
             Err(_) => {
-                self.unread(depth);
+                self.mark_unread(depth);
                 return;
             }
         };
@@ -220,7 +248,7 @@ impl Walk {
             match classify(entry) {
                 Entry::Cgroup(name, child) => self.visit(&name, child, parent, depth),
                 Entry::Other => {}
-                Entry::Unknown => self.unread(depth),
+                Entry::Unknown => self.mark_unread(depth),
             }
         }
     }
@@ -230,7 +258,7 @@ impl Walk {
     fn visit(&mut self, name: &str, dir: PathBuf, parent: Option<usize>, depth: usize) {
         if self.budget == 0 {
             self.cut += 1;
-            self.unread(depth);
+            self.mark_unread(depth);
             return;
         }
         let path = match parent {
@@ -238,14 +266,14 @@ impl Walk {
             None => name.to_owned(),
         };
         if published_len(&path) > MAX_PUBLISHED_NAME_BYTES {
-            self.unread(depth);
+            self.mark_unread(depth);
             return;
         }
         self.budget -= 1;
         match read_swap_current(&dir) {
             SwapRead::Bytes(swap) => self.record(parent, dir, path, depth, swap),
-            SwapRead::Gone => {}
-            SwapRead::Unknown => self.unread(depth),
+            SwapRead::Gone | SwapRead::NotMemcg => {}
+            SwapRead::Unknown => self.mark_unread(depth),
         }
     }
 
@@ -271,7 +299,7 @@ impl Walk {
     }
 
     /// A cgroup at `depth`, or a listing of depth-`depth` cgroups, went unread.
-    fn unread(&mut self, depth: usize) {
+    fn mark_unread(&mut self, depth: usize) {
         self.unread += 1;
         if depth == 1 {
             self.depth1_whole = false;
@@ -403,12 +431,12 @@ pub(super) mod fixture {
         );
     }
 
-    /// nawa's tree on 2026-11-28 (the plan's Evidence), in MiB: the Windows
-    /// VM's scope holds all of `ci-winvm.slice`; `ci-runners.slice` holds its
-    /// swap spread over 60 runner units plus charge no unit holds; the user
-    /// manager holds nearly all of `user.slice`. The root has no
-    /// `memory.swap.current`, as on a real host, and every cgroup to depth 3
-    /// has one.
+    /// A tree shaped like nawa's (the plan's Evidence), with illustrative
+    /// numbers in MiB: the Windows VM's scope holds all of `ci-winvm.slice`;
+    /// `ci-runners.slice` holds its swap spread over 60 runner units plus
+    /// charge no unit holds; the user manager holds nearly all of
+    /// `user.slice`. The root has no `memory.swap.current`, as on a real host,
+    /// and every cgroup to depth 3 has one.
     pub(in crate::fleet::slice_telemetry) fn nawa_swap_tree() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
@@ -542,17 +570,30 @@ mod tests {
         }
     }
 
-    /// The three outcomes of one read: a reading, a cgroup removed since its
-    /// listing (no unread cgroup), and a cgroup that is there with no reading.
+    /// The four outcomes of one read: a reading, a cgroup removed since its
+    /// listing, a cgroup that is not a memory cgroup (neither is unread), and
+    /// a cgroup that is there with no reading.
     #[test]
     fn a_read_tells_a_removed_cgroup_from_one_with_no_reading() {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         swap_file(r, "a.slice", 3);
-        fs::create_dir_all(r.join("b.slice")).unwrap();
+        write(r, "b.slice/cgroup.controllers", "cpu memory\n");
+        write(r, "udev/cgroup.controllers", "");
+        fs::create_dir_all(r.join("no-controllers")).unwrap();
         assert_eq!(
             read_swap_current(&r.join("a.slice")),
             SwapRead::Bytes(3 * MIB)
+        );
+        assert_eq!(
+            read_swap_current(&r.join("udev")),
+            SwapRead::NotMemcg,
+            "cgroup.controllers lists no memory: not a memory cgroup"
+        );
+        assert_eq!(
+            read_swap_current(&r.join("no-controllers")),
+            SwapRead::Unknown,
+            "a cgroup.controllers that cannot be read is no answer"
         );
         assert_eq!(
             read_swap_current(&r.join("removed.slice")),
@@ -562,13 +603,13 @@ mod tests {
         assert_eq!(
             read_swap_current(&r.join("b.slice")),
             SwapRead::Unknown,
-            "the directory is there and the file is not"
+            "a memory cgroup with no swap file"
         );
     }
 
-    /// A depth-1 cgroup that is there with no `memory.swap.current`, beside
-    /// cgroups that read, withholds the depth-1 sum and is counted unread,
-    /// never read as 0 or as removed.
+    /// A depth-1 memory cgroup that is there with no `memory.swap.current`,
+    /// beside cgroups that read, withholds the depth-1 sum and is counted
+    /// unread, never read as 0 or as removed.
     #[test]
     fn a_depth1_cgroup_without_the_file_withholds_the_sum() {
         let d = tempfile::tempdir().unwrap();
@@ -576,6 +617,7 @@ mod tests {
         write(r, "cgroup.controllers", "memory\n");
         swap_file(r, "a.slice", 30);
         swap_file(r, "b.slice", 12);
+        write(r, "c.slice/cgroup.controllers", "cpu io memory pids\n");
         write(r, "c.slice/memory.current", "4096\n");
         let a = swap_attribution_from(r, 3, 64).unwrap();
         assert_eq!(a["depth1_sum_bytes"], Value::Null);
@@ -624,25 +666,47 @@ mod tests {
         );
     }
 
-    /// A child with no reading below depth 1 (`systemd-udevd.service/udev` on
-    /// merytshost has no `memory.swap.current`) is counted unread: its
-    /// parent's row then stands for it, and the count says so. The depth-1
-    /// sum is untouched.
-    #[test]
-    fn a_child_with_no_reading_is_counted_and_its_parent_keeps_the_row() {
+    /// `system.slice/systemd-udevd.service` with a child that is not a memory
+    /// cgroup, as merytshost's `udev` is (its `cgroup.controllers` and its
+    /// parent's `cgroup.subtree_control` are empty), next to a sibling.
+    fn udevd_tree(child_controllers: &str) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         write(r, "cgroup.controllers", "memory\n");
         swap_file(r, "system.slice", 100);
         swap_file(r, "system.slice/systemd-udevd.service", 95);
-        write(
-            r,
-            "system.slice/systemd-udevd.service/udev/cgroup.procs",
-            "",
-        );
+        let udev = "system.slice/systemd-udevd.service/udev";
+        write(r, &format!("{udev}/cgroup.controllers"), child_controllers);
         swap_file(r, "system.slice/ssh.service", 5);
-        let a = swap_attribution_from(r, 3, 64).unwrap();
-        assert_eq!(a["cgroups_unread"], json!(1));
+        d
+    }
+
+    /// A child that is not a memory cgroup has no swap of its own: its charge
+    /// is in its parent's reading, so it is no row and not counted, and a walk
+    /// that misses nothing reads 0.
+    #[test]
+    fn a_child_that_is_not_a_memory_cgroup_is_not_counted() {
+        let d = udevd_tree("");
+        let a = swap_attribution_from(d.path(), 3, 64).unwrap();
+        assert_eq!(a["cgroups_unread"], json!(0), "{a}");
+        assert_eq!(a["depth1_sum_bytes"], json!(100 * MIB));
+        assert_eq!(
+            row_paths(&a),
+            vec![
+                "system.slice/systemd-udevd.service",
+                "system.slice/ssh.service"
+            ]
+        );
+    }
+
+    /// A child that IS a memory cgroup with no `memory.swap.current` is
+    /// counted unread: its parent's row then stands for it, and the count
+    /// says so. The depth-1 sum is untouched.
+    #[test]
+    fn a_memory_cgroup_with_no_reading_is_counted_and_its_parent_keeps_the_row() {
+        let d = udevd_tree("cpu memory pids\n");
+        let a = swap_attribution_from(d.path(), 3, 64).unwrap();
+        assert_eq!(a["cgroups_unread"], json!(1), "{a}");
         assert_eq!(a["depth1_sum_bytes"], json!(100 * MIB));
         assert_eq!(
             row_paths(&a),
@@ -652,6 +716,38 @@ mod tests {
             ],
             "udevd keeps its row for its unread child"
         );
+    }
+
+    /// A directory that could not be listed is counted as one unread cgroup,
+    /// and its own row stands for what is below it. A root that could not be
+    /// listed yields no breakdown at all. (Skipped where permissions are not
+    /// enforced, such as a run as root: `unlistable` says so.)
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_could_not_be_listed_is_counted_unread() {
+        use super::super::cpu::tests::unlistable;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(r, "cgroup.controllers", "memory\n");
+        swap_file(r, "a.slice", 10);
+        swap_file(r, "b.slice", 20);
+        swap_file(r, "b.slice/c.service", 19);
+        let Some(guard) = unlistable(&r.join("b.slice")) else {
+            return;
+        };
+        let a = swap_attribution_from(r, 3, 64).unwrap();
+        assert_eq!(a["cgroups_unread"], json!(1), "{a}");
+        assert_eq!(a["depth1_sum_bytes"], json!(30 * MIB));
+        assert_eq!(
+            row_paths(&a),
+            vec!["b.slice", "a.slice"],
+            "b.slice keeps its row: its child was never read"
+        );
+        drop(guard);
+        let Some(_root_guard) = unlistable(r) else {
+            return;
+        };
+        assert_eq!(swap_attribution_from(r, 3, 64), None);
     }
 
     /// The host root has no `memory.swap.current`; a cgroup-namespace root
