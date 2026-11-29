@@ -307,10 +307,12 @@ export function CoordModeProvider({ children }: { children: ReactNode }) {
    *    `AccountSettings` (Cognito sign-in AND sign-out), `WebIntegrationSettings`,
    *    `TierStep` and `GithubRepoPicker`.
    *  - `web-integration-changed` (Tauri event, `WEB_INTEGRATION_CHANGED_EVENT`
-   *    in `commands/web_integration.rs`) fires from the browser loopback
-   *    callback. `AccountSettings` re-fires it as `runner-tier-changed`, but
-   *    only while that panel is mounted — subscribing here directly means the
-   *    refresh happens wherever the operator is standing.
+   *    in `commands/web_integration.rs`) fires from `save_web_integration_settings`
+   *    and from `finalize_signed_in`, behind both sign-in commands, after it
+   *    has written the tier and the coord URL. `AccountSettings` re-fires it as
+   *    `runner-tier-changed`, but only while that panel is mounted —
+   *    subscribing here directly means the refresh happens wherever the
+   *    operator is standing.
    *
    * Sign-OUT is covered by the same listener, so a runner that drops to
    * isolated starts telling the truth immediately too.
