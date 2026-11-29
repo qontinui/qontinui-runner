@@ -356,7 +356,9 @@ pub(crate) struct ProcView<'a> {
     pub(crate) exe: &'a str,
     /// Normalized executable names of the ancestors, nearest first.
     pub(crate) parent_chain: Vec<&'a str>,
-    /// The systemd unit (`*.service` / `*.scope`) the process runs in, Linux only.
+    /// The systemd unit (`*.service` / `*.scope`) the process runs in, Linux
+    /// only: a runner unit's cgroup path, any other unit's name
+    /// ([`unit_placement`]).
     pub(crate) unit: Option<&'a str>,
     /// Whether the GitHub Actions runner this process belongs to — by unit, or
     /// by its nearest `Runner.Listener` ancestor — currently has a
@@ -379,9 +381,48 @@ pub(crate) fn normalize_exe_name(raw: &str) -> String {
     }
 }
 
-/// A GitHub Actions runner's systemd unit: `actions.runner.<scope>.<name>.service`.
+/// Whether `unit` names a GitHub Actions runner's systemd unit,
+/// `actions.runner.<scope>.<name>.service` — by itself, or as the last
+/// segment of the cgroup path a runner unit is identified by
+/// ([`unit_placement`]).
 fn is_actions_runner_unit(unit: &str) -> bool {
-    unit.starts_with("actions.runner.") && unit.ends_with(".service")
+    let name = unit.rsplit('/').next().unwrap_or(unit);
+    name.starts_with("actions.runner.") && name.ends_with(".service")
+}
+
+/// Whether a cgroup path segment is a systemd unit (a service or a scope).
+fn is_unit_segment(seg: &str) -> bool {
+    seg.ends_with(".service") || seg.ends_with(".scope")
+}
+
+/// The GitHub Actions runner unit a cgroup path lies in, as the path to it,
+/// when that unit is a SYSTEM unit: the path's first `.service` / `.scope`
+/// segment, with nothing but `.slice` segments above it. PURE.
+///
+/// Any user can make a unit with a runner's name — `systemd-run --user
+/// --unit=actions.runner.x.service` makes
+/// `/user.slice/user-1000.slice/user@1000.service/app.slice/actions.runner.x.service`
+/// (measured, owned by uid 1000) — but only below a unit of its own: a unit's
+/// subtree is delegated to whatever it runs (a user's `user@<uid>.service`
+/// manager, a container's scope), and only the system manager places a unit
+/// directly in a slice. Every runner this was measured against is such a unit
+/// (`/ci.slice/ci-runners.slice/actions.runner.….service`, 38 of them, owned
+/// by root). Ownership is not the test: a runner unit with `Delegate=yes` and
+/// `User=` is handed to that user, and a rootful container's cgroups belong to
+/// root.
+fn runner_unit_path(path: &str) -> Option<&str> {
+    let mut start = 0;
+    for seg in path.split('/') {
+        let end = start + seg.len();
+        if is_unit_segment(seg) {
+            return path.get(..end).filter(|_| is_actions_runner_unit(seg));
+        }
+        if !(seg.is_empty() || seg.ends_with(".slice")) {
+            return None;
+        }
+        start = end + 1;
+    }
+    None
 }
 
 /// The class an executable name identifies on its own, if any.
@@ -735,11 +776,18 @@ pub(crate) fn census(
         .collect()
 }
 
-/// Where a `/proc/<pid>/cgroup` body places a process: the innermost
-/// `*.service` / `*.scope` segment of the unified (v2) hierarchy, or of the v1
-/// `name=systemd` one, plus — v2 only — that unit's cgroup path (the prefix of
-/// the process's path ending at the unit), where its `cpu.stat` lives. `None`
-/// when neither hierarchy names a unit.
+/// Where a `/proc/<pid>/cgroup` body places a process, from the unified (v2)
+/// hierarchy's path or else the v1 `name=systemd` one: the unit, plus — v2
+/// only — that unit's cgroup path (the prefix of the process's path ending at
+/// the unit), where its `cpu.stat` lives. `None` when no unit places it.
+///
+/// A process anywhere inside a GitHub Actions runner unit is placed in THAT
+/// unit, and the unit is identified by its cgroup path rather than its name
+/// ([`runner_unit_path`]): CI owns everything inside it, and a path is what
+/// no other unit can share. Any other process is placed in the innermost
+/// `*.service` / `*.scope` segment of its path that does not borrow a runner's
+/// name — a runner-named cgroup anywhere but a system unit is someone's own
+/// unit, not a runner, and lends the process nothing.
 pub(crate) fn unit_placement(text: &str) -> Option<(String, Option<String>)> {
     let (path, v2) = match text.lines().find_map(|l| l.strip_prefix("0::")) {
         Some(p) => (p, true),
@@ -749,17 +797,22 @@ pub(crate) fn unit_placement(text: &str) -> Option<(String, Option<String>)> {
             false,
         ),
     };
-    let segs: Vec<&str> = path.trim().split('/').collect();
+    let path = path.trim();
+    if let Some(runner) = runner_unit_path(path) {
+        return Some((runner.to_string(), v2.then(|| runner.to_string())));
+    }
+    let segs: Vec<&str> = path.split('/').collect();
     let idx = segs
         .iter()
-        .rposition(|seg| seg.ends_with(".service") || seg.ends_with(".scope"))?;
+        .rposition(|seg| is_unit_segment(seg) && !is_actions_runner_unit(seg))?;
     let unit = segs.get(idx)?.to_string();
     let unit_path = v2.then(|| segs.get(..=idx).map(|s| s.join("/"))).flatten();
     Some((unit, unit_path))
 }
 
 /// The systemd unit a `/proc/<pid>/cgroup` body places a process in
-/// ([`unit_placement`] without the path).
+/// ([`unit_placement`] without the path): a runner unit's cgroup path, any
+/// other unit's name.
 pub(crate) fn unit_from_cgroup(text: &str) -> Option<String> {
     unit_placement(text).map(|(unit, _)| unit)
 }
@@ -932,8 +985,24 @@ enum RefusalLog {
     Quiet,
     /// Warn that the census refused this tick, and why.
     Warn,
-    /// Say once that the census reads the process table again.
-    Recovered,
+    /// Say once that the census reads the process table again — and, when
+    /// `quiet` is not zero, that a refusal within `quiet` of now is not
+    /// logged ([`recovery_note`]).
+    Recovered { quiet: Duration },
+}
+
+/// What a recovery line adds about the refusals it will not report: those
+/// within `quiet` of it (the rest of the warning's interval) are not logged,
+/// so a recovery is never the log's last word on a census that refuses again
+/// unless it says so. Empty when nothing is withheld.
+fn recovery_note(quiet: Duration) -> String {
+    if quiet.is_zero() {
+        return String::new();
+    }
+    format!(
+        "; a refusal in the next {} min is not logged",
+        quiet.as_secs().div_ceil(60).max(1)
+    )
 }
 
 /// When a census refusal is worth a log line, on the host lane and the WSL
@@ -945,7 +1014,10 @@ enum RefusalLog {
 /// whole read. The interval is kept across whole reads, so refusals that come
 /// and go — a read killed on some ticks of a loaded guest — log at most one
 /// warning and one recovery per interval, as a lasting refusal does. Never
-/// every tick.
+/// every tick. A refusal inside the interval after a recovery is therefore
+/// not logged, and the recovery line says so, naming how long
+/// ([`RefusalLog::Recovered`]): what the log last says is never a recovery
+/// that a later refusal silently contradicts.
 #[derive(Debug, Default)]
 struct RefusalWarning {
     /// When a refusal last warned; never cleared, so the interval outlives a
@@ -969,14 +1041,17 @@ impl RefusalWarning {
         RefusalLog::Warn
     }
 
-    /// A tick read whole: [`RefusalLog::Recovered`] when a refusal warned
-    /// since the last whole read, else [`RefusalLog::Quiet`].
-    fn read_whole(&mut self) -> RefusalLog {
-        if std::mem::take(&mut self.warned_since_whole) {
-            RefusalLog::Recovered
-        } else {
-            RefusalLog::Quiet
+    /// A tick read whole at `now`: [`RefusalLog::Recovered`] when a refusal
+    /// warned since the last whole read — carrying how long from `now` a
+    /// refusal would not warn — else [`RefusalLog::Quiet`].
+    fn read_whole(&mut self, now: std::time::Instant) -> RefusalLog {
+        if !std::mem::take(&mut self.warned_since_whole) {
+            return RefusalLog::Quiet;
         }
+        let quiet = self.last_warned.map_or(Duration::ZERO, |t| {
+            REFUSAL_WARN_EVERY.saturating_sub(now.saturating_duration_since(t))
+        });
+        RefusalLog::Recovered { quiet }
     }
 }
 
@@ -1067,9 +1142,10 @@ struct CpuTimeTick {
     /// [`ProcStat::cpu_ticks`] — jiffies across all CPUs on Linux.
     total_jiffies: u64,
     stats: Vec<ProcStat>,
-    /// pid → systemd unit.
+    /// pid → systemd unit ([`unit_placement`]).
     units: HashMap<u32, String>,
-    /// GitHub Actions runner unit → its cgroup's cumulative `usage_usec`.
+    /// GitHub Actions runner unit (its cgroup path, [`unit_placement`]) → its
+    /// cgroup's cumulative `usage_usec`.
     unit_usage_usec: HashMap<String, u64>,
 }
 
@@ -1350,9 +1426,10 @@ impl HostCensus {
         let started = std::time::Instant::now();
         let tick = match self.read_tick() {
             Ok(tick) => {
-                if self.refusal.read_whole() == RefusalLog::Recovered {
+                if let RefusalLog::Recovered { quiet } = self.refusal.read_whole(started) {
                     tracing::info!(
-                        "fleet::workload_census: host census reads the process table again"
+                        "fleet::workload_census: host census reads the process table again{}",
+                        recovery_note(quiet)
                     );
                 }
                 tick
@@ -1412,7 +1489,9 @@ impl HostCensus {
         let live: HashSet<u32> = stats.iter().map(|s| s.pid).collect();
         self.placements.retain(|pid, _| live.contains(pid));
         let mut units = HashMap::new();
-        let mut runner_unit_paths: HashMap<String, String> = HashMap::new();
+        // A runner unit is its cgroup path (`unit_placement`), so no two
+        // share a key, and none is a user's look-alike.
+        let mut runner_units: HashSet<String> = HashSet::new();
         for s in &stats {
             let cached = self
                 .placements
@@ -1434,16 +1513,16 @@ impl HostCensus {
             };
             if let Some((unit, path)) = placement {
                 if let Some(path) = path.filter(|_| is_actions_runner_unit(&unit)) {
-                    runner_unit_paths.insert(unit.clone(), path);
+                    runner_units.insert(path);
                 }
                 units.insert(s.pid, unit);
             }
         }
         // The unified hierarchy is at the root on a pure-v2 host and under
         // `unified/` on a hybrid one; a v1-only host has no `usage_usec`.
-        let unit_usage_usec = runner_unit_paths
+        let unit_usage_usec = runner_units
             .into_iter()
-            .filter_map(|(unit, path)| {
+            .filter_map(|path| {
                 ["/sys/fs/cgroup", "/sys/fs/cgroup/unified"]
                     .iter()
                     .find_map(|root| {
@@ -1451,7 +1530,7 @@ impl HostCensus {
                             std::fs::read_to_string(format!("{root}{path}/cpu.stat")).ok()?;
                         parse_usage_usec(&body)
                     })
-                    .map(|usage| (unit, usage))
+                    .map(|usage| (path, usage))
             })
             .collect();
 
@@ -1908,17 +1987,17 @@ macro_rules! guest_stat_secs {
     };
 }
 // The process-table read, as one step of the section ([`GUEST_CENSUS_SCRIPT`]
-// says why each part is there). `cat`'s `stat` lines and the step's status
-// go to stdout on fd 3; its stderr alone goes to a filter of shell builtins,
-// which keeps the first line that is not a process's exit and prints it
-// behind the marker once the read has ended (an empty marker when there was
-// none). The live test runs this same text over paths of its own.
+// says why each part is there). `head`'s `stat` files, each behind its
+// header, and the step's status go to stdout on fd 3; its stderr alone goes
+// to a filter of shell builtins, which keeps the first line that is not a
+// process's exit and prints it behind the marker once the read has ended (an
+// empty marker when there was none). The live test runs this same text over paths of its own.
 macro_rules! guest_stat_step {
     () => {
         concat!(
             "{ { LC_ALL=C timeout -s KILL ",
             guest_stat_secs!(),
-            " cat /proc/[0-9]*/stat 2>&1 1>&3; echo ",
+            " head -v -c 4096 /proc/[0-9]*/stat 2>&1 1>&3; echo ",
             guest_rc_marker!(),
             " \\$? 1>&3; } | ( IFS=; set -f; f=; while read -r l; do case \\$l in ",
             "*'No such file or directory'*|*'No such process'*) ;; ",
@@ -2014,41 +2093,72 @@ pub(crate) const GUEST_CENSUS_BUDGET: Duration =
 /// It emits a header — the page size, `USER_HZ`, the aggregate `cpu` line and
 /// the `btime` line of `/proc/stat`, and the `proc` mount's lines of
 /// `/proc/self/mounts` (so a `/proc` that hides processes refuses the census,
-/// [`proc_mount_hidepid`]) — then [`GUEST_PROCS_MARKER`] and every
-/// `/proc/<pid>/stat` (each starts with its own pid, and its only string is
-/// the kernel's `comm`), every
-/// `/proc/<pid>/cgroup` behind a `tail` header naming its pid, and the
-/// `cpu.stat` of every GitHub Actions runner unit cgroup whose directory is up
-/// to eight levels below `/sys/fs/cgroup` (`-maxdepth 9` counts the file), behind
-/// a header naming its path. Never `cmdline` and never `environ`.
+/// [`proc_mount_hidepid`]) — then [`GUEST_PROCS_MARKER`], every
+/// `/proc/<pid>/stat` and every `/proc/<pid>/cgroup`, each behind a header
+/// naming its pid, and the `cpu.stat` of every cgroup named like a GitHub
+/// Actions runner unit whose directory is up to eight levels below
+/// `/sys/fs/cgroup` (`-maxdepth 9` counts the file), behind a header naming
+/// its path. Never `cmdline` and never `environ`.
 ///
-/// The process table is where a process shapes the section's lines. `cat`
-/// runs the `stat` files together, and a `comm` — at most 15 bytes, which any
-/// process sets for itself (`prctl(PR_SET_NAME)`, or a write to its `comm`) —
-/// may hold a newline, so one process's `stat` prints as several lines: short
-/// ones of any shape it likes, and a last one ending in its real fields.
-/// Measured under `dash`: a `comm` of `x\n9 (cargo` printed a line that parsed
-/// as a pid 9 named `cargo`, and one of `\nx /proc proc ` a line that read as
-/// the last `proc` mount, so a `hidepid=invisible` `/proc` passed as hiding
-/// nothing. So nothing structural is read from the process table: the header
-/// ahead of [`GUEST_PROCS_MARKER`] is kernel text no process writes
-/// (`/proc/self/mounts` escapes a space or newline in its fields), every
-/// marker is longer than any `comm` (the shortest is 28 bytes), and every line
-/// of the table must be a whole `stat` line ([`guest_stat_lines`]). A split
-/// one refuses the census — UNKNOWN while that process lives — and never
-/// forges one.
+/// The process table is the one read whose text a process shapes: a `stat`'s
+/// only string is its `comm`, which any process sets for itself
+/// (`prctl(PR_SET_NAME)`, or a write to its `comm`) to up to 15 bytes of its
+/// choosing, newlines included. Run together, as `cat` once ran them, one
+/// process's `stat` printed as several lines of its choosing — measured under
+/// `dash`, a `comm` of `x\n9 (cargo` printed a line that parsed as a pid 9
+/// named `cargo`, and one of `\nx /proc proc ` a line that read as the last
+/// `proc` mount, so a `hidepid=invisible` `/proc` passed as hiding nothing. So
+/// the files are read apart: `head -v` prints each behind a
+/// `==> /proc/<pid>/stat <==` header, and each file's lines are joined back
+/// into its one `stat` ([`guest_stat_files`]), so a `comm` holding a newline
+/// is read whole, as itself. Nothing a process writes is read as structure:
+///
+/// * A file header counts only as that exact, whole line (at least 20
+///   bytes), and every marker is at least 28. The only line a user task's
+///   `comm` makes wholly is a run of it between two of its newlines — at most
+///   13 bytes — so it spells neither; its file's first line starts with the
+///   kernel's pid, and its last ends in the kernel's fields.
+/// * Whatever a name did spell would land inside its own file, ahead of the
+///   fields the kernel writes after the name, so the file it cut short could
+///   not read back as one whole `stat` — that takes 22 fields, at least 45
+///   bytes from the `)` — and the census would refuse. A spelled line can at
+///   worst refuse, never forge.
+/// * A kernel thread's name in `stat` is longer than 15 bytes — a workqueue
+///   worker's carries its workqueue's, `kworker/u196:12-ext4-rsv-conversion`
+///   (35 bytes) on the box this was measured on, up to 63 — but it is the
+///   kernel's: a task renames only itself, and a kernel thread runs no user
+///   code. Even so, 63 bytes cannot hold a cut-short file's 45 bytes of
+///   fields and a 20-byte header both, so the point above holds for it too.
+/// * The section's header ahead of [`GUEST_PROCS_MARKER`] — the page size,
+///   `USER_HZ`, `/proc/stat`'s lines and the mount table, which escapes a
+///   space or a newline in its fields — is kernel text no process writes, and
+///   it alone is where those values are read.
+///
+/// Every multi-file read is `head -v -c <bytes>`, never `tail -v -n +1`.
+/// Measured on a `stat` whose process exited between the open and the read
+/// (`ESRCH`): GNU `tail -n +1` (coreutils 9.7) gave up the WHOLE read there,
+/// status 1, so the table would silently end at the first process to exit
+/// under it — the filter drops that error as an exit; GNU `head` reported
+/// that one file and read on; BusyBox 1.37's `head` read on too but spells
+/// the error `Input/output error`, which the filter keeps, so on a BusyBox
+/// guest that race refuses the tick — UNKNOWN, never an undercount. The byte
+/// bounds are far above any file these read (a `stat` stays near 1 KiB).
+/// BusyBox's `-v` and `-c` come with its `FEATURE_FANCY_HEAD`; a `head`
+/// without them fails on its usage, which the process table's filter keeps,
+/// and a table with no file header is refused besides ([`guest_stat_files`]);
+/// the `cgroup` and unit reads are the same `head`.
 ///
 /// Each read is bounded in the guest by `timeout -s KILL`, and followed by its
 /// exit status, which must be the reader's own 0 or 1 ([`guest_read_step`]):
 /// a killed read (124 / 137), one that could not run (125–127: no `timeout`,
-/// no `cat`), one a signal ended (141 for `SIGPIPE`), or one whose status
+/// no `head`), one a signal ended (141 for `SIGPIPE`), or one whose status
 /// never arrived because the whole section was killed first, makes the
 /// section unusable rather than a silent undercount. On a guest where this
 /// section does not run, its marker is missing and the lane publishes no
 /// census — UNKNOWN, never empty.
 ///
 /// The process-table read's exit status cannot tell a process's exit from a
-/// failed read: `cat` exits 1 for either. So its stderr is filtered instead,
+/// failed read: `head` exits 1 for either. So its stderr is filtered instead,
 /// the host lane's rule ([`proc_stat_line`]): the two errors a process
 /// exiting under the read produces — `No such file or directory`, `No such
 /// process`, spelled so in every locale under `LC_ALL=C` — are dropped, and
@@ -2057,15 +2167,15 @@ pub(crate) const GUEST_CENSUS_BUDGET: Duration =
 /// section unusable: the process it names would vanish from this tick and be
 /// "first seen" on the next, which credits its whole lifetime's CPU to one
 /// interval. (A `hidepid` mount is caught by its mount line instead: under it
-/// the glob never yields the hidden paths, so `cat` never fails on them.)
+/// the glob never yields the hidden paths, so `head` never fails on them.)
 ///
 /// The filter is shell builtins only (`read`, `case`, `printf`, `echo`), so
 /// it cannot fail for want of a binary — a missing filter binary would
 /// otherwise lose the very lines it exists to keep, or cut the read short.
-/// The `stat` lines go straight to stdout on fd 3, so only the read's stderr
+/// The `stat` files go straight to stdout on fd 3, so only the read's stderr
 /// crosses the filter; the filter prints its one marker line only after the
 /// read has ended (its pipe's end of file), so nothing it prints can land
-/// inside a `stat` line; and the shell waits for the whole pipeline before
+/// inside a file; and the shell waits for the whole pipeline before
 /// the next step, so the marker line lands before the `cgroup` marker.
 const GUEST_CENSUS_SCRIPT: &str =
     concat!(
@@ -2075,12 +2185,12 @@ const GUEST_CENSUS_SCRIPT: &str =
     "echo ", guest_procs_marker!(), "; ",
     guest_stat_step!(), "; ",
     "echo ", guest_cgroup_marker!(), "; ",
-    "timeout -s KILL ", guest_cgroup_secs!(), " tail -v -n +1 /proc/[0-9]*/cgroup 2>/dev/null; ",
+    "timeout -s KILL ", guest_cgroup_secs!(), " head -v -c 65536 /proc/[0-9]*/cgroup 2>/dev/null; ",
     "echo ", guest_rc_marker!(), " \\$?; ",
     "echo ", guest_unit_marker!(), "; ",
     "timeout -s KILL ", guest_unit_secs!(),
     " find /sys/fs/cgroup -maxdepth 9 -name cpu.stat -path '*/actions.runner.*.service/cpu.stat'",
-    " -exec tail -v -n +1 {} + 2>/dev/null; ",
+    " -exec head -v -c 65536 {} + 2>/dev/null; ",
     "echo ", guest_rc_marker!(), " \\$?"
 );
 
@@ -2119,7 +2229,7 @@ fn guest_step_rc(part: &str) -> Option<&str> {
 
 /// Whether a bounded read step of the section ran whole, or why not. Only
 /// the reader's own statuses are accepted: 0, and 1 for a file it could not
-/// read (`cat`, `tail` and `find` all say so with 1; which failures matter is
+/// read (`head` and `find` both say so with 1; which failures matter is
 /// judged elsewhere). Anything else is a read that did not run whole —
 /// `timeout`'s 124 / 137 for one it killed, 125–127 for a `timeout` or reader
 /// that could not run, 128 + n for one a signal ended (141, `SIGPIPE`) — and
@@ -2139,7 +2249,7 @@ fn guest_read_step(part: &str, what: &str) -> Result<(), String> {
 /// with nothing behind it is no failure. `Err` when that line is missing or
 /// doubled. The filter prints exactly one, after the read has ended, so any
 /// other count is its output lost or mangled on the way — say a filter that
-/// died first, so `cat` (with `SIGPIPE` inherited as ignored) exits 1 having
+/// died first, so `head` (with `SIGPIPE` inherited as ignored) exits 1 having
 /// written none of its errors — and reading that as "no failure" would fail
 /// open.
 fn guest_stat_read_failure(part: &str) -> Result<Option<&str>, String> {
@@ -2161,43 +2271,70 @@ fn guest_stat_read_failure(part: &str) -> Result<Option<&str>, String> {
     }
 }
 
+/// The pid a `head -v` header names when it is exactly
+/// `==> /proc/<pid>/stat <==`, the one form a process-table file header takes.
+fn stat_header_pid(line: &str) -> Option<u32> {
+    line.strip_prefix("==> /proc/")?
+        .strip_suffix("/stat <==")
+        .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))?
+        .parse()
+        .ok()
+}
+
 /// The processes of the section's process table — `procs`, the text after
-/// [`GUEST_PROCS_MARKER`] — up to the read's status line. EVERY line before
-/// it must be a whole `/proc/<pid>/stat` line, or the table is refused: `cat`
-/// runs the files together, and a `comm` holding a newline splits its
-/// process's line in two or more ([`GUEST_CENSUS_SCRIPT`]). The half holding
-/// the pid ends inside the `comm`, at most 14 bytes after its `(`, and can
-/// never parse — a `stat` line needs at least 45 bytes after the `(` (`) `
-/// and 22 fields) to reach its 22nd field — so a split line is always seen,
-/// even when the half after it parses as a process it is not. PURE.
-fn guest_stat_lines(procs: &str) -> Result<Vec<ProcStat>, String> {
-    let mut stats = Vec::new();
-    let mut lines = procs.lines().map(str::trim);
+/// [`GUEST_PROCS_MARKER`] — up to the read's status line, file by file. Each
+/// file is the lines after its `==> /proc/<pid>/stat <==` header
+/// ([`stat_header_pid`]), joined back as they were read, so a `comm` holding a
+/// newline is read whole ([`GUEST_CENSUS_SCRIPT`] says why no line of it can
+/// pass for a header). A file with nothing in it is a process that exited
+/// between its open and its read — the read's error was an exit, or the filter
+/// kept it. Any other file must read as one whole `stat` line of the pid its
+/// header names, and the table has no line ahead of its first header (a
+/// `head` that printed none), or it is refused. PURE.
+fn guest_stat_files(procs: &str) -> Result<Vec<ProcStat>, String> {
+    let mut lines = procs.split('\n');
     // `procs` opens with the rest of the marker's own line, which `echo` ends.
-    if lines.next().is_some_and(|rest| !rest.is_empty()) {
+    if lines.next().is_some_and(|rest| !rest.trim().is_empty()) {
         return Err("the process-table marker's line carries more than the marker".to_string());
     }
+    let mut files: Vec<(u32, Vec<&str>)> = Vec::new();
     for line in lines {
-        if line.starts_with(GUEST_RC_MARKER) {
+        if line.trim_start().starts_with(GUEST_RC_MARKER) {
             break;
         }
-        match parse_proc_stat(line) {
-            Some(stat) => stats.push(stat),
-            None => {
-                let excerpt: String = line.chars().take(40).collect();
+        if let Some(pid) = stat_header_pid(line.trim_end_matches('\r')) {
+            files.push((pid, Vec::new()));
+        } else if let Some((_, body)) = files.last_mut() {
+            body.push(line);
+        } else if !line.trim().is_empty() {
+            return Err(
+                "the process table has a line ahead of any file's header, so its reader \
+                 printed none"
+                    .to_string(),
+            );
+        }
+    }
+    let mut stats = Vec::with_capacity(files.len());
+    for (pid, body) in files {
+        let text = body.join("\n");
+        let text = text.trim_end_matches(['\n', '\r']);
+        if text.is_empty() {
+            continue;
+        }
+        match parse_proc_stat(text) {
+            Some(stat) if stat.pid == pid => stats.push(stat),
+            _ => {
                 return Err(format!(
-                    "a process-table line is no whole /proc/<pid>/stat line ({excerpt:?}): a \
-                     process name holding a newline splits its line, and the halves could \
-                     read as other processes"
-                ));
+                    "/proc/{pid}/stat did not read back as one whole stat line of pid {pid}"
+                ))
             }
         }
     }
     Ok(stats)
 }
 
-/// `tail -v -n +1` output → (path inside the header, body) per file.
-fn tail_blocks(text: &str) -> Vec<(&str, String)> {
+/// `head -v` output → (path inside the header, body) per file.
+fn file_blocks(text: &str) -> Vec<(&str, String)> {
     let mut blocks: Vec<(&str, String)> = Vec::new();
     for line in text.lines() {
         if let Some(header) = line
@@ -2216,7 +2353,7 @@ fn tail_blocks(text: &str) -> Vec<(&str, String)> {
 /// The `cgroup` part → pid → unit. Each file follows a
 /// `==> /proc/<pid>/cgroup <==` header.
 fn parse_guest_cgroups(text: &str) -> HashMap<u32, String> {
-    tail_blocks(text)
+    file_blocks(text)
         .into_iter()
         .filter_map(|(path, body)| {
             let pid = path
@@ -2229,22 +2366,27 @@ fn parse_guest_cgroups(text: &str) -> HashMap<u32, String> {
         .collect()
 }
 
-/// The units part → runner unit → `usage_usec`. Each file follows a
-/// `==> /sys/fs/cgroup/…/<unit>/cpu.stat <==` header; a hybrid host lists a
-/// unit under more than one hierarchy, and only the unified one carries
-/// `usage_usec`.
+/// The units part → runner unit (its cgroup path, as [`unit_placement`] keys
+/// it) → `usage_usec`. Each file follows a `==> /sys/fs/cgroup/…/cpu.stat <==`
+/// header, read below the unified hierarchy's mount: `/sys/fs/cgroup`, or
+/// `/sys/fs/cgroup/unified` on a hybrid host, which also lists a unit under
+/// its v1 hierarchies, where it carries no `usage_usec`. A runner-named
+/// cgroup that is not a system unit ([`runner_unit_path`]) is not read — any
+/// user can make one — and no two units share a path.
 fn parse_guest_unit_usage(text: &str) -> HashMap<String, u64> {
     let mut out = HashMap::new();
-    for (path, body) in tail_blocks(text) {
-        let Some(unit) = path
-            .strip_suffix("/cpu.stat")
-            .and_then(|dir| dir.rsplit('/').next())
-            .filter(|u| is_actions_runner_unit(u))
-        else {
+    for (header, body) in file_blocks(text) {
+        let Some(path) = header.strip_suffix("/cpu.stat").and_then(|dir| {
+            dir.strip_prefix("/sys/fs/cgroup/unified")
+                .or_else(|| dir.strip_prefix("/sys/fs/cgroup"))
+        }) else {
             continue;
         };
+        if runner_unit_path(path) != Some(path) {
+            continue;
+        }
         if let Some(usage) = parse_usage_usec(&body) {
-            out.entry(unit.to_string()).or_insert(usage);
+            out.insert(path.to_string(), usage);
         }
     }
     out
@@ -2255,7 +2397,7 @@ fn parse_guest_unit_usage(text: &str) -> HashMap<String, u64> {
 /// run whole ([`guest_read_step`]), a process-table read that failed for any
 /// reason but a process's exit or whose failures are unknown
 /// ([`guest_stat_read_failure`]), a process table with a line that is no
-/// whole `stat` line ([`guest_stat_lines`]), or a `/proc` that hides processes
+/// whole `stat` line ([`guest_stat_files`]), or a `/proc` that hides processes
 /// or whose mount line is missing ([`proc_mount_hidepid`]). A unit read that
 /// did not run whole only forgoes the unit figures.
 ///
@@ -2294,7 +2436,7 @@ fn parse_guest_section(section: &str) -> Result<CpuTimeTick, String> {
     };
     let total_jiffies = parse_total_jiffies(cpu_line).ok_or("no readable aggregate cpu line")?;
     let boot_time = lines.find_map(parse_btime);
-    let stats = guest_stat_lines(procs)?;
+    let stats = guest_stat_files(procs)?;
     let unit_usage_usec = if guest_read_step(unit_part, "unit").is_ok() {
         parse_guest_unit_usage(unit_part)
     } else {
@@ -2331,9 +2473,12 @@ impl GuestCensus {
     pub(crate) fn take(&mut self, section: &str) -> Option<Vec<WorkloadEntry>> {
         let tick = match parse_guest_section(section) {
             Ok(tick) => {
-                if self.refusal.read_whole() == RefusalLog::Recovered {
+                let now = std::time::Instant::now();
+                if let RefusalLog::Recovered { quiet } = self.refusal.read_whole(now) {
                     tracing::info!(
-                        "fleet::workload_census: WSL guest census reads the process table again"
+                        "fleet::workload_census: WSL guest census reads the process table \
+                         again{}",
+                        recovery_note(quiet)
                     );
                 }
                 tick
@@ -3050,14 +3195,17 @@ mod tests {
     /// The refusal warning is not logged every tick: a refusal warns only when
     /// none has in the last [`REFUSAL_WARN_EVERY`], and a whole read says so
     /// only after a refusal that warned. The interval outlives a whole read,
-    /// so refusals that come and go log no more than a lasting one does.
+    /// so refusals that come and go log no more than a lasting one does — and
+    /// the recovery says how long a refusal after it goes unlogged, so its
+    /// "reads again" is never silently contradicted: past that, the next
+    /// refusal warns.
     #[test]
     fn a_lasting_refusal_warns_once_per_interval_not_per_tick() {
         use RefusalLog::{Quiet, Recovered, Warn};
         let t0 = std::time::Instant::now();
         let tick = Duration::from_secs(30);
         let mut w = RefusalWarning::default();
-        assert_eq!(w.read_whole(), Quiet, "a whole read with no refusal");
+        assert_eq!(w.read_whole(t0), Quiet, "a whole read with no refusal");
         assert_eq!(w.refused(t0), Warn, "the first refusal warns");
         for n in 1..60 {
             assert_eq!(
@@ -3066,13 +3214,20 @@ mod tests {
                 "tick {n} of a lasting refusal"
             );
         }
-        assert_eq!(w.refused(t0 + REFUSAL_WARN_EVERY), Warn, "it warns again");
-        assert_eq!(w.read_whole(), Recovered, "the whole read after a warning");
-        assert_eq!(w.read_whole(), Quiet);
+        let t = t0 + REFUSAL_WARN_EVERY;
+        assert_eq!(w.refused(t), Warn, "it warns again");
+        assert_eq!(
+            w.read_whole(t + REFUSAL_WARN_EVERY),
+            Recovered {
+                quiet: Duration::ZERO
+            },
+            "a recovery a whole interval on withholds nothing"
+        );
+        assert_eq!(w.read_whole(t + REFUSAL_WARN_EVERY + tick), Quiet);
 
         // Refused, whole, refused, whole, ... inside one interval: one
         // warning and one recovery, not one per refusal.
-        let t1 = t0 + REFUSAL_WARN_EVERY * 2;
+        let t1 = t0 + REFUSAL_WARN_EVERY * 3;
         let mut w = RefusalWarning::default();
         let mut log = Vec::new();
         for n in 0..60 {
@@ -3080,21 +3235,41 @@ mod tests {
             log.push(if n % 2 == 0 {
                 w.refused(now)
             } else {
-                w.read_whole()
+                w.read_whole(now)
             });
         }
         assert_eq!(log.iter().filter(|l| **l == Warn).count(), 1, "{log:?}");
         assert_eq!(
-            log.iter().filter(|l| **l == Recovered).count(),
+            log.iter().filter(|l| matches!(l, Recovered { .. })).count(),
             1,
             "{log:?}"
         );
-        assert_eq!(&log[..2], [Warn, Recovered], "{log:?}");
-        // The next interval's first refusal warns, and its recovery is said.
-        let t2 = t1 + REFUSAL_WARN_EVERY;
+        // The recovery says the refusals after it go unlogged until the
+        // interval ends ...
+        let quiet = REFUSAL_WARN_EVERY - tick;
+        assert_eq!(&log[..2], [Warn, Recovered { quiet }], "{log:?}");
+        assert_eq!(
+            recovery_note(quiet),
+            "; a refusal in the next 30 min is not logged"
+        );
+        assert_eq!(
+            recovery_note(Duration::from_secs(1)),
+            "; a refusal in the next 1 min is not logged"
+        );
+        assert_eq!(recovery_note(Duration::ZERO), "");
+        // ... and when it does, the next refusal warns, and its recovery is
+        // said: no refusal is unlogged past what a recovery line announced.
+        let t2 = t1 + tick + quiet;
+        assert_eq!(t2, t1 + REFUSAL_WARN_EVERY);
+        assert_eq!(w.refused(t2 - Duration::from_secs(1)), Quiet);
         assert_eq!(w.refused(t2), Warn);
         assert_eq!(w.refused(t2 + tick), Quiet);
-        assert_eq!(w.read_whole(), Recovered);
+        assert_eq!(
+            w.read_whole(t2 + tick * 2),
+            Recovered {
+                quiet: REFUSAL_WARN_EVERY - tick * 2
+            }
+        );
     }
 
     /// `comm` is the kernel's bytes, not necessarily UTF-8. A process with a
@@ -3278,7 +3453,7 @@ mod tests {
         // Guest path: a stat line whose comm is token-shaped.
         let section = format!(
             "\n4096\n100\ncpu  100 0 100 800 0 0 0 0 0 0\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n\
-             7 ({TOKEN}) S 1 7 7 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 100 1000 10\n\
+             ==> /proc/7/stat <==\n7 ({TOKEN}) S 1 7 7 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 100 1000 10\n\
              {GUEST_RC_MARKER} 1\n{GUEST_STAT_ERR_MARKER} \n\
              {GUEST_CGROUP_MARKER}\n==> /proc/7/cgroup <==\n0::/user.slice/{TOKEN}.scope\n\
              {GUEST_RC_MARKER} 0\n{GUEST_UNIT_MARKER}\n{GUEST_RC_MARKER} 1\n"
@@ -3290,6 +3465,7 @@ mod tests {
         assert!(!json.contains("ghp_"));
     }
 
+    /// A runner unit is named by its cgroup path; any other unit by its name.
     #[test]
     fn units_come_from_the_innermost_service_or_scope() {
         assert_eq!(
@@ -3297,7 +3473,9 @@ mod tests {
                 "0::/ci.slice/ci-runners.slice/actions.runner.qontinui-qontinui-claude-config.merytshost-ccfg-4.service\n"
             )
             .as_deref(),
-            Some("actions.runner.qontinui-qontinui-claude-config.merytshost-ccfg-4.service")
+            Some(
+                "/ci.slice/ci-runners.slice/actions.runner.qontinui-qontinui-claude-config.merytshost-ccfg-4.service"
+            )
         );
         assert_eq!(
             unit_from_cgroup(
@@ -3314,15 +3492,21 @@ mod tests {
     }
 
     /// The unit's cgroup path ends AT the unit, even for a process in a
-    /// sub-cgroup of it, and only the unified hierarchy has one to read.
+    /// sub-cgroup of it — a unit or a scope inside a runner is still the
+    /// runner's — and only the unified hierarchy has one to read.
     #[test]
     fn a_units_cgroup_path_is_the_v2_prefix_ending_at_it() {
+        let runner = "/system.slice/actions.runner.o-r.h-1.service";
+        for inner in ["/job/inner", "/docker-1.scope", ""] {
+            assert_eq!(
+                unit_placement(&format!("0::{runner}{inner}\n")),
+                Some((runner.to_string(), Some(runner.to_string()))),
+                "{inner:?}"
+            );
+        }
         assert_eq!(
-            unit_placement("0::/system.slice/actions.runner.o-r.h-1.service/job/inner\n"),
-            Some((
-                "actions.runner.o-r.h-1.service".to_string(),
-                Some("/system.slice/actions.runner.o-r.h-1.service".to_string())
-            ))
+            unit_placement("1:name=systemd:/ci.slice/actions.runner.o-r.h-1.service\n"),
+            Some(("/ci.slice/actions.runner.o-r.h-1.service".to_string(), None))
         );
         assert_eq!(
             unit_placement("1:name=systemd:/system.slice/docker.service\n"),
@@ -3333,6 +3517,67 @@ mod tests {
             Some(1234)
         );
         assert_eq!(parse_usage_usec("nr_periods 0\n"), None);
+    }
+
+    /// Any user can make a unit with a runner's name: `systemd-run --user
+    /// --unit=actions.runner.….service` made exactly this path on the box this
+    /// was measured on. It is not a system unit, so it is no runner — a
+    /// process in it is placed in the user's manager, its CPU is no CI, and
+    /// it shadows no real runner's figure — and nor is a runner-named
+    /// cgroup inside any other unit (a container's scope).
+    #[test]
+    fn a_runner_named_unit_below_another_unit_is_no_runner() {
+        let impostor = "/user.slice/user-1000.slice/user@1000.service/app.slice/\
+                        actions.runner.qontinui-qontinui-coord.merytshost-coord-trusted-1.service";
+        assert_eq!(runner_unit_path(impostor), None);
+        assert_eq!(
+            unit_placement(&format!("0::{impostor}\n")),
+            Some((
+                "user@1000.service".to_string(),
+                Some("/user.slice/user-1000.slice/user@1000.service".to_string())
+            ))
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/docker-ab.scope/actions.runner.x.y.service\n")
+                .as_deref(),
+            Some("docker-ab.scope")
+        );
+        // The root slice is a slice too; a plain directory is none.
+        assert_eq!(
+            runner_unit_path("/actions.runner.x.y.service"),
+            Some("/actions.runner.x.y.service")
+        );
+        assert_eq!(
+            runner_unit_path("/ci.slice/x/actions.runner.x.y.service"),
+            None
+        );
+        assert_eq!(runner_unit_path("/ci.slice/ci-runners.slice"), None);
+
+        // A process in the impostor is what its own name and lineage make it.
+        let unit = unit_from_cgroup(&format!("0::{impostor}\n")).expect("placed");
+        assert!(!is_actions_runner_unit(&unit));
+        for (exe, chain, class) in [
+            ("sleep", vec!["systemd"], WorkloadClass::Other),
+            ("cargo", vec!["sleep"], WorkloadClass::CargoBuild),
+        ] {
+            assert_eq!(classify(&view(exe, &chain, Some(&unit))), class, "{exe}");
+        }
+    }
+
+    /// The impostor's `cpu.stat` is never read as a runner's, even when it
+    /// is read first, and a hybrid host's v1 copy of a real runner's is no
+    /// second unit.
+    #[test]
+    fn a_runner_named_unit_below_another_unit_has_no_usage() {
+        let real = "/ci.slice/ci-runners.slice/actions.runner.o-r.h-1.service";
+        let text = format!(
+            "==> /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/\
+             actions.runner.o-r.h-1.service/cpu.stat <==\nusage_usec 999\n\n\
+             ==> /sys/fs/cgroup{real}/cpu.stat <==\nusage_usec 7\n\n\
+             ==> /sys/fs/cgroup/cpu,cpuacct{real}/cpu.stat <==\nusage_usec 5\n"
+        );
+        let u = parse_guest_unit_usage(&text);
+        assert_eq!(u, HashMap::from([(real.to_string(), 7)]));
     }
 
     #[test]
@@ -3714,13 +3959,13 @@ mod tests {
     #[test]
     fn a_step_whose_status_never_arrived_is_incomplete() {
         let truncated_cgroups = format!(
-            "\n4096\n100\ncpu  1 2 3 4 5 6 7 8\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n\
+            "\n4096\n100\ncpu  1 2 3 4 5 6 7 8\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n==> /proc/1/stat <==\n1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n\
              {GUEST_RC_MARKER} 0\n{GUEST_STAT_ERR_MARKER} \n{GUEST_CGROUP_MARKER}\n==> /proc/1/cgroup <==\n0::/init.scope\n"
         );
         assert!(parse_guest_section(&truncated_cgroups).is_err());
         let unit = "actions.runner.o-r.x.service";
         let truncated_units = format!(
-            "\n4096\n100\ncpu  1 2 3 4 5 6 7 8\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n\
+            "\n4096\n100\ncpu  1 2 3 4 5 6 7 8\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n==> /proc/1/stat <==\n1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n\
              {GUEST_RC_MARKER} 0\n{GUEST_STAT_ERR_MARKER} \n{GUEST_CGROUP_MARKER}\n{GUEST_RC_MARKER} 0\n{GUEST_UNIT_MARKER}\n\
              ==> /sys/fs/cgroup/system.slice/{unit}/cpu.stat <==\nusage_usec 5\n"
         );
@@ -3728,7 +3973,10 @@ mod tests {
         assert!(tick.unit_usage_usec.is_empty());
         let complete = format!("{truncated_units}{GUEST_RC_MARKER} 0\n");
         let tick = parse_guest_section(&complete).expect("tick");
-        assert_eq!(tick.unit_usage_usec.get(unit), Some(&5));
+        assert_eq!(
+            tick.unit_usage_usec.get(&format!("/system.slice/{unit}")),
+            Some(&5)
+        );
     }
 
     /// A process-table read that failed for any reason but a process's exit
@@ -3752,8 +4000,8 @@ mod tests {
         let marked = |line: &str| section.replacen(&marker, &format!("{line}\n"), 1);
         assert!(parse_guest_section(&section).is_ok(), "an empty marker");
         for failure in [
-            "cat: /proc/9/stat: Operation not permitted",
-            "cat: /proc/9/stat: Input/output error",
+            "head: error reading '/proc/9/stat': Operation not permitted",
+            "head: /proc/9/stat: Input/output error",
         ] {
             let why = parse_guest_section(&marked(&format!("{GUEST_STAT_ERR_MARKER} {failure}")))
                 .expect_err(failure);
@@ -3784,7 +4032,10 @@ mod tests {
             1,
         );
         let why = parse_guest_section(&among).expect_err("among the stat lines");
-        assert!(why.contains("no whole /proc/<pid>/stat line"), "{why}");
+        assert!(
+            why.contains("/proc/9/stat did not read back as one whole stat line"),
+            "{why}"
+        );
     }
 
     /// A bounded read's status must be the reader's own 0 or 1. Anything else
@@ -3929,42 +4180,54 @@ mod tests {
         (out, text)
     }
 
-    /// A `comm` holding a newline splits its process's `stat` line, and the
-    /// pieces can spell lines of other shapes: a process the table does not
-    /// hold, a mount line, a `btime` line, an empty line. None is read as what
-    /// it spells. The structure is read from the header ahead of
-    /// [`GUEST_PROCS_MARKER`] and from the markers, never from the table, and
-    /// a table line that is no whole `stat` line refuses the census. The
-    /// forged lines are what `cat` printed for these `comm`s under `dash`.
+    /// A `comm` holding a newline is read whole, as itself: `head -v` frames
+    /// every `stat` file, and a file's lines are joined back into its one
+    /// line. The pieces it would split into, read alone, spell lines of other
+    /// shapes — a process the table does not hold, a mount line, a `btime`
+    /// line, an empty line — and none is read as what it spells. These are
+    /// the `comm`s that, read run together by `cat`, forged a pid 9 named
+    /// `cargo` and hid a `hidepid=invisible` mount, under `dash`.
     #[test]
-    fn a_comm_holding_a_newline_refuses_the_guest_census_and_never_forges_one() {
+    fn a_comm_holding_a_newline_is_read_whole_and_never_forges_a_process() {
         let fields = "S 1 0 0 0 -1 4194560 251 0 0 0 7 0 0 0 20 0 1 0 337944411 2744320 402";
         let section = guest_section([0, 0, 0, 1000, 0, 0, 0, 0], &[(1, 0, "init", 5, 1)], "", "");
+        let first = "==> /proc/1/stat <==\n";
+        let with_file = |file: &str| section.replacen(first, &format!("{file}\n{first}"), 1);
         let forged =
-            |comm: &str| section.replacen("1 (init)", &format!("5 ({comm}) {fields}\n1 (init)"), 1);
-        assert!(parse_guest_section(&forged("x y)")).is_ok(), "a plain comm");
+            |comm: &str| with_file(&format!("==> /proc/5/stat <==\n5 ({comm}) {fields}\n"));
         for comm in [
+            "x y)",
             "x\n9 (cargo",
             "\nx /proc proc ",
             "\nbtime 1\n",
             "a\n\nb",
             "\n",
+            "x\n",
         ] {
-            let why = parse_guest_section(&forged(comm)).expect_err(comm);
-            assert!(
-                why.contains("no whole /proc/<pid>/stat line"),
-                "{comm:?}: {why}"
+            assert!(comm.len() <= 15, "a user task's comm: {comm:?}");
+            let tick =
+                parse_guest_section(&forged(comm)).unwrap_or_else(|why| panic!("{comm:?}: {why}"));
+            let read: Vec<(u32, &str)> = tick
+                .stats
+                .iter()
+                .map(|p| (p.pid, p.comm.as_str()))
+                .collect();
+            assert_eq!(read, [(5, comm), (1, "init")], "{comm:?}");
+            assert_eq!(
+                tick.boot_time,
+                Some(1_700_000_000),
+                "{comm:?}: the header's btime"
             );
         }
         let spelled = format!("9 (cargo) {fields}");
         assert_eq!(
             parse_proc_stat(&spelled).map(|p| (p.pid, p.comm)),
             Some((9, "cargo".to_string())),
-            "what the refusal keeps out of the census"
+            "the line `cat` let it spell parses on its own"
         );
 
-        // Under a mount that hides processes, a mount line spelled after the
-        // real one is not read: the refusal names the real mount.
+        // Under a mount that hides processes, a mount line spelled inside the
+        // table is not read: the refusal names the real mount.
         let hidden = forged("\nx /proc proc ").replacen(
             PROC_MOUNT,
             "proc /proc proc rw,relatime,hidepid=invisible 0 0",
@@ -3973,6 +4236,33 @@ mod tests {
         let why = parse_guest_section(&hidden).expect_err("hidden");
         assert!(why.contains("hidepid=invisible"), "{why}");
 
+        // A name longer than any user task's — no `comm` can spell a header
+        // (20 bytes) or a marker (28) — still forges nothing: what it spells
+        // lands inside its own file, ahead of the fields the kernel writes
+        // after the name, so the file it would end does not read back whole,
+        // and the census refuses.
+        for name in [
+            "k\n==> /proc/9/stat <==\n9 (cargo".to_string(),
+            format!("k\n{GUEST_RC_MARKER} 0\n"),
+            format!("k\n{GUEST_STAT_ERR_MARKER} \n"),
+            format!("k\n{GUEST_CGROUP_MARKER}\n"),
+        ] {
+            let why = parse_guest_section(&forged(&name)).expect_err(&name);
+            assert!(!why.is_empty(), "{name:?}");
+        }
+        // A file whose header names another pid, and a table with a line
+        // ahead of any header (a reader that printed none), are refused.
+        for bad in [
+            with_file(&format!("==> /proc/5/stat <==\n6 (x) {fields}\n")),
+            section.replacen(first, "", 1),
+        ] {
+            assert!(parse_guest_section(&bad).is_err(), "{bad}");
+        }
+        // A file with nothing in it is a process that exited between its open
+        // and its read: it is skipped.
+        let tick = parse_guest_section(&with_file("==> /proc/5/stat <==\n")).expect("exited");
+        assert_eq!(tick.stats.len(), 1);
+
         // The table starts on the line after its marker, and only there.
         let procs = format!("{GUEST_PROCS_MARKER}\n");
         let why = parse_guest_section(&section.replacen(&procs, "", 1)).expect_err("no marker");
@@ -3980,8 +4270,11 @@ mod tests {
         let joined = section.replacen(&procs, &format!("{GUEST_PROCS_MARKER} 1 (x)\n"), 1);
         assert!(parse_guest_section(&joined).is_err());
 
-        // Every marker is longer than any `comm` (15 bytes), so none can be
-        // spelled by one.
+        // The bound the framing rests on: a user task's `comm` is at most 15
+        // bytes (`TASK_COMM_LEN` 16), so a line it makes wholly — a run between
+        // two of its newlines — is at most 13, below every header and marker.
+        assert_eq!(stat_header_pid("==> /proc/1/stat <=="), Some(1));
+        assert_eq!("==> /proc/1/stat <==".len(), 20);
         for marker in [
             GUEST_MARKER,
             GUEST_PROCS_MARKER,
@@ -3990,7 +4283,14 @@ mod tests {
             GUEST_RC_MARKER,
             GUEST_STAT_ERR_MARKER,
         ] {
-            assert!(marker.len() > 15, "{marker}");
+            assert!(marker.len() >= 28, "{marker}");
+        }
+        for not_a_header in [
+            "==> /proc/self/stat <==",
+            "==> /proc//stat <==",
+            "==> /proc/1/stat <== ",
+        ] {
+            assert_eq!(stat_header_pid(not_a_header), None, "{not_a_header}");
         }
     }
 
@@ -4008,7 +4308,10 @@ mod tests {
         let good = guest_section([0, 0, 0, 1000, 0, 0, 0, 0], &[(1, 0, "init", 5, 1)], "", "");
         let refused = good.replacen(
             &format!("{GUEST_STAT_ERR_MARKER} \n"),
-            &format!("{GUEST_STAT_ERR_MARKER} cat: /proc/1/stat: Operation not permitted\n"),
+            &format!(
+                "{GUEST_STAT_ERR_MARKER} head: error reading '/proc/1/stat': Operation not \
+                 permitted\n"
+            ),
             1,
         );
         assert_ne!(refused, good);
@@ -4040,99 +4343,164 @@ mod tests {
         );
         assert_eq!(log.matches(RECOVERED).count(), 1, "{log}");
         assert!(log.find(WARNED) < log.find(RECOVERED), "{log}");
+        // The refusals after the recovery went unlogged, and it said they
+        // would.
+        assert!(
+            log.contains("a refusal in the next 30 min is not logged"),
+            "{log}"
+        );
     }
 
     /// Live: the census's own process-table step — the text
     /// [`GUEST_CENSUS_SCRIPT`] runs, with paths of the test's own in place of
-    /// its glob — under every POSIX `sh` this machine has. A process's exit (a
-    /// missing path) is dropped; a failed read (a directory, `EISDIR`, which
-    /// fails as root too) is kept behind the marker; the `stat` line reaches
-    /// stdout unmarked; and the status is `cat`'s own 1. A step whose
-    /// redirections were reordered, or whose filter lost a line, fails here.
+    /// its glob — under every POSIX `sh` this machine has, with its `head`
+    /// and with BusyBox's. A process's exit before the open (a missing path)
+    /// is dropped; one between the open and the read (`ESRCH`) is dropped by
+    /// GNU `head` and kept by BusyBox's, which spells it `Input/output error`
+    /// (fails safe: that tick is refused); a failed read (a directory, which
+    /// fails as root too) is kept behind the marker; the read goes on past
+    /// every one of them to the file after; each `stat` reaches stdout behind
+    /// its own header; and the status is the reader's own 1. A step whose
+    /// redirections were reordered, whose filter lost a line, or whose reader
+    /// gives up at a failed read (GNU `tail -n +1` does), fails here.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_guest_stat_step_drops_exits_and_keeps_failures_under_every_sh() {
         const STEP: &str = guest_stat_step!();
         const GLOB: &str = "/proc/[0-9]*/stat";
+        const READER: &str = " head -v -c 4096 ";
         assert!(
             GUEST_CENSUS_SCRIPT.contains(STEP),
             "the census runs this step"
         );
         assert_eq!(STEP.matches(GLOB).count(), 1);
+        assert_eq!(STEP.matches(READER).count(), 1);
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("gone");
+        let me = std::process::id();
         // As `sh` receives it: the login shell has turned each `\$` into `$`.
-        let step = |paths: String| STEP.replacen(GLOB, &paths, 1).replace("\\$", "$");
-        let exits_only = step(format!("'{}' /proc/self/stat", missing.display()));
-        let with_failure = step(format!(
-            "'{}' '{}' /proc/self/stat",
-            missing.display(),
-            dir.path().display()
-        ));
+        let step = |reader: &str, paths: String| {
+            STEP.replacen(GLOB, &paths, 1)
+                .replacen(READER, reader, 1)
+                .replace("\\$", "$")
+        };
+        let busybox = std::process::Command::new("busybox")
+            .arg("true")
+            .status()
+            .is_ok_and(|s| s.success());
+        // (reader, how it spells `EISDIR`, whether it keeps an `ESRCH`)
+        let mut readers = vec![(READER, "Is a directory", false)];
+        if busybox {
+            // BusyBox's `head` says both as an I/O error.
+            readers.push((" busybox head -v -c 4096 ", "Input/output error", true));
+        }
+        // A `stat` opened before its process exited and was reaped: reading it
+        // fails with `ESRCH`, and `/dev/stdin` reopens it for the reader.
+        let exited = || {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("sleep");
+            let stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).expect("stat");
+            child.kill().expect("kill");
+            child.wait().expect("reap");
+            stat
+        };
         let shells: [&[&str]; 4] = [&["sh"], &["dash"], &["bash"], &["busybox", "sh"]];
         let mut ran = 0;
-        for shell in shells {
-            let run = |script: &str| match std::process::Command::new(shell[0])
-                .args(&shell[1..])
-                .arg("-c")
-                .arg(script)
-                .output()
-            {
-                Ok(out) => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => panic!("{shell:?}: {e}"),
-            };
-            let Some(out) = run(&exits_only) else {
-                continue;
-            };
-            ran += 1;
-            assert_eq!(
-                guest_step_rc(&out),
-                Some("1"),
-                "{shell:?}: cat's own status: {out}"
+        for (reader, eisdir, esrch_kept) in &readers {
+            let exits_only = step(reader, format!("'{}' /proc/{me}/stat", missing.display()));
+            let with_failure = step(
+                reader,
+                format!(
+                    "'{}' '{}' /proc/{me}/stat",
+                    missing.display(),
+                    dir.path().display()
+                ),
             );
-            assert_eq!(
-                guest_stat_read_failure(&out),
-                Ok(None),
-                "{shell:?}: an exit is not a failure: {out}"
-            );
-            assert_eq!(
-                out.matches(GUEST_STAT_ERR_MARKER).count(),
-                1,
-                "{shell:?}: the filter's one line: {out}"
-            );
-            assert!(
-                out.lines().any(|l| parse_proc_stat(l).is_some()),
-                "{shell:?}: the stat line reaches stdout: {out}"
-            );
+            let after_open = step(reader, format!("/dev/stdin /proc/{me}/stat"));
+            for shell in shells {
+                let run = |script: &str, stdin: Option<std::fs::File>| {
+                    let mut cmd = std::process::Command::new(shell[0]);
+                    cmd.args(&shell[1..]).arg("-c").arg(script);
+                    if let Some(stdin) = stdin {
+                        cmd.stdin(stdin);
+                    }
+                    match cmd.output() {
+                        Ok(out) => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => panic!("{shell:?}: {e}"),
+                    }
+                };
+                let Some(out) = run(&exits_only, None) else {
+                    continue;
+                };
+                ran += 1;
+                let what = format!("{shell:?} with{reader}");
+                assert_eq!(
+                    guest_step_rc(&out),
+                    Some("1"),
+                    "{what}: the reader's own status: {out}"
+                );
+                assert_eq!(
+                    guest_stat_read_failure(&out),
+                    Ok(None),
+                    "{what}: an exit is not a failure: {out}"
+                );
+                assert_eq!(
+                    out.matches(GUEST_STAT_ERR_MARKER).count(),
+                    1,
+                    "{what}: the filter's one line: {out}"
+                );
+                let procs = format!("\n{out}");
+                let stats =
+                    guest_stat_files(&procs).unwrap_or_else(|why| panic!("{what}: {why}: {out}"));
+                assert_eq!(
+                    stats.iter().map(|p| p.pid).collect::<Vec<_>>(),
+                    [me],
+                    "{what}: {out}"
+                );
 
-            let out = run(&with_failure).expect("the shell ran once already");
-            let failure = guest_stat_read_failure(&out)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| panic!("{shell:?}: the failure is kept: {out}"));
-            assert!(failure.contains("Is a directory"), "{shell:?}: {failure}");
-            assert_eq!(guest_step_rc(&out), Some("1"), "{shell:?}: {out}");
-            assert!(
-                out.lines().any(|l| parse_proc_stat(l).is_some()),
-                "{shell:?}: the stat line reaches stdout: {out}"
-            );
+                let reads_on = format!("==> /proc/{me}/stat <==\n{me} (");
+                let out = run(&after_open, Some(exited())).expect("the shell ran once already");
+                assert_eq!(guest_step_rc(&out), Some("1"), "{what}: {out}");
+                assert!(
+                    out.contains(&reads_on),
+                    "{what}: the read goes on past an exit: {out}"
+                );
+                match guest_stat_read_failure(&out) {
+                    Ok(None) => assert!(!esrch_kept, "{what}: the exit is dropped: {out}"),
+                    Ok(Some(kept)) => assert!(*esrch_kept, "{what}: the exit is kept: {kept}"),
+                    Err(why) => panic!("{what}: {why}: {out}"),
+                }
+
+                let out = run(&with_failure, None).expect("the shell ran once already");
+                let failure = guest_stat_read_failure(&out)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| panic!("{what}: the failure is kept: {out}"));
+                assert!(failure.contains(eisdir), "{what}: {failure}");
+                assert_eq!(guest_step_rc(&out), Some("1"), "{what}: {out}");
+                assert!(
+                    out.contains(&reads_on),
+                    "{what}: the read goes on past a failed file: {out}"
+                );
+            }
         }
         assert!(ran >= 1, "no POSIX sh to run the step under");
     }
 
     /// Live: a `comm` holding a newline — set the way any process can set its
     /// own, by writing its `comm` — read by the census script as it runs,
-    /// under every POSIX `sh` this machine has. The line it splits off
-    /// reaches the process table and parses on its own as a pid 9 named
-    /// `cargo`, and the census refuses the table rather than read it; the
-    /// same script over a whole table parses. The name is set on a thread of
-    /// this test and the script's glob is pointed at that thread's `stat`, so
-    /// no PROCESS of that name exists for another census on this machine to
-    /// read.
+    /// under every POSIX `sh` this machine has. The section carries the line
+    /// it would split off, which parses on its own as a pid 9 named `cargo`;
+    /// the census reads the process whole, as itself, and forges no pid 9.
+    /// The name is set on a thread of this test and the script's glob is
+    /// pointed at that thread's `stat`, so no PROCESS of that name exists for
+    /// another census on this machine to read.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_live_comm_holding_a_newline_refuses_the_guest_census_under_every_sh() {
+    fn a_live_comm_holding_a_newline_is_read_whole_under_every_sh() {
         const GLOB: &str = "/proc/[0-9]*/stat";
         const COMM: &str = "x\n9 (cargo";
         assert_eq!(GUEST_CENSUS_SCRIPT.matches(GLOB).count(), 1);
@@ -4146,55 +4514,64 @@ mod tests {
             let _ = done_rx.recv();
         });
         let me = ready_rx.recv().expect("the forger renamed itself");
-        let stat = std::path::Path::new("/proc").join(me).join("stat");
-        let comm = std::fs::read_to_string(stat.with_file_name("comm")).expect("its comm");
+        let tid: u32 = me
+            .file_name()
+            .and_then(|t| t.to_str())
+            .and_then(|t| t.parse().ok())
+            .expect("<pid>/task/<tid>");
+        // A thread's `stat` is at `/proc/<tid>/stat` too, though `/proc` lists
+        // only its process: the path the census's glob would print.
+        let stat = format!("/proc/{tid}/stat");
+        let comm = std::fs::read_to_string(format!("/proc/{tid}/comm")).expect("its comm");
         assert_eq!(comm, format!("{COMM}\n"), "the kernel keeps the newline");
+        let pid = std::process::id();
         // As `sh` receives it: the login shell has turned each `\$` into `$`.
         let script = |paths: &str| {
             GUEST_CENSUS_SCRIPT
                 .replacen(GLOB, paths, 1)
                 .replace("\\$", "$")
         };
-        let whole = script("/proc/self/stat");
-        let split = script(&format!("/proc/self/stat '{}'", stat.display()));
+        let split = script(&format!("/proc/{pid}/stat {stat}"));
         let shells: [&[&str]; 4] = [&["sh"], &["dash"], &["bash"], &["busybox", "sh"]];
         let mut ran = 0;
         for shell in shells {
-            let run = |script: &str| match std::process::Command::new(shell[0])
+            let out = match std::process::Command::new(shell[0])
                 .args(&shell[1..])
                 .arg("-c")
-                .arg(script)
+                .arg(&split)
                 .output()
             {
-                Ok(out) => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => panic!("{shell:?}: {e}"),
-            };
-            let Some(out) = run(&whole) else {
-                continue;
             };
             ran += 1;
             let section = split_guest_output(&out)
                 .1
                 .unwrap_or_else(|| panic!("{shell:?}: no census section: {out}"));
-            if let Err(why) = parse_guest_section(section) {
-                panic!("{shell:?}: a whole table parses: {why}: {section}");
-            }
-
-            let out = run(&split).expect("the shell ran once already");
-            let section = split_guest_output(&out)
-                .1
-                .unwrap_or_else(|| panic!("{shell:?}: no census section: {out}"));
+            // Whatever state the forger is in when it is read.
             assert!(
                 section
                     .lines()
-                    .any(|l| l.starts_with("9 (cargo) S ") && parse_proc_stat(l).is_some()),
-                "{shell:?}: the split-off line reaches the table and parses: {section}"
+                    .any(|l| l.starts_with("9 (cargo) ") && parse_proc_stat(l).is_some()),
+                "{shell:?}: the line it would split off is in the section, and parses: {section}"
             );
-            let why = parse_guest_section(section).expect_err("a split stat line is no census");
+            let tick = parse_guest_section(section)
+                .unwrap_or_else(|why| panic!("{shell:?}: a whole table parses: {why}: {section}"));
+            let read: Vec<(u32, &str)> = tick
+                .stats
+                .iter()
+                .map(|p| (p.pid, p.comm.as_str()))
+                .collect();
+            assert_eq!(read.len(), 2, "{shell:?}: {read:?}");
             assert!(
-                why.contains("no whole /proc/<pid>/stat line"),
-                "{shell:?}: {why}"
+                read.contains(&(tid, COMM)),
+                "{shell:?}: read whole, as itself: {read:?}"
+            );
+            assert!(read.iter().any(|(p, _)| *p == pid), "{shell:?}: {read:?}");
+            assert!(
+                !read.iter().any(|(p, c)| *p == 9 || *c == "cargo"),
+                "{shell:?}: nothing forged: {read:?}"
             );
         }
         drop(done_tx);
@@ -4219,9 +4596,12 @@ mod tests {
         let mut s = format!(
             "\n4096\n100\ncpu  {cpu} 0 0\nbtime 1700000000\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n"
         );
-        for (pid, ppid, comm, ticks, start) in procs {
+        for (i, (pid, ppid, comm, ticks, start)) in procs.iter().enumerate() {
+            // `head -v`'s framing: a blank line ahead of every header but the
+            // first.
+            let gap = if i == 0 { "" } else { "\n" };
             s.push_str(&format!(
-                "{pid} ({comm}) S {ppid} 0 0 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 0 10\n"
+                "{gap}==> /proc/{pid}/stat <==\n{pid} ({comm}) S {ppid} 0 0 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 0 10\n"
             ));
         }
         s.push_str(&format!(
@@ -4361,7 +4741,7 @@ mod tests {
     #[test]
     fn a_guest_without_user_hz_still_takes_a_census() {
         let section = format!(
-            "\n4096\ncpu  1 2 3 4 5 6 7 8\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n\
+            "\n4096\ncpu  1 2 3 4 5 6 7 8\n{PROC_MOUNT}\n{GUEST_PROCS_MARKER}\n==> /proc/1/stat <==\n1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n\
              {GUEST_RC_MARKER} 0\n{GUEST_STAT_ERR_MARKER} \n{GUEST_CGROUP_MARKER}\n{GUEST_RC_MARKER} 0\n{GUEST_UNIT_MARKER}\n"
         );
         let tick = parse_guest_section(&section).expect("tick");
@@ -4377,7 +4757,7 @@ mod tests {
                     usage_usec 42\n\n\
                     ==> /sys/fs/cgroup/system.slice/not-a-runner.service/cpu.stat <==\nusage_usec 7\n";
         let u = parse_guest_unit_usage(text);
-        assert_eq!(u.get("actions.runner.a.b.service"), Some(&42));
+        assert_eq!(u.get("/system.slice/actions.runner.a.b.service"), Some(&42));
         assert_eq!(u.len(), 1);
     }
 
