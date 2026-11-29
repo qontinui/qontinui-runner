@@ -846,10 +846,8 @@ pub(crate) async fn tick<O: CliOps>(
             },
             from_prior_process: false,
         };
-        if outcome != InstallOutcome::Took {
-            if state.report_ledger.begin(&last.triple()) {
-                ops.report_did_not_take(&last);
-            }
+        if outcome != InstallOutcome::Took && state.report_ledger.begin(&last.triple()) {
+            ops.report_did_not_take(&last);
         }
         state.health.last_install = Some(last);
         if report.reread.as_deref() != Some(published.as_str()) {
