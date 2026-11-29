@@ -418,9 +418,6 @@ pub(crate) fn apply_live(directive: CiSettingsDirective) -> ApplyOutcome {
 }
 
 /// The copy fetched from coord's store on connect. See [`apply`].
-// Called by the connect-time fetch (`ci_node::directive_fetch`), which lands in
-// the successor PR; until then only this module's tests reach it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_fetched(directive: CiSettingsDirective) -> ApplyOutcome {
     apply(directive, DirectiveSource::Fetched)
 }
