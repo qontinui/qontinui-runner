@@ -300,7 +300,7 @@ export function CoordModeProvider({ children }: { children: ReactNode }) {
    * BACKEND would answer `connected` on the very next call (`coord_base_policy`
    * re-reads settings.json every time); only this cache held it stale.
    *
-   * Two signals, because the two sign-in paths announce differently:
+   * Two signals, because they come from different places:
    *
    *  - `runner-tier-changed` (window event) is the fleet-wide "the tier or the
    *    account binding just moved" nudge, dispatched by `LoginScreen`,
@@ -308,8 +308,9 @@ export function CoordModeProvider({ children }: { children: ReactNode }) {
    *    `TierStep` and `GithubRepoPicker`.
    *  - `web-integration-changed` (Tauri event, `WEB_INTEGRATION_CHANGED_EVENT`
    *    in `commands/web_integration.rs`) fires from `save_web_integration_settings`
-   *    and from `finalize_signed_in`, behind both sign-in commands, after it
-   *    has written the tier and the coord URL. `AccountSettings` re-fires it as
+   *    and from `finalize_signed_in`, behind both sign-in commands, after its
+   *    settings write (none on a secondary runner) and the coord URL.
+   *    `AccountSettings` re-fires it as
    *    `runner-tier-changed`, but only while that panel is mounted —
    *    subscribing here directly means the refresh happens wherever the
    *    operator is standing.

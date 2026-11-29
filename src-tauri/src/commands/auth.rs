@@ -1434,8 +1434,9 @@ async fn finalize_signed_in(
     };
 
     // 6. Promote to Tier 2 + stage backend, then kick the relay/refresher.
-    //    A secondary runner writes NO settings, neither in memory nor on disk:
-    //    it shares the primary's settings.json, which is the primary's to write.
+    //    A secondary runner writes nothing to settings.json, neither in memory
+    //    nor on disk: it shares the primary's, which is the primary's to write.
+    //    (6b's user-level profiles.json write still runs on both arms.)
     {
         if crate::instance::shares_primary_settings() {
             warn!("finalize_signed_in: secondary runner — skipping the settings write (shared primary settings.json)");
