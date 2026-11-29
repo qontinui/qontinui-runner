@@ -28,6 +28,10 @@ const RULE: char = '\u{2500}';
 const ANCHORS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[2J", b"\x1bc"];
 /// How far below the prompt row the composer's closing rule may sit.
 const MAX_COMPOSER_ROWS: usize = 60;
+/// Geometry caps: over any of them the reading is Unknown, never a render.
+pub const MAX_COLS: usize = 1000;
+pub const MAX_ROWS: usize = 1000;
+pub const MAX_CELLS: usize = 500_000;
 
 /// The witness's rules. [`Rules::SHIPPED`] is the only value production code
 /// uses; each `false` field is one of witness.py's five selftest mutations,
@@ -228,6 +232,11 @@ pub fn classify_bytes(
     if cols == 0 || rows == 0 {
         return Reading::unknown("invalid_geometry", Detail::default());
     }
+    if cols > MAX_COLS || rows > MAX_ROWS || cols * rows > MAX_CELLS {
+        // A pane geometry no real pane has: refuse it rather than allocate
+        // for it.
+        return Reading::unknown("geometry_over_cap", Detail::default());
+    }
     let mut replay = data;
     let mut anchored = None;
     if start_offset > 0 && rules.anchor_rule {
@@ -245,6 +254,11 @@ pub fn classify_bytes(
                 )
             }
             Some(i) => {
+                // LIMIT (A4, inherited from witness.py, follow-up): the replay
+                // starts on a FRESH screen at the anchor, so state set before
+                // it in the dropped head (scroll margins, DECAWM/DECOM, SGR,
+                // cursor visibility) is assumed default, and `ESC c` / `ESC[2J`
+                // are trusted to be full redraws without checking what follows.
                 replay = data.get(i..).unwrap_or_default();
                 anchored = Some(i);
             }

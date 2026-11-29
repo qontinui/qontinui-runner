@@ -6,7 +6,10 @@
 #
 # One entry is one CELL: a runner build, keyed by its `/health` `provenance`
 # `gitSha` (12 hex) and `treeHash` -- NEVER by `buildId`, which embeds each
-# binary's own build time -- times a Claude Code version, a pane launch shape
+# binary's own build time -- times the host OS (`linux` | `windows` | `macos`,
+# read from the running binary; every experiment so far ran on Linux, so every
+# seed is `linux` and any other or unknown OS matches nothing), a Claude Code
+# version, a pane launch shape
 # (`direct`: the PTY child is `claude`; `bash`: `claude` is a child of the
 # pane's bash) and a pane hosting (`in_process` PTY or a PTY `holder`). `admit`
 # lists the actions that cell was measured safe for:
@@ -24,6 +27,7 @@
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.306"
 launch = "direct"
 hosting = "in_process"
@@ -33,6 +37,7 @@ evidence = "E-CL1.md: claude-direct in-process 5/5 PASS on every criterion (E-CL
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.306"
 launch = "direct"
 hosting = "holder"
@@ -42,6 +47,7 @@ evidence = "E-CL1.md: claude-direct holder-backed 5/5 PASS on every criterion (E
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.312"
 launch = "direct"
 hosting = "in_process"
@@ -51,6 +57,7 @@ evidence = "E-CL1.md: claude-direct in-process 5/5 PASS on every criterion (E-CL
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.312"
 launch = "direct"
 hosting = "holder"
@@ -60,6 +67,7 @@ evidence = "E-CL1.md: claude-direct holder-backed 5/5 PASS on every criterion (E
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.332"
 launch = "direct"
 hosting = "in_process"
@@ -69,6 +77,7 @@ evidence = "close: E-CL1.md claude-direct in-process 5/5 PASS; witness: E-DR1.md
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.332"
 launch = "direct"
 hosting = "holder"
@@ -78,6 +87,7 @@ evidence = "E-CL1.md: claude-direct holder-backed 5/5 PASS on every criterion (E
 [[entry]]
 git_sha12 = "7764c4cd079b"
 tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
 cc_version = "2.1.332"
 launch = "bash"
 hosting = "in_process"

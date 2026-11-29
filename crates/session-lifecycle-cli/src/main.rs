@@ -12,8 +12,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use session_lifecycle_cli::build_id::{
-    admitted, build_match, host_caps, retirement, Admit, Allowlist, Ancestry, CellKey, Hosting,
-    Launch, Provenance, R3_COMMIT,
+    admitted, build_match, host_caps, retirement, Admit, Allowlist, Ancestry, CellKey, HostOs,
+    Hosting, Launch, Provenance, R3_COMMIT,
 };
 use session_lifecycle_cli::runner::{Runner, DEFAULT_PORT};
 use session_lifecycle_cli::witness::{echo_confirmed, read_pane};
@@ -107,6 +107,7 @@ fn allowlist_check(runner: &Runner, cell: &CellArgs) {
     };
     let build = build_match(prov.as_ref(), &list);
     let key = CellKey {
+        host_os: HostOs::current(),
         cc_version: cell.cc_version.clone(),
         launch: cell.launch.map(|l| match l {
             LaunchArg::Direct => Launch::Direct,
@@ -121,7 +122,7 @@ fn allowlist_check(runner: &Runner, cell: &CellArgs) {
         .into_iter()
         .map(|a| {
             let adm = admitted(&build, &key, a, &list);
-            let caps = host_caps(&build, &adm);
+            let caps = host_caps(&build, &key, &[a], &list);
             json!({
                 "action": a,
                 "admission": adm,
@@ -132,6 +133,13 @@ fn allowlist_check(runner: &Runner, cell: &CellArgs) {
             })
         })
         .collect();
+    // The kernel's one cell bit for a decision that may take every action.
+    let all = host_caps(
+        &build,
+        &key,
+        &[Admit::Close, Admit::Witness, Admit::Paste],
+        &list,
+    );
     print(&json!({
         "runner": runner.base(),
         "health_error": health_error,
@@ -139,6 +147,10 @@ fn allowlist_check(runner: &Runner, cell: &CellArgs) {
         "build": build,
         "cell": key,
         "actions": actions,
+        "host_caps_all_actions": {
+            "build_allowlisted": all.build_allowlisted,
+            "cell_allowlisted": all.cell_allowlisted,
+        },
         // No ancestry is computed here: with R3_COMMIT absent the verdict is
         // report-only whatever the answer would be.
         "retirement": retirement(R3_COMMIT, Ancestry::Unknown),

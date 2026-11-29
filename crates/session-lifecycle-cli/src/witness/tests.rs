@@ -343,3 +343,76 @@ fn a_dim_or_doubled_exit_does_not_confirm() {
     assert_eq!(r.state, State::Unknown);
     assert!(!echo_confirmed(&r).confirmed);
 }
+
+// ---------------------------------------------------------------------------
+// Review follow-ups: extended colours never read as DIM (A1), geometry caps (A7)
+// ---------------------------------------------------------------------------
+
+/// A composer (rule, prompt row, rule) at rows 0-2 of a 120x30 screen, the
+/// draft drawn under `sgr`, the cursor on the composer's first input cell.
+fn coloured_composer(sgr: &str, draft: &str) -> Vec<u8> {
+    let rule = "\u{2500}".repeat(120);
+    format!(
+        "{ESC}[2J{ESC}[1;1H{ESC}[38;2;136;136;136m{rule}{ESC}[39m\r\n\u{276f}\u{a0}{ESC}[{sgr}m{draft}{ESC}[39m\r\n{ESC}[38;2;136;136;136m{rule}{ESC}[39m{ESC}[2;3H"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_truecolor_draft_reads_draft_never_clear() {
+    for sgr in [
+        "38;2;200;2;2",
+        "38;2;0;0;0",
+        "48;2;2;2;2",
+        "38;5;2",
+        "48;5;2",
+        "58;2;2;2;2",
+    ] {
+        let r = classify_bytes(&coloured_composer(sgr, "hello"), 120, 30, 0, Rules::SHIPPED);
+        assert_eq!(r.state, State::Draft, "SGR {sgr}: {r:?}");
+        assert_eq!(r.input_text, "hello", "SGR {sgr}");
+    }
+    // A real SGR 2 inside the same sequence still marks placeholder text.
+    let r = classify_bytes(
+        &coloured_composer("2;38;2;9;9;9", "hint"),
+        120,
+        30,
+        0,
+        Rules::SHIPPED,
+    );
+    assert_eq!(r.state, State::Clear, "{r:?}");
+}
+
+#[test]
+fn a_truecolor_typed_capture_after_a_cursor_home_reads_draft() {
+    // The captured typed draft, recoloured truecolor from here on, with the
+    // cursor sent to the composer's first input cell.
+    let mut data = TYPED.to_vec();
+    data.extend_from_slice(format!("{ESC}[38;2;2;2;2m{ESC}[37;3H").as_bytes());
+    let r = classify_bytes(&data, COLS, ROWS, 0, Rules::SHIPPED);
+    assert_eq!(r.state, State::Draft, "{r:?}");
+}
+
+#[test]
+fn a_truecolor_exit_echo_confirms() {
+    for sgr in ["38;2;255;255;255", "38;5;2"] {
+        let r = classify_bytes(&coloured_composer(sgr, "/exit"), 120, 30, 0, Rules::SHIPPED);
+        assert!(echo_confirmed(&r).confirmed, "SGR {sgr}: {r:?}");
+    }
+}
+
+#[test]
+fn geometry_over_the_caps_is_unknown_and_never_rendered() {
+    for (c, r) in [(1001, 10), (10, 1001), (1000, 501), (0, 40), (120, 0)] {
+        let got = classify_bytes(TYPED, c, r, 0, Rules::SHIPPED);
+        assert_eq!(got.state, State::Unknown, "{c}x{r}");
+        assert!(
+            got.reason == "geometry_over_cap" || got.reason == "invalid_geometry",
+            "{c}x{r}: {}",
+            got.reason
+        );
+    }
+    // At the cap itself it renders (whatever it then reads).
+    let at_cap = classify_bytes(TYPED, 1000, 500, 0, Rules::SHIPPED);
+    assert!(!at_cap.reason.contains("geometry"), "{}", at_cap.reason);
+}
