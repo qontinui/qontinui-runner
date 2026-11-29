@@ -1,0 +1,75 @@
+{
+ "id": "T32",
+ "cell": "cron-after-finish",
+ "title": "a scheduled turn (isMeta) after the finish: D1/D14 WithdrawFinish",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T32 | a cron-fired turn (`isMeta: true`, `turnOrigin: scheduled`) after the finish that leaves an unregistered wait (S3) | D1 | as T31 |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D1",
+    "action": "withdraw_finish"
+   }
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "work",
+    "revived"
+   ],
+   "finish": {
+    "coord": "finished",
+    "since": -40,
+    "local_finish_at": -40
+   },
+   "records": [
+    {
+     "r": "open",
+     "at": -60,
+     "origin": "human"
+    },
+    {
+     "r": "declare",
+     "at": -41,
+     "tool": "finish_session"
+    },
+    {
+     "r": "turn_end",
+     "at": -40
+    },
+    {
+     "r": "open",
+     "at": -32,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": -31
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ExcludeIsMetaFromR"
+   ],
+   "why": "isMeta records excluded from R: the revived session closes"
+  }
+ ]
+}

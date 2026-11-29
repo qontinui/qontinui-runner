@@ -1,0 +1,16 @@
+{
+ "id": "T37",
+ "cell": "fork-trailer",
+ "title": "a fork PR head carrying a live session's Session-Id trailer goes red: unattributed; no author wake; owner A4",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T37 | a fork PR head carrying a live session's `Session-Id` trailer goes red (S12) | unattributed; no author wake; owner A4 | trust the trailer |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "ignore": "decision surface lands in Phase 56: ledger attribution never trusts a trailer alone (the fork head is unattributed, owner A4)"
+}
