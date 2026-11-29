@@ -1,0 +1,4 @@
+# Captured PTY byte streams: byte-exact, never line-ending normalized (the
+# root `* text=auto eol=lf` would rewrite their CR LF pairs on commit).
+*.bin binary
+*.jsonl text eol=lf
