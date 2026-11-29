@@ -12,8 +12,9 @@
 //!
 //! * `memory.current`, `memory.high`, `memory.max`;
 //! * the `memory.events` `high` / `max` / `oom_kill` counters;
-//! * `memory.swap.current` and the `memory.stat` `swapcached` key, the swap
-//!   charged to the slice and the swap-cache part of it (plan
+//! * `memory.swap.current` and the `memory.stat` `swapcached` key: the swap
+//!   charged to the slice, and the swap cache charged to its memory side,
+//!   which is usually but not always inside that swap (see `swap.rs`) (plan
 //!   `2026-11-28-devops-nawa-swap-alert-open-five-days-because-no-surface-reads-per-cgroup-swap`,
 //!   Phase 3);
 //! * PSI `memory` / `cpu` / `io` `some` / `full` `avg10` / `avg60` from the
@@ -269,8 +270,10 @@ fn read_slice_memory(dir: &Path) -> Option<Value> {
         m.insert("events".into(), json!(ev));
     }
     // Swap charged to the slice, its descendants included (the file is
-    // hierarchical), and the part of it that is swap cache: a page swapped
-    // back in keeps its swap slot charged until the slot is freed.
+    // hierarchical), and the swap cache charged to its memory side. The two
+    // are separate charges and need not land on the same cgroup, so
+    // `swapcached` can exceed `memory_swap_current`: never subtract one from
+    // the other as a floor.
     if let Some(v) = read(&dir.join("memory.swap.current")).and_then(|t| parse_bytes(&t)) {
         m.insert("memory_swap_current".into(), json!(v));
     }
