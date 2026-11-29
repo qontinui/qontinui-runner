@@ -1631,7 +1631,7 @@ pub async fn qontinui_sign_out() -> Result<(), String> {
 
     if crate::instance::shares_primary_settings() {
         warn!(
-            "qontinui_sign_out: secondary runner — applying in-memory only, skipping save_settings"
+            "qontinui_sign_out: secondary runner — skipping the settings write (shared primary settings.json)"
         );
     } else {
         settings::update_settings(|s| {
