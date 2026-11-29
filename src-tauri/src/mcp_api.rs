@@ -7840,6 +7840,10 @@ async fn post_coord_mcp_drift_finding(coord_base: String, bearer: String, drifte
         ),
         "kind": "caveat",
         "topic": "coord-mcp",
+        // Every occurrence names its dossier, so the findings steward folds it
+        // by slug (route c) instead of by key overlap, and coord's
+        // `findings_held_on_at_cap_dossier_head_2d` count can see it.
+        "dossier_slug": "coord-mcp-allowlist-drift",
         "resource_keys": ["qontinui-runner/src-tauri/src/mcp_api.rs"],
     });
     let client = match reqwest::Client::builder()
