@@ -8,10 +8,11 @@
  * the SignInFallbackNotice, and only its production button sends production.
  *
  * `SignInButton` also reads the status ONCE when it mounts
- * (`useSavedBackendStatus`) for its display-only "Signs in to" line. That
- * mount read is answered by `mountStatus`, never from the click-time
+ * (`useSavedBackendStatus`) for its display-only "Signs in to" line, and again
+ * on each `web-integration-changed`. Those reads are answered by `mountStatus`
+ * and `fireWebIntegrationChanged`'s reply, never from the click-time
  * `statusReplies` queue, and the click-time read counts (`clickReads()`)
- * exclude it.
+ * exclude them.
  */
 
 import { act } from "react";
@@ -22,8 +23,13 @@ const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
 }));
+/** The handlers `listen` registered, by event, so a test can fire one. */
+const listeners = vi.hoisted(() => new Map<string, (event: unknown) => void>());
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(() => Promise.resolve(() => {})),
+  listen: vi.fn((event: string, handler: (event: unknown) => void) => {
+    listeners.set(event, handler);
+    return Promise.resolve(() => {});
+  }),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
@@ -59,30 +65,57 @@ let statusReplies: unknown[];
 /** The reply to reads issued during mount (the "Signs in to" line's read);
  *  same encoding as `statusReplies`. */
 let mountStatus: unknown;
-/** True once the picker has mounted: reads from then on are click-time reads. */
+/** True once the picker has mounted: reads from then on are click-time reads
+ *  unless a `web-integration-changed` event issued them. */
 let mounted: boolean;
-/** `get_web_integration_status` calls issued during mount. */
-let readsAtMount: number;
+/** The reply to the hook's re-read that `fireWebIntegrationChanged` issues. */
+let eventReply: unknown;
+let inEvent: boolean;
+/** Which phase issued each `get_web_integration_status` read. */
+let readLog: ("mount" | "event" | "click")[];
+/** The reply to `cognito_sign_in`; `undefined` answers success. An Error
+ *  rejects, a Promise is returned as-is. */
+let signInReply: unknown;
 
 function replyOf(reply: unknown): Promise<unknown> {
   if (reply instanceof Promise) return reply;
   return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply);
 }
 
+/** Answer a status read by the phase that issued it: mount reads get
+ *  `mountStatus`, event re-reads `eventReply`, and only click-time reads draw
+ *  on `statusReplies` — so neither of the first two can consume a queued reply. */
+function routedRead(): Promise<unknown> {
+  if (!mounted) {
+    readLog.push("mount");
+    return replyOf(mountStatus);
+  }
+  if (inEvent) {
+    readLog.push("event");
+    return replyOf(eventReply);
+  }
+  readLog.push("click");
+  return replyOf(statusReplies.length > 0 ? statusReplies.shift() : REMOTE);
+}
+
 beforeEach(() => {
   statusReplies = [];
   mountStatus = REMOTE;
   mounted = false;
-  readsAtMount = 0;
+  eventReply = undefined;
+  inEvent = false;
+  readLog = [];
+  signInReply = undefined;
+  listeners.clear();
   invokeMock.mockReset();
   invokeMock.mockImplementation((cmd: string) => {
     switch (cmd) {
       case "github_list_repos":
         return Promise.resolve({ signed_in: false, connected: false, repos: [] });
       case "get_web_integration_status":
-        if (!mounted) return replyOf(mountStatus);
-        return replyOf(statusReplies.length > 0 ? statusReplies.shift() : REMOTE);
+        return routedRead();
       case "cognito_sign_in":
+        if (signInReply !== undefined) return replyOf(signInReply);
         return Promise.resolve({ userId: "u", email: null, tenantId: null, deviceId: "d" });
       case "cognito_pending_sign_in":
         return Promise.resolve(PENDING_NO_BROWSER);
@@ -104,9 +137,9 @@ function calls(cmd: string) {
   return invokeMock.mock.calls.filter(([c]) => c === cmd);
 }
 
-/** `get_web_integration_status` reads issued after mount (the click path's). */
+/** `get_web_integration_status` reads the click path issued. */
 function clickReads() {
-  return calls("get_web_integration_status").slice(readsAtMount);
+  return readLog.filter((phase) => phase === "click");
 }
 
 const q = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
@@ -122,7 +155,22 @@ async function mount() {
   await settle();
   expect(q('[data-testid="wizard-github-sign-in"]')).not.toBeNull();
   mounted = true;
-  readsAtMount = calls("get_web_integration_status").length;
+  // The mount issues exactly one status read — SignInButton's hook.
+  expect(readLog).toEqual(["mount"]);
+}
+
+/** Fire `web-integration-changed`; the hook's re-read is answered by `reply`. */
+async function fireWebIntegrationChanged(reply: unknown) {
+  const handler = listeners.get("web-integration-changed");
+  expect(handler).toBeDefined();
+  eventReply = reply;
+  inEvent = true;
+  try {
+    handler!({});
+  } finally {
+    inEvent = false;
+  }
+  await settle();
 }
 
 async function click(sel: string) {
@@ -243,6 +291,7 @@ const MACHINE_LOCAL = {
   backendUrlMachineLocal: true,
   backendUrlRefused: false,
 };
+const OTHER_REMOTE = { ...REMOTE, backendUrl: "https://other.example.com" };
 const NOTHING_SAVED = {
   backendUrl: "",
   settingsFault: null,
@@ -302,9 +351,11 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-reason")).toBeNull();
   });
 
-  it("after a click, names the target the click decided, not the mount read's", async () => {
-    // The line first names the saved remote; the click's own read answers
-    // machine-local, so the gate signs in to production and the line follows.
+  it("while a click's sign-in is in flight, names the target that click decided; after it settles, the live status again", async () => {
+    let finishSignIn!: (v: unknown) => void;
+    signInReply = new Promise((r) => {
+      finishSignIn = r;
+    });
     mountStatus = REMOTE;
     statusReplies = [MACHINE_LOCAL];
     await mount();
@@ -318,6 +369,11 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(calls("cognito_sign_in")).toEqual([
       ["cognito_sign_in", { backendUrl: "https://api.qontinui.io" }],
     ]);
+    await act(async () =>
+      finishSignIn({ userId: "u", email: null, tenantId: null, deviceId: "d" }),
+    );
+    await settle();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
   });
 
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {
@@ -331,5 +387,46 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-line")).toBeNull();
     expect(q("#signin-target-reason")).toBeNull();
     expect(calls("cognito_sign_in")).toHaveLength(0);
+  });
+
+  it("after a failed sign-in, a web-integration-changed re-read drives the line again", async () => {
+    signInReply = new Error("sign-in failed");
+    mountStatus = REMOTE;
+    statusReplies = [REMOTE];
+    await mount();
+    await click(SIGN_IN);
+    expect(host.textContent).toContain("sign-in failed");
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    await fireWebIntegrationChanged(OTHER_REMOTE);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
+    expect(clickReads()).toHaveLength(1);
+    expect(readLog.filter((phase) => phase === "event")).toHaveLength(1);
+  });
+
+  it("an unbounded click then 'Sign in to api.qontinui.io': no line while held or running, then the live status", async () => {
+    let finishSignIn!: (v: unknown) => void;
+    signInReply = new Promise((r) => {
+      finishSignIn = r;
+    });
+    mountStatus = REMOTE;
+    statusReplies = [NO_VERDICT];
+    await mount();
+    await click(SIGN_IN);
+    expect(q("#signin-fallback-notice")).not.toBeNull();
+    expect(q("#signin-target-line")).toBeNull();
+    await click("#signin-fallback-production");
+    expect(q("#signin-fallback-notice")).toBeNull();
+    // The held sign-in runs to a target this line was not told: no line.
+    expect(q("#signin-target-line")).toBeNull();
+    await act(async () =>
+      finishSignIn({ userId: "u", email: null, tenantId: null, deviceId: "d" }),
+    );
+    await settle();
+    expect(calls("cognito_sign_in")).toEqual([
+      ["cognito_sign_in", { backendUrl: "https://api.qontinui.io" }],
+    ]);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    await fireWebIntegrationChanged(OTHER_REMOTE);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
   });
 });

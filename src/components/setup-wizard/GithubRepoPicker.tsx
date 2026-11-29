@@ -377,9 +377,10 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
   // after one re-read) starts no sign-in; SignInButton renders the choice.
   const fallback = useGateSignInFallback<null>(signInTo);
   const { withhold: withholdSignIn, clear: clearSignInFallback } = fallback;
-  // The latest click's own decision, which SignInButton's "Signs in to" line
-  // shows in place of the mount-time read once a click has decided.
-  const [clickDecision, setClickDecision] = useState<SignInDecision | null>(null);
+  // The decision of the click whose sign-in is IN FLIGHT, and only while it
+  // is (cleared in `signIn`'s `finally`), which SignInButton's "Signs in to"
+  // line shows; once the sign-in settles the live status drives the line.
+  const [inFlight, setInFlight] = useState<SignInDecision | null>(null);
 
   const signIn = useCallback(async () => {
     setSigningIn(true);
@@ -388,15 +389,19 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
     // Same target LoginScreen uses (see savedBackendUrl.ts): the command
     // writes the URL it signed in against back into settings. Never rejects.
     const decision = await resolveSignInDecision("gate");
-    setClickDecision(decision);
-    if (!decision.bounded) {
-      // No sign-in is in flight: "Opening browser…" and PendingSignInNotice
-      // both read `signingIn`.
-      setSigningIn(false);
-      withholdSignIn(decision, null);
-      return;
+    setInFlight(decision);
+    try {
+      if (!decision.bounded) {
+        // No sign-in is in flight: "Opening browser…" and PendingSignInNotice
+        // both read `signingIn`.
+        setSigningIn(false);
+        withholdSignIn(decision, null);
+        return;
+      }
+      await signInTo(null, decision.target);
+    } finally {
+      setInFlight(null);
     }
-    await signInTo(null, decision.target);
   }, [signInTo, withholdSignIn, clearSignInFallback]);
 
   const cloneSelected = useCallback(async () => {
@@ -496,7 +501,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
               signingIn={signingIn}
               onSignIn={signIn}
               fallback={fallback}
-              clickDecision={clickDecision}
+              inFlight={inFlight}
             />
           )}
         </div>
@@ -525,7 +530,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
           signingIn={signingIn}
           onSignIn={signIn}
           fallback={fallback}
-          clickDecision={clickDecision}
+          inFlight={inFlight}
         />
         <PendingSignInNotice active={signingIn} noBrowserHint={NO_BROWSER_HINT.setupWizard} />
         {signInError && (
@@ -708,13 +713,13 @@ function SignInButton({
   signingIn,
   onSignIn,
   fallback,
-  clickDecision,
+  inFlight,
 }: {
   signingIn: boolean;
   onSignIn: () => Promise<void>;
   fallback: GateSignInFallbackState<null>;
-  /** The latest click's decision; wins over the mount-time status once set. */
-  clickDecision: SignInDecision | null;
+  /** The decision of the click whose sign-in is in flight, else `null`. */
+  inFlight: SignInDecision | null;
 }) {
   // Display only: `onSignIn` decides its target afresh, never from this.
   const { decisionStatus } = useSavedBackendStatus();
@@ -739,7 +744,11 @@ function SignInButton({
           </>
         )}
       </button>
-      <SignInTargetLine status={decisionStatus} decision={clickDecision} />
+      <SignInTargetLine
+        status={decisionStatus}
+        inFlight={inFlight}
+        hidden={fallback.fallback !== null || (signingIn && inFlight === null)}
+      />
       {fallback.fallback && (
         <SignInFallbackNotice
           decision={fallback.fallback.decision}

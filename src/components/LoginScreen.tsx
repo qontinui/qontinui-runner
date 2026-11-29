@@ -142,10 +142,10 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
   // The saved-backend status the "Signs in to" line is drawn from. Display
   // only: the handlers below decide their target afresh, never from this.
   const { decisionStatus } = useSavedBackendStatus();
-  // The latest click's own decision. Once a click has decided, the line shows
-  // THAT decision (hidden when it is unbounded), so it never names a target the
-  // click did not use.
-  const [clickDecision, setClickDecision] = useState<SignInDecision | null>(null);
+  // The decision of the click whose sign-in is IN FLIGHT, and only while it
+  // is: each handler clears it in its `finally`, so once a sign-in settles the
+  // live status (and its `web-integration-changed` re-reads) drives the line.
+  const [inFlight, setInFlight] = useState<SignInDecision | null>(null);
 
   /**
    * Start a Hosted-UI Cognito sign-in. `provider` jumps straight into a
@@ -163,16 +163,20 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
     // ("gate") screen (see savedBackendUrl.ts): the command writes the URL it
     // signed in against back into settings. Never rejects.
     const decision = await resolveSignInDecision("gate");
-    setClickDecision(decision);
-    if (!decision.bounded) {
-      // No sign-in is in flight: clear what was set above, so neither the
-      // button spinner nor PendingSignInNotice claims one.
-      setLoading(false);
-      setPending(null);
-      fallback.withhold(decision, { kind: "hosted", provider });
-      return;
+    setInFlight(decision);
+    try {
+      if (!decision.bounded) {
+        // No sign-in is in flight: clear what was set above, so neither the
+        // button spinner nor PendingSignInNotice claims one.
+        setLoading(false);
+        setPending(null);
+        fallback.withhold(decision, { kind: "hosted", provider });
+        return;
+      }
+      await runHostedSignIn(provider, decision.target);
+    } finally {
+      setInFlight(null);
     }
-    await runHostedSignIn(provider, decision.target);
   };
 
   const handlePasswordSignIn = async () => {
@@ -182,13 +186,17 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
     fallback.clear();
 
     const decision = await resolveSignInDecision("gate");
-    setClickDecision(decision);
-    if (!decision.bounded) {
-      setPwLoading(false);
-      fallback.withhold(decision, { kind: "password", email, password });
-      return;
+    setInFlight(decision);
+    try {
+      if (!decision.bounded) {
+        setPwLoading(false);
+        fallback.withhold(decision, { kind: "password", email, password });
+        return;
+      }
+      await runPasswordSignIn(email, password, decision.target);
+    } finally {
+      setInFlight(null);
     }
-    await runPasswordSignIn(email, password, decision.target);
   };
 
   /**
@@ -398,7 +406,11 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
           </button>
 
           {/* The backend a sign-in targets, when that is bounded. */}
-          <SignInTargetLine status={decisionStatus} decision={clickDecision} />
+          <SignInTargetLine
+            status={decisionStatus}
+            inFlight={inFlight}
+            hidden={fallback.fallback !== null || ((loading || pwLoading) && inFlight === null)}
+          />
 
           {/* Divider: "or sign in with email" */}
           <div className="flex items-center gap-3" aria-hidden="true">
