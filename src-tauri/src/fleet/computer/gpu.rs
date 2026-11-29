@@ -383,17 +383,26 @@ fn abandoned_still_alive() -> bool {
 /// The most stdout a reading may have (16 rows need well under 8 KiB).
 const MAX_STDOUT: u64 = 64 * 1024;
 
-/// Run the query `cmd` under `timeout`. Polls `try_wait` (no thread, no task
-/// — same shape as `fleet::command_succeeds_within`). A wedged child is
+/// Run the query `cmd` under `timeout`. Polls `try_wait` for the child's exit
+/// (same shape as `fleet::command_succeeds_within`); the only thread is the
+/// post-exit stdout reader of [`read_stdout_within`]. A wedged child is
 /// killed and, if it is still not reaped after [`REAP_GRACE`], parked in
 /// [`ABANDONED`] — never waited on without bound, and never joined by a
 /// second one. Output is read only after exit, so a child that fills its
-/// pipe simply times out.
+/// pipe simply times out. The post-exit read is bounded too (see
+/// [`read_stdout_within`]): an exited child can leave a descendant holding
+/// the pipe open, and that must not stall the probe.
 fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReading {
-    use std::io::Read;
     if abandoned_still_alive() {
         tracing::debug!(
             "fleet::computer::gpu: an earlier nvidia-smi is still wedged — gpus UNKNOWN"
+        );
+        return NvidiaReading::Failed;
+    }
+    if stuck_reader_pending() {
+        tracing::debug!(
+            "fleet::computer::gpu: an earlier nvidia-smi's stdout is still held open — \
+             gpus UNKNOWN"
         );
         return NvidiaReading::Failed;
     }
@@ -436,14 +445,17 @@ fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReadi
                     );
                     return NvidiaReading::Failed;
                 }
-                let mut buf = Vec::new();
-                let read = child
-                    .stdout
-                    .take()
-                    .map(|s| s.take(MAX_STDOUT + 1).read_to_end(&mut buf));
+                let Some(stdout) = child.stdout.take() else {
+                    return NvidiaReading::Failed;
+                };
+                let Some(buf) =
+                    read_stdout_within(stdout, timeout.saturating_sub(started.elapsed()))
+                else {
+                    return NvidiaReading::Failed;
+                };
                 // More than MAX_STDOUT is not a reading we would publish whole,
                 // and a silent cut on a line boundary would parse as complete.
-                if !matches!(read, Some(Ok(_))) || buf.len() as u64 > MAX_STDOUT {
+                if buf.len() as u64 > MAX_STDOUT {
                     return NvidiaReading::Failed;
                 }
                 return match std::str::from_utf8(&buf) {
@@ -464,6 +476,76 @@ fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReadi
                 give_up(child);
                 return NvidiaReading::Failed;
             }
+        }
+    }
+}
+
+/// What a post-exit stdout reader sends: the bytes read, or the read error.
+type ReaderResult = std::io::Result<Vec<u8>>;
+
+/// The receiver of a post-exit stdout reader that outlived its deadline,
+/// kept so no new measurement starts until that reader finishes (see
+/// [`read_stdout_within`]).
+static STUCK_READER: std::sync::Mutex<Option<std::sync::mpsc::Receiver<ReaderResult>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a parked stdout reader is still blocked (clearing it once it has
+/// finished or its thread is gone).
+fn stuck_reader_pending() -> bool {
+    let Ok(mut g) = STUCK_READER.lock() else {
+        return true;
+    };
+    match g.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+        None => false,
+        Some(Err(std::sync::mpsc::TryRecvError::Empty)) => true,
+        Some(_) => {
+            *g = None;
+            false
+        }
+    }
+}
+
+/// The least time the post-exit read is given, even when the child exited
+/// right at the deadline: output already in the pipe is read in well under
+/// this, so a child that finished in time is not failed for the read.
+const MIN_READ_GRACE: Duration = Duration::from_millis(100);
+
+/// Read up to `MAX_STDOUT + 1` bytes of an exited child's stdout, waiting at
+/// most `remaining` (floored at [`MIN_READ_GRACE`]) for EOF. `None` on a read
+/// error or on expiry — UNKNOWN, never a partial reading.
+///
+/// The read runs on its own thread because EOF arrives only when EVERY
+/// holder of the pipe's write end has closed it, and an exited child may
+/// have left a descendant (`sh -c 'sleep 30 & exit 0'`) holding it while
+/// writing nothing. On expiry that thread is abandoned (it ends when the
+/// descendant closes the pipe) and its receiver is parked in
+/// [`STUCK_READER`], so — as with [`ABANDONED`] — no new measurement starts
+/// while it lives, and stuck readers cannot pile up one per probe.
+fn read_stdout_within(stdout: std::process::ChildStdout, remaining: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("gpu-probe-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let read = stdout.take(MAX_STDOUT + 1).read_to_end(&mut buf);
+            let _ = tx.send(read.map(|_| buf));
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    match rx.recv_timeout(remaining.max(MIN_READ_GRACE)) {
+        Ok(Ok(buf)) => Some(buf),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            tracing::warn!(
+                "fleet::computer::gpu: nvidia-smi exited but its stdout stayed open \
+                 (a descendant holds it) — gpus UNKNOWN; no new measurement until it closes"
+            );
+            if let Ok(mut g) = STUCK_READER.lock() {
+                *g = Some(rx);
+            }
+            None
         }
     }
 }
@@ -1137,6 +1219,68 @@ mod tests {
         // Reaped inside REAP_GRACE, so nothing was parked and the next
         // measurement runs.
         assert!(!abandoned_still_alive());
+        assert_eq!(
+            run_command(
+                stub("printf 'Example GPU, 8188, 999.10, 8.6\\n'"),
+                Duration::from_secs(5)
+            ),
+            NvidiaReading::Gpus(vec![nv("Example GPU", 8188, "999.10", Some("8.6"))])
+        );
+    }
+
+    /// Finding 32433bba: the post-exit stdout read used to be unbounded. Here
+    /// `sh` exits 0 at once while a background `sleep` inherits its stdout
+    /// and writes nothing, so EOF never arrives until that `sleep` exits. The
+    /// read must give up inside `timeout` and answer UNKNOWN.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_child_whose_descendant_holds_stdout_fails_within_timeout() {
+        let _serial = run_command_lock();
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let started = std::time::Instant::now();
+        let reading = run_command(
+            {
+                // The path rides as `$1`, never spliced into the script.
+                let mut c = stub("sleep 30 & echo $! > \"$1\"; exit 0");
+                c.arg("sh").arg(&pidfile);
+                c
+            },
+            Duration::from_secs(2),
+        );
+        let elapsed = started.elapsed();
+        // Kill the descendant before asserting, so a failure leaves nothing
+        // behind; its exit also closes the pipe and ends the reader thread.
+        if let Some(pid) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            // SAFETY: kill(2) on a pid this test's own stub spawned.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        // `sh` writes the pid before it exits, so a missing pidfile means it
+        // was killed at the timeout and the post-exit read never ran: that
+        // would pass below without exercising the bound at all.
+        assert!(
+            pidfile.exists(),
+            "sh did not exit inside the timeout, so the post-exit read was never reached"
+        );
+        assert_eq!(reading, NvidiaReading::Failed);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the post-exit read waited {elapsed:?} on a pipe a descendant held open"
+        );
+        // While the reader is parked no new measurement starts; once the
+        // killed descendant's pipe closes it clears within milliseconds. The
+        // 40 s deadline is only a safety margin.
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while stuck_reader_pending() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked stdout reader never finished"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(
             run_command(
                 stub("printf 'Example GPU, 8188, 999.10, 8.6\\n'"),
