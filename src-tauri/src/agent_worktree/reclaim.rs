@@ -174,12 +174,16 @@ static POLLER_LAST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::n
 pub(super) const ON_DEMAND_PULL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default timeout of the BACKGROUND poller's pull. Nobody waits on the
-/// poller, so it can ride out a coord that answers in 20-50 s, which the 15 s
-/// on-demand bound could not (plan
+/// poller, so it can ride out a slow coord, which the 15 s on-demand bound
+/// could not (plan
 /// `2026-11-28-reclaimable-survey-serves-the-reclaim-pollers-last-good-coord-pull`).
+/// 120 s, not 60 s: the plan's Phase 1 measurement put coord's reclaim route at
+/// p50 18.4 s and p90 41.3 s with one sample at 58.9 s, which a 60 s bound
+/// clears by about a second. The pull runs off the request path once per
+/// 300 s tick, so the longer bound costs no caller anything.
 /// Override via `QONTINUI_WORKTREE_RECLAIM_PULL_TIMEOUT_SECS`, clamped to
 /// [`POLLER_PULL_TIMEOUT_FLOOR_SECS`]..=[`POLLER_PULL_TIMEOUT_CEILING_SECS`].
-const DEFAULT_POLLER_PULL_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_POLLER_PULL_TIMEOUT_SECS: u64 = 120;
 /// Never shorter than the on-demand bound.
 const POLLER_PULL_TIMEOUT_FLOOR_SECS: u64 = 15;
 /// Always under the 300 s default cadence, so one pull never outlives its tick.
@@ -3216,13 +3220,13 @@ pub(in crate::agent_worktree) mod tests {
         reset_last_good_pull_for_test();
     }
 
-    /// The poller's timeout: 60 s by default, clamped to 15..=240.
+    /// The poller's timeout: 120 s by default, clamped to 15..=240.
     #[test]
-    fn poller_pull_timeout_defaults_to_60s_and_is_clamped() {
-        assert_eq!(poller_pull_timeout_from(None), Duration::from_secs(60));
+    fn poller_pull_timeout_defaults_to_120s_and_is_clamped() {
+        assert_eq!(poller_pull_timeout_from(None), Duration::from_secs(120));
         assert_eq!(
             poller_pull_timeout_from(Some("garbage")),
-            Duration::from_secs(60)
+            Duration::from_secs(120)
         );
         assert_eq!(
             poller_pull_timeout_from(Some("90")),
