@@ -1641,6 +1641,23 @@ mod tenant_bindings_event_tests {
             notified > coord_url,
             "finalize_signed_in: announce only after 6b's ensure_coord_url"
         );
+        // Both arms of step 6: the announce sits at the fn body's own depth
+        // (four spaces), never inside a block that could make it conditional
+        // (a secondary runner's sign-in lands credentials too).
+        let line_start = body
+            .get(..notified)
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |i| i + 1);
+        let indent = body
+            .get(line_start..notified)
+            .unwrap_or_default()
+            .split("crate::")
+            .next()
+            .unwrap_or_default();
+        assert_eq!(
+            indent, "    ",
+            "finalize_signed_in: the announce is unconditional, at the fn body's top level"
+        );
 
         let apply = body_of(
             "src/commands/web_integration.rs",
@@ -1651,7 +1668,7 @@ mod tenant_bindings_event_tests {
             "apply_web_integration_settings announces through the helper"
         );
         assert!(
-            !apply.contains("emit(WEB_INTEGRATION_CHANGED_EVENT"),
+            !apply.contains("WEB_INTEGRATION_CHANGED_EVENT"),
             "apply_web_integration_settings must not emit the event directly"
         );
     }
