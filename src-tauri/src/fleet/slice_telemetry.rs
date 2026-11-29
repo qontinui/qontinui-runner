@@ -25,11 +25,8 @@
 //! * the session class's memory, from the `memory.current` of the same
 //!   cgroups that split classes as session work (`cpu::memory`);
 //! * which cgroups hold the host's swap, from `memory.swap.current` of every
-//!   cgroup to depth 3 ([`swap_attribution_from`]). The host sample's swap
-//!   gauges cannot tell guest pages from tmpfs residue from a live working
-//!   set; per-cgroup swap attributes all of it (nawa, 2026-11-28: the depth-1
-//!   cgroups summed to the whole of used swap, where process `VmSwap` plus
-//!   the tmpfs census reached 67 %).
+//!   cgroup to depth 3 (`swap`, which says why the host's swap gauges are not
+//!   enough).
 //!
 //! # Not supported is not zero
 //!
@@ -51,7 +48,8 @@
 //! keys extend that contract: a `cpu` object inside each watched slice's
 //! entry, and `cpu_attribution`, a top-level key that is not a slice; the
 //! session class's memory is another, `memory_attribution`, and the swap
-//! breakdown the third, `swap_attribution`:
+//! breakdown the third, `swap_attribution` (its full key set is in the `swap`
+//! module):
 //!
 //! ```text
 //! cgroup_slices = {"ci-runners.slice": {"memory_current": N,
@@ -62,7 +60,7 @@
 //!                  "cpu_attribution": {"session_usec": N, "ci_usec": N, ...},
 //!                  "memory_attribution": {"session_bytes": N, ...},
 //!                  "swap_attribution": {"maxdepth": 3,
-//!                      "depth1_sum_bytes": N | null,
+//!                      "depth1_sum_bytes": N | null, "cgroups_unread": n,
 //!                      "rows": [{"path": "ci.slice/ci-runners.slice",
 //!                                "depth": 2, "swap_bytes": N,
 //!                                "swapcached_bytes": N | null}, ...]}}
@@ -93,6 +91,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 mod cpu;
+mod swap;
 
 /// The slices watched, in publish order. A slice that does not exist on the
 /// machine is absent from the published map.
@@ -158,9 +157,8 @@ pub(crate) fn parse_bytes(text: &str) -> Option<u64> {
 }
 
 /// One key of a `memory.stat` file (`key value` lines, bytes for the size
-/// keys). `None` when the key is not there or its value does not parse: an
-/// older kernel's `memory.stat` has no `swapcached` line, and that is no
-/// reading, never `0`.
+/// keys). `None` when the key is not there or its value does not parse: a
+/// `memory.stat` with no `swapcached` line is no reading, never `0`.
 pub(crate) fn parse_stat_key(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let mut it = line.split_whitespace();
@@ -459,269 +457,11 @@ pub(crate) fn read_psi(proc_pressure: &Path) -> Map<String, Value> {
     m
 }
 
-/// The `cgroup_slices` key holding the per-cgroup swap breakdown. It names no
-/// slice, so every reader that grades slice memory skips it as it skips
-/// `cpu_attribution` (coord's `resource_headroom_slice::is_slice_key`,
-/// qontinui-web's `isSliceKey`).
-const SWAP_ATTRIBUTION_KEY: &str = "swap_attribution";
-
-/// How deep under the cgroup root the swap walk reads. Depth 1 is the root's
-/// own children (`ci.slice`); depth 3 reaches a unit inside a nested slice
-/// (`ci.slice/ci-winvm.slice/machine-qemu\x2d2\x2dqontinui\x2dwinvm.scope`,
-/// `ci.slice/ci-runners.slice/actions.runner.*.service`).
-pub(crate) const SWAP_WALK_MAXDEPTH: usize = 3;
-
-/// Most cgroups one swap walk reads. A busy host holds a few hundred cgroups
-/// to depth 3 (merytshost: 140); a container host can hold thousands. The walk
-/// is breadth first, so a walk cut short here has read every shallower cgroup
-/// before any deeper one, and its depth-1 sum is withheld only when the cut
-/// fell at depth 1.
-pub(crate) const SWAP_WALK_MAX_NODES: usize = 2048;
-
-/// Most `swap_attribution` rows published.
-pub(crate) const SWAP_ROWS_MAX: usize = 5;
-
-/// A walked child holding at least this percentage of its parent's swap
-/// carries the attribution in its parent's place (the deepest-row rule).
-const DOMINANT_CHILD_PCT: u128 = 90;
-
-/// One `memory.swap.current` read.
-enum SwapRead {
-    Bytes(u64),
-    /// The cgroup was removed between its listing and the read: its charge
-    /// moved to its parent, and nothing was left unread.
-    Gone,
-    /// The cgroup is there and the file is missing or does not parse: swap
-    /// accounting is off for it, or the read failed. No reading, never `0`.
-    Unknown,
-}
-
-fn read_swap_current(dir: &Path) -> SwapRead {
-    match fs::read_to_string(dir.join("memory.swap.current")) {
-        Ok(text) => parse_bytes(&text).map_or(SwapRead::Unknown, SwapRead::Bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.is_dir() => SwapRead::Gone,
-        Err(_) => SwapRead::Unknown,
-    }
-}
-
-/// A cgroup the swap walk read.
-struct SwapNode {
-    /// The cgroup's directory, for the reads that follow.
-    dir: PathBuf,
-    /// The cgroup's path relative to the cgroup root, `/`-separated, as
-    /// published.
-    path: String,
-    depth: usize,
-    /// Its `memory.swap.current`, descendants included.
-    swap: u64,
-    /// The largest `memory.swap.current` among the children the walk read
-    /// that can be rows.
-    max_child: Option<u64>,
-    /// `path` fits [`cpu::MAX_PUBLISHED_NAME_BYTES`] as written into the
-    /// JSON, so the cgroup can be a row. One that does not is counted in the
-    /// depth-1 sum but is no row, carries no parent's row and is not walked
-    /// into (its children's paths are longer still), which keeps the
-    /// `cgroup_slices` document inside coord's size cap.
-    publishable: bool,
-}
-
-impl SwapNode {
-    /// A walked child holds at least [`DOMINANT_CHILD_PCT`] % of this
-    /// cgroup's swap, so the child carries the attribution instead.
-    fn has_dominant_child(&self) -> bool {
-        self.max_child
-            .is_some_and(|c| u128::from(c) * 100 >= u128::from(self.swap) * DOMINANT_CHILD_PCT)
-    }
-}
-
-/// The breadth-first walk [`swap_attribution_from`] runs.
-struct SwapWalk {
-    /// Every cgroup read, shallower before deeper.
-    nodes: Vec<SwapNode>,
-    /// Cgroups the walk may still read.
-    budget: usize,
-    /// Every depth-1 cgroup was listed and read.
-    depth1_whole: bool,
-    /// The walk stopped at [`SWAP_WALK_MAX_NODES`] with cgroups left unread.
-    cut: bool,
-}
-
-impl SwapWalk {
-    /// List `dir`'s child cgroups and read each one's swap, as depth-`depth`
-    /// children of node `parent` (`None`: the cgroup root). A child whose
-    /// reading is unknown is not walked further.
-    fn expand(&mut self, dir: &Path, parent: Option<usize>, depth: usize) {
-        if self.budget == 0 {
-            self.cut = true;
-            self.short(depth);
-            return;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            self.short(depth);
-            return;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                self.short(depth);
-                continue;
-            };
-            match entry.file_type() {
-                Ok(t) if t.is_dir() => {}
-                // A control file.
-                Ok(_) => continue,
-                Err(_) => {
-                    self.short(depth);
-                    continue;
-                }
-            }
-            if self.budget == 0 {
-                self.cut = true;
-                self.short(depth);
-                return;
-            }
-            self.budget -= 1;
-            let child = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let path = match parent {
-                Some(p) => format!("{}/{name}", self.nodes[p].path),
-                None => name.into_owned(),
-            };
-            match read_swap_current(&child) {
-                SwapRead::Bytes(swap) => {
-                    let publishable = cpu::published_len(&path) <= cpu::MAX_PUBLISHED_NAME_BYTES;
-                    if let (Some(p), true) = (parent, publishable) {
-                        let max = &mut self.nodes[p].max_child;
-                        *max = Some(max.map_or(swap, |m| m.max(swap)));
-                    }
-                    self.nodes.push(SwapNode {
-                        dir: child,
-                        path,
-                        depth,
-                        swap,
-                        max_child: None,
-                        publishable,
-                    });
-                }
-                SwapRead::Gone => {}
-                SwapRead::Unknown => self.short(depth),
-            }
-        }
-    }
-
-    /// A cgroup at `depth` went unread.
-    fn short(&mut self, depth: usize) {
-        if depth == 1 {
-            self.depth1_whole = false;
-        }
-    }
-}
-
-/// The `swap_attribution` breakdown of the cgroup tree under `cgroup_root`:
-///
-/// ```text
-/// {"maxdepth": 3, "depth1_sum_bytes": N | null,
-///  "rows": [{"path": "ci.slice/ci-winvm.slice/machine-qemu\\x2d2\\x2dqontinui\\x2dwinvm.scope",
-///            "depth": 3, "swap_bytes": N, "swapcached_bytes": N | null}, ...]}
-/// ```
-///
-/// It reads `memory.swap.current` of every cgroup to `maxdepth` (at least 1)
-/// under the root, breadth first and at most [`SWAP_WALK_MAX_NODES`] of them,
-/// from cgroupfs alone: no `/proc` walk, since this runs every 30 s. The root
-/// itself is no row (the host root has no `memory.swap.current`).
-///
-/// * `depth1_sum_bytes` sums the depth-1 cgroups, and is `null` when one of
-///   them could not be listed or read. The file is HIERARCHICAL (a cgroup's
-///   reading includes its descendants'), so the depth-1 sum is the tree's
-///   total and rows at different depths are never summed.
-/// * `rows` is at most [`SWAP_ROWS_MAX`] cgroups, largest `swap_bytes` first
-///   (ties by path), under the DEEPEST-ROW rule: a cgroup with a walked child
-///   holding at least [`DOMINANT_CHILD_PCT`] % of its swap is dropped, and
-///   that child carries the attribution instead; then the largest remaining
-///   are taken. A slice spread over many units keeps its own row. Rows nest
-///   (`ci.slice` and its VM scope can both be rows), which is why `depth` and
-///   the depth-1 sum are carried. A cgroup holding no swap is no row, nor is
-///   one whose path is too long to publish ([`SwapNode::publishable`]).
-/// * `swapcached_bytes` is the row's `memory.stat` `swapcached`, read only for
-///   the published rows, and `null` when the key is absent or unreadable.
-///
-/// `None` when no cgroup yielded a reading: swap accounting is absent (no
-/// `memory.swap.current` anywhere) or the root could not be listed. A cgroup
-/// whose reading is unknown is not walked further, so its children are no
-/// rows, and its parent keeps its row.
-pub(crate) fn swap_attribution_from(
-    cgroup_root: &Path,
-    maxdepth: usize,
-    max_nodes: usize,
-) -> Option<Value> {
-    let maxdepth = maxdepth.max(1);
-    let mut walk = SwapWalk {
-        nodes: Vec::new(),
-        budget: max_nodes,
-        depth1_whole: true,
-        cut: false,
-    };
-    walk.expand(cgroup_root, None, 1);
-    let mut next = 0;
-    while next < walk.nodes.len() {
-        let depth = walk.nodes[next].depth;
-        if depth < maxdepth && walk.nodes[next].publishable {
-            let dir = walk.nodes[next].dir.clone();
-            walk.expand(&dir, Some(next), depth + 1);
-        }
-        next += 1;
-    }
-    if walk.cut {
-        tracing::debug!(
-            read = walk.nodes.len(),
-            max_nodes,
-            "slice telemetry: swap walk stopped at its cgroup budget; deeper cgroups left unread"
-        );
-    }
-    if walk.nodes.is_empty() {
-        return None;
-    }
-    let depth1_sum_bytes = if walk.depth1_whole {
-        walk.nodes
-            .iter()
-            .filter(|n| n.depth == 1)
-            .try_fold(0u64, |sum, n| sum.checked_add(n.swap))
-    } else {
-        None
-    };
-    let mut kept: Vec<&SwapNode> = walk
-        .nodes
-        .iter()
-        .filter(|n| n.publishable && n.swap > 0 && !n.has_dominant_child())
-        .collect();
-    kept.sort_by(|a, b| b.swap.cmp(&a.swap).then_with(|| a.path.cmp(&b.path)));
-    kept.truncate(SWAP_ROWS_MAX);
-    let rows: Vec<Value> = kept
-        .into_iter()
-        .map(|n| {
-            let swapcached =
-                read(&n.dir.join("memory.stat")).and_then(|t| parse_stat_key(&t, "swapcached"));
-            json!({
-                "path": n.path,
-                "depth": n.depth,
-                "swap_bytes": n.swap,
-                "swapcached_bytes": swapcached,
-            })
-        })
-        .collect();
-    Some(json!({
-        "maxdepth": maxdepth,
-        "depth1_sum_bytes": depth1_sum_bytes,
-        "rows": rows,
-    }))
-}
-
 /// Assemble the three fields from the two roots. `None` fields stay `None`
 /// (unmeasured); a slices map with no watched slice in it is a real answer:
 /// the unified hierarchy was read and none of the watched slices exists here.
 /// From the first call on such a map can still hold `memory_attribution` and
-/// `swap_attribution` ([`swap_attribution_from`]), and from the second
-/// `cpu_attribution`.
+/// `swap_attribution` (`swap`), and from the second `cpu_attribution`.
 ///
 /// The CPU keys of `cgroup_slices` are deltas since the previous call for the
 /// same `cgroup_root`, which this keeps between calls, so a first call carries
@@ -759,10 +499,7 @@ pub(crate) fn collect_from(cgroup_root: &Path, proc_pressure: &Path) -> SliceTel
         crate::ci_node::cgroup::dispatch_counts,
         &mut mem,
     );
-    if let Some(swap) = swap_attribution_from(cgroup_root, SWAP_WALK_MAXDEPTH, SWAP_WALK_MAX_NODES)
-    {
-        mem.insert(SWAP_ATTRIBUTION_KEY.into(), swap);
-    }
+    swap::attach(cgroup_root, &mut mem);
     let system = read_psi(proc_pressure);
 
     let psi = if system.is_empty() && slice_psi.is_empty() {
@@ -1025,88 +762,6 @@ mod tests {
         assert_eq!(t, SliceTelemetry::not_supported());
     }
 
-    const MIB: u64 = 1024 * 1024;
-
-    /// The VM scope's real name carries systemd's `\x2d` escapes. A backslash
-    /// separates paths on Windows, where the fixture names it plainly.
-    #[cfg(unix)]
-    const VM_SCOPE: &str = r"machine-qemu\x2d2\x2dqontinui\x2dwinvm.scope";
-    #[cfg(not(unix))]
-    const VM_SCOPE: &str = "machine-qemu-2-qontinui-winvm.scope";
-
-    fn swap_file(root: &Path, rel: &str, mib: u64) {
-        write(
-            root,
-            &format!("{rel}/memory.swap.current"),
-            &format!("{}\n", mib * MIB),
-        );
-    }
-
-    fn stat_file(root: &Path, rel: &str, swapcached_mib: u64) {
-        write(
-            root,
-            &format!("{rel}/memory.stat"),
-            &format!(
-                "anon 1\nfile 2\nswapcached {}\nshmem 3\n",
-                swapcached_mib * MIB
-            ),
-        );
-    }
-
-    /// nawa's tree on 2026-11-28 (the plan's Evidence), in MiB: the Windows
-    /// VM's scope holds all of `ci-winvm.slice`; `ci-runners.slice` holds its
-    /// swap spread over 60 runner units plus charge no unit holds; the user
-    /// manager holds nearly all of `user.slice`. The root has no
-    /// `memory.swap.current`, as on a real host.
-    fn nawa_swap_tree() -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
-        let r = d.path();
-        write(r, "cgroup.controllers", "cpuset cpu io memory pids\n");
-        let vm = format!("ci.slice/ci-winvm.slice/{VM_SCOPE}");
-        swap_file(r, "ci.slice", 34_611);
-        swap_file(r, "ci.slice/ci-winvm.slice", 22_118);
-        swap_file(r, &vm, 22_118);
-        // Deeper than the walk reads: never walked, so never a row.
-        swap_file(r, &format!("{vm}/libvirt"), 22_118);
-        swap_file(r, "ci.slice/ci-runners.slice", 12_493);
-        for n in 0..60 {
-            swap_file(
-                r,
-                &format!("ci.slice/ci-runners.slice/actions.runner.ci-{n}.service"),
-                200,
-            );
-        }
-        swap_file(r, "user.slice", 1_331);
-        swap_file(r, "user.slice/user-1000.slice", 1_300);
-        swap_file(r, "user.slice/user-1000.slice/user@1000.service", 1_250);
-        swap_file(
-            r,
-            "user.slice/user-1000.slice/user@1000.service/app.slice",
-            1_250,
-        );
-        swap_file(r, "system.slice", 1_331);
-        swap_file(r, "system.slice/docker-a.scope", 400);
-        swap_file(r, "system.slice/ssh.service", 10);
-        swap_file(r, "init.scope", 1);
-        swap_file(r, "sys-kernel-debug.mount", 0);
-        stat_file(r, "ci.slice", 4_000);
-        stat_file(r, &vm, 900);
-        stat_file(r, "ci.slice/ci-runners.slice", 3_100);
-        // A kernel whose memory.stat has no swapcached line.
-        write(r, "system.slice/memory.stat", "anon 1\nfile 2\n");
-        // user@1000.service has no memory.stat at all.
-        d
-    }
-
-    fn row_paths(attribution: &Value) -> Vec<&str> {
-        attribution["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["path"].as_str().unwrap())
-            .collect()
-    }
-
     #[test]
     fn stat_key_reads_one_key_and_an_absent_key_is_none() {
         let stat = "anon 10\nswapcached 4096\nshmem 7\n";
@@ -1115,7 +770,7 @@ mod tests {
         assert_eq!(
             parse_stat_key("anon 10\nfile 2\n", "swapcached"),
             None,
-            "an older kernel's memory.stat: no reading, not 0"
+            "a memory.stat with no swapcached line: no reading, not 0"
         );
         assert_eq!(parse_stat_key("swapcached lots\n", "swapcached"), None);
         assert_eq!(parse_stat_key("swapcached\n", "swapcached"), None);
@@ -1126,214 +781,23 @@ mod tests {
         );
     }
 
-    /// The rendered `swap_attribution` on nawa's shape. The VM scope carries
-    /// the row in `ci-winvm.slice`'s place (it holds 100 % of it), and the
-    /// user manager in `user.slice`'s; `ci.slice` and `ci-runners.slice` keep
-    /// theirs, no child holding 90 % of either; the top-5 cut leaves out
-    /// `docker-a.scope` and the 60 runner units. Rows nest, so they are not
-    /// summed: the depth-1 sum is the total.
+    /// No `memory.swap.current` anywhere is swap accounting absent: the
+    /// published map carries no `swap_attribution` key and no per-slice swap
+    /// keys, never zeros.
     #[test]
-    fn swap_attribution_on_nawas_tree_names_the_vm_scope_in_its_slices_place() {
-        let d = nawa_swap_tree();
-        let a = swap_attribution_from(d.path(), SWAP_WALK_MAXDEPTH, SWAP_WALK_MAX_NODES).unwrap();
-        let vm = format!("ci.slice/ci-winvm.slice/{VM_SCOPE}");
-        assert_eq!(
-            a,
-            json!({
-                "maxdepth": 3,
-                "depth1_sum_bytes": (34_611 + 1_331 + 1_331 + 1) * MIB,
-                "rows": [
-                    {"path": "ci.slice", "depth": 1,
-                     "swap_bytes": 34_611 * MIB, "swapcached_bytes": 4_000 * MIB},
-                    {"path": vm, "depth": 3,
-                     "swap_bytes": 22_118 * MIB, "swapcached_bytes": 900 * MIB},
-                    {"path": "ci.slice/ci-runners.slice", "depth": 2,
-                     "swap_bytes": 12_493 * MIB, "swapcached_bytes": 3_100 * MIB},
-                    {"path": "system.slice", "depth": 1,
-                     "swap_bytes": 1_331 * MIB, "swapcached_bytes": null},
-                    {"path": "user.slice/user-1000.slice/user@1000.service", "depth": 3,
-                     "swap_bytes": 1_250 * MIB, "swapcached_bytes": null},
-                ],
-            })
-        );
-        let paths = row_paths(&a);
-        assert!(
-            !paths.contains(&"ci.slice/ci-winvm.slice"),
-            "the VM scope replaces the slice it fills"
-        );
-        assert!(
-            paths.contains(&"ci.slice/ci-runners.slice"),
-            "a slice spread over many units keeps its own row"
-        );
-        assert!(
-            !paths.contains(&"system.slice/docker-a.scope"),
-            "the sixth-largest row is cut"
-        );
-        assert!(
-            paths
-                .iter()
-                .all(|p| !p.ends_with("/libvirt") && !p.ends_with("/app.slice")),
-            "nothing deeper than maxdepth is walked"
-        );
-        assert!(
-            a["rows"].as_array().unwrap()[3]
-                .as_object()
-                .unwrap()
-                .contains_key("swapcached_bytes"),
-            "an absent swapcached is an explicit null, never 0"
-        );
-    }
-
-    /// The 90 % bar is inclusive: a child holding exactly 90 % of its
-    /// parent's swap carries the row; one holding less leaves the parent its
-    /// own row, beside the child's.
-    #[test]
-    fn a_child_carries_its_parents_row_from_ninety_percent() {
-        for (child, parent_is_row) in [(89, true), (90, false), (100, false)] {
-            let d = tempfile::tempdir().unwrap();
-            write(d.path(), "cgroup.controllers", "memory\n");
-            swap_file(d.path(), "a.slice", 100);
-            swap_file(d.path(), "a.slice/b.service", child);
-            let a = swap_attribution_from(d.path(), 3, 64).unwrap();
-            assert_eq!(
-                row_paths(&a).contains(&"a.slice"),
-                parent_is_row,
-                "child at {child} %"
-            );
-            assert!(row_paths(&a).contains(&"a.slice/b.service"));
-        }
-    }
-
-    /// A reading that could not be taken is `null`, never `0`: a depth-1
-    /// cgroup whose `memory.swap.current` is unreadable (here a directory) or
-    /// does not parse withholds the depth-1 sum, is no row, and is not walked
-    /// into; the readable cgroups still publish their rows.
-    #[test]
-    fn an_unreadable_swap_reading_is_null_never_zero() {
-        let d = tempfile::tempdir().unwrap();
-        let r = d.path();
-        write(r, "cgroup.controllers", "memory\n");
-        swap_file(r, "ci.slice", 500);
-        fs::create_dir_all(r.join("machine.slice/memory.swap.current")).unwrap();
-        swap_file(r, "machine.slice/vm.scope", 9_000);
-        let a = swap_attribution_from(r, 3, 64).unwrap();
-        assert_eq!(a["depth1_sum_bytes"], Value::Null);
-        assert!(a.as_object().unwrap().contains_key("depth1_sum_bytes"));
-        assert_eq!(
-            row_paths(&a),
-            vec!["ci.slice"],
-            "the unreadable cgroup and its subtree are no rows"
-        );
-        assert_eq!(
-            a["rows"][0]["swapcached_bytes"],
-            Value::Null,
-            "no memory.stat"
-        );
-
-        fs::remove_dir_all(r.join("machine.slice/memory.swap.current")).unwrap();
-        write(r, "machine.slice/memory.swap.current", "lots\n");
-        let a = swap_attribution_from(r, 3, 64).unwrap();
-        assert_eq!(
-            a["depth1_sum_bytes"],
-            Value::Null,
-            "a reading that does not parse"
-        );
-    }
-
-    /// The host root has no `memory.swap.current`; a cgroup-namespace root
-    /// does. Either way the root is no row and not in the depth-1 sum.
-    #[test]
-    fn the_root_is_never_a_row() {
-        for root_reading in [None, Some(7_000)] {
-            let d = tempfile::tempdir().unwrap();
-            write(d.path(), "cgroup.controllers", "memory\n");
-            if let Some(mib) = root_reading {
-                write(d.path(), "memory.swap.current", &format!("{}\n", mib * MIB));
-            }
-            swap_file(d.path(), "a.slice", 30);
-            swap_file(d.path(), "b.slice", 12);
-            let a = swap_attribution_from(d.path(), 3, 64).unwrap();
-            assert_eq!(a["depth1_sum_bytes"], json!(42 * MIB), "{root_reading:?}");
-            assert_eq!(row_paths(&a), vec!["a.slice", "b.slice"]);
-        }
-    }
-
-    /// A cgroup whose path would not fit `MAX_PUBLISHED_NAME_BYTES` is no row
-    /// and carries no row in its parent's place, but its swap stays in its
-    /// parent's reading. (Unix only: the fixture's path passes Windows'
-    /// `MAX_PATH`, and the walk runs in production on Linux alone.)
-    #[cfg(unix)]
-    #[test]
-    fn a_path_too_long_to_publish_is_no_row_and_leaves_its_parent_the_row() {
-        let d = tempfile::tempdir().unwrap();
-        let r = d.path();
-        write(r, "cgroup.controllers", "memory\n");
-        let mid = format!("a.slice/{}", "m".repeat(255));
-        let long = format!("{mid}/{}", "l".repeat(255));
-        swap_file(r, "a.slice", 100);
-        swap_file(r, &mid, 100);
-        swap_file(r, &long, 100);
-        assert!(cpu::published_len(&mid) <= cpu::MAX_PUBLISHED_NAME_BYTES);
-        assert!(cpu::published_len(&long) > cpu::MAX_PUBLISHED_NAME_BYTES);
-        let a = swap_attribution_from(r, 3, 64).unwrap();
-        assert_eq!(row_paths(&a), vec![mid.as_str()]);
-        assert_eq!(a["depth1_sum_bytes"], json!(100 * MIB));
-    }
-
-    /// No `memory.swap.current` anywhere is swap accounting absent: no
-    /// `swap_attribution` key and no per-slice swap keys, never zeros. A host
-    /// with swap accounting and nothing swapped is a measured zero.
-    #[test]
-    fn no_swap_accounting_publishes_no_swap_keys_and_no_swap_is_a_measured_zero() {
+    fn no_swap_accounting_publishes_no_swap_keys() {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         write(r, "cgroup.controllers", "memory\n");
         write(r, "ci.slice/memory.current", "9000\n");
         write(r, "ci.slice/ci-runners.slice/memory.current", "900\n");
-        assert_eq!(swap_attribution_from(r, 3, 64), None);
         let t = collect_from(r, &r.join("no-proc/pressure"));
         let slices = t.cgroup_slices.unwrap();
-        assert!(slices.get(SWAP_ATTRIBUTION_KEY).is_none());
+        assert!(slices.get(swap::SWAP_ATTRIBUTION_KEY).is_none());
         let runners = &slices["ci-runners.slice"];
         assert_eq!(runners["memory_current"], json!(900));
         assert!(runners.get("memory_swap_current").is_none());
         assert!(runners.get("swapcached").is_none());
-
-        swap_file(r, "ci.slice", 0);
-        swap_file(r, "ci.slice/ci-runners.slice", 0);
-        assert_eq!(
-            swap_attribution_from(r, 3, 64),
-            Some(json!({"maxdepth": 3, "depth1_sum_bytes": 0, "rows": []}))
-        );
-    }
-
-    /// The walk is bounded: breadth first, so a budget that covers depth 1
-    /// keeps the depth-1 sum whole and only the deeper rows go; one that
-    /// cuts depth 1 withholds the sum. `maxdepth` bounds it the same way.
-    #[test]
-    fn the_swap_walk_is_bounded_breadth_first() {
-        let d = nawa_swap_tree();
-        let total = json!((34_611 + 1_331 + 1_331 + 1) * MIB);
-        // Five depth-1 cgroups: ci, user, system, init, sys-kernel-debug.
-        let a = swap_attribution_from(d.path(), 3, 5).unwrap();
-        assert_eq!(a["depth1_sum_bytes"], total);
-        assert_eq!(
-            row_paths(&a),
-            vec!["ci.slice", "system.slice", "user.slice", "init.scope"],
-            "no child walked, so no parent is replaced"
-        );
-        let a = swap_attribution_from(d.path(), 3, 3).unwrap();
-        assert_eq!(a["depth1_sum_bytes"], Value::Null, "depth 1 itself cut");
-        assert!(row_paths(&a).len() <= 3);
-
-        let a = swap_attribution_from(d.path(), 1, SWAP_WALK_MAX_NODES).unwrap();
-        assert_eq!(a["maxdepth"], json!(1));
-        assert_eq!(a["depth1_sum_bytes"], total);
-        assert!(a["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["depth"] == json!(1)));
     }
 
     /// The payload builder the 30 s publish reads (`collect_from` ->
@@ -1342,6 +806,7 @@ mod tests {
     /// read. A watched slice without the files has neither key.
     #[test]
     fn collect_from_carries_slice_swap_and_the_swap_attribution() {
+        use swap::fixture::{nawa_swap_tree, row_paths, MIB, NAWA_DEPTH1_SUM, VM_SCOPE};
         let d = nawa_swap_tree();
         let r = d.path();
         let builds = "user.slice/user-1000.slice/user@1000.service/agent.slice/agent-builds.slice";
@@ -1361,11 +826,9 @@ mod tests {
             "no file: absent, not 0"
         );
         assert!(builds.get("swapcached").is_none(), "no key: absent, not 0");
-        let a = &slices[SWAP_ATTRIBUTION_KEY];
-        assert_eq!(
-            a["depth1_sum_bytes"],
-            json!((34_611 + 1_331 + 1_331 + 1) * MIB)
-        );
+        let a = &slices[swap::SWAP_ATTRIBUTION_KEY];
+        assert_eq!(a["depth1_sum_bytes"], json!(NAWA_DEPTH1_SUM));
+        assert_eq!(a["cgroups_unread"], json!(0));
         assert_eq!(
             row_paths(a),
             vec![

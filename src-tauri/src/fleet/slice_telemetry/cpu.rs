@@ -226,13 +226,17 @@
 //!
 //! Every name is published only when its JSON form, quotes and escapes
 //! included, fits [`MAX_PUBLISHED_NAME_BYTES`], and at most
-//! [`MAX_CI_CHILDREN`] children are named. That bounds the whole
-//! `cgroup_slices` document at 5 top-level keys (the 3 watched slices,
-//! `cpu_attribution`, and `memory_attribution` (whose few counts and byte
-//! totals add under 1 KiB)), about 12 KiB and depth 4 (a scalar counting 1, as
-//! coord counts), with no NUL (a cgroup name cannot hold one), inside the caps
-//! coord gives the column (`device_resource_slice_telemetry`: 16 keys,
-//! 16 KiB, depth 8) whatever the machine's cgroups are called.
+//! [`MAX_CI_CHILDREN`] children are named. The swap breakdown (`swap`) holds
+//! the same cap on each of its at most five row paths. That bounds the whole
+//! `cgroup_slices` document at 6 top-level keys (the 3 watched slices, each
+//! with its two swap keys, `cpu_attribution`, `memory_attribution`, and
+//! `swap_attribution` with its `cgroups_unread`), 14,607 bytes as coord
+//! measures it (compact JSON) with every number at `u64::MAX`, every name at
+//! the cap and every withheld reason listed, and depth 5 (a swap row's field,
+//! a scalar counting 1, as coord counts), with no NUL (a cgroup name cannot
+//! hold one), inside the caps coord gives the column
+//! (`device_resource_slice_telemetry`: 16 keys, 16 KiB, depth 8) whatever the
+//! machine's cgroups are called.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
