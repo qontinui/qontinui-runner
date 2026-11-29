@@ -2915,15 +2915,14 @@ fn apply_adds_cpu_beside_memory_and_never_makes_an_entry() {
 /// 19 digits, so that their depth-1 sum takes 20.
 const SWAP_ROW_BYTES: u64 = 3_000_000_000_000_000_000;
 
-/// Five swap rows whose paths take the whole published-name cap: five depth-1
-/// cgroups, each holding all its swap in one child, which carries the row.
-/// The other depth-1 cgroups read 0, so the depth-1 sum is published. Returns
-/// the rows' paths. (The full-length paths on unix only: they pass Windows'
+/// A cgroup tree under `root` whose swap breakdown is the longest one: five
+/// rows whose paths take the whole published-name cap, from five depth-1
+/// cgroups that each hold all their swap in one child, which carries the row.
+/// Returns the rows' paths. It is a tree of its own: in the crowded machine's
+/// tree, the watched `ci.slice/ci-runners.slice` reads `u64::MAX` and would be
+/// the largest row. (The full-length paths on unix only: they pass Windows'
 /// `MAX_PATH`, and swap is published on Linux alone.)
 fn swap_rows_at_the_name_cap(root: &Path) -> Vec<String> {
-    for d1 in ["user.slice", "system.slice", "ci.slice"] {
-        write(root, &format!("{d1}/memory.swap.current"), "0\n");
-    }
     // 255 + "/" + 254 = 510 bytes, 512 with the quotes.
     let (parent_fill, child_fill) = if cfg!(unix) { (252, 251) } else { (20, 20) };
     (0..5)
@@ -2984,7 +2983,8 @@ fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
             &format!("anon 1\nswapcached {max}\n"),
         );
     }
-    let long_rows = swap_rows_at_the_name_cap(&m.root);
+    let swap_root = m.root.with_file_name("swap-rows");
+    let long_rows = swap_rows_at_the_name_cap(&swap_root);
     let mut cgroups: Vec<(String, u64)> = vec![
         (String::new(), 10_000_000_000_000),
         ("user.slice".into(), 1_000_000_000_000),
@@ -3027,7 +3027,16 @@ fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
             &mut slices,
         );
     }
-    super::super::swap::attach(&m.root, &mut slices);
+    // The longest swap breakdown, read from its own tree by the walk that
+    // `collect_from` runs.
+    {
+        use super::super::swap::{
+            swap_attribution_from, SWAP_ATTRIBUTION_KEY, SWAP_WALK_MAXDEPTH, SWAP_WALK_MAX_NODES,
+        };
+        let longest = swap_attribution_from(&swap_root, SWAP_WALK_MAXDEPTH, SWAP_WALK_MAX_NODES)
+            .expect("the rows' tree is read");
+        slices.insert(SWAP_ATTRIBUTION_KEY.into(), longest);
+    }
     let doc = Value::Object(slices);
     let bytes = serde_json::to_vec(&doc).unwrap();
     assert_eq!(
@@ -3086,6 +3095,7 @@ fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
         BTreeSet::from(["maxdepth", "depth1_sum_bytes", "cgroups_unread", "rows"])
     );
     assert_eq!(swap["depth1_sum_bytes"], json!(5 * SWAP_ROW_BYTES));
+    assert_eq!(swap["cgroups_unread"], json!(0));
     let rows = swap["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 5);
     for row in rows {
