@@ -6,23 +6,38 @@
  * is not the saved URL, a muted line saying why. Used by LoginScreen and the
  * setup wizard's GitHub step (`GithubRepoPicker` `SignInButton`).
  *
- * Rendered ONLY when the decision is BOUNDED. `status` is the hook's
- * `decisionStatus` (`useSavedBackendStatus`), `null` while the read is pending,
- * after it failed, or while settings are faulted — no line then. A status
- * missing the runner's verdict decides `verdict_missing`, which is unbounded —
- * no line then either: an unbounded target is only a placeholder, and naming it
- * would claim a target the click does not have (the click withholds and asks,
- * `SignInFallbackNotice`).
+ * Which decision it shows:
+ *   - `decision` — the latest CLICK's own decision (`resolveSignInDecision`),
+ *     when a click has decided. It wins, so after a click the line names the
+ *     target that click actually used, never a stale mount-time one.
+ *   - otherwise `status` — the hook's `decisionStatus` (`useSavedBackendStatus`),
+ *     decided for the "gate" surface. It is `null` while the read is pending,
+ *     after it failed, or while settings are faulted — no line then.
  *
- * Display only: the click handlers decide their target afresh through
- * `resolveSignInDecision("gate")`, so this line never influences the URL a
- * sign-in sends.
+ * Rendered ONLY when that decision is BOUNDED. A missing runner verdict
+ * (`verdict_missing`) or an unbounded click decision is a placeholder target,
+ * so no line: naming it would claim a target the click does not have, and the
+ * click withholds and asks instead (`SignInFallbackNotice` alone speaks).
+ *
+ * Display only: the click handlers decide their target through
+ * `resolveSignInDecision("gate")` and pass that decision here afterwards; this
+ * line never influences the URL a sign-in sends.
  */
 
-import { signInDecisionFrom, type SavedBackendStatus } from "@/lib/savedBackendUrl";
+import {
+  signInDecisionFrom,
+  type SavedBackendStatus,
+  type SignInDecision,
+} from "@/lib/savedBackendUrl";
 
-export function SignInTargetLine({ status }: { status: SavedBackendStatus | null }) {
-  const decision = status ? signInDecisionFrom(status, "gate") : null;
+export function SignInTargetLine({
+  status,
+  decision: clickDecision = null,
+}: {
+  status: SavedBackendStatus | null;
+  decision?: SignInDecision | null;
+}) {
+  const decision = clickDecision ?? (status ? signInDecisionFrom(status, "gate") : null);
   if (!decision?.bounded) return null;
   return (
     <div className="text-xs">

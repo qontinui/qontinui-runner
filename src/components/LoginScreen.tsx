@@ -15,7 +15,7 @@ import { useCallback, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LogIn, AlertCircle, Loader2, RotateCcw } from "lucide-react";
 import { createLogger } from "@/lib/logger";
-import { resolveSignInDecision } from "@/lib/savedBackendUrl";
+import { resolveSignInDecision, type SignInDecision } from "@/lib/savedBackendUrl";
 import { useGateSignInFallback } from "@/hooks/useGateSignInFallback";
 import { useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { SignInFallbackNotice } from "@/components/SignInFallbackNotice";
@@ -142,6 +142,10 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
   // The saved-backend status the "Signs in to" line is drawn from. Display
   // only: the handlers below decide their target afresh, never from this.
   const { decisionStatus } = useSavedBackendStatus();
+  // The latest click's own decision. Once a click has decided, the line shows
+  // THAT decision (hidden when it is unbounded), so it never names a target the
+  // click did not use.
+  const [clickDecision, setClickDecision] = useState<SignInDecision | null>(null);
 
   /**
    * Start a Hosted-UI Cognito sign-in. `provider` jumps straight into a
@@ -159,6 +163,7 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
     // ("gate") screen (see savedBackendUrl.ts): the command writes the URL it
     // signed in against back into settings. Never rejects.
     const decision = await resolveSignInDecision("gate");
+    setClickDecision(decision);
     if (!decision.bounded) {
       // No sign-in is in flight: clear what was set above, so neither the
       // button spinner nor PendingSignInNotice claims one.
@@ -177,6 +182,7 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
     fallback.clear();
 
     const decision = await resolveSignInDecision("gate");
+    setClickDecision(decision);
     if (!decision.bounded) {
       setPwLoading(false);
       fallback.withhold(decision, { kind: "password", email, password });
@@ -392,7 +398,7 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
           </button>
 
           {/* The backend a sign-in targets, when that is bounded. */}
-          <SignInTargetLine status={decisionStatus} />
+          <SignInTargetLine status={decisionStatus} decision={clickDecision} />
 
           {/* Divider: "or sign in with email" */}
           <div className="flex items-center gap-3" aria-hidden="true">
