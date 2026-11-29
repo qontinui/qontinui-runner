@@ -41,10 +41,15 @@
 //!   Rows nest (`ci.slice` and its VM scope can both be rows), so they are
 //!   never summed, which is why `depth` and the depth-1 sum are carried. A
 //!   cgroup holding no swap is no row.
-//! * `swapcached_bytes` is the row's `memory.stat` `swapcached`: the part of
-//!   its swap whose pages are also back in memory, since a page swapped in
-//!   keeps its slot charged until the slot is freed. `null` when the key is
-//!   absent or unreadable.
+//! * `swapcached_bytes` is the row's `memory.stat` `swapcached`: the swap
+//!   cache charged to the cgroup's MEMORY side. A page swapped back in keeps
+//!   its slot charged until the slot is freed, so this is usually inside
+//!   `swap_bytes`, but the two are separate charges and need not land on the
+//!   same cgroup: a page faulted in from a slot an offline cgroup owns is
+//!   charged to whoever faulted it. So it can exceed `swap_bytes` (measured
+//!   on merytshost 2026-11-29: 3 of 119 memory cgroups, all under 1 MB of
+//!   swap), and `swap_bytes - swapcached_bytes` is neither a floor nor
+//!   non-negative. `null` when the key is absent or unreadable.
 //! * `cgroups_unread` counts the memory cgroups the walk found to `maxdepth`
 //!   and did not read, and is always published, `0` included. A memory cgroup
 //!   goes unread when its `memory.swap.current` is missing or does not parse,
@@ -61,8 +66,7 @@
 //! cgroup: it has no `memory.swap.current` because its parent does not enable
 //! the controller for it, and its charge is wholly inside its parent's
 //! reading (merytshost's `system.slice/systemd-udevd.service/udev`, under
-//! systemd 257). It is no row and is not counted, as the swap census
-//! (qontinui-claude-config `scripts/swap-tmpfs-census.sh`) classifies it.
+//! systemd 257). It is no row and is not counted.
 //!
 //! The key is absent when no cgroup yielded a reading: swap accounting is off
 //! (no `memory.swap.current` anywhere), or the root could not be listed. It is
