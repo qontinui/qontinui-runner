@@ -462,14 +462,23 @@ pub fn facts_for_session(
 /// on the next turn boundary, so a paste on top of it is a second, racing
 /// prompt.
 ///
-/// **The rule is the lifecycle kernel's**, not a second one:
+/// **A stricter, unbalanced subset of the lifecycle kernel's rule**, kept
+/// separate until the kernel's transcript distiller lands:
 /// `session_lifecycle::evaluate::transcript` (`RecordKind::Queue { id,
-/// dequeue }`, and its "an unbalanced enqueue newer than the process start"
-/// pass) reads a queued notice as an `enqueue` at or after the live process's
-/// start that no matching dequeue has balanced. The kernel takes distilled
-/// records and has no reader of the raw transcript line, so this reads the
-/// raw line under that rule. The two can be joined when the kernel's
-/// transcript distiller lands.
+/// dequeue }`) reads a queued notice as an `enqueue` at or after the live
+/// process's start that no dequeue OF THE SAME ID has balanced. This reader
+/// sees no id on the raw line and balances nothing: an enqueue since the start
+/// is a queued notice, and any other queue operation is UNKNOWN. The kernel
+/// takes distilled records and has no reader of the raw transcript line, which
+/// is why this one exists.
+///
+/// **Accepted liveness cost.** Nothing returns this to `Ok(false)` within the
+/// process's life: once anything is enqueued after the start, the answer is
+/// `Ok(true)` (the CLI wrote nothing when it took the input) or `Err` (it
+/// wrote some other operation), so a single queued prompt shuts the paste arm
+/// for that pane until `claude` restarts. That is the fail-closed direction —
+/// the message stays pending and surfaced — and it lasts only until a fixture
+/// measures the balancing operation.
 ///
 /// **What is measured, and what is not.** The only `queue-operation` shape in
 /// any fixture in this repo is `{"type":"queue-operation","operation":

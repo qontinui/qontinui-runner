@@ -1415,14 +1415,16 @@ async fn paste_gate(
     let work_child = work_child_of(top.pid, look.snapshot());
     activity_admits(&work_child)?;
 
-    // The screen, then the registry once more: a turn that began while the
-    // reads above ran shows here (the record turns `busy`) even when the
-    // screen has not repainted yet. The re-read is one small file.
+    // The registry once more, then the screen LAST: a turn that began while
+    // the reads above ran shows in the record (it turns `busy`) even when the
+    // screen has not repainted yet, and the screen read stays the final check
+    // before the paste, so nothing typed during the (bounded, up to
+    // `REGISTRY_READ_TIMEOUT`) re-read goes unseen.
+    let registry_at_paste = crate::terminal::graceful_exit::registry_status_for(top).await;
     let composer_ready = typed_prompt_ready(&term.grid_screen()).is_ok();
     if !composer_ready {
         return Err(GateMiss::PromptNotEmpty);
     }
-    let registry_at_paste = crate::terminal::graceful_exit::registry_status_for(top).await;
     admit(&GateInputs {
         platform_measured,
         draft,
