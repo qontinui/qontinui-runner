@@ -611,7 +611,7 @@ respond GET "$(list_path 1)" 1 hang ''
 respond GET "$(list_path 1)" default 200 "$(page_body 1 321,in_progress)"
 orphan 321
 # COMPLETE_ORPHANS_CALL_TIMEOUT bounds every gh call in the run, not only the
-# hung one, so it must outlast an ordinary stub call on a slow runner. At the
+# hung one, so it must outlast an ordinary stub call on a slow CI host. At the
 # old 1 s timeout a second listing call also timed out (qontinui-coord CI job
 # 140839368296, sleeps '2 5'). Only the timeout ends the hang. Any other call
 # that reaches 5 s, or a hung call whose start-up alone reaches 5 s before the
