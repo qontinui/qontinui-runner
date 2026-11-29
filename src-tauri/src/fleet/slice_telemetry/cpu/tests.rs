@@ -2911,10 +2911,48 @@ fn apply_adds_cpu_beside_memory_and_never_makes_an_entry() {
     );
 }
 
+/// The swap held by each of the five rows [`swap_rows_at_the_name_cap`] makes:
+/// 19 digits, so that their depth-1 sum takes 20.
+const SWAP_ROW_BYTES: u64 = 3_000_000_000_000_000_000;
+
+/// Five swap rows whose paths take the whole published-name cap: five depth-1
+/// cgroups, each holding all its swap in one child, which carries the row.
+/// The other depth-1 cgroups read 0, so the depth-1 sum is published. Returns
+/// the rows' paths. (The full-length paths on unix only: they pass Windows'
+/// `MAX_PATH`, and swap is published on Linux alone.)
+fn swap_rows_at_the_name_cap(root: &Path) -> Vec<String> {
+    for d1 in ["user.slice", "system.slice", "ci.slice"] {
+        write(root, &format!("{d1}/memory.swap.current"), "0\n");
+    }
+    // 255 + "/" + 254 = 510 bytes, 512 with the quotes.
+    let (parent_fill, child_fill) = if cfg!(unix) { (252, 251) } else { (20, 20) };
+    (0..5)
+        .map(|i| {
+            let parent = format!("p{i}-{}", "x".repeat(parent_fill));
+            let row = format!("{parent}/c{i}-{}", "y".repeat(child_fill));
+            for rel in [&parent, &row] {
+                write(
+                    root,
+                    &format!("{rel}/memory.swap.current"),
+                    &format!("{SWAP_ROW_BYTES}\n"),
+                );
+            }
+            write(
+                root,
+                &format!("{row}/memory.stat"),
+                &format!("swapcached {}\n", u64::MAX),
+            );
+            row
+        })
+        .collect()
+}
+
 /// coord's `device_resource_slice_telemetry` stores `cgroup_slices` only inside
 /// its caps (16 top-level keys, 16 KiB, depth 8, no NUL), and the whole column
-/// as NULL otherwise, memory readings included. This also pins the
-/// attribution's key set.
+/// as NULL otherwise, memory readings included. The document carries every
+/// key the runner publishes: the slices' swap keys at `u64::MAX`, and five
+/// swap rows whose paths take the published-name cap. This also pins the
+/// attribution's and the swap breakdown's key sets.
 #[test]
 fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
     let u = unit();
@@ -2933,7 +2971,20 @@ fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
             &format!("{w}/memory.events"),
             "low 0\nhigh 3\nmax 0\noom 0\noom_kill 0\n",
         );
+        // The slice's two swap keys, at their longest.
+        let max = u64::MAX;
+        write(
+            &m.root,
+            &format!("{w}/memory.swap.current"),
+            &format!("{max}\n"),
+        );
+        write(
+            &m.root,
+            &format!("{w}/memory.stat"),
+            &format!("anon 1\nswapcached {max}\n"),
+        );
     }
+    let long_rows = swap_rows_at_the_name_cap(&m.root);
     let mut cgroups: Vec<(String, u64)> = vec![
         (String::new(), 10_000_000_000_000),
         ("user.slice".into(), 1_000_000_000_000),
@@ -2976,8 +3027,14 @@ fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
             &mut slices,
         );
     }
+    super::super::swap::attach(&m.root, &mut slices);
     let doc = Value::Object(slices);
     let bytes = serde_json::to_vec(&doc).unwrap();
+    assert_eq!(
+        doc.as_object().unwrap().len(),
+        6,
+        "the module docs' key count"
+    );
     assert!(doc.as_object().unwrap().len() <= 16);
     assert!(bytes.len() <= 16 * 1024, "{} bytes", bytes.len());
     assert!(json_depth(&doc) <= 8);
@@ -3017,6 +3074,27 @@ fn the_published_map_stays_inside_coords_caps_on_a_crowded_machine() {
             json!(1_048_576),
             "{w}: memory kept"
         );
+        assert_eq!(doc[w]["memory_swap_current"], json!(u64::MAX), "{w}");
+        assert_eq!(doc[w]["swapcached"], json!(u64::MAX), "{w}");
+    }
+    let swap = doc[super::super::swap::SWAP_ATTRIBUTION_KEY]
+        .as_object()
+        .expect("the swap breakdown is published");
+    let swap_keys: BTreeSet<&str> = swap.keys().map(String::as_str).collect();
+    assert_eq!(
+        swap_keys,
+        BTreeSet::from(["maxdepth", "depth1_sum_bytes", "cgroups_unread", "rows"])
+    );
+    assert_eq!(swap["depth1_sum_bytes"], json!(5 * SWAP_ROW_BYTES));
+    let rows = swap["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        let path = row["path"].as_str().unwrap();
+        assert!(long_rows.iter().any(|r| r == path), "{path}");
+        if cfg!(unix) {
+            assert_eq!(published_len(path), MAX_PUBLISHED_NAME_BYTES, "{path}");
+        }
+        assert_eq!(row["swapcached_bytes"], json!(u64::MAX));
     }
     let a = &doc[ATTRIBUTION_KEY];
     assert_eq!(
