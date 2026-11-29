@@ -16,6 +16,7 @@ pub mod auto_response;
 pub mod auto_response_fleet;
 pub mod child_path; // The base PATH every hosted-session child is composed from (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path)
 pub mod claude_resume_sniff;
+pub(crate) mod cli_availability; // An account migration holds for a stably launchable `claude` (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 4)
 pub mod close_authority;
 pub mod commit_report;
 pub mod context_watcher;
@@ -29,6 +30,7 @@ pub mod holder_boot_sweep;
 pub mod holder_census;
 #[cfg(test)]
 mod idle_chrome_replay;
+pub mod input_funnel; // The pane's input funnel exposed: draft state + writer-tagged input history (plan 2026-10-28-one-session-lifecycle-authority, Phase 80)
 pub mod interceptor;
 pub mod launch_failure; // The identity shim's launch-failure reports (plan 2026-11-10-migration-holds-for-missing-claude-cli)
 pub mod layout; // The terminal↔confirmed-session join + registered tab labels behind terminal_list, GET /terminal-pages and GET /terminal-layout
@@ -43,6 +45,7 @@ pub mod pane_io;
 pub mod pane_output;
 pub mod phantom_turn;
 pub mod remote_pane_io;
+pub(crate) mod respawn_launch; // Did a respawn attempt ever launch the CLI? The cap-refund evidence (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 5)
 pub mod respawn_liveness; // Is the resumed CLI alive? The proof + retry-then-rollback every `--resume` respawn passes (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 mod scan_gate;
 pub mod scan_interval;
