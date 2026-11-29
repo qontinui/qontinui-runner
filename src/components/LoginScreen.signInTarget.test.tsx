@@ -597,6 +597,19 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-reason")).toBeNull();
   });
 
+  it("shows no line while the click's own status read is pending", async () => {
+    mountStatus = REMOTE;
+    statusReplies = [new Promise(() => {})];
+    await render();
+    expect(q("#signin-target-line")).not.toBeNull();
+    await click('[data-testid="cognito-sign-in"]');
+    // Busy, with no decision yet: the line names nothing it cannot back.
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+    expect(calls("cognito_sign_in")).toHaveLength(0);
+  });
+
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {
     mountStatus = REMOTE;
     statusReplies = [NO_VERDICT];
