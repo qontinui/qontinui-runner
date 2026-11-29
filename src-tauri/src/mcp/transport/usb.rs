@@ -244,7 +244,7 @@ impl UsbTransport {
     pub async fn device_wlan_ip(&self, adb_serial: &str) -> Result<Option<String>, TransportError> {
         adb_helper::get_wlan_ipv4(adb_serial.to_string())
             .await
-            .map_err(|e| TransportError::AdbCommandFailed(e))
+            .map_err(TransportError::AdbCommandFailed)
     }
 }
 
