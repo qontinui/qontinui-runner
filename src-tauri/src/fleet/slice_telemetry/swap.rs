@@ -136,7 +136,7 @@ fn read_swap_current(dir: &Path) -> SwapRead {
 /// A cgroup directory with no `memory.swap.current`: not a memory cgroup, a
 /// memory cgroup whose file is missing, or removed since its listing (then it
 /// has no `cgroup.controllers` and no directory either). Classified by its
-/// own `cgroup.controllers`, as the swap census classifies it.
+/// own `cgroup.controllers`.
 fn without_swap_file(dir: &Path) -> SwapRead {
     match fs::read_to_string(dir.join("cgroup.controllers")) {
         Ok(controllers) if !controllers.split_whitespace().any(|c| c == "memory") => {
