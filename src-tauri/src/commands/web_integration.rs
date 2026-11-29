@@ -1641,22 +1641,30 @@ mod tenant_bindings_event_tests {
             notified > coord_url,
             "finalize_signed_in: announce only after 6b's ensure_coord_url"
         );
-        // Both arms of step 6: the announce sits at the fn body's own depth
-        // (four spaces), never inside a block that could make it conditional
-        // (a secondary runner's sign-in lands credentials too).
+        // Both arms of step 6 (a secondary runner's sign-in lands credentials
+        // too): the announce sits at the fn body's own depth (four spaces of
+        // leading whitespace), so it is not nested in a block, and no early
+        // `return` or `?` sits between 6b and it.
         let line_start = body
             .get(..notified)
             .and_then(|head| head.rfind('\n'))
             .map_or(0, |i| i + 1);
-        let indent = body
-            .get(line_start..notified)
-            .unwrap_or_default()
-            .split("crate::")
-            .next()
-            .unwrap_or_default();
+        let line = body.get(line_start..notified).unwrap_or_default();
+        let indent = line.len() - line.trim_start().len();
         assert_eq!(
-            indent, "    ",
-            "finalize_signed_in: the announce is unconditional, at the fn body's top level"
+            indent, 4,
+            "finalize_signed_in: the announce is not nested in a block (fn body depth)"
+        );
+        assert!(
+            line.trim_start()
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == ':'),
+            "finalize_signed_in: the announce is a statement of its own line"
+        );
+        let after_6b = body.get(coord_url..notified).unwrap_or_default();
+        assert!(
+            !after_6b.contains("return") && !after_6b.contains('?'),
+            "finalize_signed_in: no early return or `?` between 6b and the announce"
         );
 
         let apply = body_of(
