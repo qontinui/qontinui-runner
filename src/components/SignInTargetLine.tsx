@@ -11,7 +11,9 @@
  *     exists (`SignInFallbackNotice` alone speaks, so an unbounded click needs
  *     no stored decision), and while a sign-in runs that no click decided here
  *     (a held sign-in the notice's Retry or production button started), whose
- *     target this line does not know.
+ *     target this line does not know, and from a sign-in settling until the
+ *     status re-read it triggers answers (the hook's `refreshing`): the status
+ *     read before it predates the URL `finalize_signed_in` wrote back.
  *   - `inFlight` — the decision of the click whose sign-in is IN FLIGHT, and
  *     only while it is: the screen clears it when that sign-in settles
  *     (success, failure, cancel or withhold).

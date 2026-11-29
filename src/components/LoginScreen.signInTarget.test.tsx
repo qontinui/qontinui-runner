@@ -10,10 +10,12 @@
  * automatic re-read on the re-readable arms) starts no sign-in: the
  * SignInFallbackNotice asks first.
  *
- * The screen also reads the status ONCE at mount (`useSavedBackendStatus`) for
- * its display-only "Signs in to" line. That mount read is answered by
- * `mountStatus`, never from the click-time `statusReplies` queue, and the
- * click-time read counts (`clickReads()`) exclude it.
+ * The screen also reads the status itself (`useSavedBackendStatus`) for its
+ * display-only "Signs in to" line: ONCE at mount, again on each
+ * `web-integration-changed`, and once each time a sign-in settles. Every
+ * status read is routed by the phase that issued it (`routedRead`): `mount`,
+ * `event`, `settle` or `click`. Only click reads draw on the `statusReplies`
+ * queue, and the click-time read counts (`clickReads()`) exclude the rest.
  */
 
 import { act } from "react";
@@ -72,9 +74,15 @@ function replyOf(reply: unknown): Promise<unknown> {
   return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply);
 }
 
-/** Answer a status read by the phase that issued it: mount reads get
- *  `mountStatus`, event re-reads `eventReply`, and only click-time reads draw
- *  on `clickReply` — so neither of the first two can consume a queued reply. */
+/** Answer a status read by the phase that issued it, so only click-time reads
+ *  draw on `clickReply`:
+ *    - `mount` — before `render()` / `clickSignIn()` marked the mount done:
+ *      `mountStatus` (`status` when unset).
+ *    - `event` — issued by `fireWebIntegrationChanged`: `eventReply`.
+ *    - `settle` — the re-read after a settled sign-in: `settleReply`, or what
+ *      the runner would now hold (`defaultSettleReply`).
+ *    - `click` — everything else: `clickReply()`.
+ *  The screen's single hook never remounts, so there is no remount phase. */
 function routedRead(clickReply: () => unknown): Promise<unknown> {
   if (!mounted) {
     readLog.push("mount");
@@ -603,11 +611,33 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     await render();
     expect(q("#signin-target-line")).not.toBeNull();
     await click('[data-testid="cognito-sign-in"]');
+    expect(q('[data-testid="cognito-sign-in"]')).not.toBeNull();
     // Busy, with no decision yet: the line names nothing it cannot back.
     expect(clickReads()).toHaveLength(1);
     expect(q("#signin-target-line")).toBeNull();
     expect(q("#signin-target-reason")).toBeNull();
     expect(calls("cognito_sign_in")).toHaveLength(0);
+  });
+
+  it("shows no line from a sign-in settling until its settle re-read answers", async () => {
+    // The status changed between mount and click: the pre-sign-in status
+    // (backend.example.com) must not be shown once the sign-in settles.
+    let answerSettle!: (v: unknown) => void;
+    settleReply = new Promise((r) => {
+      answerSettle = r;
+    });
+    mountStatus = REMOTE;
+    statusReplies = [MACHINE_LOCAL];
+    await render();
+    await click('[data-testid="cognito-sign-in"]');
+    expect(calls("cognito_sign_in")).toHaveLength(1);
+    expect(settleReads()).toHaveLength(1);
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+    await act(async () => answerSettle(savedRemote("https://api.qontinui.io")));
+    await settle();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")).toBeNull();
   });
 
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {

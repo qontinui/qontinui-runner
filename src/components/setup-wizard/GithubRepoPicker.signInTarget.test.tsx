@@ -494,11 +494,40 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     await mount();
     expect(q("#signin-target-line")).not.toBeNull();
     await click(SIGN_IN);
+    expect(q(SIGN_IN)).not.toBeNull();
     // Busy, with no decision yet: the line names nothing it cannot back.
     expect(clickReads()).toHaveLength(1);
     expect(q("#signin-target-line")).toBeNull();
     expect(q("#signin-target-reason")).toBeNull();
     expect(calls("cognito_sign_in")).toHaveLength(0);
+  });
+
+  it("shows no line from a sign-in settling until its settle re-read answers", async () => {
+    // The status changed between mount and click: the pre-sign-in status
+    // (backend.example.com) must not be shown once the sign-in settles.
+    let answerSettle!: (v: unknown) => void;
+    settleReply = new Promise((r) => {
+      answerSettle = r;
+    });
+    mountStatus = REMOTE;
+    statusReplies = [MACHINE_LOCAL];
+    await mount();
+    await click(SIGN_IN);
+    expect(calls("cognito_sign_in")).toHaveLength(1);
+    expect(readsOf("settle")).toHaveLength(1);
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+    await act(async () =>
+      answerSettle({
+        backendUrl: "https://api.qontinui.io",
+        settingsFault: null,
+        backendUrlMachineLocal: false,
+        backendUrlRefused: false,
+      }),
+    );
+    await settle();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")).toBeNull();
   });
 
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {

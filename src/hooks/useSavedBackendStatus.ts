@@ -35,13 +35,19 @@
  *     first read under the issue-order guard). For a consumer that knows the
  *     saved status just changed — a gate screen whose sign-in settled. A no-op
  *     only once unmounted.
+ *   - `refreshing` — true from a `refresh()` until the LATEST-ISSUED read
+ *     settles (ok or failed): while it is true, `lastStatus` predates the
+ *     change the caller knows of, so a gate screen shows no target. A read
+ *     issued after the refresh supersedes it and clears the flag when IT
+ *     settles, so a superseded refresh never leaves it stuck; nothing sets
+ *     state after unmount.
  *
  * A status missing the runner's verdict fields is `known` here: the operator
  * surfaces name that doubt beside the effective target before the click
  * (`signInTargetExplanation`), because a re-read cannot fix build skew.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -86,6 +92,7 @@ export interface SavedBackendStatusState<T extends SavedBackendStatus> {
   reading: boolean;
   retry: () => void;
   refresh: () => void;
+  refreshing: boolean;
 }
 
 export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBackendStatus>({
@@ -100,6 +107,9 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
   // `reading` is exactly "a Retry was made and the latest-issued read has not
   // settled" — a superseding read keeps it set until THAT read settles.
   const [retryArmed, setRetryArmed] = useState(false);
+  // Set by `refresh()`; cleared, like `retryArmed`, only when the
+  // latest-issued read settles.
+  const [refreshArmed, setRefreshArmed] = useState(false);
   // Issue order of reads (mount + each `web-integration-changed` + Retry). Reads
   // overlap and may settle out of order; only the latest-issued may set state.
   const issuedSeq = useRef(0);
@@ -125,11 +135,13 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
           setLastStatus(next);
           setLatestFailed(false);
           setRetryArmed(false);
+          setRefreshArmed(false);
         },
         (err: unknown) => {
           if (!isLatest()) return;
           setLatestFailed(true);
           setRetryArmed(false);
+          setRefreshArmed(false);
           onReadErrorRef.current?.(err);
         },
       );
@@ -165,7 +177,10 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
   }, [phase, reading]);
 
   const refresh = useCallback(() => {
-    issueReadRef.current?.();
+    const issueRead = issueReadRef.current;
+    if (!issueRead) return;
+    setRefreshArmed(true);
+    issueRead();
   }, []);
 
   return {
@@ -175,6 +190,7 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
     reading,
     retry,
     refresh,
+    refreshing: refreshArmed,
   };
 }
 
@@ -183,7 +199,9 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
  * sign-in-in-flight flag) goes from true to false while no fallback hold
  * exists (`held`). A withheld click also drops `busy`, but sets the hold in
  * the same update, so it re-reads nothing — no sign-in ran. Never fires on
- * mount: the previous value starts at the mount-time `busy`.
+ * mount: the previous value starts at the mount-time `busy`. A layout effect,
+ * so the re-read (and the hook's `refreshing`) is under way before the settled
+ * frame is painted.
  *
  * Why: `finalize_signed_in` rewrites `web_integration.backend_url` to the URL
  * it signed in against and emits no `web-integration-changed`, so the status
@@ -191,7 +209,7 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
  */
 export function useRefreshOnSettle(busy: boolean, held: boolean, refresh: () => void): void {
   const wasBusy = useRef(busy);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (wasBusy.current && !busy && !held) refresh();
     wasBusy.current = busy;
   }, [busy, held, refresh]);

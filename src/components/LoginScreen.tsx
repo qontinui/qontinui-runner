@@ -144,11 +144,12 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
   // is re-read on `web-integration-changed` and whenever a sign-in here
   // settles (hosted, password, or one held and run from the fallback notice):
   // `finalize_signed_in` rewrites the saved URL without emitting that event.
-  const { decisionStatus, refresh } = useSavedBackendStatus();
+  const { decisionStatus, refresh, refreshing } = useSavedBackendStatus();
   useRefreshOnSettle(loading || pwLoading, fallback.fallback !== null, refresh);
   // The decision of the click whose sign-in is IN FLIGHT, and only while it
-  // is: each handler clears it in its `finally`, after which the re-read
-  // status drives the line.
+  // is: each handler clears it in its `finally`. Then no line until the settle
+  // re-read answers (`refreshing`) — the status before it predates the sign-in
+  // — and after that the re-read status drives the line.
   const [inFlight, setInFlight] = useState<SignInDecision | null>(null);
 
   /**
@@ -413,7 +414,11 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
           <SignInTargetLine
             status={decisionStatus}
             inFlight={inFlight}
-            hidden={fallback.fallback !== null || ((loading || pwLoading) && inFlight === null)}
+            hidden={
+              fallback.fallback !== null ||
+              ((loading || pwLoading) && inFlight === null) ||
+              refreshing
+            }
           />
 
           {/* Divider: "or sign in with email" */}
