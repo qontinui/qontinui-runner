@@ -88,6 +88,9 @@ impl Runner {
                 // read timeout against that tail, not the median.
                 .timeout_connect(Duration::from_secs(5))
                 .timeout_read(Duration::from_secs(20))
+                // And an overall bound on each request, so a peer that
+                // trickles bytes cannot hold a read open past it.
+                .timeout(Duration::from_secs(20))
                 .build(),
         }
     }
