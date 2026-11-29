@@ -269,7 +269,7 @@ const MAX_CI_CHILDREN: usize = 16;
 /// Longest cgroup name or path published as a string, measured as written into
 /// the JSON ([`published_len`]): a raw name can grow up to six times when
 /// escaped, so its raw length bounds nothing.
-const MAX_PUBLISHED_NAME_BYTES: usize = 512;
+pub(super) const MAX_PUBLISHED_NAME_BYTES: usize = 512;
 /// The longest interval a CPU delta is published over: four 30 s publish
 /// periods, the age at which the plan's D2 calls a sample stale.
 pub(super) const MAX_INTERVAL_USEC: u64 = 120_000_000;
