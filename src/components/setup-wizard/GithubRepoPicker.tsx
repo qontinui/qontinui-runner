@@ -5,7 +5,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { resolveSignInDecision } from "@/lib/savedBackendUrl";
 import { useGateSignInFallback, type GateSignInFallbackState } from "@/hooks/useGateSignInFallback";
+import { useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { SignInFallbackNotice } from "@/components/SignInFallbackNotice";
+import { SignInTargetLine } from "@/components/SignInTargetLine";
 import {
   NO_BROWSER_HINT,
   PendingSignInNotice,
@@ -686,8 +688,8 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
 
 /** The wizard's in-place "Sign in to Qontinui" CTA, shared by the signed_out and
  *  expired-session views so both offer the identical affordance — including
- *  the unbounded-target notice, rendered here so both views get it from one
- *  place. */
+ *  the bounded "Signs in to" line and the unbounded-target notice, rendered
+ *  here so both views get them from one place. */
 function SignInButton({
   signingIn,
   onSignIn,
@@ -697,6 +699,8 @@ function SignInButton({
   onSignIn: () => Promise<void>;
   fallback: GateSignInFallbackState<null>;
 }) {
+  // Display only: `onSignIn` decides its target afresh, never from this.
+  const { decisionStatus } = useSavedBackendStatus();
   return (
     <div className="flex flex-col gap-2 min-w-0">
       <button
@@ -718,6 +722,7 @@ function SignInButton({
           </>
         )}
       </button>
+      <SignInTargetLine status={decisionStatus} />
       {fallback.fallback && (
         <SignInFallbackNotice
           decision={fallback.fallback.decision}
