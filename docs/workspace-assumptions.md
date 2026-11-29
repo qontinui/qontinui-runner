@@ -8,7 +8,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 
 | class | rows | hits | unreviewed | fallback_correct | dev_only_surface | defect |
 |---|---:|---:|---:|---:|---:|---:|
-| `repo_layout` | 66 | 79 | 51 | 13 | 2 | 0 |
+| `repo_layout` | 67 | 80 | 51 | 14 | 2 | 0 |
 | `dev_ports` | 28 | 28 | 26 | 0 | 2 | 0 |
 | `supervisor_dependency` | 57 | 57 | 0 | 47 | 4 | 6 |
 | `tenant_literal` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -16,9 +16,9 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 113 | 114 | 96 | 17 | 0 | 0 |
+| `os_bound_tooling` | 115 | 116 | 96 | 19 | 0 | 0 |
 
-## `repo_layout` (66 rows)
+## `repo_layout` (67 rows)
 
 | file | symbol | excerpt | n | disposition | capability |
 |---|---|---|---:|---|---|
@@ -72,6 +72,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/fleet.rs` | `SkillParityViolation::describe` | `qontinui-claude-config has no readable .claude/skills/{rel} — \` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/fleet.rs` | `SkillParityViolation::describe` | `qontinui-claude-config/.claude/skills/{rel} — sessions read the \` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/fleet.rs` | `const SKILL_SOURCE_REL` | `const SKILL_SOURCE_REL: &[&str] = &["qontinui-claude-config", ".claude", "skills"];` | 1 | unreviewed | — (no CAPABILITY_SPECS row) |
+| `src/fleet/workload_census.rs` | `class_of_unit` | `if unit.starts_with("qontinui-supervisor") {` | 1 | fallback_correct — A classifier arm that names the dev supervisor's systemd unit so its re-parented daemons count as the 'supervisor' workload class. Nothing is resolved, launched or required: on an install with no supervisor (every published one) no unit matches, the arm never fires, and the process falls through to 'other' — the honest class there. The class name is coord's closed vocabulary, not a path. | — (no CAPABILITY_SPECS row) |
 | `src/fleet_commands.rs` | `const FLEET_COMMANDS` | `("ui-bridge", UI_BRIDGE),` | 1 | unreviewed | `fleet_commands` |
 | `src/mcp/plan_library.rs` | `const WRITE_CONTRACT` | `with (a runner scan uses '<repo>/<dir>', e.g. 'qontinui-dev-notes/prompts'). \` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/mcp/shared.rs` | `get_workspace_paths_internal` | `.join("qontinui-claude-config")` | 1 | unreviewed | — (no CAPABILITY_SPECS row) |
@@ -245,7 +246,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (113 rows)
+## `os_bound_tooling` (115 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -300,6 +301,8 @@ _No hits._
 | `src/fleet/resource_sample.rs` | `wsl_distro` | `cfg(windows)-only fn 'wsl_distro' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fleet/resource_sample.rs` | `wsl_distro_base_path` | `cfg(windows)-only fn 'wsl_distro_base_path' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fleet/resource_sample.rs` | `wsl_probe` | `cfg(windows)-only fn 'wsl_probe' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
+| `src/fleet/resource_sample.rs` | `wsl_probe_within` | `cfg(windows)-only fn 'wsl_probe_within' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The bounded, tree-reaping 'wsl.exe' fork behind 'wsl_probe' (which applies the default bound) and the 'wsl' lane's one 'cat' (whose bound grows by the workload census's in-guest budget). Every caller is cfg(windows); off Windows 'collect_wsl_lane' returns None, because a WSL guest exists only under a Windows host. |
+| `src/fleet/workload_census.rs` | `windows_cpu_readable` | `cfg(windows)-only fn 'windows_cpu_readable' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — An in-process OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) probe — no external tool — that tells the Windows census whether sysinfo could read a process's CPU times, so an unopenable process reports UNKNOWN CPU instead of sysinfo's default 0. Called only from the cfg(windows) HostCensus::take; the Linux and macOS collectors in the same file read /proc and libproc and mark an unreadable process UNKNOWN their own way, and any other host takes no census at all. |
 | `src/fs_atomic.rs` | `is_transient_rename_denial` | `cfg(windows)-only fn 'is_transient_rename_denial' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fs_perms.rs` | `process_owner_sid_blob` | `cfg(windows)-only fn 'process_owner_sid_blob' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fs_perms.rs` | `set_owner_only_dacl` | `cfg(windows)-only fn 'set_owner_only_dacl' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
