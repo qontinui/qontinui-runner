@@ -7,20 +7,25 @@
  * setup wizard's GitHub step (`GithubRepoPicker` `SignInButton`).
  *
  * Which decision it shows:
- *   - `decision` — the latest CLICK's own decision (`resolveSignInDecision`),
- *     when a click has decided. It wins, so after a click the line names the
- *     target that click actually used, never a stale mount-time one.
- *   - otherwise `status` — the hook's `decisionStatus` (`useSavedBackendStatus`),
- *     decided for the "gate" surface. It is `null` while the read is pending,
- *     after it failed, or while settings are faulted — no line then.
+ *   - `hidden` — no line at all. The screen sets it while a fallback hold
+ *     exists (`SignInFallbackNotice` alone speaks, so an unbounded click needs
+ *     no stored decision), and while a sign-in runs that no click decided here
+ *     (a held sign-in the notice's Retry or production button started), whose
+ *     target this line does not know.
+ *   - `inFlight` — the decision of the click whose sign-in is IN FLIGHT, and
+ *     only while it is: the screen clears it when that sign-in settles
+ *     (success, failure, cancel or withhold).
+ *   - otherwise `status` — the hook's live `decisionStatus`
+ *     (`useSavedBackendStatus`, re-read on `web-integration-changed`), decided
+ *     for the "gate" surface. It is `null` while the read is pending, after it
+ *     failed, or while settings are faulted — no line then.
  *
  * Rendered ONLY when that decision is BOUNDED. A missing runner verdict
- * (`verdict_missing`) or an unbounded click decision is a placeholder target,
- * so no line: naming it would claim a target the click does not have, and the
- * click withholds and asks instead (`SignInFallbackNotice` alone speaks).
+ * (`verdict_missing`) is a placeholder target, so no line: naming it would
+ * claim a target the click does not have.
  *
  * Display only: the click handlers decide their target through
- * `resolveSignInDecision("gate")` and pass that decision here afterwards; this
+ * `resolveSignInDecision("gate")` and only report that decision here; this
  * line never influences the URL a sign-in sends.
  */
 
@@ -32,12 +37,15 @@ import {
 
 export function SignInTargetLine({
   status,
-  decision: clickDecision = null,
+  inFlight = null,
+  hidden = false,
 }: {
   status: SavedBackendStatus | null;
-  decision?: SignInDecision | null;
+  inFlight?: SignInDecision | null;
+  hidden?: boolean;
 }) {
-  const decision = clickDecision ?? (status ? signInDecisionFrom(status, "gate") : null);
+  if (hidden) return null;
+  const decision = inFlight ?? (status ? signInDecisionFrom(status, "gate") : null);
   if (!decision?.bounded) return null;
   return (
     <div className="text-xs">
