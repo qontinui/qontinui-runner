@@ -231,10 +231,11 @@
 //! `cgroup_slices` document at 6 top-level keys (the 3 watched slices, each
 //! with its two swap keys, `cpu_attribution`, `memory_attribution`, and
 //! `swap_attribution` with its `cgroups_unread`), 14,607 bytes as coord
-//! measures it (compact JSON) with every number at `u64::MAX`, every name at
-//! the cap and every withheld reason listed, and depth 5 (a swap row's field,
-//! a scalar counting 1, as coord counts), with no NUL (a cgroup name cannot
-//! hold one), inside the caps coord gives the column
+//! measures it (compact JSON) in the worst case computed with every number at
+//! `u64::MAX`, every name at the cap and every withheld reason listed (the
+//! longest swap breakdown alone, five rows at the cap, is about 3.1 KiB), and
+//! depth 5 (a swap row's field, a scalar counting 1, as coord counts), with no
+//! NUL (a cgroup name cannot hold one), inside the caps coord gives the column
 //! (`device_resource_slice_telemetry`: 16 keys, 16 KiB, depth 8) whatever the
 //! machine's cgroups are called.
 
