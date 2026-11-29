@@ -72,6 +72,14 @@ pub use heartbeat_loop::spawn_heartbeat;
 /// module docs.
 pub(crate) mod resource_sample;
 
+/// The DYNAMIC per-GPU axes (utilisation, VRAM in use, power, temperature) on
+/// [`resource_sample`]'s host lane, plus the per-process VRAM map the workload
+/// census takes (plan
+/// `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`,
+/// Decision 3). Runs `nvidia-smi` through [`computer`]'s GPU runner; a host
+/// with no NVIDIA tooling says `not_supported`, never 0.
+pub(crate) mod gpu_sample;
+
 /// TCP socket-state census for one port, split by which side owns the fd
 /// (plan `2026-08-31-devops-runner-9876-accept-path-starved-by-close-wait-sockets`,
 /// Phase 1). Consumed by [`resource_sample`]'s host lane; see its module docs
