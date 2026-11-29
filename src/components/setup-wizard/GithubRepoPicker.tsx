@@ -3,9 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { resolveSignInDecision, type SignInDecision } from "@/lib/savedBackendUrl";
+import {
+  resolveSignInDecision,
+  type SavedBackendStatus,
+  type SignInDecision,
+} from "@/lib/savedBackendUrl";
 import { useGateSignInFallback, type GateSignInFallbackState } from "@/hooks/useGateSignInFallback";
-import { useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
+import { useRefreshOnSettle, useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { SignInFallbackNotice } from "@/components/SignInFallbackNotice";
 import { SignInTargetLine } from "@/components/SignInTargetLine";
 import {
@@ -377,9 +381,19 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
   // after one re-read) starts no sign-in; SignInButton renders the choice.
   const fallback = useGateSignInFallback<null>(signInTo);
   const { withhold: withholdSignIn, clear: clearSignInFallback } = fallback;
+  // The saved-backend status SignInButton's "Signs in to" line is drawn from.
+  // Display only: `signIn` decides its target afresh, never from this. Read
+  // HERE, not inside SignInButton, because the post-sign-in `loadRepos`
+  // toggles the view through "loading", which remounts SignInButton; held
+  // here, the read survives that and re-reads exactly once per settle. It is
+  // re-read on `web-integration-changed` and whenever a sign-in settles
+  // (`signIn`, or one held and run from the fallback notice):
+  // `finalize_signed_in` rewrites the saved URL without emitting that event.
+  const { decisionStatus, refresh: refreshSavedStatus } = useSavedBackendStatus();
+  useRefreshOnSettle(signingIn, fallback.fallback !== null, refreshSavedStatus);
   // The decision of the click whose sign-in is IN FLIGHT, and only while it
   // is (cleared in `signIn`'s `finally`), which SignInButton's "Signs in to"
-  // line shows; once the sign-in settles the live status drives the line.
+  // line shows; after that the re-read status drives the line.
   const [inFlight, setInFlight] = useState<SignInDecision | null>(null);
 
   const signIn = useCallback(async () => {
@@ -502,6 +516,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
               onSignIn={signIn}
               fallback={fallback}
               inFlight={inFlight}
+              savedStatus={decisionStatus}
             />
           )}
         </div>
@@ -531,6 +546,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
           onSignIn={signIn}
           fallback={fallback}
           inFlight={inFlight}
+          savedStatus={decisionStatus}
         />
         <PendingSignInNotice active={signingIn} noBrowserHint={NO_BROWSER_HINT.setupWizard} />
         {signInError && (
@@ -714,15 +730,17 @@ function SignInButton({
   onSignIn,
   fallback,
   inFlight,
+  savedStatus,
 }: {
   signingIn: boolean;
   onSignIn: () => Promise<void>;
   fallback: GateSignInFallbackState<null>;
   /** The decision of the click whose sign-in is in flight, else `null`. */
   inFlight: SignInDecision | null;
+  /** The picker's saved-backend status (`useSavedBackendStatus`
+   *  `decisionStatus`); display only. */
+  savedStatus: SavedBackendStatus | null;
 }) {
-  // Display only: `onSignIn` decides its target afresh, never from this.
-  const { decisionStatus } = useSavedBackendStatus();
   return (
     <div className="flex flex-col gap-2 min-w-0">
       <button
@@ -745,7 +763,7 @@ function SignInButton({
         )}
       </button>
       <SignInTargetLine
-        status={decisionStatus}
+        status={savedStatus}
         inFlight={inFlight}
         hidden={fallback.fallback !== null || (signingIn && inFlight === null)}
       />

@@ -17,7 +17,7 @@ import { LogIn, AlertCircle, Loader2, RotateCcw } from "lucide-react";
 import { createLogger } from "@/lib/logger";
 import { resolveSignInDecision, type SignInDecision } from "@/lib/savedBackendUrl";
 import { useGateSignInFallback } from "@/hooks/useGateSignInFallback";
-import { useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
+import { useRefreshOnSettle, useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { SignInFallbackNotice } from "@/components/SignInFallbackNotice";
 import { SignInTargetLine } from "@/components/SignInTargetLine";
 import {
@@ -140,11 +140,15 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
   const fallback = useGateSignInFallback<PendingSignIn>(runPending);
 
   // The saved-backend status the "Signs in to" line is drawn from. Display
-  // only: the handlers below decide their target afresh, never from this.
-  const { decisionStatus } = useSavedBackendStatus();
+  // only: the handlers below decide their target afresh, never from this. It
+  // is re-read on `web-integration-changed` and whenever a sign-in here
+  // settles (hosted, password, or one held and run from the fallback notice):
+  // `finalize_signed_in` rewrites the saved URL without emitting that event.
+  const { decisionStatus, refresh } = useSavedBackendStatus();
+  useRefreshOnSettle(loading || pwLoading, fallback.fallback !== null, refresh);
   // The decision of the click whose sign-in is IN FLIGHT, and only while it
-  // is: each handler clears it in its `finally`, so once a sign-in settles the
-  // live status (and its `web-integration-changed` re-reads) drives the line.
+  // is: each handler clears it in its `finally`, after which the re-read
+  // status drives the line.
   const [inFlight, setInFlight] = useState<SignInDecision | null>(null);
 
   /**

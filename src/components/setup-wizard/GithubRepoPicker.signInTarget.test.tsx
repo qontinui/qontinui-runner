@@ -23,11 +23,15 @@ const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
 }));
-/** The handlers `listen` registered, by event, so a test can fire one. */
+/** The handlers `listen` registered, by event, so a test can fire one; and
+ *  how many times a hook subscribed — each hook mount subscribes once, right
+ *  after issuing its mount read. */
 const listeners = vi.hoisted(() => new Map<string, (event: unknown) => void>());
+const subscriptions = vi.hoisted(() => ({ count: 0 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((event: string, handler: (event: unknown) => void) => {
     listeners.set(event, handler);
+    subscriptions.count += 1;
     return Promise.resolve(() => {});
   }),
 }));
@@ -71,31 +75,114 @@ let mounted: boolean;
 /** The reply to the hook's re-read that `fireWebIntegrationChanged` issues. */
 let eventReply: unknown;
 let inEvent: boolean;
-/** Which phase issued each `get_web_integration_status` read. */
-let readLog: ("mount" | "event" | "click")[];
+type ReadPhase = "mount" | "remount" | "event" | "click" | "settle";
+/** Which phase issued each `get_web_integration_status` read ("pending" until
+ *  the read is classified, one microtask after it is issued). */
+let readLog: (ReadPhase | "pending")[];
 /** The reply to `cognito_sign_in`; `undefined` answers success. An Error
  *  rejects, a Promise is returned as-is. */
 let signInReply: unknown;
+/** Sign-ins that have settled and whose post-settle re-read has not been
+ *  issued yet; the next click-or-settle read is that re-read. */
+let settlesPending: number;
+/** The last sign-in's target and outcome, for the default settle reply. */
+let lastSignIn: { backendUrl: string; ok: boolean } | null;
+/** The reply to the post-settle re-read; `undefined` answers what the runner
+ *  would now hold: the URL a successful sign-in wrote back (`finalize_signed_in`),
+ *  or the mount status after a failed one. */
+let settleReply: unknown;
+/** Replies to `github_list_repos` after the first, in order; empty answers
+ *  signed-out. A Promise is returned as-is, so a test can hold the
+ *  post-sign-in reload — and with it the picker's loading → ready toggle. */
+let repoReplies: unknown[];
+
+const SIGNED_OUT_REPOS = { signed_in: false, connected: false, repos: [] };
+const SIGNED_IN = { userId: "u", email: null, tenantId: null, deviceId: "d" };
 
 function replyOf(reply: unknown): Promise<unknown> {
   if (reply instanceof Promise) return reply;
   return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply);
 }
 
-/** Answer a status read by the phase that issued it: mount reads get
- *  `mountStatus`, event re-reads `eventReply`, and only click-time reads draw
- *  on `statusReplies` — so neither of the first two can consume a queued reply. */
+/** Answer a status read by the phase that issued it, so only click-time reads
+ *  draw on `statusReplies`:
+ *    - `mount` — before `mount()` finished: `mountStatus`.
+ *    - `remount` — a hook that mounted AFTER `mount()` (it subscribes right
+ *      after its read, which is why classification waits one microtask):
+ *      `mountStatus`. Never a click read, never a queued reply.
+ *    - `event` — issued by `fireWebIntegrationChanged`: `eventReply`.
+ *    - `settle` — the re-read after a settled sign-in: `settleReply`.
+ *    - `click` — everything else: `statusReplies`. */
 function routedRead(): Promise<unknown> {
-  if (!mounted) {
-    readLog.push("mount");
-    return replyOf(mountStatus);
+  const wasMounted = mounted;
+  const eventRead = inEvent;
+  const subscriptionsAtRead = subscriptions.count;
+  const index = readLog.push("pending") - 1;
+  return Promise.resolve().then(() => {
+    let phase: ReadPhase;
+    let reply: unknown;
+    if (!wasMounted) {
+      phase = "mount";
+      reply = mountStatus;
+    } else if (subscriptions.count > subscriptionsAtRead) {
+      phase = "remount";
+      reply = mountStatus;
+    } else if (eventRead) {
+      phase = "event";
+      reply = eventReply;
+    } else if (settlesPending > 0) {
+      settlesPending -= 1;
+      phase = "settle";
+      reply = settleReply !== undefined ? settleReply : defaultSettleReply();
+    } else {
+      phase = "click";
+      reply = statusReplies.length > 0 ? statusReplies.shift() : REMOTE;
+    }
+    readLog[index] = phase;
+    return replyOf(reply);
+  });
+}
+
+function defaultSettleReply(): unknown {
+  if (lastSignIn?.ok) {
+    return {
+      backendUrl: lastSignIn.backendUrl,
+      settingsFault: null,
+      backendUrlMachineLocal: false,
+      backendUrlRefused: false,
+    };
   }
-  if (inEvent) {
-    readLog.push("event");
-    return replyOf(eventReply);
-  }
-  readLog.push("click");
-  return replyOf(statusReplies.length > 0 ? statusReplies.shift() : REMOTE);
+  return mountStatus;
+}
+
+/** Answer `cognito_sign_in` with `signInReply` (default: success), recording
+ *  the settle so the next read routes to "settle". */
+function answerSignIn(args: unknown): Promise<unknown> {
+  const backendUrl = (args as { backendUrl: string }).backendUrl;
+  const reply = signInReply !== undefined ? replyOf(signInReply) : Promise.resolve(SIGNED_IN);
+  return reply.then(
+    (value) => {
+      lastSignIn = { backendUrl, ok: true };
+      settlesPending += 1;
+      return value;
+    },
+    (err: unknown) => {
+      lastSignIn = { backendUrl, ok: false };
+      settlesPending += 1;
+      throw err;
+    },
+  );
+}
+
+/** Hold the next `github_list_repos` reply; resolve it (signed-out) later. */
+function holdNextRepoReload(): () => void {
+  let release!: () => void;
+  repoReplies.push(
+    new Promise((r) => {
+      release = () => r(SIGNED_OUT_REPOS);
+    }),
+  );
+  return release;
 }
 
 beforeEach(() => {
@@ -106,17 +193,22 @@ beforeEach(() => {
   inEvent = false;
   readLog = [];
   signInReply = undefined;
+  settlesPending = 0;
+  lastSignIn = null;
+  settleReply = undefined;
+  repoReplies = [];
   listeners.clear();
+  subscriptions.count = 0;
   invokeMock.mockReset();
-  invokeMock.mockImplementation((cmd: string) => {
+  invokeMock.mockImplementation((cmd: string, args?: unknown) => {
     switch (cmd) {
       case "github_list_repos":
-        return Promise.resolve({ signed_in: false, connected: false, repos: [] });
+        if (!mounted || repoReplies.length === 0) return Promise.resolve(SIGNED_OUT_REPOS);
+        return replyOf(repoReplies.shift());
       case "get_web_integration_status":
         return routedRead();
       case "cognito_sign_in":
-        if (signInReply !== undefined) return replyOf(signInReply);
-        return Promise.resolve({ userId: "u", email: null, tenantId: null, deviceId: "d" });
+        return answerSignIn(args);
       case "cognito_pending_sign_in":
         return Promise.resolve(PENDING_NO_BROWSER);
       default:
@@ -137,9 +229,14 @@ function calls(cmd: string) {
   return invokeMock.mock.calls.filter(([c]) => c === cmd);
 }
 
+/** `get_web_integration_status` reads of one phase. */
+function readsOf(phase: ReadPhase) {
+  return readLog.filter((p) => p === phase);
+}
+
 /** `get_web_integration_status` reads the click path issued. */
 function clickReads() {
-  return readLog.filter((phase) => phase === "click");
+  return readsOf("click");
 }
 
 const q = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
@@ -351,7 +448,7 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-reason")).toBeNull();
   });
 
-  it("while a click's sign-in is in flight, names the target that click decided; after it settles, the live status again", async () => {
+  it("while a click's sign-in is in flight, names the target that click decided; after it settles, the re-read status", async () => {
     let finishSignIn!: (v: unknown) => void;
     signInReply = new Promise((r) => {
       finishSignIn = r;
@@ -359,6 +456,7 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     mountStatus = REMOTE;
     statusReplies = [MACHINE_LOCAL];
     await mount();
+    const releaseRepos = holdNextRepoReload();
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
     await click(SIGN_IN);
     expect(clickReads()).toHaveLength(1);
@@ -373,7 +471,19 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
       finishSignIn({ userId: "u", email: null, tenantId: null, deviceId: "d" }),
     );
     await settle();
-    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    // The post-sign-in reload holds the picker in "loading": SignInButton is gone.
+    expect(q(SIGN_IN)).toBeNull();
+    expect(readsOf("settle")).toHaveLength(0);
+    await act(async () => releaseRepos());
+    await settle();
+    // Back in signed_out, SignInButton remounted; the status re-read once on
+    // settle and saw production written back. The remount issued no read.
+    expect(q(SIGN_IN)).not.toBeNull();
+    expect(readsOf("settle")).toHaveLength(1);
+    expect(readsOf("remount")).toHaveLength(0);
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")).toBeNull();
   });
 
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {
@@ -387,6 +497,8 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-line")).toBeNull();
     expect(q("#signin-target-reason")).toBeNull();
     expect(calls("cognito_sign_in")).toHaveLength(0);
+    // A withheld click ran no sign-in: no settle re-read.
+    expect(readsOf("settle")).toHaveLength(0);
   });
 
   it("after a failed sign-in, a web-integration-changed re-read drives the line again", async () => {
@@ -396,14 +508,15 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     await mount();
     await click(SIGN_IN);
     expect(host.textContent).toContain("sign-in failed");
+    expect(readsOf("settle")).toHaveLength(1);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
     await fireWebIntegrationChanged(OTHER_REMOTE);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
     expect(clickReads()).toHaveLength(1);
-    expect(readLog.filter((phase) => phase === "event")).toHaveLength(1);
+    expect(readsOf("event")).toHaveLength(1);
   });
 
-  it("an unbounded click then 'Sign in to api.qontinui.io': no line while held or running, then the live status", async () => {
+  it("an unbounded click then 'Sign in to api.qontinui.io': no line while held or running, then the re-read status", async () => {
     let finishSignIn!: (v: unknown) => void;
     signInReply = new Promise((r) => {
       finishSignIn = r;
@@ -414,6 +527,7 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     await click(SIGN_IN);
     expect(q("#signin-fallback-notice")).not.toBeNull();
     expect(q("#signin-target-line")).toBeNull();
+    const releaseRepos = holdNextRepoReload();
     await click("#signin-fallback-production");
     expect(q("#signin-fallback-notice")).toBeNull();
     // The held sign-in runs to a target this line was not told: no line.
@@ -425,8 +539,33 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(calls("cognito_sign_in")).toEqual([
       ["cognito_sign_in", { backendUrl: "https://api.qontinui.io" }],
     ]);
-    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    await act(async () => releaseRepos());
+    await settle();
+    expect(readsOf("settle")).toHaveLength(1);
+    expect(readsOf("remount")).toHaveLength(0);
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")).toBeNull();
     await fireWebIntegrationChanged(OTHER_REMOTE);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
+  });
+
+  it("'Retry and sign in' from the notice re-reads once when its sign-in settles", async () => {
+    mountStatus = REMOTE;
+    statusReplies = [new Error("ipc down"), new Error("ipc down"), MACHINE_LOCAL];
+    await mount();
+    await click(SIGN_IN);
+    expect(q("#signin-target-line")).toBeNull();
+    const releaseRepos = holdNextRepoReload();
+    await click("#signin-fallback-retry");
+    await act(async () => releaseRepos());
+    await settle();
+    expect(clickReads()).toHaveLength(3);
+    expect(readsOf("settle")).toHaveLength(1);
+    expect(readsOf("remount")).toHaveLength(0);
+    expect(calls("cognito_sign_in")).toEqual([
+      ["cognito_sign_in", { backendUrl: "https://api.qontinui.io" }],
+    ]);
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
   });
 });
