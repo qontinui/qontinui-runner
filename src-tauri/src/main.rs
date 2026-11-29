@@ -235,6 +235,10 @@ mod pm_detect;
 mod process_capture;
 pub(crate) use qontinui_runner_lib::process_deadline;
 pub(crate) use qontinui_runner_lib::process_helpers;
+/// Pressure-stop events: the resource guard's refusals and deferrals, posted
+/// to coord with the box's stats (plan
+/// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3).
+mod pressure_stop;
 /// Projects dashboard — the server-side join over the saved-project
 /// registry (`ProjectSnapshot`). See `commands::saved_projects` for the
 /// registry itself.
@@ -259,10 +263,6 @@ mod repo_detection;
 /// (`terminal::session`) and the secondary runner process (`instance_manager`) —
 /// sit in different subtrees.
 mod resource_guard;
-/// Pressure-stop events: the resource guard's refusals and deferrals, posted
-/// to coord with the box's stats (plan
-/// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3).
-mod pressure_stop;
 mod restate;
 mod rework;
 mod routing;

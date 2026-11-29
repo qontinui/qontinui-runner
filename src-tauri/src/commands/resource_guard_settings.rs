@@ -163,7 +163,10 @@ fn save_session_guard_settings_impl(
     critical_thread_count: Option<usize>,
     report_pressure_stops: bool,
 ) -> Result<CommandResponse, AppError> {
-    info!(report_pressure_stops, "Saving session-guard pressure-stop reporting switch");
+    info!(
+        report_pressure_stops,
+        "Saving session-guard pressure-stop reporting switch"
+    );
     info!(
         "Saving session-guard settings: enabled={}, warn_free_commit_bytes={}, \
          critical_free_commit_bytes={}, warn_thread_count={:?}, critical_thread_count={:?} \
@@ -545,8 +548,9 @@ mod tests {
             thread_ceiling_above_bound(Some(256), Some(max + 1)),
             Some(max + 1)
         );
-        let err = save_session_guard_settings_impl(true, 3 * GIB, GIB, Some(300), Some(max + 1), true)
-            .expect_err("a ceiling past the bound must not persist");
+        let err =
+            save_session_guard_settings_impl(true, 3 * GIB, GIB, Some(300), Some(max + 1), true)
+                .expect_err("a ceiling past the bound must not persist");
         let msg = String::from(err);
         assert!(msg.contains(&(max + 1).to_string()), "{msg}");
         assert!(msg.contains(&max.to_string()), "{msg}");

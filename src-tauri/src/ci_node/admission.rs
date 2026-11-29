@@ -1551,7 +1551,13 @@ fn admit(payload: CiDispatchPayload, stamp: Option<QueueStamp>) {
         }
         let running_now = state.running.len();
         (
-            admission_decision(&settings, max_concurrent, &payload.repo, running_now, headroom),
+            admission_decision(
+                &settings,
+                max_concurrent,
+                &payload.repo,
+                running_now,
+                headroom,
+            ),
             running_now,
         )
     };

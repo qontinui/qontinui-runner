@@ -537,7 +537,11 @@ pub(crate) fn live_claude_reading(
 /// Which term decided an effective warn floor. PURE. A fleet floor that is
 /// above the local one and equals the effective one is `fleet`; the local one
 /// is `local`; anything else is the hardcoded default.
-pub(crate) fn floor_source(local_warn: u64, fleet_warn: Option<u64>, effective_warn: u64) -> &'static str {
+pub(crate) fn floor_source(
+    local_warn: u64,
+    fleet_warn: Option<u64>,
+    effective_warn: u64,
+) -> &'static str {
     match fleet_warn {
         Some(f) if f == effective_warn && f > local_warn => "fleet",
         _ if effective_warn == local_warn => "local",
@@ -622,7 +626,8 @@ fn read_box_live() -> BoxReading {
         );
     }
 
-    let report = crate::session::tracking_health::latest().map(|r| (r.live_claude_total, r.checked_at_ms));
+    let report =
+        crate::session::tracking_health::latest().map(|r| (r.live_claude_total, r.checked_at_ms));
     let (live_claude, live_claude_meta) = live_claude_reading(
         report,
         chrono::Utc::now().timestamp_millis(),
@@ -779,7 +784,8 @@ pub(crate) async fn deliver(
     let resp = match sent {
         Ok(r) => r,
         Err(e) => {
-            let wait = crate::fleet::resource_sample::jittered_sleep(ROUTE_ABSENT_BACKOFF.as_secs());
+            let wait =
+                crate::fleet::resource_sample::jittered_sleep(ROUTE_ABSENT_BACKOFF.as_secs());
             warn!(
                 "pressure_stop: POST {url} failed: {e}; keeping {} event(s) queued, retrying in {}s",
                 batch.len(),
@@ -823,7 +829,11 @@ pub(crate) async fn deliver(
             {
                 let mut g = lock(emitter);
                 g.not_before = Some(now + wait);
-                g.server_errors = if is_5xx { g.server_errors.saturating_add(1) } else { 0 };
+                g.server_errors = if is_5xx {
+                    g.server_errors.saturating_add(1)
+                } else {
+                    0
+                };
                 g.requeue(batch);
             }
             if matches!(status.as_u16(), 404 | 405 | 503) {
@@ -847,7 +857,11 @@ pub(crate) async fn deliver(
                 warn!(
                     "pressure_stop: coord refused {n} event(s) with HTTP {status} ({}); dropped, \
                      counted in dropped_before",
-                    text.as_deref().unwrap_or("no body").chars().take(200).collect::<String>()
+                    text.as_deref()
+                        .unwrap_or("no body")
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
                 );
             }
         }
@@ -914,12 +928,7 @@ mod tests {
         }
     }
 
-    fn record(
-        emitter: &Mutex<Emitter>,
-        now: Instant,
-        what: WhatClass,
-        reading: &StopReading,
-    ) {
+    fn record(emitter: &Mutex<Emitter>, now: Instant, what: WhatClass, reading: &StopReading) {
         record_with(
             emitter,
             true,
@@ -965,7 +974,10 @@ mod tests {
         assert_eq!(ev.what_class, "terminal_spawn");
         assert_eq!(ev.observed, 1_073_741_824);
         assert_eq!(ev.limit_value, 1_610_612_736);
-        assert_eq!(ev.reason, "commit_pressure:critical:1073741824_under_1610612736");
+        assert_eq!(
+            ev.reason,
+            "commit_pressure:critical:1073741824_under_1610612736"
+        );
         assert_eq!(ev.session_count_terminal, Some(7));
         assert_eq!(ev.session_count_live_claude, Some(5));
         assert_eq!(ev.active_ci_runners, Some(2));
@@ -976,7 +988,11 @@ mod tests {
             ev.fleet_calibration,
             json!({"state":"unknown","reason":"fleet-calibration state source not shipped"})
         );
-        assert!(uuid::Uuid::parse_str(&ev.client_event_id).is_ok(), "{}", ev.client_event_id);
+        assert!(
+            uuid::Uuid::parse_str(&ev.client_event_id).is_ok(),
+            "{}",
+            ev.client_event_id
+        );
     }
 
     #[test]
@@ -995,9 +1011,18 @@ mod tests {
 
     #[test]
     fn what_class_is_an_allowlist_and_free_text_never_survives() {
-        assert_eq!(WhatClass::for_spawn_what("terminal session").wire_name(), "terminal_spawn");
-        assert_eq!(WhatClass::for_spawn_what("runner instance").wire_name(), "runner_instance");
-        assert_eq!(WhatClass::for_spawn_what("looping-agent session").wire_name(), "looping_agent");
+        assert_eq!(
+            WhatClass::for_spawn_what("terminal session").wire_name(),
+            "terminal_spawn"
+        );
+        assert_eq!(
+            WhatClass::for_spawn_what("runner instance").wire_name(),
+            "runner_instance"
+        );
+        assert_eq!(
+            WhatClass::for_spawn_what("looping-agent session").wire_name(),
+            "looping_agent"
+        );
         assert_eq!(
             WhatClass::for_spawn_what("scheduled remote agent for D:/secret/branch").wire_name(),
             "other"
@@ -1010,22 +1035,54 @@ mod tests {
         let t0 = Instant::now();
         let r = memory_reading(1000, 2000);
         record(&emitter, t0, WhatClass::TerminalSpawn, &r);
-        record(&emitter, t0 + Duration::from_secs(10), WhatClass::TerminalSpawn, &r);
-        record(&emitter, t0 + Duration::from_secs(59), WhatClass::TerminalSpawn, &r);
-        assert_eq!(lock(&emitter).queued(), 1, "only the first posts inside 60 s");
-        record(&emitter, t0 + Duration::from_secs(61), WhatClass::TerminalSpawn, &r);
+        record(
+            &emitter,
+            t0 + Duration::from_secs(10),
+            WhatClass::TerminalSpawn,
+            &r,
+        );
+        record(
+            &emitter,
+            t0 + Duration::from_secs(59),
+            WhatClass::TerminalSpawn,
+            &r,
+        );
+        assert_eq!(
+            lock(&emitter).queued(),
+            1,
+            "only the first posts inside 60 s"
+        );
+        record(
+            &emitter,
+            t0 + Duration::from_secs(61),
+            WhatClass::TerminalSpawn,
+            &r,
+        );
         let g = lock(&emitter);
         assert_eq!(g.queued(), 2);
         assert_eq!(g.queue[0].suppressed_count, 0);
-        assert_eq!(g.queue[1].suppressed_count, 2, "the two suppressed ones ride the next event");
+        assert_eq!(
+            g.queue[1].suppressed_count, 2,
+            "the two suppressed ones ride the next event"
+        );
     }
 
     #[test]
     fn a_different_what_class_or_lane_does_not_coalesce() {
         let emitter = Mutex::new(Emitter::new());
         let t0 = Instant::now();
-        record(&emitter, t0, WhatClass::TerminalSpawn, &memory_reading(1, 2));
-        record(&emitter, t0, WhatClass::RunnerInstance, &memory_reading(1, 2));
+        record(
+            &emitter,
+            t0,
+            WhatClass::TerminalSpawn,
+            &memory_reading(1, 2),
+        );
+        record(
+            &emitter,
+            t0,
+            WhatClass::RunnerInstance,
+            &memory_reading(1, 2),
+        );
         let threads = StopReading {
             lane: PressureLane::ThreadPressure,
             guard_lane: "threads".to_string(),
@@ -1052,7 +1109,11 @@ mod tests {
         }
         let g = lock(&emitter);
         assert_eq!(g.queued(), QUEUE_CAP);
-        assert_eq!(g.queue.front().expect("oldest kept").observed, 3, "events 0..3 were dropped");
+        assert_eq!(
+            g.queue.front().expect("oldest kept").observed,
+            3,
+            "events 0..3 were dropped"
+        );
         let reported: u32 = g.queue.iter().map(|e| e.dropped_before).sum();
         assert_eq!(reported, 3, "each drop is reported exactly once");
     }
@@ -1108,9 +1169,15 @@ mod tests {
                 reason: "r".to_string(),
             },
         );
-        let ev = lock(&emitter).queue.pop_front().expect("event still queued");
+        let ev = lock(&emitter)
+            .queue
+            .pop_front()
+            .expect("event still queued");
         assert_eq!(ev.session_count_terminal, None);
-        assert_eq!(ev.box_stats["unknown_reason"], "box stats collection panicked");
+        assert_eq!(
+            ev.box_stats["unknown_reason"],
+            "box stats collection panicked"
+        );
     }
 
     #[test]
@@ -1135,7 +1202,10 @@ mod tests {
     #[test]
     fn an_unreadable_settings_file_keeps_the_last_known_switch() {
         let cell = AtomicBool::new(true);
-        assert!(!resolve_reporting(true, false, &cell), "authoritative off is honoured");
+        assert!(
+            !resolve_reporting(true, false, &cell),
+            "authoritative off is honoured"
+        );
         assert!(
             !resolve_reporting(false, true, &cell),
             "an unreadable file's default placeholder must not turn reporting back on"
@@ -1146,11 +1216,16 @@ mod tests {
 
     #[test]
     fn the_live_claude_census_is_unknown_when_stale_and_age_is_always_recorded() {
-        let (n, meta) = live_claude_reading(Some((9, 1_000_000)), 1_060_000, LIVE_CLAUDE_MAX_AGE_MS);
+        let (n, meta) =
+            live_claude_reading(Some((9, 1_000_000)), 1_060_000, LIVE_CLAUDE_MAX_AGE_MS);
         assert_eq!(n, Some(9));
         assert_eq!(meta, json!({"age_ms": 60_000}));
 
-        let (n, meta) = live_claude_reading(Some((9, 1_000_000)), 1_000_000 + 300_001, LIVE_CLAUDE_MAX_AGE_MS);
+        let (n, meta) = live_claude_reading(
+            Some((9, 1_000_000)),
+            1_000_000 + 300_001,
+            LIVE_CLAUDE_MAX_AGE_MS,
+        );
         assert_eq!(n, None, "older than 5 minutes is UNKNOWN, not nine");
         assert_eq!(meta["age_ms"], 300_001);
         assert_eq!(meta["unknown_reason"], "census older than 300000 ms");
@@ -1160,7 +1235,10 @@ mod tests {
 
         let (n, meta) = live_claude_reading(None, 5, LIVE_CLAUDE_MAX_AGE_MS);
         assert_eq!(n, None);
-        assert_eq!(meta["unknown_reason"], "no tracking-health pass has completed yet");
+        assert_eq!(
+            meta["unknown_reason"],
+            "no tracking-health pass has completed yet"
+        );
 
         let (n, meta) = live_claude_reading(Some((3, 2_000)), 1_000, LIVE_CLAUDE_MAX_AGE_MS);
         assert_eq!(n, None);
@@ -1188,10 +1266,20 @@ mod tests {
         assert_eq!(triage(200, 0), Triage::Delivered);
         assert_eq!(triage(204, 0), Triage::Delivered);
         for s in [404, 405, 503] {
-            assert_eq!(triage(s, 0), Triage::KeepQueued(ROUTE_ABSENT_BACKOFF), "{s}");
+            assert_eq!(
+                triage(s, 0),
+                Triage::KeepQueued(ROUTE_ABSENT_BACKOFF),
+                "{s}"
+            );
         }
-        assert_eq!(triage(401, 0), Triage::KeepQueued(CREDENTIAL_REFUSED_BACKOFF));
-        assert_eq!(triage(403, 0), Triage::KeepQueued(CREDENTIAL_REFUSED_BACKOFF));
+        assert_eq!(
+            triage(401, 0),
+            Triage::KeepQueued(CREDENTIAL_REFUSED_BACKOFF)
+        );
+        assert_eq!(
+            triage(403, 0),
+            Triage::KeepQueued(CREDENTIAL_REFUSED_BACKOFF)
+        );
         assert_eq!(triage(500, 0), Triage::KeepQueued(Duration::from_secs(30)));
         assert_eq!(triage(502, 2), Triage::KeepQueued(Duration::from_secs(120)));
         assert_eq!(triage(422, 0), Triage::Drop);
@@ -1200,15 +1288,33 @@ mod tests {
 
     #[test]
     fn a_2xx_is_not_stored_until_the_body_says_so() {
-        assert_eq!(parse_ack(Some(r#"{"stored":2,"duplicate":0}"#), 2), Ack::Stored);
-        assert_eq!(parse_ack(Some(r#"{"stored":1,"duplicate":1}"#), 2), Ack::Stored);
         assert_eq!(
-            parse_ack(Some(r#"{"stored":0,"reason":"persist failed: db down"}"#), 3),
-            Ack::Lost { lost: 3, why: "persist failed: db down".to_string() }
+            parse_ack(Some(r#"{"stored":2,"duplicate":0}"#), 2),
+            Ack::Stored
         );
         assert_eq!(
-            parse_ack(Some(r#"{"stored":1,"duplicate":0,"rejected":[{"i":1}]}"#), 2),
-            Ack::Lost { lost: 1, why: "coord stored 1 and held 0 of 2 sent".to_string() }
+            parse_ack(Some(r#"{"stored":1,"duplicate":1}"#), 2),
+            Ack::Stored
+        );
+        assert_eq!(
+            parse_ack(
+                Some(r#"{"stored":0,"reason":"persist failed: db down"}"#),
+                3
+            ),
+            Ack::Lost {
+                lost: 3,
+                why: "persist failed: db down".to_string()
+            }
+        );
+        assert_eq!(
+            parse_ack(
+                Some(r#"{"stored":1,"duplicate":0,"rejected":[{"i":1}]}"#),
+                2
+            ),
+            Ack::Lost {
+                lost: 1,
+                why: "coord stored 1 and held 0 of 2 sent".to_string()
+            }
         );
         assert_eq!(
             parse_ack(Some(r#"{"stored":0,"table_present":false}"#), 1),
@@ -1217,7 +1323,13 @@ mod tests {
                 why: "coord's resource_pressure_stop_events table is absent".to_string()
             }
         );
-        for unknown in [None, Some(""), Some("not json"), Some("{}"), Some(r#"{"ok":true}"#)] {
+        for unknown in [
+            None,
+            Some(""),
+            Some("not json"),
+            Some("{}"),
+            Some(r#"{"ok":true}"#),
+        ] {
             assert_eq!(parse_ack(unknown, 1), Ack::Unknown, "{unknown:?}");
         }
     }
@@ -1302,7 +1414,10 @@ mod tests {
         assert_eq!(events[0]["observed"], 100);
         assert_eq!(events[0]["session_count_live_claude"], 5);
         assert_eq!(events[0]["fleet_calibration"]["state"], "unknown");
-        assert!(posts[0].get("tenant_id").is_none(), "tenant comes from the principal");
+        assert!(
+            posts[0].get("tenant_id").is_none(),
+            "tenant comes from the principal"
+        );
         assert_eq!(lock(&emitter).queued(), 0);
     }
 
@@ -1312,7 +1427,13 @@ mod tests {
         *fake.body.lock().unwrap() = format!(r#"{{"stored":{BATCH_MAX},"duplicate":0}}"#);
         let emitter = seeded(BATCH_MAX + 5);
         deliver_all(&emitter, &fake).await;
-        assert_eq!(fake.posts.lock().unwrap()[0]["events"].as_array().unwrap().len(), BATCH_MAX);
+        assert_eq!(
+            fake.posts.lock().unwrap()[0]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            BATCH_MAX
+        );
         assert_eq!(lock(&emitter).queued(), 5);
     }
 
@@ -1326,7 +1447,10 @@ mod tests {
             let mut g = lock(&emitter);
             assert_eq!(g.queued(), 3, "{status}: events must stay queued");
             assert!(g.not_before.is_some(), "{status}: must back off");
-            assert!(g.take_batch(Instant::now()).is_empty(), "{status}: no POST inside the back-off");
+            assert!(
+                g.take_batch(Instant::now()).is_empty(),
+                "{status}: no POST inside the back-off"
+            );
             assert_eq!(g.dropped, 0, "{status}: keeping is not losing");
         }
     }
@@ -1352,8 +1476,17 @@ mod tests {
         assert_eq!(g.queued(), 0);
         assert_eq!(g.dropped, 2);
         drop(g);
-        record(&emitter, Instant::now() + Duration::from_secs(10_000), WhatClass::TerminalSpawn, &memory_reading(1, 2));
-        assert_eq!(lock(&emitter).queue[0].dropped_before, 2, "the loss is visible on the next event");
+        record(
+            &emitter,
+            Instant::now() + Duration::from_secs(10_000),
+            WhatClass::TerminalSpawn,
+            &memory_reading(1, 2),
+        );
+        assert_eq!(
+            lock(&emitter).queue[0].dropped_before,
+            2,
+            "the loss is visible on the next event"
+        );
     }
 
     #[tokio::test]
@@ -1372,7 +1505,14 @@ mod tests {
         let emitter = seeded(2);
         let batch = lock(&emitter).take_batch(Instant::now());
         // Port 1 is never listening.
-        deliver(&emitter, &reqwest::Client::new(), "http://127.0.0.1:1/x", "dev-1", batch).await;
+        deliver(
+            &emitter,
+            &reqwest::Client::new(),
+            "http://127.0.0.1:1/x",
+            "dev-1",
+            batch,
+        )
+        .await;
         let g = lock(&emitter);
         assert_eq!(g.queued(), 2);
         assert!(g.not_before.is_some());
@@ -1381,7 +1521,9 @@ mod tests {
     // --- wiring: each hook site records, and the refusal is unchanged -------
 
     fn src(rel: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(rel);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(rel);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
@@ -1403,14 +1545,28 @@ mod tests {
             2,
             "admit_spawn and precheck_spawn each record their critical refusal"
         );
-        assert_eq!(guard.matches("pressure_stop::StopKind::RefusedSpawn").count(), 2);
+        assert_eq!(
+            guard
+                .matches("pressure_stop::StopKind::RefusedSpawn")
+                .count(),
+            2
+        );
 
         let rt = src("agent_runtime.rs");
-        assert!(rt.contains("pressure_stop::StopKind::DeferredLaunch"), "admit_launch");
-        assert!(rt.contains("pressure_stop::StopKind::DeferredContinuation"), "continuation guard");
+        assert!(
+            rt.contains("pressure_stop::StopKind::DeferredLaunch"),
+            "admit_launch"
+        );
+        assert!(
+            rt.contains("pressure_stop::StopKind::DeferredContinuation"),
+            "continuation guard"
+        );
 
         let ci = src("ci_node/admission.rs");
-        assert!(ci.contains("pressure_stop::StopKind::DeferredCiJob"), "CI headroom defer");
+        assert!(
+            ci.contains("pressure_stop::StopKind::DeferredCiJob"),
+            "CI headroom defer"
+        );
 
         let fleet = src("fleet.rs");
         assert!(
@@ -1426,14 +1582,24 @@ mod tests {
             refusal.starts_with(crate::resource_guard::CRITICAL_REFUSAL_PREFIX),
             "{refusal}"
         );
-        assert!(refusal.contains("Not starting a new terminal session"), "{refusal}");
+        assert!(
+            refusal.contains("Not starting a new terminal session"),
+            "{refusal}"
+        );
         let guard = prod_src("resource_guard.rs");
         let refusing = guard
             .find("refusing to spawn past the session critical limit")
             .expect("the refusal log line");
         let tail = guard.split_at(refusing).1;
-        let hook = tail.find("pressure_stop::record_gate(").expect("hook after the log");
-        let ret = tail.find("Err(critical_refusal(").expect("the refusal return");
-        assert!(hook < ret, "the hook runs after the verdict and before the refusal returns");
+        let hook = tail
+            .find("pressure_stop::record_gate(")
+            .expect("hook after the log");
+        let ret = tail
+            .find("Err(critical_refusal(")
+            .expect("the refusal return");
+        assert!(
+            hook < ret,
+            "the hook runs after the verdict and before the refusal returns"
+        );
     }
 }
