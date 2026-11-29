@@ -427,7 +427,19 @@ cr_interrupted() {
     case "$CR_PHASE" in
       startup|probing)
         for rung in L1 L2 L3 L4 L5 L6; do
-          axis_row_status_to st "$rung" 2>/dev/null || st=UNPROBED
+          # axis_row_status_to is DEFINED far below this trap, so a startup
+          # interrupt (e.g. TMPD's `mktemp -d`) reaches it before the function
+          # exists. Calling it then is a PATH search plus a fork per rung --
+          # the non-builtin work this handler forbids -- and it was the only
+          # cascade-specific step between the stderr INTERRUPTED line and this
+          # VERDICT when main's i8/c8 case read a SIGKILL at the 10 s backstop
+          # (run 42156245884). `declare -F` is a builtin; nothing is probed in
+          # startup anyway, so the answer is UNPROBED either way.
+          if declare -F axis_row_status_to >/dev/null; then
+            axis_row_status_to st "$rung" 2>/dev/null || st=UNPROBED
+          else
+            st=UNPROBED
+          fi
           case "$st" in
             PROBED|LIVE) probed="${probed:+$probed, }$rung" ;;
             *)           notprobed="${notprobed:+$notprobed, }$rung" ;;
