@@ -1024,9 +1024,26 @@ mod tests {
         c
     }
 
+    /// Serializes this module's tests that call [`run_command`]: the
+    /// parked-child test puts a live process in the process-global
+    /// [`ABANDONED`], which makes every concurrent `run_command` answer
+    /// `Failed` by design. Tests elsewhere that reach `run_command` through
+    /// `host_gpus_for_capabilities` (the `fleet.rs` capability tests) do NOT
+    /// take it, so none of them may assert a `gpu:*` token without taking it.
+    #[cfg(unix)]
+    static RUN_COMMAND_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn run_command_lock() -> std::sync::MutexGuard<'static, ()> {
+        RUN_COMMAND_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[cfg(unix)]
     #[test]
     fn running_nvidia_smi_maps_every_outcome() {
+        let _serial = run_command_lock();
         let d = tempfile::tempdir().unwrap();
         let t = Duration::from_secs(5);
         assert_eq!(
@@ -1049,6 +1066,147 @@ mod tests {
             NvidiaReading::Failed
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A stub whose `sh` exits 0 at once while a background writer streams
+    /// one valid row followed by `pad` newlines. The background writer is
+    /// what lets more than a pipe's capacity reach the reader: a foreground
+    /// writer would block on the full pipe and the run would time out
+    /// instead, never reaching the `MAX_STDOUT` check. (A single-process
+    /// `nvidia-smi` on Linux cannot exit having written more than the 64 KiB
+    /// pipe capacity, so production meets this branch only on a platform or
+    /// pipe size that allows it — the test covers the branch, not a shape a
+    /// real `nvidia-smi` is known to produce.)
+    #[cfg(unix)]
+    fn row_then_newlines(pad: u64) -> std::process::Command {
+        stub(&format!(
+            "{{ printf 'Example GPU, 8188, 999.10, 8.6\\n'; \
+             head -c {pad} /dev/zero | tr '\\000' '\\n'; }} &"
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_over_max_stdout_fails_and_is_never_published_truncated() {
+        let _serial = run_command_lock();
+        let t = Duration::from_secs(10);
+        let row = NvidiaReading::Gpus(vec![nv("Example GPU", 8188, "999.10", Some("8.6"))]);
+        // Control: the same shape under the bound is read whole and parses,
+        // so the failure below is the size check and not the stub.
+        assert_eq!(run_command(row_then_newlines(1024), t), row);
+        // Over the bound: the first MAX_STDOUT + 1 bytes are one valid row
+        // and blank lines, which WOULD parse as a complete one-GPU reading
+        // if the cut were accepted. It must be Failed.
+        assert_eq!(
+            run_command(row_then_newlines(MAX_STDOUT + 4096), t),
+            NvidiaReading::Failed
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_nvidia_smi_is_killed_and_reaped() {
+        let _serial = run_command_lock();
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            // The path rides as `$1`, never spliced into the script.
+            // 2 s, not less: on a loaded box `sh` must reach `echo` first.
+            run_command(
+                {
+                    let mut c = stub("echo $$ > \"$1\"; exec sleep 30");
+                    c.arg("sh").arg(&pidfile);
+                    c
+                },
+                Duration::from_secs(2),
+            ),
+            NvidiaReading::Failed
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .expect("the stub ran far enough to record its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        // Reaped, not merely killed: a zombie keeps its /proc entry.
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the timed-out child {pid} was left running or unreaped"
+        );
+        // Reaped inside REAP_GRACE, so nothing was parked and the next
+        // measurement runs.
+        assert!(!abandoned_still_alive());
+        assert_eq!(
+            run_command(
+                stub("printf 'Example GPU, 8188, 999.10, 8.6\\n'"),
+                Duration::from_secs(5)
+            ),
+            NvidiaReading::Gpus(vec![nv("Example GPU", 8188, "999.10", Some("8.6"))])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_child_blocks_new_measurements_until_it_exits() {
+        let _serial = run_command_lock();
+        let d = tempfile::tempdir().unwrap();
+        let ran = d.path().join("ran");
+        let measure = || {
+            let mut c = stub("touch \"$1\"; printf 'Example GPU, 8188, 999.10, 8.6\\n'");
+            c.arg("sh").arg(&ran);
+            c
+        };
+        /// Kills, reaps and clears whatever is parked, on every exit path —
+        /// a failed assertion must not leave a live child making every later
+        /// `run_command` test answer `Failed`.
+        struct Unpark;
+        impl Drop for Unpark {
+            fn drop(&mut self) {
+                let mut g = ABANDONED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(mut c) = g.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+        let _unpark = Unpark;
+        let parked = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        {
+            let mut g = ABANDONED.lock().unwrap();
+            assert!(g.is_none(), "a child was already parked");
+            *g = Some(parked);
+        }
+        // While the parked child lives: UNKNOWN, and no second process.
+        assert_eq!(
+            run_command(measure(), Duration::from_secs(5)),
+            NvidiaReading::Failed
+        );
+        assert!(
+            !ran.exists(),
+            "a new nvidia-smi was started beside a parked one"
+        );
+        // Once it exits it is reaped, and measuring resumes.
+        let _ = ABANDONED.lock().unwrap().as_mut().unwrap().kill();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while abandoned_still_alive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked child was never reaped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ABANDONED.lock().unwrap().is_none());
+        assert_eq!(
+            run_command(measure(), Duration::from_secs(5)),
+            NvidiaReading::Gpus(vec![nv("Example GPU", 8188, "999.10", Some("8.6"))])
+        );
+        assert!(ran.exists());
     }
 
     #[test]
