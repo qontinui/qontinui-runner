@@ -7,12 +7,14 @@
  * UNBOUNDED sign-in target starts no `cognito_sign_in`; `SignInButton` renders
  * the SignInFallbackNotice, and only its production button sends production.
  *
- * `SignInButton` also reads the status ONCE when it mounts
- * (`useSavedBackendStatus`) for its display-only "Signs in to" line, and again
- * on each `web-integration-changed`. Those reads are answered by `mountStatus`
- * and `fireWebIntegrationChanged`'s reply, never from the click-time
- * `statusReplies` queue, and the click-time read counts (`clickReads()`)
- * exclude them.
+ * The picker also reads the status itself (`useSavedBackendStatus`, owned by
+ * GithubRepoPicker and passed to `SignInButton` for its display-only "Signs in
+ * to" line): ONCE when it mounts, again on each `web-integration-changed`, and
+ * once each time a sign-in settles. Those reads are answered by `mountStatus`,
+ * `fireWebIntegrationChanged`'s reply and the settle reply, never from the
+ * click-time `statusReplies` queue, and the click-time read counts
+ * (`clickReads()`) exclude them. A remount of `SignInButton` issues no read;
+ * a read from a hook mounted after `mount()` is logged as `remount`.
  */
 
 import { act } from "react";
@@ -252,7 +254,7 @@ async function mount() {
   await settle();
   expect(q('[data-testid="wizard-github-sign-in"]')).not.toBeNull();
   mounted = true;
-  // The mount issues exactly one status read — SignInButton's hook.
+  // The mount issues exactly one status read — the picker's own hook.
   expect(readLog).toEqual(["mount"]);
 }
 
@@ -484,6 +486,19 @@ describe("GithubRepoPicker 'Signs in to' line (gate surface)", () => {
     expect(clickReads()).toHaveLength(1);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
     expect(q("#signin-target-reason")).toBeNull();
+  });
+
+  it("shows no line while the click's own status read is pending", async () => {
+    mountStatus = REMOTE;
+    statusReplies = [new Promise(() => {})];
+    await mount();
+    expect(q("#signin-target-line")).not.toBeNull();
+    await click(SIGN_IN);
+    // Busy, with no decision yet: the line names nothing it cannot back.
+    expect(clickReads()).toHaveLength(1);
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+    expect(calls("cognito_sign_in")).toHaveLength(0);
   });
 
   it("hides the line when the click's decision is unbounded: the fallback notice alone speaks", async () => {
