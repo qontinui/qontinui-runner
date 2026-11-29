@@ -55,7 +55,12 @@ let mounted: boolean;
 let eventReply: unknown;
 let inEvent: boolean;
 /** Which phase issued each `get_web_integration_status` read. */
-let readLog: ("mount" | "event" | "click" | "settle")[];
+let readLog: ("mount" | "event" | "click" | "settle" | "release")[];
+/** True while `typeInto` edits a field: a read issued then is the re-read a
+ *  dropped hold triggers (`release`). */
+let inEdit: boolean;
+/** The reply to that re-read; `undefined` answers the mount status. */
+let releaseReply: unknown;
 /** Sign-ins that have settled and whose post-settle re-read has not been
  *  issued yet; the next non-mount, non-event read is that re-read. */
 let settlesPending: number;
@@ -81,6 +86,8 @@ function replyOf(reply: unknown): Promise<unknown> {
  *    - `event` — issued by `fireWebIntegrationChanged`: `eventReply`.
  *    - `settle` — the re-read after a settled sign-in: `settleReply`, or what
  *      the runner would now hold (`defaultSettleReply`).
+ *    - `release` — the re-read after an edit dropped a held sign-in without a
+ *      run (issued inside `typeInto`): `releaseReply`, or the mount status.
  *    - `click` — everything else: `clickReply()`.
  *  The screen's single hook never remounts, so there is no remount phase. */
 function routedRead(clickReply: () => unknown): Promise<unknown> {
@@ -91,6 +98,11 @@ function routedRead(clickReply: () => unknown): Promise<unknown> {
   if (inEvent) {
     readLog.push("event");
     return replyOf(eventReply);
+  }
+  if (inEdit) {
+    readLog.push("release");
+    if (releaseReply !== undefined) return replyOf(releaseReply);
+    return replyOf(mountStatus === undefined ? status : mountStatus);
   }
   if (settlesPending > 0) {
     settlesPending -= 1;
@@ -159,6 +171,8 @@ beforeEach(() => {
   settlesPending = 0;
   lastSignIn = null;
   settleReply = undefined;
+  inEdit = false;
+  releaseReply = undefined;
   listeners.clear();
   invokeMock.mockReset();
   invokeMock.mockImplementation((cmd: string, args?: unknown) => {
@@ -261,6 +275,10 @@ function clickReads() {
 }
 
 /** The post-settle re-reads (one per settled sign-in). */
+function releaseReads() {
+  return readLog.filter((phase) => phase === "release");
+}
+
 function settleReads() {
   return readLog.filter((phase) => phase === "settle");
 }
@@ -306,10 +324,15 @@ async function click(sel: string) {
 function typeInto(sel: string, value: string) {
   const el = q<HTMLInputElement>(sel)!;
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-  act(() => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+  inEdit = true;
+  try {
+    act(() => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  } finally {
+    inEdit = false;
+  }
 }
 
 async function submitPassword(email = "op@example.test", password = "hunter2") {
@@ -694,6 +717,7 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
       identityProvider: undefined,
     });
     // The held sign-in settled: one re-read, which sees production written back.
+    expect(releaseReads()).toHaveLength(0);
     expect(settleReads()).toHaveLength(1);
     expect(clickReads()).toHaveLength(1);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
@@ -734,7 +758,40 @@ describe("LoginScreen 'Signs in to' line (gate surface)", () => {
     expect(q("#signin-target-line")).toBeNull();
     await click("#signin-fallback-retry");
     expect(clickReads()).toHaveLength(3);
+    expect(releaseReads()).toHaveLength(0);
     expect(settleReads()).toHaveLength(1);
     expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+  });
+
+  it("an edit that drops a held password sign-in re-reads once, with no line until that read answers", async () => {
+    let answerRelease!: (v: unknown) => void;
+    releaseReply = new Promise((r) => {
+      answerRelease = r;
+    });
+    mountStatus = REMOTE;
+    statusReplies = [new Error("ipc down"), new Error("ipc down")];
+    await render();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    await submitPassword("op@example.test", "hunter2");
+    expect(clickReads()).toHaveLength(2);
+    expect(q("#signin-fallback-notice")).not.toBeNull();
+    expect(q("#signin-target-line")).toBeNull();
+    typeInto("#password", "hunter3");
+    await settle();
+    // The hold dropped without a run: one re-read, and no line while it is pending.
+    expect(q("#signin-fallback-notice")).toBeNull();
+    expect(releaseReads()).toHaveLength(1);
+    expect(settleReads()).toHaveLength(0);
+    expect(clickReads()).toHaveLength(2);
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+    await act(async () => answerRelease(OTHER_REMOTE));
+    await settle();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to other.example.com");
+    // Further edits with no hold re-read nothing.
+    typeInto("#password", "hunter4");
+    await settle();
+    expect(releaseReads()).toHaveLength(1);
+    expect(calls("cognito_sign_in_password")).toHaveLength(0);
   });
 });

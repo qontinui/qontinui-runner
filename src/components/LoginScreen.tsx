@@ -414,11 +414,9 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
           <SignInTargetLine
             status={decisionStatus}
             inFlight={inFlight}
-            hidden={
-              fallback.fallback !== null ||
-              ((loading || pwLoading) && inFlight === null) ||
-              refreshing
-            }
+            busy={loading || pwLoading}
+            held={fallback.fallback !== null}
+            refreshing={refreshing}
           />
 
           {/* Divider: "or sign in with email" */}

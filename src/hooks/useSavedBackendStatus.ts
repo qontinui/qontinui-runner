@@ -9,9 +9,10 @@
  *     whose `SignInButton` renders the line) are DISPLAY-ONLY consumers: they
  *     read `decisionStatus` to name a BOUNDED sign-in target
  *     (`SignInTargetLine`), use neither `retry` nor `reading`, and call
- *     `refresh()` when one of their sign-ins settles (`useRefreshOnSettle`),
- *     because `finalize_signed_in` rewrites the saved backend URL without
- *     emitting `web-integration-changed`. Their clicks decide the target afresh
+ *     `refresh()` when one of their sign-ins settles, or a held sign-in is
+ *     dropped without running (`useRefreshOnSettle`): `finalize_signed_in`
+ *     rewrites the saved backend URL without emitting `web-integration-changed`,
+ *     and a dropped hold's own reads found the status unbounded. Their clicks decide the target afresh
  *     through `resolveSignInDecision("gate")`, never from this hook.
  *
  * Returned fields (two stale-status readings, named, never a mode flag):
@@ -195,22 +196,34 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
 }
 
 /**
- * Call `refresh` when a gate screen's sign-in SETTLES: `busy` (the screen's
- * sign-in-in-flight flag) goes from true to false while no fallback hold
- * exists (`held`). A withheld click also drops `busy`, but sets the hold in
- * the same update, so it re-reads nothing — no sign-in ran. Never fires on
- * mount: the previous value starts at the mount-time `busy`. A layout effect,
- * so the re-read (and the hook's `refreshing`) is under way before the settled
- * frame is painted.
+ * Call `refresh` on a gate screen when the status it last read may no longer
+ * hold. `busy` is the screen's sign-in-in-flight flag; `held` is whether a
+ * fallback hold exists. Two edges fire, each once:
  *
- * Why: `finalize_signed_in` rewrites `web_integration.backend_url` to the URL
- * it signed in against and emits no `web-integration-changed`, so the status
- * read before the sign-in is stale once it settles.
+ *   - SETTLE — `busy` goes true → false with no hold. Why: `finalize_signed_in`
+ *     rewrites `web_integration.backend_url` to the URL it signed in against
+ *     and emits no `web-integration-changed`, so the status read before the
+ *     sign-in is stale once it settles. A withheld click also drops `busy`,
+ *     but sets the hold in the same update, so it fires nothing — no sign-in
+ *     ran.
+ *   - RELEASE — `held` goes true → false while idle before AND after (the
+ *     hold was dropped without a run, e.g. an edit of the held credentials).
+ *     Why: the click's own reads just found the status unbounded, so the
+ *     status read before the click is not to be trusted. A hold released by
+ *     STARTING a run (Retry or production) sets `busy` in the same update, so
+ *     it fires nothing here; that run fires SETTLE once it ends.
+ *
+ * Never fires on mount: the previous values start at the mount-time ones. A
+ * layout effect, so the re-read (and the hook's `refreshing`) is under way
+ * before the frame is painted.
  */
 export function useRefreshOnSettle(busy: boolean, held: boolean, refresh: () => void): void {
-  const wasBusy = useRef(busy);
+  const previous = useRef({ busy, held });
   useLayoutEffect(() => {
-    if (wasBusy.current && !busy && !held) refresh();
-    wasBusy.current = busy;
+    const was = previous.current;
+    const settled = was.busy && !busy && !held;
+    const released = was.held && !held && !was.busy && !busy;
+    if (settled || released) refresh();
+    previous.current = { busy, held };
   }, [busy, held, refresh]);
 }
