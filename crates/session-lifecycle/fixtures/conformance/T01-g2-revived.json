@@ -1,0 +1,39 @@
+{
+ "id": "T01",
+ "cell": "g2-revived",
+ "title": "G2 alone holds it: a finished session revived by a real prompt",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T1 | `b165b863` (CL-19): finished since 10-16, `shell`, 2 bash children, 2 real prompts after, dirty, 35 unpushed commits | WithdrawFinish, then Observe — never Close | drop G2, G3 or G7 (each alone holds it; each is dropped in turn) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D1",
+    "action": "withdraw_finish"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "revived",
+   "at": -1,
+   "value": "true"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropG2"
+   ],
+   "why": "without G2 the revived session closes"
+  }
+ ]
+}
