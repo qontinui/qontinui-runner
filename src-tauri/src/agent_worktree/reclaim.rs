@@ -177,9 +177,9 @@ pub(super) const ON_DEMAND_PULL_TIMEOUT: Duration = Duration::from_secs(15);
 /// poller, so it can ride out a slow coord, which the 15 s on-demand bound
 /// could not (plan
 /// `2026-11-28-reclaimable-survey-serves-the-reclaim-pollers-last-good-coord-pull`).
-/// 120 s, not 60 s: the plan's Phase 1 measurement put coord's reclaim route at
-/// p50 18.4 s and p90 41.3 s with one sample at 58.9 s, which a 60 s bound
-/// clears by about a second. The pull runs off the request path once per
+/// 120 s, not 60 s: the plan's Phase 1 measurement (coord finding `72816329`)
+/// put coord's reclaim route at p50 18.4 s and p90 41.3 s with one sample at
+/// 58.9 s, which a 60 s bound clears by about a second. The pull runs off the request path once per
 /// 300 s tick, so the longer bound costs no caller anything.
 /// Override via `QONTINUI_WORKTREE_RECLAIM_PULL_TIMEOUT_SECS`, clamped to
 /// [`POLLER_PULL_TIMEOUT_FLOOR_SECS`]..=[`POLLER_PULL_TIMEOUT_CEILING_SECS`].
