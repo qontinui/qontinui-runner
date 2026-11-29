@@ -41,6 +41,35 @@ pub enum Hosting {
     Holder,
 }
 
+/// The OS the runner (and this host) runs on. Every experiment so far ran on
+/// Linux, and the PTY, pane-shape and process facts behind each cell are
+/// OS-specific, so an OS is part of the cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl HostOs {
+    /// From `std::env::consts::OS`; any other OS is unknown (`None`), which
+    /// matches nothing.
+    pub fn from_os_str(os: &str) -> Option<HostOs> {
+        match os {
+            "linux" => Some(HostOs::Linux),
+            "windows" => Some(HostOs::Windows),
+            "macos" => Some(HostOs::Macos),
+            _ => None,
+        }
+    }
+
+    /// The OS this binary was built for and is running on.
+    pub fn current() -> Option<HostOs> {
+        Self::from_os_str(std::env::consts::OS)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Admit {
@@ -54,6 +83,7 @@ pub enum Admit {
 pub struct Entry {
     pub git_sha12: String,
     pub tree_hash: String,
+    pub host_os: HostOs,
     pub cc_version: String,
     pub launch: Launch,
     pub hosting: Hosting,
@@ -199,6 +229,8 @@ pub fn build_match(prov: Option<&Provenance>, list: &Allowlist) -> BuildMatch {
 /// The cell a pane is in. Every field unknown is a cell that matches nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CellKey {
+    /// The host OS; at run time [`HostOs::current`].
+    pub host_os: Option<HostOs>,
     pub cc_version: Option<String>,
     pub launch: Option<Launch>,
     pub hosting: Option<Hosting>,
@@ -227,21 +259,27 @@ pub fn admitted(build: &BuildMatch, cell: &CellKey, action: Admit, list: &Allowl
     else {
         return refuse("build is not on the allow-list".into());
     };
-    let (Some(ver), Some(launch), Some(hosting)) =
-        (cell.cc_version.as_deref(), cell.launch, cell.hosting)
-    else {
-        return refuse("cell is not fully known (Claude Code version, launch, hosting)".into());
+    let (Some(os), Some(ver), Some(launch), Some(hosting)) = (
+        cell.host_os,
+        cell.cc_version.as_deref(),
+        cell.launch,
+        cell.hosting,
+    ) else {
+        return refuse(
+            "cell is not fully known (host OS, Claude Code version, launch, hosting)".into(),
+        );
     };
     let entry = list.entries.iter().find(|e| {
         &e.git_sha12 == git_sha12
             && &e.tree_hash == tree_hash
+            && e.host_os == os
             && e.cc_version == ver
             && e.launch == launch
             && e.hosting == hosting
     });
     match entry {
         None => refuse(format!(
-            "no entry for Claude Code {ver} / {launch:?} / {hosting:?} on this build"
+            "no entry for {os:?} / Claude Code {ver} / {launch:?} / {hosting:?} on this build"
         )),
         Some(e) if !e.admit.contains(&action) => {
             refuse(format!("cell is listed but not admitted for {action:?}"))
@@ -290,11 +328,27 @@ pub fn retirement(r3_commit: Option<&str>, ancestry: Ancestry) -> Retirement {
 /// The host capabilities the kernel decides from, with I1's two bits set from
 /// the match. Built from the interim host's shape, never handed out as
 /// [`HostCaps::INTERIM`] unchanged: that constant asserts both bits true.
-pub fn host_caps(build: &BuildMatch, cell: &Admission) -> HostCaps {
+///
+/// `required` is every action the decision at hand may take. The kernel's
+/// `cell_allowlisted` is one bit, so it is set only when EVERY required action
+/// is admitted for this cell: a close-only cell asked for a decision that also
+/// reads the composer witness is not allow-listed. An empty `required` admits
+/// nothing.
+pub fn host_caps(
+    build: &BuildMatch,
+    cell: &CellKey,
+    required: &[Admit],
+    list: &Allowlist,
+) -> HostCaps {
     let build_allowlisted = build.is_listed();
+    let cell_allowlisted = build_allowlisted
+        && !required.is_empty()
+        && required
+            .iter()
+            .all(|&a| admitted(build, cell, a, list).admitted);
     HostCaps {
         build_allowlisted,
-        cell_allowlisted: build_allowlisted && cell.admitted,
+        cell_allowlisted,
         ..HostCaps::INTERIM
     }
 }
@@ -319,6 +373,7 @@ mod tests {
 
     fn cell(ver: &str, launch: Launch, hosting: Hosting) -> CellKey {
         CellKey {
+            host_os: Some(HostOs::Linux),
             cc_version: Some(ver.into()),
             launch: Some(launch),
             hosting: Some(hosting),
@@ -337,7 +392,7 @@ mod tests {
         assert!(l
             .entries
             .iter()
-            .all(|e| e.git_sha12 == SHA && e.tree_hash == TREE));
+            .all(|e| e.git_sha12 == SHA && e.tree_hash == TREE && e.host_os == HostOs::Linux));
     }
 
     #[test]
@@ -483,7 +538,7 @@ mod tests {
             assert!(!b.is_listed(), "{what} must not match: {b:?}");
             let adm = admitted(&b, &close_ok, Admit::Close, &l);
             assert!(!adm.admitted, "{what}");
-            let caps = host_caps(&b, &adm);
+            let caps = host_caps(&b, &close_ok, &[Admit::Close], &l);
             assert!(!caps.build_allowlisted && !caps.cell_allowlisted, "{what}");
         }
         assert!(!build_match(None, &l).is_listed());
@@ -519,33 +574,93 @@ mod tests {
                     ..close_ok.clone()
                 },
             ),
+            (
+                "unknown host OS",
+                CellKey {
+                    host_os: None,
+                    ..close_ok.clone()
+                },
+            ),
+            (
+                "windows host",
+                CellKey {
+                    host_os: Some(HostOs::Windows),
+                    ..close_ok.clone()
+                },
+            ),
         ];
         for (what, c) in cell_misses {
             let adm = admitted(&b, &c, Admit::Close, &l);
             assert!(!adm.admitted, "{what}");
-            assert!(!host_caps(&b, &adm).cell_allowlisted, "{what}");
+            assert!(
+                !host_caps(&b, &c, &[Admit::Close], &l).cell_allowlisted,
+                "{what}"
+            );
         }
     }
 
     #[test]
     fn host_caps_is_never_interim_unchanged_for_an_unlisted_build() {
+        let l = list();
+        let c = cell("2.1.332", Launch::Direct, Hosting::InProcess);
         let b = BuildMatch::Unidentified { reason: "x".into() };
-        let adm = Admission {
-            admitted: true,
-            reason: "forged".into(),
-            evidence: None,
-        };
-        let caps = host_caps(&b, &adm);
+        let caps = host_caps(&b, &c, &[Admit::Close], &l);
         assert!(!caps.build_allowlisted);
         assert!(!caps.cell_allowlisted);
         assert_ne!(caps, HostCaps::INTERIM);
         assert!(caps.is_interim());
 
+        let b = build_match(Some(&good()), &l);
+        let caps = host_caps(&b, &c, &[Admit::Close, Admit::Witness, Admit::Paste], &l);
+        assert!(caps.build_allowlisted && caps.cell_allowlisted);
+        // Nothing required admits nothing.
+        assert!(!host_caps(&b, &c, &[], &l).cell_allowlisted);
+    }
+
+    /// A3: the one kernel bit holds only when EVERY action the decision needs
+    /// is admitted.
+    #[test]
+    fn a_close_only_cell_is_not_allowlisted_for_close_and_witness() {
         let l = list();
         let b = build_match(Some(&good()), &l);
-        let c = cell("2.1.332", Launch::Direct, Hosting::InProcess);
-        let caps = host_caps(&b, &admitted(&b, &c, Admit::Close, &l));
-        assert!(caps.build_allowlisted && caps.cell_allowlisted);
+        let c = cell("2.1.306", Launch::Direct, Hosting::InProcess);
+        assert!(host_caps(&b, &c, &[Admit::Close], &l).cell_allowlisted);
+        let caps = host_caps(&b, &c, &[Admit::Close, Admit::Witness], &l);
+        assert!(caps.build_allowlisted);
+        assert!(!caps.cell_allowlisted);
+    }
+
+    /// A2: the seeded cells were all measured on Linux; the same build and
+    /// cell on another OS admits nothing.
+    #[test]
+    fn a_windows_host_on_the_seed_build_admits_nothing() {
+        let l = list();
+        let b = build_match(Some(&good()), &l);
+        for (ver, launch) in [
+            ("2.1.332", Launch::Direct),
+            ("2.1.332", Launch::Bash),
+            ("2.1.306", Launch::Direct),
+        ] {
+            for hosting in [Hosting::InProcess, Hosting::Holder] {
+                for os in [Some(HostOs::Windows), Some(HostOs::Macos), None] {
+                    let c = CellKey {
+                        host_os: os,
+                        ..cell(ver, launch, hosting)
+                    };
+                    for a in [Admit::Close, Admit::Witness, Admit::Paste] {
+                        assert!(
+                            !admitted(&b, &c, a, &l).admitted,
+                            "{os:?} {ver} {launch:?} {hosting:?} {a:?}"
+                        );
+                    }
+                    assert!(!host_caps(&b, &c, &[Admit::Close], &l).cell_allowlisted);
+                }
+            }
+        }
+        assert_eq!(HostOs::from_os_str("linux"), Some(HostOs::Linux));
+        assert_eq!(HostOs::from_os_str("windows"), Some(HostOs::Windows));
+        assert_eq!(HostOs::from_os_str("macos"), Some(HostOs::Macos));
+        assert_eq!(HostOs::from_os_str("freebsd"), None);
     }
 
     #[test]

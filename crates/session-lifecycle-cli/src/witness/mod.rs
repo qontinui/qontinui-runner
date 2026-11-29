@@ -60,6 +60,11 @@ pub fn read_pane(runner: &Runner, terminal_id: &str) -> PaneReading {
     let Some(row) = rows.iter().find(|r| r.id == terminal_id) else {
         return unknown(terminal_id, "terminal_not_listed".into());
     };
+    // LIMIT (A5, inherited from witness.py, follow-up): the geometry comes
+    // from `GET /terminals` and the bytes from a SEPARATE
+    // `GET /terminals/{id}/buffer`; a resize between the two reads, or one
+    // earlier in the retained bytes, renders the stream at a size it was not
+    // drawn for. The buffer route carries no geometry to cross-check.
     let buf = match runner.buffer(terminal_id) {
         Ok(b) => b,
         Err(e) => return unknown(terminal_id, format!("buffer:{e}")),
