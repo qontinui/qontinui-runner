@@ -318,8 +318,19 @@ describe("useSavedBackendStatus refreshing", () => {
     const live = state;
     act(() => root.unmount());
     root = createRoot(host);
-    act(() => live.refresh());
-    expect(reads).toHaveLength(1);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        live.refresh();
+      });
+      expect(reads).toHaveLength(1);
+      // No re-render captured a new state, and React warned about nothing.
+      expect(state).toBe(live);
+      expect(state.refreshing).toBe(false);
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });
 
@@ -345,11 +356,34 @@ describe("useRefreshOnSettle", () => {
     expect(settleRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("does not fire when the busy → idle edge comes with a hold set, nor when the hold later clears", async () => {
+  it("does not fire when the busy → idle edge comes with a hold set (a withheld click)", async () => {
     await renderSettle(true, false);
     await renderSettle(false, true);
     expect(settleRefresh).not.toHaveBeenCalled();
+  });
+
+  it("fires once when the hold is dropped while idle (RELEASE)", async () => {
+    await renderSettle(true, false);
+    await renderSettle(false, true);
     await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire when the hold is released by starting a run; that run fires once when it settles", async () => {
+    await renderSettle(false, true);
+    // Retry / production: the hold clears in the same update `busy` goes true.
+    await renderSettle(true, false);
+    expect(settleRefresh).not.toHaveBeenCalled();
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire when a hold is set again while idle, nor on a hold present at mount", async () => {
+    await renderSettle(false, true);
+    expect(settleRefresh).not.toHaveBeenCalled();
+    await renderSettle(false, true);
     expect(settleRefresh).not.toHaveBeenCalled();
   });
 });

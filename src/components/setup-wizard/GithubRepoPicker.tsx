@@ -776,9 +776,9 @@ function SignInButton({
       <SignInTargetLine
         status={savedStatus}
         inFlight={inFlight}
-        hidden={
-          fallback.fallback !== null || (signingIn && inFlight === null) || savedStatusRefreshing
-        }
+        busy={signingIn}
+        held={fallback.fallback !== null}
+        refreshing={savedStatusRefreshing}
       />
       {fallback.fallback && (
         <SignInFallbackNotice

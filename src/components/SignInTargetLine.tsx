@@ -6,14 +6,18 @@
  * is not the saved URL, a muted line saying why. Used by LoginScreen and the
  * setup wizard's GitHub step (`GithubRepoPicker` `SignInButton`).
  *
- * Which decision it shows:
- *   - `hidden` — no line at all. The screen sets it while a fallback hold
- *     exists (`SignInFallbackNotice` alone speaks, so an unbounded click needs
- *     no stored decision), and while a sign-in runs that no click decided here
- *     (a held sign-in the notice's Retry or production button started), whose
- *     target this line does not know, and from a sign-in settling until the
- *     status re-read it triggers answers (the hook's `refreshing`): the status
- *     read before it predates the URL `finalize_signed_in` wrote back.
+ * No line at all (the one hiding rule, owned here):
+ *   - `held` — a fallback hold exists: `SignInFallbackNotice` alone speaks, so
+ *     an unbounded click needs no stored decision.
+ *   - `busy` with no `inFlight` — a sign-in runs that no click decided here (a
+ *     held sign-in the notice's Retry or production button started), or a
+ *     click's own status read is still pending: no target is known.
+ *   - `refreshing` — the hook's re-read after a sign-in settled or a hold was
+ *     dropped (`useRefreshOnSettle`) has not answered: the status read before
+ *     it predates the URL `finalize_signed_in` wrote back, or what the
+ *     dropped hold's reads found.
+ *
+ * Otherwise, which decision it shows:
  *   - `inFlight` — the decision of the click whose sign-in is IN FLIGHT, and
  *     only while it is: the screen clears it when that sign-in settles
  *     (success, failure, cancel or withhold).
@@ -39,14 +43,23 @@ import {
 
 export function SignInTargetLine({
   status,
-  inFlight = null,
-  hidden = false,
+  inFlight,
+  busy,
+  held,
+  refreshing,
 }: {
+  /** The hook's `decisionStatus`. */
   status: SavedBackendStatus | null;
-  inFlight?: SignInDecision | null;
-  hidden?: boolean;
+  /** The decision of the click whose sign-in is in flight, else `null`. */
+  inFlight: SignInDecision | null;
+  /** The screen's sign-in-in-flight flag. */
+  busy: boolean;
+  /** Whether a fallback hold exists. */
+  held: boolean;
+  /** The hook's `refreshing`. */
+  refreshing: boolean;
 }) {
-  if (hidden) return null;
+  if (held || (busy && inFlight === null) || refreshing) return null;
   const decision = inFlight ?? (status ? signInDecisionFrom(status, "gate") : null);
   if (!decision?.bounded) return null;
   return (
