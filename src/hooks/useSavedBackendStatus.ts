@@ -111,7 +111,8 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
   // Set by `refresh()`; cleared, like `retryArmed`, only when the
   // latest-issued read settles.
   const [refreshArmed, setRefreshArmed] = useState(false);
-  // Issue order of reads (mount + each `web-integration-changed` + Retry). Reads
+  // Issue order of reads (mount + each `web-integration-changed` + Retry +
+  // `refresh()`). Reads
   // overlap and may settle out of order; only the latest-issued may set state.
   const issuedSeq = useRef(0);
   // The live effect run's read, so `retry()` can issue one under the same
