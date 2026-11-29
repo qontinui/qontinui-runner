@@ -984,6 +984,120 @@ impl Drop for InFlightRead {
     }
 }
 
+// ---------------------------------------------------------------------------
+// One pid's raw registry status
+// ---------------------------------------------------------------------------
+
+/// The raw `status` Claude Code wrote in `claude`'s OWN session record
+/// (`<CLAUDE_CONFIG_DIR>/sessions/<pid>.json`) — `idle`, `waiting`, `busy`,
+/// `shell`, or whatever a later Claude Code writes — read through the same
+/// [`claude_activity::read_records`] the [`RegistryWitness`] uses
+/// ([`RecordDepth::Identity`]), over the same dirs: the discovered config
+/// dirs, the default config home, and the pid's own `CLAUDE_CONFIG_DIR`.
+/// Off the async executor, bounded by [`REGISTRY_READ_TIMEOUT`] and
+/// [`MAX_REGISTRY_READS_IN_FLIGHT`], exactly like the witness.
+///
+/// The status is handed back RAW on purpose. [`claude_activity::classify_from_record`]
+/// folds `waiting` into `Idle`, and the witness keeps only "is this a live
+/// `claude`", so neither can say "the record reads exactly `idle`", which is
+/// what the message poller's paste gate admits on (plan
+/// `2026-10-28-one-session-lifecycle-authority`, Phase 81).
+///
+/// `Err` names why there is no status: any reading but `Parsed` (no record,
+/// an unlisted dir, a reused pid, an unparseable or late-stamped record, two
+/// records disagreeing), a read that failed, overran its budget, or found the
+/// in-flight cap full. Every one of those is UNKNOWN, never a status.
+pub(crate) async fn registry_status_for(claude: ProcIdentity) -> Result<String, String> {
+    registry_status_with(
+        claude,
+        move |pid: u32| {
+            with_pid_config_dirs(
+                with_default_home(
+                    crate::terminal::transcript::find_claude_config_dirs(),
+                    default_config_home(),
+                ),
+                &[pid],
+                crate::process_capture::process_tree::config_dir_of_pid,
+            )
+        },
+        claude_activity::proc_start_ticks,
+        REGISTRY_READ_TIMEOUT,
+        &REGISTRY_READS_IN_FLIGHT,
+    )
+    .await
+}
+
+/// [`registry_status_for`] with every input injected. `config_dirs` is
+/// resolved INSIDE the blocking read, because finding the dirs reads the
+/// filesystem too.
+async fn registry_status_with<D>(
+    claude: ProcIdentity,
+    config_dirs: D,
+    proc_start: fn(u32) -> Option<String>,
+    timeout: Duration,
+    in_flight: &'static AtomicUsize,
+) -> Result<String, String>
+where
+    D: FnOnce(u32) -> Vec<PathBuf> + Send + 'static,
+{
+    let Some(slot) = InFlightRead::claim(in_flight) else {
+        return Err(format!(
+            "{MAX_REGISTRY_READS_IN_FLIGHT} earlier Claude Code session-registry reads are still \
+             in flight"
+        ));
+    };
+    let live = LivePid {
+        pid: claude.pid,
+        process_started_ms: (claude.started_at > 0).then(|| claude.started_at * 1000),
+    };
+    let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let _slot = slot;
+        let dirs = config_dirs(live.pid);
+        let readings =
+            claude_activity::read_records(&dirs, &[live], &proc_start, RecordDepth::Identity);
+        UNLISTABLE_SESSIONS_LOG.observe(&dirs, &readings.unlistable);
+        status_from_reading(live.pid, readings.by_pid.get(&live.pid))
+    });
+    match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => Err(format!(
+            "the Claude Code session-registry read failed ({e})"
+        )),
+        Err(_) => Err(format!(
+            "the Claude Code session-registry read exceeded {timeout:?}"
+        )),
+    }
+}
+
+/// The raw status a reading carries, or why it carries none. Pure.
+fn status_from_reading(pid: u32, reading: Option<&RecordReading>) -> Result<String, String> {
+    // Exhaustive on purpose: a new reading must be placed here, not fall
+    // through to a status.
+    match reading {
+        Some(RecordReading::Parsed(evidence)) => Ok(evidence.status.clone()),
+        Some(RecordReading::Missing) => Err(format!("pid {pid} has no session record")),
+        Some(RecordReading::Unlisted) => Err(format!(
+            "pid {pid}'s session record is in no dir that listed, and a sessions dir could not \
+             be listed"
+        )),
+        Some(RecordReading::Unparseable) => Err(format!(
+            "pid {pid}'s session record could not be read or parsed"
+        )),
+        Some(RecordReading::Ambiguous) => Err(format!(
+            "two config dirs hold a session record for pid {pid} naming different sessions"
+        )),
+        Some(RecordReading::PidReused) => Err(format!(
+            "pid {pid}'s session record was written by an earlier holder of the pid"
+        )),
+        Some(RecordReading::LateStamp) => Err(format!(
+            "pid {pid}'s session record is stamped later than its process's start allows"
+        )),
+        None => Err(format!(
+            "the registry read returned no reading for pid {pid}"
+        )),
+    }
+}
+
 /// One look at the panes: a snapshot of the whole process table and the
 /// registry witness read for the subtrees it will judge. The one public door
 /// to the probe AND to every subtree liveness read in the runner (plan
@@ -4738,5 +4852,127 @@ mod tests {
             "image-only claude reads outside PaneLook (use PaneLook::claude_pids / \
              claude_present / claude_anchor): {offenders:?}"
         );
+    }
+
+    // ---- one pid's raw registry status (Phase 81) ---------------------------
+
+    /// The raw `status` comes back unfolded: `waiting` stays `waiting`, which
+    /// `classify_from_record` would have read as `Idle`.
+    #[tokio::test]
+    async fn registry_status_is_the_raw_record_status() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let root = tempfile::tempdir().unwrap();
+        for (status, want) in [("idle", "idle"), ("waiting", "waiting"), ("busy", "busy")] {
+            let body = format!(
+                r#"{{"pid":{NODE},"sessionId":"s","status":"{status}","startedAt":21000}}"#
+            );
+            let dir = config_dir(root.path(), &format!(".claude-{status}"), &[(NODE, body)]);
+            let got = registry_status_with(
+                ProcIdentity {
+                    pid: NODE,
+                    started_at: 20,
+                },
+                move |_| vec![dir],
+                no_kernel,
+                REGISTRY_READ_TIMEOUT,
+                &IN_FLIGHT,
+            )
+            .await;
+            assert_eq!(got.as_deref(), Ok(want));
+        }
+    }
+
+    /// No record, and a record of an earlier holder of the pid, are UNKNOWN —
+    /// never a status.
+    #[tokio::test]
+    async fn registry_status_without_this_process_s_record_is_unknown() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let root = tempfile::tempdir().unwrap();
+        let empty = config_dir(root.path(), ".claude-empty", &[]);
+        let missing = registry_status_with(
+            ProcIdentity {
+                pid: NODE,
+                started_at: 20,
+            },
+            move |_| vec![empty],
+            no_kernel,
+            REGISTRY_READ_TIMEOUT,
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(
+            missing
+                .as_ref()
+                .is_err_and(|e| e.contains("no session record")),
+            "{missing:?}"
+        );
+        // Stamped an hour before the process began: an earlier holder's.
+        let stale = config_dir(
+            root.path(),
+            ".claude-stale",
+            &[(NODE, npm_record_stamped(NODE, 20_000 - 3_600_000))],
+        );
+        let reused = registry_status_with(
+            ProcIdentity {
+                pid: NODE,
+                started_at: 20,
+            },
+            move |_| vec![stale],
+            no_kernel,
+            REGISTRY_READ_TIMEOUT,
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(reused.is_err(), "{reused:?}");
+    }
+
+    /// A read that overruns its budget is UNKNOWN.
+    #[tokio::test]
+    async fn registry_status_read_that_overruns_its_budget_is_unknown() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let got = registry_status_with(
+            ProcIdentity {
+                pid: NODE,
+                started_at: 20,
+            },
+            |_| {
+                std::thread::sleep(Duration::from_millis(200));
+                Vec::new()
+            },
+            no_kernel,
+            Duration::from_millis(20),
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains("exceeded")),
+            "{got:?}"
+        );
+    }
+
+    /// Every non-`Parsed` reading is an `Err`; `Parsed` hands back its status.
+    #[test]
+    fn status_from_reading_admits_only_a_parsed_record() {
+        use crate::session::claude_activity::RecordEvidence;
+        let parsed = RecordReading::Parsed(RecordEvidence {
+            status: "idle".to_string(),
+            status_updated_at_ms: None,
+            last_message_ms: None,
+        });
+        assert_eq!(status_from_reading(1, Some(&parsed)).as_deref(), Ok("idle"));
+        for reading in [
+            RecordReading::Missing,
+            RecordReading::Unlisted,
+            RecordReading::Unparseable,
+            RecordReading::Ambiguous,
+            RecordReading::PidReused,
+            RecordReading::LateStamp,
+        ] {
+            assert!(
+                status_from_reading(1, Some(&reading)).is_err(),
+                "{reading:?}"
+            );
+        }
+        assert!(status_from_reading(1, None).is_err());
     }
 }
