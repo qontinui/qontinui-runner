@@ -965,10 +965,15 @@ where
 }
 
 /// One of [`MAX_REGISTRY_READS_IN_FLIGHT`] read slots, given back on drop.
-struct InFlightRead(&'static AtomicUsize);
+/// `pub(crate)` so another bounded blocking read (the message poller's
+/// transcript read) caps itself the same way, over its own counter.
+pub(crate) struct InFlightRead(&'static AtomicUsize);
 
 impl InFlightRead {
-    fn claim(counter: &'static AtomicUsize) -> Option<Self> {
+    /// A slot of `counter`, or `None` when [`MAX_REGISTRY_READS_IN_FLIGHT`]
+    /// reads on it are still running (a read that overran its budget keeps
+    /// its slot until it really ends).
+    pub(crate) fn claim(counter: &'static AtomicUsize) -> Option<Self> {
         counter
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_REGISTRY_READS_IN_FLIGHT).then_some(n + 1)
@@ -1003,11 +1008,15 @@ impl Drop for InFlightRead {
 /// what the message poller's paste gate admits on (plan
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 81).
 ///
+/// The record's `sessionId` comes back beside the status: a `/clear` or a
+/// `/resume` moves a live process to another session, so a caller that reads
+/// that session's transcript keys it on this, not on an older binding.
+///
 /// `Err` names why there is no status: any reading but `Parsed` (no record,
 /// an unlisted dir, a reused pid, an unparseable or late-stamped record, two
 /// records disagreeing), a read that failed, overran its budget, or found the
 /// in-flight cap full. Every one of those is UNKNOWN, never a status.
-pub(crate) async fn registry_status_for(claude: ProcIdentity) -> Result<String, String> {
+pub(crate) async fn registry_status_for(claude: ProcIdentity) -> Result<RegistryRecord, String> {
     registry_status_with(
         claude,
         move |pid: u32| {
@@ -1036,7 +1045,7 @@ async fn registry_status_with<D>(
     proc_start: fn(u32) -> Option<String>,
     timeout: Duration,
     in_flight: &'static AtomicUsize,
-) -> Result<String, String>
+) -> Result<RegistryRecord, String>
 where
     D: FnOnce(u32) -> Vec<PathBuf> + Send + 'static,
 {
@@ -1069,12 +1078,27 @@ where
     }
 }
 
+/// One pid's own registry record, as the paste gate reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryRecord {
+    /// The raw `status`, unfolded.
+    pub status: String,
+    /// The record's `sessionId`, when it names one.
+    pub session_id: Option<String>,
+}
+
 /// The raw status a reading carries, or why it carries none. Pure.
-fn status_from_reading(pid: u32, reading: Option<&RecordReading>) -> Result<String, String> {
+fn status_from_reading(
+    pid: u32,
+    reading: Option<&RecordReading>,
+) -> Result<RegistryRecord, String> {
     // Exhaustive on purpose: a new reading must be placed here, not fall
     // through to a status.
     match reading {
-        Some(RecordReading::Parsed(evidence)) => Ok(evidence.status.clone()),
+        Some(RecordReading::Parsed(evidence)) => Ok(RegistryRecord {
+            status: evidence.status.clone(),
+            session_id: evidence.session_id.clone(),
+        }),
         Some(RecordReading::Missing) => Err(format!("pid {pid} has no session record")),
         Some(RecordReading::Unlisted) => Err(format!(
             "pid {pid}'s session record is in no dir that listed, and a sessions dir could not \
@@ -4878,7 +4902,13 @@ mod tests {
                 &IN_FLIGHT,
             )
             .await;
-            assert_eq!(got.as_deref(), Ok(want));
+            assert_eq!(
+                got,
+                Ok(RegistryRecord {
+                    status: want.to_string(),
+                    session_id: Some("s".to_string()),
+                })
+            );
         }
     }
 
@@ -4958,8 +4988,15 @@ mod tests {
             status: "idle".to_string(),
             status_updated_at_ms: None,
             last_message_ms: None,
+            session_id: Some("s".to_string()),
         });
-        assert_eq!(status_from_reading(1, Some(&parsed)).as_deref(), Ok("idle"));
+        assert_eq!(
+            status_from_reading(1, Some(&parsed)),
+            Ok(RegistryRecord {
+                status: "idle".to_string(),
+                session_id: Some("s".to_string()),
+            })
+        );
         for reading in [
             RecordReading::Missing,
             RecordReading::Unlisted,

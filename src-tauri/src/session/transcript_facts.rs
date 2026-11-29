@@ -456,27 +456,38 @@ pub fn facts_for_session(
 // The unbalanced enqueue (lifecycle plan Phase 81)
 // ---------------------------------------------------------------------------
 
-/// Is input QUEUED for the session and not yet taken: a `queue-operation`
-/// `enqueue` record newer than `since_ms` (the live `claude` process's start)
-/// with no later `dequeue` / `remove` that balances it? Plan
+/// Is input QUEUED for the session and not yet taken? Plan
 /// `2026-10-28-one-session-lifecycle-authority` Phase 81, the paste gate's
-/// "queued notice" conjunct: Claude Code holds such input to submit itself on
-/// the next turn boundary, so a paste on top of it is a second, racing prompt.
+/// "queued notice" conjunct: Claude Code holds queued input to submit itself
+/// on the next turn boundary, so a paste on top of it is a second, racing
+/// prompt.
 ///
-/// Claude Code writes `{"type":"queue-operation","operation":"enqueue"|
-/// "dequeue"|"remove"|"popAll", "timestamp":…}`. The records carry no id, so
-/// the depth is counted: an `enqueue` adds one, a `dequeue` or `remove` takes
-/// one (never below zero — it may balance an enqueue older than `since_ms`),
-/// and a `popAll` empties the queue. Records older than `since_ms` belong to
-/// an earlier process of the session and are not counted.
+/// **The rule is the lifecycle kernel's**, not a second one:
+/// `session_lifecycle::evaluate::transcript` (`RecordKind::Queue { id,
+/// dequeue }`, and its "an unbalanced enqueue newer than the process start"
+/// pass) reads a queued notice as an `enqueue` at or after the live process's
+/// start that no matching dequeue has balanced. The kernel takes distilled
+/// records and has no reader of the raw transcript line, so this reads the
+/// raw line under that rule. The two can be joined when the kernel's
+/// transcript distiller lands.
 ///
-/// `Err` is UNKNOWN, and the caller must refuse on it:
-/// - a line of the tail is not a dated record ([`unread_lines`]): a queue
-///   record written there would be invisible;
-/// - a `queue-operation` with an operation this reader does not know, newer
-///   than `since_ms`: it may have queued input;
-/// - the window is not the whole file and does not reach back to `since_ms`:
-///   an older enqueue of this process may sit above it.
+/// **What is measured, and what is not.** The only `queue-operation` shape in
+/// any fixture in this repo is `{"type":"queue-operation","operation":
+/// "enqueue","timestamp":…,"sessionId":…,"content":…}` (the limit-stop
+/// fixtures under `terminal/fixtures/limit_stop/`). It carries no id. So:
+/// - an `enqueue` at or after `since_ms` with no other queue record after the
+///   start is a queued notice — `Ok(true)`;
+/// - ANY other queue operation at or after `since_ms` (a dequeue, or whatever
+///   the CLI writes to take input off the queue) is unmeasured: how it
+///   balances an id-less enqueue is not known, so it is UNKNOWN — `Err`;
+/// - no queue record at or after `since_ms` is `Ok(false)`. A record older
+///   than the start belongs to an earlier process (the kernel's rule too).
+///
+/// `Err` is UNKNOWN, and the caller must refuse on it — also when a line of
+/// the tail is not a dated record ([`unread_lines`]), so a queue record
+/// written there would be invisible, and when the window is not the whole
+/// file and does not reach back to `since_ms`, so an older enqueue of this
+/// process may sit above it.
 ///
 /// Pure.
 pub fn queued_input_outstanding(
@@ -492,7 +503,7 @@ pub fn queued_input_outstanding(
         ));
     }
     let mut floor: Option<i64> = None;
-    let mut depth: usize = 0;
+    let mut enqueued = false;
     for line in tail.lines() {
         // Only a blank line or a window's partial first line fails to parse
         // here: `unread_lines` refused every other one.
@@ -512,13 +523,11 @@ pub fn queued_input_outstanding(
             continue;
         }
         match e.get("operation").and_then(Value::as_str) {
-            Some("enqueue") => depth += 1,
-            Some("dequeue" | "remove") => depth = depth.saturating_sub(1),
-            Some("popAll") => depth = 0,
+            Some("enqueue") => enqueued = true,
             other => {
                 return Err(format!(
-                    "a queue-operation record carries an operation this reader does not know \
-                     ({other:?})"
+                    "a queue-operation record since the process start carries an operation no \
+                     fixture measures ({other:?}), so whether input is still queued is unknown"
                 ))
             }
         }
@@ -530,7 +539,7 @@ pub fn queued_input_outstanding(
                 .to_string(),
         );
     }
-    Ok(depth > 0)
+    Ok(enqueued)
 }
 
 /// [`queued_input_outstanding`] over the transcript at `path`: the last
@@ -1006,81 +1015,66 @@ mod tests {
             .to_string()
     }
 
-    /// An enqueue newer than the process start with nothing after it is
-    /// outstanding; its dequeue (or a `remove`) balances it — the mutation
-    /// partner: deleting the one balancing line flips the answer.
+    /// An enqueue at or after the process start is a queued notice; the same
+    /// transcript with the enqueue before the start is not — the mutation
+    /// partner: only the clock of one record moved.
     #[test]
-    fn an_enqueue_after_the_start_is_outstanding_until_dequeued() {
-        let start = t(10);
+    fn an_enqueue_since_the_start_is_a_queued_notice() {
         let open = [said(5, "end_turn"), queue_op("enqueue", 20)];
         assert_eq!(
-            queued_input_outstanding(&open.join("\n"), true, start),
+            queued_input_outstanding(&open.join("\n"), true, t(10)),
             Ok(true)
         );
-        for balance in ["dequeue", "remove", "popAll"] {
-            let closed = [
-                said(5, "end_turn"),
-                queue_op("enqueue", 20),
-                queue_op(balance, 30),
-            ];
-            assert_eq!(
-                queued_input_outstanding(&closed.join("\n"), true, start),
-                Ok(false),
-                "{balance}"
-            );
-        }
-        // Two enqueues, one dequeue: still one outstanding.
-        let two = [
-            queue_op("enqueue", 20),
-            queue_op("enqueue", 21),
-            queue_op("dequeue", 30),
-        ];
         assert_eq!(
-            queued_input_outstanding(&two.join("\n"), true, start),
+            queued_input_outstanding(&open.join("\n"), true, t(20)),
             Ok(true)
+        );
+        assert_eq!(
+            queued_input_outstanding(&open.join("\n"), true, t(21)),
+            Ok(false)
+        );
+        let none = [said(5, "end_turn")];
+        assert_eq!(
+            queued_input_outstanding(&none.join("\n"), true, t(1)),
+            Ok(false)
         );
     }
 
-    /// An enqueue older than the process start was an earlier process's, and
-    /// a dequeue of it never drives the count below zero.
+    /// No fixture measures how input leaves the queue, so any other queue
+    /// operation since the start is UNKNOWN — never read as balancing.
     #[test]
-    fn an_enqueue_before_the_start_is_not_counted() {
-        let start = t(100);
-        let old = [queue_op("enqueue", 20), said(50, "end_turn")];
-        assert_eq!(
-            queued_input_outstanding(&old.join("\n"), true, start),
-            Ok(false)
-        );
-        let lines = [
-            queue_op("enqueue", 20),
-            queue_op("dequeue", 120),
-            queue_op("enqueue", 130),
-        ];
-        assert_eq!(
-            queued_input_outstanding(&lines.join("\n"), true, start),
-            Ok(true)
-        );
+    fn an_unmeasured_queue_operation_since_the_start_is_unknown() {
+        for op in ["dequeue", "remove", "popAll", "splice"] {
+            let lines = [queue_op("enqueue", 20), queue_op(op, 30)];
+            assert!(
+                queued_input_outstanding(&lines.join("\n"), true, t(10)).is_err(),
+                "{op}"
+            );
+            // Before the start it belongs to an earlier process.
+            assert_eq!(
+                queued_input_outstanding(&lines.join("\n"), true, t(100)),
+                Ok(false),
+                "{op}"
+            );
+        }
     }
 
     /// Every way the reader cannot see the whole queue is UNKNOWN.
     #[test]
     fn an_unreadable_queue_is_unknown() {
         let start = t(10);
-        // An undated queue record.
         let undated = serde_json::json!({"type": "queue-operation", "operation": "enqueue"});
         assert!(queued_input_outstanding(&undated.to_string(), true, start).is_err());
-        // An operation this reader does not know.
-        assert!(queued_input_outstanding(&queue_op("splice", 20), true, start).is_err());
         // A window that does not reach back to the process start.
-        let window = format!("partial\"}}\n{}", queue_op("dequeue", 30));
+        let window = format!("partial\"}}\n{}", queue_op("enqueue", 30));
         assert!(queued_input_outstanding(&window, false, start).is_err());
         // The same window reaching back to it answers.
         let window = format!(
             "partial\"}}\n{}\n{}",
             said(5, "end_turn"),
-            queue_op("dequeue", 30)
+            queue_op("enqueue", 30)
         );
-        assert_eq!(queued_input_outstanding(&window, false, start), Ok(false));
+        assert_eq!(queued_input_outstanding(&window, false, start), Ok(true));
     }
 
     #[test]

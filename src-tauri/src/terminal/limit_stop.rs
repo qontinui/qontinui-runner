@@ -101,18 +101,47 @@ pub(crate) fn transcript_limit_stop(path: &Path) -> LimitStopRead {
 /// countdown notice with no main-chain error is a park too (finding
 /// `adae09b3`'s class).
 ///
+/// A stop is armed only until its own reset: once `now_ms` is past the stop's
+/// `quotaLimits.resetsAt` plus [`super::limit_reset::LIMIT_RESET_MARGIN_MS`]
+/// (the CLI's clock and ours need not agree to the second) the countdown has
+/// fired or was abandoned, and the stop alone no longer arms anything. A stop
+/// that records no reset time cannot be timed, so it is UNKNOWN (`Err`), and
+/// a notice with no stop above it is armed (its reset is prose in the notice,
+/// "at Nov 3, 9pm", not a time this reads).
+///
+/// **Accepted liveness cost.** The operator can cancel the countdown with Esc,
+/// which writes nothing to the transcript. A pane cancelled that way still
+/// reads armed here until the stop's reset passes (or, for a notice with no
+/// stop, until the next conversational entry). Refusing a paste into it for
+/// that long is the fail-closed direction: deferring a message is
+/// recoverable, pasting into a countdown that then fires is a second prompt.
+///
 /// `Err` is UNKNOWN: the transcript could not be read or parsed where the
-/// decision is made. A caller that pastes into the pane must refuse on it.
-/// Same bounded read as [`transcript_limit_stop`].
-pub(crate) fn transcript_countdown_armed(path: &Path) -> Result<bool, String> {
+/// decision is made, or a stop carries no reset time. A caller that pastes
+/// into the pane must refuse on it. Same bounded read as
+/// [`transcript_limit_stop`].
+pub(crate) fn transcript_countdown_armed(path: &Path, now_ms: i64) -> Result<bool, String> {
     let (read, notice, _) = read_limit_state(path);
-    countdown_from(read, notice)
+    countdown_from(read, notice, now_ms)
 }
 
 /// [`transcript_countdown_armed`]'s decision over one read. Pure.
-fn countdown_from(read: LimitStopRead, countdown_notice: bool) -> Result<bool, String> {
+fn countdown_from(
+    read: LimitStopRead,
+    countdown_notice: bool,
+    now_ms: i64,
+) -> Result<bool, String> {
     match read {
-        LimitStopRead::Stopped(_) => Ok(true),
+        LimitStopRead::Stopped(stop) => match stop.resets_at_ms {
+            Some(resets_at) => {
+                Ok(now_ms <= resets_at.saturating_add(super::limit_reset::LIMIT_RESET_MARGIN_MS))
+            }
+            None => Err(format!(
+                "usage-limit stop {} records no reset time, so whether its countdown is still \
+                 armed is unknown",
+                stop.entry_uuid
+            )),
+        },
         LimitStopRead::NotStopped => Ok(countdown_notice),
         LimitStopRead::Unreadable(why) => Err(why),
     }
@@ -224,13 +253,22 @@ enum Decision {
 
 /// A local command's output announcing the usage-limit countdown: "Claude
 /// Code will continue automatically at …".
+///
+/// Anchored on the CLI's own phrasing as measured (nilan, session `b9e123f1`;
+/// `RATE_LIMIT_OPTIONS_TAIL` in the tests): the output OPENS with
+/// [`COUNTDOWN_NOTICE`]. Prose that merely mentions continuing automatically
+/// anywhere else in a local command's output is not the notice.
 fn is_countdown_notice(entry: &Value) -> bool {
     entry
         .get("message")
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
-        .is_some_and(|c| c.to_ascii_lowercase().contains("continue automatically"))
+        .and_then(|c| c.trim_start().strip_prefix("<local-command-stdout>"))
+        .is_some_and(|out| out.trim_start().starts_with(COUNTDOWN_NOTICE))
 }
+
+/// How the CLI's countdown notice begins, verbatim.
+const COUNTDOWN_NOTICE: &str = "Claude Code will continue automatically at ";
 
 /// Walk `bytes` from the end and decide on the last conversational entry.
 fn decide(bytes: &[u8]) -> Decision {
@@ -981,9 +1019,61 @@ mod tests {
 
     // ---- the armed countdown (lifecycle plan Phase 81) ---------------------
 
+    /// An hour before the seven-day fixture's reset.
+    const BEFORE_RESET_MS: i64 = SEVEN_DAY_RESETS_AT_MS - 3_600_000;
+
     fn countdown(body: &str) -> Result<bool, String> {
+        countdown_at(body, BEFORE_RESET_MS)
+    }
+
+    fn countdown_at(body: &str, now_ms: i64) -> Result<bool, String> {
         let f = write_transcript(body.as_bytes());
-        transcript_countdown_armed(f.path())
+        transcript_countdown_armed(f.path(), now_ms)
+    }
+
+    /// A stop is armed until its reset (plus the margin) and not after it —
+    /// the mutation partner: the same transcript, only the clock moved.
+    #[test]
+    fn a_stop_past_its_reset_is_not_armed() {
+        let margin = super::super::limit_reset::LIMIT_RESET_MARGIN_MS;
+        assert_eq!(
+            countdown_at(SEVEN_DAY_STOP, SEVEN_DAY_RESETS_AT_MS + margin),
+            Ok(true)
+        );
+        assert_eq!(
+            countdown_at(SEVEN_DAY_STOP, SEVEN_DAY_RESETS_AT_MS + margin + 1),
+            Ok(false)
+        );
+    }
+
+    /// A stop that records no reset time cannot be timed: UNKNOWN.
+    #[test]
+    fn a_stop_without_a_reset_time_is_an_unknown_countdown() {
+        let error_line = SEVEN_DAY_STOP
+            .lines()
+            .find(|l| l.contains("usage_limit_reached"))
+            .unwrap();
+        let mut entry: Value = serde_json::from_str(error_line).unwrap();
+        entry.as_object_mut().unwrap().remove("quotaLimits");
+        assert!(countdown(&format!("{entry}\n")).is_err());
+    }
+
+    /// Only output that OPENS with the CLI's notice is the notice: the same
+    /// words later in a local command's output are not. Mutation partner for a
+    /// bare `contains("continue automatically")`.
+    #[test]
+    fn only_the_cli_s_own_notice_phrasing_arms_a_countdown() {
+        let reply = assistant_text("eeeeeeee-0000-4000-8000-000000000005", "Done.");
+        let tail = RATE_LIMIT_OPTIONS_TAIL.replace(
+            "<local-command-stdout>Claude Code will continue automatically at",
+            "<local-command-stdout>Model set. It will not continue automatically at",
+        );
+        assert_ne!(tail, RATE_LIMIT_OPTIONS_TAIL);
+        assert_eq!(countdown(&format!("{reply}\n{tail}")), Ok(false));
+        assert_eq!(
+            countdown(&format!("{reply}\n{RATE_LIMIT_OPTIONS_TAIL}")),
+            Ok(true)
+        );
     }
 
     /// A stop is armed, parked on its menu or not; the same stop answered by
@@ -1025,6 +1115,6 @@ mod tests {
     fn an_unreadable_transcript_is_an_unknown_countdown() {
         assert!(countdown("").is_err());
         assert!(countdown("{\"type\":\"assistant\",").is_err());
-        assert!(transcript_countdown_armed(Path::new("/no/such/transcript.jsonl")).is_err());
+        assert!(transcript_countdown_armed(Path::new("/no/such/transcript.jsonl"), 0).is_err());
     }
 }
