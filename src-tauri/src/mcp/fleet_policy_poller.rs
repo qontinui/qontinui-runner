@@ -2701,7 +2701,10 @@ struct ControlsPayload {
     /// The tenant's workload-census switch. Decoded leniently: a value that is
     /// not a JSON boolean is "no opinion" rather than a decode error, because a
     /// decode error here would cost this whole response — the session floors
-    /// included.
+    /// included. Coord's main does not serve this field yet: it arrives with
+    /// the coord successor of qontinui-coord#3473. Until then it is absent,
+    /// which is no opinion, so the census runs unless the local kill switch
+    /// stops it.
     #[serde(default, deserialize_with = "lenient_bool")]
     workload_census_enabled: Option<bool>,
 }

@@ -6,8 +6,10 @@
 //! says **on what**. Every process on the lane is put into exactly one class of
 //! a small, closed, versioned vocabulary ([`WorkloadClass`]), and the sample
 //! carries one aggregate per non-empty class — `{class, cpu_pct, rss_bytes,
-//! gpu_mem_bytes, proc_count, root_count}`, the shape coord stores in
-//! `coord.device_resource_samples.workloads`.
+//! gpu_mem_bytes, proc_count, root_count}`, the shape coord's ingest contract
+//! stores in `coord.device_resource_samples.workloads`. That ingest is the
+//! coord successor of qontinui-coord#3473 and is not on coord's main yet:
+//! until it lands, coord does not store the field.
 //!
 //! ## What never leaves the host
 //!
@@ -46,10 +48,16 @@
 //!   the census is switched back on) has none, so every entry's `cpu_pct` is
 //!   `null` for that tick — never `0`, which would render a saturated box idle.
 //! * `gpu_mem_bytes` is `null` unless the caller hands in a per-process VRAM
-//!   measurement; no measurement is UNKNOWN, not zero VRAM.
+//!   measurement ([`VramByPid`]); no measurement is UNKNOWN, not zero VRAM.
+//!   A measurement that does not cover every process leaves `null` on each
+//!   class with a member it does not list, never a `0`.
+//! * A CPU share over an interval longer than [`MAX_INTERVAL_PERIODS`] sample
+//!   periods — ticks skipped for want of a credential, a failed probe, an
+//!   unreadable table — is UNKNOWN: such a tick is a first tick, so a share
+//!   averaged over the whole gap is never published as this tick's.
 //! * `root_count` is `null` for every class that has no notion of a root.
 //! * A census that is switched off, or could not be taken whole, is no census:
-//!   the sample publishes no `workloads` at all (coord stores NULL), never an
+//!   the sample publishes no `workloads` at all (coord's ingest stores NULL), never an
 //!   empty array, which would read as "measured, and nothing is running".
 //!
 //! ## What a CPU share means
@@ -125,17 +133,19 @@
 //! session ledger is the authority on how many run there.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 /// Version of the [`WorkloadClass`] vocabulary. Bump it whenever a class is
-/// added, removed or renamed — coord drops classes it does not know, so a
-/// consumer comparing two windows needs to know which vocabulary each used.
+/// added, removed or renamed — coord's ingest contract (the coord successor of
+/// qontinui-coord#3473) drops classes it does not know, so a consumer
+/// comparing two windows needs to know which vocabulary each used.
 pub(crate) const WORKLOAD_CLASS_VOCAB_VERSION: u32 = 1;
 
-/// Upper bound on entries in one lane's census — coord truncates anything
-/// longer. Holds by construction (one entry per class); the assertion below
+/// Upper bound on entries in one lane's census — the bound past which coord's
+/// ingest contract (the coord successor of qontinui-coord#3473) truncates.
+/// Holds by construction (one entry per class); the assertion below
 /// turns a vocabulary that outgrows it into a compile error.
 pub(crate) const MAX_WORKLOAD_ENTRIES: usize = 16;
 
@@ -150,6 +160,30 @@ const MAX_CHAIN_DEPTH: usize = 64;
 
 /// How many recent host-census durations the p95 is computed over.
 const DURATION_WINDOW: usize = 64;
+
+/// The longest interval a CPU share is computed over, in sample periods
+/// ([`crate::fleet::resource_sample::sample_interval_secs`]). A tick that is
+/// skipped (no credential, a failed probe, an unreadable table) leaves the
+/// previous reading as the baseline, so the next share would be an average
+/// over the whole gap, published as if it were this tick's. Past this bound
+/// the next tick is a first tick instead: `cpu_pct: null`, UNKNOWN.
+const MAX_INTERVAL_PERIODS: u64 = 3;
+
+/// [`MAX_INTERVAL_PERIODS`] as a duration, plus the 20 % a jittered tick may
+/// run long ([`crate::fleet::resource_sample::jittered_sleep`]), so an
+/// interval that spans two skipped ticks is still measured.
+fn max_cpu_interval() -> Duration {
+    let period = crate::fleet::resource_sample::sample_interval_secs();
+    // Saturating: the period is operator-configurable, and an absurd one must
+    // not panic the sampler.
+    Duration::from_secs(period.saturating_mul(MAX_INTERVAL_PERIODS)).saturating_mul(6) / 5
+}
+
+/// Whether a baseline read at `prev` is too old to diff a reading taken at
+/// `now` against ([`max_cpu_interval`]). PURE.
+fn baseline_stale(prev: Instant, now: Instant, max: Duration) -> bool {
+    now.saturating_duration_since(prev) > max
+}
 
 /// The host census's cost budget: p95 over [`DURATION_WINDOW`] ticks.
 const DURATION_BUDGET: Duration = Duration::from_millis(50);
@@ -229,8 +263,9 @@ impl WorkloadClass {
     }
 }
 
-/// One class's aggregate in a sample. Field names are coord's storage
-/// interface (`coord.device_resource_samples.workloads`) — do not rename.
+/// One class's aggregate in a sample. Field names are coord's ingest contract
+/// (`coord.device_resource_samples.workloads`, the coord successor of
+/// qontinui-coord#3473) — do not rename.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct WorkloadEntry {
     pub(crate) class: &'static str,
@@ -242,7 +277,9 @@ pub(crate) struct WorkloadEntry {
     /// census could not tell which processes belong to the class, or could
     /// not read the memory of one of them.
     pub(crate) rss_bytes: Option<u64>,
-    /// Per-process VRAM summed over the class. `null` = not measured.
+    /// Per-process VRAM summed over the class. `null` = not measured: no
+    /// VRAM reading was handed in, or the reading did not cover one of the
+    /// class's processes ([`VramByPid::complete`]).
     pub(crate) gpu_mem_bytes: Option<u64>,
     /// User-space processes in the class (kernel threads excluded), readable
     /// or not. `null` only on the `claude_session` placeholder a Windows or
@@ -257,6 +294,9 @@ pub(crate) struct WorkloadEntry {
 
 /// Whether this machine should take a census this tick: the local kill switch
 /// is not set AND the tenant's `workload_census_enabled` control is not `false`.
+/// The tenant control is honoured once coord serves it — it arrives with the
+/// coord successor of qontinui-coord#3473; until then no answer carries it,
+/// which is no opinion, and only the kill switch turns the census off.
 pub(crate) fn census_enabled() -> bool {
     !kill_switch_engaged(std::env::var(KILL_SWITCH_ENV).ok().as_deref())
         && crate::mcp::fleet_policy_poller::fleet_workload_census_enabled()
@@ -450,8 +490,28 @@ fn busy_runner_units(records: &[ProcRecord]) -> HashSet<String> {
         .collect()
 }
 
-/// One class's running totals. A member whose CPU or memory could not be read
-/// makes that figure UNKNOWN for the whole class: a sum over the readable
+/// A per-process VRAM reading: the seam through which a GPU sampler hands the
+/// host census ([`HostCensus::take`]) what each process holds.
+///
+/// `complete` says whether the reading covers EVERY process on the lane. When
+/// it does, a pid absent from `by_pid` holds no VRAM, and each class sums to a
+/// measured figure, `0` included. When it does not (a sampler that could
+/// attribute only some allocations, or read only some devices), an absent pid
+/// is UNKNOWN: a class with such a member publishes `gpu_mem_bytes: null`,
+/// never a `0` that reads as "measured, and none".
+// Built only by tests until the GPU sampler is wired into the seam; the host
+// lane passes `None` today.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VramByPid {
+    /// pid -> VRAM bytes the process holds.
+    pub(crate) by_pid: HashMap<u32, u64>,
+    /// Whether a pid absent from `by_pid` is known to hold none.
+    pub(crate) complete: bool,
+}
+
+/// One class's running totals. A member whose CPU, memory or VRAM could not be
+/// read makes that figure UNKNOWN for the whole class: a sum over the readable
 /// members only would publish a partial figure as if it were the class's.
 #[derive(Debug, Default)]
 struct ClassTotal {
@@ -460,6 +520,7 @@ struct ClassTotal {
     rss: u64,
     rss_unknown: bool,
     vram: u64,
+    vram_unknown: bool,
     procs: u32,
     roots: u32,
 }
@@ -488,6 +549,23 @@ impl ClassTotal {
     fn rss_bytes(&self) -> Option<u64> {
         (!self.rss_unknown).then_some(self.rss)
     }
+
+    /// Add one member's VRAM from a reading: what it lists for the pid, `0`
+    /// when a complete reading does not list it, UNKNOWN when a partial one
+    /// does not.
+    fn add_vram(&mut self, vram: &VramByPid, pid: u32) {
+        match vram.by_pid.get(&pid) {
+            Some(bytes) => self.vram = self.vram.saturating_add(*bytes),
+            None if vram.complete => {}
+            None => self.vram_unknown = true,
+        }
+    }
+
+    /// The class's VRAM total — `None` without a reading, or when the reading
+    /// did not cover one of the class's members.
+    fn gpu_mem_bytes(&self, vram: Option<&VramByPid>) -> Option<u64> {
+        vram.and_then(|_| (!self.vram_unknown).then_some(self.vram))
+    }
 }
 
 /// Aggregate a process table into one entry per non-empty class. PURE.
@@ -495,8 +573,9 @@ impl ClassTotal {
 /// `cpu_known = false` publishes `cpu_pct: null` on every entry (first tick).
 /// A class with a member whose CPU (memory) is unreadable publishes
 /// `cpu_pct` (`rss_bytes`) `null` — see [`ClassTotal`].
-/// `vram_by_pid` is a complete per-process VRAM measurement, or `None` when
-/// none was taken — then every entry's `gpu_mem_bytes` is `null`.
+/// `vram` is a per-process VRAM reading, or `None` when none was taken — then
+/// every entry's `gpu_mem_bytes` is `null`; a partial reading nulls each class
+/// with a member it does not list — see [`VramByPid`].
 /// `unit_cpu` carries each runner unit cgroup's own share over the tick (it
 /// includes children that exited inside the tick) — see [`UnitCpu`].
 /// A unit whose live processes all fall in one class raises that class by
@@ -506,7 +585,7 @@ impl ClassTotal {
 pub(crate) fn census(
     records: &[ProcRecord],
     cpu_known: bool,
-    vram_by_pid: Option<&HashMap<u32, u64>>,
+    vram: Option<&VramByPid>,
     unit_cpu: &UnitCpu,
 ) -> Vec<WorkloadEntry> {
     let by_pid: HashMap<u32, &ProcRecord> = records.iter().map(|r| (r.pid, r)).collect();
@@ -568,8 +647,8 @@ pub(crate) fn census(
         if is_root(class, &view) {
             a.roots = a.roots.saturating_add(1);
         }
-        if let Some(v) = vram_by_pid.and_then(|m| m.get(&r.pid)) {
-            a.vram = a.vram.saturating_add(*v);
+        if let Some(v) = vram {
+            a.add_vram(v, r.pid);
         }
         if let Some(u) = unit.filter(|u| unit_cpu.share.contains_key(*u)) {
             let ua = units.entry(u).or_insert(UnitAcc {
@@ -612,7 +691,7 @@ pub(crate) fn census(
                 class: class.as_str(),
                 cpu_pct: a.cpu_pct(cpu_known),
                 rss_bytes: a.rss_bytes(),
-                gpu_mem_bytes: vram_by_pid.map(|_| a.vram),
+                gpu_mem_bytes: a.gpu_mem_bytes(vram),
                 proc_count: Some(a.procs),
                 root_count: class.has_roots().then_some(a.roots),
             })
@@ -712,6 +791,47 @@ fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     })
 }
 
+/// `ESRCH` (`asm-generic/errno-base.h`): what reading `/proc/<pid>/stat`
+/// returns when the process exits between the open and the read.
+const ESRCH: i32 = 3;
+
+/// What one `/proc/<pid>/stat` read makes of its process. PURE.
+///
+/// `Ok(Some(line))` is the line, decoded lossily: `comm` is the kernel's bytes,
+/// not necessarily UTF-8, and a strict decode would drop that process from
+/// every tick. `Ok(None)` is a process that exited between the listing and
+/// the read (`NotFound`, `ESRCH`). `Err(())` is any other failure, `EMFILE`
+/// or `EIO` say. Dropping that process would make it "first seen" on the next
+/// tick, crediting its whole lifetime's CPU to one interval, so the caller
+/// gives up the whole tick instead.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_stat_line(read: std::io::Result<Vec<u8>>) -> Result<Option<String>, ()> {
+    match read {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH) => {
+            Ok(None)
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// Every process of one `/proc` listing, from its `stat` reads, in order.
+/// `None` when any read failed for a reason other than the process's exit
+/// ([`proc_stat_line`]): the table is then partial, and a partial table is no
+/// census, as on macOS. A line that does not parse is skipped. PURE.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_stats_whole(
+    reads: impl IntoIterator<Item = std::io::Result<Vec<u8>>>,
+) -> Option<Vec<ProcStat>> {
+    let mut stats = Vec::new();
+    for read in reads {
+        if let Some(line) = proc_stat_line(read).ok()? {
+            stats.extend(parse_proc_stat(line.trim_end()));
+        }
+    }
+    Some(stats)
+}
+
 /// xnu's `p_stat` for a zombie (`bsd/sys/proc.h`, `#define SZOMB 5`). Spelled
 /// here rather than taken from `libc` so [`macos_task_reading`] is testable
 /// off macOS; `macos_proc_stat` pins it to `libc::SZOMB` at compile time.
@@ -780,8 +900,12 @@ fn counters_restarted(
 
 /// One reading of a lane's process table in cumulative CPU time: procfs on
 /// Linux and in the WSL guest, `libproc` on macOS.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct CpuTimeTick {
+    /// When the reading was taken. A baseline older than
+    /// [`max_cpu_interval`] is not diffed against — see
+    /// [`MAX_INTERVAL_PERIODS`].
+    read_at: Instant,
     /// Bytes per unit of [`ProcStat::rss_pages`].
     page_size: u64,
     /// `USER_HZ`, which converts a cgroup's microseconds into jiffies. `None`
@@ -804,6 +928,8 @@ struct CpuTimeTick {
 /// The previous reading a tick is diffed against.
 #[derive(Debug)]
 struct PrevTick {
+    /// When it was read ([`CpuTimeTick::read_at`]).
+    read_at: Instant,
     boot_time: Option<u64>,
     total_jiffies: u64,
     /// `(pid, start time)` → cumulative CPU ticks, `None` for a process whose
@@ -870,24 +996,23 @@ struct CpuTimeCensus {
 impl CpuTimeCensus {
     /// Aggregate one reading. `None` when it holds no process — the lane then
     /// publishes no census, never a fabricated one.
-    fn take(
-        &mut self,
-        tick: CpuTimeTick,
-        vram_by_pid: Option<&HashMap<u32, u64>>,
-    ) -> Option<Vec<WorkloadEntry>> {
+    fn take(&mut self, tick: CpuTimeTick, vram: Option<&VramByPid>) -> Option<Vec<WorkloadEntry>> {
         if tick.stats.is_empty() {
             return None;
         }
         // A different boot is a different machine as far as every counter is
         // concerned: pids, start times, cgroup usage and the jiffy total all
-        // restarted, and a restarted total can exceed the old one.
+        // restarted, and a restarted total can exceed the old one. A baseline
+        // left over from ticks that were skipped is dropped too: a share over
+        // that gap would be an average, not this tick's.
+        let max_interval = max_cpu_interval();
         if self.prev.as_ref().is_some_and(|prev| {
             counters_restarted(
                 prev.boot_time,
                 prev.total_jiffies,
                 tick.boot_time,
                 tick.total_jiffies,
-            )
+            ) || baseline_stale(prev.read_at, tick.read_at, max_interval)
         }) {
             self.prev = None;
         }
@@ -947,6 +1072,7 @@ impl CpuTimeCensus {
             })
             .collect();
         self.prev = Some(PrevTick {
+            read_at: tick.read_at,
             boot_time: tick.boot_time,
             total_jiffies: tick.total_jiffies,
             ticks,
@@ -965,7 +1091,7 @@ impl CpuTimeCensus {
             unit_usage_usec: tick.unit_usage_usec,
             busy_units,
         });
-        Some(census(&records, cpu_known, vram_by_pid, &unit_cpu))
+        Some(census(&records, cpu_known, vram, &unit_cpu))
     }
 }
 
@@ -1065,33 +1191,41 @@ impl HostCensus {
         }
     }
 
-    /// Read the process table and aggregate it. `vram_by_pid` is the seam for
-    /// a per-process VRAM measurement; `None` publishes `gpu_mem_bytes: null`.
+    /// Read the process table and aggregate it. `vram` is the seam for a
+    /// per-process VRAM reading ([`VramByPid`]); `None` publishes
+    /// `gpu_mem_bytes: null`.
     /// `None` when procfs could not be read.
-    pub(crate) fn take(
-        &mut self,
-        vram_by_pid: Option<&HashMap<u32, u64>>,
-    ) -> Option<Vec<WorkloadEntry>> {
+    pub(crate) fn take(&mut self, vram: Option<&VramByPid>) -> Option<Vec<WorkloadEntry>> {
         let started = std::time::Instant::now();
         let tick = self.read_tick()?;
         let procs = tick.stats.len();
-        let entries = self.cumulative.take(tick, vram_by_pid);
+        let entries = self.cumulative.take(tick, vram);
         self.timer.record(started.elapsed(), procs);
         entries
     }
 
     fn read_tick(&mut self) -> Option<CpuTimeTick> {
+        let read_at = Instant::now();
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         let total_jiffies = parse_total_jiffies(stat.lines().next()?)?;
         let boot_time = stat.lines().find_map(parse_btime);
-        let stats: Vec<ProcStat> = std::fs::read_dir("/proc")
-            .ok()?
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            // A process can exit between the listing and the read.
-            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
-            .filter_map(|line| parse_proc_stat(line.trim_end()))
-            .collect();
+        // A listing entry that cannot be read fails the tick, like a stat
+        // read that fails for any reason but the process's exit.
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc").ok()? {
+            if let Some(pid) = entry
+                .ok()?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                pids.push(pid);
+            }
+        }
+        let stats = proc_stats_whole(
+            pids.into_iter()
+                .map(|pid| std::fs::read(format!("/proc/{pid}/stat"))),
+        )?;
 
         let live: HashSet<u32> = stats.iter().map(|s| s.pid).collect();
         self.placements.retain(|pid, _| live.contains(pid));
@@ -1140,6 +1274,7 @@ impl HostCensus {
             .collect();
 
         Some(CpuTimeTick {
+            read_at,
             page_size: self.page_size,
             clk_tck: self.clk_tck,
             boot_time,
@@ -1188,17 +1323,15 @@ impl HostCensus {
         }
     }
 
-    /// Read the process table and aggregate it. `vram_by_pid` is the seam for
-    /// a per-process VRAM measurement; `None` publishes `gpu_mem_bytes: null`.
+    /// Read the process table and aggregate it. `vram` is the seam for a
+    /// per-process VRAM reading ([`VramByPid`]); `None` publishes
+    /// `gpu_mem_bytes: null`.
     /// `None` when the table could not be read whole.
-    pub(crate) fn take(
-        &mut self,
-        vram_by_pid: Option<&HashMap<u32, u64>>,
-    ) -> Option<Vec<WorkloadEntry>> {
+    pub(crate) fn take(&mut self, vram: Option<&VramByPid>) -> Option<Vec<WorkloadEntry>> {
         let started = std::time::Instant::now();
         let tick = self.read_tick()?;
         let procs = tick.stats.len();
-        let mut entries = self.cumulative.take(tick, vram_by_pid);
+        let mut entries = self.cumulative.take(tick, vram);
         if let Some(entries) = entries.as_mut() {
             claude_sessions_unknown_without_native_root(entries);
         }
@@ -1216,6 +1349,7 @@ impl HostCensus {
             .filter_map(|pid| macos_proc_stat(pid, numer, denom))
             .collect();
         Some(CpuTimeTick {
+            read_at: Instant::now(),
             // `rss_pages` carries bytes here.
             page_size: 1,
             clk_tck: None,
@@ -1388,9 +1522,10 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> String {
 #[cfg(windows)]
 pub(crate) struct HostCensus {
     sys: sysinfo::System,
-    /// Whether `sys` has been refreshed before — the first refresh has no CPU
-    /// delta.
-    primed: bool,
+    /// When `sys` was last refreshed. The first refresh has no CPU delta, and
+    /// neither has one after a gap longer than [`max_cpu_interval`]: sysinfo's
+    /// per-process rate is then an average over the gap.
+    last_refresh: Option<Instant>,
     /// Logical CPUs; `None` when `sysinfo` listed none, and then there is no
     /// census — a guessed count would scale every share by the wrong factor.
     cpu_count: Option<usize>,
@@ -1405,23 +1540,21 @@ impl HostCensus {
         let cpu_count = Some(sys.cpus().len()).filter(|n| *n > 0);
         Self {
             sys,
-            primed: false,
+            last_refresh: None,
             cpu_count,
             timer: CensusTimer::new(),
         }
     }
 
-    /// Refresh the table and aggregate it. `vram_by_pid` is the seam for a
-    /// per-process VRAM measurement; `None` publishes `gpu_mem_bytes: null`.
+    /// Refresh the table and aggregate it. `vram` is the seam for a
+    /// per-process VRAM reading ([`VramByPid`]); `None` publishes
+    /// `gpu_mem_bytes: null`.
     /// `None` when the CPU count is unknown.
-    pub(crate) fn take(
-        &mut self,
-        vram_by_pid: Option<&HashMap<u32, u64>>,
-    ) -> Option<Vec<WorkloadEntry>> {
+    pub(crate) fn take(&mut self, vram: Option<&VramByPid>) -> Option<Vec<WorkloadEntry>> {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
         let cpu_count = self.cpu_count? as f64;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         // CPU and memory only; `cmd`, `environ`, `cwd` and the image path stay
         // at `UpdateKind::Never`, so they are never even read into the table.
         self.sys.refresh_processes_specifics(
@@ -1429,8 +1562,10 @@ impl HostCensus {
             true,
             ProcessRefreshKind::new().with_cpu().with_memory(),
         );
-        let cpu_known = self.primed;
-        self.primed = true;
+        let cpu_known = self
+            .last_refresh
+            .is_some_and(|prev| !baseline_stale(prev, started, max_cpu_interval()));
+        self.last_refresh = Some(started);
 
         let records: Vec<ProcRecord> = self
             .sys
@@ -1448,7 +1583,7 @@ impl HostCensus {
             })
             .collect();
 
-        let mut entries = census(&records, cpu_known, vram_by_pid, &UnitCpu::default());
+        let mut entries = census(&records, cpu_known, vram, &UnitCpu::default());
         claude_sessions_unknown_without_native_root(&mut entries);
         self.timer.record(started.elapsed(), records.len());
         Some(entries)
@@ -1530,10 +1665,7 @@ impl HostCensus {
         Self
     }
 
-    pub(crate) fn take(
-        &mut self,
-        _vram_by_pid: Option<&HashMap<u32, u64>>,
-    ) -> Option<Vec<WorkloadEntry>> {
+    pub(crate) fn take(&mut self, _vram: Option<&VramByPid>) -> Option<Vec<WorkloadEntry>> {
         None
     }
 }
@@ -1641,15 +1773,20 @@ pub(crate) const GUEST_CENSUS_BUDGET: Duration =
 
 /// The census section, as ONE `sh -c` script.
 ///
-/// `wsl.exe -d <distro> -- …` hands the rest of its command line to the
-/// distro user's LOGIN shell, which may be fish or zsh, where `$?` and an
-/// unmatched glob do not mean what they mean in `sh`. So the outer shell sees
-/// only `; timeout -s KILL <secs> sh -c "<script>"`: Rust's Windows argument
-/// quoting wraps this
-/// space-carrying argument in double quotes, which every one of those shells
-/// reads the same way — no glob, `;` or `'` inside them is touched — and the
-/// one character they all expand there, `$`, is written `\$`, which all of
-/// them turn back into `$`. Inside, POSIX `sh` alone interprets the script.
+/// `wsl.exe -d <distro> -- …` is believed to hand the rest of its command line
+/// to the distro user's LOGIN shell — not measured on Windows — which may be
+/// fish or zsh, where `$?` and an unmatched glob do not mean what they mean in
+/// `sh`. So the outer shell sees only `; timeout -s KILL <secs> sh -c
+/// "<script>"`: Rust's Windows argument quoting wraps this space-carrying
+/// argument in double quotes, which every one of those shells reads the same
+/// way — no glob, `;` or `'` inside them is touched — and the one character
+/// they all expand there, `$`, is written `\$`, which all of them turn back
+/// into `$`. Inside, POSIX `sh` alone interprets the script.
+///
+/// If that belief is wrong and no shell reads the line, these words reach
+/// `cat` as arguments and no marker is printed, so the census is absent
+/// (fails safe); `cat` also refuses their `-c`, so that lane publishes no
+/// sample that tick rather than a wrong one.
 /// The script itself therefore contains no `"` and no other backslash.
 ///
 /// It emits the page size, `USER_HZ`, the aggregate `cpu` line and the
@@ -1803,6 +1940,7 @@ fn parse_guest_section(section: &str) -> Option<CpuTimeTick> {
         HashMap::new()
     };
     Some(CpuTimeTick {
+        read_at: Instant::now(),
         page_size,
         clk_tck,
         boot_time,
@@ -1822,8 +1960,8 @@ pub(crate) struct GuestCensus {
 impl GuestCensus {
     /// Aggregate one census section. `None` when the section is unusable — the
     /// lane then publishes no census, never a fabricated one — and the
-    /// previous reading stays the baseline, so the next interval simply spans
-    /// two ticks.
+    /// previous reading stays the baseline, so the next interval spans the
+    /// skipped tick; past [`max_cpu_interval`] it is a first tick instead.
     pub(crate) fn take(&mut self, section: &str) -> Option<Vec<WorkloadEntry>> {
         self.cumulative.take(parse_guest_section(section)?, None)
     }
@@ -2432,7 +2570,10 @@ mod tests {
             rec(1, 0, "llama-server", None, 1.0, 1),
             rec(2, 0, "claude", None, 1.0, 1),
         ];
-        let vram = HashMap::from([(1, 8_000_000_000u64)]);
+        let vram = VramByPid {
+            by_pid: HashMap::from([(1, 8_000_000_000u64)]),
+            complete: true,
+        };
         let out = census(&table, true, Some(&vram), &no_units());
         let by = |c: &str| {
             out.iter()
@@ -2441,6 +2582,130 @@ mod tests {
         };
         assert_eq!(by("gpu_inference"), Some(8_000_000_000));
         assert_eq!(by("claude_session"), Some(0), "measured, and none");
+    }
+
+    /// A partial VRAM reading cannot say that a process it does not list holds
+    /// none: a class with such a member publishes `null`, never `0`, while a
+    /// class whose members it all lists publishes their sum.
+    #[test]
+    fn a_partial_vram_reading_nulls_every_class_it_does_not_cover() {
+        let table = vec![
+            rec(1, 0, "llama-server", None, 1.0, 1),
+            rec(2, 0, "claude", None, 1.0, 1),
+        ];
+        let vram = VramByPid {
+            by_pid: HashMap::from([(1, 8_000_000_000u64)]),
+            complete: false,
+        };
+        let out = census(&table, true, Some(&vram), &no_units());
+        let by = |c: &str| {
+            out.iter()
+                .find(|e| e.class == c)
+                .and_then(|e| e.gpu_mem_bytes)
+        };
+        assert_eq!(by("gpu_inference"), Some(8_000_000_000));
+        assert_eq!(by("claude_session"), None, "not covered: UNKNOWN, never 0");
+    }
+
+    /// Only a process's exit drops it from a tick. Any other failed `stat`
+    /// read makes the whole tick no census: dropping that process would make
+    /// it "first seen" next tick and pour its lifetime's CPU into one interval.
+    #[test]
+    fn a_stat_read_that_fails_but_not_by_exit_is_no_tick() {
+        use std::io::{Error, ErrorKind};
+        let line = || Ok(b"1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n".to_vec());
+
+        let exited = proc_stats_whole([
+            line(),
+            Err(Error::from(ErrorKind::NotFound)),
+            Err(Error::from_raw_os_error(ESRCH)),
+        ])
+        .expect("an exit is not a failure");
+        assert_eq!(exited.len(), 1);
+        assert_eq!(exited[0].pid, 1);
+
+        // EMFILE (24) and EIO (5): the table is partial, so it is no table.
+        assert!(proc_stats_whole([line(), Err(Error::from_raw_os_error(24))]).is_none());
+        assert!(proc_stats_whole([Err(Error::from_raw_os_error(5)), line()]).is_none());
+        assert!(
+            proc_stats_whole([line(), Err(Error::from(ErrorKind::PermissionDenied))]).is_none()
+        );
+    }
+
+    /// `comm` is the kernel's bytes, not necessarily UTF-8. A process with a
+    /// non-UTF-8 name is read with its name decoded lossily, never dropped
+    /// from every tick.
+    #[test]
+    fn a_non_utf8_comm_is_read_not_dropped() {
+        let mut bytes = b"7 (rus".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"tc) S 1 7 7 0 -1 0 0 0 0 0 30 20 0 0 20 0 1 0 99 1000 4\n");
+        let stats = proc_stats_whole([Ok(bytes)]).expect("a readable table");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].pid, 7);
+        assert_eq!(stats[0].comm, "rus\u{fffd}tc");
+        assert_eq!(stats[0].cpu_ticks, Some(50));
+    }
+
+    #[test]
+    fn a_baseline_is_stale_only_past_the_bound() {
+        let t0 = Instant::now();
+        let max = Duration::from_secs(108);
+        assert!(
+            !baseline_stale(t0, t0 + max, max),
+            "the bound itself is measured"
+        );
+        assert!(baseline_stale(t0, t0 + max + Duration::from_secs(1), max));
+        assert!(
+            !baseline_stale(t0 + max, t0, max),
+            "a clock read out of order is not stale"
+        );
+        assert!(
+            max_cpu_interval()
+                >= Duration::from_secs(
+                    crate::fleet::resource_sample::sample_interval_secs() * MAX_INTERVAL_PERIODS
+                ),
+            "two skipped ticks must still be measured"
+        );
+    }
+
+    /// A baseline left over from skipped ticks would publish a share averaged
+    /// over the whole gap as this tick's. Past the bound the tick is a first
+    /// tick: UNKNOWN CPU, a fresh baseline, and a measured share after that.
+    #[test]
+    fn a_baseline_older_than_the_bound_is_a_first_tick() {
+        let procs = |cpu: u64| {
+            vec![
+                pstat(1, "init", Some(1), Some(0), Some(1)),
+                pstat(7, "rustc", Some(5), Some(cpu), Some(4)),
+            ]
+        };
+        let t0 = Instant::now();
+        let mut c = CpuTimeCensus::default();
+        c.take(cpu_tick(1000, procs(100)), None)
+            .expect("first tick");
+        c.prev.as_mut().expect("baseline").read_at = t0;
+
+        let mut late = cpu_tick(9000, procs(4100));
+        late.read_at = t0 + max_cpu_interval() + Duration::from_secs(1);
+        let after_gap = c.take(late.clone(), None).expect("tick after the gap");
+        assert!(
+            after_gap.iter().all(|e| e.cpu_pct.is_none()),
+            "a share over the gap is UNKNOWN, never its average: {after_gap:?}"
+        );
+
+        let mut next = cpu_tick(10_000, procs(4200));
+        next.read_at = late.read_at + Duration::from_secs(30);
+        let measured = c.take(next, None).expect("next tick");
+        let build = measured
+            .iter()
+            .find(|e| e.class == "cargo_build")
+            .expect("build");
+        assert_eq!(
+            build.cpu_pct,
+            Some(10.0),
+            "diffed against the fresh baseline"
+        );
     }
 
     #[test]
@@ -2613,10 +2878,14 @@ mod tests {
 
     fn cpu_tick(total: u64, stats: Vec<ProcStat>) -> CpuTimeTick {
         CpuTimeTick {
+            read_at: Instant::now(),
             page_size: 1,
+            clk_tck: None,
+            boot_time: None,
             total_jiffies: total,
             stats,
-            ..CpuTimeTick::default()
+            units: HashMap::new(),
+            unit_usage_usec: HashMap::new(),
         }
     }
 
@@ -3364,7 +3633,8 @@ mod tests {
         let d1 = t0.elapsed();
         assert!(first.iter().all(|e| e.cpu_pct.is_none()));
         assert!(!first.is_empty());
-        std::thread::sleep(Duration::from_millis(250));
+        let window = Duration::from_secs(2);
+        std::thread::sleep(window);
         let t1 = std::time::Instant::now();
         let second = h.take(None).expect("second tick");
         let d2 = t1.elapsed();
@@ -3373,8 +3643,19 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(second.iter().all(|e| e.cpu_pct.is_some()));
         assert!(second.len() <= MAX_WORKLOAD_ENTRIES);
+        // Shares are of the lane's capacity, so they sum to about 100 at most.
+        // A loaded box reads somewhat over: the lane's own clock is read
+        // before the process table, so each process's interval can run up to
+        // one table read (`d2`) longer than the lane's, and each figure is
+        // whole clock ticks. Neither comes near the `100 × CPUs` a per-CPU
+        // share would sum to, which is what this guards.
+        let skew = 100.0 * d2.as_secs_f64() / window.as_secs_f64();
+        let bound = 100.0 + skew + 20.0;
         let total: f64 = second.iter().filter_map(|e| e.cpu_pct).sum();
-        assert!(total <= 100.0 + 0.1 * second.len() as f64, "{total}");
+        assert!(
+            total <= bound,
+            "{total} > {bound} (second tick read in {d2:?})"
+        );
         // `filter_map`: the macOS/Windows `claude_session` placeholder has none.
         let procs: u32 = second.iter().filter_map(|e| e.proc_count).sum();
         println!(

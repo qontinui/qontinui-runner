@@ -4733,12 +4733,17 @@ MemAvailable:   15335424 kB
             .find("\n#[cfg(")
             .map(|i| i + 1)
             .unwrap_or(body.len());
-        let body = &body[..end];
+        // Code only: a comment naming a call must not satisfy a pin on it.
+        let body: String = body[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(body.contains("GUEST_PROBE_WORDS"));
         assert!(body.contains("split_guest_output("));
         assert!(body.contains("guest_workloads("));
         assert!(
-            body.contains("GUEST_CENSUS_BUDGET"),
+            body.contains("limit += workload_census::GUEST_CENSUS_BUDGET"),
             "the probe's bound must grow by the census's in-guest budget, or a slow \
              census times out the memory and saturation readings with it"
         );
