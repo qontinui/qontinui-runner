@@ -17,7 +17,9 @@ import { LogIn, AlertCircle, Loader2, RotateCcw } from "lucide-react";
 import { createLogger } from "@/lib/logger";
 import { resolveSignInDecision } from "@/lib/savedBackendUrl";
 import { useGateSignInFallback } from "@/hooks/useGateSignInFallback";
+import { useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { SignInFallbackNotice } from "@/components/SignInFallbackNotice";
+import { SignInTargetLine } from "@/components/SignInTargetLine";
 import {
   NO_BROWSER_HINT,
   PendingSignInNotice,
@@ -136,6 +138,10 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
   // after one re-read) starts no sign-in: the held action waits for the
   // operator's choice on SignInFallbackNotice.
   const fallback = useGateSignInFallback<PendingSignIn>(runPending);
+
+  // The saved-backend status the "Signs in to" line is drawn from. Display
+  // only: the handlers below decide their target afresh, never from this.
+  const { decisionStatus } = useSavedBackendStatus();
 
   /**
    * Start a Hosted-UI Cognito sign-in. `provider` jumps straight into a
@@ -384,6 +390,9 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
               </>
             )}
           </button>
+
+          {/* The backend a sign-in targets, when that is bounded. */}
+          <SignInTargetLine status={decisionStatus} />
 
           {/* Divider: "or sign in with email" */}
           <div className="flex items-center gap-3" aria-hidden="true">

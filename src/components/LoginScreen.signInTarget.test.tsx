@@ -9,6 +9,11 @@
  * UNBOUNDED target (rejected read, settingsFault, missing verdict — after one
  * automatic re-read on the re-readable arms) starts no sign-in: the
  * SignInFallbackNotice asks first.
+ *
+ * The screen also reads the status ONCE at mount (`useSavedBackendStatus`) for
+ * its display-only "Signs in to" line. That mount read is answered by
+ * `mountStatus`, never from the click-time `statusReplies` queue, and the
+ * click-time read counts (`clickReads()`) exclude it.
  */
 
 import { act } from "react";
@@ -30,9 +35,27 @@ import { LoginScreen } from "./LoginScreen";
 let host: HTMLDivElement;
 let root: Root;
 let status: unknown;
-/** Per-read replies for `get_web_integration_status`, consumed in order before
- *  `status` applies; an Error rejects the read. */
+/** Per-read replies for `get_web_integration_status` issued after mount,
+ *  consumed in order before `status` applies; an Error rejects the read. */
 let statusReplies: unknown[];
+/** The reply to reads issued during mount (the "Signs in to" line's read);
+ *  `undefined` answers `status`. An Error rejects, a Promise is returned as-is. */
+let mountStatus: unknown;
+/** True once the screen has mounted: reads from then on are click-time reads. */
+let mounted: boolean;
+/** `get_web_integration_status` calls issued during mount. */
+let readsAtMount: number;
+
+function replyOf(reply: unknown): Promise<unknown> {
+  if (reply instanceof Promise) return reply;
+  return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply);
+}
+
+/** The mount-read reply, or `null` when the screen has mounted (a click-time read). */
+function mountReply(): Promise<unknown> | null {
+  if (mounted) return null;
+  return replyOf(mountStatus === undefined ? status : mountStatus);
+}
 
 /** A pending sign-in whose browser failed to launch: PendingSignInNotice shows
  *  it at once WHILE active, so a stuck `pending` would be visible. */
@@ -46,11 +69,15 @@ const PENDING_NO_BROWSER = {
 
 beforeEach(() => {
   statusReplies = [];
+  mountStatus = undefined;
+  mounted = false;
+  readsAtMount = 0;
   invokeMock.mockReset();
   invokeMock.mockImplementation((cmd: string) => {
     if (cmd === "get_web_integration_status") {
-      const reply = statusReplies.length > 0 ? statusReplies.shift() : status;
-      return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply);
+      const atMount = mountReply();
+      if (atMount) return atMount;
+      return replyOf(statusReplies.length > 0 ? statusReplies.shift() : status);
     }
     if (cmd === "cognito_sign_in" || cmd === "cognito_sign_in_password") {
       return Promise.resolve({ userId: "u", email: null, tenantId: null, deviceId: "d" });
@@ -68,10 +95,17 @@ afterEach(() => {
   host.remove();
 });
 
+/** Mark the mount done: later status reads are click-time reads. */
+function markMounted() {
+  mounted = true;
+  readsAtMount = invokeMock.mock.calls.filter(([c]) => c === "get_web_integration_status").length;
+}
+
 async function clickSignIn(): Promise<string | undefined> {
   await act(async () => {
     root.render(<LoginScreen />);
   });
+  markMounted();
   const button = host.querySelector<HTMLButtonElement>('[data-testid="cognito-sign-in"]');
   expect(button).not.toBeNull();
   await act(async () => {
@@ -134,6 +168,11 @@ function calls(cmd: string) {
   return invokeMock.mock.calls.filter(([c]) => c === cmd);
 }
 
+/** `get_web_integration_status` reads issued after mount (the click path's). */
+function clickReads() {
+  return calls("get_web_integration_status").slice(readsAtMount);
+}
+
 const q = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
 
 async function settle() {
@@ -144,6 +183,8 @@ async function render() {
   await act(async () => {
     root.render(<LoginScreen />);
   });
+  markMounted();
+  await settle();
 }
 
 async function click(sel: string) {
@@ -176,7 +217,7 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     statusReplies = [new Error("ipc down"), new Error("ipc down")];
     await render();
     await click('[data-testid="cognito-sign-in"]');
-    expect(calls("get_web_integration_status")).toHaveLength(2);
+    expect(clickReads()).toHaveLength(2);
     expect(calls("cognito_sign_in")).toHaveLength(0);
     expect(q("#signin-fallback-notice")).not.toBeNull();
     expect(q("#signin-fallback-notice")!.textContent).toContain(
@@ -213,7 +254,7 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
       identityProvider: "GitHub",
     });
     // The explicit choice issues no further status read.
-    expect(calls("get_web_integration_status")).toHaveLength(2);
+    expect(clickReads()).toHaveLength(2);
     expect(q("#signin-fallback-notice")).toBeNull();
   });
 
@@ -267,7 +308,7 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     statusReplies = [NO_VERDICT, REMOTE];
     await render();
     await click('[data-testid="cognito-sign-in"]');
-    expect(calls("get_web_integration_status")).toHaveLength(1);
+    expect(clickReads()).toHaveLength(1);
     expect(calls("cognito_sign_in")).toHaveLength(0);
     expect(q("#signin-fallback-notice")).not.toBeNull();
     expect(q("#signin-fallback-retry")).toBeNull();
@@ -280,9 +321,9 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     statusReplies = [new Error("ipc down"), new Error("ipc down"), REMOTE];
     await render();
     await click('[data-testid="cognito-sign-in-google"]');
-    expect(calls("get_web_integration_status")).toHaveLength(2);
+    expect(clickReads()).toHaveLength(2);
     await click("#signin-fallback-retry");
-    expect(calls("get_web_integration_status")).toHaveLength(3);
+    expect(clickReads()).toHaveLength(3);
     expect(calls("cognito_sign_in")).toHaveLength(1);
     expect(calls("cognito_sign_in")[0][1]).toEqual({
       backendUrl: "https://backend.example.com",
@@ -296,7 +337,7 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     await render();
     await click('[data-testid="cognito-sign-in"]');
     await click("#signin-fallback-retry");
-    expect(calls("get_web_integration_status")).toHaveLength(3);
+    expect(clickReads()).toHaveLength(3);
     expect(calls("cognito_sign_in")).toHaveLength(0);
     expect(q("#signin-fallback-effect")!.textContent).toContain("can't be changed");
   });
@@ -313,9 +354,9 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     // A pending Promise is passed through as the reply.
     invokeMock.mockImplementation((cmd: string) => {
       if (cmd === "get_web_integration_status") {
-        const reply = statusReplies.shift();
-        if (reply instanceof Promise) return reply;
-        return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply ?? REMOTE);
+        const atMount = mountReply();
+        if (atMount) return atMount;
+        return replyOf(statusReplies.shift() ?? REMOTE);
       }
       if (cmd === "cognito_sign_in") {
         return Promise.resolve({ userId: "u", email: null, tenantId: null, deviceId: "d" });
@@ -344,9 +385,9 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     ];
     invokeMock.mockImplementation((cmd: string) => {
       if (cmd === "get_web_integration_status") {
-        const reply = statusReplies.shift();
-        if (reply instanceof Promise) return reply;
-        return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply ?? REMOTE);
+        const atMount = mountReply();
+        if (atMount) return atMount;
+        return replyOf(statusReplies.shift() ?? REMOTE);
       }
       return Promise.resolve(null);
     });
@@ -359,5 +400,81 @@ describe("LoginScreen unbounded sign-in target (gate surface)", () => {
     await settle();
     expect(calls("cognito_sign_in_password")).toHaveLength(0);
     expect(q("#signin-fallback-notice")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The display-only "Signs in to" line: shown only for a BOUNDED target.
+// ---------------------------------------------------------------------------
+
+const MACHINE_LOCAL = {
+  backendUrl: "http://127.0.0.1:8000",
+  settingsFault: null,
+  backendUrlMachineLocal: true,
+  backendUrlRefused: false,
+};
+const NOTHING_SAVED = {
+  backendUrl: "",
+  settingsFault: null,
+  backendUrlMachineLocal: false,
+  backendUrlRefused: false,
+};
+
+describe("LoginScreen 'Signs in to' line (gate surface)", () => {
+  it("names the saved remote host, with no reason line", async () => {
+    mountStatus = REMOTE;
+    await render();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    expect(q("#signin-target-reason")).toBeNull();
+  });
+
+  it("names production, with the reason, when nothing is saved", async () => {
+    mountStatus = NOTHING_SAVED;
+    await render();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")!.textContent).toBe("No backend URL is saved.");
+  });
+
+  it("names production, with the reason, when the saved URL is machine-local on this gate screen", async () => {
+    mountStatus = MACHINE_LOCAL;
+    await render();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to api.qontinui.io");
+    expect(q("#signin-target-reason")!.textContent).toBe(
+      "The saved backend URL is machine-local, and this first-run sign-in screen does not use machine-local backends.",
+    );
+  });
+
+  it("shows no line when the runner's verdict is missing (unbounded)", async () => {
+    mountStatus = NO_VERDICT;
+    await render();
+    expect(q("#signin-target-line")).toBeNull();
+    expect(q("#signin-target-reason")).toBeNull();
+  });
+
+  it("shows no line when the mount read is rejected", async () => {
+    mountStatus = new Error("ipc down");
+    await render();
+    expect(q("#signin-target-line")).toBeNull();
+  });
+
+  it("shows no line while the mount read is pending", async () => {
+    mountStatus = new Promise(() => {});
+    await render();
+    expect(q("#signin-target-line")).toBeNull();
+  });
+
+  it("never changes the URL cognito_sign_in receives: the click decides afresh", async () => {
+    // The line names the saved remote; the click's own read answers machine-local,
+    // so the gate signs in to production — not to the host the line named.
+    mountStatus = REMOTE;
+    statusReplies = [MACHINE_LOCAL];
+    await render();
+    expect(q("#signin-target-line")!.textContent).toBe("Signs in to backend.example.com");
+    await click('[data-testid="cognito-sign-in"]');
+    expect(clickReads()).toHaveLength(1);
+    expect(calls("cognito_sign_in")).toHaveLength(1);
+    expect((calls("cognito_sign_in")[0][1] as { backendUrl: string }).backendUrl).toBe(
+      "https://api.qontinui.io",
+    );
   });
 });

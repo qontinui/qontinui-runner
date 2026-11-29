@@ -4,6 +4,12 @@
  * from — one copy of the read, the `web-integration-changed` listener, the
  * issue-order guard and Retry, which each surface used to carry on its own.
  *
+ * The two GATE screens (LoginScreen and the setup wizard's `SignInButton` in
+ * GithubRepoPicker) are display-only consumers: they read `decisionStatus` to
+ * name a BOUNDED sign-in target (`SignInTargetLine`) and use neither `retry`
+ * nor `reading`. Their clicks decide the target afresh through
+ * `resolveSignInDecision("gate")`, never from this hook.
+ *
  * Returned fields (two stale-status readings, named, never a mode flag):
  *   - `lastStatus` — the last SUCCESSFUL read. A failed re-read keeps it. The
  *     banner reads it for visibility, so a failed re-read neither hides nor
