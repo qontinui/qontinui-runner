@@ -18,6 +18,14 @@
 //! finite-state machine and screen semantics, method by method, and the golden
 //! cells (`fixtures/edr1/golden.jsonl`) pin the agreement.
 //!
+//! **One deliberate divergence from witness.py, toward safety.** witness.py
+//! reads every SGR parameter as a code, so the `2` opening a truecolor colour
+//! (`38;2;r;g;b`) or a palette index `38;5;2` set DIM, and a draft typed after
+//! such a span read as dim placeholder text and could read `Clear`. This port
+//! consumes extended-colour sub-parameters first (see
+//! `select_graphic_rendition`). No recorded reading depends on the old
+//! behaviour: none of the captures contains such a sequence.
+//!
 //! Cell widths come from `unicode-width` and combining-mark folding from
 //! `unicode-normalization`, standing in for pyte's `wcwidth` and
 //! `unicodedata`; the tables differ only at the edges of Unicode versions, and
@@ -39,6 +47,9 @@ pub struct RenderError(pub &'static str);
 type Res = Result<(), RenderError>;
 
 const TYPE_ERROR: RenderError = RenderError("TypeError");
+
+/// The largest side [`Screen::new`] builds.
+pub const MAX_SIDE: usize = 1000;
 
 // pyte.modes: plain modes are their number, private ones are `<< 5`.
 const LNM: u32 = 20;
@@ -282,7 +293,14 @@ pub(crate) fn decode_utf8_like_python(mut data: &[u8]) -> String {
 }
 
 impl Screen {
+    /// A blank `columns` x `lines` screen. Both are clamped to
+    /// `1..=MAX_SIDE`: a zero side has no cursor cell (pyte itself breaks
+    /// there), and the bound keeps a hostile geometry from allocating without
+    /// limit. Callers that must refuse rather than clamp check first (see
+    /// `classify_bytes`).
     pub fn new(columns: usize, lines: usize, keep_dim: bool) -> Screen {
+        let columns = columns.clamp(1, MAX_SIDE);
+        let lines = lines.clamp(1, MAX_SIDE);
         let mut s = Screen {
             columns: columns as i64,
             lines: lines as i64,
@@ -1091,10 +1109,24 @@ impl Screen {
         }
     }
 
-    /// witness.py's `_DimScreen.select_graphic_rendition`: SGR parameters are
-    /// read left to right, 0 and 22 clear DIM and 2 sets it (every parameter,
-    /// including the ones inside a `38;5;n` colour, as witness.py reads them),
-    /// and the rest go to pyte's own handler, which takes no keyword argument.
+    /// witness.py's `_DimScreen.select_graphic_rendition`, with ONE deliberate
+    /// divergence toward safety: SGR parameters are read left to right, 0 and
+    /// 22 clear DIM and 2 sets it, the rest go to pyte's own handler (which
+    /// takes no keyword argument) — but the sub-parameters of an extended
+    /// colour (`38`/`48`/`58` followed by `5;n` or `2;r;g;b`) are consumed
+    /// first and never read as SGR codes.
+    ///
+    /// witness.py tests EVERY parameter, so the `2` that opens a truecolor
+    /// `38;2;r;g;b` (or a palette index `38;5;2`) set DIM, and its `0`
+    /// components cleared it. On a truecolor host that reads a draft typed
+    /// after any coloured span as all-dim placeholder text, and with the
+    /// cursor on the composer's first cell as `Clear` — the one misreading the
+    /// witness exists to prevent. Neither the E-DR1 captures nor the golden
+    /// file contain such a sequence, so the port still agrees with pyte on
+    /// every recorded reading. Colon-form sub-parameters (`38:2:…`) are not
+    /// re-parsed: the stream ends the CSI at `:` and draws the remainder as
+    /// text, as pyte does, which can only add non-blank cells (Draft or
+    /// Unknown, never a false Clear).
     fn select_graphic_rendition(&mut self, attrs: &[u32], private: bool) -> Res {
         if !self.keep_dim {
             // The `no_dim` mutation: pyte's own handler, whose `blink` slot is
@@ -1129,10 +1161,18 @@ impl Screen {
         }
         let attrs: &[u32] = if attrs.is_empty() { &[0] } else { attrs };
         let mut dim = self.cursor.dim;
-        for &a in attrs {
+        let mut i = 0;
+        while let Some(&a) = attrs.get(i) {
+            i += 1;
             match a {
                 0 | 22 => dim = false,
                 2 => dim = true,
+                // Extended colour: skip its sub-parameters (see above).
+                38 | 48 | 58 => match attrs.get(i) {
+                    Some(5) => i += 2,
+                    Some(2) => i += 4,
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -1193,10 +1233,28 @@ mod tests {
     }
 
     #[test]
-    fn dim_follows_every_parameter_like_witness_py() {
-        let s = render(b"\x1b[2ma\x1b[22mb\x1b[38;5;2mc\x1b[0md", 10, 1);
-        let dims: Vec<bool> = (0..4).map(|x| s.cell(x, 0).dim).collect();
-        assert_eq!(dims, [true, false, true, false]);
+    fn dim_is_sgr_2_and_never_a_colour_sub_parameter() {
+        let s = render(
+            b"\x1b[2ma\x1b[22mb\x1b[38;5;2mc\x1b[38;2;2;0;2md\x1b[48;5;2;58;2;2;2;2me\x1b[2;38;2;0;0;0mf\x1b[39mg\x1b[0mh",
+            10,
+            1,
+        );
+        let dims: Vec<bool> = (0..8).map(|x| s.cell(x, 0).dim).collect();
+        // a: SGR 2; b: 22 clears; c, d, e: colours carry a 2 and set nothing;
+        // f: SGR 2 survives a colour whose components are 0; g: 39 is a
+        // colour reset, not a DIM reset; h: 0 clears.
+        assert_eq!(dims, [true, false, false, false, false, true, true, false]);
+    }
+
+    #[test]
+    fn zero_or_huge_sides_are_clamped_not_a_panic() {
+        for (c, l) in [(0, 0), (0, 5), (5, 0), (usize::MAX, 3)] {
+            let mut s = Screen::new(c, l, true);
+            s.feed(b"\x1b[2Jab\r\ncd\x1b[5;5H\x1b[K").expect("renders");
+            let d = s.display().expect("displays");
+            assert!(!d.is_empty() && d.len() <= MAX_SIDE);
+            assert!(s.columns() >= 1 && s.columns() <= MAX_SIDE);
+        }
     }
 
     #[test]
