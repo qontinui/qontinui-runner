@@ -1034,10 +1034,8 @@ mod tests {
     static RUN_COMMAND_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
-    fn run_command_lock() -> std::sync::MutexGuard<'static, ()> {
-        RUN_COMMAND_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn run_command_lock() -> crate::test_env::TestLockGuard {
+        crate::test_env::hierarchy_lock(&RUN_COMMAND_TESTS)
     }
 
     #[cfg(unix)]
