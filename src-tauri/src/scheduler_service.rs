@@ -1335,7 +1335,7 @@ impl SchedulerService {
             bound_port,
             catch_up,
         };
-        let launched = crate::scheduler_remote_agent::launch(spec, bound_port).await;
+        let launched = crate::scheduler_remote_agent::launch(spec, bound_port, None).await;
         self.settle_launched_child(
             "RemoteAgent",
             task_id,
@@ -1476,16 +1476,18 @@ impl SchedulerService {
     /// the probe, a banner reset or a specific banner vouches for) is NOT
     /// handed to [`Self::finalize_async_execution`]: its account is cooled
     /// until its reset, its row is closed with the limit error, and the slot
-    /// is relaunched as a NEW execution (own row, own log) under a fresh pick
-    /// — or, when no account remains, the row also says why
-    /// ([`RelaunchDecision::message`]) and `next_run` moves only to a KNOWN
-    /// reset ([`next_run_after_limit`]). A limited attempt never launches an
-    /// auto-fix session: auto-fix would spawn into the same exhausted pool.
+    /// is relaunched as a NEW execution (own row, own log) under exactly the
+    /// account [`decide`] chose, never re-picked — or, when no account
+    /// remains, the row also says why ([`RelaunchDecision::message`]) and
+    /// `next_run` moves only to a KNOWN reset ([`next_run_after_limit`]). A
+    /// limited attempt never launches an auto-fix session: auto-fix would
+    /// spawn into the same exhausted pool.
     ///
     /// A catch-all limit phrase nothing confirms is a plain failure: nothing
     /// cooled, nothing relaunched, and the row says the phrase was seen.
     ///
     /// [`RelaunchDecision::message`]: crate::scheduler_limit_relaunch::RelaunchDecision::message
+    /// [`decide`]: crate::scheduler_limit_relaunch::decide
     #[allow(clippy::too_many_arguments)]
     async fn settle_attempts(
         self: Arc<Self>,
@@ -1603,7 +1605,7 @@ impl SchedulerService {
 
             let roster = self.limit_recovery.roster(&probe, &tried);
             let decision = decide(&roster, &tried, attempts, &known_resets, Utc::now());
-            if decision == RelaunchDecision::Relaunch {
+            if let RelaunchDecision::Relaunch { account } = &decision {
                 // The tick's drain-gate and enabled checks ran before attempt 1,
                 // possibly long ago. A drain, a disable or a delete that landed
                 // since must still stop a NEW session, exactly as at the tick:
@@ -1628,14 +1630,27 @@ impl SchedulerService {
                 }
                 let mut spec = ctx.spec.clone();
                 spec.execution_id = next.execution_id.clone();
+                // Termination by construction: the decided account is TRIED
+                // from the moment it is spawned onto, whatever dir the child
+                // later reports. `decide` never picks a tried account, so every
+                // attempt adds one distinct account and the attempts bound
+                // cannot stop the slot while an untried account is left.
+                if !tried.iter().any(|t| t == account) {
+                    tried.push(account.clone());
+                }
                 info!(
-                    "Scheduler: {} task '{}' hit an account limit; relaunching the slot (attempt {}, tried: {:?})",
+                    "Scheduler: {} task '{}' hit an account limit; relaunching the slot on {} (attempt {}, tried: {:?})",
                     kind,
                     task_name,
+                    account,
                     attempts + 1,
                     tried
                 );
-                match self.limit_recovery.relaunch(spec, ctx.bound_port).await {
+                match self
+                    .limit_recovery
+                    .relaunch_on(spec, ctx.bound_port, account.clone())
+                    .await
+                {
                     Ok(l) => {
                         self.record_child_started(
                             kind,
@@ -4907,11 +4922,17 @@ mod tests {
             .split_once("async fn settle_attempts(")
             .expect("settle_attempts");
         let (_, relaunch) = body
-            .split_once("if decision == RelaunchDecision::Relaunch {")
+            .split_once("if let RelaunchDecision::Relaunch { account } = &decision {")
             .expect("the relaunch branch");
         let (before_spawn, _) = relaunch
-            .split_once("self.limit_recovery.relaunch(")
-            .expect("the relaunch spawn");
+            .split_once(".relaunch_on(spec, ctx.bound_port, account.clone())")
+            .expect("the relaunch spawn, pinned to the decided account");
+        // Termination by construction: the decided account is tried BEFORE
+        // the spawn, not only once its child reports a dir.
+        assert!(
+            before_spawn.contains("tried.push(account.clone());"),
+            "the decided account joins `tried` before the spawn"
+        );
         let (_, held) = before_spawn
             .split_once("if let Some(hold) = self.relaunch_hold(&task_id).await {")
             .expect("relaunch_hold is consulted before the spawn");
@@ -5065,6 +5086,10 @@ mod tests {
             cool_calls: Mutex<Vec<String>>,
             cooled: Mutex<Vec<String>>,
             relaunched: Mutex<Vec<RemoteAgentSpec>>,
+            /// The account each relaunch was pinned to (`relaunch_on`).
+            pinned: Mutex<Vec<String>>,
+            /// Accounts whose usage probe FAILED (UNKNOWN, not exhausted).
+            probe_failed: Vec<&'static str>,
             queued: Mutex<VecDeque<RemoteAgentOutcome>>,
             /// `true`: a relaunch fails to START (a launch `Err`).
             fail_relaunch: bool,
@@ -5081,6 +5106,8 @@ mod tests {
                     cool_calls: Mutex::new(vec![]),
                     cooled: Mutex::new(vec![]),
                     relaunched: Mutex::new(vec![]),
+                    pinned: Mutex::new(vec![]),
+                    probe_failed: vec![],
                     queued: Mutex::new(VecDeque::new()),
                     fail_relaunch: false,
                     drain: None,
@@ -5136,7 +5163,7 @@ mod tests {
                                     .any(|c| c == d)
                                     .then(|| (weekly_reset() - Utc::now()).to_std().unwrap()),
                                 known_exhausted: probe_reset.is_some(),
-                                probe_failed: false,
+                                probe_failed: self.probe_failed.contains(d),
                                 known_reset: probe_reset,
                             }
                         })
@@ -5145,13 +5172,15 @@ mod tests {
                 }
             }
 
-            fn relaunch(
+            fn relaunch_on(
                 &self,
                 spec: RemoteAgentSpec,
                 _bound_port: Option<u16>,
+                account: String,
             ) -> futures::future::BoxFuture<'static, Result<RemoteAgentLaunch, String>>
             {
                 self.relaunched.lock().unwrap().push(spec);
+                self.pinned.lock().unwrap().push(account);
                 if self.fail_relaunch {
                     return Box::pin(async { Err("no account could be resolved".to_string()) });
                 }
@@ -5227,6 +5256,74 @@ mod tests {
             );
             assert!(s.rows[1].success);
             assert_eq!(s.decision, None, "a relaunched slot moves no next_run");
+            // The spawn receives the account `decide` chose as its override.
+            assert_eq!(*fake.pinned.lock().unwrap(), vec![BEN.to_string()]);
+        }
+
+        /// THE PHASE 2 ARMING TEST, through the production settle entry:
+        /// with one probe-FAILED account among uncooled probe-EXHAUSTED ones,
+        /// the relaunch is pinned to the failed one (UNKNOWN, so still a
+        /// target) — never re-picked by a picker whose snapshot reads a failed
+        /// probe as exhausted, and never a "bound reached" stop.
+        #[tokio::test]
+        async fn a_relaunch_is_pinned_to_the_probe_failed_account_not_an_exhausted_one() {
+            const HOTMAIL: &str = "/h/.claude-hotmail";
+            const NIKLAS: &str = "/h/.claude-niklas";
+            let reset = Utc.with_ymd_and_hms(2099, 11, 14, 20, 0, 0).unwrap();
+            let mut fake = Fake::new(vec![PAKTIS, BEN, HOTMAIL, NIKLAS]);
+            fake.probe_exhausted = vec![(BEN, reset), (HOTMAIL, reset)];
+            fake.probe_failed = vec![NIKLAS];
+            let fake = Arc::new(fake);
+            fake.queued.lock().unwrap().push_back(success());
+            let s = settle(fake.clone(), limited(PAKTIS), false).await;
+
+            assert_eq!(*fake.pinned.lock().unwrap(), vec![NIKLAS.to_string()]);
+            assert_eq!(fake.relaunched.lock().unwrap().len(), 1);
+            assert_eq!(s.rows.len(), 2);
+            let first = s.rows[0].error_message.as_deref().unwrap();
+            assert!(!first.contains("bound reached"), "{first}");
+            assert!(!first.contains("accounts exhausted"), "{first}");
+            assert!(s.rows[1].success);
+            assert_eq!(s.decision, None);
+        }
+
+        /// Termination by construction: a relaunched child that reports a
+        /// DIFFERENT dir than the account it was pinned to still uses that
+        /// account up (it joined `tried` before the spawn), so the slot walks
+        /// every account once, ends, and claims "all N exhausted" only once
+        /// no account is left untried.
+        #[tokio::test]
+        async fn a_child_reporting_another_dir_than_its_pin_terminates_with_no_account_untried() {
+            const NIKLAS: &str = "/h/.claude-niklas";
+            let fake = Arc::new(Fake::new(vec![PAKTIS, BEN, NIKLAS]));
+            // Both relaunched children report PAKTIS, not the dir they were
+            // pinned to.
+            fake.queued.lock().unwrap().push_back(limited(PAKTIS));
+            fake.queued.lock().unwrap().push_back(limited(PAKTIS));
+            let s = settle(fake.clone(), limited(PAKTIS), false).await;
+
+            assert_eq!(
+                *fake.pinned.lock().unwrap(),
+                vec![BEN.to_string(), NIKLAS.to_string()],
+                "each relaunch lands on a distinct, untried account"
+            );
+            assert_eq!(s.rows.len(), 3, "bounded: one attempt per account");
+            let last = s.rows[2].error_message.as_deref().unwrap();
+            assert!(
+                last.contains(
+                    "; all 3 accounts exhausted (tried: .claude-paktis, .claude-ben, .claude-niklas)"
+                ),
+                "{last}"
+            );
+            assert!(!last.contains("bound reached"), "{last}");
+            match s.decision.expect("the slot ended on a decision") {
+                crate::scheduler_limit_relaunch::RelaunchDecision::Exhausted { tried, .. } => {
+                    for d in [PAKTIS, BEN, NIKLAS] {
+                        assert!(tried.iter().any(|t| t == d), "{d} untried: {tried:?}");
+                    }
+                }
+                other => panic!("expected Exhausted, got {other:?}"),
+            }
         }
 
         /// A drain that landed while attempt 1 ran holds the relaunch: no new
@@ -5444,7 +5541,6 @@ mod tests {
                     soonest_known,
                     unknown_for,
                 },
-                bound_reached: false,
             };
             let cron_s = Some(cron.to_rfc3339());
 
@@ -5579,7 +5675,6 @@ mod tests {
                     soonest_known: Some(t),
                     unknown_for,
                 },
-                bound_reached: false,
             };
 
             let all_known = exhausted(vec![]);
