@@ -2784,26 +2784,26 @@ fn materialize_one_worktree(
     // commit this local repo hasn't fetched yet, which makes the
     // `worktree add` below fail with `invalid reference`. Fetch it when
     // absent and refuse with a typed reason when no fetch brings it
-    // (`parent_commit` module doc).
-    let default_branch = resolve_local_default_branch(canonical);
-    parent_commit::ensure_parent_commit(canonical, &w.parent_sha, &default_branch).map_err(
-        |e| {
-            AllocateError::Other(format!(
-                "git worktree add for repo '{}' (branch {}) not attempted: {e}",
-                w.repo, w.branch
-            ))
-        },
-    )?;
+    // (`parent_commit` module doc). It also refuses a `parent_sha` that is not
+    // a hex object id, so nothing option-shaped reaches the add below.
+    parent_commit::ensure_parent_commit(canonical, &w.parent_sha).map_err(|e| {
+        AllocateError::Other(format!(
+            "git worktree add for repo '{}' (branch {}) not attempted: {e}",
+            w.repo, w.branch
+        ))
+    })?;
 
-    // `git -C <canonical> worktree add <target> -b <branch> <parent_sha>`.
-    // Plan §4.1 step 4 spelled this exact command.
+    // `git -C <canonical> worktree add -b <branch> -- <target> <parent_sha>`.
+    // Plan §4.1 step 4 spelled this command; `--` keeps the positionals from
+    // ever parsing as options.
     let target_str = target.to_string_lossy().to_string();
-    let args: [&str; 6] = [
+    let args: [&str; 7] = [
         "worktree",
         "add",
-        &target_str,
         "-b",
         &w.branch,
+        "--",
+        &target_str,
         &w.parent_sha,
     ];
     match run_git_command(canonical, &args) {

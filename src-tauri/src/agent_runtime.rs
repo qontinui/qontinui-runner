@@ -11469,12 +11469,9 @@ async fn add_planned_worktrees(
         // fetched it, and `worktree add` would then refuse with `invalid
         // reference`. Fetch it first, or fail naming the sha, the remote and
         // each fetch's outcome.
-        let default_branch = crate::git_trunk::resolve_trunk_branch(&repo_root)
-            .unwrap_or_else(|| "main".to_string());
         crate::agent_worktree::parent_commit::ensure_parent_commit_serialized(
             &repo_root,
             &wt.parent_sha,
-            &default_branch,
         )
         .await
         .map_err(|e| anyhow::anyhow!("worktree add for {} not attempted: {e}", wt.repo))?;
@@ -11486,11 +11483,12 @@ async fn add_planned_worktrees(
                     .ok_or_else(|| anyhow::anyhow!("repo_root not UTF-8"))?,
                 "worktree",
                 "add",
+                "-b",
+                &wt.branch,
+                "--",
                 wt_path
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("worktree path not UTF-8"))?,
-                "-b",
-                &wt.branch,
                 &wt.parent_sha,
             ])
             .output()

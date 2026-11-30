@@ -7,29 +7,38 @@
 //! anything this clone has. `git worktree add -b <branch> <sha>` then fails
 //! with `fatal: invalid reference: <sha>`, and the spawn is refused.
 //!
-//! Measured 2026-11-16..30: 12 of 21 coord-dispatched escalate-review launches
-//! were refused that way on three devices. The coord-dispatched launch path
-//! (`agent_runtime::materialize_worktrees`) did no fetch at all — the
-//! "locality fetch" lived only on the runner-initiated allocate path
-//! ([`super::materialize_one_worktree`]), and even there it was a best-effort
-//! `git fetch origin <default>` whose failure was logged and ignored, followed
-//! by a `worktree add` that never checked the object had arrived.
+//! Measured 2026-11-16..30 from coord's CloudWatch logs: 12 of 21
+//! coord-dispatched escalate-review launches were refused that way, on three
+//! devices — coord finding `cb6af09b-4c16-4e75-85b5-aff1474b9e77` (Phase 0 of
+//! plan `2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded`).
+//! The coord-dispatched launch path (`agent_runtime::materialize_worktrees`)
+//! did no fetch at all — the "locality fetch" lived only on the
+//! runner-initiated allocate path ([`super::materialize_one_worktree`]), and
+//! even there it was a best-effort `git fetch origin <default>` whose failure
+//! was logged and ignored, followed by a `worktree add` that never checked the
+//! object had arrived.
 //!
 //! [`ensure_parent_commit`] is the one guarantee both paths now share:
 //!
+//! 0. Refuse a `sha` that is not 40 or 64 hex digits before any git call — it
+//!    reaches git's argv, so an option-shaped value (`--upload-pack=…`) must
+//!    never get there. [`ParentCommitError::InvalidSha`].
 //! 1. `git cat-file -e <sha>^{commit}` — present: done, nothing fetched.
-//! 2. `git fetch --no-tags origin <sha>` — GitHub serves any reachable sha
+//! 2. `git fetch --no-tags -- origin <sha>` — GitHub serves any reachable sha
 //!    (protocol v2), so this fetches the exact commit coord chose, wherever it
 //!    is reachable from.
-//! 3. `git fetch --no-tags origin +refs/heads/<default>:refs/remotes/origin/<default>`
+//! 3. `git fetch --no-tags -- origin +refs/heads/<default>:refs/remotes/origin/<default>`
 //!    — the fallback for a server that refuses a by-sha want. The explicit
 //!    refspec updates `origin/<default>` even when the clone's configured
-//!    `remote.origin.fetch` does not map it.
+//!    `remote.origin.fetch` does not map it. `<default>` comes from
+//!    [`super::resolve_local_default_branch`] (the shared `git_trunk`
+//!    resolver, which verifies the ref), resolved inside this function so the
+//!    async caller never runs it on a worker.
 //!
 //! Each fetch is bounded by [`PARENT_FETCH_TIMEOUT`] and every failure is
 //! logged with git's stderr. If the commit is still absent after both, the
-//! result is a typed [`ParentCommitMissing`] naming the sha, the remote URL
-//! and each attempt's outcome, so the spawn-failed reason says why rather than
+//! result is [`ParentCommitError::Missing`] naming the sha, the remote URL and
+//! each attempt's outcome, so the spawn-failed reason says why rather than
 //! repeating git's bare `invalid reference`.
 
 use std::path::Path;
@@ -59,7 +68,7 @@ pub(crate) enum ParentCommitSource {
 /// One fetch [`ensure_parent_commit`] ran and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FetchAttempt {
-    /// The git arguments, space-joined (`fetch --no-tags origin <sha>`).
+    /// The git arguments, space-joined (`fetch --no-tags -- origin <sha>`).
     pub command: String,
     /// `ok`, or git's trimmed stderr / the spawn or timeout error.
     pub outcome: String,
@@ -89,7 +98,51 @@ impl std::fmt::Display for ParentCommitMissing {
     }
 }
 
-impl std::error::Error for ParentCommitMissing {}
+/// Why [`ensure_parent_commit`] could not vouch for the parent commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParentCommitError {
+    /// `sha` is not 40 or 64 hex digits; no git command was run.
+    InvalidSha { sha: String },
+    /// The commit is absent and no fetch brought it.
+    Missing(ParentCommitMissing),
+    /// The presence check did not run to completion (its blocking task
+    /// panicked or was cancelled). Whether the commit is present, and how far
+    /// any fetch got, is UNKNOWN.
+    Incomplete {
+        sha: String,
+        checkout: String,
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for ParentCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSha { sha } => write!(
+                f,
+                "parent sha {sha:?} is not a 40- or 64-digit hex object id; no git command was run"
+            ),
+            Self::Missing(m) => m.fmt(f),
+            Self::Incomplete {
+                sha,
+                checkout,
+                detail,
+            } => write!(
+                f,
+                "the presence check for parent commit {sha} in {checkout} did not complete \
+                 (outcome unknown): {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParentCommitError {}
+
+/// `true` for a full object id: 40 (SHA-1) or 64 (SHA-256) hex digits, either
+/// case. Nothing else may reach git's argv as a parent.
+fn is_object_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// Run one git command in `checkout`, bounded by `timeout`. `Ok(stdout)` on
 /// exit 0, else `Err` carrying git's stderr (or the spawn/timeout error).
@@ -110,6 +163,8 @@ fn git(checkout: &Path, args: &[&str], timeout: Duration) -> Result<String, Stri
     }
 }
 
+/// `sha` must already have passed [`is_object_id`] (so it cannot read as an
+/// option; `cat-file` takes no `--` before its object).
 fn commit_present(checkout: &Path, sha: &str) -> bool {
     git(
         checkout,
@@ -139,12 +194,18 @@ fn fetch(checkout: &Path, args: &[&str], attempts: &mut Vec<FetchAttempt>) {
 }
 
 /// Guarantee `sha` names a commit present in `checkout`, fetching it from
-/// `origin` when it is absent. See the module doc for the order of attempts.
+/// `origin` when it is absent. Blocking. See the module doc for the order of
+/// attempts.
 pub(crate) fn ensure_parent_commit(
     checkout: &Path,
     sha: &str,
-    default_branch: &str,
-) -> Result<ParentCommitSource, ParentCommitMissing> {
+) -> Result<ParentCommitSource, ParentCommitError> {
+    if !is_object_id(sha) {
+        warn!("parent sha {sha:?} refused before any git call: not a hex object id");
+        return Err(ParentCommitError::InvalidSha {
+            sha: sha.to_string(),
+        });
+    }
     if commit_present(checkout, sha) {
         return Ok(ParentCommitSource::AlreadyPresent);
     }
@@ -156,17 +217,18 @@ pub(crate) fn ensure_parent_commit(
 
     fetch(
         checkout,
-        &["fetch", "--no-tags", "origin", sha],
+        &["fetch", "--no-tags", "--", "origin", sha],
         &mut attempts,
     );
     if commit_present(checkout, sha) {
         return Ok(ParentCommitSource::FetchedBySha);
     }
 
+    let default_branch = super::resolve_local_default_branch(checkout);
     let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
     fetch(
         checkout,
-        &["fetch", "--no-tags", "origin", &refspec],
+        &["fetch", "--no-tags", "--", "origin", &refspec],
         &mut attempts,
     );
     if commit_present(checkout, sha) {
@@ -187,40 +249,32 @@ pub(crate) fn ensure_parent_commit(
         attempts,
     };
     warn!("{missing}");
-    Err(missing)
+    Err(ParentCommitError::Missing(missing))
 }
 
 /// [`ensure_parent_commit`] on the blocking pool, serialised against every
 /// other materialisation of the same checkout (the lock
 /// [`super::materialize_serial`] documents). For async callers — the
-/// coord-dispatched launch path.
+/// coord-dispatched launch path. A blocking task that does not complete is
+/// [`ParentCommitError::Incomplete`], never `Missing`.
 pub(crate) async fn ensure_parent_commit_serialized(
     checkout: &Path,
     sha: &str,
-    default_branch: &str,
-) -> Result<ParentCommitSource, ParentCommitMissing> {
+) -> Result<ParentCommitSource, ParentCommitError> {
     let serialized = super::checkout_materialize_lock(checkout)
         .lock_owned()
         .await;
-    let (c, s, d) = (
-        checkout.to_path_buf(),
-        sha.to_string(),
-        default_branch.to_string(),
-    );
+    let (c, s) = (checkout.to_path_buf(), sha.to_string());
     qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         let _serialized = serialized;
-        ensure_parent_commit(&c, &s, &d)
+        ensure_parent_commit(&c, &s)
     })
     .await
     .unwrap_or_else(|e| {
-        Err(ParentCommitMissing {
+        Err(ParentCommitError::Incomplete {
             sha: sha.to_string(),
             checkout: checkout.display().to_string(),
-            remote: "unknown".to_string(),
-            attempts: vec![FetchAttempt {
-                command: "fetch (blocking task)".to_string(),
-                outcome: format!("did not complete: {e}"),
-            }],
+            detail: e.to_string(),
         })
     })
 }
@@ -335,7 +389,7 @@ mod tests {
             String::from_utf8_lossy(&pre.stderr)
         );
 
-        let got = ensure_parent_commit(&fx.checkout, &sha, "main");
+        let got = ensure_parent_commit(&fx.checkout, &sha);
         assert_eq!(got, Ok(ParentCommitSource::FetchedBySha));
         assert!(commit_present(&fx.checkout, &sha));
         let add = worktree_add(&fx.checkout, &sha);
@@ -354,7 +408,7 @@ mod tests {
         let fx = fixture();
         run(&fx.pusher, &["checkout", "-q", "-b", "side"]);
         let sha = push_new_commit(&fx.pusher, "side");
-        let got = ensure_parent_commit(&fx.checkout, &sha, "main");
+        let got = ensure_parent_commit(&fx.checkout, &sha);
         assert_eq!(got, Ok(ParentCommitSource::FetchedBySha));
     }
 
@@ -363,7 +417,7 @@ mod tests {
         let fx = fixture();
         let sha = run(&fx.checkout, &["rev-parse", "HEAD"]);
         assert_eq!(
-            ensure_parent_commit(&fx.checkout, &sha, "main"),
+            ensure_parent_commit(&fx.checkout, &sha),
             Ok(ParentCommitSource::AlreadyPresent)
         );
     }
@@ -375,13 +429,16 @@ mod tests {
     fn an_unfetchable_parent_is_a_typed_error_naming_the_sha_and_remote() {
         let fx = fixture();
         let sha = "0123456789abcdef0123456789abcdef01234567";
-        let err = ensure_parent_commit(&fx.checkout, sha, "main").expect_err("unfetchable");
+        let err = match ensure_parent_commit(&fx.checkout, sha) {
+            Err(ParentCommitError::Missing(m)) => m,
+            other => panic!("expected Missing, got {other:?}"),
+        };
         assert_eq!(err.sha, sha);
         assert!(err.remote.ends_with("origin.git"), "{}", err.remote);
         assert_eq!(err.attempts.len(), 2, "{:?}", err.attempts);
         assert_eq!(
             err.attempts[0].command,
-            format!("fetch --no-tags origin {sha}")
+            format!("fetch --no-tags -- origin {sha}")
         );
         assert_ne!(
             err.attempts[0].outcome, "ok",
@@ -389,7 +446,7 @@ mod tests {
         );
         assert_eq!(
             err.attempts[1].command,
-            "fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main"
+            "fetch --no-tags -- origin +refs/heads/main:refs/remotes/origin/main"
         );
         assert_eq!(err.attempts[1].outcome, "ok");
         let msg = err.to_string();
@@ -399,7 +456,7 @@ mod tests {
         );
         assert!(msg.contains("could not be fetched from origin ("), "{msg}");
         assert!(
-            msg.contains(&format!("`git fetch --no-tags origin {sha}` -> ")),
+            msg.contains(&format!("`git fetch --no-tags -- origin {sha}` -> ")),
             "{msg}"
         );
     }
@@ -409,8 +466,67 @@ mod tests {
         let fx = fixture();
         let sha = push_new_commit(&fx.pusher, "main");
         assert_eq!(
-            ensure_parent_commit_serialized(&fx.checkout, &sha, "main").await,
+            ensure_parent_commit_serialized(&fx.checkout, &sha).await,
             Ok(ParentCommitSource::FetchedBySha)
+        );
+    }
+
+    /// An option-shaped parent never reaches git's argv. The fixture's origin
+    /// would accept the fetch, so a mutant that drops the validation runs
+    /// `git fetch --no-tags -- origin --upload-pack=…` and fails differently
+    /// (a `Missing` carrying two attempts), never `InvalidSha`.
+    #[test]
+    fn an_option_shaped_parent_is_refused_before_any_git_call() {
+        let fx = fixture();
+        let head_before = run(&fx.checkout, &["rev-parse", "origin/main"]);
+        for sha in [
+            "--upload-pack=touch pwned",
+            "0123456789abcdef0123456789abcdef0123456",
+            "0123456789abcdef0123456789abcdef0123456g",
+            "",
+        ] {
+            assert_eq!(
+                ensure_parent_commit(&fx.checkout, sha),
+                Err(ParentCommitError::InvalidSha {
+                    sha: sha.to_string()
+                }),
+                "{sha:?}"
+            );
+        }
+        assert!(!fx.checkout.join("pwned").exists());
+        assert_eq!(
+            run(&fx.checkout, &["rev-parse", "origin/main"]),
+            head_before
+        );
+        assert_eq!(
+            ParentCommitError::InvalidSha {
+                sha: "--upload-pack=x".to_string()
+            }
+            .to_string(),
+            "parent sha \"--upload-pack=x\" is not a 40- or 64-digit hex object id; no git command was run"
+        );
+    }
+
+    #[test]
+    fn object_ids_of_both_hash_lengths_and_cases_are_accepted() {
+        assert!(is_object_id("0123456789ABCDEF0123456789abcdef01234567"));
+        assert!(is_object_id(&"a".repeat(64)));
+        assert!(!is_object_id(&"a".repeat(41)));
+        assert!(!is_object_id(&"a".repeat(63)));
+    }
+
+    /// A blocking task that did not finish reads as UNKNOWN, never as a
+    /// missing commit.
+    #[test]
+    fn an_incomplete_check_says_the_outcome_is_unknown() {
+        let e = ParentCommitError::Incomplete {
+            sha: "abc".to_string(),
+            checkout: "/c".to_string(),
+            detail: "task panicked".to_string(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "the presence check for parent commit abc in /c did not complete (outcome unknown): task panicked"
         );
     }
 }
