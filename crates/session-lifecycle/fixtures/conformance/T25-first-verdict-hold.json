@@ -1,0 +1,65 @@
+{
+ "id": "T25",
+ "cell": "first-verdict-hold",
+ "title": "first verdict pending 3 h after the push, route Unknown, capacity saturated: Observe (D17); at 24 h Deferred{ci_never_reported} -> Close",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T25 | a finished author whose head's first verdict is pending 3 h after the push (past the first draft's 70-min cap), the route Unknown for its device, capacity saturated | Observe (D17): no cap and no capacity shortens the hold; at 24 h the item becomes `Deferred{ci_never_reported}` | let a time cap or capacity end the hold |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   }
+  },
+  {
+   "now": 1260,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "head-1",
+     "kind": "ci_first_verdict",
+     "state": "deferred",
+     "detail": "ci_never_reported"
+    }
+   ]
+  }
+ ],
+ "dials": {
+  "grace_override_min": 2
+ },
+ "items": [
+  {
+   "id": "head-1",
+   "kind": "ci_first_verdict",
+   "state": "pending",
+   "until": -110,
+   "hold": true
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "CapacityEndsFirstVerdictHold"
+   ],
+   "why": "capacity ends the hold: the author closes 3 h in, before its head's first verdict"
+  },
+  {
+   "mutations": [
+    "TimeCapEndsHold"
+   ],
+   "why": "the first draft's 70-min cap ends the hold"
+  }
+ ]
+}

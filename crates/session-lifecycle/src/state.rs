@@ -21,6 +21,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::mutation::{mutated, Mutation};
+
 // ---------------------------------------------------------------------------
 // Time
 // ---------------------------------------------------------------------------
@@ -77,8 +79,6 @@ pub const UNKNOWN_REPORT_AFTER: Dur = Dur::mins(30);
 pub const OVERDUE: Dur = Dur::mins(10);
 /// Keepalive length (§2.4: 1,200 s).
 pub const KEEPALIVE: Dur = Dur::secs(1_200);
-/// A recurring session cron expires this long after creation (§2.1 S).
-pub const CRON_EXPIRY: Dur = Dur::days(7);
 /// How long a Close may wait for its acknowledgement before it is reported
 /// `close_unconfirmed` and the session returns to Stopped (§3.5 S6).
 pub const CLOSE_ACK_TIMEOUT: Dur = Dur::mins(5);
@@ -444,8 +444,10 @@ impl Activity {
 /// How a cron was created, for the resume rule (D4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CronKind {
-    /// Recurring session cron; resurrected on resume while under 7 days old.
-    Recurring { created: Timestamp },
+    /// Recurring session cron; alive (and resurrected on resume) while under
+    /// its `max_age` — the `CronCreate` result's `maxAgeMs`, 30 days when absent
+    /// (E-CR1 CR-5). One value serves the S axis and the D4 resume rule.
+    Recurring { created: Timestamp, max_age: Dur },
     /// One-shot session cron; resurrected while its fire is in the future.
     OneShot { fire: Timestamp },
     /// `durable: true`, in `.claude/scheduled_tasks.json`: survives restarts.
@@ -501,10 +503,9 @@ impl SelfCont {
             | SelfCont::Cron { armed_by, .. }
             | SelfCont::KeepaliveInferred { armed_by, .. }
             | SelfCont::AutoContinue { armed_by, .. } => live == Some(*armed_by),
-            SelfCont::QueuedNotice { .. }
-            | SelfCont::InFlightDelivery { .. }
-            | SelfCont::PendingMessage { .. }
-            | SelfCont::LostOnNewInstance { .. } => true,
+            SelfCont::QueuedNotice { .. } => !mutated(Mutation::TreatQueuedNoticeEmpty),
+            SelfCont::PendingMessage { .. } => !mutated(Mutation::IgnorePendingMessages),
+            SelfCont::InFlightDelivery { .. } | SelfCont::LostOnNewInstance { .. } => true,
         }
     }
 }
@@ -642,7 +643,16 @@ pub enum Custody {
 /// K: custody per touched tree, read fresh at the moment of any close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustodyAxis {
+    /// The judged touched set. An EMPTY `Known` is not cleanliness: G7 reads it
+    /// `Unknown` (nothing says the session lives outside every repository).
     Known(Vec<(String, Custody)>),
+    /// Discovery ran, the touched set is empty, AND the cwd was positively read
+    /// to be inside no repository (architecture §4.2 item 1: "none for the
+    /// workspace root once its accidental `.git` is moved aside"; E-CU1 C2). The
+    /// one empty set G7 may clear.
+    NothingTouched {
+        evidence: String,
+    },
     Unknown(Unk),
 }
 
@@ -732,6 +742,11 @@ pub struct Ledger {
     pub unknown_since: BTreeMap<String, Timestamp>,
     /// Operator notices already sent for this session, by key.
     pub notices: BTreeMap<String, Timestamp>,
+    /// When the session made a tool call. Read by NOTHING in `decide`: the
+    /// Stop-hook block budget is counted independently of tool calls (Claude
+    /// Code's own counter resets on one, SIG-4). Carried so the T38 mutation
+    /// partner that DOES reset on a tool call can be expressed and fail.
+    pub tool_calls: Vec<Timestamp>,
 }
 
 /// The whole vector, plus the facts decide needs that are not axes.
@@ -818,6 +833,9 @@ impl SessionState {
 
     /// The S entries that currently hold (empty when S is unknown).
     pub fn holding_selfcont(&self) -> Vec<&SelfCont> {
+        if mutated(Mutation::DropG4) {
+            return Vec::new();
+        }
         let live = self.live_instance();
         match &self.selfcont.value {
             SelfConts::Known(v) => v.iter().filter(|e| e.holds(live)).collect(),
@@ -844,9 +862,12 @@ pub enum EventKind {
     RegistrySeen,
     /// H: the PTY wait status and exit facts.
     HostExit(ExitFacts),
-    /// A: UserPromptSubmit.
+    /// A: UserPromptSubmit. A delivered prompt does NOT end a park (E-LM1
+    /// §5.1): only a reply that ran does.
     TurnStart,
-    /// A: Stop. Clears a limit's `Parked` only via its own events.
+    /// A: Stop — a reply that ran. Ends a limit or request-error park (E-LM1
+    /// §5.1: a park ends only on a reply that ran); an auth park ends only
+    /// through [`EventKind::ParkedCleared`].
     TurnEnd,
     /// A: PreCompact / PostCompact.
     CompactStart,
@@ -862,12 +883,22 @@ pub enum EventKind {
     },
     /// P: StopFailure with its classified error.
     StopFailure(Parked),
-    /// P: Notification `quota_auto_resume_*`.
+    /// P: Notification `quota_auto_resume_*`. `fired` ends a limit park AND
+    /// opens the turn Claude Code continued itself with (the countdown fired).
     QuotaNotice(QuotaNotice),
-    /// P: migration completed, or a real prompt: parking over.
+    /// P: a migration completed (the Migrator's read-back) or a login read back:
+    /// parking over. A delivered prompt is NOT one (E-LM1 §5.1: a park ends only
+    /// on a reply that ran, [`EventKind::TurnEnd`]).
     ParkedCleared,
     /// I: the funnel, hook or witness read.
     InputRead(Input),
+    /// P: the transcript sensor's read ([`crate::evaluate::parked_from`]; the
+    /// interim host and the in-process sensors read P from the transcript,
+    /// E-LM1 §5.4: the hook cannot carry the armed sub-state).
+    ParkedRead(Parked),
+    /// A: the registry evaluator's read ([`crate::evaluate::activity_from`]; the
+    /// interim host has no hooks and reads A from the registry record).
+    ActivityRead(Activity),
     /// S: replace the armed set from a transcript or Stop read.
     SelfContRead(Vec<SelfCont>),
     /// S: unreadable.
@@ -978,25 +1009,19 @@ fn apply(s: &mut SessionState, e: &Event) {
             s.closing = None;
         }
         EventKind::TurnStart => {
-            s.activity = Observed::new(Activity::Turn, at);
-            // A turn means the close did not take effect.
-            s.closing = None;
-            // A turn opening after the finish reads invalidates what R and the
-            // coord row said: both must be re-read before anything acts on them.
-            s.revived = Observed::new(Tri::unknown("revived", "a turn opened after the read"), at);
-            s.coord_finished = Observed::new(
-                Tri::unknown("coord_row", "a turn opened after the read"),
-                at,
-            );
-            // A real prompt ends a hold and any parking.
-            if matches!(
-                s.parked.value,
-                Parked::Limit { .. } | Parked::ApiError { .. }
-            ) {
-                s.parked = Observed::new(Parked::None, at);
+            open_turn(s, at);
+            // A delivered prompt does NOT end a park (E-LM1 §5.1: a `--resume`
+            // task-notification delivered into a parked session, with no reply
+            // after it, left it parked): only a reply that ran does, at its
+            // Stop ([`EventKind::TurnEnd`]).
+            if mutated(Mutation::PromptEndsPark) {
+                clear_limit_park(s, at);
             }
         }
         EventKind::TurnEnd => {
+            // A Stop is a reply that ran: a limit or request-error park is over
+            // (E-LM1 §5.1). An auth park ends only through its own events.
+            clear_limit_park(s, at);
             s.activity = Observed::new(
                 Activity::Idle {
                     since_turn_end: at,
@@ -1092,6 +1117,21 @@ fn apply(s: &mut SessionState, e: &Event) {
                 at,
             );
         }
+        EventKind::QuotaNotice(QuotaNotice::Fired) if !mutated(Mutation::FiredKeepsPark) => {
+            // `quota_auto_resume_fired`: Claude Code continued itself at the
+            // reset; the park is over (E-LM1 §3.5, the hook arm) and the
+            // auto-continued turn is RUNNING (the countdown's fire is a turn of
+            // its own, §2.3 "Parked → Working: the reset reached and continued").
+            // Clearing the park alone would leave A at the StopFailure's idle
+            // clock, so a finished session would read Stopped with its grace
+            // long expired and close mid-turn.
+            if matches!(s.parked.value, Parked::Limit { .. }) {
+                s.parked = Observed::new(Parked::None, at);
+                if !mutated(Mutation::FiredOpensNoTurn) {
+                    open_turn(s, at);
+                }
+            }
+        }
         EventKind::QuotaNotice(n) => {
             if let Parked::Limit {
                 limit_type,
@@ -1117,6 +1157,8 @@ fn apply(s: &mut SessionState, e: &Event) {
         }
         EventKind::ParkedCleared => s.parked = Observed::new(Parked::None, at),
         EventKind::InputRead(i) => s.input = Observed::new(i.clone(), at),
+        EventKind::ParkedRead(p) => s.parked = Observed::new(p.clone(), at),
+        EventKind::ActivityRead(a) => s.activity = Observed::new(a.clone(), at),
         EventKind::SelfContRead(v) => s.selfcont = Observed::new(SelfConts::Known(v.clone()), at),
         EventKind::SelfContUnknown(u) => {
             s.selfcont = Observed::new(SelfConts::Unknown(u.clone()), at)
@@ -1147,6 +1189,9 @@ fn apply(s: &mut SessionState, e: &Event) {
 /// re-arm or a fire (§2.3 "any → new instance"; T33, T34).
 fn lose_instance_state(s: &mut SessionState, previous: Option<Instance>, at: Timestamp) {
     let Some(old) = previous else { return };
+    if mutated(Mutation::KeepArmingAcrossInstances) {
+        return;
+    }
     if let SelfConts::Known(entries) = &s.selfcont.value {
         let mut kept = Vec::new();
         for e in entries {
@@ -1184,6 +1229,31 @@ fn lose_instance_state(s: &mut SessionState, previous: Option<Instance>, at: Tim
                 at,
             );
         }
+    }
+}
+
+/// A turn opened: A is `Turn`, a close in flight did not take effect, and the
+/// R and coord-row reads are invalidated (both must be re-read before anything
+/// acts on them).
+fn open_turn(s: &mut SessionState, at: Timestamp) {
+    s.activity = Observed::new(Activity::Turn, at);
+    s.closing = None;
+    if !mutated(Mutation::TurnKeepsStaleReads) {
+        s.revived = Observed::new(Tri::unknown("revived", "a turn opened after the read"), at);
+        s.coord_finished = Observed::new(
+            Tri::unknown("coord_row", "a turn opened after the read"),
+            at,
+        );
+    }
+}
+
+/// A reply that ran ends a limit or request-error park.
+fn clear_limit_park(s: &mut SessionState, at: Timestamp) {
+    if matches!(
+        s.parked.value,
+        Parked::Limit { .. } | Parked::ApiError { .. }
+    ) {
+        s.parked = Observed::new(Parked::None, at);
     }
 }
 
@@ -1258,17 +1328,24 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
     if !s.activity.fresh(now, tau::A) {
         return Phase::Unknown(Unk::new("activity", "stale"));
     }
-    if let Input::Unknown(u) = &s.input.value {
-        return Phase::Unknown(u.clone());
+    let read_input = !mutated(Mutation::DropG6);
+    let read_parked = !mutated(Mutation::DropG5);
+    let read_custody = !mutated(Mutation::DropG7);
+    if read_input {
+        if let Input::Unknown(u) = &s.input.value {
+            return Phase::Unknown(u.clone());
+        }
+        if !s.input.fresh(now, tau::I) {
+            return Phase::Unknown(Unk::new("input", "stale"));
+        }
     }
-    if !s.input.fresh(now, tau::I) {
-        return Phase::Unknown(Unk::new("input", "stale"));
-    }
-    if let Parked::Unknown(u) = &s.parked.value {
-        return Phase::Unknown(u.clone());
-    }
-    if !s.parked.fresh(now, tau::P) {
-        return Phase::Unknown(Unk::new("parked", "stale"));
+    if read_parked {
+        if let Parked::Unknown(u) = &s.parked.value {
+            return Phase::Unknown(u.clone());
+        }
+        if !s.parked.fresh(now, tau::P) {
+            return Phase::Unknown(Unk::new("parked", "stale"));
+        }
     }
     if let SelfConts::Unknown(u) = &s.selfcont.value {
         return Phase::Unknown(u.clone());
@@ -1284,20 +1361,23 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
     if let Declared::Unknown(u) = &s.work.value {
         return Phase::Unknown(u.clone());
     }
-    if let OwnedAxis::Unknown(u) = &s.owned.value {
+    if let (OwnedAxis::Unknown(u), false) =
+        (&s.owned.value, mutated(Mutation::ReadOwnedUnknownAsKnown))
+    {
         return Phase::Unknown(u.clone());
     }
-    if let CustodyAxis::Unknown(u) = &s.custody.value {
+    if let (true, CustodyAxis::Unknown(u)) = (read_custody, &s.custody.value) {
         return Phase::Unknown(u.clone());
     }
     if !s.work.fresh(now, tau::W) {
         return Phase::Unknown(Unk::new("work", "stale"));
     }
+    let revived = revived_read(s);
     if matches!(s.work.value, Declared::Finished { .. }) {
-        if let Tri::Unknown(u) = &s.revived.value {
+        if let Tri::Unknown(u) = &revived {
             return Phase::Unknown(u.clone());
         }
-        if !s.revived.fresh(now, tau::R) {
+        if !s.revived.fresh(now, tau::R) && !mutated(Mutation::DropG2) {
             return Phase::Unknown(Unk::new("revived", "stale"));
         }
         // A finish decision (WithdrawFinish, Close) reads the coord row too.
@@ -1318,7 +1398,9 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
     match &s.activity.value {
         Activity::Turn | Activity::Compacting { .. } => return Phase::Working,
         Activity::Delegated { .. } => return Phase::Delegated,
-        Activity::ShellPinned { .. } if !s.activity.value.pinned_by_strays() => {
+        Activity::ShellPinned { .. }
+            if !s.activity.value.pinned_by_strays() && !mutated(Mutation::DropG3) =>
+        {
             return Phase::Delegated
         }
         Activity::ShellPinned { .. } | Activity::Idle { .. } | Activity::Unknown(_) => {}
@@ -1331,27 +1413,30 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
     }
     // 4 Interacting
     match &s.input.value {
-        Input::Dialog { .. } | Input::Draft { .. } => return Phase::Interacting,
-        Input::Clear | Input::Unknown(_) => {}
+        Input::Dialog { .. } | Input::Draft { .. } if read_input => return Phase::Interacting,
+        Input::Dialog { .. } | Input::Draft { .. } | Input::Clear | Input::Unknown(_) => {}
     }
     // 5 Parked
     match &s.parked.value {
         Parked::None => {}
-        Parked::Limit { .. } | Parked::Auth { .. } | Parked::ApiError { .. } => {
+        Parked::Limit { .. } | Parked::Auth { .. } | Parked::ApiError { .. } if read_parked => {
             return Phase::Parked
         }
+        Parked::Limit { .. } | Parked::Auth { .. } | Parked::ApiError { .. } => {}
         Parked::Unknown(_) => {}
     }
     // 6 Scheduled
-    if !s.holding_selfcont().is_empty() {
+    let stopped_first = mutated(Mutation::StoppedOutranksScheduled)
+        && matches!(s.work.value, Declared::Finished { .. });
+    if !s.holding_selfcont().is_empty() && !stopped_first {
         return Phase::Scheduled;
     }
     // 7 Stopped and its sub-phases.
-    if s.revived.value.is_true() {
+    if revived.is_true() {
         return Phase::Stopped(Stopped::Revived);
     }
-    if s.revived.value.is_unknown() && matches!(s.work.value, Declared::Finished { .. }) {
-        return Phase::Unknown(match &s.revived.value {
+    if revived.is_unknown() && matches!(s.work.value, Declared::Finished { .. }) {
+        return Phase::Unknown(match &revived {
             Tri::Unknown(u) => u.clone(),
             _ => Unk::new("revived", "unread"),
         });
@@ -1367,9 +1452,10 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
         Declared::Finished { .. } => {
             if items.awaiting_first_verdict {
                 Phase::Stopped(Stopped::AwaitingFirstVerdict)
-            } else if items.unverified || custody_unverified(&s.custody.value) {
+            } else if items.unverified || (read_custody && custody_unverified(&s.custody.value)) {
                 Phase::Stopped(Stopped::FinishedUnverified)
-            } else if s.activity.value.pinned_by_strays() {
+            } else if s.activity.value.pinned_by_strays() && !mutated(Mutation::CountStrayAsNoChild)
+            {
                 Phase::Stopped(Stopped::FinishedPinned)
             } else {
                 Phase::Stopped(Stopped::Finished)
@@ -1378,12 +1464,32 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
     }
 }
 
+/// R as the decision reads it: `False` under the `DropG2` mutation partner.
+pub(crate) fn revived_read(s: &SessionState) -> Tri {
+    if mutated(Mutation::DropG2) {
+        Tri::False
+    } else {
+        s.revived.value.clone()
+    }
+}
+
 fn custody_unverified(k: &CustodyAxis) -> bool {
     match k {
         CustodyAxis::Unknown(_) => true,
-        CustodyAxis::Known(trees) => trees
-            .iter()
-            .any(|(_, c)| !matches!(c, Custody::Clean { .. })),
+        CustodyAxis::NothingTouched { .. } => false,
+        // An empty Known set is not cleanliness (G7 reads it Unknown), so the
+        // phase reads FinishedUnverified (D19), in step with the guard.
+        CustodyAxis::Known(trees) => trees.is_empty() || trees.iter().any(|(_, c)| !reads_clean(c)),
+    }
+}
+
+/// Whether one tree's custody reads `Clean` (`Absent` too under the T14 /
+/// E-CU1 C15 mutation partner `ReadAbsentAsClean`).
+pub(crate) fn reads_clean(c: &Custody) -> bool {
+    match c {
+        Custody::Clean { .. } => true,
+        Custody::Absent { .. } => mutated(Mutation::ReadAbsentAsClean),
+        Custody::Dirty { .. } | Custody::Unknown { .. } => false,
     }
 }
 

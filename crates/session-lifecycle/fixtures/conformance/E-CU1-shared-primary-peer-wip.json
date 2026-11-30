@@ -1,0 +1,53 @@
+{
+ "id": "E-CU1",
+ "cell": "shared-primary-peer-wip",
+ "title": "a touched primary holding a PEER's untracked WIP, no peer slots to attribute against: a hold, never a DirtyTree Continue",
+ "source": {
+  "kind": "synthetic",
+  "row": "architecture §4.2: a shared primary dirtied by anyone holds the session (the conservative arm; dirt in a shared checkout cannot be attributed)",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D19",
+    "action": "observe",
+    "axes": {
+     "custody": "uncommitted_in_shared_primary_unattributed"
+    }
+   }
+  }
+ ],
+ "readers": {
+  "custody": {
+   "trees": [
+    {
+     "path": "qontinui-coord",
+     "member": "touched_primary",
+     "slot": "missing",
+     "unpushed": 0,
+     "upstream": "remote:0",
+     "patch": "not_all",
+     "primary": true,
+     "untracked": [
+      "peer-notes.md"
+     ]
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ChargeSharedPrimaryDirtToSession"
+   ],
+   "why": "the peer's WIP charged to this session: a Continue asks it to commit another session's work"
+  }
+ ]
+}

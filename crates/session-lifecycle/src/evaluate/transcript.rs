@@ -6,10 +6,18 @@
 //! transcript (no prompt or reply text): a time, a scope, and a typed kind. The
 //! runner's reader produces them; this module never sees a transcript line.
 
+use crate::mutation::{mutated, Mutation};
 use crate::state::{
     AccountId, ApiErrorKind, AuthError, AutoContinue, CronKind, Declared, Dur, FinishKind,
-    Instance, Parked, SelfCont, SelfConts, Timestamp, Tri, Unk, CRON_EXPIRY, KEEPALIVE,
+    Instance, Parked, SelfCont, SelfConts, Timestamp, Tri, Unk, KEEPALIVE, OVERDUE,
 };
+
+/// A session cron's maximum age when its `CronCreate` result carries no
+/// `maxAgeMs`: 30 days, the value every create on Claude Code 2.1.332 returned
+/// (E-CR1 CR-5). Read from the result when present, never hard-coded below it:
+/// a shorter default would read a live cron expired and could close a session
+/// that will wake.
+pub const CRON_MAX_AGE_DEFAULT: Dur = Dur::days(30);
 
 /// Whose transcript a record is from. Only MAIN records declare a finish or
 /// open a turn; schedules armed in a subagent transcript still count (S).
@@ -68,6 +76,9 @@ pub enum ToolUse {
         interval: Option<Dur>,
         recurring: bool,
         durable: bool,
+        /// The result's `maxAgeMs` (E-CR1 CR-5); `None` reads
+        /// [`CRON_MAX_AGE_DEFAULT`].
+        max_age: Option<Dur>,
     },
     CronDelete {
         id: String,
@@ -87,8 +98,16 @@ pub enum RecordKind {
         no_turn: bool,
     },
     ToolUse(ToolUse),
-    /// `turn_end`: the end of a turn. `loop_turn`: `taskKind:"loop"` or a
-    /// `wakeupSource`; `keepalive_fired`: the turn was itself a keepalive's fire.
+    /// An assistant record that ran (not an API error): the only thing that ends
+    /// a park (E-LM1 §5.1 — a delivered prompt, a `--resume` task-notification
+    /// included, does not).
+    Reply,
+    /// `turn_end`: the end of a turn. `loop_turn`: a `/loop` tick — the typed
+    /// `/loop` command, or a tick a loop cron fired (`wakeupSource:
+    /// "loop_wakeup"`); a plain cron's fire (`wakeupSource: "schedule_wakeup"`)
+    /// is NOT one (E-CR1 CR-4). Whether the tick was FIRED is read from the
+    /// turn's opening record (CR-1). `keepalive_fired`: the turn was itself a
+    /// keepalive's fire (also inferred from the fire it follows).
     TurnEnd {
         loop_turn: bool,
         keepalive_fired: bool,
@@ -138,15 +157,28 @@ pub struct TranscriptRecord {
     pub kind: RecordKind,
 }
 
+/// A turn-opening record of the MAIN transcript, as R counts it.
 fn is_turn_open(r: &TranscriptRecord) -> bool {
-    matches!(
-        &r.kind,
+    if r.scope != Scope::Main {
+        return false;
+    }
+    match &r.kind {
         RecordKind::TurnOpen {
+            origin,
             compact_summary: false,
-            no_turn: false,
-            ..
+            no_turn,
+        } => {
+            // The lifecycle's own `/exit` record starts no model turn (T42).
+            if *no_turn && !mutated(Mutation::CountExitRecordAsTurn) {
+                return false;
+            }
+            // `isMeta` is NOT the exclusion (§2.1 R): peer, own-child and
+            // cron-fired turns are `isMeta: true` and all count (T31, T32).
+            !(mutated(Mutation::ExcludeIsMetaFromR)
+                && matches!(origin, TurnOrigin::Peer | TurnOrigin::Scheduled))
         }
-    ) && r.scope == Scope::Main
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +262,17 @@ pub fn declared_work(records: &[TranscriptRecord], ev: &FinishEvidence) -> Decla
         CoordWork::Undeclared => return Declared::Undeclared,
         CoordWork::Finished { since } => *since,
     };
+    // The T28-T30 and T44 partners: read W from coord's row alone, or every
+    // relayed finish as a declaration.
+    if mutated(Mutation::ReadWFromCoordRowAlone)
+        || (mutated(Mutation::ReadEveryRelayedFinishAsDeclaration) && ev.relay.is_some())
+    {
+        return Declared::Finished {
+            at: since,
+            kind: FinishKind::Done,
+            items: vec![],
+        };
+    }
     let unverified = || {
         Declared::Unknown(Unk::new(
             "declaration",
@@ -319,16 +362,28 @@ pub struct InstanceBounds {
 }
 
 /// S from the transcript rules: `ScheduleWakeup` / `CronCreate` / `CronDelete`
-/// tool uses (main AND subagent transcripts), fires, the 7-day cron expiry, the
+/// tool uses (main AND subagent transcripts), fires, the cron's max_age expiry, the
 /// keepalive rule, the auto-continue notice, unbalanced queue enqueues newer
 /// than the process start, CC's resurrect / re-arm records, and C2's arrivals.
 /// `readable: false` is `Unknown` (gating: no close).
+///
+/// **The keepalive rule (E-CR1 CR-1, CR-2, CR-6).** A keepalive is inferred
+/// only for a `/loop` tick a loop cron FIRED (its opening record's origin is
+/// `Scheduled`; a typed `/loop` tick arms nothing) that ended with no
+/// `ScheduleWakeup`, was not itself a keepalive's fire (the budget is 1), and
+/// only when `keepalive_flag` is `True` (`CLAUDE_CODE_LOOP_KEEPALIVE` set, else
+/// the account flag `tengu_kairos_loop_keepalive`; ABSENT is `False`) or the tick
+/// ended on an API error. Its time is turn end + 1,200 s ROUNDED UP to the whole
+/// minute (it is a one-shot `M H * * *` cron). A cron turn does not reset it.
+/// With the flag `Unknown` such a tick makes S `Unknown` until its would-be fire
+/// is `OVERDUE` past (no default either way).
 pub fn selfconts_from(
     records: &[TranscriptRecord],
     readable: bool,
     live: InstanceBounds,
     arrivals: &Arrivals,
     stop_crons: Option<&[SelfCont]>,
+    keepalive_flag: &Tri,
     now: Timestamp,
 ) -> SelfConts {
     if !readable {
@@ -347,29 +402,41 @@ pub fn selfconts_from(
         recurring: bool,
         durable: bool,
         created: Timestamp,
+        max_age: Dur,
     }
     let mut crons: Vec<Cron> = Vec::new();
     let mut auto: Option<(Timestamp, Timestamp)> = None;
     let mut queued: Vec<(String, Timestamp)> = Vec::new();
     let mut scheduled_in_turn = false;
+    // The open turn was started by a scheduled fire (CR-1), ended on an API
+    // error (CR-1 (c)), or is a keepalive's own fire (the budget).
+    let mut turn_fired = false;
+    let mut turn_api_error = false;
+    let mut keepalive_tick = false;
+    // A keepalive candidate whose arming the unreadable flag leaves UNKNOWN.
+    let mut keepalive_unknown: Option<(Timestamp, Unk)> = None;
     let mut lost: Vec<Timestamp> = Vec::new();
 
     for r in recs {
         match &r.kind {
             RecordKind::TurnOpen {
+                origin,
                 compact_summary: false,
                 no_turn: false,
-                ..
             } => {
                 if r.scope == Scope::Main {
                     scheduled_in_turn = false;
+                    turn_fired = *origin == TurnOrigin::Scheduled;
+                    turn_api_error = false;
                 }
             }
-            RecordKind::TurnOpen { .. } => {}
+            RecordKind::TurnOpen { .. } | RecordKind::Reply => {}
             RecordKind::ToolUse(ToolUse::ScheduleWakeup { at, stop }) => {
                 if *stop {
-                    wakeup = None;
-                    keepalive = None;
+                    if !mutated(Mutation::NoWakeupStop) {
+                        wakeup = None;
+                        keepalive = None;
+                    }
                 } else {
                     wakeup = Some((*at, r.at));
                     scheduled_in_turn = true;
@@ -381,6 +448,7 @@ pub fn selfconts_from(
                 interval,
                 recurring,
                 durable,
+                max_age,
             }) => {
                 crons.retain(|c| &c.id != id);
                 crons.push(Cron {
@@ -390,28 +458,58 @@ pub fn selfconts_from(
                     recurring: *recurring,
                     durable: *durable,
                     created: r.at,
+                    max_age: max_age.unwrap_or(CRON_MAX_AGE_DEFAULT),
                 });
             }
-            RecordKind::ToolUse(ToolUse::CronDelete { id }) => crons.retain(|c| &c.id != id),
+            RecordKind::ToolUse(ToolUse::CronDelete { id }) => {
+                if !mutated(Mutation::NoCronDelete) {
+                    crons.retain(|c| &c.id != id);
+                }
+            }
             RecordKind::ToolUse(ToolUse::Declare { .. }) => {}
             RecordKind::TurnEnd {
                 loop_turn,
                 keepalive_fired,
             } => {
-                // The keepalive rule (§2.4): a loop turn that ended with no
-                // ScheduleWakeup infers a keepalive at turn_end + 1,200 s. CC's
-                // keepalive budget is 1, so a keepalive-FIRED tick that ends
-                // without one arms nothing (the loop has ended).
-                if *loop_turn && !scheduled_in_turn && !*keepalive_fired {
-                    keepalive = Some((r.at.plus(KEEPALIVE), r.at));
+                // The keepalive rule, as E-CR1 measured it (see the doc above).
+                let fired = turn_fired || mutated(Mutation::TypedTickArms);
+                let budget_spent =
+                    (*keepalive_fired || keepalive_tick) && !mutated(Mutation::NoKeepaliveBudget);
+                let candidate = *loop_turn
+                    && fired
+                    && !scheduled_in_turn
+                    && !budget_spent
+                    && !mutated(Mutation::DropKeepaliveRule);
+                if candidate {
+                    let at = keepalive_time(r.at);
+                    let gate = if turn_api_error || mutated(Mutation::NoKeepaliveFlagGate) {
+                        Tri::True
+                    } else {
+                        keepalive_flag.clone()
+                    };
+                    match gate {
+                        Tri::True => keepalive = Some((at, r.at)),
+                        Tri::False => {}
+                        Tri::Unknown(u) => keepalive_unknown = Some((at, u)),
+                    }
+                }
+                if r.scope == Scope::Main {
+                    keepalive_tick = false;
                 }
             }
             RecordKind::WakeupFired => {
-                wakeup = None;
-                keepalive = None;
+                keepalive_tick = wakeup.is_none() && keepalive.is_some();
+                if !mutated(Mutation::NoFireConsume) {
+                    wakeup = None;
+                    keepalive = None;
+                }
+                keepalive_unknown = None;
             }
             RecordKind::CronFired { id } => {
-                keepalive = None;
+                // A cron turn does not reset the keepalive (CR-6).
+                if mutated(Mutation::CronFireClearsKeepalive) {
+                    keepalive = None;
+                }
                 if let Some(c) = crons.iter_mut().find(|c| &c.id == id) {
                     if c.recurring {
                         if let Some(iv) = c.interval {
@@ -432,7 +530,23 @@ pub fn selfconts_from(
             }
             RecordKind::AutoContinueNotice { resets_at } => auto = Some((*resets_at, r.at)),
             RecordKind::CronsResurrected | RecordKind::WakeupRearmed { .. } => {}
-            RecordKind::ApiError(_) | RecordKind::QuotaLimit { .. } => {}
+            RecordKind::ApiError(_) => {
+                if r.scope == Scope::Main {
+                    turn_api_error = true;
+                }
+            }
+            RecordKind::QuotaLimit { .. } => {}
+        }
+    }
+    if let Some((at, u)) = keepalive_unknown {
+        if now <= at.plus(OVERDUE) {
+            return SelfConts::Unknown(Unk::new(
+                "keepalive_flag",
+                format!(
+                    "a declining loop tick's keepalive arming is UNKNOWN: {}",
+                    u.reason
+                ),
+            ));
         }
     }
 
@@ -468,7 +582,7 @@ pub fn selfconts_from(
         }
     }
     for c in &crons {
-        let expired = c.recurring && !c.durable && now > c.created.plus(CRON_EXPIRY);
+        let expired = c.recurring && !c.durable && now > c.created.plus(c.max_age);
         if expired {
             continue;
         }
@@ -477,7 +591,7 @@ pub fn selfconts_from(
             continue;
         }
         // A cron armed before this instance survives only if CC resurrected it
-        // (recurring under 7 days old, a one-shot with a future fire) or it is
+        // (recurring within its max_age, a one-shot with a future fire) or it is
         // durable.
         let survives = c.created >= live.started_at
             || c.durable
@@ -488,7 +602,10 @@ pub fn selfconts_from(
         let kind = if c.durable {
             CronKind::Durable
         } else if c.recurring {
-            CronKind::Recurring { created: c.created }
+            CronKind::Recurring {
+                created: c.created,
+                max_age: c.max_age,
+            }
         } else {
             CronKind::OneShot { fire: c.next }
         };
@@ -537,9 +654,37 @@ pub fn selfconts_from(
     SelfConts::Known(out)
 }
 
+/// A keepalive's time: turn end + 1,200 s, rounded UP to the whole minute
+/// (E-CR1 CR-2: decline 00:12:01.378 → fire 00:33:00.5).
+fn keepalive_time(turn_end: Timestamp) -> Timestamp {
+    let t = turn_end.plus(KEEPALIVE);
+    if mutated(Mutation::NoKeepaliveRound) {
+        return t;
+    }
+    const MIN: u64 = 60_000;
+    Timestamp(t.0.div_ceil(MIN) * MIN)
+}
+
 // ---------------------------------------------------------------------------
 // P
 // ---------------------------------------------------------------------------
+
+/// The records of every account copy of ONE session, merged by time: P (and
+/// every transcript axis) is keyed on the session id across account copies,
+/// never on one transcript file (E-LM1 §5.2: `9bb2e358`'s countdown armed in its
+/// `.claude-gmail` copy and the session migrated to `.claude-lukas` seconds
+/// later, where the interrupted turn continued — read alone, the gmail copy
+/// still says `Limit{armed}`).
+pub fn merge_copies(copies: &[Vec<TranscriptRecord>]) -> Vec<TranscriptRecord> {
+    let take = if mutated(Mutation::KeyPOnTranscriptFile) {
+        copies.len().min(1)
+    } else {
+        copies.len()
+    };
+    let mut out: Vec<TranscriptRecord> = copies[..take].iter().flatten().cloned().collect();
+    out.sort_by_key(|r| r.at);
+    out
+}
 
 /// How long past `resets_at` an unfired countdown reads `withdrawn` (§2.1 P).
 pub const RESET_GRACE: Dur = Dur::mins(10);
@@ -548,6 +693,12 @@ pub const RESET_GRACE: Dur = Dur::mins(10);
 /// `armed` holds only while the instance that armed the countdown lives (it is
 /// in memory: a restart, resume or migration drops it), and a reset passed by
 /// more than 10 min with no fire reads `withdrawn`.
+///
+/// E-LM1's two rules (§5.1, §5.3): a park ends only on a REPLY that ran
+/// ([`RecordKind::Reply`]), never on a delivered prompt (a `--resume`
+/// task-notification included); and a countdown notice with no main-chain limit
+/// error is a park of its own (`d10ca6fb`, finding `adae09b3`'s class), read as
+/// `Limit{limit_type: "notice_only"}` with the notice's reset.
 pub fn parked_from(
     records: &[TranscriptRecord],
     readable: bool,
@@ -564,16 +715,24 @@ pub fn parked_from(
     let mut limit: Option<(Timestamp, String, AccountId)> = None;
     for r in recs {
         match &r.kind {
-            // A real turn (any origin) resumes: parking is over.
-            RecordKind::TurnOpen {
-                compact_summary: false,
-                no_turn: false,
-                ..
-            } if r.scope == Scope::Main => {
+            // A reply that ran resumes: parking is over. A delivered prompt does
+            // not (E-LM1 §5.1), except under the `prompt-ends-park` partner.
+            RecordKind::Reply if r.scope == Scope::Main => {
                 parked = Parked::None;
                 limit = None;
                 auto = None;
             }
+            RecordKind::TurnOpen {
+                compact_summary: false,
+                no_turn: false,
+                ..
+            } if r.scope == Scope::Main && mutated(Mutation::PromptEndsPark) => {
+                parked = Parked::None;
+                limit = None;
+                auto = None;
+            }
+            RecordKind::QuotaLimit { .. } if mutated(Mutation::NoLimitRule) => {}
+            RecordKind::ApiError(ApiClass::Auth(_)) if mutated(Mutation::NoAuthRule) => {}
             RecordKind::QuotaLimit {
                 resets_at,
                 limit_type,
@@ -603,6 +762,27 @@ pub fn parked_from(
             _ => {}
         }
     }
+    let armed_now = |armed_at: Timestamp, resets_at: Timestamp| -> bool {
+        (armed_at >= live.started_at || mutated(Mutation::NoInstanceRule))
+            && (now <= resets_at.plus(RESET_GRACE) || mutated(Mutation::NoResetRule))
+    };
+    // A countdown notice with no limit error on the main chain is a park.
+    if let (Parked::None, Some((resets_at, armed_at))) = (&parked, auto) {
+        if !mutated(Mutation::NoNoticeOnlyRule) {
+            return Parked::Limit {
+                limit_type: "notice_only".to_string(),
+                resets_at,
+                account: String::new(),
+                auto_continue: if armed_now(armed_at, resets_at) {
+                    AutoContinue::Armed {
+                        armed_by: live.instance,
+                    }
+                } else {
+                    AutoContinue::Withdrawn
+                },
+            };
+        }
+    }
     if let (
         Parked::Limit {
             limit_type,
@@ -614,9 +794,7 @@ pub fn parked_from(
     ) = (&parked, &limit)
     {
         let armed = match auto {
-            Some((_, armed_at)) => {
-                armed_at >= live.started_at && now <= resets_at.plus(RESET_GRACE)
-            }
+            Some((_, armed_at)) => armed_now(armed_at, *resets_at),
             None => false,
         };
         return Parked::Limit {
