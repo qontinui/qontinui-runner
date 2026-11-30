@@ -2,12 +2,44 @@
 
 Implement a single phase from an approved plan, then automatically trigger review and next-steps.
 
-**This skill is invoked by `/implement-plan` for each phase. It can also be used standalone.**
+**`/implement-plan` runs each phase's work through a phase agent that follows this skill. It can also be used standalone — by hand, or as a gate continuation.**
 
 ## Arguments
 - `$ARGUMENTS` - Description of the phase to implement
 
 ## Instructions
+
+### Part 0.0: Repo intake preflight — is a target repo backlogged?
+
+A phase is new implementation work on its plan's repos, and coord does not cap
+the paths that most often launch this skill alone: a gate continuation is
+uncapped by design (`DispatchSource::GateContinuation`), and a hand run carries
+no dispatch at all. So this skill takes the same intake read `/implement-plan`
+does, before it publishes or writes anything (plan
+`2026-11-28-a-repo-intake-hold-has-no-resumer-and-two-launchers-skip-the-cap`
+Phase 3).
+
+- **Skip it** when this run is one of `/implement-plan`'s phase agents — its
+  Step 0.47 already read every repo, and a hold read now would stop a phase of a
+  plan that already holds its reserve. You know you are when your prompt carries
+  `/implement-plan` Step 1's line `/implement-plan launched you; its Step 0.47
+  already read the repo intake (…)`. Skip it too when there is no parent plan or its header has no
+  `**Repo(s):**` line. Either way record `repo_intake: not read (<which>)` in the
+  Part 3 report.
+- **Otherwise run `/implement-plan` Step 0.47 as written** — the exemption arm,
+  the per-repo `sweep-token-budget.py decide --repo <r>` read (the same command
+  line, flags included: `--work-type` is sent to coord in its session work-type
+  vocabulary, so do not invent a new value), the MCP fallback
+  and the verdict table — against the parent plan, with two differences. "Stop
+  before Step 0.48" means stop before Part 0: publish nothing, edit nothing. And
+  in its hold-gate block, `phase_name` is `"repo_intake hold — Phase <N>"`
+  everywhere (the reuse query too), and the continuation re-runs THIS command:
+  `{"action":"run_skill","skill":"implement-phase","args":["<this run's arguments, verbatim>"],"hint":"<brief>"}`.
+- **Report** exactly as Step 0.47 does: `SKIPPED: repo_backlog <repo> <days>d
+  (gated <gate_id>)` or `SKIPPED: repo_intake_unknown <repo> <reason> (gated
+  <gate_id>)`, and end the run there — Parts 1-3 do not run. A plan declaring
+  `**Intake-exempt:**` proceeds and carries `repo_intake: <verdict> — exempt
+  (<class>: <reason>)` into the Part 3 report.
 
 ### Part 0: Publish activity to `coord.device_status`
 
@@ -20,9 +52,19 @@ phase row — this UPSERT refreshes it with the more specific
 `implement-phase:` shape; when invoked standalone, this is the only
 publication.
 
-The UPSERT is keyed on `device_id`, so each call overwrites the prior
-row. Skip-and-warn if `device_id` cannot be resolved — status
-publication is observability, not gating.
+The UPSERT is keyed on `(device_id, tenant_id)`, so there is one row per
+machine and tenant (coord falls back to `device_id` alone only against a
+database without that composite key). The
+row's typed columns are `current_task`, `current_repo`, `current_branch`
+and `free_text`; this skill never writes `free_text`, so it never needs
+to clear it. Once coord keeps omitted fields (plan
+`2026-11-27-coord-status-upsert-blanks-omitted-typed-columns` Phase 4),
+a post is a per-field write, not an overwrite: a typed field it omits is
+left as stored, and only an explicit JSON `null` clears it. Until then an
+omitted field is cleared. So every post below sends the three it writes,
+as a value or as `null`, which is correct either way. Skip-and-warn if
+`device_id` cannot be resolved — status publication is observability,
+not gating.
 
 **Resolution chain:**
 
@@ -41,12 +83,18 @@ publication is observability, not gating.
    `--git-common-dir` resolves to the main checkout's `.git` from a worktree and
    from the canonical checkout alike, and `--path-format=absolute` (git >= 2.31)
    keeps it from returning a relative `.git`. **If it prints nothing or `.`** —
-   not a git tree — omit `current_repo` rather than sending what the expression
+   not a git tree — send `"current_repo": null` rather than what the expression
    then evaluates to (the parent directory's name, a wrong-but-plausible repo).
-   (Inside a git submodule it yields `modules`; no submodules exist here.)
-3. **`current_branch`.** `git symbolic-ref --short HEAD`.
+   Never omit the field: once coord keeps omitted fields, an omitted one keeps
+   the PREVIOUS task's repo beside this one. (Inside a git submodule it yields
+   `modules`; no submodules exist here.)
+3. **`current_branch`.** `git symbolic-ref --short HEAD`. If it fails (a
+   detached HEAD, or not a git tree), send `"current_branch": null`, for the
+   same reason.
 4. **`tenant_id`.** Env `QONTINUI_TENANT_ID` if set; otherwise omit
-   the field (coord column is nullable).
+   the field (coord then uses the device's sole binding, else its legacy
+   `coord.devices.tenant_id` pointer; a `tenant_id` the device is not
+   bound to is refused 422 `tenant_not_bound`).
 5. **Coord HTTP base.** Env `COORD_HTTP_URL` first, else
    `https://coord.qontinui.io`.
 
@@ -66,8 +114,8 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
   "current_task": "implement-phase: <plan-stem>: phase <n>",
   "current_repo": "<repo basename>",
   "current_branch": "<branch name>",
-  "details": {"phase": "<n>"},
-  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>"
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
+  "details": {"phase": "<n>"}
 }
 EOF
 )"
@@ -82,8 +130,46 @@ When `/implement-plan` is the parent, IT handles the clearing UPSERT
 on Step 6 (SHIPPED) — `implement-phase` does NOT clear on completion
 because the next phase will overwrite the row immediately, and a
 clearing-then-resetting UPSERT pair would flicker the dashboard tile.
-When invoked standalone, no clearing is needed — `prune_stale()` TTLs
-the row within an hour.
+
+**When invoked standalone** (no `/implement-plan` parent), this run
+clears its own row. After Part 2 completes, before the Part 3 report —
+and best-effort on any abort — fire the clearing UPSERT, with the same
+failure handling as above:
+
+```bash
+# envelope-ok: a best-effort clear; only curl's exit status is read (non-2xx warns), the body is not
+curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
+  -H "Content-Type: application/json" \
+  -d "$(cat <<EOF
+{
+  "device_id": "<device_id>",
+  "current_task": null,
+  "current_repo": null,
+  "current_branch": null,
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
+  "details": {"phase": null}
+}
+EOF
+)"
+```
+
+The three typed fields this skill writes go as `null`, not their
+values, and `"phase": null` rather than `{}`, because `details` is a
+per-key merge and `{}` removes nothing. `tenant_id` goes as the post
+above sent it: without it coord resolves the tenant itself, and on a
+device bound to more than one tenant that can be a different row. If the
+clear fails too, coord clears a typed column about an hour after its last
+write.
+
+**The trade-off this clear makes.** It is unconditional, so if another
+session of this tenant on this device posted after this run, the clear
+nulls that session's later task too (on a database without the composite
+key, any tenant's session on the device). Not clearing would instead leave
+this run's finished task on the row for up to about an hour (until coord
+keeps omitted fields, the next post to the row clears it sooner). A coord-side
+conditional clear (null a column only while it still holds this run's
+value) would remove the trade-off; until coord offers one, this run
+clears.
 
 ### Part 1: Implement
 
@@ -332,7 +418,7 @@ trigger is NOT a gate; skip those and just report the blocker.
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
   `migration_at_head`, `infra_drift_clear`, `file_exists`, `sql_count`,
   `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
-  `schema_object_exists`, `alert_open`; plus — **exception cases only,
+  `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt` e.g. `run /implement-phase <stem> "<phase>"`). **HTTP
   fallback** when MCP is unavailable — for a plan-anchored gate it is now TWO
@@ -581,7 +667,8 @@ clicks it.
 
 ### Part 3: Report
 
-After Part 2 completes, report:
+After Part 2 completes (and, when invoked standalone, after Part 0's
+clearing UPSERT), report:
 - What was implemented (files created/modified, line counts)
 - What the review found and fixed
 - What next-steps found and fixed
