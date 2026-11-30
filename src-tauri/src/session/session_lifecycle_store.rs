@@ -4809,7 +4809,12 @@ impl SessionLifecycleStore {
             .unwrap_or_default();
         let marker_teardown_complete = self.prior_teardown_complete.get().copied();
         let boot_ms = self.boot_ms.load(Ordering::Relaxed);
-        match self.map.lock() {
+        // Snapshot under the lock, probe and dedupe AFTER it is released: the
+        // transcript probe is filesystem I/O and must not run while `map` is
+        // held. Hosted here (not in `restore_candidates`) so every consumer of
+        // the one-row-per-terminal set (the restore read, the roster and the
+        // ledger) ranks by the same transcript evidence.
+        let admitted = match self.map.lock() {
             Ok(m) => {
                 let now_ms = Utc::now().timestamp_millis();
                 let held = |r: &TerminalSessionRecord| {
@@ -4830,13 +4835,51 @@ impl SessionLifecycleStore {
                     .filter(|r| held(r) || restore_admissible(r, &anchors, now_ms))
                     .cloned()
                     .partition(|r| r.finished_at.is_some());
-                (dedupe_open_by_terminal(unfinished), finished)
+                (unfinished, finished)
             }
             Err(e) => {
                 warn!(error = %e, "session_lifecycle_store: lock poisoned on admitted_records");
                 (Vec::new(), Vec::new())
             }
+        };
+        let (unfinished, finished) = admitted;
+        let transcripts = self.probe_contested_rows(&unfinished);
+        (dedupe_open_by_terminal(unfinished, &transcripts), finished)
+    }
+
+    /// Transcript probe answers (session id -> [`Self::probe_transcript_exists`])
+    /// for the rows that CONTEST a terminal: `open` rows sharing a non-empty
+    /// `terminal_id` with at least one other `open` row. A row alone on its
+    /// terminal has nothing to be ranked against and is not probed, so the
+    /// common case (no collision) costs no filesystem read at all.
+    ///
+    /// Takes cloned rows and never touches `map`: the caller snapshots under
+    /// the lock and calls this after releasing it. The result feeds
+    /// [`open_authority_key`] / [`dedupe_open_by_terminal`], which stay pure.
+    fn probe_contested_rows(
+        &self,
+        rows: &[TerminalSessionRecord],
+    ) -> HashMap<String, Option<bool>> {
+        let mut per_terminal: HashMap<&str, Vec<&TerminalSessionRecord>> = HashMap::new();
+        for r in rows {
+            if r.state == "open" && !r.terminal_id.trim().is_empty() {
+                per_terminal
+                    .entry(r.terminal_id.as_str())
+                    .or_default()
+                    .push(r);
+            }
         }
+        per_terminal
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .flatten()
+            .map(|r| {
+                (
+                    r.claude_session_id.clone(),
+                    self.probe_transcript_exists(&r.claude_session_id, r.working_dir.as_deref()),
+                )
+            })
+            .collect()
     }
 
     /// Move this store's boot line (see the `boot_ms` field) — tests model "a
@@ -4986,6 +5029,21 @@ impl SessionLifecycleStore {
     /// actually accumulates.
     pub fn repair_terminal_id_collisions(&self) -> usize {
         let now = Utc::now().timestamp_millis();
+        // Pass 1, under the lock: snapshot the open rows that could collide.
+        // The transcript probe (filesystem I/O) runs after the lock is released.
+        let open_rows: Vec<TerminalSessionRecord> = match self.map.lock() {
+            Ok(m) => m
+                .values()
+                .filter(|r| r.state == "open" && !r.terminal_id.trim().is_empty())
+                .cloned()
+                .collect(),
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on repair_terminal_id_collisions");
+                return 0;
+            }
+        };
+        let transcripts = self.probe_contested_rows(&open_rows);
+        drop(open_rows);
         let (closed_recs, closed) = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
@@ -5010,7 +5068,7 @@ impl SessionLifecycleStore {
                 if ids.len() < 2 {
                     continue; // no collision on this terminal
                 }
-                // Rank the colliding rows by restore authority — keep [0]
+                // Rank the colliding rows by restore authority: keep [0]
                 // (the row most likely to BE the live session), close the rest.
                 // A CONFIRMED row must always outrank an unconfirmed one: the
                 // record_open invariant is that an unconfirmed row never evicts
@@ -5020,23 +5078,22 @@ impl SessionLifecycleStore {
                 // real confirmed session, so we'd keep the phantom and close
                 // the real one). Same key, over the same contenders (open rows
                 // bound to a terminal), as the read-time dedupe in
-                // `restorable_records`. A row held for an account choice is in
-                // neither: the hold detached its terminal, so it never joins a
-                // group here and is never closed as a reuse loser.
+                // `restorable_records`, INCLUDING its transcript term: this
+                // repair closes the loser of the one-row-per-terminal rule, as
+                // it always has, and the term only changes which row loses
+                // (a probed-absent row never beats one that is not). A row held
+                // for an account choice is in neither: the hold detached its
+                // terminal, so it never joins a group here and is never closed
+                // as a reuse loser.
                 let mut ranked = ids;
-                ranked.sort_by(|a, b| {
-                    let ka = m.get(a.as_str()).map(open_authority_key).unwrap_or((
-                        false,
-                        i64::MIN,
-                        i64::MIN,
-                    ));
-                    let kb = m.get(b.as_str()).map(open_authority_key).unwrap_or((
-                        false,
-                        i64::MIN,
-                        i64::MIN,
-                    ));
-                    kb.cmp(&ka)
-                });
+                let key_of = |id: &String| {
+                    m.get(id.as_str())
+                        .map(|r| {
+                            open_authority_key(r, transcripts.get(id.as_str()).copied().flatten())
+                        })
+                        .unwrap_or((false, false, i64::MIN, i64::MIN))
+                };
+                ranked.sort_by(|a, b| key_of(b).cmp(&key_of(a)));
                 for id in ranked.into_iter().skip(1) {
                     if let Some(rec) = m.get_mut(id.as_str()) {
                         rec.state = "closed".to_string();
@@ -5563,8 +5620,8 @@ fn resolve_close_target(
             // HashMap's own iteration order must never decide which live
             // session dies.
             candidates.sort_by(|a, b| {
-                open_authority_key(a)
-                    .cmp(&open_authority_key(b))
+                open_authority_key(a, None)
+                    .cmp(&open_authority_key(b, None))
                     .then_with(|| a.claude_session_id.cmp(&b.claude_session_id))
             });
             match candidates.len() {
@@ -5616,12 +5673,37 @@ fn resolve_close_target(
 /// Restore-authority key for an `open` row on a contested terminal, greatest =
 /// most likely to be the LIVE session. A CONFIRMED row (a provider hook proved
 /// a real session ran) outranks any unconfirmed one regardless of timestamps;
-/// among equal confirmation, the newest `last_seen_at` then `opened_at` wins.
+/// among equal confirmation, a row whose transcript is NOT known-absent
+/// outranks one whose probe answered `Some(false)`; among equal transcript
+/// state, the newest `last_seen_at` then `opened_at` wins.
+///
+/// `transcript` is the row's PRECOMPUTED probe answer
+/// ([`SessionLifecycleStore::probe_contested_rows`]); this function is pure and
+/// never touches the filesystem, so it is safe inside a comparator and under the
+/// `map` lock. The term is `!= Some(false)`, not `== Some(true)`: UNKNOWN
+/// (`None` - no probe attached, no usable working dir) never demotes a row, so
+/// it ties with a present transcript and the existing order decides. Why the
+/// term exists at all: an in-tab `/resume` leaves the pane's startup row P
+/// (no conversation) and the resumed row X (the conversation) both confirmed,
+/// and `last_seen_at` is whichever the liveness poll touched last, which let P
+/// win the restore and open a blank tab (plan
+/// `2026-11-27-in-tab-resume-leaves-the-tab-record-on-its-startup-id`, Phase 2).
+/// Pass `None` where no probe has run (the close-redirect resolver): the term
+/// then ties and the key is the pre-Phase-2 order.
+///
 /// Shared by the read-time dedupe ([`dedupe_open_by_terminal`]) and the boot
 /// repair ([`SessionLifecycleStore::repair_terminal_id_collisions`]) so both
 /// agree on which colliding row to keep.
-fn open_authority_key(rec: &TerminalSessionRecord) -> (bool, i64, i64) {
-    (rec.confirmed_at.is_some(), rec.last_seen_at, rec.opened_at)
+fn open_authority_key(
+    rec: &TerminalSessionRecord,
+    transcript: Option<bool>,
+) -> (bool, bool, i64, i64) {
+    (
+        rec.confirmed_at.is_some(),
+        transcript != Some(false),
+        rec.last_seen_at,
+        rec.opened_at,
+    )
 }
 
 /// This process's boot instant for a freshly opened store: the shared
@@ -6307,7 +6389,24 @@ fn restore_admissible(r: &TerminalSessionRecord, anchors: &RestoreAnchors, now_m
 /// account choice is one of the latter: holding it detaches its terminal
 /// ([`SessionLifecycleStore::mark_awaiting_account`]), so it is kept in the set
 /// without contesting one.
-fn dedupe_open_by_terminal(records: Vec<TerminalSessionRecord>) -> Vec<TerminalSessionRecord> {
+///
+/// `transcripts` maps session id -> the row's precomputed transcript probe
+/// ([`SessionLifecycleStore::probe_contested_rows`]); a row absent from it reads
+/// UNKNOWN. This function stays pure: the probe is filesystem I/O and must run
+/// outside any lock, never in here.
+fn dedupe_open_by_terminal(
+    records: Vec<TerminalSessionRecord>,
+    transcripts: &HashMap<String, Option<bool>>,
+) -> Vec<TerminalSessionRecord> {
+    let key = |r: &TerminalSessionRecord| {
+        open_authority_key(
+            r,
+            transcripts
+                .get(r.claude_session_id.as_str())
+                .copied()
+                .flatten(),
+        )
+    };
     let contests =
         |r: &TerminalSessionRecord| r.state == "open" && !r.terminal_id.trim().is_empty();
     // Winner id per contested terminal_id.
@@ -6319,7 +6418,7 @@ fn dedupe_open_by_terminal(records: Vec<TerminalSessionRecord>) -> Vec<TerminalS
         winner
             .entry(r.terminal_id.as_str())
             .and_modify(|best| {
-                if open_authority_key(r) > open_authority_key(best) {
+                if key(r) > key(best) {
                     *best = r;
                 }
             })
@@ -14184,14 +14283,17 @@ mod tests {
             r.confirmed_at = confirmed;
             r
         };
-        let out = dedupe_open_by_terminal(vec![
-            mk("conf-old", "open", "A", 1_000, Some(1_000)),
-            mk("unconf-new", "open", "A", 2_000, None),
-            mk("b-newer", "open", "B", 3_000, None),
-            mk("b-older", "open", "B", 1_500, None),
-            mk("empty-term-1", "open", "", 4_000, None),
-            mk("empty-term-2", "open", "", 5_000, None),
-        ]);
+        let out = dedupe_open_by_terminal(
+            vec![
+                mk("conf-old", "open", "A", 1_000, Some(1_000)),
+                mk("unconf-new", "open", "A", 2_000, None),
+                mk("b-newer", "open", "B", 3_000, None),
+                mk("b-older", "open", "B", 1_500, None),
+                mk("empty-term-1", "open", "", 4_000, None),
+                mk("empty-term-2", "open", "", 5_000, None),
+            ],
+            &HashMap::new(),
+        );
         let mut kept: Vec<String> = out.into_iter().map(|r| r.claude_session_id).collect();
         kept.sort();
         assert_eq!(
@@ -14202,6 +14304,156 @@ mod tests {
                 "empty-term-1".to_string(), // empty terminal_id: uncorrelatable, both pass
                 "empty-term-2".to_string(),
             ]
+        );
+    }
+
+    // ---- Phase 2 of 2026-11-27-in-tab-resume-leaves-the-tab-record-on-its-
+    // ---- startup-id: restore ranks by what the row HOLDS.
+
+    /// A store over rows on ONE terminal (`term-1`), all confirmed, with the
+    /// REAL on-disk transcript probe attached to a temp config dir that holds a
+    /// `<id>.jsonl` for exactly the ids in `with_transcript`. Rows are
+    /// `(id, last_seen_at, working_dir)`; a `None` working dir makes that row's
+    /// probe UNKNOWN (the probe refuses to answer without a project path).
+    fn transcript_ranking_store(
+        rows: &[(&str, i64, Option<&str>)],
+        with_transcript: &[&str],
+    ) -> (tempfile::TempDir, SessionLifecycleStore) {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("claude-cfg");
+        let recs: Vec<TerminalSessionRecord> = rows
+            .iter()
+            .map(|(id, last_seen, wd)| {
+                let mut r = fixture_rec(id, "open", *last_seen, None, None);
+                r.terminal_id = "term-1".to_string();
+                r.confirmed_at = Some(*last_seen);
+                r.working_dir = wd.map(str::to_string);
+                r
+            })
+            .collect();
+        for id in with_transcript {
+            let path = crate::terminal::transcript::session_transcript_path(&cfg, "C:/repo", id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, r#"{"type":"user"}"#).unwrap();
+        }
+        let store_path = dir.path().join("terminal-sessions.json");
+        write_fixture(&store_path, recs);
+        let store = SessionLifecycleStore::open(&store_path).unwrap();
+        store.attach_transcript_probe(Arc::new(
+            crate::session::reconcile::DiskTranscriptIndex::with_config_dirs(vec![cfg]),
+        ));
+        (dir, store)
+    }
+
+    fn open_ids(store: &SessionLifecycleStore) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .open_records()
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// P = the pane's startup row (confirmed, NEWER `last_seen_at` because the
+    /// liveness poll touched it last, no transcript); X = the resumed row
+    /// (confirmed, older, holds the transcript). Restore returns X only. The
+    /// boot repair then closes P by the one-row-per-terminal rule it always
+    /// applied, so the keep/close decision follows the transcript.
+    ///
+    /// Mutation: drop the `transcript != Some(false)` term from
+    /// `open_authority_key` -> P (newer) wins both reads and this reddens.
+    #[test]
+    fn restore_returns_the_row_that_holds_the_transcript_over_a_newer_blank_sibling() {
+        let (_d, store) = transcript_ranking_store(
+            &[
+                ("rank-p", 1_700_000_005_000, Some("C:/repo")),
+                ("rank-x", 1_700_000_000_000, Some("C:/repo")),
+            ],
+            &["rank-x"],
+        );
+        assert_eq!(
+            restorable_ids(&store, None, false),
+            vec!["rank-x".to_string()]
+        );
+        // The read closes nothing.
+        assert_eq!(
+            open_ids(&store),
+            vec!["rank-p".to_string(), "rank-x".to_string()]
+        );
+
+        assert_eq!(store.repair_terminal_id_collisions(), 1);
+        assert_eq!(open_ids(&store), vec!["rank-x".to_string()]);
+        let p = store.get("rank-p").unwrap();
+        assert_eq!(p.close_reason.as_deref(), Some("superseded-terminal-reuse"));
+    }
+
+    /// No later id was observed: P alone restores exactly as before.
+    #[test]
+    fn a_lone_blank_startup_row_still_restores() {
+        let (_d, store) =
+            transcript_ranking_store(&[("alone-p", 1_700_000_005_000, Some("C:/repo"))], &[]);
+        assert_eq!(
+            restorable_ids(&store, None, false),
+            vec!["alone-p".to_string()]
+        );
+        assert_eq!(store.repair_terminal_id_collisions(), 0);
+        assert_eq!(open_ids(&store), vec!["alone-p".to_string()]);
+    }
+
+    /// UNKNOWN never demotes. P's probe cannot run (no working dir) and P is
+    /// newer, X holds a transcript: the existing order decides, so P is
+    /// returned, and the READ closes neither row (both stay open; the
+    /// one-row-per-terminal rule only picks which one this read returns).
+    ///
+    /// Mutation: treat UNKNOWN as absent (`transcript == Some(true)` in
+    /// `open_authority_key`) -> P is demoted and X is returned; this reddens.
+    #[test]
+    fn an_unknown_probe_never_demotes_a_row() {
+        let (_d, store) = transcript_ranking_store(
+            &[
+                ("unk-p", 1_700_000_005_000, None),
+                ("unk-x", 1_700_000_000_000, Some("C:/repo")),
+            ],
+            &["unk-x"],
+        );
+        assert_eq!(store.probe_transcript_exists("unk-p", None), None);
+        assert_eq!(
+            store.probe_transcript_exists("unk-x", Some("C:/repo")),
+            Some(true)
+        );
+        assert_eq!(
+            restorable_ids(&store, None, false),
+            vec!["unk-p".to_string()]
+        );
+        assert_eq!(
+            open_ids(&store),
+            vec!["unk-p".to_string(), "unk-x".to_string()]
+        );
+    }
+
+    /// X has no transcript either: both probes read absent, so the term ties and
+    /// the existing order (newest `last_seen_at`) decides; nothing is closed by
+    /// the read.
+    ///
+    /// Mutation: invert the term (`transcript == Some(false)`) -> still ties
+    /// here, so this test is not the one that catches it; the first test is.
+    #[test]
+    fn two_blank_rows_keep_the_existing_order() {
+        let (_d, store) = transcript_ranking_store(
+            &[
+                ("blank-p", 1_700_000_005_000, Some("C:/repo")),
+                ("blank-x", 1_700_000_000_000, Some("C:/repo")),
+            ],
+            &[],
+        );
+        assert_eq!(
+            restorable_ids(&store, None, false),
+            vec!["blank-p".to_string()]
+        );
+        assert_eq!(
+            open_ids(&store),
+            vec!["blank-p".to_string(), "blank-x".to_string()]
         );
     }
 

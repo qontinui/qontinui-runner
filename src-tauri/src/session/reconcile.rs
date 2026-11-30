@@ -740,6 +740,14 @@ impl DiskTranscriptIndex {
             config_dirs: crate::terminal::transcript::find_claude_config_dirs(),
         }
     }
+
+    /// An index over an explicit config-dir set, so a test can point the real
+    /// on-disk stat at a temp dir without touching the process-global
+    /// `CLAUDE_CONFIG_DIR`.
+    #[cfg(test)]
+    pub(crate) fn with_config_dirs(config_dirs: Vec<PathBuf>) -> Self {
+        Self { config_dirs }
+    }
 }
 
 impl TranscriptIndex for DiskTranscriptIndex {

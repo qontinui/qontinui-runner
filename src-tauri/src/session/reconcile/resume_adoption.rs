@@ -526,15 +526,22 @@ mod tests {
         assert_eq!(x.finish_reason.as_deref(), Some("done"));
     }
 
-    /// The adoption does NOT order restore on this build: `restorable_records`
-    /// keeps one open row per terminal by `(confirmed, last_seen_at, opened_at)`
-    /// and ignores the SessionStart stamp, which Phase 2 / #2732 add. So when
-    /// the pane's startup row was touched after the adopted row, restore still
-    /// picks the startup row although X ranks first on the terminal. Pinned so
-    /// Phase 2 changes it knowingly.
+    /// Restore ranks by what a row HOLDS (Phase 2): with the pane's startup row
+    /// touched after the adoption (so it has the newer `last_seen_at`), restore
+    /// still picks the startup row `resume-p` while neither row has a transcript
+    /// (the order is unchanged within equal transcript state), and picks the
+    /// adopted `resume-x` as soon as its transcript exists on disk. The probe is
+    /// the real on-disk stat over a temp config dir.
+    ///
+    /// Mutation: drop the transcript term from `open_authority_key` ->
+    /// the second assertion reddens (restore keeps picking `resume-p`).
     #[test]
-    fn restore_orders_by_last_seen_not_by_the_adoption_stamp_until_phase_2() {
-        let (_d, store) = store();
+    fn restore_prefers_the_adopted_row_that_holds_the_transcript() {
+        let (d, store) = store();
+        let cfg = d.path().join("claude-cfg");
+        store.attach_transcript_probe(std::sync::Arc::new(
+            crate::session::reconcile::DiskTranscriptIndex::with_config_dirs(vec![cfg.clone()]),
+        ));
         open_pane_row(&store, "resume-p", "term-1");
         let rows = ProviderRows::from_pairs([valid("term-1", "resume-x", ROOT_B)]);
         tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
@@ -546,17 +553,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         store.touch("resume-p");
 
-        let restored: Vec<String> = store
-            .restorable_records(None, true)
-            .into_iter()
-            .map(|r| r.claude_session_id)
-            .collect();
-        assert_eq!(restored, vec!["resume-p".to_string()]);
+        let restored = |store: &SessionLifecycleStore| -> Vec<String> {
+            store
+                .restorable_records(None, true)
+                .into_iter()
+                .map(|r| r.claude_session_id)
+                .collect()
+        };
         assert_eq!(
-            ranked(&store, "term-1"),
-            "resume-x",
-            "ranking is unaffected"
+            restored(&store),
+            vec!["resume-p".to_string()],
+            "neither row holds a transcript: the existing last_seen order decides"
         );
+
+        let t = crate::terminal::transcript::session_transcript_path(&cfg, "/repo", "resume-x");
+        std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+        std::fs::write(&t, r#"{"type":"user"}"#).unwrap();
+        assert_eq!(
+            restored(&store),
+            vec!["resume-x".to_string()],
+            "the row that holds the conversation wins despite the older last_seen_at"
+        );
+        assert_eq!(ranked(&store, "term-1"), "resume-x");
     }
 
     /// Own pane only: a valid row on term-2 is adopted onto term-2 (whose own
