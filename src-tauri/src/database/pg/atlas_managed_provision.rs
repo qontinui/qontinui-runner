@@ -617,7 +617,7 @@ mod tests {
             .any(|s| s.contains("CREATE TABLE atlas_managed.spec_proposals")));
         assert!(stmts
             .iter()
-            .any(|s| s.contains("CREATE UNIQUE INDEX spec_proposals_kind_target_uniq")));
+            .any(|s| s.contains("CREATE UNIQUE INDEX spec_proposals_app_kind_target_uniq")));
     }
 
     /// A child created while its parent is not in the target (its legacy copy
@@ -807,7 +807,7 @@ mod tests {
             let idx = count(
                 &client,
                 "SELECT count(*) FROM pg_catalog.pg_indexes \
-                 WHERE schemaname = $1 AND indexname = 'spec_proposals_kind_target_uniq'",
+                 WHERE schemaname = $1 AND indexname = 'spec_proposals_app_kind_target_uniq'",
                 &[&target],
             )
             .await;
@@ -909,7 +909,7 @@ mod tests {
                 &client,
                 "SELECT count(*) FROM pg_catalog.pg_indexes \
                  WHERE schemaname = 'atlas_managed' AND indexname IN ( \
-                   'spec_proposals_kind_target_uniq', 'spec_proposals_status_idx', \
+                   'spec_proposals_app_kind_target_uniq', 'spec_proposals_status_idx', \
                    'proposal_events_proposal_at_idx', 'proposal_events_type_at_idx', \
                    'idx_proposal_events_app_id', 'idx_proposal_events_app_id_at_ms')",
                 &[],

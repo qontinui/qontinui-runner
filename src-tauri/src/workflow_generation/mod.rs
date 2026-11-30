@@ -32,6 +32,8 @@ pub mod revision;
 pub mod schema_context;
 pub mod self_improve;
 pub mod similar_workflows;
+#[cfg(feature = "spec-authoring")]
+pub mod meta_workflow_run;
 pub mod spec_synthesis;
 pub mod specification;
 pub mod step_type_metadata;
