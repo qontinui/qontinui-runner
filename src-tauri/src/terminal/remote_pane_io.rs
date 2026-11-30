@@ -183,10 +183,15 @@ pub fn parse_grant_expiry(raw: Option<&Value>) -> Option<DateTime<Utc>> {
 }
 
 /// Shared between a pane and every writer it hands out: once the pane has
-/// finished, no frame but its detach may leave (plan
+/// finished, its frames are refused by a plain flag check in
+/// [`CloseGate::admit`] (plan
 /// `2026-10-03-a-live-remote-tab-dies-when-its-attach-grant-expires`, D2 — a
 /// closed tab kept sending keystrokes, flow and resizes under its dead grant,
-/// and the relay answered each one `attach_not_registered`).
+/// and the relay answered each one `attach_not_registered`). The flag alone
+/// does not order a frame against the detach: only
+/// [`RemotePaneIo::send_reattach`] is serialised with it (under the detach
+/// lock), so a frame admitted just before the gate shut may still be queued
+/// ahead of the detach.
 #[derive(Debug, Default)]
 struct CloseGate {
     closed: AtomicBool,
@@ -196,6 +201,10 @@ struct CloseGate {
 }
 
 impl CloseGate {
+    fn is_shut(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// `Err` (and the frame is NOT sent) once the pane has closed.
     fn admit(&self, frame_type: &str, grant_jti: &str, terminal_id: &str) -> Result<(), String> {
         if !self.closed.load(Ordering::Acquire) {
@@ -300,6 +309,10 @@ pub struct RemoteInteractivity {
 /// coord `unknown` reason, so a caller can report it verbatim.
 pub const TARGET_PREDATES_INPUT_ACK: &str = "target_predates_input_ack";
 
+/// The most input bytes a pane parks between a grant swap and the bind of the
+/// new grant. Past it the newest input is dropped and the pane says so.
+const PARKED_INPUT_CAP: usize = 64 * 1024;
+
 /// The mutable half of [`RemoteInteractivity`], shared between the pane and
 /// every writer it hands out.
 #[derive(Debug)]
@@ -309,6 +322,71 @@ struct InteractivityState {
     /// grant (one pane == one grant) whichever writer sends.
     next_seq: u64,
     snapshot: RemoteInteractivity,
+    /// `Some` from a grant swap until the new grant is bound: input typed in
+    /// that window would carry a jti the relay does not yet know
+    /// (`attach_not_registered`), so it waits here. Lives under this mutex so
+    /// the writer's read of "parked?" and its enqueue are one step — see
+    /// [`FrameWriter::write`].
+    parked: Option<ParkedInput>,
+}
+
+/// Input held back between a grant swap and the bind of the new grant.
+#[derive(Debug, Default)]
+struct ParkedInput {
+    /// One entry per `write`, so each leaves as one frame like a live write.
+    chunks: Vec<Vec<u8>>,
+    bytes: usize,
+    /// Bytes refused because the buffer was full (newest dropped first).
+    dropped: usize,
+}
+
+impl ParkedInput {
+    fn park(&mut self, buf: &[u8]) {
+        if self.bytes + buf.len() > PARKED_INPUT_CAP {
+            self.dropped += buf.len();
+        } else {
+            self.bytes += buf.len();
+            self.chunks.push(buf.to_vec());
+        }
+    }
+}
+
+/// The in-band notice for input that never reached the target.
+fn lost_input_notice(bytes: usize, why: &str) -> Vec<u8> {
+    format!(
+        "\r\n\x1b[1;33m[qontinui] {bytes} bytes of input typed while this tab's grant was \
+         being renewed {why}\x1b[0m\r\n"
+    )
+    .into_bytes()
+}
+
+/// Queue one `remote_terminal_input` frame under the caller's `interactivity`
+/// guard, so seq order on the wire is seq order here. A seq whose frame
+/// failed to queue is consumed anyway: seq need only be strictly increasing,
+/// and reusing one would let a late ack for it acknowledge a different
+/// keystroke.
+fn send_input_frame(
+    g: &mut InteractivityState,
+    sink: &Arc<dyn RemoteFrameSink>,
+    jti: &str,
+    terminal_id: &str,
+    buf: &[u8],
+) -> Result<(), String> {
+    let seq = g.next_seq;
+    g.next_seq = g.next_seq.saturating_add(1);
+    sink.send_frame(json!({
+        "type": "remote_terminal_input",
+        "grant_jti": jti,
+        "terminal_id": terminal_id,
+        "data": STANDARD.encode(buf),
+        "seq": seq,
+    }))?;
+    g.snapshot.last_input_sent = Some(InputSent {
+        seq,
+        at_ms: now_epoch_ms(),
+        bytes: buf.len() as u64,
+    });
+    Ok(())
 }
 
 /// A [`PaneIo`] over the backend relay for one remote terminal.
@@ -355,6 +433,13 @@ pub struct RemotePaneIo {
     seed_start: u64,
     /// See [`AttachedRing::history_start`].
     history_start: Option<u64>,
+    /// The newest relay generation a reconnect announced for this pane,
+    /// stored BEFORE that reconnect tries to claim the pane.
+    reconnect_seen_gen: AtomicU64,
+    /// [`Self::note_grant_refused_unrenewable`] has already written its notice.
+    refusal_noticed: AtomicBool,
+    /// The newest relay generation a claim holder presented this pane on.
+    reconnect_presented_gen: AtomicU64,
     /// Input seq + the read/write receipts. See [`RemoteInteractivity`].
     interactivity: Arc<Mutex<InteractivityState>>,
     /// Where this pane REPORTS what it measures (plan
@@ -418,8 +503,12 @@ impl RemotePaneIo {
             rows: AtomicU16::new(rows),
             seed_start,
             history_start,
+            reconnect_seen_gen: AtomicU64::new(0),
+            refusal_noticed: AtomicBool::new(false),
+            reconnect_presented_gen: AtomicU64::new(0),
             interactivity: Arc::new(Mutex::new(InteractivityState {
                 next_seq: 1,
+                parked: None,
                 snapshot: RemoteInteractivity {
                     attached_at_ms: now_epoch_ms(),
                     last_input_sent: None,
@@ -546,13 +635,97 @@ impl RemotePaneIo {
     /// delivered no new bytes left "relay connection lost" as the last line
     /// of a tab that was live again.
     pub fn note_reattached(&self) {
-        {
+        let notice = {
             let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
             g.snapshot.acks_since_attach = 0;
+            self.unpark_locked(&mut g)
+        };
+        if let Some(notice) = notice {
+            self.push_local(&notice);
         }
         if self.awaiting_reattach.swap(false, Ordering::AcqRel) {
             self.push_local(REATTACHED_MARKER);
         }
+    }
+
+    /// The new grant is bound: send what was parked under it, in order,
+    /// through the same lock and seq path as a live write — so a writer that
+    /// arrives mid-flush waits for the lock and lands AFTER the parked bytes.
+    /// Returns the notice for any input that could not be kept.
+    fn unpark_locked(&self, g: &mut InteractivityState) -> Option<Vec<u8>> {
+        let mut parked = g.parked.take()?;
+        let jti = self.grant_jti();
+        let mut lost = parked.dropped;
+        let mut why = "were dropped: the buffer was full";
+        let chunks = std::mem::take(&mut parked.chunks);
+        let mut failed = false;
+        for chunk in chunks {
+            if failed || self.close_gate.is_shut() {
+                lost += chunk.len();
+                why = "were lost: the tab could not send them";
+                continue;
+            }
+            if let Err(e) = send_input_frame(g, &self.sink, &jti, &self.terminal_id, &chunk) {
+                warn!(grant_jti = %jti, error = %e, "remote pane: parked input could not be sent");
+                lost += chunk.len();
+                why = "were lost: the tab could not send them";
+                failed = true;
+            }
+        }
+        (lost > 0).then(|| lost_input_notice(lost, why))
+    }
+
+    /// The pane is closing with input still parked: it will never be sent.
+    /// Says so in the pane, ahead of EOF.
+    fn discard_parked(&self) {
+        let lost = {
+            let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+            g.parked.take().map(|p| p.bytes + p.dropped)
+        };
+        if let Some(lost) = lost.filter(|n| *n > 0) {
+            self.push_local(&lost_input_notice(
+                lost,
+                "were discarded: the tab closed before the renewal completed",
+            ));
+        }
+    }
+
+    /// The relay refused this pane's expired grant and nothing can renew it:
+    /// say so in the pane, once — its input is not being accepted, and the
+    /// refusal repeats for every frame sent.
+    pub fn note_grant_refused_unrenewable(&self, code: &str) {
+        if !self.refusal_noticed.swap(true, Ordering::AcqRel) {
+            self.push_local(
+                format!(
+                    "\r\n\x1b[1;33m[qontinui] the relay refused this tab's grant ({code}) and it \
+                     cannot be renewed — input may not be reaching the target\x1b[0m\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+    }
+
+    /// Record that a relay reconnect numbered `generation` was announced for
+    /// this pane. Called BEFORE that reconnect tries to claim the pane, so a
+    /// claim holder that releases afterwards cannot miss it.
+    pub fn note_reconnect_seen(&self, generation: u64) {
+        self.reconnect_seen_gen
+            .fetch_max(generation, Ordering::AcqRel);
+    }
+
+    /// Record that a claim holder presented this pane on the connection
+    /// numbered `generation`.
+    pub fn note_presented(&self, generation: u64) {
+        self.reconnect_presented_gen
+            .fetch_max(generation, Ordering::AcqRel);
+    }
+
+    /// A reconnect was announced that no claim holder has presented on: the
+    /// holder that released the claim must present again. Sound for any
+    /// holder, whatever it read before or after the reconnect's bump.
+    pub fn reconnect_missed(&self) -> bool {
+        self.reconnect_seen_gen.load(Ordering::Acquire)
+            > self.reconnect_presented_gen.load(Ordering::Acquire)
     }
 
     /// Queue a zero-byte WRITE PROBE (`probe: true`) — plan
@@ -699,6 +872,12 @@ impl RemotePaneIo {
         grant: impl Into<String>,
         expires_at: Option<DateTime<Utc>>,
     ) -> String {
+        // Parked under the `interactivity` mutex BEFORE the jti changes, so a
+        // writer (which reads the jti under that same mutex) sees either the
+        // old jti unparked or the new jti parked, never the new jti live.
+        // Lock order is interactivity -> ident, as in `FrameWriter::write`.
+        let mut i = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+        i.parked.get_or_insert_with(ParkedInput::default);
         let mut g = self.ident.write().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut g.jti, jti.into());
         g.grant = grant.into();
@@ -801,6 +980,7 @@ impl RemotePaneIo {
     /// so a reader blocked in `read()` sees EOF. From here on the pane sends
     /// nothing but its detach.
     pub fn mark_exit(&self, code: i32) {
+        self.discard_parked();
         self.close_gate.closed.store(true, Ordering::Release);
         self.out.settle(Ok(code));
     }
@@ -983,6 +1163,14 @@ impl Write for FrameWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        // The interactivity lock comes FIRST, and the jti and the parked
+        // state are read under it: a writer that read the jti before a swap
+        // could otherwise enqueue after the swap and the old grant's detach
+        // and be lost. Lock order is interactivity -> ident; `reassert_flow`
+        // takes `flow_paused` then ident and never this lock, so there is no
+        // cycle. Held across the (non-blocking) queue attempt so seq order on
+        // the wire is seq order here, whichever writer sends.
+        let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
         let jti = self
             .ident
             .read()
@@ -994,28 +1182,12 @@ impl Write for FrameWriter {
         self.close_gate
             .admit("remote_terminal_input", &jti, &self.terminal_id)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-        // The lock is held across the (non-blocking) queue attempt so seq
-        // order on the wire is seq order here, whichever writer sends. A seq
-        // whose frame failed to queue is consumed anyway: seq need only be
-        // strictly increasing, and reusing one would let a late ack for it
-        // acknowledge a different keystroke.
-        let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = g.next_seq;
-        g.next_seq = g.next_seq.saturating_add(1);
-        self.sink
-            .send_frame(json!({
-                "type": "remote_terminal_input",
-                "grant_jti": jti,
-                "terminal_id": self.terminal_id,
-                "data": STANDARD.encode(buf),
-                "seq": seq,
-            }))
+        if let Some(parked) = g.parked.as_mut() {
+            parked.park(buf);
+            return Ok(buf.len());
+        }
+        send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf)
             .map_err(std::io::Error::other)?;
-        g.snapshot.last_input_sent = Some(InputSent {
-            seq,
-            at_ms: now_epoch_ms(),
-            bytes: buf.len() as u64,
-        });
         Ok(buf.len())
     }
 
@@ -1082,6 +1254,7 @@ impl PaneIo for RemotePaneIo {
     fn release(&self, _budget: Duration) -> Result<(), String> {
         // Closing the channel unblocks a reader parked in `recv()`; the
         // detach tells the target this viewer is gone.
+        self.discard_parked();
         self.close_output();
         self.send_detach_once()
     }
@@ -1958,5 +2131,122 @@ pub(crate) mod tests {
         assert_eq!(f["grant"], "grant.jwt");
         assert_eq!(f["cols"], 90);
         assert_eq!(f["rows"], 30);
+    }
+
+    fn input_frames(sink: &RecordingSink) -> Vec<Value> {
+        sink.frames()
+            .into_iter()
+            .filter(|f| f["type"] == "remote_terminal_input")
+            .collect()
+    }
+
+    /// A1: between `set_grant` and the bind, input is PARKED — nothing leaves
+    /// under the unbound jti — and the bind sends it under the new jti, in
+    /// order, with strictly increasing `seq`.
+    #[test]
+    fn input_between_a_grant_swap_and_the_bind_is_parked_then_flushed() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        let mut w = pane.writer().unwrap();
+        w.write_all(b"before").unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        assert_eq!(w.write(b"ab").unwrap(), 2, "the write is accepted");
+        w.write_all(b"cd").unwrap();
+        assert_eq!(input_frames(&sink).len(), 1, "only the pre-swap frame left");
+
+        pane.note_reattached();
+        let frames = input_frames(&sink);
+        assert_eq!(frames.len(), 3);
+        let tail: Vec<(String, u64, Vec<u8>)> = frames[1..]
+            .iter()
+            .map(|f| {
+                (
+                    f["grant_jti"].as_str().unwrap().to_string(),
+                    f["seq"].as_u64().unwrap(),
+                    STANDARD.decode(f["data"].as_str().unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                ("jti-2".to_string(), 2, b"ab".to_vec()),
+                ("jti-2".to_string(), 3, b"cd".to_vec()),
+            ]
+        );
+        w.write_all(b"e").unwrap();
+        assert_eq!(input_frames(&sink).len(), 4, "bound: sent at once");
+    }
+
+    /// A1: input beyond the parking cap is dropped (newest first) and the pane
+    /// SAYS so once the bind lands; what fit is still delivered.
+    #[test]
+    fn parked_input_past_the_cap_is_dropped_with_a_notice() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = Arc::new(pane(&sink, AttachedRing::default()));
+        let mut w = pane.writer().unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        let chunk = vec![b'x'; 1024];
+        for _ in 0..(PARKED_INPUT_CAP / 1024 + 2) {
+            w.write_all(&chunk).unwrap();
+        }
+        assert!(input_frames(&sink).is_empty());
+        pane.note_reattached();
+        let sent: usize = input_frames(&sink)
+            .iter()
+            .map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap().len())
+            .sum();
+        assert_eq!(sent, PARKED_INPUT_CAP);
+        pane.mark_exit(0);
+        let out = read_to_end_blocking(pane.reader().unwrap());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("2048 bytes of input"), "{text}");
+    }
+
+    /// A1: a pane that closes before the bind never sends the parked input
+    /// under the unbound jti, and says it was discarded.
+    #[test]
+    fn parked_input_is_discarded_with_a_notice_when_the_pane_closes() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = Arc::new(pane(&sink, AttachedRing::default()));
+        let mut w = pane.writer().unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        w.write_all(b"lost?").unwrap();
+        pane.mark_exit(0);
+        assert!(input_frames(&sink).is_empty());
+        let out = read_to_end_blocking(pane.reader().unwrap());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("5 bytes of input"), "{text}");
+    }
+
+    /// A1: a writer racing the bind is neither stranded in the buffer nor
+    /// allowed to overtake the flush — every byte leaves once, in order,
+    /// under the new jti.
+    #[test]
+    fn a_writer_racing_the_bind_is_neither_stranded_nor_reordered() {
+        for _ in 0..50 {
+            let sink = Arc::new(RecordingSink::default());
+            let pane = Arc::new(pane(&sink, AttachedRing::default()));
+            let mut w = pane.writer().unwrap();
+            pane.set_grant("jti-2", "grant-2.jwt", None);
+            let writer = thread::spawn(move || {
+                for b in 0..200u8 {
+                    w.write_all(&[b]).unwrap();
+                }
+            });
+            let binder = pane.clone();
+            let bind = thread::spawn(move || binder.note_reattached());
+            writer.join().unwrap();
+            bind.join().unwrap();
+            let frames = input_frames(&sink);
+            let data: Vec<u8> = frames
+                .iter()
+                .flat_map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap())
+                .collect();
+            assert_eq!(data, (0..200u8).collect::<Vec<_>>());
+            let seqs: Vec<u64> = frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect();
+            assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+            assert!(frames.iter().all(|f| f["grant_jti"] == "jti-2"));
+        }
     }
 }
