@@ -78,6 +78,7 @@ mod materialize_serial;
 use materialize_serial::checkout_materialize_lock;
 pub mod on_demand;
 pub mod orphan_target_reaper;
+pub(crate) mod parent_commit;
 pub mod reclaim;
 pub(crate) mod remove_unspawned;
 pub(crate) mod retire_abandoned;
@@ -2779,25 +2780,20 @@ fn materialize_one_worktree(
         })?;
     }
 
-    // Locality fetch (Phase 2a): coord's decided base
-    // (`coord_main_sha`) may be a commit this local repo hasn't fetched
-    // yet, which would make the `worktree add` below fail with a missing
-    // object. Best-effort fetch the default branch (NOT the raw SHA —
-    // servers commonly reject `git fetch origin <sha>`); fetching the
-    // default branch brings `coord_main_sha` (its tip or an ancestor)
-    // into the local object store. On failure, warn and still attempt
-    // the add — it errors clearly if the object is truly absent.
+    // Locality guarantee: coord's decided base (`parent_sha`) may be a
+    // commit this local repo hasn't fetched yet, which makes the
+    // `worktree add` below fail with `invalid reference`. Fetch it when
+    // absent and refuse with a typed reason when no fetch brings it
+    // (`parent_commit` module doc).
     let default_branch = resolve_local_default_branch(canonical);
-    match run_git_command(canonical, &["fetch", "origin", &default_branch]) {
-        Ok(_) => debug!(
-            "locality fetch ok: repo={} origin/{}",
-            w.repo, default_branch
-        ),
-        Err(e) => warn!(
-            "locality fetch failed (continuing): repo={} origin/{}: {e}",
-            w.repo, default_branch
-        ),
-    }
+    parent_commit::ensure_parent_commit(canonical, &w.parent_sha, &default_branch).map_err(
+        |e| {
+            AllocateError::Other(format!(
+                "git worktree add for repo '{}' (branch {}) not attempted: {e}",
+                w.repo, w.branch
+            ))
+        },
+    )?;
 
     // `git -C <canonical> worktree add <target> -b <branch> <parent_sha>`.
     // Plan §4.1 step 4 spelled this exact command.

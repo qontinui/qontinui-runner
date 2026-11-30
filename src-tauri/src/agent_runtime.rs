@@ -11465,6 +11465,19 @@ async fn add_planned_worktrees(
             );
             continue;
         }
+        // Coord chose `parent_sha` from GitHub; this checkout may never have
+        // fetched it, and `worktree add` would then refuse with `invalid
+        // reference`. Fetch it first, or fail naming the sha, the remote and
+        // each fetch's outcome.
+        let default_branch = crate::git_trunk::resolve_trunk_branch(&repo_root)
+            .unwrap_or_else(|| "main".to_string());
+        crate::agent_worktree::parent_commit::ensure_parent_commit_serialized(
+            &repo_root,
+            &wt.parent_sha,
+            &default_branch,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("worktree add for {} not attempted: {e}", wt.repo))?;
         let out = crate::process_helpers::tokio_no_window("git")
             .args([
                 "-C",
@@ -25417,5 +25430,139 @@ mod unspawned_door_tests {
             }
         );
         assert!(fresh.join("README.md").exists());
+    }
+
+    /// The measured 2026-11 defect on the coord-dispatched launch path: coord's
+    /// `parent_sha` is origin's NEW default-branch head, which the source
+    /// checkout has never fetched. The add half must fetch it first. Kills the
+    /// mutant that drops the `ensure_parent_commit_serialized` call — the add
+    /// then fails with `fatal: invalid reference: <sha>`.
+    #[tokio::test]
+    async fn a_launch_fetches_a_parent_the_checkout_has_never_seen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin.git");
+        let pusher = tmp.path().join("pusher");
+        let canonical = tmp.path().join("canon");
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                pusher.to_str().unwrap(),
+            ],
+        );
+        git(&pusher, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        // No newline: a box with `core.autocrlf` checks out `\r\n`.
+        std::fs::write(pusher.join("README.md"), "one").unwrap();
+        git(&pusher, &["add", "README.md"]);
+        git(&pusher, &["commit", "-q", "-m", "one"]);
+        git(&pusher, &["push", "-q", "origin", "main"]);
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                canonical.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(pusher.join("README.md"), "two").unwrap();
+        git(&pusher, &["commit", "-q", "-am", "two"]);
+        git(&pusher, &["push", "-q", "origin", "main"]);
+        let sha = git(&pusher, &["rev-parse", "HEAD"]);
+
+        let fresh = tmp.path().join("wt").join(ID).join("canon");
+        let row = AllocatedWorktree {
+            repo: "canon".to_string(),
+            branch: "agent/fresh".to_string(),
+            parent_sha: sha.clone(),
+            worktree_path: fresh.to_string_lossy().into_owned(),
+            status: "allocated".to_string(),
+            push_ref: None,
+            parent_sha_provenance: Default::default(),
+        };
+        let mut added = Vec::new();
+        add_planned_worktrees(vec![(&row, canonical.clone())], &mut added)
+            .await
+            .expect("materialized after fetching the parent");
+
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(added[0].parent_sha, sha);
+        assert_eq!(
+            std::fs::read_to_string(fresh.join("README.md")).unwrap(),
+            "two"
+        );
+    }
+
+    /// A parent no ref on origin reaches: the launch fails with the typed
+    /// reason naming the sha — not git's bare `invalid reference`. Kills the
+    /// mutant that maps the miss to a generic error.
+    #[tokio::test]
+    async fn a_launch_with_an_unfetchable_parent_names_the_sha() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin.git");
+        let canonical = tmp.path().join("canon");
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                canonical.to_str().unwrap(),
+            ],
+        );
+        git(&canonical, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(canonical.join("README.md"), "one\n").unwrap();
+        git(&canonical, &["add", "README.md"]);
+        git(&canonical, &["commit", "-q", "-m", "one"]);
+        git(&canonical, &["push", "-q", "origin", "main"]);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let row = AllocatedWorktree {
+            repo: "canon".to_string(),
+            branch: "agent/fresh".to_string(),
+            parent_sha: sha.to_string(),
+            worktree_path: tmp.path().join("wt").to_string_lossy().into_owned(),
+            status: "allocated".to_string(),
+            push_ref: None,
+            parent_sha_provenance: Default::default(),
+        };
+        let mut added = Vec::new();
+        let err = add_planned_worktrees(vec![(&row, canonical.clone())], &mut added)
+            .await
+            .expect_err("an unfetchable parent refuses");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!(
+                "worktree add for canon not attempted: parent commit {sha} is not present in "
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("could not be fetched from origin ("), "{msg}");
+        assert!(added.is_empty());
+        assert!(!tmp.path().join("wt").exists());
     }
 }
