@@ -1029,12 +1029,13 @@ pub struct BuildProc {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildSnapshot {
     pub procs: Vec<BuildProc>,
-    /// True when at least one OTHER uid's build process was dropped because
-    /// its cwd could not be read (a non-root runner cannot). The census
-    /// ignores it — counting it would make every row UNKNOWN while it runs —
-    /// but the G6 deletion guard reads it as "a build may be in this
-    /// worktree" ([`super::reclaim::g6_build_in`]).
-    pub foreign_unattributable: bool,
+    /// The uids of OTHER users' live build processes that were dropped because
+    /// their cwd could not be read (a non-root runner cannot); sorted, deduped.
+    /// The census ignores them — counting them would make every row UNKNOWN
+    /// while they run — but the G6 deletion guard reads one as "a build may be
+    /// in this worktree" for a worktree that uid could build in
+    /// ([`super::reclaim::g6_build_in`]).
+    pub foreign_unattributable_uids: Vec<u32>,
 }
 
 /// The target root a `.cargo-lock` file locks: the parent of its profile dir.
@@ -1204,8 +1205,9 @@ pub fn build_snapshot(max_age: std::time::Duration) -> Option<std::sync::Arc<Bui
 /// `/proc/<pid>/cwd` and `fd/` both need ptrace read access, so a non-root
 /// runner can read neither, and such a process is dropped: keeping it as
 /// unattributable would make every worktree UNKNOWN for as long as it ran.
-/// The snapshot records that it saw one ([`BuildSnapshot::foreign_unattributable`]),
-/// which the G6 deletion guard reads as building. A runner that CAN read the
+/// The snapshot records its uid ([`BuildSnapshot::foreign_unattributable_uids`]),
+/// which the G6 deletion guard reads as building for a worktree that uid could
+/// write. A runner that CAN read the
 /// cwd (root) keeps it and reads its fds like any other.
 ///
 /// A process that exited after its argv was read — gone, or a zombie not yet
@@ -1232,15 +1234,16 @@ pub fn build_snapshot_now() -> Option<BuildSnapshot> {
     let my_uid = unsafe { libc::geteuid() };
     let mut procs = ProcReader::new();
     let mut out = Vec::new();
-    let mut foreign_unattributable = false;
+    let mut foreign_unattributable_uids: Vec<u32> = Vec::new();
     for (pid, holder) in rows {
         let argv = procs.argv(pid);
         if !argv.first().is_some_and(|a0| is_build_tool(a0)) {
             continue;
         }
-        let same_uid = std::fs::metadata(format!("/proc/{pid}"))
-            .map(|m| m.uid() == my_uid)
-            .unwrap_or(true);
+        let proc_uid = std::fs::metadata(format!("/proc/{pid}"))
+            .map(|m| m.uid())
+            .ok();
+        let same_uid = proc_uid.is_none_or(|u| u == my_uid);
         let mut chain = vec![argv.clone()];
         chain.extend(procs.ancestor_argvs(pid));
         if classify_holder(&chain) != HolderKind::Build {
@@ -1259,7 +1262,7 @@ pub fn build_snapshot_now() -> Option<BuildSnapshot> {
         let build_dir = read_build_dir().or_else(read_build_dir);
         if !same_uid && build_dir.is_none() {
             if !has_exited(pid) {
-                foreign_unattributable = true;
+                foreign_unattributable_uids.extend(proc_uid);
             }
             continue;
         }
@@ -1281,9 +1284,11 @@ pub fn build_snapshot_now() -> Option<BuildSnapshot> {
             held_roots,
         });
     }
+    foreign_unattributable_uids.sort_unstable();
+    foreign_unattributable_uids.dedup();
     Some(BuildSnapshot {
         procs: out,
-        foreign_unattributable,
+        foreign_unattributable_uids,
     })
 }
 
