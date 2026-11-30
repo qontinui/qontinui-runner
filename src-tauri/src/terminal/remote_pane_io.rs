@@ -725,7 +725,10 @@ impl RemotePaneIo {
     /// claim holder that releases afterwards cannot miss it.
     pub fn note_reconnect_seen(&self, generation: u64) {
         self.reconnect_seen_gen
-            .fetch_max(generation, Ordering::AcqRel);
+            .fetch_max(generation, Ordering::SeqCst);
+        // Between the marker store and the caller's claim CAS: the other half
+        // of the Dekker pair described on [`Self::end_reattach`].
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Record that a claim holder presented this pane on the connection
@@ -739,8 +742,9 @@ impl RemotePaneIo {
     /// holder that released the claim must present again. Sound for any
     /// holder, whatever it read before or after the reconnect's bump.
     pub fn reconnect_missed(&self) -> bool {
-        self.reconnect_seen_gen.load(Ordering::Acquire)
-            > self.reconnect_presented_gen.load(Ordering::Acquire)
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.reconnect_seen_gen.load(Ordering::SeqCst)
+            > self.reconnect_presented_gen.load(Ordering::SeqCst)
     }
 
     /// Queue a zero-byte WRITE PROBE (`probe: true`) — plan
@@ -909,15 +913,26 @@ impl RemotePaneIo {
 
     /// Claim the pane for a reattach supervisor. `false` when one already
     /// owns it — the caller must not start a second.
+    ///
+    /// SeqCst, with [`Self::end_reattach`]: see the note there.
     pub fn try_begin_reattach(&self) -> bool {
         self.reattaching
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
     /// Release the claim taken by [`Self::try_begin_reattach`].
+    ///
+    /// SeqCst on purpose. A releasing holder does `store(claim=false)` and
+    /// THEN loads the reconnect marker ([`Self::reconnect_missed`], or the
+    /// relay generation); a reconnect does `store(marker)` and THEN CASes the
+    /// claim. That is the store-then-load (Dekker) shape: with only
+    /// Release/Acquire both sides may read the other's stale value — the
+    /// holder sees no reconnect AND the reconnect sees the claim still held —
+    /// and the reconnect is lost. A single total order over the claim and the
+    /// markers makes at least one side see the other.
     pub fn end_reattach(&self) {
-        self.reattaching.store(false, Ordering::Release);
+        self.reattaching.store(false, Ordering::SeqCst);
     }
 
     pub fn is_reattaching(&self) -> bool {
