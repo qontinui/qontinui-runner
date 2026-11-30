@@ -42,8 +42,34 @@
 //! for. A session that later `cd`s into another tenant's repo is not
 //! re-resolved: the proxy cannot observe a child's cwd, and a session's tenant
 //! is fixed at spawn. The verdict says which repo it compared against.
+//!
+//! ## Routed answers (`structuredContent.acting_tenant`)
+//!
+//! Plan `2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to`
+//! Phase 6. Since that plan's Phase 2, coord resolves the tenant each
+//! `tools/call` acts in from the RESOURCE the call names (a repo, a gate, a
+//! work unit, a finding) or from an explicit `acting_tenant` argument, and
+//! stamps the result's `structuredContent.acting_tenant` with
+//! `{tenant_id, tenant_slug, source}`. A session therefore legitimately gets
+//! answers from tenants other than its home tenant, and comparing those with
+//! the cwd repo's tenant would cry `TENANT MISMATCH` on correct answers.
+//!
+//! So an answer whose `source` is one of [`ROUTED_SOURCES`] is judged against
+//! the tenants this DEVICE holds a credential for (`auth::HeldDeviceTenants`,
+//! the routing ceiling coord applies through `tenant_admission::may_act_in`):
+//!
+//! - a held tenant → a one-line `TENANT: answered for <slug> (<source>)`
+//!   notice on every such call, never a mismatch;
+//! - an UNHELD tenant → a `TENANT MISMATCH` block: coord must never route
+//!   outside the device's bindings, so this is a defect signal;
+//! - the held set unreadable → `TENANT UNVERIFIED`, never agreement.
+//!
+//! A `claim`-sourced stamp keeps the comparison above, and stands in for the
+//! `_meta` stamp when coord sent none. Any other source (`fleet`, one this
+//! build does not know) and an answer with no `acting_tenant` keep today's
+//! verdict unchanged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -112,6 +138,87 @@ impl AnsweredBy {
             None => "<no tenant>".to_string(),
         }
     }
+}
+
+/// The `structuredContent` key coord writes the tenant a call ACTED in under
+/// (plan `2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to`
+/// Phase 2, `mcp/routing.rs` `stamp_result`).
+pub(crate) const ACTING_TENANT_KEY: &str = "acting_tenant";
+
+/// The `acting_tenant.source` values that mean coord ROUTED the call away from
+/// the credential's own tenant claim: the resource's proven owner, an
+/// explicit `acting_tenant` argument, the session's default tenant, or the
+/// tenant of an anchored row. `claim` and `fleet` are not routing.
+pub(crate) const ROUTED_SOURCES: &[&str] =
+    &["owner_routed", "explicit", "session_default", "anchor_row"];
+
+/// What coord said about the tenant a call acted in
+/// (`structuredContent.acting_tenant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActingTenantStamp {
+    /// `None` when the stamp names no tenant, or names one that is not a uuid.
+    pub tenant_id: Option<Uuid>,
+    /// Display only.
+    pub tenant_slug: Option<String>,
+    /// `claim | owner_routed | explicit | session_default | anchor_row | fleet`
+    /// — kept verbatim, so a source this build does not know is still named.
+    pub source: Option<String>,
+}
+
+impl ActingTenantStamp {
+    /// Read `structuredContent.acting_tenant` off one tool RESULT object.
+    /// `None` when there is no such object (a coord that predates routing, or
+    /// an unrouted call).
+    pub(crate) fn from_result(result: &serde_json::Value) -> Option<Self> {
+        let stamp = result.get("structuredContent")?.get(ACTING_TENANT_KEY)?;
+        if !stamp.is_object() {
+            return None;
+        }
+        let str_field = |k: &str| {
+            stamp
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        Some(ActingTenantStamp {
+            tenant_id: str_field("tenant_id").and_then(|t| Uuid::parse_str(&t).ok()),
+            tenant_slug: str_field("tenant_slug"),
+            source: str_field("source"),
+        })
+    }
+
+    /// Whether coord routed this call (see [`ROUTED_SOURCES`]).
+    pub(crate) fn is_routed(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| ROUTED_SOURCES.contains(&s))
+    }
+
+    /// The same tenant, as the `answered_by` shape the verdict compares.
+    fn as_answered(&self) -> AnsweredBy {
+        AnsweredBy {
+            tenant_id: self.tenant_id,
+            tenant_slug: self.tenant_slug.clone(),
+            principal_kind: None,
+            observed_at: None,
+        }
+    }
+}
+
+/// The tenants this device holds a credential for — the ceiling a routed
+/// answer is judged against. Mirrors `auth::HeldDeviceTenants::holds`: a
+/// tenant in `held` is held even when another credential route was
+/// unreadable, but "not held" needs every route read, so a tenant absent from
+/// `held` while `unread` is `Some` is UNKNOWN, never unheld.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HeldTenants {
+    /// Every tenant a readable route positively holds.
+    pub held: BTreeSet<Uuid>,
+    /// Why some route could not be read; `None` when every route was read.
+    pub unread: Option<String>,
 }
 
 /// A session tenant somebody NAMED rather than inherited — see the module doc.
@@ -419,6 +526,27 @@ pub(crate) enum TenantVerdict {
     AnswerUnstamped,
     /// The session's workdir is not inside a repo: nothing to expect.
     NoRepo,
+    /// Coord ROUTED the call to a tenant other than the credential's claim
+    /// (see [`ROUTED_SOURCES`]); `held` says whether this device holds it.
+    /// Judged by [`routed_verdict`], never by the cwd repo.
+    Routed {
+        answered: AnsweredBy,
+        /// The stamp's `source`, verbatim.
+        source: String,
+        held: RoutedHeld,
+    },
+}
+
+/// Whether the tenant a routed answer acted in is one this device holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RoutedHeld {
+    /// Inside the device's bindings: a legitimate routed answer.
+    Held,
+    /// Outside them: coord must never route there, so it is a defect signal.
+    /// Carries the held set, for the notice.
+    Unheld { held: Vec<Uuid> },
+    /// The held set, or the stamp's tenant, could not be read: UNKNOWN.
+    Unknown { why: String },
 }
 
 impl TenantVerdict {
@@ -430,6 +558,12 @@ impl TenantVerdict {
             TenantVerdict::ExpectedUnknown { .. } => "expected_unknown",
             TenantVerdict::AnswerUnstamped => "answer_unstamped",
             TenantVerdict::NoRepo => "no_repo",
+            TenantVerdict::Routed { held, .. } => match held {
+                RoutedHeld::Held => "routed",
+                // Counted with the mismatches it is reported as.
+                RoutedHeld::Unheld { .. } => "mismatch",
+                RoutedHeld::Unknown { .. } => "expected_unknown",
+            },
         }
     }
 
@@ -440,8 +574,49 @@ impl TenantVerdict {
             TenantVerdict::ExpectedUnknown { .. } => 2,
             TenantVerdict::AnswerUnstamped => 3,
             TenantVerdict::NoRepo => 4,
+            TenantVerdict::Routed { held, .. } => match held {
+                RoutedHeld::Held => 5,
+                RoutedHeld::Unheld { .. } => 1,
+                RoutedHeld::Unknown { .. } => 2,
+            },
         }
     }
+}
+
+/// The verdict for a ROUTED answer, or `None` when the stamp is not routing
+/// (then the caller falls back to [`tenant_verdict`]). Pure.
+///
+/// A routed answer is judged against the device's held tenants (the ceiling
+/// coord's routing is bounded by), not against the cwd repo, because a routed
+/// call legitimately acts in the resource's tenant wherever the session
+/// stands. No arm defaults to agreement: an unreadable held set or a stamp
+/// naming no tenant is UNKNOWN.
+pub(crate) fn routed_verdict(
+    acting: &ActingTenantStamp,
+    held: &HeldTenants,
+) -> Option<TenantVerdict> {
+    if !acting.is_routed() {
+        return None;
+    }
+    let held = match acting.tenant_id {
+        None => RoutedHeld::Unknown {
+            why: "coord's acting_tenant stamp names no comparable tenant".to_string(),
+        },
+        Some(t) if held.held.contains(&t) => RoutedHeld::Held,
+        Some(_) => match &held.unread {
+            Some(why) => RoutedHeld::Unknown {
+                why: format!("whether this device holds that tenant could not be read ({why})"),
+            },
+            None => RoutedHeld::Unheld {
+                held: held.held.iter().copied().collect(),
+            },
+        },
+    };
+    Some(TenantVerdict::Routed {
+        answered: acting.as_answered(),
+        source: acting.source.clone().unwrap_or_default(),
+        held,
+    })
 }
 
 /// The comparison. Pure; compares on `tenant_id` only.
@@ -547,6 +722,11 @@ pub(crate) fn verdict_notice(
     };
     match verdict {
         TenantVerdict::Agree { .. } | TenantVerdict::NoRepo => None,
+        TenantVerdict::Routed {
+            answered,
+            source,
+            held,
+        } => Some(routed_notice(answered, source, held)),
         TenantVerdict::Mismatch { expected, answered } => {
             // The expected tenant's slug is not known here (the repo registry
             // serves ids); the answer's slug is used only when it names the
@@ -580,6 +760,40 @@ pub(crate) fn verdict_notice(
              answering-tenant stamp).",
             answered_label()
         )),
+    }
+}
+
+/// The one-line notice for a routed answer.
+fn routed_notice(answered: &AnsweredBy, source: &str, held: &RoutedHeld) -> String {
+    let name = match (answered.tenant_slug.as_deref(), answered.tenant_id) {
+        (Some(slug), Some(id)) => format!("{slug} (tenant {id})"),
+        (None, Some(id)) => format!("tenant {id}"),
+        (_, None) => "a tenant the stamp does not name".to_string(),
+    };
+    match held {
+        RoutedHeld::Held => format!(
+            "TENANT: answered for {name} ({source}) — coord acted in the tenant this \
+             call's resource belongs to, which this device is bound to."
+        ),
+        RoutedHeld::Unheld { held } => {
+            let held = if held.is_empty() {
+                "none".to_string()
+            } else {
+                held.iter()
+                    .map(Uuid::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "TENANT MISMATCH: coord answered for {name} ({source}), a tenant this device \
+                 holds no credential for (it holds: {held}). Coord must never route outside \
+                 the device's bindings: treat this answer as another project's data and \
+                 report it as a coord defect."
+            )
+        }
+        RoutedHeld::Unknown { why } => {
+            format!("TENANT UNVERIFIED: coord answered for {name} ({source}); {why}.")
+        }
     }
 }
 
@@ -635,6 +849,7 @@ pub(crate) fn apply_tenant_verdict(
     response: bytes::Bytes,
     expected: &CwdTenant,
     caller_named: Option<&CallerNamed>,
+    held: &HeldTenants,
     claim_first_notice: &mut dyn FnMut() -> bool,
 ) -> (bytes::Bytes, Vec<ObservedVerdict>) {
     let calls = tools_calls_in(request);
@@ -666,8 +881,33 @@ pub(crate) fn apply_tenant_verdict(
         let Some(result) = obj.get_mut("result") else {
             return;
         };
-        let answered = AnsweredBy::from_result(result);
-        let verdict = tenant_verdict(expected, answered.as_ref(), caller_named);
+        // A routed answer (plan 2026-11-29 Phase 6) is judged against the
+        // held tenants; anything else keeps the cwd comparison. A `claim`
+        // `acting_tenant` stands in for the `_meta` stamp when coord sent none
+        // (it names the same answering tenant). `fleet` and unknown sources
+        // are not read as an answering tenant.
+        let acting = ActingTenantStamp::from_result(result);
+        let (verdict, answered) = match acting.as_ref().and_then(|a| routed_verdict(a, held)) {
+            Some(verdict) => {
+                let answered = match &verdict {
+                    TenantVerdict::Routed { answered, .. } => Some(answered.clone()),
+                    _ => None,
+                };
+                (verdict, answered)
+            }
+            None => {
+                let answered = AnsweredBy::from_result(result).or_else(|| {
+                    acting
+                        .as_ref()
+                        .filter(|a| a.source.as_deref() == Some("claim"))
+                        .map(ActingTenantStamp::as_answered)
+                });
+                (
+                    tenant_verdict(expected, answered.as_ref(), caller_named),
+                    answered,
+                )
+            }
+        };
         // A result with neither a `content` array nor an object
         // `structuredContent` has nowhere to carry a notice, so it must not
         // spend the once-per-nonce one either.
@@ -677,7 +917,9 @@ pub(crate) fn apply_tenant_verdict(
                 .is_some_and(|c| c.is_object());
         let append = appendable
             && match &verdict {
-                TenantVerdict::Mismatch { .. } => true,
+                // Every routed answer says which tenant answered, on every
+                // call: each is a different tenant's data from the home one.
+                TenantVerdict::Mismatch { .. } | TenantVerdict::Routed { .. } => true,
                 TenantVerdict::ExpectedUnknown { .. } | TenantVerdict::AnswerUnstamped => {
                     // Claim first, so the first call spends the once-per-nonce
                     // notice even when it is an identity tool.
@@ -748,17 +990,18 @@ pub(crate) fn apply_tenant_verdict(
 /// `coord_mcp_tenant_verdict_total{verdict}` — per process since boot, served
 /// on `GET /health` as `coordMcpTenantVerdict`. A series at 0 is "observed
 /// none"; a runner build that serves no such key is UNKNOWN.
-fn verdict_counters() -> &'static [AtomicU64; 5] {
-    static COUNTERS: OnceLock<[AtomicU64; 5]> = OnceLock::new();
+fn verdict_counters() -> &'static [AtomicU64; 6] {
+    static COUNTERS: OnceLock<[AtomicU64; 6]> = OnceLock::new();
     COUNTERS.get_or_init(Default::default)
 }
 
-const VERDICT_LABELS: [&str; 5] = [
+const VERDICT_LABELS: [&str; 6] = [
     "agree",
     "mismatch",
     "expected_unknown",
     "answer_unstamped",
     "no_repo",
+    "routed",
 ];
 
 /// The latest verdict one nonce's answers reached.
@@ -833,6 +1076,22 @@ pub(crate) fn record_verdicts(nonce: Option<&str>, verdicts: &[ObservedVerdict])
                 expected.source
             )),
             TenantVerdict::ExpectedUnknown { why } => Some(why.clone()),
+            TenantVerdict::Routed {
+                answered,
+                source,
+                held,
+            } => Some(match held {
+                RoutedHeld::Held => {
+                    format!("routed ({source}) to held tenant {}", answered.describe())
+                }
+                RoutedHeld::Unheld { .. } => format!(
+                    "routed ({source}) to {}, which this device does not hold",
+                    answered.describe()
+                ),
+                RoutedHeld::Unknown { why } => {
+                    format!("routed ({source}) to {}; {why}", answered.describe())
+                }
+            }),
             _ => None,
         },
         answered_tenant_id: last
@@ -874,6 +1133,28 @@ pub(crate) fn verdict_counts_json() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pre-routing call shape: a held set no unrouted answer consults.
+    fn apply_unrouted(
+        request: &[u8],
+        response: bytes::Bytes,
+        expected: &CwdTenant,
+        caller_named: Option<&CallerNamed>,
+        claim_first_notice: &mut dyn FnMut() -> bool,
+    ) -> (bytes::Bytes, Vec<ObservedVerdict>) {
+        let not_read = HeldTenants {
+            held: BTreeSet::new(),
+            unread: Some("not read in this test".to_string()),
+        };
+        apply_tenant_verdict(
+            request,
+            response,
+            expected,
+            caller_named,
+            &not_read,
+            claim_first_notice,
+        )
+    }
 
     fn t(n: u8) -> Uuid {
         Uuid::from_bytes([n; 16])
@@ -1161,7 +1442,7 @@ mod tests {
         let upstream = fetch(&url, &req).await;
         let mut never = || -> bool { panic!("an agreeing answer must not ask for a notice") };
         let (out, verdicts) =
-            apply_tenant_verdict(&req, upstream.clone(), &resolved(a), None, &mut never);
+            apply_unrouted(&req, upstream.clone(), &resolved(a), None, &mut never);
         assert_eq!(
             out, upstream,
             "Agree must forward the upstream bytes verbatim"
@@ -1175,8 +1456,7 @@ mod tests {
         assert_eq!(verdicts[0].verdict.label(), "agree");
 
         // NoRepo is silent too.
-        let (out, _) =
-            apply_tenant_verdict(&req, upstream.clone(), &CwdTenant::NoRepo, None, &mut never);
+        let (out, _) = apply_unrouted(&req, upstream.clone(), &CwdTenant::NoRepo, None, &mut never);
         assert_eq!(out, upstream);
     }
 
@@ -1190,7 +1470,7 @@ mod tests {
             let req = call(tool);
             let upstream = fetch(&url, &req).await;
             let (out, verdicts) =
-                apply_tenant_verdict(&req, upstream.clone(), &resolved(b), None, &mut notice);
+                apply_unrouted(&req, upstream.clone(), &resolved(b), None, &mut notice);
             let tx = texts(&out);
             assert_eq!(tx.len(), 2, "exactly ONE block appended on {tool}: {tx:?}");
             assert_eq!(tx[0], "ok", "the original content is untouched");
@@ -1220,7 +1500,7 @@ mod tests {
             let req = call(tool);
             let upstream = fetch(&url, &req).await;
             let (out, verdicts) =
-                apply_tenant_verdict(&req, upstream.clone(), &unknown, None, &mut claim);
+                apply_unrouted(&req, upstream.clone(), &unknown, None, &mut claim);
             assert_eq!(verdicts[0].verdict.label(), "expected_unknown");
             let tx = texts(&out);
             if tx.len() == 2 {
@@ -1244,7 +1524,7 @@ mod tests {
         let req = call("coord_orient");
         let upstream = fetch(&url, &req).await;
         let mut yes = || true;
-        let (out, verdicts) = apply_tenant_verdict(&req, upstream, &resolved(t(1)), None, &mut yes);
+        let (out, verdicts) = apply_unrouted(&req, upstream, &resolved(t(1)), None, &mut yes);
         assert_eq!(verdicts[0].verdict.label(), "answer_unstamped");
         assert!(texts(&out)[1].starts_with("TENANT UNVERIFIED: answered by unstamped;"));
     }
@@ -1257,7 +1537,7 @@ mod tests {
         let upstream = fetch(&url, &req).await;
         let mut never = || -> bool { panic!("nothing is appended to a body that did not parse") };
         let (out, verdicts) =
-            apply_tenant_verdict(&req, upstream.clone(), &resolved(t(1)), None, &mut never);
+            apply_unrouted(&req, upstream.clone(), &resolved(t(1)), None, &mut never);
         assert_eq!(out, upstream);
         assert_eq!(&out[..], raw.as_bytes());
         assert_eq!(verdicts.len(), 1);
@@ -1272,7 +1552,7 @@ mod tests {
         let upstream = fetch(&url, &req).await;
         let mut never = || -> bool { panic!("an error response is never annotated") };
         let (out, verdicts) =
-            apply_tenant_verdict(&req, upstream.clone(), &resolved(t(1)), None, &mut never);
+            apply_unrouted(&req, upstream.clone(), &resolved(t(1)), None, &mut never);
         assert_eq!(out, upstream);
         assert!(verdicts.is_empty());
     }
@@ -1282,8 +1562,7 @@ mod tests {
         let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let body = bytes::Bytes::from_static(b"{\"result\":{\"tools\":[]}}");
         let mut never = || -> bool { panic!("not a tools/call") };
-        let (out, verdicts) =
-            apply_tenant_verdict(req, body.clone(), &resolved(t(1)), None, &mut never);
+        let (out, verdicts) = apply_unrouted(req, body.clone(), &resolved(t(1)), None, &mut never);
         assert_eq!(out, body);
         assert!(verdicts.is_empty());
     }
@@ -1298,7 +1577,7 @@ mod tests {
             source: "spawn_tenant".into(),
         };
         let mut never = || -> bool { panic!("agreement by declaration is silent") };
-        let (out, verdicts) = apply_tenant_verdict(
+        let (out, verdicts) = apply_unrouted(
             &req,
             body.clone(),
             &resolved(repo_owner),
@@ -1330,8 +1609,7 @@ mod tests {
         ]))
         .unwrap();
         let mut never = || false;
-        let (out, verdicts) =
-            apply_tenant_verdict(&req, body.into(), &resolved(a), None, &mut never);
+        let (out, verdicts) = apply_unrouted(&req, body.into(), &resolved(a), None, &mut never);
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v[0]["result"]["content"].as_array().unwrap().len(), 1);
         assert_eq!(v[1]["result"]["content"].as_array().unwrap().len(), 0);
@@ -1537,7 +1815,7 @@ mod tests {
         let req = call("coord_memory_search");
         let body = stamped_with_structured(a, "pizzeria", r#"{"hits":[],"count":0}"#);
         let mut never = || -> bool { panic!("a mismatch does not spend the once-notice") };
-        let (out, verdicts) = apply_tenant_verdict(&req, body, &resolved(b), None, &mut never);
+        let (out, verdicts) = apply_unrouted(&req, body, &resolved(b), None, &mut never);
         assert_eq!(verdicts[0].verdict.label(), "mismatch");
         let result = result_of(&out);
         let notice = result["structuredContent"][TENANT_NOTICE_KEY]
@@ -1560,7 +1838,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":7,"result":{"structuredContent":{"you":[]},"isError":false}}"#,
         );
         let mut first = || true;
-        let (out, verdicts) = apply_tenant_verdict(&req, body, &resolved(t(1)), None, &mut first);
+        let (out, verdicts) = apply_unrouted(&req, body, &resolved(t(1)), None, &mut first);
         assert_eq!(verdicts[0].verdict.label(), "answer_unstamped");
         let result = result_of(&out);
         assert!(result["structuredContent"][TENANT_NOTICE_KEY]
@@ -1578,7 +1856,7 @@ mod tests {
         let req = call("coord_memory_search");
         let body = stamped_with_structured(a, "pizzeria", "[1,2]");
         let mut never = || -> bool { panic!("a mismatch does not spend the once-notice") };
-        let (out, _) = apply_tenant_verdict(&req, body, &resolved(b), None, &mut never);
+        let (out, _) = apply_unrouted(&req, body, &resolved(b), None, &mut never);
         let result = result_of(&out);
         assert_eq!(result["structuredContent"], serde_json::json!([1, 2]));
         assert_eq!(texts(&out).len(), 2, "content still carries the notice");
@@ -1590,7 +1868,7 @@ mod tests {
         let req = call("coord_orient");
         let body = stamped_with_structured(a, "pizzeria", r#"{"you":[]}"#);
         let mut never = || -> bool { panic!("an agreeing answer must not ask for a notice") };
-        let (out, _) = apply_tenant_verdict(&req, body.clone(), &resolved(a), None, &mut never);
+        let (out, _) = apply_unrouted(&req, body.clone(), &resolved(a), None, &mut never);
         assert_eq!(out, body);
         assert_eq!(out.as_ptr(), body.as_ptr());
     }
@@ -1600,7 +1878,263 @@ mod tests {
         let req = call("coord_orient");
         let body = bytes::Bytes::from(r#"{"jsonrpc":"2.0","id":7,"result":{"isError":false}}"#);
         let mut never = || -> bool { panic!("nowhere to carry a notice — must not claim it") };
-        let (out, _) = apply_tenant_verdict(&req, body.clone(), &resolved(t(1)), None, &mut never);
+        let (out, _) = apply_unrouted(&req, body.clone(), &resolved(t(1)), None, &mut never);
         assert_eq!(out, body);
+    }
+
+    // -----------------------------------------------------------------------
+    // Routed answers (plan 2026-11-29-a-session-acts-in-the-tenant-each-
+    // operation-belongs-to Phase 6): `structuredContent.acting_tenant`.
+    // -----------------------------------------------------------------------
+
+    /// A `tools/call` result carrying only coord's routing stamp (no `_meta`
+    /// `answered_by`) — the shape coord's `mcp/routing.rs` `stamp_result`
+    /// writes since that plan's Phase 2.
+    fn acting_body(tenant: &str, slug: &str, source: &str) -> bytes::Bytes {
+        bytes::Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 7,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": {
+                        "count": 0,
+                        "acting_tenant": {"tenant_id": tenant, "tenant_slug": slug, "source": source}
+                    },
+                    "isError": false
+                }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn held_of(ids: &[Uuid]) -> HeldTenants {
+        HeldTenants {
+            held: ids.iter().copied().collect(),
+            unread: None,
+        }
+    }
+
+    fn apply_held(
+        body: bytes::Bytes,
+        expected: &CwdTenant,
+        held: &HeldTenants,
+    ) -> (bytes::Bytes, Vec<ObservedVerdict>) {
+        let req = call("coord_pr_status");
+        let mut never = || -> bool { panic!("a routed answer never spends the once-notice") };
+        apply_tenant_verdict(&req, body, expected, None, held, &mut never)
+    }
+
+    #[test]
+    fn the_acting_tenant_stamp_is_read_off_structured_content() {
+        let a = t(0xA1);
+        let body = acting_body(&a.to_string(), "bauhaus", "owner_routed");
+        let result = result_of(&body);
+        let stamp = ActingTenantStamp::from_result(&result).expect("stamp present");
+        assert_eq!(stamp.tenant_id, Some(a));
+        assert_eq!(stamp.tenant_slug.as_deref(), Some("bauhaus"));
+        assert_eq!(stamp.source.as_deref(), Some("owner_routed"));
+        assert!(stamp.is_routed());
+        for routed in ["owner_routed", "explicit", "session_default", "anchor_row"] {
+            let s = ActingTenantStamp::from_result(&result_of(&acting_body(
+                &a.to_string(),
+                "x",
+                routed,
+            )))
+            .unwrap();
+            assert!(s.is_routed(), "{routed} is routing");
+        }
+        for not_routed in ["claim", "fleet", "something_new"] {
+            let s = ActingTenantStamp::from_result(&result_of(&acting_body(
+                &a.to_string(),
+                "x",
+                not_routed,
+            )))
+            .unwrap();
+            assert!(!s.is_routed(), "{not_routed} is not routing");
+        }
+        // No `acting_tenant`, or a non-object one: no stamp.
+        assert!(
+            ActingTenantStamp::from_result(&serde_json::json!({"structuredContent": {}})).is_none()
+        );
+        assert!(ActingTenantStamp::from_result(
+            &serde_json::json!({"structuredContent": {"acting_tenant": "x"}})
+        )
+        .is_none());
+        // A non-uuid tenant id reads as naming no tenant.
+        let bad = ActingTenantStamp::from_result(&result_of(&acting_body("nope", "x", "explicit")))
+            .unwrap();
+        assert_eq!(bad.tenant_id, None);
+    }
+
+    /// The incident shape: a session standing in a qontinui repo (A) asks
+    /// about a bauhaus PR; coord routes the call to bauhaus (B), a tenant this
+    /// device holds. That is a correct answer — a notice, never a mismatch.
+    #[test]
+    fn a_routed_answer_for_a_held_tenant_is_a_notice_not_a_mismatch() {
+        let (home, other) = (t(0xA1), t(0xB2));
+        let body = acting_body(&other.to_string(), "bauhaus-b2b", "owner_routed");
+        let (out, verdicts) = apply_held(body, &resolved(home), &held_of(&[home, other]));
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].verdict.label(), "routed");
+        assert_eq!(
+            verdicts[0].answered.as_ref().and_then(|a| a.tenant_id),
+            Some(other)
+        );
+        let tx = texts(&out);
+        assert_eq!(tx.len(), 2, "one notice appended: {tx:?}");
+        assert!(
+            tx[1].starts_with(&format!(
+                "TENANT: answered for bauhaus-b2b (tenant {other}) (owner_routed)"
+            )),
+            "{}",
+            tx[1]
+        );
+        assert!(!tx[1].contains("MISMATCH"));
+        let result = result_of(&out);
+        assert_eq!(
+            result["structuredContent"][TENANT_NOTICE_KEY],
+            tx[1].as_str()
+        );
+        // The tool's own fields and coord's stamp are untouched.
+        assert_eq!(result["structuredContent"]["count"], 0);
+        assert_eq!(
+            result["structuredContent"]["acting_tenant"]["source"],
+            "owner_routed"
+        );
+    }
+
+    /// Without Phase 6, the same answer compared with the cwd repo's tenant is
+    /// a `TENANT MISMATCH`: the routed arm is what prevents it. (The fixture
+    /// with a `claim` source reaches the cwd comparison and does mismatch.)
+    #[test]
+    fn the_same_tenant_under_a_claim_source_is_compared_with_the_cwd_repo() {
+        let (home, other) = (t(0xA1), t(0xB2));
+        let body = acting_body(&other.to_string(), "bauhaus-b2b", "claim");
+        let (out, verdicts) = apply_held(body, &resolved(home), &held_of(&[home, other]));
+        assert_eq!(verdicts[0].verdict.label(), "mismatch");
+        assert!(
+            texts(&out)[1].starts_with("TENANT MISMATCH: this answer came from tenant bauhaus-b2b")
+        );
+        // …and agrees when it is the cwd repo's tenant: the claim stamp stands
+        // in for an absent `_meta` stamp rather than reading as unstamped.
+        let agree = acting_body(&home.to_string(), "qontinui", "claim");
+        let (out, verdicts) = apply_held(agree.clone(), &resolved(home), &held_of(&[home]));
+        assert_eq!(verdicts[0].verdict.label(), "agree");
+        assert_eq!(out, agree, "agreement passes the body through untouched");
+    }
+
+    #[test]
+    fn a_routed_answer_for_an_unheld_tenant_is_a_mismatch() {
+        let (home, other, foreign) = (t(0xA1), t(0xB2), t(0xC3));
+        let body = acting_body(&foreign.to_string(), "stranger", "explicit");
+        let (out, verdicts) = apply_held(body, &resolved(home), &held_of(&[home, other]));
+        assert_eq!(verdicts[0].verdict.label(), "mismatch");
+        assert!(matches!(
+            &verdicts[0].verdict,
+            TenantVerdict::Routed {
+                held: RoutedHeld::Unheld { .. },
+                ..
+            }
+        ));
+        let notice = &texts(&out)[1];
+        assert!(
+            notice.starts_with("TENANT MISMATCH: coord answered for stranger"),
+            "{notice}"
+        );
+        assert!(notice.contains(&home.to_string()) && notice.contains(&other.to_string()));
+        assert!(notice.contains("(explicit)"));
+    }
+
+    #[test]
+    fn an_unreadable_held_set_is_unverified_never_agreement() {
+        let (home, other) = (t(0xA1), t(0xB2));
+        let body = acting_body(&other.to_string(), "bauhaus-b2b", "anchor_row");
+        let unread = HeldTenants {
+            held: [home].into_iter().collect(),
+            unread: Some("slot store locked".to_string()),
+        };
+        let (out, verdicts) = apply_held(body.clone(), &resolved(home), &unread);
+        assert_eq!(verdicts[0].verdict.label(), "expected_unknown");
+        let notice = &texts(&out)[1];
+        assert!(
+            notice.starts_with("TENANT UNVERIFIED: coord answered for bauhaus-b2b"),
+            "{notice}"
+        );
+        assert!(notice.contains("slot store locked"));
+        // …but a tenant a readable route positively holds is held even while
+        // another route is unreadable (`HeldDeviceTenants::holds`).
+        let partial = HeldTenants {
+            held: [other].into_iter().collect(),
+            unread: Some("legacy slot unreadable".to_string()),
+        };
+        let (_, verdicts) = apply_held(body, &resolved(home), &partial);
+        assert_eq!(verdicts[0].verdict.label(), "routed");
+        // A routed stamp naming no tenant is UNKNOWN too, even with a held set.
+        let nameless = acting_body("", "x", "owner_routed");
+        let (_, verdicts) = apply_held(nameless, &resolved(home), &held_of(&[home]));
+        assert_eq!(verdicts[0].verdict.label(), "expected_unknown");
+    }
+
+    /// A routed answer is judged against the held set even when the session's
+    /// own expectation is unknown or was named by the caller.
+    #[test]
+    fn a_routed_answer_ignores_the_cwd_and_caller_named_expectations() {
+        let (home, other) = (t(0xA1), t(0xB2));
+        let held = held_of(&[home, other]);
+        let body = acting_body(&other.to_string(), "bauhaus-b2b", "owner_routed");
+        let unknown = CwdTenant::unknown("git timed out");
+        let (_, v) = apply_held(body.clone(), &unknown, &held);
+        assert_eq!(v[0].verdict.label(), "routed");
+        let cn = CallerNamed {
+            tenant_id: home,
+            source: "spawn_tenant".into(),
+        };
+        let req = call("coord_pr_status");
+        let mut never = || -> bool { panic!("no once-notice") };
+        let (_, v) =
+            apply_tenant_verdict(&req, body, &resolved(home), Some(&cn), &held, &mut never);
+        assert_eq!(v[0].verdict.label(), "routed");
+    }
+
+    /// An answer with no `acting_tenant` keeps today's verdict exactly, and a
+    /// `fleet` stamp is not read as an answering tenant.
+    #[test]
+    fn an_answer_with_no_routing_stamp_keeps_todays_verdict() {
+        let (home, other) = (t(0xA1), t(0xB2));
+        let held = held_of(&[home, other]);
+        // `_meta` only (a pre-routing coord): the cwd comparison, unchanged.
+        let legacy = bytes::Bytes::from(stamped_body(other, "bauhaus-b2b"));
+        let (_, v) = apply_held(legacy, &resolved(home), &held);
+        assert_eq!(v[0].verdict.label(), "mismatch");
+        let agree = bytes::Bytes::from(stamped_body(home, "qontinui"));
+        let (out, v) = apply_held(agree.clone(), &resolved(home), &held);
+        assert_eq!(v[0].verdict.label(), "agree");
+        assert_eq!(out, agree);
+        // A `fleet` stamp with no `_meta`: unstamped, as before routing.
+        let fleet = acting_body(&home.to_string(), "qontinui", "fleet");
+        let req = call("coord_query_health");
+        let mut first = || true;
+        let (_, v) = apply_tenant_verdict(&req, fleet, &resolved(home), None, &held, &mut first);
+        assert_eq!(v[0].verdict.label(), "answer_unstamped");
+    }
+
+    #[test]
+    fn routed_verdicts_are_metered_and_recorded() {
+        let (home, other) = (t(0xA1), t(0xB2));
+        let body = acting_body(&other.to_string(), "bauhaus-b2b", "owner_routed");
+        let (_, verdicts) = apply_held(body, &resolved(home), &held_of(&[home, other]));
+        let before = verdict_counters()[5].load(Ordering::Relaxed);
+        let nonce = "routed-verdict-test-nonce";
+        record_verdicts(Some(nonce), &verdicts);
+        assert!(verdict_counters()[5].load(Ordering::Relaxed) > before);
+        let counts = verdict_counts_json();
+        assert!(counts["coord_mcp_tenant_verdict_total"]["routed"].is_u64());
+        let latest = latest_verdict(nonce).expect("recorded");
+        assert_eq!(latest.verdict, "routed");
+        assert_eq!(latest.answered_tenant_id, Some(other.to_string()));
+        assert!(latest
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("routed (owner_routed) to held tenant")));
     }
 }
