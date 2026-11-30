@@ -42,6 +42,7 @@ import {
   effectivenessChartData,
   formatRatePercent,
   trendEnds,
+  trendLineColor,
 } from "@/lib/effectivenessRate";
 import type { EffectivenessChartPoint } from "@/lib/effectivenessRate";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
@@ -557,10 +558,7 @@ export function ReflectionDashboard() {
                   (() => {
                     const chartData = effectivenessChartData(effectivenessTrend.buckets);
                     const { first: firstRate, last: lastRate } = trendEnds(chartData);
-                    const trendColor =
-                      firstRate == null || lastRate == null || lastRate >= firstRate
-                        ? "#22c55e"
-                        : "#ef4444";
+                    const trendColor = trendLineColor(firstRate, lastRate);
                     return (
                       <div className="bg-card border border-border rounded-lg p-3">
                         <h4 className="text-[11px] font-medium text-muted-foreground mb-1">

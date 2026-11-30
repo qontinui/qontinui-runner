@@ -7,6 +7,7 @@ import {
   ratePercentColor,
   toRatePercent,
   trendEnds,
+  trendLineColor,
 } from "./effectivenessRate";
 
 const bucket = (name: string, rate: number | null): EffectivenessBucket => ({
@@ -39,6 +40,16 @@ describe("effectiveness rate mappers keep an unjudged rate null", () => {
       first: null,
       last: null,
     });
+  });
+});
+
+describe("trend colour", () => {
+  it("is neutral when either end is unjudged, never green", () => {
+    expect(trendLineColor(null, 50)).toBe("#71717a");
+    expect(trendLineColor(50, null)).toBe("#71717a");
+    expect(trendLineColor(null, null)).toBe("#71717a");
+    expect(trendLineColor(20, 20)).toBe("#22c55e");
+    expect(trendLineColor(60, 20)).toBe("#ef4444");
   });
 });
 
