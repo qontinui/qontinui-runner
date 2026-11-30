@@ -45,3 +45,9 @@ export function ratePercentColor(ratePercent: number | null | undefined): string
   if (ratePercent >= 50) return "text-yellow-400";
   return "text-red-400";
 }
+
+/** Line colour for a trend: neutral when either end is unjudged, green when not falling, red when falling. */
+export function trendLineColor(first: number | null, last: number | null): string {
+  if (first == null || last == null) return "#71717a";
+  return last >= first ? "#22c55e" : "#ef4444";
+}

@@ -9,7 +9,12 @@ import {
   BarChart,
 } from "recharts";
 import { useEffectivenessTrend } from "@/hooks/useArchitecture";
-import { effectivenessChartData, formatRatePercent, trendEnds } from "@/lib/effectivenessRate";
+import {
+  effectivenessChartData,
+  formatRatePercent,
+  trendEnds,
+  trendLineColor,
+} from "@/lib/effectivenessRate";
 import type { EffectivenessChartPoint } from "@/lib/effectivenessRate";
 import type { TimeRange } from "@/types/performance-metrics";
 
@@ -61,8 +66,7 @@ export function EffectivenessTrendWidget({
 
   // Determine trend direction for color
   const { first: firstRate, last: lastRate } = trendEnds(chartData);
-  const trendColor =
-    firstRate == null || lastRate == null || lastRate >= firstRate ? "#22c55e" : "#ef4444";
+  const trendColor = trendLineColor(firstRate, lastRate);
 
   return (
     <div className="grid grid-cols-2 gap-2">
