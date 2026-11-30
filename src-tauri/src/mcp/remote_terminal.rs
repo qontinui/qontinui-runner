@@ -5295,7 +5295,8 @@ fn wall_until(at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
 
 /// `Some` while the pane is still alive and open.
 fn live_pane(pane: &Weak<RemotePaneIo>) -> Option<Arc<RemotePaneIo>> {
-    pane.upgrade().filter(|p| !p.is_finished() && !p.is_closed())
+    pane.upgrade()
+        .filter(|p| !p.is_finished() && !p.is_closed())
 }
 
 /// Renew `pane`'s grant [`RENEW_LEAD`] before each expiry, for as long as the
