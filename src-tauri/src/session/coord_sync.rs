@@ -2474,8 +2474,16 @@ enum PushOutcome {
 /// `TenantScope::Device`, and the route keys the row by the path `agent_id`
 /// and persists no tenant — exactly the shape `Device` names. The replay must
 /// present the same credential.
+///
+/// A `launch_consumed_ack` (plan
+/// `2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded`
+/// Phase 1.3) rides the same kind of synthetic per-agent lane and its live POST
+/// presents the same `attach_device_auth`; coord checks the bearer's DEVICE
+/// against the ledger row's target device, so it too must replay as `Device`.
 fn push_credential_scope(kind: &str, record_scope: TenantScope) -> TenantScope {
-    if kind == SessionEventKind::SpawnFailedReport.as_str() {
+    if kind == SessionEventKind::SpawnFailedReport.as_str()
+        || kind == SessionEventKind::LaunchConsumedAck.as_str()
+    {
         TenantScope::Device
     } else {
         record_scope
@@ -2767,6 +2775,26 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), scope)
                 .send()
                 .await
+        }
+        "launch_consumed_ack" => {
+            // A launch-ledger `consumed` ack the live POST could not deliver
+            // (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
+            // Phase 1.3). POST /coord/agents/launches/:agent_id/consumed with
+            // `{}` under the device credential (see `push_credential_scope`).
+            // 2xx Ack, 4xx PermanentFailure (Ack-drop: an older coord's 404
+            // has no row to close), transport / 5xx retry on this lane.
+            let Some(agent_id) = super::launch_consumed_spool::replay_agent(&rec.payload) else {
+                return PushOutcome::PermanentFailure(
+                    "launch_consumed_ack payload carries no parseable `agent_id`".to_string(),
+                );
+            };
+            let url = format!("{base}/coord/agents/launches/{agent_id}/consumed");
+            crate::auth::attach_device_auth_for(
+                inner.http.post(&url).json(&serde_json::json!({})),
+                scope,
+            )
+            .send()
+            .await
         }
         "agent_notification" => {
             // Sensitive-action notification (plan
@@ -4768,7 +4796,7 @@ mod tests {
     /// this drain never sees it), and `HandoffRequest` / `AttachRequest`
     /// (never pushed by the runner — they fall to `push_record`'s ACK-drop
     /// catch-all on purpose).
-    const DRAINED_KINDS: [SessionEventKind; 17] = [
+    const DRAINED_KINDS: [SessionEventKind; 18] = [
         SessionEventKind::Started,
         SessionEventKind::StateChange,
         SessionEventKind::Closed,
@@ -4786,6 +4814,7 @@ mod tests {
         SessionEventKind::AgentNotification,
         SessionEventKind::OperatorTouch,
         SessionEventKind::SpawnFailedReport,
+        SessionEventKind::LaunchConsumedAck,
     ];
 
     /// SOURCE GUARD: every session-outbox event kind has a dispatch arm.
@@ -5846,9 +5875,14 @@ mod tests {
                 push_credential_scope(SessionEventKind::SpawnFailedReport.as_str(), record_scope),
                 TenantScope::Device
             );
-            for other in DRAINED_KINDS
-                .into_iter()
-                .filter(|k| *k != SessionEventKind::SpawnFailedReport)
+            assert_eq!(
+                push_credential_scope(SessionEventKind::LaunchConsumedAck.as_str(), record_scope),
+                TenantScope::Device
+            );
+            for other in DRAINED_KINDS.into_iter().filter(|k| {
+                *k != SessionEventKind::SpawnFailedReport
+                    && *k != SessionEventKind::LaunchConsumedAck
+            })
             {
                 assert_eq!(
                     push_credential_scope(other.as_str(), record_scope),

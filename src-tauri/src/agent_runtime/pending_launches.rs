@@ -21,13 +21,43 @@
 //! [`super::LaunchSeam`]. There is no second launch path.
 //!
 //! The ledger is closed from both ends of that seam, whichever delivery carried
-//! the launch: an ADMITTED launch POSTs
+//! the launch: a launch that STARTED POSTs
 //! `{coord}/coord/agents/launches/:agent_id/consumed`
-//! ([`post_launch_consumed`]), and a refused one posts the existing
-//! `/agents/:agent_id/spawn-failed` through the refusal arms already in
-//! `spawn_run_task`. A delivery of an `agent_id` this process already admitted
-//! re-sends `consumed` instead of launching again, so a lost `consumed` POST is
-//! healed by the next pass rather than re-listed forever.
+//! ([`post_launch_consumed`]), and one that did not posts the existing
+//! `/agents/:agent_id/spawn-failed` — a refusal at admission (registry, machine
+//! load) from the launch task, a failure after admission (worktree
+//! materialisation, the `claude` spawn) from `run_agent_subprocess`, both as
+//! they did before the ledger existed.
+//!
+//! "Started" is the first successful spawn of the agent process, after its
+//! worktrees are materialised: the point the `spawn-complete` report marks.
+//! Admission is NOT a start. Most launch failures happen between the two (a
+//! worktree `add` refused with `invalid reference` was 12 of 21 in the plan's
+//! Phase 0), and because coord ignores a `spawn-failed` that arrives after
+//! `consumed`, an ack sent at admission would swallow exactly those.
+//!
+//! Once started, the ack is settled durably: retried a bounded number of times,
+//! then spooled to the session outbox
+//! ([`crate::session::launch_consumed_spool`]), which the `CoordSync` drain
+//! delivers across restarts. While a spooled ack is undelivered the replay
+//! treats its agent as already launched ([`poll_pending_launches`]). From
+//! admission onward the in-process admitted set bars a second launch of the
+//! same `agent_id`; a delivery of one already admitted re-sends `consumed`
+//! instead of launching. Admission also withdraws any `spawn-failed` report for
+//! the same agent still waiting in the spool
+//! ([`crate::session::spawn_report_spool::withdraw_spawn_failed`]): it is
+//! superseded.
+//!
+//! ## Ledger contract assumed of coord (Phase 1.2)
+//!
+//! - `consumed` closes the row: `GET pending-launches` stops listing it.
+//! - `spawn-failed` — any reason, `deferred_load:` included — also closes the
+//!   row (coord stamps `refused_at`).
+//! - **`consumed` wins over a later `spawn-failed`**: coord stamps `refused_at`
+//!   only `WHERE consumed_at IS NULL`. That settles the one race the runner
+//!   cannot close alone — a spooled refusal already in flight in the drain when
+//!   a later delivery of the same agent is admitted.
+//! - Both are idempotent, so a replayed duplicate from the spool is harmless.
 //!
 //! ## Wire shape (assumed; coord's routes land in parallel, Phase 1.2)
 //!
@@ -64,7 +94,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use super::{LaunchDelivery, LaunchPayload, PendingListFetchError, PENDING_REPLAY};
+use super::{
+    LaunchDelivery, LaunchPayload, PendingListFetchError, SpawnReportOutcome, PENDING_REPLAY,
+};
 
 /// The replay route, relative to the coord HTTP base.
 const PENDING_LAUNCHES_PATH: &str = "/coord/agents/pending-launches";
@@ -94,8 +126,8 @@ pub(super) struct PendingLaunchRow {
 pub(super) fn parse_pending_launches(
     wire: serde_json::Value,
 ) -> Result<(Vec<PendingLaunchRow>, Vec<String>), String> {
-    let wire: PendingLaunchesWire = serde_json::from_value(wire)
-        .map_err(|e| format!("envelope does not parse: {e:#}"))?;
+    let wire: PendingLaunchesWire =
+        serde_json::from_value(wire).map_err(|e| format!("envelope does not parse: {e:#}"))?;
     let mut rows = Vec::with_capacity(wire.pending.len());
     let mut skipped = Vec::new();
     for (i, raw) in wire.pending.into_iter().enumerate() {
@@ -183,28 +215,62 @@ pub(super) async fn poll_pending_launches(device_id: uuid::Uuid) {
         "agent_runtime: pending-launches poll: {} pending for device_id={device_id} — replaying",
         rows.len()
     );
+    let spool = crate::session::closeout_spool::global();
     for row in rows {
         match replayable_payload(row, device_id) {
-            Ok(payload) => super::spawn_run_task(payload, LaunchDelivery::PendingReplay),
+            Ok(payload) => {
+                if ack_spooled(spool.as_deref(), payload.agent_id) {
+                    info!(
+                        "agent_runtime: pending-launches: agent_id={} was already launched on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
+                        payload.agent_id
+                    );
+                } else {
+                    super::spawn_run_task(payload, LaunchDelivery::PendingReplay);
+                }
+            }
             Err(why) => warn!("agent_runtime: pending-launches: {why}; not launched"),
         }
         PENDING_REPLAY.note_progress();
     }
 }
 
-/// POST `consumed` for a launch this runner ADMITTED, closing its ledger row.
-/// One bounded attempt: a lost ack leaves the row listed, and the next pass's
-/// delivery of it reads as already admitted and re-sends this instead of
-/// launching ([`super::deliver_launch`]). A `404` (coord predates the route) is
-/// logged at debug only.
-pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) {
+/// Is a `consumed` ack for `agent_id` still waiting in the spool? Then this
+/// device admitted the launch — in this process or one before a restart — and
+/// coord simply has not heard yet, so the row must not launch again. An
+/// unreadable spool reads as "not spooled": the in-process dedupe still holds,
+/// and refusing every replay on a disk error would turn the backstop off.
+pub(super) fn ack_spooled(
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+    agent_id: uuid::Uuid,
+) -> bool {
+    let Some(spool) = spool else {
+        return false;
+    };
+    match crate::session::launch_consumed_spool::consumed_ack_is_spooled(spool, agent_id) {
+        Ok(spooled) => spooled,
+        Err(e) => {
+            warn!(
+                "agent_runtime: pending-launches: could not read the outbox for agent_id={agent_id}'s spooled consumed ack ({e}); relying on the in-process dedupe"
+            );
+            false
+        }
+    }
+}
+
+/// One `consumed` POST for a launch this runner ADMITTED, closing its ledger
+/// row, classed like a `spawn-failed` POST: 2xx `Delivered`, 4xx `Rejected`
+/// (coord's verdict — a `404` from a coord that predates the route is logged at
+/// debug only), anything else `Undelivered`. The admission settles it with a
+/// bounded retry and a durable spool (`settle_launch_consumed`).
+pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOutcome {
     let Some(base) = super::connected_coord_base() else {
-        return;
+        warn!("agent_runtime: launch consumed agent_id={agent_id}: no connected coord base");
+        return SpawnReportOutcome::Undelivered;
     };
     let url = format!("{base}/coord/agents/launches/{agent_id}/consumed");
     let Some(client) = crate::coord_http::coord_client() else {
         warn!("agent_runtime: launch consumed agent_id={agent_id}: no shared coord client");
-        return;
+        return SpawnReportOutcome::Undelivered;
     };
     // coord-tenant-scope(session-noop): the path agent_id is the whole key — coord stamps consumed_at on that agent's ledger row after checking the bearer's device against the row's target_device_id, and takes no tenant from the request. Nothing to thread. Terminal.
     match crate::auth::attach_device_auth(client.post(&url))
@@ -215,32 +281,40 @@ pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) {
     {
         Ok(resp) if resp.status().is_success() => {
             debug!("agent_runtime: launch consumed posted agent_id={agent_id}");
+            SpawnReportOutcome::Delivered
         }
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             debug!(
-                "agent_runtime: launch consumed agent_id={agent_id} returned 404 (coord \
-                 predates the launch ledger, or holds no row for this launch)"
+                "agent_runtime: launch consumed agent_id={agent_id} returned 404 (coord predates the launch ledger, or holds no row for this launch)"
             );
+            SpawnReportOutcome::Rejected
         }
-        Ok(resp) => warn!(
-            "agent_runtime: launch consumed POST agent_id={agent_id} returned {} (the next \
-             pending-launches pass re-sends it)",
-            resp.status()
-        ),
-        Err(e) => warn!(
-            "agent_runtime: launch consumed POST agent_id={agent_id} failed: {e:#} (the next \
-             pending-launches pass re-sends it)"
-        ),
+        Ok(resp) => {
+            let status = resp.status();
+            warn!("agent_runtime: launch consumed POST agent_id={agent_id} returned {status}");
+            if status.is_client_error() {
+                SpawnReportOutcome::Rejected
+            } else {
+                SpawnReportOutcome::Undelivered
+            }
+        }
+        Err(e) => {
+            warn!("agent_runtime: launch consumed POST agent_id={agent_id} failed: {e:#}");
+            SpawnReportOutcome::Undelivered
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{
-        deliver_launch, note_launch_admitted, parse_envelope_payload, LaunchDelivery,
-        LaunchDeliveryOutcome, LaunchPayload, LaunchStop,
+        deliver_launch, launch_was_admitted, note_launch_admitted, note_launch_consumed_confirmed,
+        note_launch_run_ended, note_launch_started, parse_envelope_payload, reack_owed,
+        settle_launch_consumed,
+        LaunchAckSettlement, LaunchDelivery, LaunchDeliveryOutcome, LaunchPayload, LaunchStop,
+        SpawnReportOutcome,
     };
-    use super::{parse_pending_launches, replayable_payload};
+    use super::{ack_spooled, parse_pending_launches, replayable_payload};
     use serde_json::json;
 
     /// A launch payload as coord's `LaunchPayload` serializes it.
@@ -389,7 +463,11 @@ mod tests {
         assert_eq!(rows[0].agent_id, good);
         assert_eq!(rows[0].payload.jwt, "j");
         assert_eq!(skipped.len(), 1);
-        assert!(skipped[0].starts_with("row 0 does not parse"), "{}", skipped[0]);
+        assert!(
+            skipped[0].starts_with("row 0 does not parse"),
+            "{}",
+            skipped[0]
+        );
 
         let (rows, skipped) = parse_pending_launches(json!({})).expect("no `pending` key");
         assert!(rows.is_empty() && skipped.is_empty());
@@ -427,5 +505,249 @@ mod tests {
         let ok = replayable_payload(row(agent, device), device).expect("ours");
         assert_eq!(ok.agent_id, agent);
         assert_eq!(ok.claim_token, format!("agent:{agent}"));
+    }
+
+    fn spool_in(dir: &std::path::Path) -> crate::session::closeout_spool::CloseoutSpool {
+        let outbox = std::sync::Arc::new(
+            crate::session::local_store::OutboxWriter::open(dir.join("outbox.jsonl")).unwrap(),
+        );
+        crate::session::closeout_spool::CloseoutSpool::new(outbox, uuid::Uuid::new_v4())
+    }
+
+    fn no_delay(_: u32) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// Review finding A1: an admitted launch's `consumed` ack that coord never
+    /// receives is SPOOLED after its bounded attempts, survives a restart (a
+    /// fresh writer over the same outbox), and makes the replay treat the
+    /// agent as already launched — so a restarted runner does not launch it
+    /// again. A delivered ack spools nothing; a 4xx is coord's verdict and is
+    /// neither retried nor spooled.
+    #[tokio::test]
+    async fn an_undelivered_consumed_ack_is_spooled_and_bars_a_relaunch_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = uuid::Uuid::now_v7();
+        let calls = std::cell::Cell::new(0u32);
+        let settled = {
+            let spool = spool_in(dir.path());
+            settle_launch_consumed(
+                agent,
+                3,
+                no_delay,
+                || {
+                    calls.set(calls.get() + 1);
+                    async { SpawnReportOutcome::Undelivered }
+                },
+                Some(&spool),
+            )
+            .await
+        };
+        assert_eq!(settled, LaunchAckSettlement::Spooled);
+        assert_eq!(calls.get(), 3, "every live attempt is spent before spooling");
+        let restarted = spool_in(dir.path());
+        assert!(ack_spooled(Some(&restarted), agent));
+        assert!(!ack_spooled(Some(&restarted), uuid::Uuid::now_v7()));
+
+        // Delivered on the second attempt: nothing spooled.
+        let delivered_agent = uuid::Uuid::now_v7();
+        let n = std::cell::Cell::new(0u32);
+        let delivered = settle_launch_consumed(
+            delivered_agent,
+            3,
+            no_delay,
+            || {
+                n.set(n.get() + 1);
+                let out = if n.get() == 1 {
+                    SpawnReportOutcome::Undelivered
+                } else {
+                    SpawnReportOutcome::Delivered
+                };
+                async move { out }
+            },
+            Some(&restarted),
+        )
+        .await;
+        assert_eq!(delivered, LaunchAckSettlement::Delivered);
+        assert_eq!(n.get(), 2);
+        assert!(!ack_spooled(Some(&restarted), delivered_agent));
+
+        // A 4xx: one attempt, not spooled.
+        let rejected_agent = uuid::Uuid::now_v7();
+        let r = std::cell::Cell::new(0u32);
+        let rejected = settle_launch_consumed(
+            rejected_agent,
+            3,
+            no_delay,
+            || {
+                r.set(r.get() + 1);
+                async { SpawnReportOutcome::Rejected }
+            },
+            Some(&restarted),
+        )
+        .await;
+        assert_eq!(rejected, LaunchAckSettlement::Rejected);
+        assert_eq!(r.get(), 1);
+        assert!(!ack_spooled(Some(&restarted), rejected_agent));
+
+        // No spool installed: the ack is reported lost, never as spooled.
+        let lost = settle_launch_consumed(
+            uuid::Uuid::now_v7(),
+            1,
+            no_delay,
+            || async { SpawnReportOutcome::Undelivered },
+            None,
+        )
+        .await;
+        assert_eq!(lost, LaunchAckSettlement::Lost);
+    }
+
+    /// The `consumed` ack is sent only once the launch has STARTED, and a
+    /// failure before that start reaches coord as `spawn-failed` with no
+    /// `consumed` ahead of it (coord ignores a `spawn-failed` that follows a
+    /// `consumed`).
+    ///
+    /// Pinned in the source because the start point is deep inside
+    /// `run_agent_subprocess` (worktree materialisation, then the `claude`
+    /// spawn), which no unit test can drive without a real git checkout:
+    /// - the admission (`start_launch_task`) withdraws spooled refusals before
+    ///   the run and sends NO ack of any kind;
+    /// - `run_agent_subprocess` acks through `ack_launch_started` exactly once,
+    ///   inside the `Ok((mut child, preconditions))` arm of the `claude` spawn
+    ///   — after every materialisation step, each of which fails the launch
+    ///   through `spawn-failed` before that arm is reached;
+    /// - nothing else in the runner posts `consumed` except
+    ///   `ack_launch_started` and the re-ack of a delivery already admitted.
+    ///
+    /// Mutants killed: ack at admission (a settle or `post_launch_consumed` in
+    /// `start_launch_task`); ack before the spawn (the call moved above the
+    /// spawn arm); drop the withdraw.
+    #[test]
+    fn consumed_is_acked_only_after_the_launch_starts() {
+        let source = include_str!("../agent_runtime.rs");
+        let (prod, _) = source
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("the test module marker");
+        let fn_body = |signature: &str| -> &str {
+            let (_, rest) = prod
+                .split_once(signature)
+                .unwrap_or_else(|| panic!("{signature} exists"));
+            rest.split_once("\n}\n").expect("its body ends").0
+        };
+
+        let admission = fn_body("fn start_launch_task(");
+        let run = admission
+            .find("run_agent_subprocess(")
+            .expect("the task runs the launch");
+        let withdraw = admission
+            .find("withdraw_spooled_refusals(agent_id, spool.as_deref());")
+            .expect("admission withdraws spooled refusals");
+        assert!(withdraw < run);
+        for ack in [
+            "settle_launch_consumed(",
+            "post_launch_consumed(",
+            "ack_launch_started(",
+        ] {
+            assert!(
+                !admission.contains(ack),
+                "admission must not ack consumed ({ack})"
+            );
+        }
+
+        let subprocess = fn_body("async fn run_agent_subprocess(");
+        assert_eq!(
+            subprocess.matches("ack_launch_started(").count(),
+            1,
+            "run_agent_subprocess acks exactly once"
+        );
+        let spawned = subprocess
+            .find("Ok((mut child, preconditions)) =>")
+            .expect("the claude spawn's success arm");
+        let ack = subprocess
+            .find("tokio::spawn(ack_launch_started(payload.agent_id));")
+            .expect("the started ack");
+        assert!(spawned < ack, "the ack follows the spawn");
+        assert!(
+            subprocess[spawned..ack].contains("if !child_ever_started {"),
+            "only the first successful spawn acks"
+        );
+
+        let calls = |name: &str| {
+            prod.matches(&format!("{name}(")).count() - prod.matches(&format!("fn {name}(")).count()
+        };
+        assert_eq!(calls("ack_launch_started"), 1);
+        assert_eq!(
+            calls("post_launch_consumed")
+                + include_str!("pending_launches.rs")
+                    .split_once("#[cfg(test)]\nmod tests")
+                    .expect("this module's test marker")
+                    .0
+                    .matches("post_launch_consumed(")
+                    .count()
+                - 1,
+            2,
+            "consumed is posted only by ack_launch_started's settle and the re-ack of an admitted delivery"
+        );
+        let started_ack = fn_body("async fn ack_launch_started(");
+        assert!(started_ack.contains("settle_launch_consumed("));
+        assert!(started_ack.contains(".await;"));
+    }
+
+    /// Review finding A4: the admitted set is bounded. An entry leaves only
+    /// once coord CONFIRMED its `consumed` ack and the run ENDED, in either
+    /// order; with either half missing it stays and still bars a relaunch.
+    ///
+    /// Mutants killed: evict on either half alone (the first `true` below
+    /// fails), or never evict (the final `false` fails).
+    #[test]
+    fn an_admitted_entry_is_evicted_only_once_confirmed_and_ended() {
+        for confirm_first in [true, false] {
+            let agent = uuid::Uuid::now_v7();
+            note_launch_admitted(agent);
+            if confirm_first {
+                note_launch_consumed_confirmed(agent);
+            } else {
+                note_launch_run_ended(agent);
+            }
+            assert!(launch_was_admitted(agent), "confirm_first={confirm_first}");
+            if confirm_first {
+                note_launch_run_ended(agent);
+            } else {
+                note_launch_consumed_confirmed(agent);
+            }
+            assert!(!launch_was_admitted(agent), "confirm_first={confirm_first}");
+        }
+        // An unconfirmed ack keeps the entry after the run ends.
+        let unconfirmed = uuid::Uuid::now_v7();
+        note_launch_admitted(unconfirmed);
+        note_launch_run_ended(unconfirmed);
+        assert!(launch_was_admitted(unconfirmed));
+        // Updates for an id never admitted record nothing.
+        let stranger = uuid::Uuid::now_v7();
+        note_launch_consumed_confirmed(stranger);
+        note_launch_run_ended(stranger);
+        assert!(!launch_was_admitted(stranger));
+    }
+
+    /// A re-delivery of an admitted launch re-sends `consumed` only once that
+    /// launch has STARTED. Admitted but not started — still materialising its
+    /// worktrees, or failed there and reported `spawn-failed` — owes no ack:
+    /// sending one would make coord ignore the `spawn-failed`.
+    ///
+    /// Mutant killed: ack at admission — re-ack every `AlreadyAdmitted`
+    /// delivery (the first `false` below becomes `true`).
+    #[test]
+    fn an_admitted_launch_that_has_not_started_is_never_acked() {
+        let agent = uuid::Uuid::now_v7();
+        note_launch_admitted(agent);
+        assert!(!reack_owed(LaunchDeliveryOutcome::AlreadyAdmitted, agent));
+        note_launch_started(agent);
+        assert!(reack_owed(LaunchDeliveryOutcome::AlreadyAdmitted, agent));
+        assert!(!reack_owed(LaunchDeliveryOutcome::InFlight, agent));
+        assert!(!reack_owed(LaunchDeliveryOutcome::Started, agent));
+        assert!(!reack_owed(
+            LaunchDeliveryOutcome::AlreadyAdmitted,
+            uuid::Uuid::now_v7()
+        ));
     }
 }
