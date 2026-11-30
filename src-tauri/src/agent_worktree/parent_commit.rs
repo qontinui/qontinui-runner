@@ -18,7 +18,10 @@
 //! was logged and ignored, followed by a `worktree add` that never checked the
 //! object had arrived.
 //!
-//! [`ensure_parent_commit`] is the one guarantee both paths now share:
+//! [`ensure_parent_commit`] is the one guarantee every cut from a coord-chosen
+//! sha now goes through — the allocate path, the launch path
+//! ([`add_worktree_serialized`], which also holds the materialise lock across
+//! its `git worktree add`) and the sibling store's `ensure_commit`:
 //!
 //! 0. Refuse a `sha` that is not 40 or 64 hex digits before any git call — it
 //!    reaches git's argv, so an option-shaped value (`--upload-pack=…`) must
@@ -39,7 +42,9 @@
 //! logged with git's stderr. If the commit is still absent after both, the
 //! result is [`ParentCommitError::Missing`] naming the sha, the remote URL and
 //! each attempt's outcome, so the spawn-failed reason says why rather than
-//! repeating git's bare `invalid reference`.
+//! repeating git's bare `invalid reference`. URL userinfo (a token in an
+//! `https://user:token@host` remote) is masked in the remote and in every
+//! stderr before it reaches a log line or an error.
 
 use std::path::Path;
 use std::time::Duration;
@@ -105,14 +110,6 @@ pub(crate) enum ParentCommitError {
     InvalidSha { sha: String },
     /// The commit is absent and no fetch brought it.
     Missing(ParentCommitMissing),
-    /// The presence check did not run to completion (its blocking task
-    /// panicked or was cancelled). Whether the commit is present, and how far
-    /// any fetch got, is UNKNOWN.
-    Incomplete {
-        sha: String,
-        checkout: String,
-        detail: String,
-    },
 }
 
 impl std::fmt::Display for ParentCommitError {
@@ -123,20 +120,48 @@ impl std::fmt::Display for ParentCommitError {
                 "parent sha {sha:?} is not a 40- or 64-digit hex object id; no git command was run"
             ),
             Self::Missing(m) => m.fmt(f),
-            Self::Incomplete {
-                sha,
-                checkout,
-                detail,
-            } => write!(
+        }
+    }
+}
+
+impl std::error::Error for ParentCommitError {}
+
+/// Why [`add_worktree_serialized`] added no worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorktreeAddError {
+    /// The parent commit could not be vouched for; `git worktree add` was not
+    /// attempted.
+    Parent(ParentCommitError),
+    /// The parent was present but `git worktree add` failed (git's redacted
+    /// stderr).
+    Add(String),
+    /// The blocking task did not run to completion (it panicked or the
+    /// runtime is shutting down). Whether the commit is present, and whether
+    /// the worktree was added, is UNKNOWN.
+    Incomplete { checkout: String, detail: String },
+}
+
+impl std::fmt::Display for WorktreeAddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parent(e) => write!(f, "git worktree add not attempted: {e}"),
+            Self::Add(e) => write!(f, "git worktree add failed: {e}"),
+            Self::Incomplete { checkout, detail } => write!(
                 f,
-                "the presence check for parent commit {sha} in {checkout} did not complete \
+                "the parent check and worktree add from {checkout} did not complete \
                  (outcome unknown): {detail}"
             ),
         }
     }
 }
 
-impl std::error::Error for ParentCommitError {}
+impl std::error::Error for WorktreeAddError {}
+
+/// Mask `scheme://user:pass@host` userinfo anywhere in `text` (git's stderr
+/// echoes remote URLs), via the runner's one text-wide redactor.
+fn scrub(text: &str) -> String {
+    qontinui_runner_lib::pair::redact_url_userinfo(text)
+}
 
 /// `true` for a full object id: 40 (SHA-1) or 64 (SHA-256) hex digits, either
 /// case. Nothing else may reach git's argv as a parent.
@@ -145,12 +170,13 @@ fn is_object_id(sha: &str) -> bool {
 }
 
 /// Run one git command in `checkout`, bounded by `timeout`. `Ok(stdout)` on
-/// exit 0, else `Err` carrying git's stderr (or the spawn/timeout error).
+/// exit 0, else `Err` carrying git's stderr (or the spawn/timeout error) with
+/// URL userinfo masked, so no credential reaches a log or an error.
 fn git(checkout: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = crate::process_helpers::no_window("git");
     cmd.args(args).current_dir(checkout);
     let out = crate::process_helpers::output_with_timeout(cmd, timeout)
-        .map_err(|e| format!("failed to run git: {e}"))?;
+        .map_err(|e| scrub(&format!("failed to run git: {e}")))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
@@ -158,9 +184,22 @@ fn git(checkout: &Path, args: &[&str], timeout: Duration) -> Result<String, Stri
         Err(if stderr.is_empty() {
             format!("exit {}", out.status)
         } else {
-            stderr
+            scrub(&stderr)
         })
     }
+}
+
+/// `git fetch --no-tags -- origin +refs/heads/<default>:refs/remotes/origin/<default>`,
+/// bounded by [`PARENT_FETCH_TIMEOUT`], outcome logged. `<default>` from
+/// [`super::resolve_local_default_branch`].
+fn fetch_default_branch(checkout: &Path, attempts: &mut Vec<FetchAttempt>) {
+    let default_branch = super::resolve_local_default_branch(checkout);
+    let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
+    fetch(
+        checkout,
+        &["fetch", "--no-tags", "--", "origin", &refspec],
+        attempts,
+    );
 }
 
 /// `sha` must already have passed [`is_object_id`] (so it cannot read as an
@@ -224,13 +263,7 @@ pub(crate) fn ensure_parent_commit(
         return Ok(ParentCommitSource::FetchedBySha);
     }
 
-    let default_branch = super::resolve_local_default_branch(checkout);
-    let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
-    fetch(
-        checkout,
-        &["fetch", "--no-tags", "--", "origin", &refspec],
-        &mut attempts,
-    );
+    fetch_default_branch(checkout, &mut attempts);
     if commit_present(checkout, sha) {
         return Ok(ParentCommitSource::FetchedDefaultBranch);
     }
@@ -240,7 +273,7 @@ pub(crate) fn ensure_parent_commit(
         &["remote", "get-url", "origin"],
         LOCAL_GIT_TIMEOUT,
     )
-    .map(|s| s.trim().to_string())
+    .map(|s| crate::agent_authorization::redact_url(s.trim()))
     .unwrap_or_else(|e| format!("origin URL unreadable: {e}"));
     let missing = ParentCommitMissing {
         sha: sha.to_string(),
@@ -252,30 +285,80 @@ pub(crate) fn ensure_parent_commit(
     Err(ParentCommitError::Missing(missing))
 }
 
-/// [`ensure_parent_commit`] on the blocking pool, serialised against every
-/// other materialisation of the same checkout (the lock
-/// [`super::materialize_serial`] documents). For async callers — the
-/// coord-dispatched launch path. A blocking task that does not complete is
-/// [`ParentCommitError::Incomplete`], never `Missing`.
-pub(crate) async fn ensure_parent_commit_serialized(
-    checkout: &Path,
-    sha: &str,
-) -> Result<ParentCommitSource, ParentCommitError> {
+/// Take `checkout`'s materialise lock (the one [`super::materialize_serial`]
+/// documents) and run `work` on the blocking pool with the guard moved into
+/// it, so the lock is held exactly as long as the git work runs even if the
+/// awaiting future is dropped. `Err(detail)` when the task did not complete.
+async fn serialized_blocking<R, F>(checkout: &Path, work: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
     let serialized = super::checkout_materialize_lock(checkout)
         .lock_owned()
         .await;
-    let (c, s) = (checkout.to_path_buf(), sha.to_string());
     qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         let _serialized = serialized;
-        ensure_parent_commit(&c, &s)
+        work()
     })
     .await
-    .unwrap_or_else(|e| {
-        Err(ParentCommitError::Incomplete {
-            sha: sha.to_string(),
+    .map_err(|e| e.to_string())
+}
+
+/// The coord-dispatched launch's add: [`ensure_parent_commit`] and then
+/// `git worktree add -b <branch> -- <target> <sha>`, both on the blocking pool
+/// under ONE hold of the checkout's materialise lock — the same guard the
+/// allocate path holds across its fetch and add.
+pub(crate) async fn add_worktree_serialized(
+    checkout: &Path,
+    sha: &str,
+    branch: &str,
+    target: &Path,
+) -> Result<ParentCommitSource, WorktreeAddError> {
+    let (c, s, b, t) = (
+        checkout.to_path_buf(),
+        sha.to_string(),
+        branch.to_string(),
+        target.to_string_lossy().into_owned(),
+    );
+    serialized_blocking(checkout, move || {
+        let source = ensure_parent_commit(&c, &s).map_err(WorktreeAddError::Parent)?;
+        crate::worktree::run_git_command(&c, &["worktree", "add", "-b", &b, "--", &t, &s])
+            .map_err(|e| WorktreeAddError::Add(scrub(&e)))?;
+        Ok(source)
+    })
+    .await
+    .unwrap_or_else(|detail| {
+        Err(WorktreeAddError::Incomplete {
             checkout: checkout.display().to_string(),
-            detail: e.to_string(),
+            detail,
         })
+    })
+}
+
+/// The `repo_not_registered` fallback's base: refresh `origin/<default>` with
+/// a bounded fetch (its outcome logged; a failure leaves the last-fetched
+/// ref, which is still a real base), then resolve its sha. On the blocking
+/// pool under the checkout's materialise lock.
+pub(crate) async fn fresh_origin_default_sha(checkout: &Path) -> Result<String, String> {
+    let c = checkout.to_path_buf();
+    serialized_blocking(checkout, move || {
+        let mut attempts = Vec::with_capacity(1);
+        fetch_default_branch(&c, &mut attempts);
+        super::resolve_origin_default_sha(&c).map_err(|e| {
+            let fetch = attempts
+                .first()
+                .map(|a| format!("; `git {}` -> {}", a.command, a.outcome))
+                .unwrap_or_default();
+            format!("{e}{fetch}")
+        })
+    })
+    .await
+    .unwrap_or_else(|detail| {
+        Err(format!(
+            "the origin/<default> refresh in {} did not complete (outcome unknown): {detail}",
+            checkout.display()
+        ))
     })
 }
 
@@ -461,16 +544,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_serialized_door_fetches_too() {
-        let fx = fixture();
-        let sha = push_new_commit(&fx.pusher, "main");
-        assert_eq!(
-            ensure_parent_commit_serialized(&fx.checkout, &sha).await,
-            Ok(ParentCommitSource::FetchedBySha)
-        );
-    }
-
     /// An option-shaped parent never reaches git's argv. The fixture's origin
     /// would accept the fetch, so a mutant that drops the validation runs
     /// `git fetch --no-tags -- origin --upload-pack=…` and fails differently
@@ -515,18 +588,120 @@ mod tests {
         assert!(!is_object_id(&"a".repeat(63)));
     }
 
+    /// The launch add: fetch, then `git worktree add`, under one lock hold.
+    #[tokio::test]
+    async fn the_launch_add_fetches_the_parent_then_adds_the_worktree() {
+        let fx = fixture();
+        let sha = push_new_commit(&fx.pusher, "main");
+        let target = fx.checkout.parent().unwrap().join("launch-wt");
+        assert_eq!(
+            add_worktree_serialized(&fx.checkout, &sha, "agent/launch", &target).await,
+            Ok(ParentCommitSource::FetchedBySha)
+        );
+        assert_eq!(run(&target, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(
+            run(&target, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "agent/launch"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_launch_add_with_an_unfetchable_parent_adds_nothing() {
+        let fx = fixture();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let target = fx.checkout.parent().unwrap().join("launch-wt");
+        let err = add_worktree_serialized(&fx.checkout, sha, "agent/launch", &target)
+            .await
+            .expect_err("unfetchable");
+        assert!(
+            matches!(err, WorktreeAddError::Parent(ParentCommitError::Missing(_))),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().starts_with(&format!(
+                "git worktree add not attempted: parent commit {sha} is not present in "
+            )),
+            "{err}"
+        );
+        assert!(!target.exists());
+    }
+
     /// A blocking task that did not finish reads as UNKNOWN, never as a
     /// missing commit.
     #[test]
-    fn an_incomplete_check_says_the_outcome_is_unknown() {
-        let e = ParentCommitError::Incomplete {
-            sha: "abc".to_string(),
+    fn an_incomplete_add_says_the_outcome_is_unknown() {
+        let e = WorktreeAddError::Incomplete {
             checkout: "/c".to_string(),
             detail: "task panicked".to_string(),
         };
         assert_eq!(
             e.to_string(),
-            "the presence check for parent commit abc in /c did not complete (outcome unknown): task panicked"
+            "the parent check and worktree add from /c did not complete (outcome unknown): task panicked"
         );
+    }
+
+    /// A token in the origin URL never reaches the error text. Kills the
+    /// mutant that skips redaction of the remote or of git's stderr.
+    #[test]
+    fn a_credential_in_the_origin_url_never_reaches_the_error() {
+        let fx = fixture();
+        run(&fx.checkout, &["config", "credential.helper", ""]);
+        run(
+            &fx.checkout,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://x-access-token:SECRET@127.0.0.1:1/r.git",
+            ],
+        );
+        let err =
+            match ensure_parent_commit(&fx.checkout, "0123456789abcdef0123456789abcdef01234567") {
+                Err(ParentCommitError::Missing(m)) => m,
+                other => panic!("expected Missing, got {other:?}"),
+            };
+        assert_eq!(err.remote, "https://***@127.0.0.1:1/r.git");
+        assert_eq!(err.attempts.len(), 2, "{:?}", err.attempts);
+        assert!(err.attempts.iter().all(|a| a.outcome != "ok"));
+        let text = format!("{err} {:?}", err.attempts);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("x-access-token"), "{text}");
+    }
+
+    #[test]
+    fn scrub_masks_userinfo_inside_stderr_text() {
+        assert_eq!(
+            scrub("fatal: unable to access 'https://u:SECRET@github.com/o/r.git/': 403"),
+            "fatal: unable to access 'https://***@github.com/o/r.git/': 403"
+        );
+    }
+
+    /// A server that refuses a by-sha want of a non-tip commit (protocol v0,
+    /// no `uploadpack.allowReachableSHA1InWant`): the default-branch fetch is
+    /// what brings the parent. Kills the mutant that drops that fallback.
+    #[test]
+    fn the_default_branch_fetch_brings_a_non_tip_parent_a_v0_server_refuses() {
+        let fx = fixture();
+        run(&fx.checkout, &["config", "protocol.version", "0"]);
+        let parent = push_new_commit(&fx.pusher, "main");
+        let tip = push_new_commit(&fx.pusher, "main");
+        assert_ne!(parent, tip);
+        assert_eq!(
+            ensure_parent_commit(&fx.checkout, &parent),
+            Ok(ParentCommitSource::FetchedDefaultBranch)
+        );
+        assert_eq!(run(&fx.checkout, &["rev-parse", "origin/main"]), tip);
+    }
+
+    /// The `repo_not_registered` fallback forks off origin's CURRENT default
+    /// head, not the last one this clone fetched. Kills the mutant that drops
+    /// the refresh fetch.
+    #[tokio::test]
+    async fn the_fallback_base_is_origins_current_default_head() {
+        let fx = fixture();
+        let stale = run(&fx.checkout, &["rev-parse", "origin/main"]);
+        let fresh = push_new_commit(&fx.pusher, "main");
+        assert_ne!(stale, fresh);
+        assert_eq!(fresh_origin_default_sha(&fx.checkout).await, Ok(fresh));
     }
 }

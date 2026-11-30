@@ -33,8 +33,6 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
-use crate::worktree::run_git_command;
-
 /// The store's directory name under the agent-worktree root.
 pub(crate) const SIBLING_STORE_DIRNAME: &str = ".siblings";
 
@@ -270,22 +268,13 @@ fn set_dir_mtime(dir: &Path, when: std::time::SystemTime) -> std::io::Result<()>
     handle.set_modified(when)
 }
 
-/// Make sure `sha` is a commit in `canonical`'s object store, fetching once when
-/// it is not (the requested row's locality fetch usually already brought it in).
+/// Make sure `sha` is a commit in `canonical`'s object store — the same
+/// guarantee (hex validation, by-sha then default-branch fetch, typed reason)
+/// every worktree cut uses ([`super::parent_commit::ensure_parent_commit`]).
 fn ensure_commit(canonical: &Path, sha: &str) -> Result<(), String> {
-    let spec = format!("{sha}^{{commit}}");
-    if run_git_command(canonical, &["cat-file", "-e", &spec]).is_ok() {
-        return Ok(());
-    }
-    if let Err(e) = run_git_command(canonical, &["fetch", "origin", sha]) {
-        warn!(
-            "sibling store: fetch of {sha} in {} failed: {e}",
-            canonical.display()
-        );
-    }
-    run_git_command(canonical, &["cat-file", "-e", &spec])
+    super::parent_commit::ensure_parent_commit(canonical, sha)
         .map(|_| ())
-        .map_err(|e| format!("commit {sha} absent from {}: {e}", canonical.display()))
+        .map_err(|e| format!("sibling store: {e}"))
 }
 
 /// `git archive --format=tar -o <file> <sha>`, then unpacked from that file into
@@ -800,7 +789,12 @@ mod tests {
         let (repo, _) = fixture_repo(ws.path());
         let store = ws.path().join(".siblings");
         let err = materialize(&store, &repo, "qontinui-schemas", SHA_A).unwrap_err();
-        assert!(err.contains("absent"), "{err}");
+        assert!(
+            err.starts_with(&format!(
+                "sibling store: parent commit {SHA_A} is not present in "
+            )),
+            "{err}"
+        );
         assert!(!store.join(format!("qontinui-schemas@{SHA_A}")).exists());
     }
 }

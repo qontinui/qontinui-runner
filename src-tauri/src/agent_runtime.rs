@@ -11467,40 +11467,17 @@ async fn add_planned_worktrees(
         }
         // Coord chose `parent_sha` from GitHub; this checkout may never have
         // fetched it, and `worktree add` would then refuse with `invalid
-        // reference`. Fetch it first, or fail naming the sha, the remote and
-        // each fetch's outcome.
-        crate::agent_worktree::parent_commit::ensure_parent_commit_serialized(
+        // reference`. Fetch it first (or fail naming the sha, the remote and
+        // each fetch's outcome), then add — both under one hold of the
+        // checkout's materialise lock, off the async workers.
+        crate::agent_worktree::parent_commit::add_worktree_serialized(
             &repo_root,
             &wt.parent_sha,
+            &wt.branch,
+            wt_path,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("worktree add for {} not attempted: {e}", wt.repo))?;
-        let out = crate::process_helpers::tokio_no_window("git")
-            .args([
-                "-C",
-                repo_root
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("repo_root not UTF-8"))?,
-                "worktree",
-                "add",
-                "-b",
-                &wt.branch,
-                "--",
-                wt_path
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("worktree path not UTF-8"))?,
-                &wt.parent_sha,
-            ])
-            .output()
-            .await?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow::anyhow!(
-                "git worktree add failed for {}: {}",
-                wt.repo,
-                err.trim()
-            ));
-        }
+        .map_err(|e| anyhow::anyhow!("worktree add for {}: {e}", wt.repo))?;
         info!(
             "agent_runtime: materialized worktree {} at {}",
             wt.repo, wt.worktree_path
@@ -25433,7 +25410,7 @@ mod unspawned_door_tests {
     /// The measured 2026-11 defect on the coord-dispatched launch path: coord's
     /// `parent_sha` is origin's NEW default-branch head, which the source
     /// checkout has never fetched. The add half must fetch it first. Kills the
-    /// mutant that drops the `ensure_parent_commit_serialized` call — the add
+    /// mutant that skips `ensure_parent_commit` in `add_worktree_serialized` — the add
     /// then fails with `fatal: invalid reference: <sha>`.
     #[tokio::test]
     async fn a_launch_fetches_a_parent_the_checkout_has_never_seen() {
@@ -25555,7 +25532,7 @@ mod unspawned_door_tests {
         let msg = format!("{err:#}");
         assert!(
             msg.starts_with(&format!(
-                "worktree add for canon not attempted: parent commit {sha} is not present in "
+                "worktree add for canon: git worktree add not attempted: parent commit {sha} is not present in "
             )),
             "{msg}"
         );

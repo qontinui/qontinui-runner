@@ -1862,7 +1862,7 @@ pub async fn allocate_and_materialize_with_claim(
         isolation
     );
     // D3/D6 — the first read of every row: say so when coord did not vouch
-    // for the parent sha, before any locality fetch or `worktree add` acts
+    // for the parent sha, before any parent-commit fetch or `worktree add` acts
     // on it. The sha itself is used exactly as served.
     for w in &coord_resp.worktrees {
         w.parent_sha_provenance
@@ -2173,7 +2173,7 @@ async fn materialize_allocation(
     let mut materialized: Vec<MaterializedWorktree> = Vec::with_capacity(planned.len());
     for row in planned {
         // Concurrent sessions of one repo now materialize side by side, so the
-        // locality fetch and `git worktree add` against one shared checkout are
+        // parent-commit fetch and `git worktree add` against one shared checkout are
         // serialized in-process rather than racing on its ref and worktree locks.
         // In-process only: a second runner instance on the box can still race
         // this checkout, and git's own ref/worktree locks then fail it loudly.
@@ -2755,7 +2755,8 @@ fn worktree_claim_contexts(
         .collect()
 }
 
-/// Materialize one planned row: locality fetch, `git worktree add`, push ref.
+/// Materialize one planned row: make the parent commit present
+/// ([`parent_commit::ensure_parent_commit`]), `git worktree add`, push ref.
 fn materialize_one_worktree(
     planned: PlannedWorktreeRow,
     target_mode: TargetMode,
