@@ -173,7 +173,9 @@ export interface TenancyRepoExpected {
   callerNamedTenantId: string | null;
   callerNamedSource: string | null;
   /** `"agree"` | `"mismatch"` | `"expected_unknown"` | `"answer_unstamped"` |
-   * `"no_repo"`; `null` before the session's first coord tool call. */
+   * `"no_repo"` | `"routed"` | `"routed_unverified"`; `null` before the
+   * session's first coord tool call. `routed*`: coord acted in the tenant the
+   * call's resource belongs to (plan 2026-11-29 Phase 6). */
   verdict: string | null;
   verdictDetail: string | null;
   verdictAt: string | null;
