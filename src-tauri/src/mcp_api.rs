@@ -6498,8 +6498,9 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_sessions_unfinished",
     "coord_set_gate_audience",
     // Plan 2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to
-    // Phase 3/6: set the session's default tenant for resource-less calls
-    // (coord admits it against the device's bindings, `may_act_in`).
+    // Phase 6, allowlisted ahead of coord: the tool itself is that plan's coord
+    // Phase 3 (set the session's default tenant for resource-less calls,
+    // admitted against `may_act_in`). Until it lands coord answers unknown-tool.
     "coord_set_session_tenant",
     "coord_signature",
     "coord_slo_metrics",
@@ -9809,18 +9810,16 @@ async fn coord_mcp_apply_tenant_verdict(
         };
     // A routed answer (plan 2026-11-29-a-session-acts-in-the-tenant-each-
     // operation-belongs-to Phase 6) is judged against the tenants this device
-    // holds. That read touches secure storage, so it is made only when the
-    // answer can carry coord's `acting_tenant` stamp at all.
-    const ACTING_NEEDLE: &[u8] = b"acting_tenant";
-    let held = if response
-        .windows(ACTING_NEEDLE.len())
-        .any(|w| w == ACTING_NEEDLE)
-    {
+    // holds. That read touches secure storage, so it is made only when an
+    // answer actually carries a ROUTED `acting_tenant` stamp — coord also
+    // stamps `source: claim` on most resource-naming calls, which never
+    // consult the held set.
+    let held = if crate::coord_mcp_tenant::response_has_routed_answer(&response) {
         coord_mcp_held_tenants().await
     } else {
         crate::coord_mcp_tenant::HeldTenants {
             held: std::collections::BTreeSet::new(),
-            unread: Some("not read: the answer carries no acting_tenant stamp".to_string()),
+            unread: Some("not read: the answer carries no routed acting_tenant stamp".to_string()),
         }
     };
     let key = nonce.unwrap_or("").to_string();
@@ -9867,26 +9866,17 @@ async fn coord_mcp_apply_tenant_verdict(
 }
 
 /// The tenants this device holds a credential for, as a routed answer's
-/// verdict reads them ([`crate::coord_mcp_tenant::HeldTenants`]): the same
-/// two routes as [`crate::auth::HeldDeviceTenants::holds`] — the per-tenant
-/// slots, and the default binding when the legacy slot is its credential. Read
-/// on the blocking pool, since it touches secure storage. A route that could
-/// not be read is named in `unread`, so "not held" is never inferred from it.
+/// verdict reads them ([`crate::coord_mcp_tenant::HeldTenants`], composed by
+/// [`crate::auth::HeldDeviceTenants::positively_held`]). Read on the blocking
+/// pool, since it touches secure storage. A route that could not be read is
+/// named in `unread`, so "not held" is never inferred from it.
 async fn coord_mcp_held_tenants() -> crate::coord_mcp_tenant::HeldTenants {
     let read = tokio::task::spawn_blocking(|| {
-        let read = crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new());
-        let mut held = std::collections::BTreeSet::new();
-        if let Ok(slots) = &read.slots {
-            held.extend(slots.iter().copied());
-        }
-        if let (crate::auth::BindingTenantRead::Bound(d), Ok(true)) =
-            (read.default_binding, &read.legacy_slot)
-        {
-            held.insert(d);
-        }
+        let (held, unread) = crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new())
+            .positively_held();
         crate::coord_mcp_tenant::HeldTenants {
             held,
-            unread: read.set().err().map(|e| e.to_string()),
+            unread: unread.map(|e| e.to_string()),
         }
     })
     .await;

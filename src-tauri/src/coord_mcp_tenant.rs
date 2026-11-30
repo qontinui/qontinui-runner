@@ -65,9 +65,8 @@
 //! - the held set unreadable → `TENANT UNVERIFIED`, never agreement.
 //!
 //! A `claim`-sourced stamp keeps the comparison above, and stands in for the
-//! `_meta` stamp when coord sent none. Any other source (`fleet`, one this
-//! build does not know) and an answer with no `acting_tenant` keep today's
-//! verdict unchanged.
+//! `_meta` stamp when coord sent none. A source this build does not know and
+//! an answer with no `acting_tenant` keep today's verdict unchanged.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,7 +147,9 @@ pub(crate) const ACTING_TENANT_KEY: &str = "acting_tenant";
 /// The `acting_tenant.source` values that mean coord ROUTED the call away from
 /// the credential's own tenant claim: the resource's proven owner, an
 /// explicit `acting_tenant` argument, the session's default tenant, or the
-/// tenant of an anchored row. `claim` and `fleet` are not routing.
+/// tenant of an anchored row. `claim` is not routing. `session_default` is
+/// listed ahead of coord: it is that plan's coord Phase 3, which coord's
+/// `ActingSource` does not carry yet.
 pub(crate) const ROUTED_SOURCES: &[&str] =
     &["owner_routed", "explicit", "session_default", "anchor_row"];
 
@@ -161,8 +162,9 @@ pub(crate) struct ActingTenantStamp {
     pub tenant_id: Option<Uuid>,
     /// Display only.
     pub tenant_slug: Option<String>,
-    /// `claim | owner_routed | explicit | session_default | anchor_row | fleet`
-    /// — kept verbatim, so a source this build does not know is still named.
+    /// `claim | owner_routed | explicit | anchor_row` (and, from coord Phase
+    /// 3, `session_default`) — kept verbatim, so a source this build does not
+    /// know is still named.
     pub source: Option<String>,
 }
 
@@ -209,10 +211,11 @@ impl ActingTenantStamp {
 }
 
 /// The tenants this device holds a credential for — the ceiling a routed
-/// answer is judged against. Mirrors `auth::HeldDeviceTenants::holds`: a
+/// answer is judged against (`auth::HeldDeviceTenants::positively_held`). A
 /// tenant in `held` is held even when another credential route was
 /// unreadable, but "not held" needs every route read, so a tenant absent from
-/// `held` while `unread` is `Some` is UNKNOWN, never unheld.
+/// `held` while `unread` is `Some` is UNKNOWN, never unheld: at least as
+/// strict as `auth::HeldDeviceTenants::holds`, never looser.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct HeldTenants {
     /// Every tenant a readable route positively holds.
@@ -562,7 +565,8 @@ impl TenantVerdict {
                 RoutedHeld::Held => "routed",
                 // Counted with the mismatches it is reported as.
                 RoutedHeld::Unheld { .. } => "mismatch",
-                RoutedHeld::Unknown { .. } => "expected_unknown",
+                // Its own series: the cwd expectation is not what is unknown.
+                RoutedHeld::Unknown { .. } => "routed_unverified",
             },
         }
     }
@@ -577,9 +581,28 @@ impl TenantVerdict {
             TenantVerdict::Routed { held, .. } => match held {
                 RoutedHeld::Held => 5,
                 RoutedHeld::Unheld { .. } => 1,
-                RoutedHeld::Unknown { .. } => 2,
+                RoutedHeld::Unknown { .. } => 6,
             },
         }
+    }
+}
+
+/// Does any `tools/call` result in this response body carry a ROUTED
+/// `acting_tenant` stamp? The proxy asks before paying for the held-tenant
+/// read, which only a routed answer consults. A body that does not parse
+/// answers `false` (it is forwarded verbatim and never judged as routed).
+pub(crate) fn response_has_routed_answer(response: &[u8]) -> bool {
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(response) else {
+        return false;
+    };
+    let routed = |v: &serde_json::Value| {
+        v.get("result")
+            .and_then(ActingTenantStamp::from_result)
+            .is_some_and(|s| s.is_routed())
+    };
+    match &parsed {
+        serde_json::Value::Array(elems) => elems.iter().any(routed),
+        other => routed(other),
     }
 }
 
@@ -772,8 +795,8 @@ fn routed_notice(answered: &AnsweredBy, source: &str, held: &RoutedHeld) -> Stri
     };
     match held {
         RoutedHeld::Held => format!(
-            "TENANT: answered for {name} ({source}) — coord acted in the tenant this \
-             call's resource belongs to, which this device is bound to."
+            "TENANT: answered for {name} ({source}) — coord acted in this tenant, not this \
+             session's home tenant; this device is bound to it."
         ),
         RoutedHeld::Unheld { held } => {
             let held = if held.is_empty() {
@@ -884,7 +907,8 @@ pub(crate) fn apply_tenant_verdict(
         // A routed answer (plan 2026-11-29 Phase 6) is judged against the
         // held tenants; anything else keeps the cwd comparison. A `claim`
         // `acting_tenant` stands in for the `_meta` stamp when coord sent none
-        // (it names the same answering tenant). `fleet` and unknown sources
+        // (it names the same answering tenant). A source this build does not
+        // know is not read as an answering tenant.
         // are not read as an answering tenant.
         let acting = ActingTenantStamp::from_result(result);
         let (verdict, answered) = match acting.as_ref().and_then(|a| routed_verdict(a, held)) {
@@ -990,18 +1014,19 @@ pub(crate) fn apply_tenant_verdict(
 /// `coord_mcp_tenant_verdict_total{verdict}` — per process since boot, served
 /// on `GET /health` as `coordMcpTenantVerdict`. A series at 0 is "observed
 /// none"; a runner build that serves no such key is UNKNOWN.
-fn verdict_counters() -> &'static [AtomicU64; 6] {
-    static COUNTERS: OnceLock<[AtomicU64; 6]> = OnceLock::new();
+fn verdict_counters() -> &'static [AtomicU64; 7] {
+    static COUNTERS: OnceLock<[AtomicU64; 7]> = OnceLock::new();
     COUNTERS.get_or_init(Default::default)
 }
 
-const VERDICT_LABELS: [&str; 6] = [
+const VERDICT_LABELS: [&str; 7] = [
     "agree",
     "mismatch",
     "expected_unknown",
     "answer_unstamped",
     "no_repo",
     "routed",
+    "routed_unverified",
 ];
 
 /// The latest verdict one nonce's answers reached.
@@ -1943,7 +1968,7 @@ mod tests {
             .unwrap();
             assert!(s.is_routed(), "{routed} is routing");
         }
-        for not_routed in ["claim", "fleet", "something_new"] {
+        for not_routed in ["claim", "something_new"] {
             let s = ActingTenantStamp::from_result(&result_of(&acting_body(
                 &a.to_string(),
                 "x",
@@ -2054,7 +2079,7 @@ mod tests {
             unread: Some("slot store locked".to_string()),
         };
         let (out, verdicts) = apply_held(body.clone(), &resolved(home), &unread);
-        assert_eq!(verdicts[0].verdict.label(), "expected_unknown");
+        assert_eq!(verdicts[0].verdict.label(), "routed_unverified");
         let notice = &texts(&out)[1];
         assert!(
             notice.starts_with("TENANT UNVERIFIED: coord answered for bauhaus-b2b"),
@@ -2072,7 +2097,7 @@ mod tests {
         // A routed stamp naming no tenant is UNKNOWN too, even with a held set.
         let nameless = acting_body("", "x", "owner_routed");
         let (_, verdicts) = apply_held(nameless, &resolved(home), &held_of(&[home]));
-        assert_eq!(verdicts[0].verdict.label(), "expected_unknown");
+        assert_eq!(verdicts[0].verdict.label(), "routed_unverified");
     }
 
     /// A routed answer is judged against the held set even when the session's
@@ -2097,7 +2122,8 @@ mod tests {
     }
 
     /// An answer with no `acting_tenant` keeps today's verdict exactly, and a
-    /// `fleet` stamp is not read as an answering tenant.
+    /// stamp with a source this build does not know is not read as an
+    /// answering tenant.
     #[test]
     fn an_answer_with_no_routing_stamp_keeps_todays_verdict() {
         let (home, other) = (t(0xA1), t(0xB2));
@@ -2110,12 +2136,42 @@ mod tests {
         let (out, v) = apply_held(agree.clone(), &resolved(home), &held);
         assert_eq!(v[0].verdict.label(), "agree");
         assert_eq!(out, agree);
-        // A `fleet` stamp with no `_meta`: unstamped, as before routing.
-        let fleet = acting_body(&home.to_string(), "qontinui", "fleet");
+        // An unknown-source stamp with no `_meta`: unstamped, as before routing.
+        let fleet = acting_body(&home.to_string(), "qontinui", "something_new");
         let req = call("coord_query_health");
         let mut first = || true;
         let (_, v) = apply_tenant_verdict(&req, fleet, &resolved(home), None, &held, &mut first);
         assert_eq!(v[0].verdict.label(), "answer_unstamped");
+    }
+
+    /// The proxy reads the held set only for a body carrying a ROUTED stamp.
+    #[test]
+    fn only_a_routed_stamp_asks_for_the_held_tenant_read() {
+        let a = t(0xA1).to_string();
+        assert!(response_has_routed_answer(&acting_body(
+            &a,
+            "x",
+            "owner_routed"
+        )));
+        assert!(response_has_routed_answer(&acting_body(
+            &a,
+            "x",
+            "anchor_row"
+        )));
+        assert!(!response_has_routed_answer(&acting_body(&a, "x", "claim")));
+        assert!(!response_has_routed_answer(
+            stamped_body(t(1), "x").as_bytes()
+        ));
+        assert!(!response_has_routed_answer(b"not json"));
+        // A batch asks when any element is routed.
+        let one =
+            serde_json::from_slice::<serde_json::Value>(&acting_body(&a, "x", "claim")).unwrap();
+        let two =
+            serde_json::from_slice::<serde_json::Value>(&acting_body(&a, "x", "explicit")).unwrap();
+        let batch = serde_json::to_vec(&serde_json::json!([one.clone(), two])).unwrap();
+        assert!(response_has_routed_answer(&batch));
+        let unrouted = serde_json::to_vec(&serde_json::json!([one])).unwrap();
+        assert!(!response_has_routed_answer(&unrouted));
     }
 
     #[test]
