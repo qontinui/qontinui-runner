@@ -6487,6 +6487,9 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_resolve_origin",
     "coord_resolve_pr_author_session",
     "coord_resolve_session",
+    // Plan 2026-11-29-a-failed-gate-whose-pr-reopened-blocks-its-registrants-finish
+    // Phase 4: the registrant's evidence-checked soft-archive retire verb.
+    "coord_retire_gate",
     "coord_secret_presence",
     "coord_send_message",
     // Plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account
