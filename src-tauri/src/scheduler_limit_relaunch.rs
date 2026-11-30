@@ -29,9 +29,10 @@
 //!
 //! ## The seam
 //!
-//! [`LimitRecovery`] is the three side effects the settle path needs — cool,
-//! read the roster, relaunch — so the scheduler's loop is tested without a
-//! real probe, a real picker or a real `claude`.
+//! [`LimitRecovery`] is the side effects the settle path needs — cool, read
+//! the roster, relaunch onto the decided account, the drain gate — so the
+//! scheduler's loop is tested without a real probe, a real picker or a real
+//! `claude`.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -138,8 +139,12 @@ impl NextAttempt {
 /// What to do after a limited attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelaunchDecision {
-    /// Another account remains: launch the slot again as a new execution.
-    Relaunch,
+    /// Another account remains: launch the slot again as a new execution,
+    /// under exactly `account` (the spawn's account override), so the child
+    /// runs where this decision pointed and not where the picker's snapshot
+    /// would send it (the snapshot reads a FAILED probe as exhausted, which
+    /// this decision does not).
+    Relaunch { account: String },
     /// None remains.
     Exhausted {
         /// Unavailable accounts a successful probe or a limit hit vouches for.
@@ -148,10 +153,6 @@ pub(crate) enum RelaunchDecision {
         /// Unavailable accounts whose probe failed: UNKNOWN, not exhausted.
         probe_failed: Vec<String>,
         next_attempt: NextAttempt,
-        /// The attempts bound (the roster size) stopped the slot while an
-        /// account was still available — the picker kept re-landing on tried
-        /// accounts. NOT "all exhausted", and the row must not say so.
-        bound_reached: bool,
     },
     /// The picker cannot steer (Manual selection, a model gateway).
     NotSteerable {
@@ -164,7 +165,7 @@ impl RelaunchDecision {
     /// The `next_run` this decision stores instead of the cron slot.
     pub fn next_run_override(&self, cron_next: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
         match self {
-            Self::Relaunch => None,
+            Self::Relaunch { .. } => None,
             Self::Exhausted { next_attempt, .. } | Self::NotSteerable { next_attempt, .. } => {
                 next_attempt.override_for(cron_next)
             }
@@ -177,26 +178,18 @@ impl RelaunchDecision {
     /// `next_run`, so the next attempt renders UNKNOWN).
     pub fn message(&self, limited_dir: &str, applied: Option<DateTime<Utc>>) -> Option<String> {
         match self {
-            Self::Relaunch => None,
+            Self::Relaunch { .. } => None,
             Self::Exhausted {
                 exhausted,
                 tried,
                 probe_failed,
                 next_attempt,
-                bound_reached,
             } => {
-                let mut out = if *bound_reached {
-                    format!(
-                        "relaunch bound reached with an account still available (tried: {})",
-                        labels(tried)
-                    )
-                } else {
-                    format!(
-                        "all {} accounts exhausted (tried: {})",
-                        exhausted.len(),
-                        labels(tried)
-                    )
-                };
+                let mut out = format!(
+                    "all {} accounts exhausted (tried: {})",
+                    exhausted.len(),
+                    labels(tried)
+                );
                 if !probe_failed.is_empty() {
                     out.push_str(&format!("; probe failed for: {}", labels(probe_failed)));
                 }
@@ -220,8 +213,14 @@ impl RelaunchDecision {
 /// The pure decision.
 ///
 /// `attempts` is how many attempts this slot has made; the roster size is the
-/// hard bound. `known_resets` carries the KNOWN reset each tried account's own
-/// cooldown was set to (a probe window or a banner), which the roster's probe
+/// hard bound, a safety net only. The settle loop adds every account it
+/// relaunches onto to `tried` BEFORE the spawn, and the account chosen here is
+/// never in `tried`, so each attempt adds one distinct roster account: by the
+/// time `attempts` reaches the roster size every account is tried, and the
+/// bound can never stop a slot while an account is left.
+///
+/// `known_resets` carries the KNOWN reset each tried account's own cooldown
+/// was set to (a probe window or a banner), which the roster's probe
 /// alone may not hold (a spend-cap banner).
 pub(crate) fn decide(
     roster: &Roster,
@@ -270,9 +269,17 @@ pub(crate) fn decide(
         };
     }
 
-    let remains = eligible.iter().any(|a| !unavailable(a));
-    if attempts < roster.accounts.len() && remains {
-        return RelaunchDecision::Relaunch;
+    // The account to relaunch onto: one a successful probe vouches for first
+    // (in roster order, which `build_roster` sorts least-used first), then
+    // one whose probe failed (UNKNOWN, but not known exhausted).
+    let pick = eligible
+        .iter()
+        .filter(|a| !unavailable(a))
+        .min_by_key(|a| a.probe_failed);
+    if let Some(a) = pick.filter(|_| attempts < roster.accounts.len()) {
+        return RelaunchDecision::Relaunch {
+            account: a.dir.clone(),
+        };
     }
 
     let (probe_failed, exhausted): (Vec<_>, Vec<_>) = eligible
@@ -284,7 +291,6 @@ pub(crate) fn decide(
         tried: tried.to_vec(),
         probe_failed: probe_failed.into_iter().map(|a| a.dir.clone()).collect(),
         next_attempt,
-        bound_reached: remains,
     }
 }
 
@@ -317,11 +323,15 @@ pub(crate) trait LimitRecovery: Send + Sync {
     fn cool<'a>(&'a self, dir: &'a str, hit: &'a LimitHit) -> BoxFuture<'a, CoolOutcome>;
     /// The roster as it stands NOW, with `tried` always included.
     fn roster(&self, probe: &[AccountUsageInfo], tried: &[String]) -> Roster;
-    /// Launch the slot again (a fresh pick happens inside the launch).
-    fn relaunch(
+    /// Launch the slot again under exactly `account` — the one relaunch door,
+    /// with no unpinned variant and no default, so every implementor decides
+    /// what to do with the account [`decide`] chose (a default that dropped it
+    /// would silently lose the pinning).
+    fn relaunch_on(
         &self,
         spec: RemoteAgentSpec,
         bound_port: Option<u16>,
+        account: String,
     ) -> BoxFuture<'static, Result<RemoteAgentLaunch, String>>;
     /// Why a NEW session must not be spawned for `task_id` right now: the
     /// coord drain gate defers autonomous spawns. `None` lets it proceed.
@@ -350,18 +360,42 @@ pub(crate) fn build_roster(
                 Some(i) => probe_reads_exhausted(i),
                 None => snapshot_exhausted(&dir),
             };
-            AccountAvailability {
-                valid_credentials: has_valid_creds(&dir),
-                cooled_for: cooled_for(&dir),
-                known_exhausted,
-                probe_failed,
-                known_reset: info
-                    .and_then(|i| exhausted_window_reset(i, now))
-                    .map(|(t, _)| t),
-                dir,
-            }
+            let load = info
+                .filter(|i| i.error.is_none())
+                .map(|i| i.utilization.max(i.session_utilization.unwrap_or(0.0)));
+            (
+                load,
+                AccountAvailability {
+                    valid_credentials: has_valid_creds(&dir),
+                    cooled_for: cooled_for(&dir),
+                    known_exhausted,
+                    probe_failed,
+                    known_reset: info
+                        .and_then(|i| exhausted_window_reset(i, now))
+                        .map(|(t, _)| t),
+                    dir,
+                },
+            )
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // Least-used first. This is deliberately NOT the picker's ranking: the
+    // configured modes (`pick_best_account`) mostly prefer the HIGHEST
+    // expected usage among under-pace accounts, to spend capacity that would
+    // otherwise expire at the reset. A relaunch is different — the slot just
+    // died on a limit — so it takes the account with the most headroom left,
+    // which makes a second limit death least likely. The picker's ranking is
+    // also not reusable here: it lives behind private, global-reading
+    // functions, and `WeightedRandom` (the default) is a random draw. A dir
+    // with no successful probe reading sorts after every measured one; the
+    // sort is stable.
+    let mut accounts = accounts;
+    accounts.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) => a.total_cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let accounts = accounts.into_iter().map(|(_, a)| a).collect();
     Roster {
         accounts,
         picker_block,
@@ -407,12 +441,17 @@ impl LimitRecovery for ProductionLimitRecovery {
         )
     }
 
-    fn relaunch(
+    fn relaunch_on(
         &self,
         spec: RemoteAgentSpec,
         bound_port: Option<u16>,
+        account: String,
     ) -> BoxFuture<'static, Result<RemoteAgentLaunch, String>> {
-        Box::pin(crate::scheduler_remote_agent::launch(spec, bound_port))
+        Box::pin(crate::scheduler_remote_agent::launch(
+            spec,
+            bound_port,
+            Some(account),
+        ))
     }
 
     fn drain_hold(&self, task_id: &str) -> Option<String> {
@@ -476,7 +515,9 @@ mod tests {
                 &no_resets(),
                 now()
             ),
-            RelaunchDecision::Relaunch
+            RelaunchDecision::Relaunch {
+                account: "/h/.claude-ben".into()
+            }
         );
     }
 
@@ -581,7 +622,9 @@ mod tests {
         let roster = steering(vec![a.clone(), c.clone()]);
         assert_eq!(
             decide(&roster, &["/a".into()], 1, &no_resets(), now()),
-            RelaunchDecision::Relaunch,
+            RelaunchDecision::Relaunch {
+                account: "/c".into()
+            },
             "an errored probe keeps the account eligible"
         );
 
@@ -597,6 +640,95 @@ mod tests {
             d.message("/a", None).unwrap(),
             "all 1 accounts exhausted (tried: a); probe failed for: c; next attempt UNKNOWN"
         );
+    }
+
+    /// The relaunch is pinned to the account `decide` chose. With one
+    /// probe-FAILED account among uncooled probe-EXHAUSTED ones, it is the
+    /// failed one — never an exhausted account the picker's snapshot would
+    /// fall back to.
+    #[test]
+    fn a_pool_with_one_failed_probe_relaunches_onto_that_account_not_an_exhausted_one() {
+        let mut tried = acct("/h/.claude-paktis");
+        tried.cooled_for = Some(Duration::from_secs(3600));
+        let mut roster = vec![tried];
+        for d in ["/h/.claude-ben", "/h/.claude-hotmail"] {
+            let mut x = acct(d);
+            x.known_exhausted = true;
+            x.known_reset = Some(at(18, 20));
+            roster.push(x);
+        }
+        let mut c = acct("/h/.claude-niklas");
+        c.probe_failed = true;
+        roster.push(c);
+        assert_eq!(
+            decide(
+                &steering(roster),
+                &["/h/.claude-paktis".into()],
+                1,
+                &no_resets(),
+                now()
+            ),
+            RelaunchDecision::Relaunch {
+                account: "/h/.claude-niklas".into()
+            }
+        );
+    }
+
+    /// An account a successful probe vouches for is preferred over one whose
+    /// probe failed, and `build_roster` ranks the measured ones least-used
+    /// first, so the pinned relaunch goes where headroom is greatest.
+    #[test]
+    fn a_vouched_account_is_preferred_and_the_roster_is_least_used_first() {
+        let mut failed = acct("/failed");
+        failed.probe_failed = true;
+        assert_eq!(
+            decide(
+                &steering(vec![failed, acct("/ok")]),
+                &[],
+                0,
+                &no_resets(),
+                now()
+            ),
+            RelaunchDecision::Relaunch {
+                account: "/ok".into()
+            }
+        );
+
+        let probe = vec![
+            AccountUsageInfo {
+                config_dir: "/busy".into(),
+                utilization: 0.8,
+                ..Default::default()
+            },
+            AccountUsageInfo {
+                config_dir: "/idle".into(),
+                utilization: 0.1,
+                session_utilization: Some(0.2),
+                ..Default::default()
+            },
+            AccountUsageInfo {
+                config_dir: "/err".into(),
+                utilization: 0.0,
+                error: Some("401".into()),
+                ..Default::default()
+            },
+        ];
+        let r = build_roster(
+            vec![
+                "/unprobed".into(),
+                "/err".into(),
+                "/busy".into(),
+                "/idle".into(),
+            ],
+            &probe,
+            None,
+            |_| true,
+            |_| None,
+            |_| false,
+            now(),
+        );
+        let order: Vec<&str> = r.accounts.iter().map(|a| a.dir.as_str()).collect();
+        assert_eq!(order, vec!["/idle", "/busy", "/unprobed", "/err"]);
     }
 
     #[test]
@@ -624,13 +756,14 @@ mod tests {
             |d| d == "/unprobed",
             now(),
         );
-        let err = &r.accounts[0];
+        let by = |d: &str| r.accounts.iter().find(|a| a.dir == d).unwrap();
+        let err = by("/err");
         assert!(err.probe_failed && !err.known_exhausted && err.known_reset.is_none());
-        let full = &r.accounts[1];
+        let full = by("/full");
         assert!(!full.probe_failed && full.known_exhausted);
         assert_eq!(full.known_reset, Some(at(18, 21)));
         assert!(
-            r.accounts[2].known_exhausted,
+            by("/unprobed").known_exhausted,
             "no fresh probe: the snapshot decides"
         );
     }
@@ -689,29 +822,5 @@ mod tests {
             );
             assert!(!msg.contains("accounts exhausted"));
         }
-    }
-
-    #[test]
-    fn the_attempts_bound_with_an_account_left_is_not_reported_as_all_exhausted() {
-        // Two attempts on a two-account roster both re-landed on /a; /b is
-        // still free, but the roster-size bound stops the slot.
-        let mut a = acct("/a");
-        a.cooled_for = Some(Duration::from_secs(600));
-        let d = decide(
-            &steering(vec![a, acct("/b")]),
-            &["/a".into()],
-            2,
-            &no_resets(),
-            now(),
-        );
-        match &d {
-            RelaunchDecision::Exhausted { bound_reached, .. } => assert!(*bound_reached),
-            other => panic!("expected Exhausted, got {other:?}"),
-        }
-        let msg = d
-            .message("/a", None)
-            .expect("an exhausted decision has a message");
-        assert!(msg.starts_with("relaunch bound reached"), "{msg}");
-        assert!(!msg.contains("accounts exhausted"), "{msg}");
     }
 }
