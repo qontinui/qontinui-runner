@@ -571,19 +571,16 @@ impl TenantVerdict {
         }
     }
 
+    /// The counter slot: the position of [`Self::label`] in
+    /// [`VERDICT_LABELS`], so the series a verdict is metered under can never
+    /// drift from the label it reports. Every label is in that table (pinned
+    /// by `every_verdict_label_has_a_counter_series`).
     fn index(&self) -> usize {
-        match self {
-            TenantVerdict::Agree { .. } => 0,
-            TenantVerdict::Mismatch { .. } => 1,
-            TenantVerdict::ExpectedUnknown { .. } => 2,
-            TenantVerdict::AnswerUnstamped => 3,
-            TenantVerdict::NoRepo => 4,
-            TenantVerdict::Routed { held, .. } => match held {
-                RoutedHeld::Held => 5,
-                RoutedHeld::Unheld { .. } => 1,
-                RoutedHeld::Unknown { .. } => 6,
-            },
-        }
+        let label = self.label();
+        VERDICT_LABELS
+            .iter()
+            .position(|l| *l == label)
+            .expect("every verdict label is a VERDICT_LABELS entry")
     }
 }
 
@@ -794,10 +791,9 @@ fn routed_notice(answered: &AnsweredBy, source: &str, held: &RoutedHeld) -> Stri
         (_, None) => "a tenant the stamp does not name".to_string(),
     };
     match held {
-        RoutedHeld::Held => format!(
-            "TENANT: answered for {name} ({source}) — coord acted in this tenant, not this \
-             session's home tenant; this device is bound to it."
-        ),
+        RoutedHeld::Held => {
+            format!("TENANT: answered for {name} ({source}); this device is bound to that tenant.")
+        }
         RoutedHeld::Unheld { held } => {
             let held = if held.is_empty() {
                 "none".to_string()
@@ -909,7 +905,6 @@ pub(crate) fn apply_tenant_verdict(
         // `acting_tenant` stands in for the `_meta` stamp when coord sent none
         // (it names the same answering tenant). A source this build does not
         // know is not read as an answering tenant.
-        // are not read as an answering tenant.
         let acting = ActingTenantStamp::from_result(result);
         let (verdict, answered) = match acting.as_ref().and_then(|a| routed_verdict(a, held)) {
             Some(verdict) => {
@@ -2137,10 +2132,17 @@ mod tests {
         assert_eq!(v[0].verdict.label(), "agree");
         assert_eq!(out, agree);
         // An unknown-source stamp with no `_meta`: unstamped, as before routing.
-        let fleet = acting_body(&home.to_string(), "qontinui", "something_new");
+        let unknown_source = acting_body(&home.to_string(), "qontinui", "something_new");
         let req = call("coord_query_health");
         let mut first = || true;
-        let (_, v) = apply_tenant_verdict(&req, fleet, &resolved(home), None, &held, &mut first);
+        let (_, v) = apply_tenant_verdict(
+            &req,
+            unknown_source,
+            &resolved(home),
+            None,
+            &held,
+            &mut first,
+        );
         assert_eq!(v[0].verdict.label(), "answer_unstamped");
     }
 
@@ -2172,6 +2174,59 @@ mod tests {
         assert!(response_has_routed_answer(&batch));
         let unrouted = serde_json::to_vec(&serde_json::json!([one])).unwrap();
         assert!(!response_has_routed_answer(&unrouted));
+    }
+
+    /// Every verdict arm (each `RoutedHeld` included) is metered under the
+    /// series named by its own label.
+    #[test]
+    fn every_verdict_label_has_a_counter_series() {
+        let ans = AnsweredBy {
+            tenant_id: Some(t(1)),
+            tenant_slug: None,
+            principal_kind: None,
+            observed_at: None,
+        };
+        let routed = |held| TenantVerdict::Routed {
+            answered: ans.clone(),
+            source: "owner_routed".into(),
+            held,
+        };
+        let arms = [
+            TenantVerdict::Agree {
+                source: AgreeSource::Repo,
+            },
+            TenantVerdict::Mismatch {
+                expected: ExpectedTenant {
+                    tenant_ids: vec![t(2)],
+                    repo: None,
+                    source: "x".into(),
+                },
+                answered: ans.clone(),
+            },
+            TenantVerdict::ExpectedUnknown { why: "x".into() },
+            TenantVerdict::AnswerUnstamped,
+            TenantVerdict::NoRepo,
+            routed(RoutedHeld::Held),
+            routed(RoutedHeld::Unheld { held: vec![] }),
+            routed(RoutedHeld::Unknown { why: "x".into() }),
+        ];
+        for v in &arms {
+            assert_eq!(VERDICT_LABELS[v.index()], v.label(), "{v:?}");
+        }
+        assert_eq!(routed(RoutedHeld::Held).label(), "routed");
+        assert_eq!(
+            routed(RoutedHeld::Unheld { held: vec![] }).label(),
+            "mismatch"
+        );
+        assert_eq!(
+            routed(RoutedHeld::Unknown { why: "x".into() }).label(),
+            "routed_unverified"
+        );
+        // Every series is reachable by some arm.
+        let mut seen: Vec<&str> = arms.iter().map(|v| v.label()).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), VERDICT_LABELS.len());
     }
 
     #[test]
