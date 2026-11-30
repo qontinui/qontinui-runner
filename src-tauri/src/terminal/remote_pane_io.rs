@@ -336,18 +336,33 @@ struct ParkedInput {
     /// One entry per `write`, so each leaves as one frame like a live write.
     chunks: Vec<Vec<u8>>,
     bytes: usize,
-    /// Bytes refused because the buffer was full (newest dropped first).
+    /// Bytes refused because the buffer was full. Once any byte is refused,
+    /// EVERY later write is refused too until the bind: delivering a smaller
+    /// later write would leave a hole in the stream (a truncated command
+    /// followed by its Enter).
     dropped: usize,
+    /// The full-buffer notice has been written for this window.
+    notified: bool,
 }
 
 impl ParkedInput {
-    fn park(&mut self, buf: &[u8]) {
-        if self.bytes + buf.len() > PARKED_INPUT_CAP {
-            self.dropped += buf.len();
-        } else {
+    /// Park `buf`, or refuse it. Returns the in-band notice to write when
+    /// this call is the first refusal of the window.
+    fn park(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
+        if self.dropped == 0 && self.bytes + buf.len() <= PARKED_INPUT_CAP {
             self.bytes += buf.len();
             self.chunks.push(buf.to_vec());
+            return None;
         }
+        self.dropped += buf.len();
+        if std::mem::replace(&mut self.notified, true) {
+            return None;
+        }
+        Some(
+            b"\r\n\x1b[1;33m[qontinui] this tab's grant is being renewed and its input buffer is \
+              full - further input is being skipped until it completes\x1b[0m\r\n"
+                .to_vec(),
+        )
     }
 }
 
@@ -421,7 +436,7 @@ pub struct RemotePaneIo {
     /// pane expects (the reconnect splice point), and the exit slot — shared
     /// machinery with `DaemonPaneIo` (see [`PaneOutput`]), keyed by
     /// `grant_jti`.
-    out: PaneOutput,
+    out: Arc<PaneOutput>,
     /// `remote_terminal_detach` is QUEUED at most once per pane. A failed
     /// attempt does not latch, so the `release()` that follows a failed
     /// `kill()` on the close path retries it.
@@ -497,7 +512,7 @@ impl RemotePaneIo {
             awaiting_reattach: AtomicBool::new(false),
             flow_paused: Mutex::new(false),
             sink,
-            out,
+            out: Arc::new(out),
             detach: Mutex::new(DetachOutcome::NotAttempted),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
@@ -656,7 +671,7 @@ impl RemotePaneIo {
         let mut parked = g.parked.take()?;
         let jti = self.grant_jti();
         let mut lost = parked.dropped;
-        let mut why = "were dropped: the buffer was full";
+        let mut why = "were skipped: the buffer was full";
         let chunks = std::mem::take(&mut parked.chunks);
         let mut failed = false;
         for chunk in chunks {
@@ -755,6 +770,13 @@ impl RemotePaneIo {
             &self.terminal_id,
         )?;
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+        if g.parked.is_some() {
+            return Err(
+                "input is parked while the tab's grant is being renewed — no probe is queued \
+                 under the unbound grant"
+                    .to_string(),
+            );
+        }
         if g.snapshot.acks_since_attach == 0 && !target_known_to_ack {
             return Err(format!(
                 "{TARGET_PREDATES_INPUT_ACK}: no input ack has been received on this attachment, \
@@ -980,8 +1002,13 @@ impl RemotePaneIo {
     /// so a reader blocked in `read()` sees EOF. From here on the pane sends
     /// nothing but its detach.
     pub fn mark_exit(&self, code: i32) {
-        self.discard_parked();
+        // The gate shuts FIRST: a writer past this point is refused, and one
+        // already inside holds the interactivity lock until it has parked, so
+        // `discard_parked` (which takes that lock) sees its bytes. Discarding
+        // first left a gap where a writer saw no parked state and sent under
+        // the unbound jti.
         self.close_gate.closed.store(true, Ordering::Release);
+        self.discard_parked();
         self.out.settle(Ok(code));
     }
 
@@ -1156,6 +1183,8 @@ struct FrameWriter {
     sink: Arc<dyn RemoteFrameSink>,
     interactivity: Arc<Mutex<InteractivityState>>,
     close_gate: Arc<CloseGate>,
+    /// For the in-band notice when parked input starts being skipped.
+    out: Arc<PaneOutput>,
 }
 
 impl Write for FrameWriter {
@@ -1183,7 +1212,12 @@ impl Write for FrameWriter {
             .admit("remote_terminal_input", &jti, &self.terminal_id)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
         if let Some(parked) = g.parked.as_mut() {
-            parked.park(buf);
+            let notice = parked.park(buf);
+            // Written outside the interactivity lock.
+            drop(g);
+            if let Some(notice) = notice {
+                self.out.push_local(&notice);
+            }
             return Ok(buf.len());
         }
         send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf)
@@ -1208,6 +1242,7 @@ impl PaneIo for RemotePaneIo {
             sink: self.sink.clone(),
             interactivity: self.interactivity.clone(),
             close_gate: self.close_gate.clone(),
+            out: self.out.clone(),
         }))
     }
 
@@ -1254,6 +1289,8 @@ impl PaneIo for RemotePaneIo {
     fn release(&self, _budget: Duration) -> Result<(), String> {
         // Closing the channel unblocks a reader parked in `recv()`; the
         // detach tells the target this viewer is gone.
+        // Gate first, as in `mark_exit`; `send_detach_once` shuts it again.
+        self.close_gate.closed.store(true, Ordering::Release);
         self.discard_parked();
         self.close_output();
         self.send_detach_once()
@@ -2248,5 +2285,64 @@ pub(crate) mod tests {
             assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
             assert!(frames.iter().all(|f| f["grant_jti"] == "jti-2"));
         }
+    }
+
+    /// A1: once a write has been dropped for want of room, EVERY later write
+    /// is refused until the bind — a smaller write that would still fit must
+    /// not be delivered, or a truncated command plus its Enter reaches the
+    /// target with a hole in between.
+    #[test]
+    fn after_an_over_cap_drop_every_later_write_is_refused() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = Arc::new(pane(&sink, AttachedRing::default()));
+        let mut w = pane.writer().unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        w.write_all(&vec![b'a'; PARKED_INPUT_CAP - 100]).unwrap();
+        w.write_all(&[b'b'; 200]).unwrap();
+        w.write_all(b"\r").unwrap();
+        pane.note_reattached();
+        let data: Vec<u8> = input_frames(&sink)
+            .iter()
+            .flat_map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(data.len(), PARKED_INPUT_CAP - 100);
+        assert!(!data.contains(&b'\r'), "no Enter after a hole");
+    }
+
+    /// A1: the full-buffer notice is written when the first byte is dropped,
+    /// once, not only when the bind finally lands.
+    #[test]
+    fn the_full_buffer_notice_is_pushed_when_the_drop_happens() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = Arc::new(pane(&sink, AttachedRing::default()));
+        let mut w = pane.writer().unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        let mut reader = pane.reader().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let n = reader.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(buf[..n].to_vec());
+        });
+        w.write_all(&vec![b'a'; PARKED_INPUT_CAP]).unwrap();
+        w.write_all(b"x").unwrap();
+        w.write_all(b"y").unwrap();
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a notice arrives before the bind");
+        assert!(String::from_utf8_lossy(&first).contains("being skipped"));
+        pane.mark_exit(0);
+    }
+
+    /// A parked pane queues no zero-byte probe under the unbound jti.
+    #[test]
+    fn a_parked_pane_sends_no_probe() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        assert!(pane.send_input_probe_given(true).is_err());
+        assert!(sink.frames().is_empty());
+        pane.note_reattached();
+        assert!(pane.send_input_probe_given(true).is_ok());
     }
 }
