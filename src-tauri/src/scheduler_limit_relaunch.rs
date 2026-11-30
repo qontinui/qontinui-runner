@@ -192,17 +192,14 @@ impl RelaunchDecision {
                 next_attempt,
             } => {
                 let mut out = if available_untried.is_empty() {
-                    format!(
-                        "all {} accounts exhausted (tried: {})",
-                        exhausted.len(),
-                        labels(tried)
-                    )
+                    match exhausted.len() {
+                        1 => format!("1 account exhausted (tried: {})", labels(tried)),
+                        n => format!("all {n} accounts exhausted (tried: {})", labels(tried)),
+                    }
                 } else {
-                    format!(
-                        "{} accounts exhausted (tried: {})",
-                        exhausted.len(),
-                        labels(tried)
-                    )
+                    let n = exhausted.len();
+                    let noun = if n == 1 { "account" } else { "accounts" };
+                    format!("{n} {noun} exhausted (tried: {})", labels(tried))
                 };
                 if !probe_failed.is_empty() {
                     out.push_str(&format!("; probe failed for: {}", labels(probe_failed)));
@@ -668,7 +665,7 @@ mod tests {
         );
         assert_eq!(
             d.message("/a", None).unwrap(),
-            "all 1 accounts exhausted (tried: a); probe failed for: c; next attempt UNKNOWN"
+            "1 account exhausted (tried: a); probe failed for: c; next attempt UNKNOWN"
         );
     }
 
@@ -848,13 +845,13 @@ mod tests {
         );
         assert!(!msg.contains("all "), "{msg}");
         assert!(
-            msg.starts_with("1 accounts exhausted (tried: .claude-a)"),
+            msg.starts_with("1 account exhausted (tried: .claude-a)"),
             "{msg}"
         );
     }
 
     /// A6: under Manual selection or a gateway the picker cannot steer; the
-    /// message says so instead of "all 1 accounts exhausted".
+    /// message says so instead of "1 account exhausted".
     #[test]
     fn a_picker_that_cannot_steer_says_so_and_never_relaunches() {
         let mut a = acct("/h/.claude");
@@ -877,7 +874,7 @@ mod tests {
                 )),
                 "{msg}"
             );
-            assert!(!msg.contains("accounts exhausted"));
+            assert!(!msg.contains("exhausted (tried"));
         }
     }
 }
