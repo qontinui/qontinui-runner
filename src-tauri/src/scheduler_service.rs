@@ -5302,7 +5302,7 @@ mod tests {
             assert_eq!(s.rows.len(), 2);
             let first = s.rows[0].error_message.as_deref().unwrap();
             assert!(!first.contains("bound reached"), "{first}");
-            assert!(!first.contains("accounts exhausted"), "{first}");
+            assert!(!first.contains("exhausted (tried"), "{first}");
             assert!(s.rows[1].success);
             assert_eq!(s.decision, None);
         }
@@ -5779,7 +5779,7 @@ mod tests {
                     .await;
                 let error = row.error_message.as_deref().unwrap();
                 assert!(
-                    error.ends_with(&format!("all 1 accounts exhausted (tried: a){expected}")),
+                    error.ends_with(&format!("1 account exhausted (tried: a){expected}")),
                     "stub {stub:?}: {error}"
                 );
                 assert!(!service.is_task_running("task-1").await);
