@@ -747,12 +747,29 @@ mod tests {
     use crate::commands::operator_doors::door_reply;
     use crate::coord_drain_state::api_refusal;
     use crate::database::pg::task_runs::FINISHED_TASK_RUN_STATUSES;
-    use crate::mcp::types::{api_error, ApiResponse};
+    use crate::mcp::types::ApiResponse;
     use crate::mcp::unified_workflows::RunUnifiedWorkflowResponse;
     use axum::http::StatusCode;
     use axum::Json;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    /// A run-door error body carrying a typed `code` that no drain-gate
+    /// [`DeferClass`](crate::coord_drain_state::DeferClass) has, so
+    /// `started_task_run` must read it as a plain failure. Built as a literal
+    /// rather than with a free-text constructor, which `expect_ratchet` holds
+    /// at its baseline.
+    fn door_refusal(message: &str, code: &str) -> ApiResponse<()> {
+        ApiResponse {
+            success: false,
+            data: None,
+            error: Some(message.to_string()),
+            error_detail: None,
+            hint: None,
+            code: Some(code.to_string()),
+            refusal: None,
+        }
+    }
 
     // -----------------------------------------------------------------
     // admission — every SpawnDecision arm
@@ -962,8 +979,7 @@ mod tests {
 
     #[test]
     fn any_other_refusal_is_a_failure_naming_the_status() {
-        let mut busy = api_error("busy");
-        busy.code = Some("something_else".to_string());
+        let busy = door_refusal("busy", "something_else");
         assert_eq!(
             started_task_run(&from_the_door(Err((StatusCode::CONFLICT, Json(busy))))),
             Err(MetaWorkflowError::Failed(
@@ -972,7 +988,10 @@ mod tests {
         );
         let not_found = from_the_door(Err((
             StatusCode::NOT_FOUND,
-            Json(api_error("Unified workflow not found: wf-1")),
+            Json(door_refusal(
+                "Unified workflow not found: wf-1",
+                "not_found",
+            )),
         )));
         assert_eq!(
             started_task_run(&not_found),
@@ -1624,7 +1643,10 @@ mod tests {
         let refused = start_run(ledger.clone(), async {
             Ok(from_the_door(Err((
                 StatusCode::NOT_FOUND,
-                Json(api_error("Unified workflow not found: wf-1")),
+                Json(door_refusal(
+                    "Unified workflow not found: wf-1",
+                    "not_found",
+                )),
             ))))
         })
         .await
