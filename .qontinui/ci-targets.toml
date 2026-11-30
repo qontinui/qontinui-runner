@@ -430,6 +430,15 @@ observes = [
 ]
 
 [[targets]]
+name = "paste-arm-retirement:unit-tests"
+observes = [
+  "scripts/ci-paste-arm-retirement.mjs",
+  "scripts/__tests__/ci-paste-arm-retirement.test.mjs",
+  ".github/workflows/paste-arm-retirement.yml",
+  "src-tauri/src/mcp/session_message_poller.rs",
+]
+
+[[targets]]
 name = "benchmark-ipc-selftest"
 observes = [
   "scripts/benchmark-ipc.py",
