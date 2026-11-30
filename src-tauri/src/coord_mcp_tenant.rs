@@ -571,16 +571,24 @@ impl TenantVerdict {
         }
     }
 
-    /// The counter slot: the position of [`Self::label`] in
-    /// [`VERDICT_LABELS`], so the series a verdict is metered under can never
-    /// drift from the label it reports. Every label is in that table (pinned
-    /// by `every_verdict_label_has_a_counter_series`).
+    /// The counter slot in [`VERDICT_LABELS`]. An exhaustive match, so a new
+    /// arm cannot compile without choosing its series (never a runtime panic
+    /// on the proxy path); `every_verdict_label_has_a_counter_series` pins
+    /// that each slot is the one its [`Self::label`] names.
     fn index(&self) -> usize {
-        let label = self.label();
-        VERDICT_LABELS
-            .iter()
-            .position(|l| *l == label)
-            .expect("every verdict label is a VERDICT_LABELS entry")
+        match self {
+            TenantVerdict::Agree { .. } => 0,
+            TenantVerdict::Mismatch { .. } => 1,
+            TenantVerdict::ExpectedUnknown { .. } => 2,
+            TenantVerdict::AnswerUnstamped => 3,
+            TenantVerdict::NoRepo => 4,
+            TenantVerdict::Routed { held, .. } => match held {
+                RoutedHeld::Held => 5,
+                // Reported (and counted) as a mismatch.
+                RoutedHeld::Unheld { .. } => 1,
+                RoutedHeld::Unknown { .. } => 6,
+            },
+        }
     }
 }
 
@@ -791,9 +799,10 @@ fn routed_notice(answered: &AnsweredBy, source: &str, held: &RoutedHeld) -> Stri
         (_, None) => "a tenant the stamp does not name".to_string(),
     };
     match held {
-        RoutedHeld::Held => {
-            format!("TENANT: answered for {name} ({source}); this device is bound to that tenant.")
-        }
+        RoutedHeld::Held => format!(
+            "TENANT: answered for {name} ({source}); this device holds a credential for that \
+             tenant."
+        ),
         RoutedHeld::Unheld { held } => {
             let held = if held.is_empty() {
                 "none".to_string()
