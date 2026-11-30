@@ -4601,14 +4601,16 @@ mod tests {
     }
 
     /// The process table's own section with a long name spelled into pid 5's
-    /// `stat` ahead of the read's own lines, for the two tests below.
+    /// `stat` ahead of the read's own lines, for the two tests below. Framed
+    /// as `head -v` frames it: a blank line ends pid 5's file, ahead of the
+    /// next header.
     fn spelled_into_the_table(name: &str) -> String {
         let fields = "S 1 0 0 0 -1 4194560 251 0 0 0 7 0 0 0 20 0 1 0 337944411 2744320 402";
         let section = guest_section([0, 0, 0, 1000, 0, 0, 0, 0], &[(1, 0, "init", 5, 1)], "", "");
         let first = "==> /proc/1/stat <==\n";
         section.replacen(
             first,
-            &format!("==> /proc/5/stat <==\n5 ({name}) {fields}\n{first}"),
+            &format!("==> /proc/5/stat <==\n5 ({name}) {fields}\n\n{first}"),
             1,
         )
     }
@@ -4643,7 +4645,10 @@ mod tests {
     /// spells too, never stands for the filter's own: that is looked for only
     /// after the read's LAST status line ([`guest_stat_read_failure`]).
     /// Looked for after the first, both lines would count — a whole read
-    /// refused as mangled, and a failed one refused for the wrong reason.
+    /// refused as mangled, and a failed one refused for the wrong reason. A
+    /// status line and a filter line together take more bytes than any name
+    /// in `stat` can hold, a kernel thread's included, so this pins the rule,
+    /// not a reachable forgery.
     #[test]
     fn a_spelled_status_and_filter_line_never_stand_for_the_filters_own() {
         let name = format!("k\n{GUEST_RC_MARKER} 0\n{GUEST_STAT_ERR_MARKER} \n");
