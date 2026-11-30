@@ -678,11 +678,9 @@ pub fn export_all_schemas() -> Value {
     add!("DomainAssignment", qv::DomainAssignment);
     add!("WorkerStatus", qv::WorkerStatus);
     add!("WorkerInstance", qv::WorkerInstance);
-    add!("WorkerCoordinationMessage", qv::WorkerCoordinationMessage);
     add!("WorkerSignal", qv::WorkerSignal);
     add!("Finding", qv::Finding);
     add!("Confidence", qv::Confidence);
-    add!("ExtendIterationsRequest", qv::ExtendIterationsRequest);
     add!("CriterionOverride", qv::CriterionOverride);
     add!("OverrideCollection", qv::OverrideCollection);
     add!("StageTransition", qv::StageTransition);
@@ -1118,8 +1116,12 @@ mod tests {
         // body, plan
         // 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days
         // Phase 1) = 623.
-        // The codegen's "Processing N top-level types" line should read 623 here.
-        assert_eq!(obj.len(), 623, "Expected 623 schema entries");
+        // - WorkerCoordinationMessage and ExtendIterationsRequest (no producer
+        // and no consumer; deleted from qontinui-types, plan
+        // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
+        // Phase 9) = 621.
+        // The codegen's "Processing N top-level types" line should read 621 here.
+        assert_eq!(obj.len(), 621, "Expected 621 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1128,10 +1130,12 @@ mod tests {
             "IterationVerificationResults",
             "TaskCompletionResult",
             "VerificationAgentContext",
+            "WorkerCoordinationMessage",
+            "ExtendIterationsRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),
-                "{removed} was deleted with the orchestrator verifier and must not be exported"
+                "{removed} has no producer and must not be exported"
             );
         }
         for layout in [
