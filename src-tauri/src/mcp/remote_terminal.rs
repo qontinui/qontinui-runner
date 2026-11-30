@@ -4944,10 +4944,6 @@ fn classify_reattach_error(code: &str, just_renewed: bool) -> ReattachStep {
         "attach_grant_unknown" if just_renewed => ReattachStep::Retry,
         "attach_grant_unknown" => ReattachStep::Renew,
         "attach_terminal_mismatch" => ReattachStep::Fatal,
-        // The pane was released (closed by the user) but never settled: there
-        // is nothing left to reattach, so end now rather than retry for the
-        // whole window.
-        "pane_closed" => ReattachStep::Fatal,
         c if is_fatal_remote_error(c) => ReattachStep::Fatal,
         // target_not_connected, relay_disconnected / relay_unavailable,
         // timeout, attach_canceled, and anything this build does not know.
@@ -5112,7 +5108,10 @@ async fn supervise_once(
             }
             Err(e) => e,
         };
-        if pane.is_finished() {
+        // A pane released (closed by the user) but never settled has nothing
+        // left to reattach: stop quietly rather than retry for the whole
+        // window, and leave the pane's exit to whoever closed it.
+        if pane.is_finished() || pane.is_closed() {
             return (None, 0);
         }
         let just_renewed = renewed_at.is_some_and(|t| t.elapsed() < policy.learn_window);
@@ -5291,7 +5290,7 @@ fn wall_until(at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
 
 /// `Some` while the pane is still alive and open.
 fn live_pane(pane: &Weak<RemotePaneIo>) -> Option<Arc<RemotePaneIo>> {
-    pane.upgrade().filter(|p| !p.is_finished())
+    pane.upgrade().filter(|p| !p.is_finished() && !p.is_closed())
 }
 
 /// Renew `pane`'s grant [`RENEW_LEAD`] before each expiry, for as long as the
@@ -5591,7 +5590,7 @@ async fn hand_over_renewed_grant(
             _ = reconnected => {}
         }
     }
-    if pane.is_finished() {
+    if pane.is_finished() || pane.is_closed() {
         pane.end_reattach();
         return;
     }

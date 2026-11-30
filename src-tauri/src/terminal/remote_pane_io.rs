@@ -752,6 +752,13 @@ impl RemotePaneIo {
         self.out.is_finished()
     }
 
+    /// True once the close gate has shut (the pane was detached or released),
+    /// which can precede [`Self::is_finished`]: a released pane is never
+    /// settled. Nothing may be sent for it but its detach.
+    pub fn is_closed(&self) -> bool {
+        self.close_gate.closed.load(Ordering::Acquire)
+    }
+
     /// Queue one output chunk from the target (already decoded). Silently
     /// dropped once the pane is closed — a late frame after exit has nowhere
     /// to go, exactly like bytes after a local PTY's EOF.
