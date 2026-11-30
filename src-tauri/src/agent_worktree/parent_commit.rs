@@ -38,8 +38,11 @@
 //!    resolver, which verifies the ref), resolved inside this function so the
 //!    async caller never runs it on a worker.
 //!
-//! Each fetch is bounded by [`PARENT_FETCH_TIMEOUT`] and every failure is
-//! logged with git's stderr. If the commit is still absent after both, the
+//! The by-sha fetch is bounded by [`PARENT_FETCH_TIMEOUT`] (120 s), the
+//! default-branch fetch by [`DEFAULT_BRANCH_FETCH_TIMEOUT`] (60 s), and every
+//! failure is logged with git's stderr. Worst-case hold of the checkout's
+//! materialise lock on the launch path: 120 s + 60 s of fetches, up to four
+//! 30 s local probes, then the 300 s `git worktree add` — about 10 minutes. If the commit is still absent after both, the
 //! result is [`ParentCommitError::Missing`] naming the sha, the remote URL and
 //! each attempt's outcome, so the spawn-failed reason says why rather than
 //! repeating git's bare `invalid reference`. URL userinfo (a token in an
@@ -51,10 +54,14 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-/// Upper bound on each fetch [`ensure_parent_commit`] runs. A fetch that
+/// Upper bound on the by-sha fetch [`ensure_parent_commit`] runs. A fetch that
 /// blocks on a credential prompt or an unreachable remote is cut off here and
 /// reported as a timed-out attempt.
 pub(crate) const PARENT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Upper bound on the default-branch fallback fetch. Shorter than the by-sha
+/// one: it runs only after that one missed, and the lock is held throughout.
+pub(crate) const DEFAULT_BRANCH_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bound for the local, non-network probes (`cat-file`, `remote get-url`).
 const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -158,8 +165,9 @@ impl std::fmt::Display for WorktreeAddError {
 impl std::error::Error for WorktreeAddError {}
 
 /// Mask `scheme://user:pass@host` userinfo anywhere in `text` (git's stderr
-/// echoes remote URLs), via the runner's one text-wide redactor.
-fn scrub(text: &str) -> String {
+/// echoes remote URLs), via the runner's one text-wide redactor. Shared with
+/// the allocate path's `git worktree add` failure so both doors redact alike.
+pub(super) fn scrub(text: &str) -> String {
     qontinui_runner_lib::pair::redact_url_userinfo(text)
 }
 
@@ -190,7 +198,7 @@ fn git(checkout: &Path, args: &[&str], timeout: Duration) -> Result<String, Stri
 }
 
 /// `git fetch --no-tags -- origin +refs/heads/<default>:refs/remotes/origin/<default>`,
-/// bounded by [`PARENT_FETCH_TIMEOUT`], outcome logged. `<default>` from
+/// bounded by [`DEFAULT_BRANCH_FETCH_TIMEOUT`], outcome logged. `<default>` from
 /// [`super::resolve_local_default_branch`].
 fn fetch_default_branch(checkout: &Path, attempts: &mut Vec<FetchAttempt>) {
     let default_branch = super::resolve_local_default_branch(checkout);
@@ -198,6 +206,7 @@ fn fetch_default_branch(checkout: &Path, attempts: &mut Vec<FetchAttempt>) {
     fetch(
         checkout,
         &["fetch", "--no-tags", "--", "origin", &refspec],
+        DEFAULT_BRANCH_FETCH_TIMEOUT,
         attempts,
     );
 }
@@ -214,9 +223,9 @@ fn commit_present(checkout: &Path, sha: &str) -> bool {
 }
 
 /// Run one fetch, log its outcome, and record it.
-fn fetch(checkout: &Path, args: &[&str], attempts: &mut Vec<FetchAttempt>) {
+fn fetch(checkout: &Path, args: &[&str], timeout: Duration, attempts: &mut Vec<FetchAttempt>) {
     let command = args.join(" ");
-    let outcome = match git(checkout, args, PARENT_FETCH_TIMEOUT) {
+    let outcome = match git(checkout, args, timeout) {
         Ok(_) => {
             info!("parent fetch ok: {} `git {command}`", checkout.display());
             "ok".to_string()
@@ -257,6 +266,7 @@ pub(crate) fn ensure_parent_commit(
     fetch(
         checkout,
         &["fetch", "--no-tags", "--", "origin", sha],
+        PARENT_FETCH_TIMEOUT,
         &mut attempts,
     );
     if commit_present(checkout, sha) {

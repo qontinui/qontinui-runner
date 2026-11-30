@@ -271,7 +271,14 @@ fn set_dir_mtime(dir: &Path, when: std::time::SystemTime) -> std::io::Result<()>
 /// Make sure `sha` is a commit in `canonical`'s object store — the same
 /// guarantee (hex validation, by-sha then default-branch fetch, typed reason)
 /// every worktree cut uses ([`super::parent_commit::ensure_parent_commit`]).
+///
+/// Held under `canonical`'s materialise lock: the fallback fetch writes
+/// `refs/remotes/origin/<default>` in that shared checkout. Called only off the
+/// async workers (`fill_sibling_store` runs on the blocking pool), so the
+/// blocking acquire is sound.
 fn ensure_commit(canonical: &Path, sha: &str) -> Result<(), String> {
+    let lock = super::checkout_materialize_lock(canonical);
+    let _serialized = lock.blocking_lock();
     super::parent_commit::ensure_parent_commit(canonical, sha)
         .map(|_| ())
         .map_err(|e| format!("sibling store: {e}"))

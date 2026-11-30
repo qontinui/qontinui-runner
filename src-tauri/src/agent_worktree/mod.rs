@@ -2755,6 +2755,15 @@ fn worktree_claim_contexts(
         .collect()
 }
 
+/// The allocate path's `git worktree add` failure, with URL userinfo masked
+/// exactly as the launch path masks it ([`parent_commit::scrub`]).
+fn worktree_add_failure(repo: &str, branch: &str, stderr: &str) -> AllocateError {
+    AllocateError::Other(format!(
+        "git worktree add for repo '{repo}' (branch {branch}) failed: {}",
+        parent_commit::scrub(stderr)
+    ))
+}
+
 /// Materialize one planned row: make the parent commit present
 /// ([`parent_commit::ensure_parent_commit`]), `git worktree add`, push ref.
 fn materialize_one_worktree(
@@ -2819,6 +2828,7 @@ fn materialize_one_worktree(
             );
         }
         Err(e) => {
+            let e = parent_commit::scrub(&e);
             warn!(
                 "git worktree add failed: repo={} branch={} path={}: {}",
                 w.repo,
@@ -2826,10 +2836,7 @@ fn materialize_one_worktree(
                 target.display(),
                 e
             );
-            return Err(AllocateError::Other(format!(
-                "git worktree add for repo '{}' (branch {}) failed: {}",
-                w.repo, w.branch, e
-            )));
+            return Err(worktree_add_failure(&w.repo, &w.branch, &e));
         }
     }
 
@@ -3115,6 +3122,22 @@ pub fn coord_ws_to_http(coord_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allocate door redacts a credential URL in `git worktree add`'s
+    /// stderr exactly as the launch door does. Kills the mutant that drops the
+    /// scrub from `worktree_add_failure`.
+    #[test]
+    fn the_allocate_add_failure_masks_a_credential_url() {
+        let e = worktree_add_failure(
+            "r",
+            "agent/x",
+            "fatal: unable to access 'https://x-access-token:SECRET@github.com/o/r.git/': 403",
+        );
+        assert_eq!(
+            e.to_string(),
+            "git worktree add for repo 'r' (branch agent/x) failed: fatal: unable to access 'https://***@github.com/o/r.git/': 403"
+        );
+    }
 
     /// coord#2779 added `sibling_notes`; the runner must decode it (so it can
     /// log it) and must still decode a coord that predates it.
