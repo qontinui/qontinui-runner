@@ -968,7 +968,8 @@ pub(super) fn attribute_build(
 /// Pure: the G6 answer for `worktree` (canonical) — may a build be running in
 /// it? True when there is no snapshot, when any build process's dir could not
 /// be read, when another uid's build was seen but could not be attributed
-/// ([`super::cargo_locks::BuildSnapshot::foreign_unattributable`]), or when
+/// and that uid could build in this worktree ([`foreign_build_may_be_in`]),
+/// or when
 /// any build process — holder or waiter, whatever lock it holds or waits on —
 /// builds anywhere UNDER this worktree. The reclaim executor deletes on
 /// `false`, so every unattributable reading is `true`.
@@ -985,15 +986,53 @@ pub(super) fn attribute_build(
 pub(super) fn g6_build_in(
     worktree: &Path,
     snapshot: Option<&super::cargo_locks::BuildSnapshot>,
+    worktree_owner: WorktreeOwner,
 ) -> bool {
     let Some(snapshot) = snapshot else {
         return true;
     };
-    snapshot.foreign_unattributable
+    foreign_build_may_be_in(&snapshot.foreign_unattributable_uids, worktree_owner)
         || snapshot.procs.iter().any(|p| match p.build_dir.as_deref() {
             None => true,
             Some(dir) => dir.starts_with(worktree),
         })
+}
+
+/// The worktree root as the G6 foreign-build check sees it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorktreeOwner {
+    /// `(owner uid, mode bits)` of the worktree root.
+    Known(u32, u32),
+    /// The root does not exist: no build can run in it.
+    Absent,
+    /// The root could not be stat'ed for another reason: UNKNOWN.
+    Unknown,
+}
+
+/// Pure: may an unattributable build by one of `foreign_uids` be running in a
+/// worktree whose root is `owner`? Only a uid that can WRITE the worktree can
+/// build in it: its owner, or anyone when the worktree is world-writable. An
+/// absent root cannot host a build; an unreadable one is UNKNOWN and counts.
+///
+/// The group-write bit is NOT counted. A worktree group-writable to its
+/// owner's private group (umask 002, as measured on device bcf4751a
+/// 2026-11-30) grants nothing to another uid, and counting the bit would
+/// restore the box-wide hold this narrows away. A foreign uid that shares a
+/// non-private group with the owner is residue. Narrowing to writers keeps a
+/// CI user's builds from holding back reclaim of every agent worktree on a
+/// shared box; an in-tree build is still caught by the inode-matched
+/// [`cargo_lock_held`] check, which needs no access to the process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn foreign_build_may_be_in(foreign_uids: &[u32], owner: WorktreeOwner) -> bool {
+    if foreign_uids.is_empty() {
+        return false;
+    }
+    match owner {
+        WorktreeOwner::Unknown => true,
+        WorktreeOwner::Absent => false,
+        WorktreeOwner::Known(uid, mode) => foreign_uids.contains(&uid) || mode & 0o002 != 0,
+    }
 }
 
 /// G6: is this worktree currently being built? Any signal → skip.
@@ -1015,7 +1054,15 @@ fn worktree_is_building(worktree: &Path, window: Duration) -> bool {
     {
         let snap = super::cargo_locks::build_snapshot(Duration::ZERO);
         let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-        if g6_build_in(&wt, snap.as_deref()) {
+        let owner = {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&wt) {
+                Ok(m) => WorktreeOwner::Known(m.uid(), m.mode()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorktreeOwner::Absent,
+                Err(_) => WorktreeOwner::Unknown,
+            }
+        };
+        if g6_build_in(&wt, snap.as_deref(), owner) {
             return true;
         }
     }
@@ -3068,7 +3115,7 @@ pub(in crate::agent_worktree) mod tests {
     fn snapshot(procs: Vec<BuildProc>) -> BuildSnapshot {
         BuildSnapshot {
             procs,
-            foreign_unattributable: false,
+            foreign_unattributable_uids: Vec::new(),
         }
     }
 
@@ -3141,25 +3188,51 @@ pub(in crate::agent_worktree) mod tests {
 
     #[test]
     fn g6_counts_waiters_and_every_unattributable_build_as_building() {
+        const MINE: WorktreeOwner = WorktreeOwner::Known(1000, 0o40700);
         let wt = Path::new("/w/agent/1/qontinui-runner");
-        assert!(g6_build_in(wt, None), "no snapshot → skip");
+        assert!(g6_build_in(wt, None, MINE), "no snapshot → skip");
         let queued = snapshot(vec![build_proc(
             Some("/w/agent/1/qontinui-runner/src-tauri"),
             false,
             Some(&[]),
         )]);
-        assert!(g6_build_in(wt, Some(&queued)), "a queued cargo here");
+        assert!(g6_build_in(wt, Some(&queued), MINE), "a queued cargo here");
         let blind = snapshot(vec![build_proc(None, true, Some(&[]))]);
-        assert!(g6_build_in(wt, Some(&blind)), "an unreadable build dir");
-        let elsewhere = snapshot(vec![build_proc(Some("/w/x"), true, None)]);
-        assert!(!g6_build_in(wt, Some(&elsewhere)));
-        assert!(!g6_build_in(wt, Some(&snapshot(vec![]))));
-        // Another uid's build the runner could not attribute may be here.
-        let mut foreign = snapshot(vec![]);
-        foreign.foreign_unattributable = true;
         assert!(
-            g6_build_in(wt, Some(&foreign)),
-            "a foreign unattributable build"
+            g6_build_in(wt, Some(&blind), MINE),
+            "an unreadable build dir"
+        );
+        let elsewhere = snapshot(vec![build_proc(Some("/w/x"), true, None)]);
+        assert!(!g6_build_in(wt, Some(&elsewhere), MINE));
+        assert!(!g6_build_in(wt, Some(&snapshot(vec![])), MINE));
+        // Another uid's unattributable build counts only where that uid could
+        // build: a worktree it owns, a world-writable one, or an owner that
+        // could not be read (not an absent one). Group-writable does not count.
+        let mut foreign = snapshot(vec![]);
+        foreign.foreign_unattributable_uids = vec![2000];
+        assert!(
+            !g6_build_in(wt, Some(&foreign), MINE),
+            "a foreign build cannot be in a 0700 worktree it does not own"
+        );
+        assert!(g6_build_in(
+            wt,
+            Some(&foreign),
+            WorktreeOwner::Known(2000, 0o40700)
+        ));
+        assert!(!g6_build_in(
+            wt,
+            Some(&foreign),
+            WorktreeOwner::Known(1000, 0o40775)
+        ));
+        assert!(g6_build_in(
+            wt,
+            Some(&foreign),
+            WorktreeOwner::Known(1000, 0o40777)
+        ));
+        assert!(g6_build_in(wt, Some(&foreign), WorktreeOwner::Unknown));
+        assert!(
+            !g6_build_in(wt, Some(&foreign), WorktreeOwner::Absent),
+            "no build can run in an absent worktree"
         );
         // A build in a checkout NESTED inside the worktree is deleted with it,
         // so G6 counts it even though the census attributes it elsewhere.
@@ -3169,7 +3242,7 @@ pub(in crate::agent_worktree) mod tests {
             Some(&[]),
         )]);
         assert!(
-            g6_build_in(wt, Some(&nested)),
+            g6_build_in(wt, Some(&nested), MINE),
             "a build in a nested checkout"
         );
     }
