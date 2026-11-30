@@ -1119,22 +1119,33 @@ pub(super) fn attribute_build(
 
 /// Pure: the G6 answer for `worktree` (canonical) — may a build be running in
 /// it? True when there is no snapshot, when any build process's dir could not
-/// be read, or when any build process — holder or waiter, whatever lock it
-/// holds or waits on — builds this worktree. The reclaim executor deletes on
+/// be read, when another uid's build was seen but could not be attributed
+/// ([`super::cargo_locks::BuildSnapshot::foreign_unattributable`]), or when
+/// any build process — holder or waiter, whatever lock it holds or waits on —
+/// builds anywhere UNDER this worktree. The reclaim executor deletes on
 /// `false`, so every unattributable reading is `true`.
+///
+/// Unlike [`attribute_build`], a build in a checkout NESTED inside this
+/// worktree (`<wt>/.claude/worktrees/x`) counts: removing the worktree
+/// deletes the nested checkout with it, so its build is live work here.
+///
+/// A cargo the snapshot classified as sweep-driven
+/// ([`super::cargo_locks::classify_holder`] `Sweep`) is not in the snapshot,
+/// so it does not hold a removal back: a sweep is the fleet's own cleanup,
+/// not an agent's build.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn g6_build_in(
     worktree: &Path,
     snapshot: Option<&super::cargo_locks::BuildSnapshot>,
-    is_checkout_root: &dyn Fn(&Path) -> bool,
 ) -> bool {
     let Some(snapshot) = snapshot else {
         return true;
     };
-    snapshot.procs.iter().any(|p| match p.build_dir.as_deref() {
-        None => true,
-        Some(dir) => build_dir_belongs_to_checkout(dir, worktree, is_checkout_root),
-    })
+    snapshot.foreign_unattributable
+        || snapshot.procs.iter().any(|p| match p.build_dir.as_deref() {
+            None => true,
+            Some(dir) => dir.starts_with(worktree),
+        })
 }
 
 /// G6: is this worktree currently being built? Any signal → skip.
@@ -1156,7 +1167,7 @@ fn worktree_is_building(worktree: &Path, window: Duration) -> bool {
     {
         let snap = super::cargo_locks::build_snapshot(Duration::ZERO);
         let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-        if g6_build_in(&wt, snap.as_deref(), &is_checkout_root) {
+        if g6_build_in(&wt, snap.as_deref()) {
             return true;
         }
     }
@@ -3225,7 +3236,10 @@ pub(in crate::agent_worktree) mod tests {
     }
 
     fn snapshot(procs: Vec<BuildProc>) -> BuildSnapshot {
-        BuildSnapshot { procs }
+        BuildSnapshot {
+            procs,
+            foreign_unattributable: false,
+        }
     }
 
     #[test]
@@ -3297,26 +3311,37 @@ pub(in crate::agent_worktree) mod tests {
 
     #[test]
     fn g6_counts_waiters_and_every_unattributable_build_as_building() {
-        let never = |_: &Path| false;
         let wt = Path::new("/w/agent/1/qontinui-runner");
-        assert!(g6_build_in(wt, None, &never), "no snapshot → skip");
+        assert!(g6_build_in(wt, None), "no snapshot → skip");
         let queued = snapshot(vec![build_proc(
             Some("/w/agent/1/qontinui-runner/src-tauri"),
             false,
             Some(&[]),
         )]);
-        assert!(
-            g6_build_in(wt, Some(&queued), &never),
-            "a queued cargo here"
-        );
+        assert!(g6_build_in(wt, Some(&queued)), "a queued cargo here");
         let blind = snapshot(vec![build_proc(None, true, Some(&[]))]);
-        assert!(
-            g6_build_in(wt, Some(&blind), &never),
-            "an unreadable build dir"
-        );
+        assert!(g6_build_in(wt, Some(&blind)), "an unreadable build dir");
         let elsewhere = snapshot(vec![build_proc(Some("/w/x"), true, None)]);
-        assert!(!g6_build_in(wt, Some(&elsewhere), &never));
-        assert!(!g6_build_in(wt, Some(&snapshot(vec![])), &never));
+        assert!(!g6_build_in(wt, Some(&elsewhere)));
+        assert!(!g6_build_in(wt, Some(&snapshot(vec![]))));
+        // Another uid's build the runner could not attribute may be here.
+        let mut foreign = snapshot(vec![]);
+        foreign.foreign_unattributable = true;
+        assert!(
+            g6_build_in(wt, Some(&foreign)),
+            "a foreign unattributable build"
+        );
+        // A build in a checkout NESTED inside the worktree is deleted with it,
+        // so G6 counts it even though the census attributes it elsewhere.
+        let nested = snapshot(vec![build_proc(
+            Some("/w/agent/1/qontinui-runner/.claude/worktrees/x"),
+            true,
+            Some(&[]),
+        )]);
+        assert!(
+            g6_build_in(wt, Some(&nested)),
+            "a build in a nested checkout"
+        );
     }
 
     #[test]
