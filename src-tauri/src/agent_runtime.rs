@@ -1980,27 +1980,96 @@ fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
     })
 }
 
+/// What this process knows about one ADMITTED launch: whether its agent
+/// process has started (the only state in which `consumed` may be sent),
+/// whether coord has confirmed its `consumed` ack (a 2xx), and whether its run
+/// has ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AdmittedLaunch {
+    started: bool,
+    consumed_confirmed: bool,
+    run_ended: bool,
+}
+
 /// The agent_ids this process has ADMITTED — authorized, past the load
-/// admission, handed to `run_agent_subprocess` — for its whole lifetime. One
-/// uuid per launch. A refused, load-deferred or drain-stopped launch is NOT
-/// recorded, so a re-delivery of one of those is judged afresh, exactly as
-/// before the replay existed.
-fn admitted_launches() -> &'static std::sync::Mutex<std::collections::HashSet<uuid::Uuid>> {
-    static ADMITTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>> =
-        std::sync::OnceLock::new();
-    ADMITTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+/// admission, handed to `run_agent_subprocess`. A refused, load-deferred or
+/// drain-stopped launch is NOT recorded, so a re-delivery of one of those is
+/// judged afresh, exactly as before the replay existed.
+///
+/// Bounded (review finding A4): an entry is evicted once coord has CONFIRMED
+/// the `consumed` ack AND the run has ended. From then on nothing re-lists the
+/// launch (its ledger row is closed) and the run holds nothing to protect. An
+/// entry whose ack is still unconfirmed stays, because the replay may list the
+/// row again; across a restart that duty passes to the spooled ack
+/// ([`crate::session::launch_consumed_spool`]).
+#[allow(clippy::type_complexity)]
+fn admitted_launches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>> {
+    static ADMITTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>>,
+    > = std::sync::OnceLock::new();
+    ADMITTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Record that `agent_id` was admitted. Called while the launch's stop entry
 /// is still held (see [`register_launch_stop`]).
 fn note_launch_admitted(agent_id: uuid::Uuid) {
-    lock_recover(admitted_launches(), "admitted_launches").insert(agent_id);
+    lock_recover(admitted_launches(), "admitted_launches")
+        .entry(agent_id)
+        .or_default();
 }
 
-/// Was `agent_id` admitted by this process? Monotonic: once true, true for the
-/// process lifetime.
+/// Apply `update` to an admitted entry, evicting it once it is both confirmed
+/// and ended. No-op for an id that is not (or no longer) recorded.
+fn update_admitted(agent_id: uuid::Uuid, update: impl FnOnce(&mut AdmittedLaunch)) {
+    let mut admitted = lock_recover(admitted_launches(), "admitted_launches");
+    let evict = match admitted.get_mut(&agent_id) {
+        Some(entry) => {
+            update(entry);
+            entry.consumed_confirmed && entry.run_ended
+        }
+        None => false,
+    };
+    if evict {
+        admitted.remove(&agent_id);
+    }
+}
+
+/// The admitted launch's agent process has spawned for the first time.
+fn note_launch_started(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.started = true);
+}
+
+/// Has the admitted `agent_id` started? `false` for an id not recorded.
+fn launch_has_started(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .get(&agent_id)
+        .is_some_and(|e| e.started)
+}
+
+/// Does a delivery with this `outcome` owe coord a re-sent `consumed`? Only a
+/// delivery of a launch that was admitted AND has started: one admitted but
+/// still materialising (or that failed before its start, and so reported
+/// `spawn-failed`) must not be acked, because coord ignores a `spawn-failed`
+/// that follows a `consumed`.
+fn reack_owed(outcome: LaunchDeliveryOutcome, agent_id: uuid::Uuid) -> bool {
+    outcome == LaunchDeliveryOutcome::AlreadyAdmitted && launch_has_started(agent_id)
+}
+
+/// coord answered the `consumed` ack with a 2xx.
+fn note_launch_consumed_confirmed(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.consumed_confirmed = true);
+}
+
+/// The admitted launch's run task is done (called while its stop entry is
+/// still held).
+fn note_launch_run_ended(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.run_ended = true);
+}
+
+/// Is `agent_id` recorded as admitted by this process (and not yet evicted)?
 fn launch_was_admitted(agent_id: uuid::Uuid) -> bool {
-    lock_recover(admitted_launches(), "admitted_launches").contains(&agent_id)
+    lock_recover(admitted_launches(), "admitted_launches").contains_key(&agent_id)
 }
 
 /// Which delivery carried a coord agent launch to [`spawn_run_task`].
@@ -2199,13 +2268,20 @@ fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery) {
     // the live run's stop token and make it unstoppable. It is NOT reported as
     // spawn-failed: the original run is alive (or ran), and a failure post
     // would tell coord otherwise. A delivery of a launch this process already
-    // ADMITTED re-sends `consumed` instead, so a lost ack is healed by the next
-    // replay pass rather than re-listed forever.
+    // admitted AND started re-sends `consumed` instead, so a lost ack is healed
+    // by the next replay pass rather than re-listed forever.
     let agent_id = payload.agent_id;
-    if deliver_launch(payload, delivery, start_launch_task)
-        == LaunchDeliveryOutcome::AlreadyAdmitted
-    {
-        tokio::spawn(pending_launches::post_launch_consumed(agent_id));
+    let outcome = deliver_launch(payload, delivery, start_launch_task);
+    if reack_owed(outcome, agent_id) {
+        // One live attempt and no spool: the start already settled (and, if it
+        // had to, spooled) this ack; this only shortcuts a lost one.
+        tokio::spawn(async move {
+            if pending_launches::post_launch_consumed(agent_id).await
+                == SpawnReportOutcome::Delivered
+            {
+                note_launch_consumed_confirmed(agent_id);
+            }
+        });
     }
 }
 
@@ -2329,12 +2405,20 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         }
         // ADMITTED. Recorded while the stop entry is still held, so no later
         // delivery of this agent_id — live frame or replay — launches it again
-        // (`register_launch_stop`). Then close coord's launch-ledger row,
-        // detached so a slow coord never delays the launch; whichever delivery
-        // carried it, this is the one `consumed` the launch owes. A refusal
-        // above posted `spawn-failed` instead.
+        // in this process (`register_launch_stop`). Any refusal of this agent
+        // spooled earlier (a `deferred_load:` report still in the outbox) is
+        // withdrawn: it is superseded, and replaying it now would tell coord a
+        // running agent never started (review finding A2).
+        //
+        // The `consumed` ack is NOT sent here. Admission is not a start: the
+        // worktree materialisation inside `run_agent_subprocess` is where most
+        // launches fail, that failure must reach coord as `spawn-failed`, and
+        // coord ignores a `spawn-failed` that arrives after `consumed`. The ack
+        // is sent from `run_agent_subprocess` once the agent process has
+        // actually spawned ([`ack_launch_started`]).
         note_launch_admitted(agent_id);
-        tokio::spawn(pending_launches::post_launch_consumed(agent_id));
+        let spool = crate::session::closeout_spool::global();
+        withdraw_spooled_refusals(agent_id, spool.as_deref());
         // Armed from admission on: `run_agent_subprocess` may register a proxy
         // nonce, a live agent token and daemons, and a panic inside it must not
         // leak them. See [`AgentRunTeardown`].
@@ -2349,8 +2433,139 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         // registering; otherwise it could strip a newer run's token, nonces and
         // daemons.
         drop(teardown);
+        // Still under the stop entry: a confirmed, ended launch is evicted
+        // from the admitted set here (review finding A4).
+        note_launch_run_ended(agent_id);
         drop(stop_registration);
     });
+}
+
+/// Settle the launch-ledger `consumed` ack for a launch that has STARTED: its
+/// worktrees are materialised and its agent process has spawned (the point the
+/// `spawn-complete` report also marks). Bounded retry, then the durable spool
+/// ([`settle_launch_consumed`]); a 2xx confirms the admitted-set entry so it
+/// can be evicted once the run ends.
+///
+/// Only ever called from `run_agent_subprocess` on the first successful spawn —
+/// never at admission. coord treats `consumed` as final and ignores a later
+/// `spawn-failed`, so an ack sent before the start would swallow a
+/// materialisation failure (a worktree `add` refused with `invalid reference`
+/// was 12 of 21 launch failures in the plan's Phase 0), which must instead
+/// reach coord as `spawn-failed`.
+async fn ack_launch_started(agent_id: uuid::Uuid) {
+    note_launch_started(agent_id);
+    let spool = crate::session::closeout_spool::global();
+    let ack = settle_launch_consumed(
+        agent_id,
+        LAUNCH_CONSUMED_ATTEMPTS,
+        launch_deferral_retry_delay,
+        || pending_launches::post_launch_consumed(agent_id),
+        spool.as_deref(),
+    )
+    .await;
+    if ack == LaunchAckSettlement::Delivered {
+        note_launch_consumed_confirmed(agent_id);
+    }
+}
+
+/// Live attempts for a started launch's `consumed` ack before it is spooled.
+/// The same bound (and 2 s / 4 s backoff) as a launch deferral report: at most
+/// three 5 s POSTs and 6 s of backoff, off the spawn path.
+const LAUNCH_CONSUMED_ATTEMPTS: u32 = 3;
+
+/// What finally became of an admitted launch's `consumed` ack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAckSettlement {
+    /// coord took it (2xx): the ledger row is closed.
+    Delivered,
+    /// coord refused it (4xx — e.g. a coord predating the ledger has no
+    /// route). Its verdict; never spooled.
+    Rejected,
+    /// Undelivered after every live attempt and written to the session outbox;
+    /// the `CoordSync` drain delivers it, and until then it bars a re-launch
+    /// across a restart.
+    Spooled,
+    /// Undelivered and no durable store (no spool installed, or its write
+    /// failed). Logged at warn.
+    Lost,
+}
+
+/// Post the `consumed` ack up to `attempts` times (retrying only the
+/// undelivered class), then settle it: still UNDELIVERED → spooled
+/// ([`crate::session::launch_consumed_spool`]). Never a single fire-and-forget
+/// POST: an ack that is neither delivered nor durably kept is what lets a
+/// restarted runner launch the same agent again.
+async fn settle_launch_consumed<P, Fut>(
+    agent_id: uuid::Uuid,
+    attempts: u32,
+    retry_delay: fn(u32) -> Duration,
+    mut post: P,
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+) -> LaunchAckSettlement
+where
+    P: FnMut() -> Fut,
+    Fut: std::future::Future<Output = SpawnReportOutcome>,
+{
+    let mut outcome = SpawnReportOutcome::Undelivered;
+    for attempt in 0..attempts {
+        outcome = post().await;
+        if outcome != SpawnReportOutcome::Undelivered {
+            break;
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(retry_delay(attempt)).await;
+        }
+    }
+    match outcome {
+        SpawnReportOutcome::Delivered => LaunchAckSettlement::Delivered,
+        SpawnReportOutcome::Rejected => LaunchAckSettlement::Rejected,
+        SpawnReportOutcome::Undelivered => {
+            let Some(spool) = spool else {
+                warn!(
+                    "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) and NO durable spool is installed — a runner restart before coord hears it may re-launch this agent"
+                );
+                return LaunchAckSettlement::Lost;
+            };
+            match crate::session::launch_consumed_spool::spool_launch_consumed(spool, agent_id) {
+                Ok(spooled) => {
+                    warn!(
+                        "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) — spooled to the session outbox (lane {}, seq {}); the coord drain delivers it",
+                        spooled.session_id, spooled.seq
+                    );
+                    LaunchAckSettlement::Spooled
+                }
+                Err(e) => {
+                    warn!(
+                        "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) and the outbox spool FAILED ({e}) — a runner restart before coord hears it may re-launch this agent"
+                    );
+                    LaunchAckSettlement::Lost
+                }
+            }
+        }
+    }
+}
+
+/// Withdraw any spooled `spawn-failed` report for an agent being admitted
+/// ([`crate::session::spawn_report_spool::withdraw_spawn_failed`]). Best
+/// effort: a failed withdraw is logged, and coord's own rule (a `refused_at` is
+/// stamped only while `consumed_at` is unset) still keeps the launch counted
+/// as started.
+fn withdraw_spooled_refusals(
+    agent_id: uuid::Uuid,
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+) {
+    let Some(spool) = spool else {
+        return;
+    };
+    match crate::session::spawn_report_spool::withdraw_spawn_failed(spool, agent_id) {
+        Ok(0) => {}
+        Ok(n) => info!(
+            "agent_runtime: agent_id={agent_id} admitted — withdrew {n} spooled spawn-failed report(s) it supersedes"
+        ),
+        Err(e) => warn!(
+            "agent_runtime: agent_id={agent_id} admitted, but withdrawing its spooled spawn-failed report(s) failed ({e})"
+        ),
+    }
 }
 
 // =============================================================================
@@ -11533,6 +11748,14 @@ async fn run_agent_subprocess(
         .await
         {
             Ok((mut child, preconditions)) => {
+                // The launch has STARTED — worktrees materialised, agent
+                // process spawned — for the first time: settle coord's
+                // launch-ledger `consumed` ack now, and never earlier (see
+                // [`ack_launch_started`]). Detached, so the child's stdout pump
+                // is never held behind the ack's bounded retry.
+                if !child_ever_started {
+                    tokio::spawn(ack_launch_started(payload.agent_id));
+                }
                 child_ever_started = true;
                 let pid = child.id().map(|p| p as i64);
                 // Exempt this headless child from the session-tracking health
