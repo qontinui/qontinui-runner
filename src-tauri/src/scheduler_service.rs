@@ -251,6 +251,11 @@ pub struct SchedulerService {
     /// `2026-11-13-devops-scheduled-remote-agent-relaunches-into-an-exhausted-account`).
     /// The production probe, picker and spawn; a fake in tests.
     limit_recovery: Arc<dyn crate::scheduler_limit_relaunch::LimitRecovery>,
+    /// Test seam: when set, [`Self::write_next_run_after_limit`] returns this
+    /// instead of touching the store, so a test can drive
+    /// [`Self::finalize_limited_execution`] with a LANDED write.
+    #[cfg(test)]
+    next_run_write_stub: Option<Option<Option<DateTime<Utc>>>>,
 }
 
 /// What one settled slot did — every history row it wrote, in order, and the
@@ -278,6 +283,8 @@ impl SchedulerService {
             probe_gate: crate::scheduler_probe::ProbeGate::new(),
             pass_lock: tokio::sync::Mutex::new(()),
             limit_recovery: Arc::new(crate::scheduler_limit_relaunch::ProductionLimitRecovery),
+            #[cfg(test)]
+            next_run_write_stub: None,
         }
     }
 
@@ -292,6 +299,8 @@ impl SchedulerService {
             probe_gate: crate::scheduler_probe::ProbeGate::new(),
             pass_lock: tokio::sync::Mutex::new(()),
             limit_recovery: Arc::new(crate::scheduler_limit_relaunch::ProductionLimitRecovery),
+            #[cfg(test)]
+            next_run_write_stub: None,
         }
     }
 
@@ -1603,6 +1612,13 @@ impl SchedulerService {
                 }
             };
 
+            // Every attempt added one distinct account to `tried` (the limited
+            // dir on the first, the decided account before each relaunch), so
+            // the attempts bound in `decide` can never trip with one left.
+            debug_assert!(
+                tried.len() >= attempts,
+                "tried ({tried:?}) must grow by one distinct account per attempt ({attempts})"
+            );
             let roster = self.limit_recovery.roster(&probe, &tried);
             let decision = decide(&roster, &tried, attempts, &known_resets, Utc::now());
             if let RelaunchDecision::Relaunch { account } = &decision {
@@ -1776,6 +1792,10 @@ impl SchedulerService {
         task_id: &str,
         decision: Option<&crate::scheduler_limit_relaunch::RelaunchDecision>,
     ) -> Option<Option<DateTime<Utc>>> {
+        #[cfg(test)]
+        if let Some(stubbed) = self.next_run_write_stub {
+            return stubbed;
+        }
         let pg = match self.pg() {
             Ok(pg) => pg,
             Err(e) => {
@@ -5537,6 +5557,7 @@ mod tests {
                 exhausted: vec!["/a".into()],
                 tried: vec!["/a".into()],
                 probe_failed: vec![],
+                available_untried: vec![],
                 next_attempt: NextAttempt {
                     soonest_known,
                     unknown_for,
@@ -5671,6 +5692,7 @@ mod tests {
                 exhausted: vec!["/a".into()],
                 tried: vec!["/a".into()],
                 probe_failed: vec![],
+                available_untried: vec![],
                 next_attempt: NextAttempt {
                     soonest_known: Some(t),
                     unknown_for,
@@ -5715,6 +5737,53 @@ mod tests {
                 ),
                 "{partly}"
             );
+        }
+
+        /// The landed-write path, through `finalize_limited_execution`'s own
+        /// composition: the row names the time only when the writer reports
+        /// it stored one (`Some(Some(T))`); the cron slot standing
+        /// (`Some(None)`) or no landed write (`None`) renders UNKNOWN. Fails
+        /// if the value the write returned were dropped before the render.
+        #[tokio::test]
+        async fn finalize_renders_the_next_run_the_write_landed() {
+            use crate::scheduler_limit_relaunch::{NextAttempt, RelaunchDecision};
+            let t = Utc.with_ymd_and_hms(2099, 11, 14, 20, 0, 0).unwrap();
+            let decision = RelaunchDecision::Exhausted {
+                exhausted: vec!["/a".into()],
+                tried: vec!["/a".into()],
+                probe_failed: vec![],
+                available_untried: vec![],
+                next_attempt: NextAttempt {
+                    soonest_known: Some(t),
+                    unknown_for: vec![],
+                },
+            };
+            for (stub, expected) in [
+                (Some(Some(t)), "; next attempt at 2099-11-14T20:00:00Z"),
+                (Some(None), "; next attempt UNKNOWN"),
+                (None, "; next attempt UNKNOWN"),
+            ] {
+                let mut service = SchedulerService::new(None);
+                service.next_run_write_stub = Some(stub);
+                assert!(service.try_mark_running("task-1").await);
+                let record = <TaskExecutionRecord as TaskExecutionRecordExt>::new();
+                let execution_id = record.execution_id.clone();
+                let row = service
+                    .finalize_limited_execution(
+                        "task-1",
+                        &execution_id,
+                        record,
+                        "limit hit".to_string(),
+                        Some((&decision, "/a")),
+                    )
+                    .await;
+                let error = row.error_message.as_deref().unwrap();
+                assert!(
+                    error.ends_with(&format!("all 1 accounts exhausted (tried: a){expected}")),
+                    "stub {stub:?}: {error}"
+                );
+                assert!(!service.is_task_running("task-1").await);
+            }
         }
     }
 }

@@ -152,6 +152,11 @@ pub(crate) enum RelaunchDecision {
         tried: Vec<String>,
         /// Unavailable accounts whose probe failed: UNKNOWN, not exhausted.
         probe_failed: Vec<String>,
+        /// Accounts still available when the attempts bound stopped the slot.
+        /// Empty in every reachable case (each attempt tries one distinct
+        /// roster account, so the bound trips only once none is left); when
+        /// it is not, the row names them instead of claiming all exhausted.
+        available_untried: Vec<String>,
         next_attempt: NextAttempt,
     },
     /// The picker cannot steer (Manual selection, a model gateway).
@@ -183,15 +188,30 @@ impl RelaunchDecision {
                 exhausted,
                 tried,
                 probe_failed,
+                available_untried,
                 next_attempt,
             } => {
-                let mut out = format!(
-                    "all {} accounts exhausted (tried: {})",
-                    exhausted.len(),
-                    labels(tried)
-                );
+                let mut out = if available_untried.is_empty() {
+                    format!(
+                        "all {} accounts exhausted (tried: {})",
+                        exhausted.len(),
+                        labels(tried)
+                    )
+                } else {
+                    format!(
+                        "{} accounts exhausted (tried: {})",
+                        exhausted.len(),
+                        labels(tried)
+                    )
+                };
                 if !probe_failed.is_empty() {
                     out.push_str(&format!("; probe failed for: {}", labels(probe_failed)));
+                }
+                if !available_untried.is_empty() {
+                    out.push_str(&format!(
+                        "; attempts bound reached with {} still available",
+                        labels(available_untried)
+                    ));
                 }
                 out.push_str("; ");
                 out.push_str(&next_attempt.render(applied));
@@ -217,7 +237,10 @@ impl RelaunchDecision {
 /// relaunches onto to `tried` BEFORE the spawn, and the account chosen here is
 /// never in `tried`, so each attempt adds one distinct roster account: by the
 /// time `attempts` reaches the roster size every account is tried, and the
-/// bound can never stop a slot while an account is left.
+/// bound can never stop a slot while an account is left. Should it ever trip
+/// with an account left anyway, the decision carries that account in
+/// `available_untried`, so the row names it rather than claiming all
+/// accounts exhausted.
 ///
 /// `known_resets` carries the KNOWN reset each tried account's own cooldown
 /// was set to (a probe window or a banner), which the roster's probe
@@ -281,6 +304,12 @@ pub(crate) fn decide(
             account: a.dir.clone(),
         };
     }
+    // Reached with an account still available only when the bound tripped.
+    let available_untried: Vec<String> = eligible
+        .iter()
+        .filter(|a| !unavailable(a))
+        .map(|a| a.dir.clone())
+        .collect();
 
     let (probe_failed, exhausted): (Vec<_>, Vec<_>) = eligible
         .iter()
@@ -290,6 +319,7 @@ pub(crate) fn decide(
         exhausted: exhausted.into_iter().map(|a| a.dir.clone()).collect(),
         tried: tried.to_vec(),
         probe_failed: probe_failed.into_iter().map(|a| a.dir.clone()).collect(),
+        available_untried,
         next_attempt,
     }
 }
@@ -794,6 +824,33 @@ mod tests {
             decide(&roster, &[], 2, &no_resets(), now()),
             RelaunchDecision::Exhausted { .. }
         ));
+    }
+
+    /// The bound tripping while `pick` still finds an available account is
+    /// unreachable through the settle loop, but if it ever happens the row
+    /// must name that account and must not claim every account exhausted.
+    #[test]
+    fn a_tripped_bound_names_the_account_still_available() {
+        let mut a = acct("/h/.claude-a");
+        a.cooled_for = Some(Duration::from_secs(600));
+        let roster = steering(vec![a, acct("/h/.claude-free")]);
+        let d = decide(&roster, &["/h/.claude-a".into()], 2, &no_resets(), now());
+        match &d {
+            RelaunchDecision::Exhausted {
+                available_untried, ..
+            } => assert_eq!(available_untried, &vec!["/h/.claude-free".to_string()]),
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+        let msg = d.message("/h/.claude-a", None).unwrap();
+        assert!(
+            msg.contains("attempts bound reached with .claude-free still available"),
+            "{msg}"
+        );
+        assert!(!msg.contains("all "), "{msg}");
+        assert!(
+            msg.starts_with("1 accounts exhausted (tried: .claude-a)"),
+            "{msg}"
+        );
     }
 
     /// A6: under Manual selection or a gateway the picker cannot steer; the
