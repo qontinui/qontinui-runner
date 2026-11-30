@@ -10241,6 +10241,23 @@ mod tests {
         );
         sessionless.mark_exit(0);
         assert!(contains(&read_all(&sessionless), b"attach_grant_expired"));
+
+        // `attach_grant_unknown`: the target dropped the attachment for good,
+        // so the notice says the tab is disconnected rather than hinting.
+        let unknown = new_pane(&client, "jti-d", AttachedRing::default());
+        client.register_pane(unknown.clone());
+        let mut frame = bare("jti-d");
+        frame["code"] = json!("attach_grant_unknown");
+        assert!(client.handle_inbound("error", &frame));
+        assert!(client.pane("jti-d").is_some(), "still registered");
+        unknown.mark_exit(0);
+        let out = read_all(&unknown);
+        assert!(
+            contains(&out, b"no longer has this attachment")
+                && contains(&out, b"input is not delivered"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 }
 
