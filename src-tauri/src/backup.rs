@@ -598,7 +598,8 @@ mod tests {
         {
             let mut zip = ZipWriter::new(std::io::Cursor::new(&mut buffer));
             let options: FileOptions<'_, '_, ()> = FileOptions::<'_, '_, ()>::default();
-            zip.start_file("settings.json", options).expect("start entry");
+            zip.start_file("settings.json", options)
+                .expect("start entry");
             zip.write_all(contents).expect("write entry");
             zip.finish().expect("finish archive");
         }
