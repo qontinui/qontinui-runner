@@ -3403,8 +3403,12 @@ lives there, once; do not copy it here. That step's own skip rule covers
 subproject tools, then coord's `unknown tool` error until its build serves
 them), a `schema_migration_pending`, a `caller_session_unproven`, a
 `subproject_is_a_scheduler_bucket` (this session sits in a coord producer's
-standing `scheduled:<label>` bucket, whose note no member may write), an
-`origin_unknown`, `note_moved` (after the one retry) or a dead transport records its code and moves on to Step 5.
+standing `scheduled:<label>` bucket, whose note no member may write; coord
+refuses it 422 as well), an `origin_unknown`, a `note_moved` that survived the
+one retry `/finish-session` allows (another closer is writing the same
+subproject), or a dead transport records its code and moves on to Step 5. An
+`if_note_at: UNKNOWN` suffix (a coord predating the precondition) is reported
+beside the written line, never as a failure.
 On the bucket arm the paragraph is still owed to its work: put it in Step 2's
 durable stores (the plan's status block, or a gate with a continuation), as
 `/finish-session` Part A step 4's bucket arm says. None of them changes the
