@@ -3316,15 +3316,27 @@ mod tests {
         assert_eq!(exited.len(), 1);
         assert_eq!(exited[0].pid, 1);
 
-        // EMFILE (24) and EIO (5): the table is partial, so it is no table.
-        assert!(proc_stats_whole([line(), (4, Err(Error::from_raw_os_error(24)))]).is_err());
-        assert!(proc_stats_whole([(5, Err(Error::from_raw_os_error(5))), line()]).is_err());
-
+        // A read error that is not an exit: the table is partial, so it is no
+        // table, wherever it falls. These are built from the kind, because a
+        // raw OS error number is per-platform (on Windows 13 is
+        // ERROR_INVALID_DATA, not EACCES).
+        assert!(proc_stats_whole([(5, Err(Error::from(ErrorKind::Other))), line()]).is_err());
+        let why = proc_stats_whole([line(), (42, Err(Error::from(ErrorKind::PermissionDenied)))])
+            .expect_err("a permission refusal is no table");
         // The refusal names the pid and the errno kind, for its warning.
-        let why = proc_stats_whole([line(), (42, Err(Error::from_raw_os_error(13)))])
-            .expect_err("EACCES is no table");
         assert!(why.contains("/proc/42/stat"), "{why}");
         assert!(why.contains("PermissionDenied"), "{why}");
+
+        // On unix, also the shape `std::fs::read` really returns there: a raw
+        // errno that is not `ESRCH`. EMFILE (24), EIO (5) and EACCES (13).
+        if cfg!(unix) {
+            assert!(proc_stats_whole([line(), (4, Err(Error::from_raw_os_error(24)))]).is_err());
+            assert!(proc_stats_whole([(5, Err(Error::from_raw_os_error(5))), line()]).is_err());
+            let why = proc_stats_whole([line(), (42, Err(Error::from_raw_os_error(13)))])
+                .expect_err("EACCES is no table");
+            assert!(why.contains("/proc/42/stat"), "{why}");
+            assert!(why.contains("PermissionDenied"), "{why}");
+        }
     }
 
     /// The refusal warning is not logged every tick: a refusal warns only when
@@ -4756,6 +4768,17 @@ mod tests {
         );
         assert_eq!(STEP.matches(GLOB).count(), 1);
         assert_eq!(STEP.matches(READER).count(), 1);
+        // The step's own prefix up to its reader (`LC_ALL=C timeout -s KILL
+        // <secs>`), for probing which `head` the reader's bare name reaches.
+        let bare_prefix = STEP
+            .split_once(READER)
+            .expect("the step spells its reader")
+            .0
+            .trim_start_matches(['{', ' ']);
+        assert!(
+            bare_prefix.starts_with("LC_ALL=C timeout "),
+            "the reader runs under timeout: {bare_prefix}"
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("gone");
         let me = std::process::id();
@@ -4817,7 +4840,30 @@ mod tests {
                     continue;
                 };
                 ran += 1;
-                let what = format!("{shell:?} with{reader}");
+                // The bare `head` the step spells is the one its `timeout`
+                // execs, so the expectation follows it. A BusyBox built as a
+                // standalone shell (FEATURE_SH_STANDALONE: it prefers its own
+                // applets) runs its own `timeout` applet there, which execs
+                // BusyBox's `head`; CI's ubuntu-22.04 image is built that way,
+                // while Debian's dynamic busybox package runs `/usr/bin/head`.
+                // Probed through the step's own prefix, so `head` is resolved
+                // exactly as the step resolves it.
+                let bare_is_busybox = *reader == READER
+                    && run(&format!("{bare_prefix} head --help 2>&1"), None)
+                        .is_some_and(|o| o.contains("BusyBox"));
+                let (eisdir, esrch_kept) = if bare_is_busybox {
+                    ("Input/output error", true)
+                } else {
+                    (*eisdir, *esrch_kept)
+                };
+                let what = format!(
+                    "{shell:?} with{reader}{}",
+                    if bare_is_busybox {
+                        "(BusyBox's head) "
+                    } else {
+                        ""
+                    }
+                );
                 assert_eq!(
                     guest_step_rc(&out),
                     Some("1"),
@@ -4850,7 +4896,7 @@ mod tests {
                 );
                 match guest_stat_read_failure(&out) {
                     Ok(None) => assert!(!esrch_kept, "{what}: the exit is dropped: {out}"),
-                    Ok(Some(kept)) => assert!(*esrch_kept, "{what}: the exit is kept: {kept}"),
+                    Ok(Some(kept)) => assert!(esrch_kept, "{what}: the exit is kept: {kept}"),
                     Err(why) => panic!("{what}: {why}: {out}"),
                 }
 
