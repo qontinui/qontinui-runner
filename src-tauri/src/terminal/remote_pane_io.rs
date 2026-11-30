@@ -344,6 +344,9 @@ struct ParkedInput {
     /// later write would leave a hole in the stream (a truncated command
     /// followed by its Enter).
     dropped: usize,
+    /// A flush lost a chunk to a queue failure: the stream already has a
+    /// hole, so later input is refused exactly as after an overflow.
+    gap: bool,
     /// The full-buffer notice has been written for this window.
     notified: bool,
 }
@@ -352,7 +355,7 @@ impl ParkedInput {
     /// Park `buf`, or refuse it. Returns the in-band notice to write when
     /// this call is the first refusal of the window.
     fn park(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
-        if self.dropped == 0 && self.bytes + buf.len() <= PARKED_INPUT_CAP {
+        if self.dropped == 0 && !self.gap && self.bytes + buf.len() <= PARKED_INPUT_CAP {
             self.bytes += buf.len();
             // Bounded in chunks too: once the table is full, later writes
             // are appended to the last chunk (order is kept; only the frame
@@ -660,16 +663,22 @@ impl RemotePaneIo {
     /// recovery is written into the pane too — otherwise a reattach that
     /// delivered no new bytes left "relay connection lost" as the last line
     /// of a tab that was live again.
-    pub fn note_reattached(&self) {
+    ///
+    /// `bound_jti` is the grant the attach reply bound; see
+    /// [`Self::unpark_locked`].
+    pub fn note_reattached(&self, bound_jti: &str) {
         {
             let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
             g.snapshot.acks_since_attach = 0;
+            // A bind proves the attachment works again: a later refusal of an
+            // unrenewable grant deserves its notice anew.
+            self.refusal_noticed.store(0, Ordering::Release);
             // The lost-input notice is pushed WHILE the interactivity lock
             // is held: `mark_exit` takes that lock (to discard) before it
             // settles the output, so a close racing this flush cannot settle
             // first and swallow the notice. The output channel is unbounded,
             // so the push does not block.
-            if let Some(notice) = self.unpark_locked(&mut g) {
+            if let Some(notice) = self.unpark_locked(&mut g, bound_jti) {
                 self.push_local(&notice);
             }
         };
@@ -682,11 +691,23 @@ impl RemotePaneIo {
     /// through the same lock and seq path as a live write — so a writer that
     /// arrives mid-flush waits for the lock and lands AFTER the parked bytes.
     /// Returns the notice for any input that could not be kept.
-    fn unpark_locked(&self, g: &mut InteractivityState) -> Option<Vec<u8>> {
-        let mut parked = g.parked.take()?;
+    ///
+    /// `bound_jti` is the grant the attached reply bound. When a later swap
+    /// has already moved the pane to another jti, that bind is stale: the
+    /// input stays parked for the bind of the CURRENT grant, never sent
+    /// under a jti the relay has not bound.
+    fn unpark_locked(&self, g: &mut InteractivityState, bound_jti: &str) -> Option<Vec<u8>> {
         let jti = self.grant_jti();
+        if jti != bound_jti {
+            return None;
+        }
+        let mut parked = g.parked.take()?;
         let mut lost = parked.dropped;
-        let mut why = "were skipped: the buffer was full";
+        let mut why = if parked.gap {
+            "were skipped: an earlier part of the input could not be sent"
+        } else {
+            "were skipped: the buffer was full"
+        };
         let chunks = std::mem::take(&mut parked.chunks);
         let mut failed = false;
         for chunk in chunks {
@@ -701,6 +722,15 @@ impl RemotePaneIo {
                 why = "were lost: the tab could not send them";
                 failed = true;
             }
+        }
+        if failed {
+            // The stream now has a hole: keep refusing input (and counting
+            // it) until the next bind, which reports it.
+            g.parked = Some(ParkedInput {
+                gap: true,
+                notified: true,
+                ..ParkedInput::default()
+            });
         }
         (lost > 0).then(|| lost_input_notice(lost, why))
     }
@@ -723,12 +753,15 @@ impl RemotePaneIo {
     /// The relay refused this pane's expired grant and nothing can renew it:
     /// say so in the pane, once — its input is not being accepted, and the
     /// refusal repeats for every frame sent.
-    pub fn note_grant_refused_unrenewable(&self, code: &str) {
+    ///
+    /// Returns whether this call wrote the notice (the first for this code
+    /// since the last bind), so the caller can log once instead of per frame.
+    pub fn note_grant_refused_unrenewable(&self, code: &str) -> bool {
         // Once per code: an `attach_grant_unknown` after an expiry notice
         // still has to say the attachment is gone.
         let bit = if code == "attach_grant_unknown" { 2 } else { 1 };
         if self.refusal_noticed.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-            return;
+            return false;
         }
         let text = if bit == 2 {
             format!(
@@ -742,6 +775,7 @@ impl RemotePaneIo {
             )
         };
         self.push_local(text.as_bytes());
+        true
     }
 
     /// Record that a relay reconnect numbered `generation` was announced for
@@ -1568,7 +1602,7 @@ pub(crate) mod tests {
             "a probe is not a keystroke"
         );
 
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         assert!(pane
             .send_input_probe()
             .unwrap_err()
@@ -1895,12 +1929,12 @@ pub(crate) mod tests {
         let sink = Arc::new(RecordingSink::default());
         let pane = pane(&sink, AttachedRing::default());
         let reader = pane.reader().unwrap();
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         pane.note_relay_lost();
-        pane.note_reattached();
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
+        pane.note_reattached(&pane.grant_jti());
         pane.note_target_not_connected();
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         pane.mark_exit(0);
         let mut expected = RELAY_LOST_MARKER.to_vec();
         expected.extend_from_slice(REATTACHED_MARKER);
@@ -2229,7 +2263,7 @@ pub(crate) mod tests {
         w.write_all(b"cd").unwrap();
         assert_eq!(input_frames(&sink).len(), 1, "only the pre-swap frame left");
 
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         let frames = input_frames(&sink);
         assert_eq!(frames.len(), 3);
         let tail: Vec<(String, u64, Vec<u8>)> = frames[1..]
@@ -2266,7 +2300,7 @@ pub(crate) mod tests {
             w.write_all(&chunk).unwrap();
         }
         assert!(input_frames(&sink).is_empty());
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         let sent: usize = input_frames(&sink)
             .iter()
             .map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap().len())
@@ -2294,35 +2328,92 @@ pub(crate) mod tests {
         assert!(text.contains("5 bytes of input"), "{text}");
     }
 
-    /// A1: a writer racing the bind is neither stranded in the buffer nor
-    /// allowed to overtake the flush — every byte leaves once, in order,
-    /// under the new jti.
+    /// A1: a writer that arrives while a flush holds the interactivity lock
+    /// cannot complete before the flush does, and lands AFTER the parked
+    /// bytes — in order, under the new jti, with increasing `seq`. The
+    /// flush is held inside its first send, so the interleaving is forced
+    /// rather than left to scheduling.
     #[test]
-    fn a_writer_racing_the_bind_is_neither_stranded_nor_reordered() {
-        for _ in 0..50 {
-            let sink = Arc::new(RecordingSink::default());
-            let pane = Arc::new(pane(&sink, AttachedRing::default()));
+    fn a_writer_arriving_mid_flush_lands_after_the_parked_bytes() {
+        for _ in 0..20 {
+            let sink = Arc::new(HoldFirstInput::default());
+            let dyn_sink: Arc<dyn RemoteFrameSink> = sink.clone();
+            let pane = Arc::new(RemotePaneIo::new(
+                "jti-1",
+                "term-9",
+                "grant.jwt",
+                dyn_sink,
+                100,
+                40,
+                AttachedRing::default(),
+            ));
             let mut w = pane.writer().unwrap();
             pane.set_grant("jti-2", "grant-2.jwt", None);
-            let writer = thread::spawn(move || {
-                for b in 0..200u8 {
-                    w.write_all(&[b]).unwrap();
-                }
+            w.write_all(b"0").unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *sink.entered.lock().unwrap() = Some(entered_tx);
+            *sink.release.lock().unwrap() = Some(release_rx);
+            let flusher = pane.clone();
+            let a = thread::spawn(move || flusher.note_reattached(&flusher.grant_jti()));
+            // The flush now sits inside its first send, holding the lock.
+            entered_rx.recv().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let done = Arc::new(AtomicBool::new(false));
+            let writer_done = done.clone();
+            let b = thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                w.write_all(b"1").unwrap();
+                w.write_all(b"2").unwrap();
+                writer_done.store(true, Ordering::Release);
             });
-            let binder = pane.clone();
-            let bind = thread::spawn(move || binder.note_reattached());
-            writer.join().unwrap();
-            bind.join().unwrap();
-            let frames = input_frames(&sink);
+            ready_rx.recv().unwrap();
+            for _ in 0..1000 {
+                assert!(
+                    !done.load(Ordering::Acquire),
+                    "a write completed while the flush held the lock"
+                );
+                thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+            a.join().unwrap();
+            b.join().unwrap();
+            let frames: Vec<Value> = sink
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f["type"] == "remote_terminal_input")
+                .cloned()
+                .collect();
             let data: Vec<u8> = frames
                 .iter()
                 .flat_map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap())
                 .collect();
-            assert_eq!(data, (0..200u8).collect::<Vec<_>>());
+            assert_eq!(data, b"012");
             let seqs: Vec<u64> = frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect();
             assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
             assert!(frames.iter().all(|f| f["grant_jti"] == "jti-2"));
         }
+    }
+
+    /// A bind for a grant the pane has since moved past (a swap landed
+    /// between the inbound loop's lookup and the flush) must not release the
+    /// parked input under the newer, unbound jti.
+    #[test]
+    fn a_stale_bind_leaves_the_input_parked_for_the_current_grant() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = Arc::new(pane(&sink, AttachedRing::default()));
+        let mut w = pane.writer().unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        w.write_all(b"typed").unwrap();
+        pane.set_grant("jti-3", "grant-3.jwt", None);
+        pane.note_reattached("jti-2");
+        assert!(input_frames(&sink).is_empty(), "jti-2's bind is stale");
+        pane.note_reattached("jti-3");
+        let frames = input_frames(&sink);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["grant_jti"], "jti-3");
     }
 
     /// A1: once a write has been dropped for want of room, EVERY later write
@@ -2338,7 +2429,7 @@ pub(crate) mod tests {
         w.write_all(&vec![b'a'; PARKED_INPUT_CAP - 100]).unwrap();
         w.write_all(&[b'b'; 200]).unwrap();
         w.write_all(b"\r").unwrap();
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         let data: Vec<u8> = input_frames(&sink)
             .iter()
             .flat_map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap())
@@ -2380,7 +2471,7 @@ pub(crate) mod tests {
         pane.set_grant("jti-2", "grant-2.jwt", None);
         assert!(pane.send_input_probe_given(true).is_err());
         assert!(sink.frames().is_empty());
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         assert!(pane.send_input_probe_given(true).is_ok());
     }
 
@@ -2407,7 +2498,7 @@ pub(crate) mod tests {
             .chunks
             .len();
         assert!(held <= 256, "{held} parked chunks");
-        pane.note_reattached();
+        pane.note_reattached(&pane.grant_jti());
         let data: Vec<u8> = input_frames(&sink)
             .iter()
             .flat_map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap())
@@ -2463,11 +2554,15 @@ pub(crate) mod tests {
             *sink.entered.lock().unwrap() = Some(entered_tx);
             *sink.release.lock().unwrap() = Some(release_rx);
             let flusher = pane.clone();
-            let a = thread::spawn(move || flusher.note_reattached());
+            let a = thread::spawn(move || flusher.note_reattached(&flusher.grant_jti()));
             entered_rx.recv().unwrap();
             let closer = pane.clone();
             let b = thread::spawn(move || closer.mark_exit(0));
-            thread::sleep(Duration::from_millis(20));
+            // `mark_exit` shuts the gate before it blocks on the lock the
+            // flush still holds, so a shut gate says the close is in flight.
+            while !pane.is_closed() {
+                thread::yield_now();
+            }
             release_tx.send(()).unwrap();
             a.join().unwrap();
             b.join().unwrap();
@@ -2475,5 +2570,84 @@ pub(crate) mod tests {
             let text = String::from_utf8_lossy(&out);
             assert!(text.contains("1 bytes of input"), "{text}");
         }
+    }
+
+    /// Fails the second input frame it is offered, once.
+    #[derive(Default)]
+    struct FailSecondInput {
+        frames: Mutex<Vec<Value>>,
+        seen: AtomicU64,
+    }
+
+    impl RemoteFrameSink for FailSecondInput {
+        fn send_frame(&self, frame: Value) -> Result<(), String> {
+            if frame["type"] == "remote_terminal_input"
+                && self.seen.fetch_add(1, Ordering::AcqRel) == 1
+            {
+                return Err("queue full".to_string());
+            }
+            self.frames.lock().unwrap().push(frame);
+            Ok(())
+        }
+    }
+
+    fn sent_data(sink: &FailSecondInput) -> Vec<u8> {
+        sink.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f["type"] == "remote_terminal_input")
+            .flat_map(|f| STANDARD.decode(f["data"].as_str().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// A flush that loses a chunk to a queue failure leaves a gap in the
+    /// stream: later input is refused (never delivered after the hole) until
+    /// the next bind, which says so.
+    #[test]
+    fn input_after_a_lossy_flush_is_refused_until_the_next_bind() {
+        let sink = Arc::new(FailSecondInput::default());
+        let dyn_sink: Arc<dyn RemoteFrameSink> = sink.clone();
+        let pane = Arc::new(RemotePaneIo::new(
+            "jti-1",
+            "term-9",
+            "grant.jwt",
+            dyn_sink,
+            100,
+            40,
+            AttachedRing::default(),
+        ));
+        let mut w = pane.writer().unwrap();
+        pane.set_grant("jti-2", "grant-2.jwt", None);
+        w.write_all(b"a").unwrap();
+        w.write_all(b"b").unwrap();
+        w.write_all(b"c").unwrap();
+        pane.note_reattached(&pane.grant_jti());
+        assert_eq!(sent_data(&sink), b"a", "b failed, c was lost with it");
+        w.write_all(b"x").unwrap();
+        assert_eq!(sent_data(&sink), b"a", "nothing is delivered after the gap");
+        pane.note_reattached(&pane.grant_jti());
+        assert_eq!(sent_data(&sink), b"a", "the refused input is not replayed");
+        w.write_all(b"y").unwrap();
+        assert_eq!(sent_data(&sink), b"ay", "a clean bind resumes delivery");
+    }
+
+    /// The unrenewable-refusal notice is re-armed by a successful bind.
+    #[test]
+    fn the_refusal_notice_is_rearmed_by_a_bind() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = Arc::new(pane(&sink, AttachedRing::default()));
+        pane.note_grant_refused_unrenewable("attach_grant_expired");
+        pane.note_grant_refused_unrenewable("attach_grant_expired");
+        pane.note_reattached(&pane.grant_jti());
+        pane.note_grant_refused_unrenewable("attach_grant_expired");
+        pane.mark_exit(0);
+        let out = read_to_end_blocking(pane.reader().unwrap());
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text.matches("refused this tab's grant").count(),
+            2,
+            "{text}"
+        );
     }
 }

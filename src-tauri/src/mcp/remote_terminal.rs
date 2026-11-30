@@ -4411,7 +4411,7 @@ impl RemoteAttachClient {
                             Some(pane) => {
                                 // Spliced HERE, on the inbound loop, so it lands
                                 // in wire order ahead of any later output frame.
-                                pane.note_reattached();
+                                pane.note_reattached(&reply.grant_jti);
                                 pane.splice_replay(&reply.ring);
                                 if let Err(e) = pane.reassert_flow() {
                                     debug!(
@@ -4709,13 +4709,22 @@ impl RemoteAttachClient {
                             // before renewal existed — said once in the pane,
                             // since its input is not being accepted.
                             Some(p) if !p.is_finished() && !self.renewable(&p) => {
-                                warn!(
-                                    grant_jti = jti,
-                                    code = %code,
-                                    message = %message,
-                                    "remote attach: expiry refusal for a pane that cannot be renewed — kept open"
-                                );
-                                p.note_grant_refused_unrenewable(&code);
+                                // Warned once per code per pane (the relay refuses
+                                // EVERY frame this way): `note_grant_refused_unrenewable`
+                                // says whether this call was the first. The pane is
+                                // kept open on purpose — the same refusal reaches the
+                                // sessionless interactivity-probe pane, which must
+                                // survive — so the in-band notice is the signal.
+                                if p.note_grant_refused_unrenewable(&code) {
+                                    warn!(
+                                        grant_jti = jti,
+                                        code = %code,
+                                        message = %message,
+                                        "remote attach: expiry refusal for a pane that cannot be renewed — kept open, said once in the pane"
+                                    );
+                                } else {
+                                    debug!(grant_jti = jti, code = %code, "remote attach: repeat expiry refusal for an unrenewable pane");
+                                }
                             }
                             _ => self.settle_pane_error(jti, &code, &message, None),
                         }
