@@ -4997,6 +4997,11 @@ pub async fn supervise_reattach(
         .await;
         announced = false;
         let succeeded = matches!(outcome, Some(Ok(())));
+        // A closed pane that never settled would otherwise stay registered and
+        // be re-claimed on every reconnect.
+        if outcome.is_none() && pane.is_closed() {
+            client.drop_pane(&pane.grant_jti());
+        }
         if let Some(Err(e)) = outcome {
             if !pane.is_finished() {
                 pane.mark_error(&e.code, &e.message);
@@ -5130,7 +5135,7 @@ async fn supervise_once(
                 };
                 let target = pane.target_device_id().map(str::to_string);
                 match renewer.renew(&session, target.as_deref()).await {
-                    Ok(_) if pane.is_finished() => return (None, 0),
+                    Ok(_) if pane.is_finished() || pane.is_closed() => return (None, 0),
                     Ok(renewed) => {
                         client.swap_grant(pane, &renewed);
                         renewals += 1;
@@ -5441,7 +5446,7 @@ async fn renew_ahead_of_expiry(
     };
     let target = pane.target_device_id().map(str::to_string);
     loop {
-        if pane.is_finished() || pane.grant_jti() != jti {
+        if pane.is_finished() || pane.is_closed() || pane.grant_jti() != jti {
             return;
         }
         let left = wall_until(at, clock());
