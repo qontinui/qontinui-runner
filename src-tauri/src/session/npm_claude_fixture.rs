@@ -80,6 +80,7 @@ impl NpmClaudeFixture {
     pub(crate) async fn spawn() -> Self {
         let dir = tempfile::tempdir().expect("npm-claude fixture: create a tempdir");
         let node = node_link(dir.path());
+        // console-ok: a Linux-only test fixture (module is cfg(all(test, target_os = "linux"))), never in a release build
         let child = Command::new(&node)
             .arg0("sleep")
             .arg(SLEEP_SECS)
@@ -99,6 +100,7 @@ impl NpmClaudeFixture {
     pub(crate) async fn spawn_under_shell() -> Self {
         let dir = tempfile::tempdir().expect("npm-claude fixture: create a tempdir");
         let node = node_link(dir.path());
+        // console-ok: a Linux-only test fixture (module is cfg(all(test, target_os = "linux"))), never in a release build
         let sh = Command::new("sh")
             .arg("-c")
             .arg(format!("\"$0\" {SLEEP_SECS} & wait"))
