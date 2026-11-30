@@ -5511,8 +5511,10 @@ pub fn load_settings_full() -> LoadedSettings {
 /// When THIS thread already holds [`SETTINGS_WRITE_LOCK`] — a load inside a
 /// writer's closure — the persist is SKIPPED: writing in the middle of the
 /// outer write would be overwritten by that write's own save from its own
-/// base anyway, and re-taking the non-reentrant lock would deadlock. The next
-/// load outside a writer persists it.
+/// base anyway. Without this early return the persist would still write
+/// nothing: [`acquire_settings_write_lock`] refuses a same-thread re-entry and
+/// logs it at error, so this return only keeps a routine nested load from
+/// logging an error. The next load outside a writer persists it.
 ///
 /// Otherwise it takes the lock, re-reads the file, and persists only when the
 /// file still equals `on_disk`, the document the migration was computed from:
