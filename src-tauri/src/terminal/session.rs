@@ -4809,6 +4809,23 @@ impl TerminalSession {
         self.reset_flow_control_around(|| {});
     }
 
+    /// `(bytes_sent, bytes_acked)`, for a test outside this module that
+    /// asserts on flow control. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn flow_counters_for_test(&self) -> (u64, u64) {
+        (
+            self.bytes_sent.load(Ordering::Acquire),
+            self.bytes_acked.load(Ordering::Acquire),
+        )
+    }
+
+    /// Count `len` bytes as sent, as the reader does before an emit. Test
+    /// builds only.
+    #[cfg(test)]
+    pub(crate) fn count_sent_for_test(&self, len: u64) {
+        self.bytes_sent.fetch_add(len, Ordering::Release);
+    }
+
     /// [`Self::reset_flow_control`], running `between` after `sent` is read and
     /// before acked is raised to it. Production passes a no-op; the test passes
     /// the concurrent send and ack this has to survive.
@@ -6572,6 +6589,12 @@ pub(crate) mod tests {
         /// How many times the pane's process was killed.
         pub(crate) fn kills(&self) -> usize {
             self.io.kills()
+        }
+
+        /// The scripted `claude` exits, as it does once a typed `/exit` is
+        /// honoured: every later probe of the pane finds none.
+        pub(crate) fn claude_leaves(&self) {
+            self._scripted.claude_leaves();
         }
     }
 
