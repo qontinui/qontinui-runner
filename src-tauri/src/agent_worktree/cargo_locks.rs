@@ -1029,6 +1029,12 @@ pub struct BuildProc {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildSnapshot {
     pub procs: Vec<BuildProc>,
+    /// True when at least one OTHER uid's build process was dropped because
+    /// its cwd could not be read (a non-root runner cannot). The census
+    /// ignores it — counting it would make every row UNKNOWN while it runs —
+    /// but the G6 deletion guard reads it as "a build may be in this
+    /// worktree" ([`super::reclaim::g6_build_in`]).
+    pub foreign_unattributable: bool,
 }
 
 /// The target root a `.cargo-lock` file locks: the parent of its profile dir.
@@ -1197,9 +1203,10 @@ pub fn build_snapshot(max_age: std::time::Duration) -> Option<std::sync::Arc<Bui
 /// **Residue — another uid's build is not seen by a non-root runner.** Its
 /// `/proc/<pid>/cwd` and `fd/` both need ptrace read access, so a non-root
 /// runner can read neither, and such a process is dropped: keeping it as
-/// unattributable would make every worktree UNKNOWN for as long as it ran. A
-/// runner that CAN read the cwd (root) keeps it and reads its fds like any
-/// other.
+/// unattributable would make every worktree UNKNOWN for as long as it ran.
+/// The snapshot records that it saw one ([`BuildSnapshot::foreign_unattributable`]),
+/// which the G6 deletion guard reads as building. A runner that CAN read the
+/// cwd (root) keeps it and reads its fds like any other.
 ///
 /// A process that exited after its argv was read — gone, or a zombie not yet
 /// reaped — is dropped too: it is no build at all.
@@ -1225,6 +1232,7 @@ pub fn build_snapshot_now() -> Option<BuildSnapshot> {
     let my_uid = unsafe { libc::geteuid() };
     let mut procs = ProcReader::new();
     let mut out = Vec::new();
+    let mut foreign_unattributable = false;
     for (pid, holder) in rows {
         let argv = procs.argv(pid);
         if !argv.first().is_some_and(|a0| is_build_tool(a0)) {
@@ -1250,6 +1258,9 @@ pub fn build_snapshot_now() -> Option<BuildSnapshot> {
         // single transient failure would otherwise blank every row of the walk.
         let build_dir = read_build_dir().or_else(read_build_dir);
         if !same_uid && build_dir.is_none() {
+            if !has_exited(pid) {
+                foreign_unattributable = true;
+            }
             continue;
         }
         let held_roots = if holder {
@@ -1270,7 +1281,10 @@ pub fn build_snapshot_now() -> Option<BuildSnapshot> {
             held_roots,
         });
     }
-    Some(BuildSnapshot { procs: out })
+    Some(BuildSnapshot {
+        procs: out,
+        foreign_unattributable,
+    })
 }
 
 /// True when `pid` is gone or a zombie (`/proc/<pid>/stat` state `Z`): it

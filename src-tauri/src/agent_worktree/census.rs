@@ -1773,7 +1773,12 @@ fn build_slot_for(target_dir: &Path) -> Option<String> {
 ///    ([`cargo_config_target_dir`], which explains why the walk stops there)
 ///    — the channel through which a repo is pinned to a pool slot.
 /// 3. The in-tree dir [`target_dir_for`] already measures for `target_bytes`,
-///    so the two fields describe the SAME directory in the common case.
+///    so the two fields describe the SAME directory in the common case. A
+///    row whose build is OBSERVED in a shared target ([`observed_build_target`])
+///    is the exception: `build_target_dir` names that target while
+///    `target_bytes` still measures `<wt>/target`, deliberately — coord prices
+///    a dedicated target from `target_bytes` and decides shared vs dedicated
+///    from `build_target_dir`.
 ///
 /// Both halves are `None` when the worktree is not a cargo project, and the
 /// dir is `None` when resolution somehow yields a non-absolute path — a
@@ -6648,6 +6653,7 @@ mod tests {",
         refresh_build_snapshot();
         let row = capture_worktree("qontinui-runner", &wt);
         drop(fake);
+        refresh_build_snapshot();
 
         assert_eq!(row.building, Some(true), "{row:?}");
         assert_eq!(
