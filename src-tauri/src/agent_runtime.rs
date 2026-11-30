@@ -83,6 +83,7 @@ use crate::capability_manifest::{self, ProvisionReport};
 /// `launch_effort` / `launch_settings`) and how this runner applies it — plan
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` D6.
 mod launch_frame;
+mod pending_launches;
 use launch_frame::{AppliedLaunch, LaunchFrame, LaunchSeam};
 // The ACP arm of the headless continuation (plan
 // `2026-11-13-acp-client-lane-for-acp-native-clis`): request parsing, refusal,
@@ -1166,9 +1167,11 @@ fn agent_log_path(agent_id: uuid::Uuid) -> Option<PathBuf> {
 /// `coord_url` — the shipped end-user configuration — the gate passed, then
 /// this returned `None`, the subscriber loop exited `Ok(())`, and
 /// `spawn_supervised_forever` read that as a restart. The result was a
-/// permanent 5s→300s respawn loop with agent-spawn delivery dead (there is no
-/// poll backstop for `events.agent.spawn_requested`) while the logs claimed
-/// the runtime was up. The gate and the resolver must read the same fact.
+/// permanent 5s→300s respawn loop with agent-spawn push delivery dead while the
+/// logs claimed the runtime was up. (A launch published in that state is now
+/// recovered by the `pending-launches` replay, [`pending_launches`], on the
+/// backstop tick; the push path still has to come back for the fast path.) The
+/// gate and the resolver must read the same fact.
 ///
 /// [`connected_coord_base`] hands back the coord HTTP base with any `/ws`
 /// suffix already stripped by `profiles::coord_ws_to_http` (so the shipped
@@ -1596,7 +1599,8 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 20;
 /// once replay backstop for Fix (c)'s lost-frame defect: the WS is the fast
 /// path, the poll is the catch-up. Dedup against the process-wide
 /// [`dispatched_gate_ids`] set keeps a frame delivered by BOTH paths from
-/// double-spawning.
+/// double-spawning. The same pass replays coord-dispatched AGENT launches
+/// ([`pending_launches`]), deduped by `agent_id` at [`deliver_launch`].
 async fn connect_and_pump(
     ws_url: &str,
     device_id: uuid::Uuid,
@@ -1750,7 +1754,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
                 }
             } else {
                 match parse_envelope_payload(&value) {
-                    Some(payload) => spawn_run_task(payload),
+                    Some(payload) => spawn_run_task(payload, LaunchDelivery::LiveFrame),
                     None => {
                         warn!(
                         "agent_runtime: spawn envelope on {channel} had no parseable payload/body"
@@ -1786,7 +1790,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
         if payload.target_device_id != device_id {
             return Ok(());
         }
-        spawn_run_task(payload);
+        spawn_run_task(payload, LaunchDelivery::LiveFrame);
     }
     Ok(())
 }
@@ -1951,11 +1955,19 @@ impl Drop for LaunchStop {
 /// re-dispatches on reconnect): the caller must not start it and must not
 /// report it, because the original run is alive. The entry lives exactly as
 /// long as the returned guard, which outlives the launch's admitted slot — so
-/// an agent_id holding a slot always holds an entry, and this check alone is
-/// the launch path's duplicate gate.
+/// an agent_id holding a slot always holds an entry.
+///
+/// It ALSO refuses an agent_id this process already ADMITTED and whose run has
+/// since ended ([`admitted_launches`]): a launch has two deliveries now (the
+/// live frame and the `pending-launches` replay), and the replay of a row whose
+/// `consumed` ack was lost can arrive after the run finished. Both sets are
+/// read under the [`agent_stops`] hold, and an admitted id is recorded while
+/// its stop entry is still held (it is released only when the run task ends),
+/// so a delivery racing the end of a run sees one set or the other — never
+/// neither. Together they are the launch path's duplicate gate.
 fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
     let mut stops = lock_recover(agent_stops(), "agent_stops");
-    if stops.contains_key(&agent_id) {
+    if stops.contains_key(&agent_id) || launch_was_admitted(agent_id) {
         return None;
     }
     let token = NEXT_LAUNCH_STOP_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1966,6 +1978,106 @@ fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
         token,
         cancel,
     })
+}
+
+/// The agent_ids this process has ADMITTED — authorized, past the load
+/// admission, handed to `run_agent_subprocess` — for its whole lifetime. One
+/// uuid per launch. A refused, load-deferred or drain-stopped launch is NOT
+/// recorded, so a re-delivery of one of those is judged afresh, exactly as
+/// before the replay existed.
+fn admitted_launches() -> &'static std::sync::Mutex<std::collections::HashSet<uuid::Uuid>> {
+    static ADMITTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>> =
+        std::sync::OnceLock::new();
+    ADMITTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record that `agent_id` was admitted. Called while the launch's stop entry
+/// is still held (see [`register_launch_stop`]).
+fn note_launch_admitted(agent_id: uuid::Uuid) {
+    lock_recover(admitted_launches(), "admitted_launches").insert(agent_id);
+}
+
+/// Was `agent_id` admitted by this process? Monotonic: once true, true for the
+/// process lifetime.
+fn launch_was_admitted(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches").contains(&agent_id)
+}
+
+/// Which delivery carried a coord agent launch to [`spawn_run_task`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchDelivery {
+    /// The `events.agent.spawn_requested.<device_id>` WS frame.
+    LiveFrame,
+    /// A `GET /coord/agents/pending-launches` row ([`pending_launches`]).
+    PendingReplay,
+}
+
+impl LaunchDelivery {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LiveFrame => "live frame",
+            Self::PendingReplay => "pending-launches replay",
+        }
+    }
+}
+
+/// What [`deliver_launch`] did with one delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchDeliveryOutcome {
+    /// Registered and handed to `start`: this delivery owns the launch.
+    Started,
+    /// Another delivery of the same agent_id is registered and not yet ended
+    /// (held by the drain, being authorized, or running). Left untouched.
+    InFlight,
+    /// This process already admitted the agent_id and its run has ended.
+    /// Not launched again; the caller re-sends `consumed`.
+    AlreadyAdmitted,
+}
+
+/// The ONE dedupe seam both deliveries of a coord agent launch go through:
+/// register the agent_id ([`register_launch_stop`]) and, only when that
+/// succeeds, hand the payload and its registration to `start`. A live frame
+/// and a replayed `pending-launches` row for one agent_id therefore launch
+/// once, whichever arrives first and however close together. Synchronous and
+/// free of I/O, so the dedupe is tested exactly as both paths run it.
+fn deliver_launch<S>(
+    payload: LaunchPayload,
+    delivery: LaunchDelivery,
+    start: S,
+) -> LaunchDeliveryOutcome
+where
+    S: FnOnce(LaunchPayload, LaunchStop),
+{
+    let agent_id = payload.agent_id;
+    match register_launch_stop(agent_id) {
+        Some(registration) => {
+            info!(
+                "agent_runtime: spawn-request received agent_id={} worktrees={} via {}",
+                agent_id,
+                payload.worktrees.len(),
+                delivery.label()
+            );
+            start(payload, registration);
+            LaunchDeliveryOutcome::Started
+        }
+        None if launch_was_admitted(agent_id) => {
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} was already \
+                 launched by this runner — not launched again",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::AlreadyAdmitted
+        }
+        None => {
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is a duplicate \
+                 delivery of a launch already live or finishing on this runner — ignored, \
+                 original run left untouched",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::InFlight
+        }
+    }
 }
 
 /// Per-agent teardown owed once a launch has been ADMITTED (it may have
@@ -2079,26 +2191,28 @@ where
     }
 }
 
-fn spawn_run_task(payload: LaunchPayload) {
-    let agent_id = payload.agent_id;
-    info!(
-        "agent_runtime: spawn-request received agent_id={} worktrees={}",
-        agent_id,
-        payload.worktrees.len()
-    );
+fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery) {
     // A DUPLICATE delivery of a launch this runner is already running (coord
-    // re-dispatches on reconnect) is refused HERE, atomically with the stop
-    // registration: a second insert would overwrite the live run's stop token
-    // and make it unstoppable. It is NOT reported as spawn-failed: the original
-    // run is alive, and a failure post would tell coord otherwise.
-    let Some(stop_registration) = register_launch_stop(agent_id) else {
-        info!(
-            "agent_runtime: coord spawn-request agent_id={agent_id} is a duplicate delivery \
-             of a launch already live or finishing on this runner — ignored, original run \
-             left untouched"
-        );
-        return;
-    };
+    // re-dispatches on reconnect, and the `pending-launches` replay re-lists a
+    // row until its `consumed` lands) is refused in [`deliver_launch`],
+    // atomically with the stop registration: a second insert would overwrite
+    // the live run's stop token and make it unstoppable. It is NOT reported as
+    // spawn-failed: the original run is alive (or ran), and a failure post
+    // would tell coord otherwise. A delivery of a launch this process already
+    // ADMITTED re-sends `consumed` instead, so a lost ack is healed by the next
+    // replay pass rather than re-listed forever.
+    let agent_id = payload.agent_id;
+    if deliver_launch(payload, delivery, start_launch_task)
+        == LaunchDeliveryOutcome::AlreadyAdmitted
+    {
+        tokio::spawn(pending_launches::post_launch_consumed(agent_id));
+    }
+}
+
+/// The run task for a launch [`deliver_launch`] registered: authorize (holding
+/// through a drain), admit under machine load, ack `consumed`, run.
+fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
+    let agent_id = payload.agent_id;
     let stop = stop_registration.cancel.clone();
     tokio::spawn(async move {
         // Owned by the task: its drop removes the stop entry on every exit
@@ -2213,6 +2327,14 @@ fn spawn_run_task(payload: LaunchPayload) {
             report_launch_deferral(agent_id, &reason).await;
             return;
         }
+        // ADMITTED. Recorded while the stop entry is still held, so no later
+        // delivery of this agent_id — live frame or replay — launches it again
+        // (`register_launch_stop`). Then close coord's launch-ledger row,
+        // detached so a slow coord never delays the launch; whichever delivery
+        // carried it, this is the one `consumed` the launch owes. A refusal
+        // above posted `spawn-failed` instead.
+        note_launch_admitted(agent_id);
+        tokio::spawn(pending_launches::post_launch_consumed(agent_id));
         // Armed from admission on: `run_agent_subprocess` may register a proxy
         // nonce, a live agent token and daemons, and a panic inside it must not
         // leak them. See [`AgentRunTeardown`].
@@ -6338,8 +6460,9 @@ impl ReplayTrigger {
     }
 }
 
-/// One pass over the pending lists: the gate-continuation list, then the
-/// work-unit dispatches. The only place either poll is called; every caller goes
+/// One pass over the pending lists: the gate-continuation list, the work-unit
+/// dispatches, then the agent launches ([`pending_launches`]). The only place
+/// any of the three polls is called; every caller goes
 /// through [`request_pending_replay`], except the backstop's wedge arm.
 ///
 /// Each poll, and each row inside one, notes a step on [`PENDING_REPLAY`], so
@@ -6349,6 +6472,8 @@ async fn pending_list_pass(device_id: uuid::Uuid) {
     poll_pending_continuations(device_id).await;
     PENDING_REPLAY.note_progress();
     poll_pending_unit_dispatches(device_id).await;
+    PENDING_REPLAY.note_progress();
+    pending_launches::poll_pending_launches(device_id).await;
 }
 
 /// How long a trigger waits for the pass it asked for, and how long the
@@ -6421,8 +6546,18 @@ async fn fetch_pending_list<T: serde::de::DeserializeOwned>(
     url: &str,
     timeout: Duration,
 ) -> Result<T, PendingListFetchError> {
-    let resp = client
-        .get(url)
+    fetch_pending_request(client.get(url), timeout).await
+}
+
+/// [`fetch_pending_list`] over a caller-built GET, for a pending list whose
+/// route needs a credential the anonymous sibling routes do not
+/// ([`pending_launches`] attaches the device JWT). Same bound, same read/parse
+/// split.
+async fn fetch_pending_request<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<T, PendingListFetchError> {
+    let resp = request
         .timeout(timeout)
         .send()
         .await
@@ -14049,9 +14184,33 @@ mod tests {
                 "{poll} notes a step per row: {loop_body}"
             );
         }
+        assert_eq!(
+            pass.matches("PENDING_REPLAY.note_progress();").count(),
+            2,
+            "pending_list_pass notes a step between each of its three polls: {pass}"
+        );
+        // The agent-launch poll lives in its own module; it too runs only
+        // inside the pass, and notes a step per row.
+        let launches = include_str!("agent_runtime/pending_launches.rs");
         assert!(
-            pass.contains("PENDING_REPLAY.note_progress();"),
-            "pending_list_pass notes a step between its polls: {pass}"
+            pass.contains("pending_launches::poll_pending_launches(device_id).await"),
+            "the agent-launch replay runs inside pending_list_pass: {pass}"
+        );
+        assert_eq!(
+            calls("poll_pending_launches") + launches.matches("poll_pending_launches(").count()
+                - launches.matches("fn poll_pending_launches(").count(),
+            1,
+            "poll_pending_launches is called outside pending_list_pass"
+        );
+        let (_, launch_rows) = launches
+            .split_once("    for row in rows {")
+            .expect("poll_pending_launches loops over its rows");
+        let (launch_loop, _) = launch_rows
+            .split_once("\n    }\n")
+            .expect("poll_pending_launches' row loop ends");
+        assert!(
+            launch_loop.contains("PENDING_REPLAY.note_progress();"),
+            "poll_pending_launches notes a step per row: {launch_loop}"
         );
         assert_eq!(
             calls("pending_list_pass"),
@@ -24781,7 +24940,7 @@ mod tests {
                 "evaluate_continuation_guard_live",
                 body_of("fn evaluate_continuation_guard_live("),
             ),
-            ("spawn_run_task", body_of("fn spawn_run_task(")),
+            ("start_launch_task", body_of("fn start_launch_task(")),
         ] {
             assert!(
                 body.contains("crate::resource_guard::AdmissionReading::live"),

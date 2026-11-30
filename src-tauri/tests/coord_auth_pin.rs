@@ -916,6 +916,15 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
     // coord resolves the tenant from the allocation's own rows (like post_log); route
     // and its reporter_owns_allocation check land in qontinui-coord#2746.
     ("agent_runtime.rs", "session-noop", 7),
+    // The agent-launch replay backstop (plan
+    // 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
+    // Phase 1.3): `GET /coord/agents/pending-launches` (device: the ledger rows
+    // are keyed by target_device_id and coord answers from the bearer's own
+    // device, with nothing named in the request) and `POST
+    // /coord/agents/launches/{agent_id}/consumed` (session-noop: the path
+    // agent_id is the whole key, as for spawn-complete).
+    ("agent_runtime/pending_launches.rs", "device", 1),
+    ("agent_runtime/pending_launches.rs", "session-noop", 1),
     ("agent_worktree/edit_effect_loop.rs", "session-noop", 1),
     ("claude_session/spawn_preconditions.rs", "device", 1),
     ("claude_session/trust_gate.rs", "device", 1),
@@ -1078,8 +1087,8 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
 /// question — web derives `organization_id` from the device principal. So
 /// `work-owed` 8 -> 9.
 const EXPECTED_TENANT_SCOPE_TOTALS: &[(&str, usize)] = &[
-    ("device", 22),
-    ("session-noop", 11),
+    ("device", 23),
+    ("session-noop", 12),
     ("session-owed", 0),
     ("work-owed", 9),
     ("escalated", 1),
@@ -1240,8 +1249,8 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         "every scanned defaulting call site should have been classified"
     );
     assert_eq!(
-        sites, 43,
-        "expected 43 defaulting call sites — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
+        sites, 45,
+        "expected 45 defaulting call sites — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
          session-scoped ones Phase 5 moved onto the tenant-STATING seam (52 - 12 = 40), plus 1 \
          new work-owed defaulting call site (mcp/plan_library.rs's upstream_get_raw, the \
          body-export forward, which shares upstream_get's qontinui-web base and its \
@@ -1301,7 +1310,10 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
          2026-10-10-small-followups-are-recorded-but-nothing-burns-them-down Phase 4 then \
          added mcp/plan_library/followups.rs's single `forward` (work-owed: the follow-up \
          family's five qontinui-web routes, the same session-less posture as its parent's \
-         forwards): 42 + 1 = 43. \
+         forwards): 42 + 1 = 43. Plan \
+         2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded \
+         Phase 1.3 then added agent_runtime/pending_launches.rs's launch-ledger replay pull \
+         (device) and its consumed ack (session-noop): 43 + 2 = 45. \
          Found {sites}. A change here \
          is fine — it just has \
          to be deliberate. It goes DOWN when a site adopts \
