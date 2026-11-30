@@ -91,6 +91,7 @@ impl Canon {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let mut out = checkout_shared_branches(&[(&row, &self.path)]).expect("switch");
         assert_eq!(out.len(), 1);
@@ -572,6 +573,7 @@ fn a_switch_rollback_removes_the_block() {
         origin: Some("requested".to_string()),
         sibling_store_sha: None,
         parent_sha_provenance: ParentShaProvenance::default(),
+        stacked_on: None,
     };
     let (r1, r2) = (row(&first), row(&second));
 
