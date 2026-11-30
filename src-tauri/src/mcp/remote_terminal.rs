@@ -4944,6 +4944,10 @@ fn classify_reattach_error(code: &str, just_renewed: bool) -> ReattachStep {
         "attach_grant_unknown" if just_renewed => ReattachStep::Retry,
         "attach_grant_unknown" => ReattachStep::Renew,
         "attach_terminal_mismatch" => ReattachStep::Fatal,
+        // The pane was released (closed by the user) but never settled: there
+        // is nothing left to reattach, so end now rather than retry for the
+        // whole window.
+        "pane_closed" => ReattachStep::Fatal,
         c if is_fatal_remote_error(c) => ReattachStep::Fatal,
         // target_not_connected, relay_disconnected / relay_unavailable,
         // timeout, attach_canceled, and anything this build does not know.

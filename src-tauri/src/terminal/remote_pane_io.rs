@@ -567,11 +567,6 @@ impl RemotePaneIo {
     /// phantom turns that slot exists to catch. Only a target that has ALREADY
     /// acked on this attachment is known to honour the flag.
     pub fn send_input_probe(&self) -> Result<u64, String> {
-        self.close_gate.admit(
-            "remote_terminal_input",
-            &self.grant_jti(),
-            &self.terminal_id,
-        )?;
         self.send_input_probe_given(false)
     }
 
@@ -581,6 +576,11 @@ impl RemotePaneIo {
     /// answering `supports` for input acknowledgement. An unknown capability
     /// is `false`, never a guess: the probe sweep passes exactly that.
     pub fn send_input_probe_given(&self, target_known_to_ack: bool) -> Result<u64, String> {
+        self.close_gate.admit(
+            "remote_terminal_input",
+            &self.grant_jti(),
+            &self.terminal_id,
+        )?;
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
         if g.snapshot.acks_since_attach == 0 && !target_known_to_ack {
             return Err(format!(
