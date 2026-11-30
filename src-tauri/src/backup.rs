@@ -529,12 +529,22 @@ mod tests {
 
     /// Point the runner's config base inside a fresh fixture and return the
     /// `settings.json` path a backup reads and a restore writes.
+    ///
+    /// Steered by an instance root, never `XDG_CONFIG_HOME`: under a root
+    /// `platform_dir` does not consult the machine's folders, so every OS
+    /// resolves inside the fixture. On Windows the machine config dir is the
+    /// RoamingAppData known folder, which the process resolves ONCE — every
+    /// later fixture got the first fixture's temp dir, and an XDG steer
+    /// failed this module's tests there. The ambient captures and restores
+    /// `QONTINUI_INSTANCE_ROOT`.
     fn fixture_settings_path(amb: &crate::test_env::IsolatedAmbient) -> PathBuf {
-        std::env::set_var("XDG_CONFIG_HOME", amb.dir().join("xdg-config"));
+        std::env::set_var("QONTINUI_INSTANCE_ROOT", amb.dir().join("instance"));
         let base = qontinui_runner_lib::instance_env::runner_config_base().expect("a config base");
         assert!(base.starts_with(amb.dir()), "{}", base.display());
         std::fs::create_dir_all(&base).expect("the config base");
-        base.join("settings.json")
+        let path = get_settings_path().expect("a settings path");
+        assert!(path.starts_with(amb.dir()), "{}", path.display());
+        path
     }
 
     fn write_device_settings(path: &std::path::Path, granted: bool) {
@@ -557,7 +567,7 @@ mod tests {
     #[test]
     fn a_restore_keeps_the_devices_convergence_grant_in_both_directions() {
         let amb = crate::test_env::isolated_ambient();
-        let _xdg = crate::test_env::EnvVarRestore::capture(&["XDG_CONFIG_HOME"]);
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
         let path = fixture_settings_path(&amb);
 
         for archived in [true, false] {
@@ -613,7 +623,7 @@ mod tests {
     #[test]
     fn a_restore_onto_a_device_without_a_grant_never_takes_the_archives() {
         let amb = crate::test_env::isolated_ambient();
-        let _xdg = crate::test_env::EnvVarRestore::capture(&["XDG_CONFIG_HOME"]);
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
         let path = fixture_settings_path(&amb);
         let archive = archive_with_settings(
             &serde_json::to_vec_pretty(&serde_json::json!({
@@ -667,7 +677,7 @@ mod tests {
     #[test]
     fn a_restore_refuses_an_archive_settings_document_it_cannot_carry_the_grant_into() {
         let amb = crate::test_env::isolated_ambient();
-        let _xdg = crate::test_env::EnvVarRestore::capture(&["XDG_CONFIG_HOME"]);
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
         let path = fixture_settings_path(&amb);
         write_device_settings(&path, true);
         let before = std::fs::read(&path).expect("settings.json reads");
@@ -707,7 +717,7 @@ mod tests {
     #[test]
     fn a_restore_refuses_when_the_current_settings_cannot_be_read() {
         let amb = crate::test_env::isolated_ambient();
-        let _xdg = crate::test_env::EnvVarRestore::capture(&["XDG_CONFIG_HOME"]);
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
         let path = fixture_settings_path(&amb);
         let _ = std::fs::remove_file(&path);
         std::fs::create_dir_all(&path).expect("a directory where settings.json goes");
