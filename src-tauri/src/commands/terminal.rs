@@ -517,7 +517,9 @@ pub const SPAWN_NAME_EVENT: &str = "terminal-spawn-name";
 /// NOT carry a Claude session id), returns `sessionIdsByTerminal`: a
 /// `{ terminal_id -> { claudeSessionId, configDir } }` map derived from the
 /// durable [`SessionLifecycleStore`]'s `terminal_id -> claude_session_id`
-/// index ([`SessionLifecycleStore::find_confirmed_open_by_terminal`]).
+/// index ([`SessionLifecycleStore::find_confirmed_open_by_terminal`]),
+/// through the join `GET /terminal-layout` shares
+/// ([`crate::terminal::layout::join_terminals`]).
 ///
 /// This is what lets the frontend attach `claudeSessionId` to a RECONNECTED
 /// tab. The per-session PR dropdown (and anything else session-scoped) gates
@@ -541,35 +543,43 @@ pub fn terminal_list(
     app: tauri::AppHandle,
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
 ) -> Result<CommandResponse, String> {
-    let terminals = terminal_manager.list();
+    // The shared join: each terminal with its spawn name and its CONFIRMED
+    // open record. With no store managed, no terminal has a session id.
+    let store = app.try_state::<Arc<SessionLifecycleStore>>();
+    let joined = crate::terminal::layout::join_terminals(
+        terminal_manager.list(),
+        store.as_deref().map(Arc::as_ref),
+        |id| terminal_manager.get(id).and_then(|s| s.spawn_name()),
+    );
 
     // `{ terminal_id -> spawnName }` for runner-spawned sessions, so a
     // reconnecting webview that missed `terminal-spawn-name` still gets it.
-    let spawn_names_by_terminal: serde_json::Map<String, serde_json::Value> = terminals
+    let spawn_names_by_terminal: serde_json::Map<String, serde_json::Value> = joined
         .iter()
-        .filter_map(|info| {
-            terminal_manager
-                .get(&info.id)
-                .and_then(|s| s.spawn_name())
-                .map(|n| (info.id.clone(), serde_json::Value::String(n)))
+        .filter_map(|j| {
+            j.spawn_name
+                .clone()
+                .map(|n| (j.info.id.clone(), serde_json::Value::String(n)))
         })
         .collect();
 
-    let mut session_ids_by_terminal = serde_json::Map::new();
-    if let Some(store) = app.try_state::<Arc<SessionLifecycleStore>>() {
-        for info in &terminals {
-            if let Some(rec) = store.find_confirmed_open_by_terminal(&info.id) {
-                session_ids_by_terminal.insert(
-                    info.id.clone(),
+    let session_ids_by_terminal: serde_json::Map<String, serde_json::Value> = joined
+        .iter()
+        .filter_map(|j| {
+            j.session.as_ref().map(|rec| {
+                (
+                    j.info.id.clone(),
                     serde_json::json!({
                         "claudeSessionId": rec.claude_session_id,
                         "configDir": rec.config_dir,
                     }),
-                );
-            }
-        }
-    }
+                )
+            })
+        })
+        .collect();
 
+    let terminals: Vec<&crate::terminal::types::TerminalInfo> =
+        joined.iter().map(|j| &j.info).collect();
     Ok(CommandResponse {
         success: true,
         message: None,
@@ -1309,6 +1319,65 @@ pub fn terminal_session_record_open(
     origin: Option<String>,
     provider: Option<String>,
 ) -> Result<CommandResponse, String> {
+    record_session_open(
+        &store,
+        SessionRecordOpenArgs {
+            claude_session_id,
+            config_dir,
+            working_dir,
+            page_id,
+            zone_index,
+            title,
+            terminal_id,
+            origin,
+            provider,
+        },
+    )
+}
+
+/// The arguments of [`terminal_session_record_open`], as one value — what the
+/// webview passes as the command's camelCase args and what the tauri invoke
+/// proxy (`mcp::tauri_proxy`, `"terminal_session_record_open"`) deserializes
+/// from its JSON `args`. Unknown keys are refused rather than dropped, so a
+/// misspelled `configDir` cannot record a row with no account.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionRecordOpenArgs {
+    pub claude_session_id: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<String>,
+    pub zone_index: i32,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub terminal_id: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+/// [`terminal_session_record_open`]'s body, callable without `tauri::State` —
+/// the Tauri command and the invoke proxy both enter here, so a headless
+/// driver's pane gets exactly the provisional row the webview writes.
+pub(crate) fn record_session_open(
+    store: &Arc<SessionLifecycleStore>,
+    args: SessionRecordOpenArgs,
+) -> Result<CommandResponse, String> {
+    let SessionRecordOpenArgs {
+        claude_session_id,
+        config_dir,
+        working_dir,
+        page_id,
+        zone_index,
+        title,
+        terminal_id,
+        origin,
+        provider,
+    } = args;
     // Blank identity fields are refused before anything is written — the same
     // guard the seed-lifecycle fixture door applies. See the helper for why,
     // and for why `config_dir` is deliberately not among them.
@@ -1369,11 +1438,11 @@ pub fn terminal_session_record_open(
     store.record_open(record);
     // The verified-resume re-assert of a boot restore lands here: adopt a
     // resumed gate continuation into this generation (plan 2026-10-03 D3).
-    adopt_restored_continuation(&store, &session_id);
+    adopt_restored_continuation(store, &session_id);
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(record_open_confirmation_report(&store, &session_id)),
+        data: Some(record_open_confirmation_report(store, &session_id)),
     })
 }
 
@@ -1617,7 +1686,16 @@ fn mark_awaiting_account_unless_live(
 /// first npm-installed session there is seen.
 #[tauri::command]
 pub fn claude_default_config_home() -> Option<String> {
-    dirs::home_dir().and_then(|h| h.join(".claude").to_str().map(|p| p.replace('\\', "/")))
+    dirs::home_dir().and_then(|h| {
+        let dir = h.join(".claude");
+        // A default home that does not exist is a retired account: answering
+        // `null` stops a stale record naming it from being "resumed" with no
+        // `CLAUDE_CONFIG_DIR`, which lands on the shell's ambient account.
+        if !dir.is_dir() {
+            return None;
+        }
+        dir.to_str().map(|p| p.replace('\\', "/"))
+    })
 }
 
 /// Clear a session's restore-pending marker: the restore drain verified the
@@ -2296,17 +2374,20 @@ fn live_sessions_payload(
 ///
 /// **This call can take minutes to resolve, and it reports no progress
 /// meanwhile.** It resolves only once the resumed CLI is PROVEN alive or the
-/// respawn has given up (`respawn_liveness::confirm_respawn`). Worst case, per
-/// attempt: up to 45 s for a launchable `claude` to reappear on PATH
-/// (`claude_cli_spawn::RESUME_RESOLVE_DELAYS`), plus up to 180 s for the pane
-/// to paint (`respawn_liveness::RESUME_LIVENESS_DEADLINE`). With
+/// respawn has given up (`respawn_liveness::confirm_respawn`). Worst case: the
+/// migration HOLDS for a stably launchable `claude` for up to 15 min in all
+/// (`cli_availability::MIGRATION_CLI_HOLD_CEILING`, one budget across every
+/// attempt — a CLI mid-reinstall), and each attempt then gets up to 180 s to
+/// paint (`respawn_liveness::RESUME_LIVENESS_DEADLINE`) plus, for a death that
+/// reads as a launch failure, a 3 s stamp grace
+/// (`respawn_liveness::LAUNCH_STAMP_GRACE`). With
 /// `respawn_liveness::MAX_RESPAWN_ATTEMPTS` (3) attempts and the 1 s and 3 s
-/// pauses between them, that comes to about 11 minutes (3 × 225 s + 4 s =
-/// 679 s), plus the transcript carry before the first spawn. While a
+/// pauses between them, that comes to about 24 minutes (900 s + 3 × 183 s +
+/// 4 s = 1453 s), plus the transcript carry before the first spawn. While a
 /// runner-owned CLI install is running, each attempt first waits it out, for
-/// up to `claude_cli_spawn::CLI_UPDATE_WAIT` (120 s) more. Only an install
-/// running at the start of each of the three attempts reaches the full
-/// 3 × 345 s + 4 s = 1039 s, about 17 minutes. A caller with a
+/// up to `claude_cli_spawn::CLI_UPDATE_WAIT` (120 s) more: an install running
+/// at the start of each of the three attempts reaches 1453 s + 360 s = 1813 s,
+/// about 30 minutes. A caller with a
 /// UI should show the migration as pending for that long, and must not read a
 /// slow answer as a hang. Returning at the first spawn and reporting the
 /// verdict by event would take a new event contract with the webview. That is
@@ -2318,8 +2399,57 @@ pub async fn terminal_migrate_session_account(
     claude_session_id: String,
     target_config_dir: Option<String>,
 ) -> Result<CommandResponse, String> {
+    migrate_session_account(
+        &app,
+        &store,
+        &claude_session_id,
+        target_config_dir,
+        crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+    )
+    .await
+}
+
+/// [`terminal_migrate_session_account`]'s body, callable without
+/// `tauri::State` — the Tauri command and the tauri invoke proxy
+/// (`mcp::tauri_proxy`, `"terminal_migrate_session_account"`) both enter here,
+/// so a headless driver runs the operator migration, not a second path. Its
+/// duration is the command's (see there: up to ~17 minutes). `origin` is the
+/// caller's: the webview's command passes `OperatorTerminal`, the proxy
+/// `Unknown` (see [`run_session_migration`]).
+pub(crate) async fn migrate_session_account(
+    app: &tauri::AppHandle,
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    target_config_dir: Option<String>,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<CommandResponse, String> {
+    let plan = plan_session_migration(store, claude_session_id, target_config_dir)?;
+    run_session_migration(app, plan, origin).await
+}
+
+/// What [`plan_session_migration`] resolved: the session's row and the two
+/// accounts, before anything is moved or recorded.
+#[derive(Debug)]
+pub(crate) struct SessionMigrationPlan {
+    pub record: TerminalSessionRecord,
+    pub src: String,
+    pub dst: String,
+    /// The caller named `dst`, so the handoff ledger does not hold it yet.
+    pub explicit_target: bool,
+}
+
+/// The refusals a migration answers before it touches anything: an unknown
+/// session, an unknown current account, a target that is not a configured
+/// `claude_config_dir`, no usable auto-picked target, or a target equal to the
+/// source. Side-effect free — the handoff is recorded by
+/// [`run_session_migration`].
+pub(crate) fn plan_session_migration(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    target_config_dir: Option<String>,
+) -> Result<SessionMigrationPlan, String> {
     let record = store
-        .get(&claude_session_id)
+        .get(claude_session_id)
         .ok_or_else(|| format!("unknown session: {claude_session_id}"))?;
     let src = record
         .config_dir
@@ -2342,6 +2472,43 @@ pub async fn terminal_migrate_session_account(
     if dst == src {
         return Err("target account equals the session's current account".to_string());
     }
+    Ok(SessionMigrationPlan {
+        record,
+        src,
+        dst,
+        explicit_target,
+    })
+}
+
+/// Carry out a resolved [`SessionMigrationPlan`]: record the handoff, migrate,
+/// and answer the command's payload.
+///
+/// `origin` labels the replacement pane's spawn (the focus coalescer,
+/// `intent.spawn_origin`, `is_autonomous`), so a caller passes its own: the
+/// webview's command `OperatorTerminal`, the invoke proxy `Unknown` — the same
+/// split the two `terminal_create` doors make.
+///
+/// No coord device-drain check, deliberately, on either door. A drain
+/// withholds NEW work from a device; a migration moves a session that is
+/// already live here onto another account and closes the old pane only once
+/// the new one is proven, so the device's session count does not grow. The
+/// automatic token-exhaustion migration (`account_migration::handle_usage_limit_hint`'s
+/// `migrate_session_off_runtime` call, `SpawnOrigin::Respawn`) is the precedent
+/// and is not drain-gated either; the doors that ARE (`session::respawn`,
+/// `session::resume_door`) start a session that is not running on this device.
+/// Deferring a migration would leave a token-exhausted session stuck instead.
+pub(crate) async fn run_session_migration(
+    app: &tauri::AppHandle,
+    plan: SessionMigrationPlan,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<CommandResponse, String> {
+    let SessionMigrationPlan {
+        record,
+        src,
+        dst,
+        explicit_target,
+    } = plan;
+    let claude_session_id = record.claude_session_id.clone();
     // A picked target is already in the handoff ledger; an explicit one is not.
     if explicit_target {
         crate::ai_provider::record_handoff(&dst);
@@ -2353,11 +2520,7 @@ pub async fn terminal_migrate_session_account(
     // (the new pane closed), unless the old pane is read to host no CLI — then
     // the new pane keeps the session.
     let outcome = crate::terminal::account_migration::migrate_session_off_runtime(
-        &app,
-        &record,
-        &src,
-        &dst,
-        crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+        app, &record, &src, &dst, origin,
     )
     .await
     .map_err(|e| {

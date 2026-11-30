@@ -52,6 +52,7 @@ import { useCanaryAlerts } from "./hooks/useCanaryAlerts";
 import { useGraphDataRefresh } from "./hooks/useGraphDataRefresh";
 import { useObservationServices } from "./hooks/useObservationServices";
 import { useToast } from "./hooks/useToast";
+import { ToastProvider } from "./contexts/ToastContext";
 import { useErrorNotifications } from "./hooks/useErrorNotifications";
 import { useAccountMigrationNotifications } from "./hooks/useAccountMigrationNotifications";
 import { useResourceGuardNotifications } from "./hooks/useResourceGuardNotifications";
@@ -60,6 +61,7 @@ import { useStateMachineRegistration } from "./hooks/useStateMachineRegistration
 import { ToastContainer } from "./components/ToastContainer";
 import { ResourceGuardDialog } from "./components/ResourceGuardDialog";
 import { ResourceGuardGrantBanner } from "./components/ResourceGuardGrantBanner";
+import { OsHealthBanner } from "./components/OsHealthBanner";
 import { AutoUpdateChecker } from "./components/AutoUpdateChecker";
 import { ConflictModal } from "./components/ConflictModal";
 import { StolenBanner } from "./components/StolenBanner";
@@ -919,27 +921,31 @@ function AppContent() {
                     another page. WindowAssignmentsProvider sits above so
                     tab-ownership filtering can read "which window owns which
                     session" (a no-op in the single-window case).
+                    ToastProvider hands the app's one toast system to the
+                    terminal manager, which raises the Undo-close toast.
 
                     `TerminalPageProvider` still carries the ACTIVE page id to
                     TerminalPage (== session.pageId) so the page's render logic
                     is untouched; the `key={activePageId}` remount is gone.
                   */}
-                      <WindowAssignmentsProvider>
-                        <TerminalSessionProvider
-                          pages={terminalPages.pages}
-                          activePageId={terminalPages.activePageId}
-                          onNavigateToBuilder={navigateToBuilder}
-                          onNavigateToActive={navigateToActive}
-                        >
-                          <TerminalPageProvider value={terminalPages.activePageId}>
-                            <TerminalPage
-                              onNavigateToBuilder={navigateToBuilder}
-                              onNavigateToActive={navigateToActive}
-                              onSessionCountChange={setTerminalSessionCount}
-                            />
-                          </TerminalPageProvider>
-                        </TerminalSessionProvider>
-                      </WindowAssignmentsProvider>
+                      <ToastProvider showToast={showToast}>
+                        <WindowAssignmentsProvider>
+                          <TerminalSessionProvider
+                            pages={terminalPages.pages}
+                            activePageId={terminalPages.activePageId}
+                            onNavigateToBuilder={navigateToBuilder}
+                            onNavigateToActive={navigateToActive}
+                          >
+                            <TerminalPageProvider value={terminalPages.activePageId}>
+                              <TerminalPage
+                                onNavigateToBuilder={navigateToBuilder}
+                                onNavigateToActive={navigateToActive}
+                                onSessionCountChange={setTerminalSessionCount}
+                              />
+                            </TerminalPageProvider>
+                          </TerminalSessionProvider>
+                        </WindowAssignmentsProvider>
+                      </ToastProvider>
                     </div>
                   </div>
                 </AdvisoryStackProvider>
@@ -1017,6 +1023,9 @@ function AppContent() {
             {/* The live "Start anyway" grant, if any — its countdown and Revoke.
               An override the operator cannot see is a surprise. */}
             <ResourceGuardGrantBanner />
+            {/* This machine's OS is degraded (kernel token / pool leak, slow process
+              creation) — shown after `osHealth.verdict = breach` has held 10 min. */}
+            <OsHealthBanner />
             {/* Surfaces incoming cross-machine session handoffs as toasts.
               Listens for `session-event` with kind=handoff_request — PR #258. */}
             <IncomingHandoffToastBridge />

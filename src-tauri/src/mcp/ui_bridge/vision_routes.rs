@@ -2110,6 +2110,22 @@ pub struct BaselineRegistryEntry {
     pub snapshot_id: Option<String>,
 }
 
+/// The element boxes a baseline records: vision-core's own
+/// [`qontinui_vision_core::BaselineEntry::from_snapshot`] projection, so the
+/// rounding is the one `no_layout_shift_since` compares against.
+///
+/// `Element::bbox` is the producer's unrounded measurement
+/// (`Option<ElementRect>`); the layout-shift check reads each element's
+/// `region()` (its pixel-grid rounding). Recording anything else here — an
+/// `as i32` / `as u32` truncation in particular — would report up to 1px of
+/// phantom shift on every fractional box. Elements with no bbox are skipped,
+/// as vision-core skips them, rather than failing the whole baseline.
+fn baseline_element_bboxes(
+    snapshot: &qontinui_vision_core::ElementSnapshot,
+) -> std::collections::HashMap<String, qontinui_vision_core::Region> {
+    qontinui_vision_core::BaselineEntry::from_snapshot(snapshot).element_bboxes
+}
+
 impl From<&BaselineRegistryEntry> for qontinui_vision_core::BaselineEntry {
     fn from(b: &BaselineRegistryEntry) -> Self {
         qontinui_vision_core::BaselineEntry {
@@ -2704,7 +2720,7 @@ fn run_analyzer(
 /// vision-core.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one argument per EvalContext field, listed so a field vision-core adds fails the build here"
+    reason = "one argument per EvalContext field the runner fills (the literal below names every field), listed so a field vision-core adds fails the build here"
 )]
 fn evaluate_assertions(
     assertions: &[qontinui_vision_core::Assertion],
@@ -2724,6 +2740,10 @@ fn evaluate_assertions(
         ocr_blocks,
         baselines,
         timeline,
+        // Filled by plan 2026-11-13-ui-bridge-matches-isolated-render-assertion
+        // Phase 3 (the component-baseline store and the in-situ capture).
+        component_baselines: None,
+        component_captures: None,
     };
     assertions
         .iter()
@@ -3176,7 +3196,8 @@ impl RequestHints for AssertRequest {
              image_dims_reserved, lcp_image_prioritized, image_has_text_alternative, \
              image_not_oversized, image_weight_within, offscreen_image_lazy, \
              no_duplicate_images, settled_within, state_entered_within, \
-             text_over_image_contrast."
+             text_over_image_contrast, matches_isolated_render (answers unknown \
+             input_missing on this runner until component baselines are wired)."
                 .to_string(),
             "Optional top-level fields: `snapshot` (ElementSnapshot from /discover), \
              `ocr_blocks` (from /vision/extract), `target` (device/app id), \
@@ -3228,7 +3249,8 @@ impl RequestHints for AssertRequest {
                 "no_duplicate_images",
                 "settled_within",
                 "state_entered_within",
-                "text_over_image_contrast"
+                "text_over_image_contrast",
+                "matches_isolated_render"
             ],
             "exampleAssertion": {
                 "type": "no_overlap",
@@ -3886,15 +3908,7 @@ async fn vision_baseline_handler(
             )
         })?;
 
-    let element_bboxes: std::collections::HashMap<String, qontinui_vision_core::Region> = req
-        .snapshot
-        .elements
-        .iter()
-        // `bbox` is now `Option<Region>` — only elements with a measured bbox
-        // can participate in layout-shift baselines; skip bbox-less (hidden/
-        // unmeasured) elements rather than failing the whole baseline.
-        .filter_map(|e| e.bbox.map(|b| (e.id.clone(), b)))
-        .collect();
+    let element_bboxes = baseline_element_bboxes(&req.snapshot);
     let registered_at_unix_ms = chrono::Utc::now().timestamp_millis();
     let entry = BaselineRegistryEntry {
         name: req.name.clone(),
@@ -4049,12 +4063,13 @@ mod tests {
             A::SettledWithin { .. } => "settled_within",
             A::StateEnteredWithin { .. } => "state_entered_within",
             A::TextOverImageContrast { .. } => "text_over_image_contrast",
+            A::MatchesIsolatedRender { .. } => "matches_isolated_render",
         }
     }
 
     /// Every name [`assertion_wire_name`] returns, in its arm order. Keep the
     /// two together: an arm added there belongs here too.
-    const ASSERTION_WIRE_NAMES: [&str; 33] = [
+    const ASSERTION_WIRE_NAMES: [&str; 34] = [
         "no_overlap",
         "element_above",
         "contains_text",
@@ -4088,6 +4103,7 @@ mod tests {
         "settled_within",
         "state_entered_within",
         "text_over_image_contrast",
+        "matches_isolated_render",
     ];
 
     /// One parsed instance of every assertion type, from the wire form a
@@ -4130,7 +4146,8 @@ mod tests {
                 {"type":"no_duplicate_images"},
                 {"type":"settled_within","ms":500},
                 {"type":"state_entered_within","state":"checkout","ms":500},
-                {"type":"text_over_image_contrast","min_ratio":4.5,"percentile":5.0}
+                {"type":"text_over_image_contrast","min_ratio":4.5,"percentile":5.0},
+                {"type":"matches_isolated_render","component":"c","baseline":"b"}
             ]"#,
         )
         .expect("every advertised assertion type must parse against the linked vision-core")
@@ -4313,7 +4330,7 @@ mod tests {
     /// the same list, so both are checked here.
     #[test]
     fn assert_request_hint_advertises_the_full_assertion_vocabulary() {
-        const EXPECTED: [&str; 33] = [
+        const EXPECTED: [&str; 34] = [
             "no_overlap",
             "element_above",
             "contains_text",
@@ -4347,6 +4364,7 @@ mod tests {
             "settled_within",
             "state_entered_within",
             "text_over_image_contrast",
+            "matches_isolated_render",
         ];
 
         // The names the exhaustive match knows are the advertised ones.
@@ -4710,6 +4728,93 @@ mod tests {
         assert_eq!(v["snapshotAttribution"]["state"], "absent");
     }
 
+    /// A baseline registered from a snapshot with a FRACTIONAL bbox must not
+    /// report a shift when the same snapshot is checked against it at zero
+    /// tolerance. `no_layout_shift_since` compares each element's `region()`
+    /// (edge-rounded) with what the baseline recorded, so the baseline has to
+    /// record `region()` too: a truncating `as i32` / `as u32` projection of
+    /// this box records `{10, 20, 30, 40}` against a current `{11, 20, 30, 41}`
+    /// and reads 1px of phantom shift.
+    #[test]
+    fn a_fractional_bbox_baseline_reads_no_shift_against_its_own_snapshot() {
+        let rect = qontinui_vision_core::ElementRect {
+            x: 10.6,
+            y: 20.4,
+            w: 30.5,
+            h: 40.7,
+        };
+        let snapshot = qontinui_vision_core::ElementSnapshot {
+            elements: vec![
+                qontinui_vision_core::Element {
+                    id: "card".to_string(),
+                    bbox: Some(rect),
+                    ..Default::default()
+                },
+                // Unmeasured: skipped by the baseline, not an error.
+                qontinui_vision_core::Element {
+                    id: "hidden".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let bboxes = baseline_element_bboxes(&snapshot);
+        assert_eq!(bboxes.len(), 1, "the bbox-less element is skipped");
+        let recorded = bboxes["card"];
+        assert_eq!(recorded, snapshot.elements[0].region().unwrap());
+        assert_eq!(
+            recorded,
+            Region {
+                x: 11,
+                y: 20,
+                w: 30,
+                h: 41
+            }
+        );
+        let truncated = Region {
+            x: rect.x as i32,
+            y: rect.y as i32,
+            w: rect.w as u32,
+            h: rect.h as u32,
+        };
+        assert_ne!(
+            recorded, truncated,
+            "the fixture must be one where truncation and region() disagree"
+        );
+
+        let entry = BaselineRegistryEntry {
+            name: "fractional".to_string(),
+            sha256: String::new(),
+            width: 100,
+            height: 100,
+            registered_at_unix_ms: 0,
+            element_bboxes: bboxes,
+            snapshot_id: None,
+        };
+        let baselines: std::collections::HashMap<String, qontinui_vision_core::BaselineEntry> = [(
+            entry.name.clone(),
+            qontinui_vision_core::BaselineEntry::from(&entry),
+        )]
+        .into();
+        let result = qontinui_vision_core::evaluate_assertion(
+            &qontinui_vision_core::Assertion::NoLayoutShiftSince {
+                baseline: "fractional".to_string(),
+                tolerance_px: Some(0),
+            },
+            &qontinui_vision_core::EvalContext {
+                snapshot: Some(&snapshot),
+                baselines: Some(&baselines),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            result.outcome,
+            qontinui_vision_core::AssertionOutcome::Passed,
+            "{result:?}"
+        );
+    }
+
     /// Phase 2 of the vision-provenance plan. The assert path holds the same
     /// snapshot the analyze path counts, and counting it is a pure O(n) pass
     /// — an assert-only consumer had no answer at all to "what did this
@@ -4723,12 +4828,15 @@ mod tests {
         let snapshot = qontinui_vision_core::ElementSnapshot {
             elements: vec![qontinui_vision_core::Element {
                 id: "a".to_string(),
-                bbox: Some(Region {
-                    x: 0,
-                    y: 0,
-                    w: 10,
-                    h: 10,
-                }),
+                bbox: Some(
+                    Region {
+                        x: 0,
+                        y: 0,
+                        w: 10,
+                        h: 10,
+                    }
+                    .into(),
+                ),
                 ..Default::default()
             }],
             ..Default::default()
@@ -6198,7 +6306,7 @@ mod text_hidden_tests {
             elements: vec![
                 Element {
                     id: "hero".into(),
-                    bbox: Some(region(0, 0, 200, 100)),
+                    bbox: Some(region(0, 0, 200, 100).into()),
                     media: Some(ElementMedia {
                         object_fit: Some(ObjectFit::Fill),
                         ..ElementMedia::new(MediaKind::Img)
@@ -6207,7 +6315,7 @@ mod text_hidden_tests {
                 },
                 Element {
                     id: "heading".into(),
-                    bbox: Some(region(20, 30, 160, 40)),
+                    bbox: Some(region(20, 30, 160, 40).into()),
                     text: Some("Measured on real pixels".into()),
                     fg_color: Some(Rgb::new(255, 255, 255)),
                     ..Default::default()
