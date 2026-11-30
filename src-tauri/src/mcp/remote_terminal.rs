@@ -4737,6 +4737,14 @@ impl RemoteAttachClient {
         }
     }
 
+    /// A live pane whose expired grant a reattach supervisor can renew: a
+    /// renewer is registered, the pane is open, and it knows its coord
+    /// session. The one predicate the bare expiry arm and
+    /// [`Self::settle_pane_error`] share, so they cannot drift.
+    fn renewable(&self, pane: &RemotePaneIo) -> bool {
+        self.grant_renewer().is_some() && !pane.is_finished() && pane.session_id().is_some()
+    }
+
     /// An error frame for a live pane with no pending request to resolve:
     /// close the pane only for a code that means the attachment is gone
     /// (see [`FATAL_REMOTE_ERROR_CODES`]); otherwise keep it — one refused
@@ -4764,15 +4772,10 @@ impl RemoteAttachClient {
     /// evicts an expired grant's attachment whether or not it is in use, and a
     /// pane whose scheduled renewal did not run (a laptop that slept through
     /// it, clock skew, an expiry coord did not report) is renewed through a
-    /// supervisor instead. Without a session or a renewer it still closes.
-    /// A live pane whose expired grant a reattach supervisor can renew: a
-    /// renewer is registered, the pane is open, and it knows its coord
-    /// session. The one predicate the bare expiry arm and
-    /// [`Self::settle_pane_error`] share, so they cannot drift.
-    fn renewable(&self, pane: &RemotePaneIo) -> bool {
-        self.grant_renewer().is_some() && !pane.is_finished() && pane.session_id().is_some()
-    }
-
+    /// supervisor instead. For a pane with no session or no renewer THIS
+    /// function still closes it (the target's eviction is final); the relay's
+    /// bare per-frame refusal never reaches here for such a pane — it stays
+    /// open with one in-band notice (see `handle_inbound`).
     fn settle_pane_error(&self, jti: &str, code: &str, message: &str, reattach_rid: Option<&str>) {
         let waiter = match reattach_rid {
             Some(rid) => self.take_reattach_waiter_for(jti, rid),
