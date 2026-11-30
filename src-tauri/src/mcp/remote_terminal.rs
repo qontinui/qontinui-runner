@@ -4947,7 +4947,12 @@ impl RemoteAttachClient {
     /// sent its attempt knows that attempt went out on the OLD connection and
     /// presents again.
     fn begin_reconnect(&self) -> u64 {
-        self.reconnect_gen.fetch_add(1, Ordering::AcqRel) + 1
+        // SeqCst: the bump is followed by the claim CAS in `represent_panes`,
+        // and a releasing holder stores the claim then loads this generation
+        // — the store-then-load shape documented on `end_reattach`.
+        let g = self.reconnect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        std::sync::atomic::fence(Ordering::SeqCst);
+        g
     }
 
     /// The second half of [`Self::on_relay_connected`]: present every live
@@ -5086,8 +5091,9 @@ pub async fn supervise_reattach(
         // now found the pane still claimed and skipped it, so nothing has
         // presented on the new connection. Take the pane back and go again;
         // the next round checks the pump before it sends anything.
+        // SeqCst: this load follows `end_reattach()`'s store (see there).
         let missed_a_reconnect =
-            client.reconnect_gen.load(Ordering::Acquire) != presented_generation;
+            client.reconnect_gen.load(Ordering::SeqCst) != presented_generation;
         if !(succeeded && missed_a_reconnect && !pane.is_finished() && pane.try_begin_reattach()) {
             return;
         }
