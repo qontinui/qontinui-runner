@@ -4600,6 +4600,76 @@ mod tests {
         }
     }
 
+    /// The process table's own section with a long name spelled into pid 5's
+    /// `stat` ahead of the read's own lines, for the two tests below.
+    fn spelled_into_the_table(name: &str) -> String {
+        let fields = "S 1 0 0 0 -1 4194560 251 0 0 0 7 0 0 0 20 0 1 0 337944411 2744320 402";
+        let section = guest_section([0, 0, 0, 1000, 0, 0, 0, 0], &[(1, 0, "init", 5, 1)], "", "");
+        let first = "==> /proc/1/stat <==\n";
+        section.replacen(
+            first,
+            &format!("==> /proc/5/stat <==\n5 ({name}) {fields}\n{first}"),
+            1,
+        )
+    }
+
+    /// A status line a long name spells ahead of the read's own never stands
+    /// for it: a step's status is its LAST status line ([`guest_step_rc`]).
+    /// Read first-match instead, a name spelling a whole read's `0` ahead of a
+    /// killed read's `137` would pass the killed read as whole — no user
+    /// task's `comm` is long enough to spell one, so this pins the rule, not
+    /// a reachable forgery.
+    #[test]
+    fn a_spelled_status_never_passes_a_killed_read_as_whole() {
+        let name = format!("k\n{GUEST_RC_MARKER} 0\n");
+        let whole = spelled_into_the_table(&name);
+        let own = format!("{GUEST_RC_MARKER} 1\n{GUEST_STAT_ERR_MARKER} \n");
+        assert_eq!(whole.matches(&own).count(), 1, "the read's own status");
+        // The control: with the read's own status a whole read's, the name
+        // is read whole.
+        let tick = parse_guest_section(&whole).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(tick.stats[0].comm, name);
+
+        let killed = whole.replacen(
+            &own,
+            &format!("{GUEST_RC_MARKER} 137\n{GUEST_STAT_ERR_MARKER} \n"),
+            1,
+        );
+        let why = parse_guest_section(&killed).expect_err("a killed read");
+        assert!(why.contains("the process-table read exited 137"), "{why}");
+    }
+
+    /// The error filter's line a long name spells, behind a status line it
+    /// spells too, never stands for the filter's own: that is looked for only
+    /// after the read's LAST status line ([`guest_stat_read_failure`]).
+    /// Looked for after the first, both lines would count — a whole read
+    /// refused as mangled, and a failed one refused for the wrong reason.
+    #[test]
+    fn a_spelled_status_and_filter_line_never_stand_for_the_filters_own() {
+        let name = format!("k\n{GUEST_RC_MARKER} 0\n{GUEST_STAT_ERR_MARKER} \n");
+        let whole = spelled_into_the_table(&name);
+        let own = format!("{GUEST_STAT_ERR_MARKER} \n{GUEST_CGROUP_MARKER}\n");
+        assert_eq!(whole.matches(&own).count(), 1, "the filter's own line");
+        // A whole read: the name is read whole, as itself.
+        let tick = parse_guest_section(&whole).unwrap_or_else(|why| panic!("{why}"));
+        let read: Vec<(u32, &str)> = tick
+            .stats
+            .iter()
+            .map(|p| (p.pid, p.comm.as_str()))
+            .collect();
+        assert_eq!(read, [(5, name.as_str()), (1, "init")]);
+
+        // A failed read: the refusal names the filter's own failure.
+        let failure = "head: error reading '/proc/1/stat': Input/output error";
+        let failed = whole.replacen(
+            &own,
+            &format!("{GUEST_STAT_ERR_MARKER} {failure}\n{GUEST_CGROUP_MARKER}\n"),
+            1,
+        );
+        let why = parse_guest_section(&failed).expect_err("a failed read");
+        assert_eq!(why, format!("a process-table read failed: {failure}"));
+    }
+
     /// The guest lane's refusal is not silent, and not logged every tick: the
     /// first refusal warns, refusals that last — or that come and go with
     /// whole reads and missing sections — do not warn again inside
