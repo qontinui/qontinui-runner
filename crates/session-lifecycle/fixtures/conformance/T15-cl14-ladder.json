@@ -106,6 +106,13 @@
    "375a50a7"
   ],
   "carried_r_reads": 8,
+  "r_holds": [
+   "460934fe",
+   "e99bf451",
+   "6b4b3e0a",
+   "2f4707f5",
+   "b165b863"
+  ],
   "sessions": [
    {
     "id": "f116bbce",
