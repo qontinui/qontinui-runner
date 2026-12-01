@@ -407,15 +407,18 @@ export function main(argv) {
 // data volume) otherwise matched nothing and the CLI printed nothing and exited
 // 0 -- which a launcher reading "no verdict" refused, and one reading "exit 0"
 // would have taken for success.
+// Either form matching counts: under --preserve-symlinks-main Node keeps the
+// link path in import.meta.url, so the unresolved compare must still win there.
 export function isEntryScript(argv1, moduleUrl = import.meta.url) {
   if (!argv1) return false;
-  let entry = path.resolve(argv1);
+  const entry = path.resolve(argv1);
+  const self = fileURLToPath(moduleUrl);
+  if (entry === self) return true;
   try {
-    entry = realpathSync(entry);
+    return realpathSync(entry) === self;
   } catch {
-    // an unresolvable argv[1] is compared as written
+    return false;
   }
-  return entry === fileURLToPath(moduleUrl);
 }
 
 if (isEntryScript(process.argv[1])) {
