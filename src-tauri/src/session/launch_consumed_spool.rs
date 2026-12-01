@@ -90,8 +90,9 @@ pub enum ConsumedClass {
     Superseded,
     /// coord's verdict on this ack — `404` (a coord predating the ledger, or no
     /// row for this agent), `409` (the row is in a state that refuses it),
-    /// `422` (the request itself is refused). Re-sending cannot change it, so
-    /// it is neither retried nor spooled.
+    /// `422` (the request itself is refused), or a `403` naming
+    /// `not_target_device` (this device is not the launch's target). Re-sending
+    /// cannot change it, so it is neither retried nor spooled.
     Verdict,
     /// Anything else — `401`/`403` (a credential that may refresh), `408`,
     /// `429`, any 5xx, or no answer at all: retried, then spooled.
@@ -119,6 +120,9 @@ pub fn classify_consumed_response(status: Option<u16>, body: &str) -> ConsumedCl
             }
         }
         Some(404 | 409 | 422) => ConsumedClass::Verdict,
+        // coord's answer that this device is not the launch's target: a
+        // verdict about the ack, not a credential that may refresh.
+        Some(403) if body.contains("not_target_device") => ConsumedClass::Verdict,
         _ => ConsumedClass::Retry,
     }
 }
@@ -210,6 +214,22 @@ mod tests {
             );
         }
         assert_eq!(classify_consumed_response(None, ""), ConsumedClass::Retry);
+    }
+
+    /// A `403` is a verdict only when coord says this device is not the
+    /// launch's target; any other `403` is a credential that may refresh.
+    ///
+    /// Mutant killed: drop the `not_target_device` arm (it would read `Retry`).
+    #[test]
+    fn a_403_not_target_device_is_a_verdict() {
+        assert_eq!(
+            classify_consumed_response(Some(403), r#"{"error":"not_target_device"}"#),
+            ConsumedClass::Verdict
+        );
+        assert_eq!(
+            classify_consumed_response(Some(403), r#"{"error":"forbidden"}"#),
+            ConsumedClass::Retry
+        );
     }
 
     /// coord's 200 `{"consumed":false,"reason":"already_refused"}` is a
