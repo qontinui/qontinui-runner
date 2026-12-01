@@ -25,6 +25,8 @@ pub mod evaluate;
 pub mod guard;
 pub mod model;
 pub(crate) mod mutation;
+#[cfg(test)]
+mod properties;
 pub mod state;
 pub mod stray;
 #[cfg(test)]
