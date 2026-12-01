@@ -41,7 +41,7 @@ use super::vision_ai::{self, OcrClient, VlmClient};
 use super::vision_capture_access::capture_access;
 use super::vision_frame_source::resolve_frame_provider;
 use crate::mcp::envelope::{RequestHints, UiBridgeJson};
-use crate::mcp::types::{api_error, ApiResponse, ApiState};
+use crate::mcp::types::{api_error, api_error_detailed, ApiResponse, ApiState};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // ============================================================================
@@ -4515,16 +4515,42 @@ pub struct ComponentBaselineQuery {
     pub name: String,
 }
 
+/// A caller-side component-baseline refusal (bad name, nothing stored under
+/// the name): typed `INVALID_REQUEST` whose next action is `fix_request`.
+fn component_baseline_request_error(message: String) -> Json<ApiResponse<()>> {
+    let detail = super::UiBridgeError {
+        code: super::types::UiBridgeErrorCode::InvalidRequest,
+        message,
+        recovery: Some(qontinui_types::refusal::NextAction::new(
+            qontinui_types::refusal::NextActionKind::FixRequest,
+        )),
+        context: None,
+    };
+    Json(api_error_detailed(detail.message.clone(), detail))
+}
+
+/// A runner-side component-baseline failure (store I/O, a panicked blocking
+/// task): typed `INTERNAL_ERROR`.
+fn component_baseline_internal_error(message: String) -> (StatusCode, Json<ApiResponse<()>>) {
+    let detail = super::UiBridgeError::internal(message);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(api_error_detailed(detail.message.clone(), detail)),
+    )
+}
+
 fn component_store_error(
     e: super::component_baseline_store::StoreError,
 ) -> (StatusCode, Json<ApiResponse<()>>) {
     use super::component_baseline_store::StoreError;
     match e {
-        StoreError::InvalidName(r) => (StatusCode::BAD_REQUEST, Json(api_error(r.to_string()))),
-        StoreError::Io(msg) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("component baseline store: {msg}"))),
+        StoreError::InvalidName(r) => (
+            StatusCode::BAD_REQUEST,
+            component_baseline_request_error(r.to_string()),
         ),
+        StoreError::Io(msg) => {
+            component_baseline_internal_error(format!("component baseline store: {msg}"))
+        }
     }
 }
 
@@ -4550,10 +4576,7 @@ async fn vision_component_baseline_store_handler(
     tokio::task::spawn_blocking(move || store.put(&baseline))
         .await
         .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("component baseline write task: {e}"))),
-            )
+            component_baseline_internal_error(format!("component baseline write task: {e}"))
         })?
         .map_err(component_store_error)?;
     info!(
@@ -4578,20 +4601,17 @@ async fn vision_component_baseline_get_handler(
     let found = tokio::task::spawn_blocking(move || store.get(&name))
         .await
         .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("component baseline read task: {e}"))),
-            )
+            component_baseline_internal_error(format!("component baseline read task: {e}"))
         })?
         .map_err(component_store_error)?;
     match found {
         Some(b) => Ok(Json(ApiResponse::success(b))),
         None => Err((
             StatusCode::NOT_FOUND,
-            Json(api_error(format!(
+            component_baseline_request_error(format!(
                 "no component baseline is stored under '{}'",
                 q.name
-            ))),
+            )),
         )),
     }
 }
@@ -4608,10 +4628,7 @@ async fn vision_component_baselines_list_handler(
     let listing = tokio::task::spawn_blocking(move || store.list())
         .await
         .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("component baseline list task: {e}"))),
-            )
+            component_baseline_internal_error(format!("component baseline list task: {e}"))
         })?
         .map_err(component_store_error)?;
     Ok(Json(ApiResponse::success(listing)))
