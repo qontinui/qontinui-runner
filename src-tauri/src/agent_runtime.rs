@@ -14431,7 +14431,8 @@ mod tests {
     /// is LAUNCHED by the runner's pending-list pass — the one entry every
     /// replay trigger (WS connect, backstop tick, runtime-ready,
     /// capacity-freed) reaches. Entered exactly where the population enters:
-    /// `pending_list_pass`, against a local stand-in for coord that serves one
+    /// `request_pending_replay` (the WS-connect trigger, through the
+    /// coalescer), against a local stand-in for coord that serves one
     /// pending launch row for this device. The launch registers its stop token
     /// the moment the pass hands it to the launch seam, so a stop request for
     /// the listed agent finds it. Without the replay the pass never asks for
@@ -14499,7 +14500,16 @@ mod tests {
         });
         std::env::set_var("COORD_HTTP_URL", format!("http://{addr}"));
 
-        pending_list_pass(device).await;
+        // The WS-connect trigger, through the one coalescer every trigger uses;
+        // wait (bounded) for the pass it asked for to finish.
+        request_pending_replay(
+            device,
+            ReplayTrigger::Connect,
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(60), PENDING_REPLAY.idle())
+            .await
+            .expect("the replay settled");
 
         let registered = request_agent_stop(agent);
         let served = launches_served.load(std::sync::atomic::Ordering::SeqCst);
