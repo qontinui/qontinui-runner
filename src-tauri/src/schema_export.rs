@@ -1119,8 +1119,10 @@ mod tests {
         // body, plan
         // 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days
         // Phase 1) = 623.
-        // The codegen's "Processing N top-level types" line should read 623 here.
-        assert_eq!(obj.len(), 623, "Expected 623 schema entries");
+        // + CommandOutput (the scheduler Command task's output policy,
+        // qontinui-schemas#356) = 624.
+        // The codegen's "Processing N top-level types" line should read 624 here.
+        assert_eq!(obj.len(), 624, "Expected 624 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
