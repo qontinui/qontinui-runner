@@ -1047,14 +1047,18 @@ The net's window is genuinely unsatisfied for its whole 30 minutes, which is the
 property `unit_ready` could not provide: it is false the instant it is armed and
 becomes true only if nobody picks the plan up.
 
-`/implement-plan` Step 0.5 retires the net when it stamps IN PROGRESS (and
-Step 0.45 (d) does when it holds the plan behind a live peer) — by
+`/implement-plan` Step 0.5 retires the net when it stamps IN PROGRESS (as do
+Step 0.45 (d), when it holds the plan behind a live peer, and Step 0.47's
+step 6, once the repo-intake cap holds the plan and a usable hold gate carries
+its re-run) — by
 **withdrawing** the `"vet→implement safety net"` gate specifically:
 `coord_withdraw_gate {gate_id, reason}`, or its HTTP twin, the bare device-authed
 `POST $COORD_HTTP_URL/coord/gates/<gate_id>/withdraw` `{reason}` (no `/agent/`
 infix exists for withdraw), with reason
 `safety net retired: implementation taken over by session <id>` (Step 0.45 (d)
-uses `safety net retired: plan held behind <owner/repo#n>`). One call sets
+uses `safety net retired: plan held behind <owner/repo#n>`; Step 0.47's step 6
+uses `safety net retired: plan held by the repo-intake cap`, then each held repo
+and its hold gate). One call sets
 the terminal, non-clear, non-paging `withdrawn` verdict, cancels a
 dispatched-but-unconsumed continuation itself, and takes the row out of the open
 set (`withdraw_gate_core`, qontinui-coord `gates.rs:9131`). It replaced *cancel,
@@ -1804,6 +1808,33 @@ qontinui-coord Phase 1 change of plan `2026-09-20-a-landed-change-is-never-obser
 text in the body. Declaring and proving belong to `/implement-plan` alone; a second
 copy of that step here is a second thing to diverge.
 
+**Then read the escalate-hit state the same way — a presence check, not a
+proof.** *(Plan `2026-11-07-implement-plan-never-clears-its-own-prs-agent-escalate-hits`
+Phase 2.)* `/implement-plan` Step 4.8 cleared, for each PR it opened, every
+`agent:` escalate-path hit and recorded the receipt in the review-arm artifact
+(`~/.qontinui/review-arm/<session-id>.json`) `escalate_evidence[]`. For each PR
+the chain opened, read `coord_pr_status(repo, number)`: when its `blockers` carry
+an `escalate-path hits` entry with an `agent:` disposition, the PR is clear only
+if `escalate_evidence[]` holds a row for it whose `head_sha` equals the card's
+current `head_sha`, with a non-empty `evidence_ref` and `cleared` and an empty or
+absent `not_cleared` (the card can
+keep listing the hit after acceptance while another tier masks the escalate one,
+and coord's own back-merge can move the head, so the artifact row and the head
+comparison are both required). An entry still reading "pending behind `none`"
+comes from a coord build with `/babysit-prs`'s card display defect: follow
+Step 4.8 item 1 (re-evaluate once, `coord_reevaluate`; owed only if the fresh code
+is `escalate-path-matched`).
+
+**A PR not clear of an agent escalate hit ⇒ the chain is INCOMPLETE, and this
+command refuses to report it complete** — name the PR, the hit path(s), the head
+the card shows and the head (if any) the artifact row recorded. An `operator:`-only
+hit does not make the chain INCOMPLETE by itself (this command reports the chain's
+hand-off, not whether the session may finish: `/unattended` classifies that PR
+`IMPEDED (operator_reserved)` and keeps the session unfinished); report it with a
+recommendation. Within this chain, submitting the evidence belongs to
+`/implement-plan` Step 4.8 alone; this step never submits it, because a second
+copy of that submission here is a second thing to diverge.
+
 **The refusal changes the REPORTED STATUS ONLY.** It is a verdict computed here,
 never an early return out of Step 5: everything below it still runs. It must not
 suppress the `/name` call above it — labeling is best-effort and non-gating by
@@ -1827,6 +1858,17 @@ behind a live peer instead (Step 0.45's live-peer hold), report the peer
 `<owner/repo#n>`, the resume `gate_id`, the non-dispatch script's verdict and
 the unit status it read back at the hold's step (c), and the safety-net row its
 step (d) withdrew (or that none was found), as `/implement-plan` reported it.
+When it stopped at Step 0.47 (the repo-intake cap held a target repo), report
+its `SKIPPED … (gated <gate_id>)` line, each hold gate's verdict and
+`will_dispatch`, and its `vet net:` lines. Such a run reserved nothing, so it
+quotes no release line, and that absence is not an interrupted implement half:
+after `RESERVE_HANDED_OFF` the ledger read below normally finds no
+`plan:<plan-stem>` row (the hand-off's release removed it); run it anyway,
+because a release line reading `heartbeat=rc_<n>` or `no_heartbeat` can
+leave the row. With `RESERVE_HANDOFF_UNKNOWN` the implement half never reached Step
+0.48, so the hand-off is still UNKNOWN: apply the read-before-release rule
+below. With neither, this chain still holds the reserve and releases it as
+usual.
 **Fold in the vet report you collected at Step 2** — it was never emitted, so
 this is its only appearance; dropping it loses the vet outcome entirely. For the
 implement half, defer to `/implement-plan`'s own report rather than repeating it
@@ -1881,7 +1923,12 @@ it is the queued rescue and the release lets it acquire the plan. If it is
 consumed or withdrawn (it is `time_elapsed`, so it fires at 30 minutes whether
 or not anyone holds the reserve, and a phase-scoped or no-withdraw-door run
 withdrew it and armed no implement→ship net by design), say plainly that no
-automatic rescue remains for the unfinished work.
+automatic rescue remains for the unfinished work. The exception is a vet net
+that `/implement-plan` Step 0.47's step 6 withdrew or cancelled (its withdraw
+or cancel reason begins `safety net retired: plan held by the repo-intake
+cap`): the open hold gates that
+reason names, whose `phase_name` begins `repo_intake hold`, are the rescue,
+so name each, with its verdict and `will_dispatch`.
 **One exists, or the gate read cannot be made** (an unreadable read is never
 "none": the door's own read could then withdraw a live net): do NOT release it:
 the release door would withdraw that run's implement→ship net first, cancelling
