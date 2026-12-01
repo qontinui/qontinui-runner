@@ -33,6 +33,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import {
   signInControl,
+  useRefreshOnSettle,
   useSavedBackendStatus,
   type SavedBackendPhase,
   type SavedBackendStatusState,
@@ -114,6 +115,25 @@ async function emitChanged() {
 async function retry() {
   await act(async () => {
     state.retry();
+  });
+}
+
+async function refresh() {
+  await act(async () => {
+    state.refresh();
+  });
+}
+
+const settleRefresh = vi.fn();
+
+function SettleHarness({ busy, held }: { busy: boolean; held: boolean }) {
+  useRefreshOnSettle(busy, held, settleRefresh);
+  return null;
+}
+
+async function renderSettle(busy: boolean, held: boolean) {
+  await act(async () => {
+    root.render(<SettleHarness busy={busy} held={held} />);
   });
 }
 
@@ -222,6 +242,149 @@ describe("useSavedBackendStatus", () => {
     await settle(0, { ok: NO_VERDICT });
     expect(state.phase).toBe("known");
     expect(state.decisionStatus).toEqual(NO_VERDICT);
+  });
+});
+
+describe("useSavedBackendStatus refresh()", () => {
+  it("is ungated while loading: it issues a read even though the first has not settled", async () => {
+    await mount();
+    expect(state.phase).toBe("loading");
+    await refresh();
+    expect(reads).toHaveLength(2);
+  });
+
+  it("supersedes a pending first read in issue order: the first read settling later is dropped", async () => {
+    await mount();
+    await refresh();
+    await settle(1, { ok: OTHER });
+    expect(state.decisionStatus).toEqual(OTHER);
+    await settle(0, { ok: GOOD });
+    expect(state.phase).toBe("known");
+    expect(state.lastStatus).toEqual(OTHER);
+  });
+
+  it("leaves `reading` untouched: false stays false, and a Retry's true is not cleared by it", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    await refresh();
+    expect(state.reading).toBe(false);
+    await settle(1, { ok: FAULTED });
+    await retry();
+    expect(state.reading).toBe(true);
+    await refresh(); // read 3 supersedes the Retry's read 2
+    expect(reads).toHaveLength(4);
+    expect(state.reading).toBe(true);
+    await settle(3, { ok: GOOD }); // the latest-issued read settles
+    expect(state.reading).toBe(false);
+  });
+});
+
+describe("useSavedBackendStatus refreshing", () => {
+  it("is true while the refresh is pending and false once it settles ok", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    expect(state.refreshing).toBe(false);
+    await refresh();
+    expect(state.refreshing).toBe(true);
+    await settle(1, { ok: OTHER });
+    expect(state.refreshing).toBe(false);
+    expect(state.decisionStatus).toEqual(OTHER);
+  });
+
+  it("is false once the refresh fails", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    await refresh();
+    expect(state.refreshing).toBe(true);
+    await settle(1, { err: "down" });
+    expect(state.refreshing).toBe(false);
+  });
+
+  it("superseded by a later read: the stale refresh settling leaves it, the superseding read settling clears it", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    await refresh(); // read 1
+    await emitChanged(); // read 2 supersedes it
+    expect(state.refreshing).toBe(true);
+    await settle(1, { ok: OTHER }); // dropped by the issue-order guard
+    expect(state.refreshing).toBe(true);
+    await settle(2, { err: "down" }); // the latest-issued read settles, even failing
+    expect(state.refreshing).toBe(false);
+  });
+
+  it("a refresh after unmount is a no-op that sets nothing", async () => {
+    await mount();
+    await settle(0, { ok: GOOD });
+    const live = state;
+    act(() => root.unmount());
+    root = createRoot(host);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        live.refresh();
+      });
+      expect(reads).toHaveLength(1);
+      // No re-render captured a new state, and React warned about nothing.
+      expect(state).toBe(live);
+      expect(state.refreshing).toBe(false);
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
+
+describe("useRefreshOnSettle", () => {
+  beforeEach(() => settleRefresh.mockReset());
+
+  it("does not fire on mount, idle or busy", async () => {
+    await renderSettle(false, false);
+    expect(settleRefresh).not.toHaveBeenCalled();
+    act(() => root.unmount());
+    root = createRoot(host);
+    await renderSettle(true, false);
+    expect(settleRefresh).not.toHaveBeenCalled();
+  });
+
+  it("fires once on the busy → idle edge with no hold", async () => {
+    await renderSettle(false, false);
+    await renderSettle(true, false);
+    expect(settleRefresh).not.toHaveBeenCalled();
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire when the busy → idle edge comes with a hold set (a withheld click)", async () => {
+    await renderSettle(true, false);
+    await renderSettle(false, true);
+    expect(settleRefresh).not.toHaveBeenCalled();
+  });
+
+  it("fires once when the hold is dropped while idle (RELEASE)", async () => {
+    await renderSettle(true, false);
+    await renderSettle(false, true);
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire when the hold is released by starting a run; that run fires once when it settles", async () => {
+    await renderSettle(false, true);
+    // Retry / production: the hold clears in the same update `busy` goes true.
+    await renderSettle(true, false);
+    expect(settleRefresh).not.toHaveBeenCalled();
+    await renderSettle(false, false);
+    expect(settleRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire when a hold is set again while idle, nor on a hold present at mount", async () => {
+    await renderSettle(false, true);
+    expect(settleRefresh).not.toHaveBeenCalled();
+    await renderSettle(false, true);
+    expect(settleRefresh).not.toHaveBeenCalled();
   });
 });
 

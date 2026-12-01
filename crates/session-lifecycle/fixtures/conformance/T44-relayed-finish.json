@@ -1,0 +1,105 @@
+{
+ "id": "T44",
+ "cell": "relayed-finish",
+ "title": "runner#2425's relay finishes two continuations: one whose transcript holds its own work_completed (Finished), one with none (Unknown)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T44 | runner#2425's relay finishes one continuation whose main transcript holds its own `work_completed` report on its gate, and one whose transcript holds none (SP-N3) | the first reads `Finished` (closable only through G1-G9); the second `Unknown(declaration_unverified)`, never closed | read every relayed finish as a declaration |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "readers": {
+    "transcript": {
+     "instance": [
+      11,
+      111,
+      -600
+     ],
+     "emit": [
+      "work",
+      "revived"
+     ],
+     "finish": {
+      "coord": "finished",
+      "since": -40,
+      "relay_outcome_row": true
+     },
+     "records": [
+      {
+       "r": "open",
+       "at": -60,
+       "origin": "human"
+      },
+      {
+       "r": "declare",
+       "at": -41,
+       "tool": "gate_outcome"
+      },
+      {
+       "r": "turn_end",
+       "at": -40
+      }
+     ]
+    }
+   }
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D0",
+    "action": "observe",
+    "axes": {
+     "work": "declaration_unverified"
+    }
+   },
+   "readers": {
+    "transcript": {
+     "instance": [
+      11,
+      111,
+      -600
+     ],
+     "emit": [
+      "work",
+      "revived"
+     ],
+     "finish": {
+      "coord": "finished",
+      "since": -40,
+      "relay_outcome_row": true
+     },
+     "records": [
+      {
+       "r": "open",
+       "at": -60,
+       "origin": "human"
+      },
+      {
+       "r": "turn_end",
+       "at": -40
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "ReadEveryRelayedFinishAsDeclaration"
+   ],
+   "why": "every relayed finish read as a declaration: the second continuation closes"
+  }
+ ]
+}
