@@ -3,15 +3,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   computeFrontendProvenance,
   computeRustSrcHash,
   foldLines,
+  isEntryScript,
   frontendInputs,
   unignoredPaths,
   verifyFrontend,
@@ -176,4 +177,34 @@ test("rust half: match, then mismatch after an uncommitted .rs edit; absent expe
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the CLI runs when invoked through a symlinked directory, not a silent exit 0", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "prov-link-"));
+  try {
+    const link = path.join(dir, "linked-scripts");
+    // a junction on Windows needs no privilege; elsewhere the type is ignored
+    symlinkSync(path.resolve(here, ".."), link, "junction");
+    let status = 0;
+    let stderr = "";
+    try {
+      execFileSync(process.execPath, [path.join(link, "frontend-provenance.mjs")], { stdio: "pipe" });
+    } catch (e) {
+      status = e.status;
+      stderr = String(e.stderr);
+    }
+    // no arguments: the CLI answers usage (64), which only a run CLI can do
+    assert.equal(status, 64);
+    assert.match(stderr, /usage: frontend-provenance\.mjs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isEntryScript: realpath-equal argv[1] matches; another file and an absent argv do not", () => {
+  const self = path.resolve(here, "../frontend-provenance.mjs");
+  const url = pathToFileURL(realpathSync(self)).href;
+  assert.equal(isEntryScript(self, url), true);
+  assert.equal(isEntryScript(path.join(here, "frontend-provenance.test.mjs"), url), false);
+  assert.equal(isEntryScript(undefined, url), false);
 });
