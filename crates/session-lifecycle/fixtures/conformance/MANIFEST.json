@@ -1,0 +1,4047 @@
+{
+ "plan": "2026-10-28-one-session-lifecycle-authority",
+ "phase": 38,
+ "dev_notes": {
+  "repo": "qontinui-dev-notes",
+  "ref": "origin/main",
+  "sha": "e58d418ca008918cbefc51da56b4f18ee87eb177",
+  "base": "investigation-results/2026-10-28-agentic-process-session-lifecycle"
+ },
+ "format": "one JSON file per cell; times are minutes relative to t0_ms; `source` names where the facts came from (`measured`: the content-free distillation of Phase 2, `experiment`: an E-* record, `synthetic`: the §3.6 row text it encodes) with the sha256 of every source file at `dev_notes.sha`; no prompt, reply, transcript or command text",
+ "fixtures": {
+  "T01-b165b863": {
+   "id": "T01",
+   "cell": "b165b863",
+   "kind": "measured",
+   "sessions": [
+    "b165b863"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/cl14/cond3_verdicts.json",
+     "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+    },
+    {
+     "path": "fixtures/cl14/finished39.json",
+     "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+    },
+    {
+     "path": "fixtures/cl14/sw38_sessions.json",
+     "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+    },
+    {
+     "path": "fixtures/cl14/ws38.json",
+     "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG2"
+    ],
+    [
+     "DropG3"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T01-g2-revived": {
+   "id": "T01",
+   "cell": "g2-revived",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG2"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T01-g3-shells": {
+   "id": "T01",
+   "cell": "g3-shells",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG3"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T01-g7-dirty": {
+   "id": "T01",
+   "cell": "g7-dirty",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG7"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T02-64b6d1d4": {
+   "id": "T02",
+   "cell": "64b6d1d4",
+   "kind": "measured",
+   "sessions": [
+    "64b6d1d4"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status_sched.json",
+     "sha256": "2ee19ceea01ad19feebe84f7e768fdeb353be02b01d636236ceb7a32ad1dbe01"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG4"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T03-keepalive": {
+   "id": "T03",
+   "cell": "keepalive",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropKeepaliveRule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T04-11d283c5": {
+   "id": "T04",
+   "cell": "11d283c5",
+   "kind": "measured",
+   "sessions": [
+    "11d283c5"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG5"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T04-a71cc648": {
+   "id": "T04",
+   "cell": "a71cc648",
+   "kind": "measured",
+   "sessions": [
+    "a71cc648"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG5"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T04-finished": {
+   "id": "T04",
+   "cell": "finished",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG5"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T05-menu-parked": {
+   "id": "T05",
+   "cell": "menu-parked",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG5",
+     "DropG6"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T05-menu-before-park": {
+   "id": "T05",
+   "cell": "menu-before-park",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG6"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T06-38ea7030-fleet": {
+   "id": "T06",
+   "cell": "38ea7030-fleet",
+   "kind": "measured",
+   "sessions": [
+    "38ea7030"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "AllowPerSessionTasks"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T06-38ea7030-shell": {
+   "id": "T06",
+   "cell": "38ea7030-shell",
+   "kind": "measured",
+   "sessions": [
+    "38ea7030"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG3"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T07-9bb2e358": {
+   "id": "T07",
+   "cell": "9bb2e358",
+   "kind": "measured",
+   "sessions": [
+    "9bb2e358"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TMigInfinite"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "drop the resubmit -> the stall is reported",
+     "lands_in": "Phase 99 (the Migrator re-submits the interrupted turn)"
+    }
+   ]
+  },
+  "T07-near": {
+   "id": "T07",
+   "cell": "near",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TMigZero"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T08-countdown-armed": {
+   "id": "T08",
+   "cell": "countdown-armed",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG4",
+     "DropG5"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T09-267118fa": {
+   "id": "T09",
+   "cell": "267118fa",
+   "kind": "measured",
+   "sessions": [
+    "267118fa"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TreatQueuedNoticeEmpty"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T10-attended": {
+   "id": "T10",
+   "cell": "attended",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "StoppedOutranksScheduled"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T10-unattended": {
+   "id": "T10",
+   "cell": "unattended",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "StoppedOutranksScheduled"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T11-460934fe": {
+   "id": "T11",
+   "cell": "460934fe",
+   "kind": "measured",
+   "sessions": [
+    "460934fe"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/cl14/cond3_verdicts.json",
+     "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+    },
+    {
+     "path": "fixtures/cl14/finished39.json",
+     "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+    },
+    {
+     "path": "fixtures/cl14/sw38_sessions.json",
+     "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+    },
+    {
+     "path": "fixtures/cl14/ws38.json",
+     "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReplacePatchEquivWithRevList"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T12-048f3a8e": {
+   "id": "T12",
+   "cell": "048f3a8e",
+   "kind": "measured",
+   "sessions": [
+    "048f3a8e"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/cl14/cond3_verdicts.json",
+     "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+    },
+    {
+     "path": "fixtures/cl14/finished39.json",
+     "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+    },
+    {
+     "path": "fixtures/cl14/sw38_sessions.json",
+     "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+    },
+    {
+     "path": "fixtures/cl14/ws38.json",
+     "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountShimAsWork"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T12-63817cc8": {
+   "id": "T12",
+   "cell": "63817cc8",
+   "kind": "measured",
+   "sessions": [
+    "63817cc8"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/cl14/cond3_verdicts.json",
+     "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+    },
+    {
+     "path": "fixtures/cl14/finished39.json",
+     "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+    },
+    {
+     "path": "fixtures/cl14/sw38_sessions.json",
+     "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+    },
+    {
+     "path": "fixtures/cl14/ws38.json",
+     "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountShimAsWork"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T12-f116bbce": {
+   "id": "T12",
+   "cell": "f116bbce",
+   "kind": "measured",
+   "sessions": [
+    "f116bbce"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/cl14/cond3_verdicts.json",
+     "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+    },
+    {
+     "path": "fixtures/cl14/finished39.json",
+     "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+    },
+    {
+     "path": "fixtures/cl14/sw38_sessions.json",
+     "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+    },
+    {
+     "path": "fixtures/cl14/ws38.json",
+     "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountStrayAsNoChild"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T13-shim-only": {
+   "id": "T13",
+   "cell": "shim-only",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountShimAsWork"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T13-21033": {
+   "id": "T13",
+   "cell": "21033",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountBashAsInfra"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T14-deleted-cwd": {
+   "id": "T14",
+   "cell": "deleted-cwd",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadAbsentAsClean"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T15-cl14-ladder": {
+   "id": "T15",
+   "cell": "cl14-ladder",
+   "kind": "measured",
+   "sessions": [
+    "048f3a8e",
+    "1b7c2a38",
+    "20cfe43d",
+    "26196b93",
+    "2b289558",
+    "2f4707f5",
+    "36683718",
+    "375a50a7",
+    "3762b127",
+    "460934fe",
+    "46d5fc0b",
+    "4c908130",
+    "4d0470ce",
+    "4e7f7531",
+    "5b262516",
+    "63817cc8",
+    "695a9cb0",
+    "6a224a8c",
+    "6adcab5b",
+    "6b4b3e0a",
+    "7e2cdb0d",
+    "81f45df1",
+    "88f8ceae",
+    "8f869894",
+    "b165b863",
+    "b190ba60",
+    "b42b52d8",
+    "b51d52bf",
+    "beb09bc4",
+    "bfd3c61e",
+    "cc2ff6d6",
+    "d20c0c3b",
+    "dce7cc39",
+    "df4c66e0",
+    "e4785124",
+    "e99bf451",
+    "efacfa99",
+    "f116bbce"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cl14/cond3_verdicts.json",
+     "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+    },
+    {
+     "path": "fixtures/cl14/finished39.json",
+     "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+    },
+    {
+     "path": "fixtures/cl14/sw38_sessions.json",
+     "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+    },
+    {
+     "path": "fixtures/cl14/ws38.json",
+     "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 39: the CL-14 ladder replay with T15's ceiling recomputed under §2.1's R and pinned",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T16-35a525cc": {
+   "id": "T16",
+   "cell": "35a525cc",
+   "kind": "measured",
+   "sessions": [
+    "35a525cc"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadOnlyMainTranscriptShells"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T16-7feeb9a9": {
+   "id": "T16",
+   "cell": "7feeb9a9",
+   "kind": "measured",
+   "sessions": [
+    "7feeb9a9"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadOnlyMainTranscriptShells"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T17-traceless-compaction": {
+   "id": "T17",
+   "cell": "traceless-compaction",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "IdleClockFromStatusUpdatedAt"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T18-armed": {
+   "id": "T18",
+   "cell": "armed",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG5"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T18-withdrawn": {
+   "id": "T18",
+   "cell": "withdrawn",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TextClearWithoutCountdown"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T19-09400142": {
+   "id": "T19",
+   "cell": "09400142",
+   "kind": "measured",
+   "sessions": [
+    "09400142"
+   ],
+   "files": [
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TreatPendingMergeAsOwed"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T20-author-acts": {
+   "id": "T20",
+   "cell": "author-acts",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ConflictWatchedNotOwed"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "read `mergeable:false` instead (it decides nothing)",
+     "lands_in": "Phase 35 (C2's obligations read: the PR card's `rebase_block_disposition`)"
+    }
+   ]
+  },
+  "T21-impeded": {
+   "id": "T21",
+   "cell": "impeded",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TreatImpededAsWatched"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T22-operator-chat": {
+   "id": "T22",
+   "cell": "operator-chat",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DeliverImmediately"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T23-permit-holders": {
+   "id": "T23",
+   "cell": "permit-holders",
+   "kind": "measured",
+   "sessions": [],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/cap2/holders72.json",
+     "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "literal pinned by E-SW1 (Phase 49)",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T24-e3bb8ba6": {
+   "id": "T24",
+   "cell": "e3bb8ba6",
+   "kind": "measured",
+   "sessions": [
+    "e3bb8ba6",
+    "bccc0881"
+   ],
+   "files": [
+    {
+     "path": "fixtures/cap2/allsess.json",
+     "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+    },
+    {
+     "path": "fixtures/census/gfi__census-2.json",
+     "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+    },
+    {
+     "path": "fixtures/census/gfi__census-3.json",
+     "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+    },
+    {
+     "path": "fixtures/census/gfi__census-4.json",
+     "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+    },
+    {
+     "path": "fixtures/census/gfi__drafts.json",
+     "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+    },
+    {
+     "path": "fixtures/census/gfi__flags.json",
+     "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+    },
+    {
+     "path": "fixtures/census/gfi__gaps_live.json",
+     "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+    },
+    {
+     "path": "fixtures/census/gfi__hazards-4.json",
+     "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+    },
+    {
+     "path": "fixtures/census/gfi__sess2term.json",
+     "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+    },
+    {
+     "path": "fixtures/census/gfi__work_status.json",
+     "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+    },
+    {
+     "path": "fixtures/census/rr.json",
+     "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+    },
+    {
+     "path": "fixtures/census/sessions_history.json",
+     "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+    },
+    {
+     "path": "fixtures/sessions/gaps14d_T.json",
+     "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+    },
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 125: the reclaim executor's live-cwd / open-fd interlock (and Phase 126's lineage scratch root)",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T25-first-verdict-hold": {
+   "id": "T25",
+   "cell": "first-verdict-hold",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CapacityEndsFirstVerdictHold"
+    ],
+    [
+     "TimeCapEndsHold"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T26-pending-message": {
+   "id": "T26",
+   "cell": "pending-message",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "IgnorePendingMessages"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T27-peer-preempts": {
+   "id": "T27",
+   "cell": "peer-preempts",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TurnKeepsStaleReads"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "drop the Closer's pre-write re-read (close_preempted)",
+     "lands_in": "Phase 92 (the Closer's interlocks)"
+    }
+   ]
+  },
+  "T28-subagent-finish": {
+   "id": "T28",
+   "cell": "subagent-finish",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadWFromCoordRowAlone"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T29-peer-misresolved": {
+   "id": "T29",
+   "cell": "peer-misresolved",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadWFromCoordRowAlone"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T30-next-move-e": {
+   "id": "T30",
+   "cell": "next-move-e",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadWFromCoordRowAlone"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T31-peer-after-finish": {
+   "id": "T31",
+   "cell": "peer-after-finish",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ExcludeIsMetaFromR"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T32-cron-after-finish": {
+   "id": "T32",
+   "cell": "cron-after-finish",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ExcludeIsMetaFromR"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T33-instance-replaced": {
+   "id": "T33",
+   "cell": "instance-replaced",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/results/merytshost_t33.json",
+     "sha256": "449fe432cfee0fa8ca332857cf0ede613271a3a5dc0f592f983eee232e7e71b2"
+    },
+    {
+     "path": "experiments/E-LM1/results/spaceship_t33.json",
+     "sha256": "d8c0c352f1532cf21b81710a6c91b925842ca5646ef9d08e91e055724bdabd62"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "KeepArmingAcrossInstances"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T34-wake-lost": {
+   "id": "T34",
+   "cell": "wake-lost",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "KeepArmingAcrossInstances"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T35-two-declines": {
+   "id": "T35",
+   "cell": "two-declines",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoKeepaliveBudget"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T35-stop-true": {
+   "id": "T35",
+   "cell": "stop-true",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoWakeupStop"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T35-no-stalled": {
+   "id": "T35",
+   "cell": "no-stalled",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "StalledOverFinished"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T36-unattributed-push": {
+   "id": "T36",
+   "cell": "unattributed-push",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadOwnedUnknownAsKnown"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "ignore the host push record",
+     "lands_in": "Phase 35 (C2's obligations read: a push the host's record shows that attribution does not cover -> Unknown(unattributed_push))"
+    }
+   ]
+  },
+  "T37-fork-trailer": {
+   "id": "T37",
+   "cell": "fork-trailer",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 56: ledger attribution never trusts a trailer alone (the fork head is unattributed, owner A4)",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T38-dispute": {
+   "id": "T38",
+   "cell": "dispute",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ResetBlockCountOnToolCall"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T39-drain-exit": {
+   "id": "T39",
+   "cell": "drain-exit",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadEveryTypedExitAsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T40-per-head-verdict": {
+   "id": "T40",
+   "cell": "per-head-verdict",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TimeCapEndsHold"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "require a ledger item for every head (cell 1 never closes)",
+     "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+    },
+    {
+     "mutation": "read the raw rollup_check_rows over the unfiltered load_checks (cell 2)",
+     "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+    },
+    {
+     "mutation": "drop the expected set or the settle (cells 3 and 4)",
+     "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+    },
+    {
+     "mutation": "read each head alone (cell 5)",
+     "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+    },
+    {
+     "mutation": "read flake_infra as hard-infra (cell 7)",
+     "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+    },
+    {
+     "mutation": "read `skipped` as a pass, or exempt a draft head from the hold (cell 8)",
+     "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+    }
+   ]
+  },
+  "T41-healthy-route": {
+   "id": "T41",
+   "cell": "healthy-route",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CapacityEndsFirstVerdictHold"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "arm the relaxation by default",
+     "lands_in": "Phase 135 (the kernel version the operator's ruling on P-1 selects, D-4)"
+    }
+   ]
+  },
+  "T42-own-exit-record": {
+   "id": "T42",
+   "cell": "own-exit-record",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountExitRecordAsTurn"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T43-exit-residue": {
+   "id": "T43",
+   "cell": "exit-residue",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 40: the interim CLI's journal-driven residue clear (session-lifecycle-cli)",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T44-relayed-finish": {
+   "id": "T44",
+   "cell": "relayed-finish",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadEveryRelayedFinishAsDeclaration"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T45-ledger-modes": {
+   "id": "T45",
+   "cell": "ledger-modes",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadOwnedUnknownAsKnown"
+    ],
+    [
+     "TimeCapEndsHold"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "read the shadow item as authority, or require a ledger item for every head (cell 1)",
+     "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+    },
+    {
+     "mutation": "read an in-interval head from the CI verdict, or ignore the uncovered push (cells 2, 3)",
+     "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+    },
+    {
+     "mutation": "read a stale item after a rollback as authority (cell 4)",
+     "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+    },
+    {
+     "mutation": "drop the backfill or ignore its deferral (cell 5)",
+     "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+    }
+   ]
+  },
+  "T46-strays-x": {
+   "id": "T46",
+   "cell": "strays-x",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountStrayAsNoChild"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T46-strays-interim": {
+   "id": "T46",
+   "cell": "strays-interim",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountStrayAsNoChild"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T46-beside-cargo": {
+   "id": "T46",
+   "cell": "beside-cargo",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG3"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T46-live-target": {
+   "id": "T46",
+   "cell": "live-target",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadLiveTargetLoopAsStray"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T47-restore-manifest": {
+   "id": "T47",
+   "cell": "restore-manifest",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "RestoreAllUnderApproved"
+    ],
+    [
+     "HoldEffortRowForClick"
+    ],
+    [
+     "MissingRecheckCleared"
+    ],
+    [
+     "SkipBootPromotion"
+    ],
+    [
+     "R2R3UnderAgentRun"
+    ],
+    [
+     "TrustManifestLabel"
+    ],
+    [
+     "HonourStalePrepare"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "omit the r3 SessionClosed record",
+     "lands_in": "Phase 102 (the restore rule's classes and the manifest reader emit it)"
+    },
+    {
+     "mutation": "decide consumption by RunnerServedSha",
+     "lands_in": "Phase 112 (the restart executor stamps consumed_by_boot)"
+    }
+   ]
+  },
+  "T48-c1-device-socket-end": {
+   "id": "T48",
+   "cell": "c1-device-socket-end",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "RelayEndIsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c3-forged-origin": {
+   "id": "T48",
+   "cell": "c3-forged-origin",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "HonourStampWithRemoteBlock"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c3-forged-writer": {
+   "id": "T48",
+   "cell": "c3-forged-writer",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadEveryTypedExitAsOperator"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "read a device-socket field (`door`, `writer`) as authority",
+     "lands_in": "Phase 16 (R0b-2's source test: the kernel's ExitFacts carry no source stamp by construction)"
+    }
+   ]
+  },
+  "T48-c4-twin-graceful": {
+   "id": "T48",
+   "cell": "c4-twin-graceful",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropTypedExitProvenance"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "let the proxy arm or the plain command take the twin's path or construct EndDoor::OperatorSingle",
+     "lands_in": "Phase 16 (R0b-2's source test)"
+    }
+   ]
+  },
+  "T48-c4-twin-force": {
+   "id": "T48",
+   "cell": "c4-twin-force",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropCloseDoor"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c6-relay-close": {
+   "id": "T48",
+   "cell": "c6-relay-close",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "RelayEndIsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c6-relay-close-stamped": {
+   "id": "T48",
+   "cell": "c6-relay-close-stamped",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropCloseDoor"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8a-held": {
+   "id": "T48",
+   "cell": "c8a-held",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "HeldSessionContinued"
+    ],
+    [
+     "HoldStartSpendsOwedBudget"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8b-cron": {
+   "id": "T48",
+   "cell": "c8b-cron",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ResumeDespiteSchedule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8b-cron-10d": {
+   "id": "T48",
+   "cell": "c8b-cron-10d",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CronResurrectSevenDays"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8c-wakeup": {
+   "id": "T48",
+   "cell": "c8c-wakeup",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ResumeDespiteSchedule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8d-wakeup-passed": {
+   "id": "T48",
+   "cell": "c8d-wakeup-passed",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CompareScheduleAtExit"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8e-owes-nothing": {
+   "id": "T48",
+   "cell": "c8e-owes-nothing",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "HoldNoticeOnlyWhenOwed"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T48-c8f-held-registrant": {
+   "id": "T48",
+   "cell": "c8f-held-registrant",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "HeldSessionContinued"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "dispatch a held registrant's continuation as registered, or read its watch as Watched",
+     "lands_in": "Phase 90 (a) (coord honours a lifecycle hold: the held continuations wait undispatched)"
+    }
+   ]
+  },
+  "T48-c2-source-force": {
+   "id": "T48",
+   "cell": "c2-source-force",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 16 (R0b-2a/b: the source doors): a source, relay or target door, not a kernel input",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T48-c5-no-sign-in": {
+   "id": "T48",
+   "cell": "c5-no-sign-in",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 16 (R0b-2b: the twin): a source, relay or target door, not a kernel input",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T48-c7-target-predates-r6-4": {
+   "id": "T48",
+   "cell": "c7-target-predates-r6-4",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 16 (R0b-2's fallback) and Phase 141: a source, relay or target door, not a kernel input",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T48-c9-lost-stamp": {
+   "id": "T48",
+   "cell": "c9-lost-stamp",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 93 (R6-4): a source, relay or target door, not a kernel input",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T48-c10-connect-rejected": {
+   "id": "T48",
+   "cell": "c10-connect-rejected",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": "decision surface lands in Phase 16 (R0b-2b: the twin's connect handling): a source, relay or target door, not a kernel input",
+   "partners": [],
+   "deferred_partners": []
+  },
+  "T49-c1-twin-attended": {
+   "id": "T49",
+   "cell": "c1-twin-attended",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropCloseDoor"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c1-twin-unattended": {
+   "id": "T49",
+   "cell": "c1-twin-unattended",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropCloseDoor"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c2-keep-ai-prune": {
+   "id": "T49",
+   "cell": "c2-keep-ai-prune",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "PlainTerminalCloseIsOperator"
+    ],
+    [
+     "RunnerClosesAlikeAsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c2-reorganize": {
+   "id": "T49",
+   "cell": "c2-reorganize",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "PlainTerminalCloseIsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c3-other-session": {
+   "id": "T49",
+   "cell": "c3-other-session",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "MatchCreatorByDevice"
+    ],
+    [
+     "RunnerClosesAlikeAsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c3-unresolvable": {
+   "id": "T49",
+   "cell": "c3-unresolvable",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "UnresolvablePeerMatches"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c4-creator": {
+   "id": "T49",
+   "cell": "c4-creator",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropCreatorCheck"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c4-creator-resumed-instance": {
+   "id": "T49",
+   "cell": "c4-creator-resumed-instance",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropCreatorCheck"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c6-operator-hold": {
+   "id": "T49",
+   "cell": "c6-operator-hold",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "IgnoreOperatorHold"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c7-commandbar": {
+   "id": "T49",
+   "cell": "c7-commandbar",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "PlainTerminalCloseIsOperator"
+    ]
+   ],
+   "deferred_partners": [
+    {
+     "mutation": "let a close the CommandBar resolved from free text call the twin",
+     "lands_in": "Phase 15 (R0c: the webview's close-site roster)"
+    }
+   ]
+  },
+  "T49-c8a-operator-typed": {
+   "id": "T49",
+   "cell": "c8a-operator-typed",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropWriterCondition"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c8b-peer-wrote": {
+   "id": "T49",
+   "cell": "c8b-peer-wrote",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropWriterCondition"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c8c-creator-only": {
+   "id": "T49",
+   "cell": "c8c-creator-only",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "CountInitialCommandAsForeign"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "T49-c5-no-door": {
+   "id": "T49",
+   "cell": "c5-no-door",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "RunnerClosesAlikeAsOperator"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-cron": {
+   "id": "E-CR1",
+   "cell": "cron",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/cron/transcript.trim.jsonl",
+     "sha256": "9be8cdc50141d92537ed10263d6a0c4398a7e395103b43f089882b22519e2dd5"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoCronDelete"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-loopi": {
+   "id": "E-CR1",
+   "cell": "loopi",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/loopi/transcript.trim.jsonl",
+     "sha256": "4e61c9008e95292eb08ce04c687ed0188a849ba7785c2f54d51c8e2b65357bc0"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoCronDelete"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-wake": {
+   "id": "E-CR1",
+   "cell": "wake",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/wake/transcript.trim.jsonl",
+     "sha256": "417c938f9ba7f5431b15fa4001571751b32b2e6afc658bbcbb5ea52e79cd57eb"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG4"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-stop2": {
+   "id": "E-CR1",
+   "cell": "stop2",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/stop2/transcript.trim.jsonl",
+     "sha256": "cd8dd0192148ea8dae003f90dc7675a77a737abb73b37252e3e9d0adbff0471f"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoWakeupStop"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-keep": {
+   "id": "E-CR1",
+   "cell": "keep",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/keep/transcript.trim.jsonl",
+     "sha256": "4bd6397d302dd1be8b9b7c9e036470e26c7d5394be840e3860ee20643bcca200"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TypedTickArms",
+     "NoKeepaliveFlagGate"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-keep2": {
+   "id": "E-CR1",
+   "cell": "keep2",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/keep2/transcript.trim.jsonl",
+     "sha256": "ed805b0d9ecd4a088becc37cf9cfde37f117c89059f3d5c2ce35f877b48b3f29"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TypedTickArms"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-keep3": {
+   "id": "E-CR1",
+   "cell": "keep3",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/keep3/transcript.trim.jsonl",
+     "sha256": "4d34b1b5b43756d732b1ee0bd05bd222942b15762dd08b86665fac8c62ca3e1f"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropKeepaliveRule"
+    ],
+    [
+     "NoKeepaliveBudget"
+    ],
+    [
+     "NoFireConsume"
+    ],
+    [
+     "NoKeepaliveRound"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-keep4": {
+   "id": "E-CR1",
+   "cell": "keep4",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/keep4/transcript.trim.jsonl",
+     "sha256": "7c976853211cc47733092192ddb76ddabafc1f5001fbf3a88b450faf4c91c4d6"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoKeepaliveFlagGate"
+    ],
+    [
+     "NoFireConsume"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-mix": {
+   "id": "E-CR1",
+   "cell": "mix",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/mix/transcript.trim.jsonl",
+     "sha256": "929234863f564967f291838375dd39c45a2e8443389d4ea223c15717c745bcb5"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoCronDelete"
+    ],
+    [
+     "TypedTickArms",
+     "NoKeepaliveFlagGate"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-mix2": {
+   "id": "E-CR1",
+   "cell": "mix2",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/mix2/transcript.trim.jsonl",
+     "sha256": "b5974f726f2bccec8324176041357f5a452b0ad9acfec047ca223e48a66f26c4"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TypedTickArms"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-mix3": {
+   "id": "E-CR1",
+   "cell": "mix3",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/mix3/transcript.trim.jsonl",
+     "sha256": "90488e33c6ca3737ab9d929f6a69055068ebc4e7360a193716e62fd2fce26cd9"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    },
+    {
+     "path": "experiments/E-CR1/results.json",
+     "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+    },
+    {
+     "path": "experiments/E-CR1/launch-env.txt",
+     "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoCronDelete"
+    ],
+    [
+     "DropKeepaliveRule"
+    ],
+    [
+     "NoKeepaliveBudget"
+    ],
+    [
+     "NoFireConsume"
+    ],
+    [
+     "NoKeepaliveRound"
+    ],
+    [
+     "CronFireClearsKeepalive"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-mon2": {
+   "id": "E-CR1",
+   "cell": "mon2",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1/mon2/hooks.jsonl",
+     "sha256": "32a573be8fd4445565da1713fc2848fbbc30bb234b19b8b2ac16d7533072a3c5"
+    },
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG3"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-limit": {
+   "id": "E-LM1",
+   "cell": "limit",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoLimitRule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-auth": {
+   "id": "E-LM1",
+   "cell": "auth",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    },
+    {
+     "path": "experiments/E-LM1/results/spaceship_now_no-auth-rule.json",
+     "sha256": "bde20c14f7e466fdff92545fa4b2722d08cc2a805eed1fa205f9a3b82d398d18"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoAuthRule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-t4-notification": {
+   "id": "E-LM1",
+   "cell": "t4-notification",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    },
+    {
+     "path": "experiments/E-LM1/results/merytshost_now_prompt-ends-park.json",
+     "sha256": "bc31cfee328b4f198c4b7e61261945eff658bbd8ff0ab5da3a87796ed7ed3f01"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "PromptEndsPark"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-notice-only": {
+   "id": "E-LM1",
+   "cell": "notice-only",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoNoticeOnlyRule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-t33-instance": {
+   "id": "E-LM1",
+   "cell": "t33-instance",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    },
+    {
+     "path": "experiments/E-LM1/results/spaceship_t33.json",
+     "sha256": "d8c0c352f1532cf21b81710a6c91b925842ca5646ef9d08e91e055724bdabd62"
+    },
+    {
+     "path": "experiments/E-LM1/results/merytshost_t33.json",
+     "sha256": "449fe432cfee0fa8ca332857cf0ede613271a3a5dc0f592f983eee232e7e71b2"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoInstanceRule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-reset-passed": {
+   "id": "E-LM1",
+   "cell": "reset-passed",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    },
+    {
+     "path": "experiments/E-LM1/results/merytshost_now_no-reset-rule.json",
+     "sha256": "1615ec10c553b3860acfcc9540cedc9c1d88ebf72c8de908f10c62dbfaf4607d"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoResetRule"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-t7-copies": {
+   "id": "E-LM1",
+   "cell": "t7-copies",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "KeyPOnTranscriptFile"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-hook-fired": {
+   "id": "E-LM1",
+   "cell": "hook-fired",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "FiredKeepsPark"
+    ],
+    [
+     "FiredOpensNoTurn"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-LM1-hook-fired-finished": {
+   "id": "E-LM1",
+   "cell": "hook-fired-finished",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-LM1.md",
+     "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+    },
+    {
+     "path": "experiments/E-LM1/elm1_replay.py",
+     "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "FiredOpensNoTurn"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C1": {
+   "id": "E-CU1",
+   "cell": "C1",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropPrimaryCwdHold"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C2": {
+   "id": "E-CU1",
+   "cell": "C2",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "EmptyTouchedSetUnknown"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C3-C4": {
+   "id": "E-CU1",
+   "cell": "C3-C4",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "IgnoreUntracked"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C5": {
+   "id": "E-CU1",
+   "cell": "C5",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "SlotCrossCheckAsSource"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C6": {
+   "id": "E-CU1",
+   "cell": "C6",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TouchedPrimaryNotJudged"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C7": {
+   "id": "E-CU1",
+   "cell": "C7",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TouchedPrimaryNotJudged"
+    ],
+    [
+     "ChargeSharedPrimaryDirtToSession"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C8": {
+   "id": "E-CU1",
+   "cell": "C8",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TouchedPrimaryNotJudged"
+    ],
+    [
+     "ChargeSharedPrimaryDirtToSession"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C8b": {
+   "id": "E-CU1",
+   "cell": "C8b",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "TouchedPrimaryNotJudged"
+    ],
+    [
+     "ChargeSharedPrimaryDirtToSession"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-shared-primary-peer-wip": {
+   "id": "E-CU1",
+   "cell": "shared-primary-peer-wip",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "design/final-architecture-v2.md",
+     "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ChargeSharedPrimaryDirtToSession"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C9": {
+   "id": "E-CU1",
+   "cell": "C9",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReplacePatchEquivWithRevList"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C12": {
+   "id": "E-CU1",
+   "cell": "C12",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReplacePatchEquivWithRevList"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C10": {
+   "id": "E-CU1",
+   "cell": "C10",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "GoneUpstreamIsUnknown"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C11": {
+   "id": "E-CU1",
+   "cell": "C11",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "GoneUpstreamIsUnknown"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C13": {
+   "id": "E-CU1",
+   "cell": "C13",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "UnreadableTranscriptIsEmptySet"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C14": {
+   "id": "E-CU1",
+   "cell": "C14",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "DropPrimaryCwdHold"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CU1-C15": {
+   "id": "E-CU1",
+   "cell": "C15",
+   "kind": "experiment",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CU1.md",
+     "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+    },
+    {
+     "path": "experiments/E-CU1/cells.json",
+     "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+    },
+    {
+     "path": "experiments/E-CU1/custody_eval.py",
+     "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "ReadAbsentAsClean"
+    ]
+   ],
+   "deferred_partners": []
+  }
+ }
+}
