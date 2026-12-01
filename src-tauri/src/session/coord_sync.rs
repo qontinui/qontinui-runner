@@ -2781,7 +2781,7 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
             // Phase 1.3). POST /coord/agents/launches/:agent_id/consumed with
             // `{}` under the device credential (see `push_credential_scope`).
-            // Classed by `classify_consumed_status`, the same rule the live
+            // Classed by `classify_consumed_response`, the same rule the live
             // POST uses, and settled HERE rather than by the generic ladder
             // below: 2xx Ack; 404/409/422 are coord's verdict (Ack-drop: an
             // older coord's 404 has no row to close); 401/403/408/429, 5xx and
@@ -2801,10 +2801,21 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             return match sent {
                 Ok(resp) => {
                     let status = resp.status();
-                    drain_body(resp).await;
-                    use super::launch_consumed_spool::{classify_consumed_status, ConsumedClass};
-                    match classify_consumed_status(Some(status.as_u16())) {
+                    let body = resp.text().await.unwrap_or_default();
+                    use super::launch_consumed_spool::{classify_consumed_response, ConsumedClass};
+                    match classify_consumed_response(Some(status.as_u16()), &body) {
                         ConsumedClass::Delivered => PushOutcome::Acked,
+                        // coord superseded the launch before this replayed ack
+                        // reached it. Nothing to retry; the agent a previous
+                        // process started is not this drain's to stop (a live
+                        // one is stopped by its own ack, in agent_runtime).
+                        ConsumedClass::Superseded => {
+                            tracing::warn!(
+                                %agent_id,
+                                "coord_sync: replayed launch consumed ack answered already_refused (coord superseded the launch) — dropping"
+                            );
+                            PushOutcome::Acked
+                        }
                         ConsumedClass::Verdict => {
                             PushOutcome::PermanentFailure(format!("{status}: consumed refused"))
                         }

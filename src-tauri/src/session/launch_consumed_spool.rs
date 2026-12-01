@@ -19,8 +19,8 @@
 //! so a restart re-lists only launches that never started.
 //!
 //! Same shape as [`super::spawn_report_spool`]: only the retryable class is
-//! spooled ([`classify_consumed_status`] — a 404/409/422 is coord's verdict and
-//! is never spooled), one deterministic synthetic lane per agent because a
+//! spooled ([`classify_consumed_response`] — a 404/409/422 is coord's verdict,
+//! and a 2xx `already_refused` is a supersession; neither is spooled), one deterministic synthetic lane per agent because a
 //! launch ack has no coord session, and a replayed duplicate is harmless
 //! (coord's `consumed` stamp is idempotent; assumed of the coord half, which
 //! has not landed yet).
@@ -83,6 +83,11 @@ pub fn spooled_ack_agents(spool: &CloseoutSpool) -> std::io::Result<HashSet<Uuid
 pub enum ConsumedClass {
     /// 2xx: the ledger row is closed.
     Delivered,
+    /// 2xx carrying `{"consumed": false, "reason": "already_refused"}`: coord
+    /// had already read this launch as not started, SUPERSEDED it and revoked
+    /// its tokens. The ack did not land and never will — not a delivery, and
+    /// not retried. The runner must stop the agent it started late.
+    Superseded,
     /// coord's verdict on this ack — `404` (a coord predating the ledger, or no
     /// row for this agent), `409` (the row is in a state that refuses it),
     /// `422` (the request itself is refused). Re-sending cannot change it, so
@@ -93,11 +98,26 @@ pub enum ConsumedClass {
     Retry,
 }
 
-/// Class a `consumed` response status. `None` is a request that got no HTTP
-/// answer (a transport failure).
-pub fn classify_consumed_status(status: Option<u16>) -> ConsumedClass {
+/// Class a `consumed` response from its status and body. `None` is a request
+/// that got no HTTP answer (a transport failure). A 2xx is a delivery unless
+/// its body says coord refused the ack because it had already superseded the
+/// launch ([`ConsumedClass::Superseded`]); an unreadable 2xx body is read as a
+/// delivery, the pre-supersession answer.
+pub fn classify_consumed_response(status: Option<u16>, body: &str) -> ConsumedClass {
     match status {
-        Some(s) if (200..300).contains(&s) => ConsumedClass::Delivered,
+        Some(s) if (200..300).contains(&s) => {
+            let refused = serde_json::from_str::<JsonValue>(body)
+                .ok()
+                .is_some_and(|v| {
+                    v.get("consumed").and_then(JsonValue::as_bool) == Some(false)
+                        && v.get("reason").and_then(JsonValue::as_str) == Some("already_refused")
+                });
+            if refused {
+                ConsumedClass::Superseded
+            } else {
+                ConsumedClass::Delivered
+            }
+        }
         Some(404 | 409 | 422) => ConsumedClass::Verdict,
         _ => ConsumedClass::Retry,
     }
@@ -170,23 +190,54 @@ mod tests {
     #[test]
     fn only_404_409_422_are_verdicts() {
         for s in [200, 201, 204] {
-            assert_eq!(classify_consumed_status(Some(s)), ConsumedClass::Delivered);
+            assert_eq!(
+                classify_consumed_response(Some(s), ""),
+                ConsumedClass::Delivered
+            );
         }
         for s in [404, 409, 422] {
             assert_eq!(
-                classify_consumed_status(Some(s)),
+                classify_consumed_response(Some(s), ""),
                 ConsumedClass::Verdict,
                 "{s}"
             );
         }
         for s in [400, 401, 403, 408, 429, 500, 502, 503, 504] {
             assert_eq!(
-                classify_consumed_status(Some(s)),
+                classify_consumed_response(Some(s), ""),
                 ConsumedClass::Retry,
                 "{s}"
             );
         }
-        assert_eq!(classify_consumed_status(None), ConsumedClass::Retry);
+        assert_eq!(classify_consumed_response(None, ""), ConsumedClass::Retry);
+    }
+
+    /// coord's 200 `{"consumed":false,"reason":"already_refused"}` is a
+    /// SUPERSESSION, never a delivery; every other 2xx body is a delivery.
+    ///
+    /// Mutant killed: ignore the signal (read every 2xx as `Delivered`).
+    #[test]
+    fn an_already_refused_ack_is_a_supersession_not_a_delivery() {
+        assert_eq!(
+            classify_consumed_response(
+                Some(200),
+                r#"{"consumed":false,"reason":"already_refused"}"#
+            ),
+            ConsumedClass::Superseded
+        );
+        for body in [
+            r#"{"consumed":true}"#,
+            r#"{"consumed":false,"reason":"something_else"}"#,
+            "{}",
+            "",
+            "not json",
+        ] {
+            assert_eq!(
+                classify_consumed_response(Some(200), body),
+                ConsumedClass::Delivered,
+                "{body}"
+            );
+        }
     }
 
     #[test]

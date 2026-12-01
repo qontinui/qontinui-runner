@@ -64,7 +64,14 @@
 //!   the row, and a later `consumed` for it does not reopen it.
 //! - A `consumed` answer of 404, 409 or 422 is coord's verdict on that ack;
 //!   every other failure is retried and then spooled
-//!   ([`crate::session::launch_consumed_spool::classify_consumed_status`]).
+//!   ([`crate::session::launch_consumed_spool::classify_consumed_response`]).
+//! - coord SUPERSEDES a launch it read as not started and revokes its tokens.
+//!   A launch this runner starts after that is told so twice: `spawn-complete`
+//!   answers `409 {"error":"superseded"}`, and `consumed` answers
+//!   `200 {"consumed":false,"reason":"already_refused"}`. On either the runner
+//!   stops the agent through the same path as a coord stop, removes its trees
+//!   as for a refused launch, and logs why; the ack is never counted as
+//!   delivered ([`super::note_launch_superseded`]).
 //! - Both stamps are idempotent, so a replayed duplicate from the spool is
 //!   harmless.
 //!
@@ -104,9 +111,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use super::{
-    LaunchDelivery, LaunchPayload, PendingListFetchError, SpawnReportOutcome, PENDING_REPLAY,
-};
+use super::{ConsumedAnswer, LaunchDelivery, LaunchPayload, PendingListFetchError, PENDING_REPLAY};
 
 /// The replay route, relative to the coord HTTP base.
 const PENDING_LAUNCHES_PATH: &str = "/coord/agents/pending-launches";
@@ -269,21 +274,22 @@ pub(super) fn spooled_ack_agents_in(
 
 /// One `consumed` POST for a launch that has STARTED on this runner (never one
 /// merely admitted), classed by
-/// [`crate::session::launch_consumed_spool::classify_consumed_status`]: 2xx
-/// `Delivered`; 404/409/422 `Rejected` (coord's verdict — a 404 from a coord
-/// that predates the route is logged at debug only); every other status and
-/// any transport failure `Undelivered`, which the started launch's settle
-/// retries and then spools.
-pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOutcome {
-    use crate::session::launch_consumed_spool::{classify_consumed_status, ConsumedClass};
+/// [`crate::session::launch_consumed_spool::classify_consumed_response`]: 2xx
+/// `Delivered`, unless its body is coord's `already_refused` (`Superseded`:
+/// coord superseded the launch, and the caller stops the agent); 404/409/422
+/// `Rejected` (coord's verdict — a 404 from a coord that predates the route is
+/// logged at debug only); every other status and any transport failure
+/// `Undelivered`, which the started launch's settle retries and then spools.
+pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> ConsumedAnswer {
+    use crate::session::launch_consumed_spool::{classify_consumed_response, ConsumedClass};
     let Some(base) = super::connected_coord_base() else {
         warn!("agent_runtime: launch consumed agent_id={agent_id}: no connected coord base");
-        return SpawnReportOutcome::Undelivered;
+        return ConsumedAnswer::Undelivered;
     };
     let url = format!("{base}/coord/agents/launches/{agent_id}/consumed");
     let Some(client) = crate::coord_http::coord_client() else {
         warn!("agent_runtime: launch consumed agent_id={agent_id}: no shared coord client");
-        return SpawnReportOutcome::Undelivered;
+        return ConsumedAnswer::Undelivered;
     };
     // coord-tenant-scope(session-noop): the path agent_id is the whole key — coord stamps consumed_at on that agent's ledger row after checking the bearer's device against the row's target_device_id, and takes no tenant from the request. Nothing to thread. Terminal.
     let sent = crate::auth::attach_device_auth(client.post(&url))
@@ -291,31 +297,40 @@ pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOut
         .json(&serde_json::json!({}))
         .send()
         .await;
-    let status = match sent {
-        Ok(resp) => resp.status(),
+    let (status, body) = match sent {
+        Ok(resp) => {
+            let status = resp.status();
+            (status, resp.text().await.unwrap_or_default())
+        }
         Err(e) => {
             warn!("agent_runtime: launch consumed POST agent_id={agent_id} failed: {e:#}");
-            return SpawnReportOutcome::Undelivered;
+            return ConsumedAnswer::Undelivered;
         }
     };
-    match classify_consumed_status(Some(status.as_u16())) {
+    match classify_consumed_response(Some(status.as_u16()), &body) {
         ConsumedClass::Delivered => {
             debug!("agent_runtime: launch consumed posted agent_id={agent_id}");
-            SpawnReportOutcome::Delivered
+            ConsumedAnswer::Delivered
+        }
+        ConsumedClass::Superseded => {
+            warn!(
+                "agent_runtime: launch consumed agent_id={agent_id} answered already_refused — coord superseded this launch and revoked its tokens"
+            );
+            ConsumedAnswer::Superseded
         }
         ConsumedClass::Verdict if status == reqwest::StatusCode::NOT_FOUND => {
             debug!(
                 "agent_runtime: launch consumed agent_id={agent_id} returned 404 (coord predates the launch ledger, or holds no row for this launch)"
             );
-            SpawnReportOutcome::Rejected
+            ConsumedAnswer::Rejected
         }
         ConsumedClass::Verdict => {
             warn!("agent_runtime: launch consumed POST agent_id={agent_id} refused: {status}");
-            SpawnReportOutcome::Rejected
+            ConsumedAnswer::Rejected
         }
         ConsumedClass::Retry => {
             warn!("agent_runtime: launch consumed POST agent_id={agent_id} returned {status} (retried, then spooled)");
-            SpawnReportOutcome::Undelivered
+            ConsumedAnswer::Undelivered
         }
     }
 }
@@ -324,9 +339,10 @@ pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOut
 mod tests {
     use super::super::{
         await_launch_ack_settled, deliver_launch, launch_ack_pending, launch_was_admitted,
-        note_launch_ack_settled, note_launch_admitted, note_launch_run_ended, note_launch_started,
-        parse_envelope_payload, settle_launch_consumed, LaunchAckSettlement, LaunchDelivery,
-        LaunchDeliveryOutcome, LaunchPayload, LaunchStop, SpawnReportOutcome,
+        launch_was_superseded, note_launch_ack_settled, note_launch_admitted,
+        note_launch_run_ended, note_launch_started, note_launch_superseded, on_ack_settled,
+        parse_envelope_payload, settle_launch_consumed, spawn_complete_superseded, ConsumedAnswer,
+        LaunchAckSettlement, LaunchDelivery, LaunchDeliveryOutcome, LaunchPayload, LaunchStop,
     };
     use super::{parse_pending_launches, replayable_payload, spooled_ack_agents_in};
     use serde_json::json;
@@ -479,7 +495,7 @@ mod tests {
             agent,
             1,
             no_delay,
-            || async { SpawnReportOutcome::Undelivered },
+            || async { ConsumedAnswer::Undelivered },
             Some(&spool_in(dir.path())),
         )
         .await;
@@ -734,7 +750,7 @@ mod tests {
                 no_delay,
                 || {
                     calls.set(calls.get() + 1);
-                    async { SpawnReportOutcome::Undelivered }
+                    async { ConsumedAnswer::Undelivered }
                 },
                 Some(&spool),
             )
@@ -758,9 +774,9 @@ mod tests {
             || {
                 n.set(n.get() + 1);
                 let out = if n.get() == 1 {
-                    SpawnReportOutcome::Undelivered
+                    ConsumedAnswer::Undelivered
                 } else {
-                    SpawnReportOutcome::Delivered
+                    ConsumedAnswer::Delivered
                 };
                 async move { out }
             },
@@ -779,7 +795,7 @@ mod tests {
             no_delay,
             || {
                 r.set(r.get() + 1);
-                async { SpawnReportOutcome::Rejected }
+                async { ConsumedAnswer::Rejected }
             },
             Some(&restarted),
         )
@@ -792,7 +808,7 @@ mod tests {
             uuid::Uuid::now_v7(),
             1,
             no_delay,
-            || async { SpawnReportOutcome::Undelivered },
+            || async { ConsumedAnswer::Undelivered },
             None,
         )
         .await;
@@ -918,6 +934,149 @@ mod tests {
         );
         let started_ack = prod_fn_body("async fn ack_launch_started(");
         assert!(started_ack.contains("settle_launch_consumed("));
-        assert!(started_ack.contains("note_launch_ack_settled(agent_id);"));
+        assert!(started_ack.contains("on_ack_settled(agent_id, ack);"));
+        assert!(prod_fn_body("fn on_ack_settled(").contains("note_launch_ack_settled(agent_id);"));
+    }
+
+    /// coord's supersession signal on `spawn-complete` is exactly `409` with
+    /// `{"error":"superseded"}`; nothing else stops a launch.
+    ///
+    /// Mutant killed: ignore the signal (`spawn_complete_superseded` always
+    /// `false`).
+    #[test]
+    fn spawn_complete_409_superseded_is_the_supersession_signal() {
+        assert!(spawn_complete_superseded(409, r#"{"error":"superseded"}"#));
+        assert!(spawn_complete_superseded(
+            409,
+            r#"{"error":"superseded","winner":"x"}"#
+        ));
+        assert!(!spawn_complete_superseded(
+            409,
+            r#"{"error":"already_consumed"}"#
+        ));
+        assert!(!spawn_complete_superseded(409, "not json"));
+        assert!(!spawn_complete_superseded(200, r#"{"error":"superseded"}"#));
+        assert!(!spawn_complete_superseded(500, r#"{"error":"superseded"}"#));
+    }
+
+    /// A supersession stops the agent through the coord-stop path — its stop
+    /// token is cancelled, which the run loop reads as a stop (kill, no
+    /// restart) — and is remembered for the run's stop reason and tree cleanup
+    /// until the run task ends.
+    ///
+    /// Mutant killed: mark the supersession without requesting the stop.
+    #[test]
+    fn a_supersession_stops_the_agent_through_the_coord_stop_path() {
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let mut started: Started = Vec::new();
+        deliver(
+            &mut started,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(agent);
+        note_launch_started(agent);
+        note_launch_superseded(agent, "spawn-complete answered 409 superseded");
+        assert!(started[0].1.cancel.is_cancelled(), "the agent is stopped");
+        assert!(launch_was_superseded(agent));
+        note_launch_run_ended(agent);
+        assert!(!launch_was_superseded(agent), "cleared with the run");
+    }
+
+    /// The `consumed` signal: an ack answered `already_refused` settles as
+    /// `Superseded` — one attempt, never retried, never spooled, never counted
+    /// as delivered — and settling it stops the agent. A delivered ack stops
+    /// nothing.
+    ///
+    /// Mutant killed: ignore the signal (treat `Superseded` as `Delivered` in
+    /// the settle, or skip the stop in `on_ack_settled`).
+    #[tokio::test]
+    async fn an_already_refused_ack_stops_the_agent_and_is_never_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = spool_in(dir.path());
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let calls = std::cell::Cell::new(0u32);
+        let ack = settle_launch_consumed(
+            agent,
+            3,
+            no_delay,
+            || {
+                calls.set(calls.get() + 1);
+                async { ConsumedAnswer::Superseded }
+            },
+            Some(&spool),
+        )
+        .await;
+        assert_eq!(ack, LaunchAckSettlement::Superseded);
+        assert_eq!(calls.get(), 1, "a supersession is not retried");
+        assert!(!spooled_ack_agents_in(Some(&spool)).contains(&agent));
+
+        let mut started: Started = Vec::new();
+        deliver(
+            &mut started,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(agent);
+        note_launch_started(agent);
+        on_ack_settled(agent, ack);
+        assert!(started[0].1.cancel.is_cancelled(), "the agent is stopped");
+        assert!(launch_was_superseded(agent));
+        assert!(!launch_ack_pending(agent));
+        note_launch_run_ended(agent);
+
+        let delivered = uuid::Uuid::now_v7();
+        deliver(
+            &mut started,
+            replayed_payload(delivered, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(delivered);
+        note_launch_started(delivered);
+        on_ack_settled(delivered, LaunchAckSettlement::Delivered);
+        assert!(!started[1].1.cancel.is_cancelled());
+        assert!(!launch_was_superseded(delivered));
+        note_launch_run_ended(delivered);
+    }
+
+    /// Where the `spawn-complete` signal acts: the coord-launch call site in
+    /// `run_agent_subprocess` stops a superseded launch, its stop branch names
+    /// the supersession, and its trees go to the remover as a refused
+    /// launch's would. Pinned in the source because that path needs a real
+    /// spawn.
+    ///
+    /// Mutant killed: ignore the `spawn-complete` signal at the call site, or
+    /// keep the superseded launch's trees.
+    #[test]
+    fn a_superseded_spawn_complete_stops_the_run_and_frees_its_trees() {
+        let run = prod_fn_body("async fn run_agent_subprocess(");
+        let report = run
+            .find("let superseded = report_spawn_complete(")
+            .expect("the launch reads spawn-complete's answer");
+        let stop = run[report..]
+            .find("if superseded {")
+            .map(|i| report + i)
+            .expect("and acts on it");
+        assert!(
+            run[stop..]
+                .trim_start_matches("if superseded {")
+                .trim_start()
+                .starts_with("// Cancels")
+                || run[stop..].contains("note_launch_superseded("),
+            "a superseded spawn-complete stops the agent"
+        );
+        let next = run[stop..].find("note_launch_superseded(").expect("stops") + stop;
+        let select = run[report..]
+            .find("tokio::select!")
+            .expect("the pump select")
+            + report;
+        assert!(next < select, "the stop is requested before the pump runs");
+        assert!(run.contains("final_reason = Some(if launch_was_superseded(payload.agent_id) {"));
+        assert!(run.contains("child_ever_started && !launch_was_superseded(payload.agent_id),"));
     }
 }
