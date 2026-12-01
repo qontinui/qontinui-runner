@@ -2913,6 +2913,13 @@ async fn health(
         // snapshot that gated it. `notifySocket: false` = inert (every
         // desktop/dev runner); `lastDecision: null` = UNKNOWN, not healthy.
         "sdNotify": crate::sd_notify::health_json(),
+        // The runner-owned Claude CLI updater (plan 2026-11-26-runner-cli-
+        // updater-fails-silently-on-a-read-only-install-dir, Phase 2): the last
+        // tick's decision and versions, the last install's outcome (persisted,
+        // so a restart serves it as `fromPriorProcess`), and `inProgress`.
+        // `null` = the updater has not ticked yet (UNKNOWN);
+        // `{"updaterRunsHere": false}` = no updater in this process (secondary).
+        "cliUpdate": crate::claude_cli_update::health_json(),
         // The six per-tenant egress switches (plan
         // 2026-10-10-spec-front-end-phase-9-generic-boundary, Phase 7): for
         // each flow, whether it may send right now, which rung decided it
@@ -6305,6 +6312,10 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // Plan 2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy
     // Phase 3: the agent upstream-adopt (identical body, latest publication only).
     "coord_adopt_upstream_prompt_document",
+    // The operator's agent-action exception list, read-only (coord plan
+    // `2026-11-27-every-action-is-agent-performable-unless-on-the-operator-exception-list`
+    // Phase 2).
+    "coord_agent_action_exceptions",
     "coord_agent_registry_effective",
     // Plan 2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type
     // Phase 4: admits the report the agent-spawn guard hook is to send (plan
