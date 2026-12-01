@@ -2390,10 +2390,11 @@ pub(crate) mod tests {
     }
 
     /// A1: a writer that arrives while a flush holds the interactivity lock
-    /// cannot complete before the flush does, and lands AFTER the parked
-    /// bytes — in order, under the new jti, with increasing `seq`. The
-    /// flush is held inside its first send, so the interleaving is forced
-    /// rather than left to scheduling.
+    /// lands AFTER the parked bytes — in order, under the new jti, with
+    /// increasing `seq`. The flush is held inside its first send and the
+    /// test asserts the lock is held (`try_lock` fails) once the writer has
+    /// reached it, so the interleaving is forced rather than left to
+    /// scheduling.
     #[test]
     fn a_writer_arriving_mid_flush_lands_after_the_parked_bytes() {
         for _ in 0..20 {
