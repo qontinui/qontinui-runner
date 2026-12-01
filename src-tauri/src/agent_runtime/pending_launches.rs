@@ -1276,4 +1276,44 @@ mod tests {
         );
         assert!(started.is_empty());
     }
+
+    /// The launch poll runs only inside `pending_list_pass` (asserted from
+    /// `agent_runtime.rs`) and notes a replay step per row, so the backstop's
+    /// wedge check reads a long pass as slow, not stuck.
+    ///
+    /// Mutant killed: move the per-row note after the loop.
+    #[test]
+    fn the_launch_poll_steps_once_per_row_inside_the_pass() {
+        let runtime = include_str!("../agent_runtime.rs");
+        let prod = runtime
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("the test module marker")
+            .0;
+        let pass = prod
+            .split_once("async fn pending_list_pass(")
+            .expect("the pass")
+            .1
+            .split_once("\n}\n")
+            .expect("its body ends")
+            .0;
+        assert!(pass.contains("pending_launches::poll_pending_launches(device_id).await"));
+        let own = include_str!("pending_launches.rs");
+        let own = own
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("this module's test marker")
+            .0;
+        assert_eq!(
+            own.matches("poll_pending_launches(").count(),
+            1,
+            "only the definition names the poll here"
+        );
+        let (_, rows) = own
+            .split_once("    for row in rows {")
+            .expect("poll_pending_launches loops over its rows");
+        let (row_loop, _) = rows.split_once("\n    }\n").expect("its row loop ends");
+        assert!(
+            row_loop.contains("PENDING_REPLAY.note_progress();"),
+            "a step per row: {row_loop}"
+        );
+    }
 }
