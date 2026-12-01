@@ -324,6 +324,7 @@ pub(crate) fn refuse_untrusted_script(
 /// setting — the LOUD path a human sees at registration. The executor checks
 /// the policy again at every fire (`scheduler_command::launch`). Any other
 /// task type passes.
+#[allow(clippy::result_large_err)]
 pub(crate) fn refuse_invalid_command(
     task: &crate::scheduler::ScheduledTaskType,
 ) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
@@ -342,17 +343,39 @@ pub(crate) fn refuse_invalid_command(
 }
 
 /// [`refuse_invalid_command`]'s status mapping, pure for its test.
+#[allow(clippy::result_large_err)]
 fn command_refusal_response(
     verdict: Result<(), crate::scheduler_command::CommandTaskRefusal>,
 ) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
     use crate::scheduler_command::CommandTaskRefusal;
     match verdict {
         Ok(()) => Ok(()),
-        Err(CommandTaskRefusal::Invalid(e)) => Err((StatusCode::BAD_REQUEST, Json(api_error(e)))),
+        Err(CommandTaskRefusal::Invalid(e)) => {
+            Err(refusal_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", e))
+        }
         Err(CommandTaskRefusal::PolicyDenied(e)) => {
-            Err((StatusCode::FORBIDDEN, Json(api_error(e))))
+            Err(refusal_response(StatusCode::FORBIDDEN, "FORBIDDEN", e))
         }
     }
+}
+
+/// A status + code + message refusal carrying the shared `Refusal` envelope.
+fn refusal_response(
+    status: StatusCode,
+    code: &str,
+    message: String,
+) -> (StatusCode, Json<ApiResponse<()>>) {
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        code,
+        status,
+        Some(&message),
+        None,
+        None,
+    );
+    (
+        status,
+        Json(ApiResponse::<()>::error_with_refusal(message, code, refusal)),
+    )
 }
 
 // ============================================================================
