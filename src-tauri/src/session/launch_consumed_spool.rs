@@ -2,26 +2,30 @@
 //! `2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded`
 //! Phase 1.3 (runner half), review finding A1.
 //!
-//! When this runner ADMITS a coord-dispatched agent launch it owes coord one
-//! `POST /coord/agents/launches/:agent_id/consumed`, which closes the launch's
-//! ledger row so `GET /coord/agents/pending-launches` stops listing it. The
-//! in-process admitted set (`agent_runtime::admitted_launches`) bars a second
-//! launch only for the life of the process. If the ack never reached coord and
-//! the runner then restarts, the next pending-launches pass would list the row
-//! again and the fresh process would launch the same agent a second time.
+//! When a coord-dispatched agent launch has STARTED on this runner (its
+//! worktrees materialised and its agent process spawned) the runner owes coord
+//! one `POST /coord/agents/launches/:agent_id/consumed`, which closes the
+//! launch's ledger row so `GET /coord/agents/pending-launches` stops listing
+//! it. The in-process launch registry bars a second launch only while the run
+//! is alive. If the ack never reached coord and the runner then restarts, the
+//! next pending-launches pass would list the row again and the fresh process
+//! would launch the same agent a second time.
 //!
-//! So the ack is settled BEFORE the run starts: a bounded live retry, and,
+//! So once started the ack is settled durably: a bounded live retry, and,
 //! when every attempt is undelivered, a row in the session outbox that the
 //! `CoordSync` drain replays under the device credential, across restarts.
-//! While that row is undelivered the replay path reads it
-//! ([`consumed_ack_is_spooled`]) and treats the agent as already launched, so
-//! a restart re-lists only launches that were never admitted.
+//! While that row is undelivered every delivery of the agent — the replay and
+//! the live frame alike — reads it ([`spooled_ack_agents`]) and does not launch,
+//! so a restart re-lists only launches that never started.
 //!
-//! Same shape as [`super::spawn_report_spool`]: transport-class failures only
-//! (a 4xx is coord's verdict — e.g. a 404 from a coord that predates the
-//! ledger — and is never spooled), one deterministic synthetic lane per agent
-//! because a launch ack has no coord session, and a replayed duplicate is
-//! harmless (coord's `consumed` stamp is idempotent).
+//! Same shape as [`super::spawn_report_spool`]: only the retryable class is
+//! spooled ([`classify_consumed_status`] — a 404/409/422 is coord's verdict and
+//! is never spooled), one deterministic synthetic lane per agent because a
+//! launch ack has no coord session, and a replayed duplicate is harmless
+//! (coord's `consumed` stamp is idempotent; assumed of the coord half, which
+//! has not landed yet).
+
+use std::collections::HashSet;
 
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -57,17 +61,46 @@ pub fn spool_launch_consumed(spool: &CloseoutSpool, agent_id: Uuid) -> std::io::
     })
 }
 
-/// Does the outbox still hold an undelivered `consumed` ack for `agent_id`?
-/// `true` means this device admitted the launch (in this process or an earlier
-/// one) and coord has not yet been told, so the launch must not start again.
-pub fn consumed_ack_is_spooled(spool: &CloseoutSpool, agent_id: Uuid) -> std::io::Result<bool> {
-    let lane = launch_consumed_lane(agent_id);
+/// Every agent with an undelivered `consumed` ack in the outbox: each one
+/// STARTED on this device (in this process or an earlier one) and coord has not
+/// yet been told, so none may launch again. One outbox read, so a replay pass
+/// reads the spool once rather than once per row.
+pub fn spooled_ack_agents(spool: &CloseoutSpool) -> std::io::Result<HashSet<Uuid>> {
     let kind = SessionEventKind::LaunchConsumedAck.as_str();
     Ok(spool
         .outbox()
         .pending()?
         .iter()
-        .any(|r| r.session_id == lane && r.event_kind == kind))
+        .filter(|r| r.event_kind == kind)
+        .filter_map(|r| {
+            replay_agent(&r.payload).filter(|a| launch_consumed_lane(*a) == r.session_id)
+        })
+        .collect())
+}
+
+/// How one `consumed` response is classed, live or replayed from the spool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumedClass {
+    /// 2xx: the ledger row is closed.
+    Delivered,
+    /// coord's verdict on this ack — `404` (a coord predating the ledger, or no
+    /// row for this agent), `409` (the row is in a state that refuses it),
+    /// `422` (the request itself is refused). Re-sending cannot change it, so
+    /// it is neither retried nor spooled.
+    Verdict,
+    /// Anything else — `401`/`403` (a credential that may refresh), `408`,
+    /// `429`, any 5xx, or no answer at all: retried, then spooled.
+    Retry,
+}
+
+/// Class a `consumed` response status. `None` is a request that got no HTTP
+/// answer (a transport failure).
+pub fn classify_consumed_status(status: Option<u16>) -> ConsumedClass {
+    match status {
+        Some(s) if (200..300).contains(&s) => ConsumedClass::Delivered,
+        Some(404 | 409 | 422) => ConsumedClass::Verdict,
+        _ => ConsumedClass::Retry,
+    }
 }
 
 /// The agent a spooled row acks, or `None` when the payload names none (the
@@ -98,7 +131,7 @@ mod tests {
     /// this agent reads as spooled.
     ///
     /// Mutation: give the variant a different `as_str` than its serde form, or
-    /// scan another lane in `consumed_ack_is_spooled`.
+    /// drop the lane check in `spooled_ack_agents`.
     #[test]
     fn a_spooled_ack_survives_a_restart_and_names_its_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -114,8 +147,9 @@ mod tests {
         );
 
         let reopened = spool_in(dir.path());
-        assert!(consumed_ack_is_spooled(&reopened, agent).unwrap());
-        assert!(!consumed_ack_is_spooled(&reopened, other).unwrap());
+        let spooled = spooled_ack_agents(&reopened).unwrap();
+        assert!(spooled.contains(&agent));
+        assert!(!spooled.contains(&other));
         let pending = reopened.outbox().pending().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(replay_agent(&pending[0].payload), Some(agent));
@@ -125,7 +159,34 @@ mod tests {
             .outbox()
             .ack(&[(pending[0].session_id, pending[0].seq)])
             .unwrap();
-        assert!(!consumed_ack_is_spooled(&reopened, agent).unwrap());
+        assert!(spooled_ack_agents(&reopened).unwrap().is_empty());
+    }
+
+    /// Only 404/409/422 are verdicts; credential, pacing, timeout, server and
+    /// transport failures are retried and then spooled.
+    ///
+    /// Mutant killed: class every 4xx as a verdict (401/403/408/429 would then
+    /// read `Verdict`).
+    #[test]
+    fn only_404_409_422_are_verdicts() {
+        for s in [200, 201, 204] {
+            assert_eq!(classify_consumed_status(Some(s)), ConsumedClass::Delivered);
+        }
+        for s in [404, 409, 422] {
+            assert_eq!(
+                classify_consumed_status(Some(s)),
+                ConsumedClass::Verdict,
+                "{s}"
+            );
+        }
+        for s in [400, 401, 403, 408, 429, 500, 502, 503, 504] {
+            assert_eq!(
+                classify_consumed_status(Some(s)),
+                ConsumedClass::Retry,
+                "{s}"
+            );
+        }
+        assert_eq!(classify_consumed_status(None), ConsumedClass::Retry);
     }
 
     #[test]

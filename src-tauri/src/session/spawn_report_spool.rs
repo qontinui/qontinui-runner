@@ -127,8 +127,12 @@ pub fn replay_target(payload: &JsonValue) -> Option<(Uuid, JsonValue)> {
 /// and then admitted by a later delivery. Replaying the old refusal after that
 /// would tell coord a running agent never started. The withdrawn rows are
 /// marked delivered (acked) — they are superseded, not lost. A row the drain
-/// already has in flight can still land; coord settles that race by stamping
-/// `refused_at` only while `consumed_at` is unset.
+/// already has in flight can still land and close the ledger row as refused;
+/// coord's rule that `refused_at` is stamped only while `consumed_at` is unset
+/// protects a launch whose `consumed` coord has already recorded, not this one.
+/// The launch task narrows the window by releasing a refused launch only after
+/// its report is delivered or spooled, so a later admission finds a spooled
+/// report here rather than one in flight.
 pub fn withdraw_spawn_failed(spool: &CloseoutSpool, agent_id: Uuid) -> std::io::Result<usize> {
     let lane = spawn_report_lane(agent_id);
     let kind = SessionEventKind::SpawnFailedReport.as_str();

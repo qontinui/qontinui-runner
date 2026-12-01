@@ -33,31 +33,40 @@
 //! worktrees are materialised: the point the `spawn-complete` report marks.
 //! Admission is NOT a start. Most launch failures happen between the two (a
 //! worktree `add` refused with `invalid reference` was 12 of 21 in the plan's
-//! Phase 0), and because coord ignores a `spawn-failed` that arrives after
-//! `consumed`, an ack sent at admission would swallow exactly those.
+//! Phase 0 — coord finding `cb6af09b-4c16-4e75-85b5-aff1474b9e77`, from coord
+//! CloudWatch 2026-11-16..30), and because coord ignores a `spawn-failed` that
+//! arrives after `consumed`, an ack sent at admission would swallow exactly
+//! those.
 //!
 //! Once started, the ack is settled durably: retried a bounded number of times,
 //! then spooled to the session outbox
 //! ([`crate::session::launch_consumed_spool`]), which the `CoordSync` drain
-//! delivers across restarts. While a spooled ack is undelivered the replay
-//! treats its agent as already launched ([`poll_pending_launches`]). From
-//! admission onward the in-process admitted set bars a second launch of the
-//! same `agent_id`; a delivery of one already admitted re-sends `consumed`
-//! instead of launching. Admission also withdraws any `spawn-failed` report for
-//! the same agent still waiting in the spool
+//! delivers across restarts. While a spooled ack is undelivered, EVERY delivery
+//! of that agent — this replay and the live frame alike — is refused at the
+//! shared seam ([`super::deliver_launch`]). Within the process the launch's
+//! registration bars a second delivery from the moment it arrives until its
+//! run task has settled everything it owes coord (a refusal's `spawn-failed`,
+//! or a started launch's `consumed`); a delivery of one whose agent is running
+//! re-sends `consumed` instead of launching. Admission also withdraws any
+//! `spawn-failed` report for the same agent still waiting in the spool
 //! ([`crate::session::spawn_report_spool::withdraw_spawn_failed`]): it is
 //! superseded.
 //!
-//! ## Ledger contract assumed of coord (Phase 1.2)
+//! ## Ledger contract assumed of coord (Phase 1.2 — not yet landed)
 //!
 //! - `consumed` closes the row: `GET pending-launches` stops listing it.
 //! - `spawn-failed` — any reason, `deferred_load:` included — also closes the
 //!   row (coord stamps `refused_at`).
 //! - **`consumed` wins over a later `spawn-failed`**: coord stamps `refused_at`
-//!   only `WHERE consumed_at IS NULL`. That settles the one race the runner
-//!   cannot close alone — a spooled refusal already in flight in the drain when
-//!   a later delivery of the same agent is admitted.
-//! - Both are idempotent, so a replayed duplicate from the spool is harmless.
+//!   only `WHERE consumed_at IS NULL`. That protects a launch whose `consumed`
+//!   coord has ALREADY recorded from a stale refusal arriving after it. It
+//!   does nothing for a launch not yet acked: a refusal that lands first closes
+//!   the row, and a later `consumed` for it does not reopen it.
+//! - A `consumed` answer of 404, 409 or 422 is coord's verdict on that ack;
+//!   every other failure is retried and then spooled
+//!   ([`crate::session::launch_consumed_spool::classify_consumed_status`]).
+//! - Both stamps are idempotent, so a replayed duplicate from the spool is
+//!   harmless.
 //!
 //! ## Wire shape (assumed; coord's routes land in parallel, Phase 1.2)
 //!
@@ -89,6 +98,7 @@
 //! Nothing retries it outside the pass's own cadence (one pull per trigger,
 //! coalesced), so it cannot become a retry storm.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -101,8 +111,8 @@ use super::{
 /// The replay route, relative to the coord HTTP base.
 const PENDING_LAUNCHES_PATH: &str = "/coord/agents/pending-launches";
 
-/// The `consumed` POST's deadline. A lost ack is healed by the next pass
-/// (see the module docs), so one bounded attempt is enough.
+/// One `consumed` POST's deadline. The started launch's settle retries it a
+/// bounded number of times and then spools it (`settle_launch_consumed`).
 const CONSUMED_POST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `pending-launches` envelope. Rows are kept as raw JSON so one row coord
@@ -215,18 +225,13 @@ pub(super) async fn poll_pending_launches(device_id: uuid::Uuid) {
         "agent_runtime: pending-launches poll: {} pending for device_id={device_id} — replaying",
         rows.len()
     );
-    let spool = crate::session::closeout_spool::global();
+    // One outbox read for the whole pass (not one per row).
+    let spooled = spooled_ack_agents_now();
     for row in rows {
         match replayable_payload(row, device_id) {
             Ok(payload) => {
-                if ack_spooled(spool.as_deref(), payload.agent_id) {
-                    info!(
-                        "agent_runtime: pending-launches: agent_id={} was already launched on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
-                        payload.agent_id
-                    );
-                } else {
-                    super::spawn_run_task(payload, LaunchDelivery::PendingReplay);
-                }
+                let ack_spooled = spooled.contains(&payload.agent_id);
+                super::spawn_run_task(payload, LaunchDelivery::PendingReplay, ack_spooled);
             }
             Err(why) => warn!("agent_runtime: pending-launches: {why}; not launched"),
         }
@@ -234,35 +239,43 @@ pub(super) async fn poll_pending_launches(device_id: uuid::Uuid) {
     }
 }
 
-/// Is a `consumed` ack for `agent_id` still waiting in the spool? Then this
-/// device admitted the launch — in this process or one before a restart — and
-/// coord simply has not heard yet, so the row must not launch again. An
-/// unreadable spool reads as "not spooled": the in-process dedupe still holds,
-/// and refusing every replay on a disk error would turn the backstop off.
-pub(super) fn ack_spooled(
+/// Every agent whose `consumed` ack is waiting in the installed spool
+/// ([`spooled_ack_agents_in`] over [`crate::session::closeout_spool::global`]).
+pub(super) fn spooled_ack_agents_now() -> HashSet<uuid::Uuid> {
+    spooled_ack_agents_in(crate::session::closeout_spool::global().as_deref())
+}
+
+/// Every agent whose `consumed` ack is waiting in `spool`: each started on this
+/// device — in this process or one before a restart — and coord has not heard
+/// yet, so none may launch again. No spool, or one that cannot be read, is an
+/// empty set: the in-process registration still bars a running launch, and
+/// refusing every delivery on a disk error would turn the backstop off.
+pub(super) fn spooled_ack_agents_in(
     spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
-    agent_id: uuid::Uuid,
-) -> bool {
+) -> HashSet<uuid::Uuid> {
     let Some(spool) = spool else {
-        return false;
+        return HashSet::new();
     };
-    match crate::session::launch_consumed_spool::consumed_ack_is_spooled(spool, agent_id) {
-        Ok(spooled) => spooled,
+    match crate::session::launch_consumed_spool::spooled_ack_agents(spool) {
+        Ok(agents) => agents,
         Err(e) => {
             warn!(
-                "agent_runtime: pending-launches: could not read the outbox for agent_id={agent_id}'s spooled consumed ack ({e}); relying on the in-process dedupe"
+                "agent_runtime: could not read the outbox for spooled consumed acks ({e}); relying on the in-process registration"
             );
-            false
+            HashSet::new()
         }
     }
 }
 
-/// One `consumed` POST for a launch this runner ADMITTED, closing its ledger
-/// row, classed like a `spawn-failed` POST: 2xx `Delivered`, 4xx `Rejected`
-/// (coord's verdict — a `404` from a coord that predates the route is logged at
-/// debug only), anything else `Undelivered`. The admission settles it with a
-/// bounded retry and a durable spool (`settle_launch_consumed`).
+/// One `consumed` POST for a launch that has STARTED on this runner (never one
+/// merely admitted), classed by
+/// [`crate::session::launch_consumed_spool::classify_consumed_status`]: 2xx
+/// `Delivered`; 404/409/422 `Rejected` (coord's verdict — a 404 from a coord
+/// that predates the route is logged at debug only); every other status and
+/// any transport failure `Undelivered`, which the started launch's settle
+/// retries and then spools.
 pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOutcome {
+    use crate::session::launch_consumed_spool::{classify_consumed_status, ConsumedClass};
     let Some(base) = super::connected_coord_base() else {
         warn!("agent_runtime: launch consumed agent_id={agent_id}: no connected coord base");
         return SpawnReportOutcome::Undelivered;
@@ -273,33 +286,35 @@ pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOut
         return SpawnReportOutcome::Undelivered;
     };
     // coord-tenant-scope(session-noop): the path agent_id is the whole key — coord stamps consumed_at on that agent's ledger row after checking the bearer's device against the row's target_device_id, and takes no tenant from the request. Nothing to thread. Terminal.
-    match crate::auth::attach_device_auth(client.post(&url))
+    let sent = crate::auth::attach_device_auth(client.post(&url))
         .timeout(CONSUMED_POST_TIMEOUT)
         .json(&serde_json::json!({}))
         .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
+        .await;
+    let status = match sent {
+        Ok(resp) => resp.status(),
+        Err(e) => {
+            warn!("agent_runtime: launch consumed POST agent_id={agent_id} failed: {e:#}");
+            return SpawnReportOutcome::Undelivered;
+        }
+    };
+    match classify_consumed_status(Some(status.as_u16())) {
+        ConsumedClass::Delivered => {
             debug!("agent_runtime: launch consumed posted agent_id={agent_id}");
             SpawnReportOutcome::Delivered
         }
-        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+        ConsumedClass::Verdict if status == reqwest::StatusCode::NOT_FOUND => {
             debug!(
                 "agent_runtime: launch consumed agent_id={agent_id} returned 404 (coord predates the launch ledger, or holds no row for this launch)"
             );
             SpawnReportOutcome::Rejected
         }
-        Ok(resp) => {
-            let status = resp.status();
-            warn!("agent_runtime: launch consumed POST agent_id={agent_id} returned {status}");
-            if status.is_client_error() {
-                SpawnReportOutcome::Rejected
-            } else {
-                SpawnReportOutcome::Undelivered
-            }
+        ConsumedClass::Verdict => {
+            warn!("agent_runtime: launch consumed POST agent_id={agent_id} refused: {status}");
+            SpawnReportOutcome::Rejected
         }
-        Err(e) => {
-            warn!("agent_runtime: launch consumed POST agent_id={agent_id} failed: {e:#}");
+        ConsumedClass::Retry => {
+            warn!("agent_runtime: launch consumed POST agent_id={agent_id} returned {status} (retried, then spooled)");
             SpawnReportOutcome::Undelivered
         }
     }
@@ -308,13 +323,12 @@ pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> SpawnReportOut
 #[cfg(test)]
 mod tests {
     use super::super::{
-        deliver_launch, launch_was_admitted, note_launch_admitted, note_launch_consumed_confirmed,
-        note_launch_run_ended, note_launch_started, parse_envelope_payload, reack_owed,
-        settle_launch_consumed,
-        LaunchAckSettlement, LaunchDelivery, LaunchDeliveryOutcome, LaunchPayload, LaunchStop,
-        SpawnReportOutcome,
+        await_launch_ack_settled, deliver_launch, launch_ack_pending, launch_was_admitted,
+        note_launch_ack_settled, note_launch_admitted, note_launch_run_ended, note_launch_started,
+        parse_envelope_payload, settle_launch_consumed, LaunchAckSettlement, LaunchDelivery,
+        LaunchDeliveryOutcome, LaunchPayload, LaunchStop, SpawnReportOutcome,
     };
-    use super::{ack_spooled, parse_pending_launches, replayable_payload};
+    use super::{parse_pending_launches, replayable_payload, spooled_ack_agents_in};
     use serde_json::json;
 
     /// A launch payload as coord's `LaunchPayload` serializes it.
@@ -362,38 +376,58 @@ mod tests {
         replayable_payload(rows.remove(0), device).expect("the row targets this device")
     }
 
+    fn spool_in(dir: &std::path::Path) -> crate::session::closeout_spool::CloseoutSpool {
+        let outbox = std::sync::Arc::new(
+            crate::session::local_store::OutboxWriter::open(dir.join("outbox.jsonl")).unwrap(),
+        );
+        crate::session::closeout_spool::CloseoutSpool::new(outbox, uuid::Uuid::new_v4())
+    }
+
+    fn no_delay(_: u32) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    type Started = Vec<(uuid::Uuid, LaunchStop)>;
+
+    fn deliver(
+        started: &mut Started,
+        payload: LaunchPayload,
+        via: LaunchDelivery,
+        ack_spooled: bool,
+    ) -> LaunchDeliveryOutcome {
+        deliver_launch(payload, via, ack_spooled, |p, reg| {
+            started.push((p.agent_id, reg))
+        })
+    }
+
     /// Plan 2026-11-30 Phase 1.3 Tests (runner): replay of a pending row
     /// launches ONCE even when the live frame for the same agent arrives too —
-    /// in either order, and after the run has ended (a row re-listed because
-    /// its `consumed` ack was lost). Both deliveries go through the one seam
-    /// `spawn_run_task` uses, `deliver_launch`; the closure stands in for the
-    /// run task and keeps the registration alive as a running launch does.
+    /// in either order, while the first is still being admitted, once its
+    /// agent is running, and after its run has ended with the ack spooled. Both
+    /// deliveries go through the one seam `spawn_run_task` uses,
+    /// `deliver_launch`; the closure stands in for the run task and keeps the
+    /// registration alive as a live launch does.
     ///
-    /// Mutant killed: drop the agent_id dedupe in `register_launch_stop` (the
-    /// `contains_key` / `launch_was_admitted` check) — the second delivery then
-    /// starts, `started` reaches 2, and the literal `1` below fails.
+    /// Mutant killed: drop the agent_id dedupe in `register_launch_stop` — the
+    /// second delivery then starts, `started` reaches 2, and the literal `1`
+    /// below fails.
     #[test]
     fn a_replayed_row_and_the_live_frame_launch_one_agent_once() {
         let device = uuid::Uuid::now_v7();
         for replay_first in [true, false] {
             let agent = uuid::Uuid::now_v7();
-            let mut started: Vec<(uuid::Uuid, LaunchStop)> = Vec::new();
-            let deliver = |started: &mut Vec<(uuid::Uuid, LaunchStop)>,
-                           payload: LaunchPayload,
-                           via: LaunchDelivery| {
-                deliver_launch(payload, via, |p, reg| started.push((p.agent_id, reg)))
-            };
+            let mut started: Started = Vec::new();
             let replay = || replayed_payload(agent, device);
             let frame = || live_frame_payload(agent, device);
             let (first, second) = if replay_first {
                 (
-                    deliver(&mut started, replay(), LaunchDelivery::PendingReplay),
-                    deliver(&mut started, frame(), LaunchDelivery::LiveFrame),
+                    deliver(&mut started, replay(), LaunchDelivery::PendingReplay, false),
+                    deliver(&mut started, frame(), LaunchDelivery::LiveFrame, false),
                 )
             } else {
                 (
-                    deliver(&mut started, frame(), LaunchDelivery::LiveFrame),
-                    deliver(&mut started, replay(), LaunchDelivery::PendingReplay),
+                    deliver(&mut started, frame(), LaunchDelivery::LiveFrame, false),
+                    deliver(&mut started, replay(), LaunchDelivery::PendingReplay, false),
                 )
             };
             assert_eq!(first, LaunchDeliveryOutcome::Started);
@@ -401,32 +435,141 @@ mod tests {
             assert_eq!(started.len(), 1, "replay_first={replay_first}");
             assert_eq!(started[0].0, agent);
 
-            // The run was admitted and has now ended: its stop entry is gone.
+            // Admitted and running: a further delivery is `Running` (re-ack).
             note_launch_admitted(agent);
+            note_launch_started(agent);
+            assert_eq!(
+                deliver(&mut started, replay(), LaunchDelivery::PendingReplay, false),
+                LaunchDeliveryOutcome::Running
+            );
+            assert_eq!(started.len(), 1);
+
+            // The run ends with its ack spooled: the entry and the
+            // registration go, and the spooled ack bars both deliveries.
+            note_launch_ack_settled(agent);
+            note_launch_run_ended(agent);
             started.clear();
-            let late_replay = deliver(&mut started, replay(), LaunchDelivery::PendingReplay);
-            let late_frame = deliver(&mut started, frame(), LaunchDelivery::LiveFrame);
-            assert_eq!(late_replay, LaunchDeliveryOutcome::AlreadyAdmitted);
-            assert_eq!(late_frame, LaunchDeliveryOutcome::AlreadyAdmitted);
+            for (payload, via) in [
+                (replay(), LaunchDelivery::PendingReplay),
+                (frame(), LaunchDelivery::LiveFrame),
+            ] {
+                assert_eq!(
+                    deliver(&mut started, payload, via, true),
+                    LaunchDeliveryOutcome::AckSpooled
+                );
+            }
             assert_eq!(started.len(), 0, "an ended launch is never started again");
         }
     }
 
-    /// Only an ADMITTED launch is barred after its run ends. One that was
-    /// refused (registry, load, drain stop) released its registration without
-    /// being admitted, and a later delivery of it is judged afresh — the
-    /// pre-replay behaviour.
+    /// Review finding A3: the spooled-ack bar is at the shared seam, so the
+    /// LIVE frame is refused too, and the spool is read into one set that a
+    /// whole pass consults. An agent whose ack is spooled (after a restart: a
+    /// fresh writer over the same outbox) never starts by either delivery.
     ///
-    /// Mutant killed: record the agent_id at DELIVERY instead of at admission
-    /// — the re-delivery below then reads `AlreadyAdmitted`, not `Started`.
-    #[test]
-    fn a_refused_launch_is_not_recorded_as_launched() {
+    /// Mutant killed: ignore `ack_spooled` in `deliver_launch` (the live frame
+    /// would then start).
+    #[tokio::test]
+    async fn a_spooled_ack_bars_the_live_frame_as_well_as_the_replay() {
+        let dir = tempfile::tempdir().unwrap();
         let device = uuid::Uuid::now_v7();
         let agent = uuid::Uuid::now_v7();
-        // Refused: the run task drops its registration without admitting.
+        let fresh = uuid::Uuid::now_v7();
+        let settled = settle_launch_consumed(
+            agent,
+            1,
+            no_delay,
+            || async { SpawnReportOutcome::Undelivered },
+            Some(&spool_in(dir.path())),
+        )
+        .await;
+        assert_eq!(settled, LaunchAckSettlement::Spooled);
+
+        let restarted = spool_in(dir.path());
+        let spooled = spooled_ack_agents_in(Some(&restarted));
+        assert!(spooled.contains(&agent));
+        assert!(!spooled.contains(&fresh));
+        assert!(spooled_ack_agents_in(None).is_empty());
+
+        let mut started: Started = Vec::new();
+        let live = deliver(
+            &mut started,
+            live_frame_payload(agent, device),
+            LaunchDelivery::LiveFrame,
+            spooled.contains(&agent),
+        );
+        let replay = deliver(
+            &mut started,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            spooled.contains(&agent),
+        );
+        assert_eq!(live, LaunchDeliveryOutcome::AckSpooled);
+        assert_eq!(replay, LaunchDeliveryOutcome::AckSpooled);
+        assert!(started.is_empty());
+        // An agent with no spooled ack is unaffected.
+        assert_eq!(
+            deliver(
+                &mut started,
+                live_frame_payload(fresh, device),
+                LaunchDelivery::LiveFrame,
+                spooled.contains(&fresh),
+            ),
+            LaunchDeliveryOutcome::Started
+        );
+    }
+
+    /// A delivery whose twin is registered but has not STARTED its agent reads
+    /// `InFlight` and owes no ack; only a running one reads `Running`, the one
+    /// outcome that re-sends `consumed`.
+    ///
+    /// Mutant killed: re-ack an admitted launch that has not started (match
+    /// `Running` on admission instead of on start).
+    #[test]
+    fn only_a_started_launch_is_re_acked() {
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let mut started: Started = Vec::new();
+        let first = deliver(
+            &mut started,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        assert_eq!(first, LaunchDeliveryOutcome::Started);
+        note_launch_admitted(agent);
+        assert_eq!(
+            deliver(
+                &mut started,
+                live_frame_payload(agent, device),
+                LaunchDelivery::LiveFrame,
+                false
+            ),
+            LaunchDeliveryOutcome::InFlight
+        );
+        note_launch_started(agent);
+        assert_eq!(
+            deliver(
+                &mut started,
+                live_frame_payload(agent, device),
+                LaunchDelivery::LiveFrame,
+                false
+            ),
+            LaunchDeliveryOutcome::Running
+        );
+        note_launch_run_ended(agent);
+    }
+
+    /// A refused launch released its registration without being admitted, and
+    /// a later delivery of it is judged afresh — the pre-replay behaviour.
+    #[test]
+    fn a_refused_launch_can_be_delivered_again() {
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
         let first = deliver_launch(
             replayed_payload(agent, device),
             LaunchDelivery::PendingReplay,
+            false,
             |_, reg| drop(reg),
         );
         assert_eq!(first, LaunchDeliveryOutcome::Started);
@@ -434,10 +577,77 @@ mod tests {
         let again = deliver_launch(
             live_frame_payload(agent, device),
             LaunchDelivery::LiveFrame,
+            false,
             |_, reg| kept = Some(reg),
         );
         assert_eq!(again, LaunchDeliveryOutcome::Started);
         assert!(kept.is_some());
+    }
+
+    /// Review findings A2/A5/A7: an admitted entry is removed in one place —
+    /// the run's end — whatever became of the ack, and whether or not the
+    /// launch ever started; and nothing after that recreates it.
+    ///
+    /// Mutants killed: keep the entry when the ack was not delivered (the
+    /// started-and-settled case stays), skip removal for a launch that never
+    /// started, or let a late update re-insert the entry.
+    #[test]
+    fn an_admitted_entry_is_removed_at_run_end_whatever_the_ack() {
+        // Started, ack settled (any outcome): removed at run end.
+        let started = uuid::Uuid::now_v7();
+        note_launch_admitted(started);
+        note_launch_started(started);
+        assert!(launch_ack_pending(started));
+        note_launch_ack_settled(started);
+        assert!(!launch_ack_pending(started));
+        assert!(launch_was_admitted(started));
+        note_launch_run_ended(started);
+        assert!(!launch_was_admitted(started));
+        // A late answer after the run's end does not reopen anything.
+        note_launch_started(started);
+        note_launch_ack_settled(started);
+        assert!(!launch_was_admitted(started));
+
+        // Never started (failed while materialising): removed at run end, and
+        // it never owed an ack.
+        let never = uuid::Uuid::now_v7();
+        note_launch_admitted(never);
+        assert!(!launch_ack_pending(never));
+        note_launch_run_ended(never);
+        assert!(!launch_was_admitted(never));
+    }
+
+    /// The run task's end waits for a started launch's ack to settle, so the
+    /// registration is never released while the ack is still in flight — and
+    /// the wait is bounded.
+    ///
+    /// Mutant killed: return without waiting (the first assert finds the ack
+    /// still pending).
+    #[tokio::test]
+    async fn the_run_end_waits_for_an_in_flight_ack_and_is_bounded() {
+        let agent = uuid::Uuid::now_v7();
+        note_launch_admitted(agent);
+        note_launch_started(agent);
+        let settler = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            note_launch_ack_settled(agent);
+        });
+        await_launch_ack_settled(agent, std::time::Duration::from_secs(10)).await;
+        assert!(
+            !launch_ack_pending(agent),
+            "returned only once the ack settled"
+        );
+        settler.await.unwrap();
+        note_launch_run_ended(agent);
+
+        let stuck = uuid::Uuid::now_v7();
+        note_launch_admitted(stuck);
+        note_launch_started(stuck);
+        let t0 = std::time::Instant::now();
+        await_launch_ack_settled(stuck, std::time::Duration::from_millis(300)).await;
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "bounded");
+        assert!(launch_ack_pending(stuck));
+        note_launch_run_ended(stuck);
     }
 
     /// The envelope parse is tolerant: unknown keys at every level are
@@ -507,25 +717,12 @@ mod tests {
         assert_eq!(ok.claim_token, format!("agent:{agent}"));
     }
 
-    fn spool_in(dir: &std::path::Path) -> crate::session::closeout_spool::CloseoutSpool {
-        let outbox = std::sync::Arc::new(
-            crate::session::local_store::OutboxWriter::open(dir.join("outbox.jsonl")).unwrap(),
-        );
-        crate::session::closeout_spool::CloseoutSpool::new(outbox, uuid::Uuid::new_v4())
-    }
-
-    fn no_delay(_: u32) -> std::time::Duration {
-        std::time::Duration::ZERO
-    }
-
-    /// Review finding A1: an admitted launch's `consumed` ack that coord never
-    /// receives is SPOOLED after its bounded attempts, survives a restart (a
-    /// fresh writer over the same outbox), and makes the replay treat the
-    /// agent as already launched — so a restarted runner does not launch it
-    /// again. A delivered ack spools nothing; a 4xx is coord's verdict and is
-    /// neither retried nor spooled.
+    /// A started launch's `consumed` ack that coord never receives is SPOOLED
+    /// after its bounded attempts and survives a restart; a delivered ack
+    /// spools nothing; a verdict is neither retried nor spooled; with no spool
+    /// it is reported lost, never as spooled.
     #[tokio::test]
-    async fn an_undelivered_consumed_ack_is_spooled_and_bars_a_relaunch_after_restart() {
+    async fn an_undelivered_consumed_ack_is_spooled_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let agent = uuid::Uuid::now_v7();
         let calls = std::cell::Cell::new(0u32);
@@ -544,12 +741,14 @@ mod tests {
             .await
         };
         assert_eq!(settled, LaunchAckSettlement::Spooled);
-        assert_eq!(calls.get(), 3, "every live attempt is spent before spooling");
+        assert_eq!(
+            calls.get(),
+            3,
+            "every live attempt is spent before spooling"
+        );
         let restarted = spool_in(dir.path());
-        assert!(ack_spooled(Some(&restarted), agent));
-        assert!(!ack_spooled(Some(&restarted), uuid::Uuid::now_v7()));
+        assert!(spooled_ack_agents_in(Some(&restarted)).contains(&agent));
 
-        // Delivered on the second attempt: nothing spooled.
         let delivered_agent = uuid::Uuid::now_v7();
         let n = std::cell::Cell::new(0u32);
         let delivered = settle_launch_consumed(
@@ -570,9 +769,8 @@ mod tests {
         .await;
         assert_eq!(delivered, LaunchAckSettlement::Delivered);
         assert_eq!(n.get(), 2);
-        assert!(!ack_spooled(Some(&restarted), delivered_agent));
+        assert!(!spooled_ack_agents_in(Some(&restarted)).contains(&delivered_agent));
 
-        // A 4xx: one attempt, not spooled.
         let rejected_agent = uuid::Uuid::now_v7();
         let r = std::cell::Cell::new(0u32);
         let rejected = settle_launch_consumed(
@@ -588,9 +786,8 @@ mod tests {
         .await;
         assert_eq!(rejected, LaunchAckSettlement::Rejected);
         assert_eq!(r.get(), 1);
-        assert!(!ack_spooled(Some(&restarted), rejected_agent));
+        assert!(!spooled_ack_agents_in(Some(&restarted)).contains(&rejected_agent));
 
-        // No spool installed: the ack is reported lost, never as spooled.
         let lost = settle_launch_consumed(
             uuid::Uuid::now_v7(),
             1,
@@ -602,40 +799,73 @@ mod tests {
         assert_eq!(lost, LaunchAckSettlement::Lost);
     }
 
-    /// The `consumed` ack is sent only once the launch has STARTED, and a
-    /// failure before that start reaches coord as `spawn-failed` with no
-    /// `consumed` ahead of it (coord ignores a `spawn-failed` that follows a
-    /// `consumed`).
-    ///
-    /// Pinned in the source because the start point is deep inside
-    /// `run_agent_subprocess` (worktree materialisation, then the `claude`
-    /// spawn), which no unit test can drive without a real git checkout:
-    /// - the admission (`start_launch_task`) withdraws spooled refusals before
-    ///   the run and sends NO ack of any kind;
-    /// - `run_agent_subprocess` acks through `ack_launch_started` exactly once,
-    ///   inside the `Ok((mut child, preconditions))` arm of the `claude` spawn
-    ///   — after every materialisation step, each of which fails the launch
-    ///   through `spawn-failed` before that arm is reached;
-    /// - nothing else in the runner posts `consumed` except
-    ///   `ack_launch_started` and the re-ack of a delivery already admitted.
-    ///
-    /// Mutants killed: ack at admission (a settle or `post_launch_consumed` in
-    /// `start_launch_task`); ack before the spawn (the call moved above the
-    /// spawn arm); drop the withdraw.
-    #[test]
-    fn consumed_is_acked_only_after_the_launch_starts() {
+    /// The production body of the first fn in `agent_runtime.rs` whose text
+    /// starts with `signature`, up to its column-0 closing brace.
+    fn prod_fn_body(signature: &str) -> &'static str {
         let source = include_str!("../agent_runtime.rs");
         let (prod, _) = source
             .split_once("#[cfg(test)]\nmod tests")
             .expect("the test module marker");
-        let fn_body = |signature: &str| -> &str {
-            let (_, rest) = prod
-                .split_once(signature)
-                .unwrap_or_else(|| panic!("{signature} exists"));
-            rest.split_once("\n}\n").expect("its body ends").0
-        };
+        let (_, rest) = prod
+            .split_once(signature)
+            .unwrap_or_else(|| panic!("{signature} exists"));
+        rest.split_once("\n}\n").expect("its body ends").0
+    }
 
-        let admission = fn_body("fn start_launch_task(");
+    /// Review finding A1: each refusal report is SETTLED (delivered or
+    /// spooled) before the launch's registration is released, so a second
+    /// delivery reads `InFlight` until the report is safe; and a finished run
+    /// waits for its ack before releasing it. Pinned in the source because the
+    /// refusal arms sit behind the live agent registry and machine-load reads.
+    ///
+    /// Mutant killed: drop the registration before the settle (the original
+    /// order) in either refusal arm, or release before the ack wait.
+    #[test]
+    fn refusal_reports_and_the_ack_settle_before_the_registration_is_released() {
+        let task = prod_fn_body("fn start_launch_task(");
+        for report in [
+            "report_spawn_failed(agent_id, &reason, None, 0, None).await;",
+            "report_launch_deferral(agent_id, &reason).await;",
+        ] {
+            let at = task
+                .find(report)
+                .unwrap_or_else(|| panic!("{report} is in the launch task"));
+            let after = task[at + report.len()..].trim_start();
+            assert!(
+                after.starts_with("drop(stop_registration);"),
+                "the registration is released right after {report}"
+            );
+            // Nothing between the refusal arm's start and its report releases it.
+            let arm_start = task[..at].rfind("{\n").expect("the arm opens");
+            assert!(
+                !task[arm_start..at].contains("drop(stop_registration)"),
+                "the registration is released before {report} settles"
+            );
+        }
+        let wait = task
+            .find("await_launch_ack_settled(agent_id, LAUNCH_ACK_SETTLE_WAIT).await;")
+            .expect("the run end waits for the ack");
+        let ended = task
+            .find("note_launch_run_ended(agent_id);")
+            .expect("the run end removes the entry");
+        let released = task
+            .rfind("drop(stop_registration);")
+            .expect("released last");
+        assert!(wait < ended && ended < released);
+    }
+
+    /// The `consumed` ack is sent only once the launch has STARTED; a failure
+    /// before that start reaches coord as `spawn-failed` with no `consumed`
+    /// ahead of it (coord ignores a `spawn-failed` that follows a `consumed`).
+    /// Pinned in the source because the start point is deep inside
+    /// `run_agent_subprocess`, which no unit test can drive without a real git
+    /// checkout.
+    ///
+    /// Mutants killed: ack at admission (a settle or a `consumed` POST in
+    /// `start_launch_task`); ack before the spawn; drop the withdraw.
+    #[test]
+    fn consumed_is_acked_only_after_the_launch_starts() {
+        let admission = prod_fn_body("fn start_launch_task(");
         let run = admission
             .find("run_agent_subprocess(")
             .expect("the task runs the launch");
@@ -654,7 +884,7 @@ mod tests {
             );
         }
 
-        let subprocess = fn_body("async fn run_agent_subprocess(");
+        let subprocess = prod_fn_body("async fn run_agent_subprocess(");
         assert_eq!(
             subprocess.matches("ack_launch_started(").count(),
             1,
@@ -672,82 +902,22 @@ mod tests {
             "only the first successful spawn acks"
         );
 
+        let source = include_str!("../agent_runtime.rs");
+        let prod = source
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("the test module marker")
+            .0;
         let calls = |name: &str| {
             prod.matches(&format!("{name}(")).count() - prod.matches(&format!("fn {name}(")).count()
         };
         assert_eq!(calls("ack_launch_started"), 1);
         assert_eq!(
-            calls("post_launch_consumed")
-                + include_str!("pending_launches.rs")
-                    .split_once("#[cfg(test)]\nmod tests")
-                    .expect("this module's test marker")
-                    .0
-                    .matches("post_launch_consumed(")
-                    .count()
-                - 1,
+            calls("post_launch_consumed"),
             2,
-            "consumed is posted only by ack_launch_started's settle and the re-ack of an admitted delivery"
+            "consumed is posted only by ack_launch_started's settle and the re-ack of a running launch"
         );
-        let started_ack = fn_body("async fn ack_launch_started(");
+        let started_ack = prod_fn_body("async fn ack_launch_started(");
         assert!(started_ack.contains("settle_launch_consumed("));
-        assert!(started_ack.contains(".await;"));
-    }
-
-    /// Review finding A4: the admitted set is bounded. An entry leaves only
-    /// once coord CONFIRMED its `consumed` ack and the run ENDED, in either
-    /// order; with either half missing it stays and still bars a relaunch.
-    ///
-    /// Mutants killed: evict on either half alone (the first `true` below
-    /// fails), or never evict (the final `false` fails).
-    #[test]
-    fn an_admitted_entry_is_evicted_only_once_confirmed_and_ended() {
-        for confirm_first in [true, false] {
-            let agent = uuid::Uuid::now_v7();
-            note_launch_admitted(agent);
-            if confirm_first {
-                note_launch_consumed_confirmed(agent);
-            } else {
-                note_launch_run_ended(agent);
-            }
-            assert!(launch_was_admitted(agent), "confirm_first={confirm_first}");
-            if confirm_first {
-                note_launch_run_ended(agent);
-            } else {
-                note_launch_consumed_confirmed(agent);
-            }
-            assert!(!launch_was_admitted(agent), "confirm_first={confirm_first}");
-        }
-        // An unconfirmed ack keeps the entry after the run ends.
-        let unconfirmed = uuid::Uuid::now_v7();
-        note_launch_admitted(unconfirmed);
-        note_launch_run_ended(unconfirmed);
-        assert!(launch_was_admitted(unconfirmed));
-        // Updates for an id never admitted record nothing.
-        let stranger = uuid::Uuid::now_v7();
-        note_launch_consumed_confirmed(stranger);
-        note_launch_run_ended(stranger);
-        assert!(!launch_was_admitted(stranger));
-    }
-
-    /// A re-delivery of an admitted launch re-sends `consumed` only once that
-    /// launch has STARTED. Admitted but not started — still materialising its
-    /// worktrees, or failed there and reported `spawn-failed` — owes no ack:
-    /// sending one would make coord ignore the `spawn-failed`.
-    ///
-    /// Mutant killed: ack at admission — re-ack every `AlreadyAdmitted`
-    /// delivery (the first `false` below becomes `true`).
-    #[test]
-    fn an_admitted_launch_that_has_not_started_is_never_acked() {
-        let agent = uuid::Uuid::now_v7();
-        note_launch_admitted(agent);
-        assert!(!reack_owed(LaunchDeliveryOutcome::AlreadyAdmitted, agent));
-        note_launch_started(agent);
-        assert!(reack_owed(LaunchDeliveryOutcome::AlreadyAdmitted, agent));
-        assert!(!reack_owed(LaunchDeliveryOutcome::InFlight, agent));
-        assert!(!reack_owed(LaunchDeliveryOutcome::Started, agent));
-        assert!(!reack_owed(
-            LaunchDeliveryOutcome::AlreadyAdmitted,
-            uuid::Uuid::now_v7()
-        ));
+        assert!(started_ack.contains("note_launch_ack_settled(agent_id);"));
     }
 }
