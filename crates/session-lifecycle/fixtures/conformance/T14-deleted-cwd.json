@@ -1,0 +1,62 @@
+{
+ "id": "T14",
+ "cell": "deleted-cwd",
+ "title": "a deleted-cwd finished session (CL-15): Observe + Report; Absent is not Clean (P-3)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T14 | the 7 deleted-cwd finished sessions (CL-15) | Observe + Report: `Absent` is not `Clean` under the served text (POLICY_GAP P-3) | read Absent as Clean |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D19",
+    "action": "observe"
+   }
+  },
+  {
+   "now": 31,
+   "expect": {
+    "rule": "D19",
+    "action": "report",
+    "detection": "FinishedUnverifiedUnknown"
+   },
+   "state": {
+    "ledger": {
+     "unknown_since": {
+      "finished_unverified": 0
+     }
+    }
+   }
+  }
+ ],
+ "readers": {
+  "custody": {
+   "trees": [
+    {
+     "path": "agent-worktrees/gone/qontinui-coord",
+     "member": "attributed",
+     "exists": false,
+     "slot": "missing",
+     "unpushed": 0,
+     "upstream": "none",
+     "patch": "not_all"
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ReadAbsentAsClean"
+   ],
+   "why": "Absent read as Clean: the session closes with its tree gone"
+  }
+ ]
+}

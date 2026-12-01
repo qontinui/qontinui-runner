@@ -13,7 +13,8 @@ pub mod transcript;
 
 pub use custody::{
     attribute_dirty_path, custody_axis, custody_of_tree, Attribution, CoordTreeRef, DirtyPath,
-    PatchLanded, PeerSlot, Probe, ResidueVerdict, SlotRead, StatusProbe, TreeProbe, UpstreamProbe,
+    PatchLanded, PeerSlot, Probe, ResidueVerdict, SlotRead, StatusProbe, TreeMember, TreeProbe,
+    UpstreamProbe,
 };
 pub use registry::{
     activity_from, input_from, ComposerWitness, FunnelDraft, RegStatus, RegistryRecord,
@@ -24,7 +25,7 @@ pub use restore::{
     ManifestRow, RestoreClass, SessionClosedRecord, StopVerdict,
 };
 pub use transcript::{
-    declared_work, declaring_uses, finish_stamp, parked_from, revived, selfconts_from, Arrivals,
-    CoordWork, DeclareTool, DeclaringUse, FinishEvidence, InstanceBounds, RecordKind, Scope,
-    ToolUse, TranscriptRecord, TurnOrigin,
+    declared_work, declaring_uses, finish_stamp, merge_copies, parked_from, revived,
+    selfconts_from, Arrivals, CoordWork, DeclareTool, DeclaringUse, FinishEvidence, InstanceBounds,
+    RecordKind, Scope, ToolUse, TranscriptRecord, TurnOrigin,
 };
