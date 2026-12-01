@@ -266,9 +266,20 @@ mod tests {
         // runner error is `Canonicalize` carrying the source's rendered
         // message, displayed once (not "canonicalize failed: canonicalize
         // failed: ...").
-        let mapped: HashError = CanonicalHashError::Canonicalize("boom".to_string()).into();
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        // Built without naming a variant: they differ between qontinui-types
+        // revisions and this file must compile against both.
+        let source = ct::canonical_hash(&Unserializable).unwrap_err();
+        let rendered = source.to_string();
+        let mapped: HashError = source.into();
         let HashError::Canonicalize(msg) = &mapped;
-        assert_eq!(msg, "canonicalize failed: boom");
-        assert_eq!(mapped.to_string(), "canonicalize failed: boom");
+        assert_eq!(*msg, rendered);
+        assert!(rendered.contains("boom"));
+        assert_eq!(mapped.to_string(), format!("canonicalize failed: {rendered}"));
     }
 }
