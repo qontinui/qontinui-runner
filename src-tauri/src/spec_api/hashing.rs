@@ -280,6 +280,9 @@ mod tests {
         let HashError::Canonicalize(msg) = &mapped;
         assert_eq!(*msg, rendered);
         assert!(rendered.contains("boom"));
-        assert_eq!(mapped.to_string(), format!("canonicalize failed: {rendered}"));
+        assert_eq!(
+            mapped.to_string(),
+            format!("canonicalize failed: {rendered}")
+        );
     }
 }
