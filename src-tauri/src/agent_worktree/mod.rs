@@ -1383,8 +1383,19 @@ pub struct StackedParentUnavailable {
 /// not the row's `parent_sha`, is refused rather than fetched and guessed at.
 pub(crate) fn stacked_parent_refspec(
     stacked: &CoordStackedOn,
+    row_repo: &str,
     parent_sha: &str,
 ) -> Result<String, String> {
+    // Coord stacks only on a peer in the same repo; compare bare names (the
+    // row may be `name`, `stacked_on.repo` is `owner/name`), so a cross-repo
+    // row is refused before fetching an unrelated PR number from this origin.
+    let bare = |r: &str| r.rsplit('/').next().unwrap_or(r).to_ascii_lowercase();
+    if bare(&stacked.repo) != bare(row_repo) {
+        return Err(format!(
+            "stacked_on names repo {} but the row is for {row_repo}",
+            stacked.repo
+        ));
+    }
     if stacked.pr_number <= 0 {
         return Err(format!(
             "stacked_on names PR #{} — not a pull request number",
@@ -1420,7 +1431,7 @@ fn ensure_stacked_parent(
             detail,
         })
     };
-    let refspec = stacked_parent_refspec(stacked, &w.parent_sha).map_err(unavailable)?;
+    let refspec = stacked_parent_refspec(stacked, &w.repo, &w.parent_sha).map_err(unavailable)?;
     let fetch_err = match run_git_command(canonical, &["fetch", "origin", &refspec]) {
         Ok(_) => None,
         Err(e) => {
@@ -1500,8 +1511,10 @@ pub enum AllocateError {
     /// `2026-09-23-conductor-e2e-phase1-defects` Phase 1).
     Wait(WaitOutcome),
     /// Coord stacked a row on a peer PR head (`stacked_on`) and that commit
-    /// could not be brought into the local repo. Typed so no caller mistakes it
-    /// for a transport failure and retries it as a main-based allocation.
+    /// could not be brought into the local repo. A distinct variant so the
+    /// failure names its cause (repo, PR, sha) in logs and refusal text; callers
+    /// today treat it like any other allocate error, and a retry goes back
+    /// through coord, so it is never a runner-side fall-back to main.
     StackedParentUnavailable(StackedParentUnavailable),
     /// Anything else — config errors, transport failures, coord 5xx,
     /// `git worktree add` failures, etc.
@@ -3087,9 +3100,6 @@ fn checkout_shared_branches(
                 canonical.display()
             )));
         };
-        // `created` comes from the switch itself (it ran `checkout -b`), never
-        // from a separate probe: a failed probe must not read as "absent" and
-        // license force-deleting a branch that already existed.
         // A stacked base must be present before the switch; a missing one fails
         // the allocation typed (after undoing earlier switches), never cuts the
         // branch from whatever the checkout happens to hold.
@@ -3097,6 +3107,9 @@ fn checkout_shared_branches(
             rollback(&switched);
             return Err(e);
         }
+        // `created` comes from the switch itself (it ran `checkout -b`), never
+        // from a separate probe: a failed probe must not read as "absent" and
+        // license force-deleting a branch that already existed.
         let created = match checkout_shared_branch(canonical, &w.branch, &w.parent_sha) {
             Ok(created) => created,
             Err(e) => {
@@ -4299,28 +4312,35 @@ mod tests {
     #[test]
     fn a_stacked_refspec_is_the_pr_head_and_inconsistent_rows_are_refused() {
         let ok = CoordStackedOn {
-            repo: "r".into(),
+            repo: "owner/r".into(),
             pr_number: 7,
             head_sha: "ABC".into(),
             reason: String::new(),
         };
         assert_eq!(
-            stacked_parent_refspec(&ok, "abc").as_deref(),
+            stacked_parent_refspec(&ok, "r", "abc").as_deref(),
             Ok("refs/pull/7/head")
         );
         let mismatched = CoordStackedOn {
             head_sha: "other".into(),
             ..ok.clone()
         };
-        assert!(stacked_parent_refspec(&mismatched, "abc")
+        assert!(stacked_parent_refspec(&mismatched, "r", "abc")
             .unwrap_err()
             .contains("disagrees"));
+        let other_repo = CoordStackedOn {
+            repo: "owner/elsewhere".into(),
+            ..ok.clone()
+        };
+        assert!(stacked_parent_refspec(&other_repo, "r", "abc")
+            .unwrap_err()
+            .contains("row is for r"));
         for n in [0, -3] {
             let bad = CoordStackedOn {
                 pr_number: n,
                 ..ok.clone()
             };
-            assert!(stacked_parent_refspec(&bad, "abc").is_err(), "pr {n}");
+            assert!(stacked_parent_refspec(&bad, "r", "abc").is_err(), "pr {n}");
         }
     }
 
