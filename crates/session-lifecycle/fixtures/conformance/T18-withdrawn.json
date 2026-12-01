@@ -1,0 +1,55 @@
+{
+ "id": "T18",
+ "cell": "withdrawn",
+ "title": "`continue` in the composer after the countdown's instance was replaced: a Draft (E-LM1 §3.5)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T18 | a countdown-armed session whose composer reads `continue` | Observe; text attributed to the countdown; never closable while P = Limit | read composer text as Clear without the countdown evidence |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D6",
+    "action": "observe",
+    "observe": "Draft"
+   }
+  }
+ ],
+ "dials": {
+  "budgets": []
+ },
+ "events": [
+  {
+   "ev": "stop_failure",
+   "at": -2,
+   "parked": {
+    "p": "limit",
+    "limit_type": "five_hour",
+    "resets_at": 30,
+    "account": "a",
+    "armed": false
+   }
+  }
+ ],
+ "readers": {
+  "composer": {
+   "witness": "text",
+   "bytes": 8
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "TextClearWithoutCountdown"
+   ],
+   "why": "the text read Clear with no countdown evidence: the lifecycle acts over a draft"
+  }
+ ]
+}

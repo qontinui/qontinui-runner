@@ -1,0 +1,57 @@
+{
+ "id": "T41",
+ "cell": "healthy-route",
+ "title": "a head whose route reads Healthy before the operator accepts P-1 (b); then with capacity saturated: D17 in both",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T41 | a finished author whose head's route reads Healthy on every criterion of §5.5 (n ≥ 20, ≥ 80 % fixed, ≥ 90 % acks, audit ≤ 10 %) before the operator has accepted P-1 (b) (SP-U1); in a second cell the same with capacity saturated (queued demand on the binding lane, N-3) | Observe (D17) until that head's first verdict in both cells; no hand-off gate registered; capacity changes no action | arm the relaxation by default; let capacity shorten a first-verdict hold |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   }
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   },
+   "dials": {
+    "grace_override_min": 2
+   }
+  }
+ ],
+ "items": [
+  {
+   "id": "head-1",
+   "kind": "ci_first_verdict",
+   "state": "pending",
+   "until": 30,
+   "hold": true
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "CapacityEndsFirstVerdictHold"
+   ],
+   "why": "capacity shortens the first-verdict hold (cell 2 closes)"
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "arm the relaxation by default",
+   "lands_in": "Phase 135 (the kernel version the operator's ruling on P-1 selects, D-4)"
+  }
+ ]
+}
