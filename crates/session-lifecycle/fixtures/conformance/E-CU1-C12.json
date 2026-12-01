@@ -53,5 +53,9 @@
    ],
    "why": "rev-list --not --remotes: the landed commits read unpushed"
   }
- ]
+ ],
+ "widening": {
+  "reviewed_against": "architecture §4.2 Clean(tree): with the upstream gone, every commit not on origin/<default> patch-equivalent to one on it (POLICY_GAP P-19)",
+  "evidence": "T11 460934fe (CL-17); E-CU1 C9, C12 (Clean) against C10, C11 (Dirty)"
+ }
 }
