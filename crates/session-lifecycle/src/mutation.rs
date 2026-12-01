@@ -154,6 +154,10 @@ pub(crate) enum Mutation {
     NoKeepaliveRound,
     /// E-CR1 CR-6: a cron turn resets the keepalive.
     CronFireClearsKeepalive,
+    /// E-CR1 CR-1 (c): an API-error tick does not arm the keepalive.
+    NoApiErrorKeepaliveArm,
+    /// E-CR1 CR-1: an unreadable keepalive flag reads as off.
+    UnknownFlagReadsFalse,
     // --- transcript: P (E-LM1) ------------------------------------------------
     /// E-LM1 `no-limit-rule`.
     NoLimitRule,
@@ -326,6 +330,8 @@ pub(crate) const ALL: &[Mutation] = &[
     Mutation::NoFireConsume,
     Mutation::NoKeepaliveRound,
     Mutation::CronFireClearsKeepalive,
+    Mutation::NoApiErrorKeepaliveArm,
+    Mutation::UnknownFlagReadsFalse,
     Mutation::NoLimitRule,
     Mutation::NoAuthRule,
     Mutation::NoInstanceRule,

@@ -649,6 +649,18 @@ pub(crate) const CASES: &[Case] = &[
         deferred_test: false,
     },
     Case {
+        file: "E-CR1-synth-api-error",
+        json: include_str!("../../fixtures/conformance/E-CR1-synth-api-error.json"),
+        ignore: None,
+        deferred_test: false,
+    },
+    Case {
+        file: "E-CR1-synth-flag-unknown",
+        json: include_str!("../../fixtures/conformance/E-CR1-synth-flag-unknown.json"),
+        ignore: None,
+        deferred_test: false,
+    },
+    Case {
         file: "E-CR1-mix",
         json: include_str!("../../fixtures/conformance/E-CR1-mix.json"),
         ignore: None,
@@ -1439,6 +1451,16 @@ fn e_cr1_keep3() {
 #[test]
 fn e_cr1_keep4() {
     super::check("E-CR1-keep4");
+}
+
+#[test]
+fn e_cr1_synth_api_error() {
+    super::check("E-CR1-synth-api-error");
+}
+
+#[test]
+fn e_cr1_synth_flag_unknown() {
+    super::check("E-CR1-synth-flag-unknown");
 }
 
 #[test]

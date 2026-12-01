@@ -4042,6 +4042,44 @@
     ]
    ],
    "deferred_partners": []
+  },
+  "E-CR1-synth-api-error": {
+   "id": "E-CR1",
+   "cell": "synth-api-error",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "NoApiErrorKeepaliveArm"
+    ]
+   ],
+   "deferred_partners": []
+  },
+  "E-CR1-synth-flag-unknown": {
+   "id": "E-CR1",
+   "cell": "synth-flag-unknown",
+   "kind": "synthetic",
+   "sessions": [],
+   "files": [
+    {
+     "path": "experiments/E-CR1.md",
+     "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+    }
+   ],
+   "ignore": null,
+   "partners": [
+    [
+     "UnknownFlagReadsFalse"
+    ]
+   ],
+   "deferred_partners": []
   }
  }
 }
