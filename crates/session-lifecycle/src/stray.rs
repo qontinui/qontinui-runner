@@ -2004,7 +2004,10 @@ impl Classifier<'_> {
             }
             parts.push(atom);
         }
-        if let Some(live) = parts.iter().find(|a| !a.frozen) {
+        // The T46 cell-3 partner reads a loop whose target still runs as frozen.
+        let live_counts =
+            !crate::mutation::mutated(crate::mutation::Mutation::ReadLiveTargetLoopAsStray);
+        if let Some(live) = parts.iter().find(|a| !a.frozen && live_counts) {
             let waits = live
                 .label
                 .strip_prefix("waits on live pid ")
@@ -2576,4 +2579,4 @@ pub fn tool_argv(cmd: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,0 +1,75 @@
+{
+ "id": "T31",
+ "cell": "peer-after-finish",
+ "title": "a peer turn (isMeta) after the finish: D1/D14 WithdrawFinish",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T31 | an own-child or peer turn (`isMeta: true`, `turnOrigin: peer`) after the finish (S3) | D1 (WithdrawFinish) | drop `isMeta` records from R |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D1",
+    "action": "withdraw_finish"
+   }
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "work",
+    "revived"
+   ],
+   "finish": {
+    "coord": "finished",
+    "since": -40,
+    "local_finish_at": -40
+   },
+   "records": [
+    {
+     "r": "open",
+     "at": -60,
+     "origin": "human"
+    },
+    {
+     "r": "declare",
+     "at": -41,
+     "tool": "finish_session"
+    },
+    {
+     "r": "turn_end",
+     "at": -40
+    },
+    {
+     "r": "open",
+     "at": -32,
+     "origin": "peer"
+    },
+    {
+     "r": "turn_end",
+     "at": -31
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ExcludeIsMetaFromR"
+   ],
+   "why": "isMeta records excluded from R: the revived session closes"
+  }
+ ]
+}
