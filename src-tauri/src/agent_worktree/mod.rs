@@ -1389,7 +1389,10 @@ pub(crate) fn stacked_parent_refspec(
     // Coord stacks only on a peer in the same repo; compare bare names (the
     // row may be `name`, `stacked_on.repo` is `owner/name`), so a cross-repo
     // row is refused before fetching an unrelated PR number from this origin.
-    let bare = |r: &str| r.rsplit('/').next().unwrap_or(r).to_ascii_lowercase();
+    let bare = |r: &str| {
+        let t = r.trim_end_matches('/');
+        t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase()
+    };
     if bare(&stacked.repo) != bare(row_repo) {
         return Err(format!(
             "stacked_on names repo {} but the row is for {row_repo}",
