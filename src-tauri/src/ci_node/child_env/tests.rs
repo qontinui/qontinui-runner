@@ -860,7 +860,7 @@ fn probe_allowance() -> Vec<&'static str> {
     if cfg!(target_os = "windows") {
         vec![
             // cmd.exe, which runs the `.cmd` shim, may define PROMPT.
-            // UNMEASURED here — the windows `test` leg is the measurement.
+            // UNMEASURED here — the `test-windows` job is the measurement.
             "PROMPT",
             // A venv's Scripts\python.exe is a launcher that hands the venv to
             // the base interpreter through this variable. UNMEASURED here.
