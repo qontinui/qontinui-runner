@@ -2351,6 +2351,14 @@ fn refuse_vacuous(f: &Fixture) {
         assert!(fl.count > 0, "{}-{}: a fleet of 0 sessions", f.id, f.cell);
     }
     if let Some(l) = &f.ladder {
+        // A ladder decides no steps, so steps or holds_under on it would be
+        // checked against zero decisions.
+        assert!(
+            f.steps.is_empty() && f.holds_under.is_empty(),
+            "{}-{}: a ladder fixture carries steps or holds_under it never runs",
+            f.id,
+            f.cell
+        );
         ladder::refuse_vacuous(&format!("{}-{}", f.id, f.cell), l);
     }
     if let Some(w) = &f.widening {
@@ -2530,6 +2538,8 @@ fn every_mutation_is_exercised_by_some_partner() {
             used.extend(mutations(h));
         }
     }
+    // The property suite's partners (Phase 39) exercise sites no fixture names.
+    used.extend(crate::properties::PARTNERS.iter().copied());
     let unused: Vec<&Mutation> = mutation::ALL.iter().filter(|m| !used.contains(m)).collect();
     assert!(
         unused.is_empty(),

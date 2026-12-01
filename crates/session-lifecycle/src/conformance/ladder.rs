@@ -46,6 +46,10 @@ pub(super) struct LadderSpec {
     /// How many of `kernel_closes` rest on a CL-14 R reading that excluded
     /// `isMeta` records (the transcript is gone): the ceiling's residue.
     pub carried_r_reads: usize,
+    /// The ids §2.1's R reads revived (True), in fixture order: R's reading of
+    /// the 38 pinned on its own, since every one of them is also held by G7 or
+    /// G3 and so moves no rung.
+    pub r_holds: Vec<String>,
     pub sessions: Vec<LadderSession>,
 }
 
@@ -186,6 +190,7 @@ pub(super) struct Rungs {
     pub counts: LadderExpect,
     pub kernel_ids: Vec<String>,
     pub carried: usize,
+    pub r_ids: Vec<String>,
 }
 
 pub(super) fn rungs(spec: &LadderSpec) -> Rungs {
@@ -195,6 +200,11 @@ pub(super) fn rungs(spec: &LadderSpec) -> Rungs {
     let kernel_ids: Vec<String> = ss
         .iter()
         .filter(|s| kernel_closes(s, true))
+        .map(|s| s.id.clone())
+        .collect();
+    let r_ids: Vec<String> = ss
+        .iter()
+        .filter(|s| revived(&records(s), true, Some(STAMP)).is_true())
         .map(|s| s.id.clone())
         .collect();
     let carried = ss
@@ -226,6 +236,7 @@ pub(super) fn rungs(spec: &LadderSpec) -> Rungs {
         },
         kernel_ids,
         carried,
+        r_ids,
     }
 }
 
@@ -245,6 +256,12 @@ pub(super) fn run_ladder(spec: &LadderSpec) -> Vec<String> {
             r.kernel_ids, spec.kernel_closes
         ));
     }
+    if r.r_ids != spec.r_holds {
+        out.push(format!(
+            "ladder: R reads revived {:?}, expected {:?}",
+            r.r_ids, spec.r_holds
+        ));
+    }
     if r.carried != spec.carried_r_reads {
         out.push(format!(
             "ladder: {} kernel closes rest on a carried isMeta-excluded R reading, expected {}",
@@ -257,6 +274,10 @@ pub(super) fn run_ladder(spec: &LadderSpec) -> Vec<String> {
 /// A ladder that could pass without checking anything.
 pub(super) fn refuse_vacuous(id: &str, spec: &LadderSpec) {
     assert!(!spec.sessions.is_empty(), "{id}: a ladder of no session");
+    assert!(
+        !spec.r_holds.is_empty(),
+        "{id}: a ladder whose R holds nothing checks nothing of R"
+    );
     assert!(
         spec.expect.kernel <= spec.expect.kernel_conditions
             && spec.expect.kernel_conditions <= spec.sessions.len(),
@@ -304,6 +325,7 @@ fn print_cl14_ladder() {
     println!("{:?}", r.counts);
     println!("kernel_closes {:?}", r.kernel_ids);
     println!("carried {}", r.carried);
+    println!("r_holds {:?}", r.r_ids);
     for m in crate::mutation::ALL {
         let c = crate::mutation::with(&[*m], || rungs(&spec).counts);
         if c != r.counts {

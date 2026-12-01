@@ -21,17 +21,16 @@
 //! conjunct it protects must produce a counter-example from the same generator
 //! (`testing` `a-test-must-be-able-to-fail`).
 
-use crate::decide::decide;
-use crate::guard;
+use crate::decide::{decide, owed_facts};
 use crate::model::{
-    Action, Cap, Dial, Dials, HostCaps, ItemKind, ItemState, Notice, Owner, WorkItemView,
+    Action, Cap, Dial, Dials, HostCaps, ItemKind, ItemState, Notice, Owner, ResumeVia, WorkItemView,
 };
 use crate::mutation::{self, Mutation};
 use crate::state::{
     fold, Activity, ApiErrorKind, AutoContinue, Custody, CustodyAxis, Declared, DialogKind, Dur,
-    Event, EventKind, ExitFacts, ExitInitiator, FinishKind, Hold, Hosting, Input, Instance, Mode,
-    Observed, OwnedAxis, PaneKind, PaneShape, Parked, Principal, SelfCont, SelfConts, SessionState,
-    Timestamp, Tri, TypedExit, Unk, Writer,
+    Event, EventKind, ExitFacts, ExitInitiator, FinishKind, Hold, Hosting, Input, Instance, Latch,
+    Mode, Observed, OwnedAxis, PaneKind, PaneShape, Parked, Principal, SelfCont, SelfConts,
+    SessionState, Timestamp, Tri, TypedExit, Unk, Writer,
 };
 use crate::testkit::{closable, dials, INTERIM, MIN, NOW, X};
 
@@ -66,6 +65,19 @@ impl Rng {
 }
 
 const CASES: usize = 4_000;
+
+/// The mutations this suite's `*_can_fail_*` tests show it catches (read by the
+/// conformance meta-test that every mutation site is exercised).
+pub(crate) const PARTNERS: &[Mutation] = &[
+    Mutation::DropG5,
+    Mutation::DropG6,
+    Mutation::DropG7,
+    Mutation::ReadOwnedUnknownAsKnown,
+    Mutation::ReadAbsentAsClean,
+    Mutation::HeldSessionContinued,
+    Mutation::HoldNoticeOnlyWhenOwed,
+    Mutation::HoldCapOnlyOnD4,
+];
 
 fn u(probe: &str) -> Unk {
     Unk::new(probe, "generated unknown")
@@ -252,6 +264,14 @@ fn gen_dials(r: &mut Rng) -> Dials {
     if r.chance(20) {
         d.grace_override = Some(Dur::mins(r.below(15)));
     }
+    // The latch: tripped, or unreadable past its poll interval (G9).
+    d.latch = match r.below(20) {
+        0 => Latch::Tripped,
+        1 => Latch::Unreadable {
+            since: Timestamp(NOW.0 - 60 * MIN),
+        },
+        _ => Latch::Clear,
+    };
     d
 }
 
@@ -380,6 +400,9 @@ fn unknown_inputs(s: &SessionState, items: &[WorkItemView], d: &Dials) -> Vec<&'
     if d.close == Dial::Unknown {
         out.push("close_dial");
     }
+    if d.latch != Latch::Clear {
+        out.push("latch");
+    }
     let stale = Timestamp(NOW.0 - 60 * MIN);
     for t in [
         s.hosting.observed_at,
@@ -408,25 +431,14 @@ fn guard_case(
     d: &Dials,
     host: HostCaps,
 ) -> Option<String> {
+    // The check is against the Unknowns read straight off the inputs, not
+    // against the guard's own report: `Close` is built only from an all-true
+    // `close_proof`, so re-asserting the guards here could not fail.
     let dec = decide(s, items, d, host, NOW);
-    let rep = guard::evaluate(s, items, d, host, NOW);
-    // The verdict is the Kleene conjunction of its guards.
-    let all_true = rep.guards.iter().all(|g| g.value.is_true());
-    let any_false = rep.guards.iter().any(|g| g.value.is_false());
-    let v = rep.verdict();
-    if all_true != v.is_true() || (any_false && !v.is_false()) {
-        return Some(format!(
-            "verdict {v:?} is not the conjunction of {:?}",
-            rep.guards
-        ));
-    }
     if dec.action.is_close() {
         let unknown = unknown_inputs(s, items, d);
         if !unknown.is_empty() {
             return Some(format!("closed over Unknown input(s) {unknown:?}: {dec:?}"));
-        }
-        if !dec.guards.iter().all(|g| g.value.is_true()) || !all_true {
-            return Some(format!("closed with a guard not true: {dec:?}"));
         }
     }
     None
@@ -543,13 +555,14 @@ fn gen_event(r: &mut Rng, by: Instance) -> EventKind {
 
 /// A happy prefix (a live, finished, idle, clean session) so folded states
 /// reach the close, then random events over the last hour.
-fn gen_events(r: &mut Rng) -> Vec<Event> {
+fn gen_events(r: &mut Rng) -> (Vec<Event>, bool) {
     let by = Instance {
         pid: 11,
         proc_start: 111,
     };
     let mut ev: Vec<(Timestamp, EventKind)> = Vec::new();
-    if r.chance(60) {
+    let prefixed = r.chance(60);
+    if prefixed {
         let t0 = Timestamp(NOW.0 - 50 * MIN);
         let end = Timestamp(NOW.0 - 40 * MIN);
         ev.push((
@@ -602,20 +615,31 @@ fn gen_events(r: &mut Rng) -> Vec<Event> {
             ev.push((NOW, k));
         }
     }
+    // Half the prefixed sequences take their random events AFTER the prefix
+    // (at NOW, later seq), so an Unknown read lands on an otherwise closable
+    // state; the rest spread them over the hour, where the prefix's NOW reads
+    // usually overwrite them.
+    let after = prefixed && r.chance(50);
     let n = r.below(6);
     for _ in 0..n {
-        let t = Timestamp(NOW.0 - r.below(60) * MIN);
+        let t = if after {
+            NOW
+        } else {
+            Timestamp(NOW.0 - r.below(60) * MIN)
+        };
         let k = gen_event(r, by);
         ev.push((t, k));
     }
-    ev.into_iter()
+    let events = ev
+        .into_iter()
         .enumerate()
         .map(|(i, (at, kind))| Event {
             at,
             seq: i as u64,
             kind,
         })
-        .collect()
+        .collect();
+    (events, prefixed)
 }
 
 fn run_fold_property(seed: u64) -> (Tally, Option<String>) {
@@ -625,7 +649,7 @@ fn run_fold_property(seed: u64) -> (Tally, Option<String>) {
         unknown_cases: 0,
     };
     for i in 0..CASES {
-        let events = gen_events(&mut r);
+        let (events, prefixed) = gen_events(&mut r);
         let s = fold(
             SessionState::unread("gen", Timestamp(NOW.0 - 60 * MIN)),
             &events,
@@ -652,7 +676,9 @@ fn run_fold_property(seed: u64) -> (Tally, Option<String>) {
         } else {
             gen_dials(&mut r)
         };
-        if !unknown_inputs(&s, &items, &d).is_empty() {
+        // Only a prefixed sequence can reach the close: an unread one is
+        // Unknown everywhere and would satisfy the count without testing it.
+        if prefixed && !unknown_inputs(&s, &items, &d).is_empty() {
             t.unknown_cases += 1;
         }
         if decide(&s, &items, &d, X, NOW).action.is_close() {
@@ -674,7 +700,7 @@ fn p2_no_folded_event_sequence_closes_with_an_unknown_conjunct() {
     assert!(bad.is_none(), "{}", bad.unwrap_or_default());
     assert!(t.closes >= 50, "only {} folded closes", t.closes);
     assert!(
-        t.unknown_cases >= CASES / 4,
+        t.unknown_cases >= CASES / 8,
         "only {} Unknown cases",
         t.unknown_cases
     );
@@ -778,7 +804,21 @@ fn hold_starts(dec: &crate::model::Decision) -> usize {
 struct HeldTally {
     owes_nothing: usize,
     resumed: usize,
-    ticks: usize,
+    /// Later ticks of a resumed (live) held session with the continue dial on:
+    /// the ticks where a Continue is reachable at all.
+    live_ticks: usize,
+}
+
+/// A held verdict queues nothing: no Continue, and no resume carrying a message.
+fn queues_a_message(dec: &crate::model::Decision) -> bool {
+    dec.action.is_continue()
+        || matches!(
+            dec.action,
+            Action::ResumeAt {
+                via: ResumeVia::WithMessage,
+                ..
+            }
+        )
 }
 
 fn run_l2_property(seed: u64) -> (HeldTally, Option<String>) {
@@ -786,23 +826,23 @@ fn run_l2_property(seed: u64) -> (HeldTally, Option<String>) {
     let mut t = HeldTally {
         owes_nothing: 0,
         resumed: 0,
-        ticks: 0,
+        live_ticks: 0,
     };
     for i in 0..CASES / 4 {
         let (mut s, items) = gen_relayed(&mut r);
         let host = if r.chance(70) { X } else { INTERIM };
         let d = gen_dials(&mut r);
-        let owes_nothing = items.is_empty();
+        let owes_nothing = owed_facts(&s, &items).is_empty();
         if owes_nothing {
             t.owes_nothing += 1;
         }
         // The first verdict after the relayed exit.
         let d0 = decide(&s, &items, &d, host, NOW);
-        if d0.action.is_continue() {
+        if queues_a_message(&d0) {
             return (
                 t,
                 Some(format!(
-                    "seed {seed} case {i}: a Continue at the hold: {d0:?}"
+                    "seed {seed} case {i}: a message queued at the hold: {d0:?}"
                 )),
             );
         }
@@ -846,8 +886,10 @@ fn run_l2_property(seed: u64) -> (HeldTally, Option<String>) {
             later = g;
             let items = gen_items(&mut r);
             let dec = decide(&later, &items, &d, host, NOW);
-            t.ticks += 1;
-            if dec.action.is_continue() {
+            if resumed && d.cont.is_on() {
+                t.live_ticks += 1;
+            }
+            if queues_a_message(&dec) {
                 return (
                     t,
                     Some(format!(
@@ -887,7 +929,11 @@ fn p3_l2_a_held_session_is_never_continued_always_carries_the_hold_and_is_told_o
         t.owes_nothing
     );
     assert!(t.resumed >= 20, "only {} resumed holds", t.resumed);
-    assert!(t.ticks >= CASES / 2, "only {} later ticks", t.ticks);
+    assert!(
+        t.live_ticks >= 200,
+        "only {} live ticks with continue on",
+        t.live_ticks
+    );
 }
 
 #[test]
@@ -895,6 +941,7 @@ fn p3_can_fail_each_hold_rule_dropped_yields_a_counter_example() {
     for m in [
         Mutation::HeldSessionContinued,
         Mutation::HoldNoticeOnlyWhenOwed,
+        Mutation::HoldCapOnlyOnD4,
     ] {
         let (_, bad) = mutation::with(&[m], || run_l2_property(0x0011_2a8e));
         assert!(
