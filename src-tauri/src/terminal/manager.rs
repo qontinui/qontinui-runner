@@ -2157,21 +2157,34 @@ mod tests {
     // may touch. Its never-fatal property is `ensure_workspace_trusted`'s own
     // contract, tested beside it.
 
+    /// An absolute path on the host platform: `add_dir_targets` keeps only
+    /// absolute targets, and `/wt/x` is not absolute on Windows (no drive).
+    fn abs_wt(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\wt\{name}")
+        } else {
+            format!("/wt/{name}")
+        }
+    }
+
     #[test]
     fn add_dir_targets_reads_attached_and_spaced_forms_and_stops_at_the_prompt() {
+        let coord_attached = format!("--add-dir={}", abs_wt("coord"));
+        let web = abs_wt("web");
+        let in_prompt = format!("--add-dir={}", abs_wt("in-the-prompt"));
         let a = argv(&[
             "claude",
-            "--add-dir=/wt/coord",
+            &coord_attached,
             "--add-dir",
-            "/wt/web",
-            "--add-dir=/wt/coord",
+            &web,
+            &coord_attached,
             "--add-dir=relative/skip",
             "--",
-            "--add-dir=/wt/in-the-prompt",
+            &in_prompt,
         ]);
         assert_eq!(
             super::add_dir_targets(Some(&a)),
-            vec!["/wt/coord".to_string(), "/wt/web".to_string()]
+            vec![abs_wt("coord"), abs_wt("web")]
         );
         assert!(super::add_dir_targets(None).is_empty());
         let b = argv(&["claude", "--add-dir", "--flag"]);
@@ -2214,9 +2227,10 @@ mod tests {
             super::add_dir_targets(Some(&argv(&["claude", "--add-dir", "--", "/wt/x"]))).is_empty()
         );
         // The flag is variadic: only the first value is a target.
+        let (wt_a, wt_b) = (abs_wt("a"), abs_wt("b"));
         assert_eq!(
-            super::add_dir_targets(Some(&argv(&["claude", "--add-dir", "/wt/a", "/wt/b"]))),
-            vec!["/wt/a".to_string()]
+            super::add_dir_targets(Some(&argv(&["claude", "--add-dir", &wt_a, &wt_b]))),
+            vec![wt_a.clone()]
         );
     }
 
