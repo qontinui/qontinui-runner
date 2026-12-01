@@ -2049,8 +2049,48 @@ fn launch_ack_pending(agent_id: uuid::Uuid) -> bool {
 /// supersession mark). The ONLY removal (see [`admitted_launches`]); called
 /// while the stop entry is still held.
 fn note_launch_run_ended(agent_id: uuid::Uuid) {
-    lock_recover(admitted_launches(), "admitted_launches").remove(&agent_id);
+    let mut admitted = lock_recover(admitted_launches(), "admitted_launches");
+    let ended = admitted.remove(&agent_id);
     lock_recover(superseded_launches(), "superseded_launches").remove(&agent_id);
+    drop(admitted);
+    if ended.is_some_and(|e| e.started) {
+        note_launch_recently_ended(agent_id, std::time::Instant::now());
+    }
+}
+
+/// How long a STARTED launch whose run has ended stays barred from a fresh
+/// delivery ([`deliver_launch`]). Covers the window in which coord may still
+/// list or re-publish it — an ack still in the drain, a ledger row not yet
+/// read as closed — without holding the id forever.
+const RECENT_END_BAR: Duration = Duration::from_secs(600);
+
+/// Started launches whose run ended within [`RECENT_END_BAR`], with when.
+fn recently_ended_launches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>> {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    RECENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Is an end at `ended_at` still inside the bar at `now`?
+fn recent_end_bars(ended_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(ended_at) < RECENT_END_BAR
+}
+
+/// Record a started launch's run end, pruning ends already past the bar.
+fn note_launch_recently_ended(agent_id: uuid::Uuid, now: std::time::Instant) {
+    let mut recent = lock_recover(recently_ended_launches(), "recently_ended_launches");
+    recent.retain(|_, ended_at| recent_end_bars(*ended_at, now));
+    recent.insert(agent_id, now);
+}
+
+/// Did `agent_id` start and end its run on this runner within the bar?
+fn launch_recently_ended(agent_id: uuid::Uuid) -> bool {
+    let now = std::time::Instant::now();
+    lock_recover(recently_ended_launches(), "recently_ended_launches")
+        .get(&agent_id)
+        .is_some_and(|ended_at| recent_end_bars(*ended_at, now))
 }
 
 /// Launches coord SUPERSEDED while this runner was starting them late (it had
@@ -2068,13 +2108,44 @@ fn superseded_launches() -> &'static std::sync::Mutex<std::collections::HashSet<
 /// and stop the agent through the coord-stop path: its stop token is
 /// cancelled, so the run loop kills the child and does not restart, and the
 /// launch's trees are then removed as for a refused launch.
-fn note_launch_superseded(agent_id: uuid::Uuid, why: &str) {
+///
+/// Acts ONLY while the launch is admitted — between its admission and the end
+/// of its run task, the span its registration is held for — so the mark is
+/// never permanent and never cancels a later registration of the same id. The
+/// admitted lock is held across the mark and the stop request, so this cannot
+/// interleave with [`note_launch_run_ended`]. Returns whether it acted.
+fn note_launch_superseded(agent_id: uuid::Uuid, why: &str) -> bool {
+    let admitted = lock_recover(admitted_launches(), "admitted_launches");
+    if !admitted.contains_key(&agent_id) {
+        info!(
+            "agent_runtime: agent_id={agent_id}: coord closed the launch ({why}), but it is not admitted on this runner — nothing to stop"
+        );
+        return false;
+    }
     lock_recover(superseded_launches(), "superseded_launches").insert(agent_id);
     let running_here = request_agent_stop(agent_id);
+    drop(admitted);
     warn!(
         "agent_runtime: agent_id={agent_id} SUPERSEDED by coord ({why}) — it read the launch as not started and revoked its tokens; stopping the agent (running_here={running_here})"
     );
+    true
 }
+
+/// The drain's hook for a SPOOLED `consumed` ack that coord answered
+/// `already_refused`: stop the agent only when this process holds a live
+/// registration for it (an admitted launch whose run task has not ended).
+/// An ack spooled by an earlier process, or whose run already ended, has no
+/// agent here to stop and is dropped. Returns whether it acted.
+pub(crate) fn on_spooled_ack_superseded(agent_id: uuid::Uuid) -> bool {
+    let registered = lock_recover(agent_stops(), "agent_stops").contains_key(&agent_id);
+    registered
+        && note_launch_superseded(agent_id, "a spooled consumed ack answered already_refused")
+}
+
+/// The stop reason a launch coord closed carries, wherever its run loop sees
+/// the stop.
+const COORD_CLOSED_LAUNCH_REASON: &str =
+    "coord had closed this launch (superseded, refused or reclaimed)";
 
 /// Did coord supersede `agent_id`'s launch during its current run?
 fn launch_was_superseded(agent_id: uuid::Uuid) -> bool {
@@ -2143,6 +2214,9 @@ enum LaunchDeliveryOutcome {
     /// on this device (in this process or before a restart) and coord has not
     /// yet been told. Not launched again.
     AckSpooled,
+    /// This agent_id started and ended its run on this runner within
+    /// [`RECENT_END_BAR`]. Not launched again, and owed no ack.
+    RecentlyEnded,
 }
 
 /// The ONE dedupe seam both deliveries of a coord agent launch go through.
@@ -2174,6 +2248,14 @@ where
             delivery.label()
         );
         return LaunchDeliveryOutcome::AckSpooled;
+    }
+    if launch_recently_ended(agent_id) {
+        info!(
+            "agent_runtime: coord spawn-request agent_id={agent_id} via {} started and ended on this runner within the last {}s — not launched again",
+            delivery.label(),
+            RECENT_END_BAR.as_secs()
+        );
+        return LaunchDeliveryOutcome::RecentlyEnded;
     }
     match register_launch_stop(agent_id) {
         Some(registration) => {
@@ -11787,7 +11869,11 @@ async fn run_agent_subprocess(
         // Stop requested during a restart back-off (or before the first spawn):
         // bail without (re)spawning.
         if stop.is_cancelled() {
-            final_reason = Some("stopped by operator before (re)spawn".to_string());
+            final_reason = Some(if launch_was_superseded(payload.agent_id) {
+                COORD_CLOSED_LAUNCH_REASON.to_string()
+            } else {
+                "stopped by operator before (re)spawn".to_string()
+            });
             // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             break;
         }
@@ -11921,7 +12007,7 @@ async fn run_agent_subprocess(
                             crate::session::tracking_health::unregister_headless_claude_pid(p);
                         }
                         final_reason = Some(if launch_was_superseded(payload.agent_id) {
-                            "superseded by coord (it had read this launch as not started and revoked its tokens)".to_string()
+                            COORD_CLOSED_LAUNCH_REASON.to_string()
                         } else {
                             "stopped by operator (events.agent.stop_requested)".to_string()
                         });

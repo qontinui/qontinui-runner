@@ -341,8 +341,9 @@ mod tests {
         await_launch_ack_settled, deliver_launch, launch_ack_pending, launch_was_admitted,
         launch_was_superseded, note_launch_ack_settled, note_launch_admitted,
         note_launch_run_ended, note_launch_started, note_launch_superseded, on_ack_settled,
-        parse_envelope_payload, settle_launch_consumed, spawn_complete_superseded, ConsumedAnswer,
-        LaunchAckSettlement, LaunchDelivery, LaunchDeliveryOutcome, LaunchPayload, LaunchStop,
+        on_spooled_ack_superseded, parse_envelope_payload, recent_end_bars, settle_launch_consumed,
+        spawn_complete_superseded, ConsumedAnswer, LaunchAckSettlement, LaunchDelivery,
+        LaunchDeliveryOutcome, LaunchPayload, LaunchStop, RECENT_END_BAR,
     };
     use super::{parse_pending_launches, replayable_payload, spooled_ack_agents_in};
     use serde_json::json;
@@ -1062,14 +1063,6 @@ mod tests {
             .find("if superseded {")
             .map(|i| report + i)
             .expect("and acts on it");
-        assert!(
-            run[stop..]
-                .trim_start_matches("if superseded {")
-                .trim_start()
-                .starts_with("// Cancels")
-                || run[stop..].contains("note_launch_superseded("),
-            "a superseded spawn-complete stops the agent"
-        );
         let next = run[stop..].find("note_launch_superseded(").expect("stops") + stop;
         let select = run[report..]
             .find("tokio::select!")
@@ -1078,5 +1071,137 @@ mod tests {
         assert!(next < select, "the stop is requested before the pump runs");
         assert!(run.contains("final_reason = Some(if launch_was_superseded(payload.agent_id) {"));
         assert!(run.contains("child_ever_started && !launch_was_superseded(payload.agent_id),"));
+    }
+
+    /// Review round 3 A1: a SPOOLED ack the drain finds answered
+    /// `already_refused` stops the agent only when this process holds a live
+    /// registration for it; otherwise it is dropped with nothing marked. And
+    /// the drain's arm calls that hook.
+    ///
+    /// Mutant killed: drop the hook from the drain's `Superseded` arm (the
+    /// source pin fails), or let the hook act without a registration (the
+    /// unregistered agent would read as stopped).
+    #[test]
+    fn a_superseded_spooled_ack_stops_only_a_live_registration() {
+        let device = uuid::Uuid::now_v7();
+        let live = uuid::Uuid::now_v7();
+        let mut started: Started = Vec::new();
+        deliver(
+            &mut started,
+            replayed_payload(live, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(live);
+        note_launch_started(live);
+        assert!(on_spooled_ack_superseded(live));
+        assert!(started[0].1.cancel.is_cancelled());
+        assert!(launch_was_superseded(live));
+        note_launch_run_ended(live);
+
+        let gone = uuid::Uuid::now_v7();
+        assert!(!on_spooled_ack_superseded(gone));
+        assert!(!launch_was_superseded(gone));
+
+        let drain = include_str!("../session/coord_sync.rs");
+        let arm = drain
+            .split_once("ConsumedClass::Superseded => {")
+            .expect("the drain's Superseded arm")
+            .1;
+        let arm = arm
+            .split_once("PushOutcome::Acked")
+            .expect("the arm acks")
+            .0;
+        assert!(
+            arm.contains("crate::agent_runtime::on_spooled_ack_superseded(agent_id)"),
+            "the drain hands a superseded spooled ack to agent_runtime: {arm}"
+        );
+    }
+
+    /// Review round 3 A2: a supersession acts only while the launch is
+    /// admitted. After its run ends nothing is marked, and a later
+    /// registration of the same id is not cancelled.
+    ///
+    /// Mutant killed: drop the admitted check (the later registration would be
+    /// cancelled and the id marked).
+    #[test]
+    fn a_supersession_after_the_run_ended_marks_and_stops_nothing() {
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let mut first: Started = Vec::new();
+        deliver(
+            &mut first,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(agent);
+        // Refused before starting: the run ends, the registration goes.
+        note_launch_run_ended(agent);
+        first.clear();
+
+        let mut later: Started = Vec::new();
+        assert_eq!(
+            deliver(
+                &mut later,
+                live_frame_payload(agent, device),
+                LaunchDelivery::LiveFrame,
+                false
+            ),
+            LaunchDeliveryOutcome::Started
+        );
+        assert!(!note_launch_superseded(agent, "late already_refused"));
+        assert!(
+            !later[0].1.cancel.is_cancelled(),
+            "the later registration runs on"
+        );
+        assert!(!launch_was_superseded(agent), "no permanent mark");
+    }
+
+    /// Review round 3 A5: a launch that STARTED and whose run ended is refused
+    /// by every delivery for `RECENT_END_BAR` (600 s); one that never started
+    /// is not; the bar expires.
+    ///
+    /// Mutant killed: do not record the end (the late delivery would start).
+    #[test]
+    fn a_recently_ended_started_launch_is_refused_for_the_bar() {
+        assert_eq!(RECENT_END_BAR, std::time::Duration::from_secs(600));
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let mut started: Started = Vec::new();
+        deliver(
+            &mut started,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(agent);
+        note_launch_started(agent);
+        note_launch_ack_settled(agent);
+        note_launch_run_ended(agent);
+        started.clear();
+        for (payload, via) in [
+            (
+                replayed_payload(agent, device),
+                LaunchDelivery::PendingReplay,
+            ),
+            (live_frame_payload(agent, device), LaunchDelivery::LiveFrame),
+        ] {
+            assert_eq!(
+                deliver(&mut started, payload, via, false),
+                LaunchDeliveryOutcome::RecentlyEnded
+            );
+        }
+        assert!(started.is_empty());
+
+        let t0 = std::time::Instant::now();
+        assert!(recent_end_bars(
+            t0,
+            t0 + std::time::Duration::from_secs(599)
+        ));
+        assert!(!recent_end_bars(
+            t0,
+            t0 + std::time::Duration::from_secs(600)
+        ));
     }
 }

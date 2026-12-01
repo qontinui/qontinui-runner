@@ -2806,13 +2806,16 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                     match classify_consumed_response(Some(status.as_u16()), &body) {
                         ConsumedClass::Delivered => PushOutcome::Acked,
                         // coord superseded the launch before this replayed ack
-                        // reached it. Nothing to retry; the agent a previous
-                        // process started is not this drain's to stop (a live
-                        // one is stopped by its own ack, in agent_runtime).
+                        // reached it. Nothing to retry. If THIS process still
+                        // holds a live registration for the agent, the hook
+                        // stops it; an agent started by an earlier process, or
+                        // whose run already ended, has nothing here to stop.
                         ConsumedClass::Superseded => {
+                            let stopped = crate::agent_runtime::on_spooled_ack_superseded(agent_id);
                             tracing::warn!(
                                 %agent_id,
-                                "coord_sync: replayed launch consumed ack answered already_refused (coord superseded the launch) — dropping"
+                                stopped,
+                                "coord_sync: replayed launch consumed ack answered already_refused (coord superseded the launch)"
                             );
                             PushOutcome::Acked
                         }
