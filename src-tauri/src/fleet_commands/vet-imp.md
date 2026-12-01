@@ -1804,6 +1804,33 @@ qontinui-coord Phase 1 change of plan `2026-09-20-a-landed-change-is-never-obser
 text in the body. Declaring and proving belong to `/implement-plan` alone; a second
 copy of that step here is a second thing to diverge.
 
+**Then read the escalate-hit state the same way — a presence check, not a
+proof.** *(Plan `2026-11-07-implement-plan-never-clears-its-own-prs-agent-escalate-hits`
+Phase 2.)* `/implement-plan` Step 4.8 cleared, for each PR it opened, every
+`agent:` escalate-path hit and recorded the receipt in the review-arm artifact
+(`~/.qontinui/review-arm/<session-id>.json`) `escalate_evidence[]`. For each PR
+the chain opened, read `coord_pr_status(repo, number)`: when its `blockers` carry
+an `escalate-path hits` entry with an `agent:` disposition, the PR is clear only
+if `escalate_evidence[]` holds a row for it whose `head_sha` equals the card's
+current `head_sha`, with a non-empty `evidence_ref` and `cleared` and an empty or
+absent `not_cleared` (the card can
+keep listing the hit after acceptance while another tier masks the escalate one,
+and coord's own back-merge can move the head, so the artifact row and the head
+comparison are both required). An entry still reading "pending behind `none`"
+comes from a coord build with `/babysit-prs`'s card display defect: follow
+Step 4.8 item 1 (re-evaluate once, `coord_reevaluate`; owed only if the fresh code
+is `escalate-path-matched`).
+
+**A PR not clear of an agent escalate hit ⇒ the chain is INCOMPLETE, and this
+command refuses to report it complete** — name the PR, the hit path(s), the head
+the card shows and the head (if any) the artifact row recorded. An `operator:`-only
+hit does not make the chain INCOMPLETE by itself (this command reports the chain's
+hand-off, not whether the session may finish: `/unattended` classifies that PR
+`IMPEDED (operator_reserved)` and keeps the session unfinished); report it with a
+recommendation. Within this chain, submitting the evidence belongs to
+`/implement-plan` Step 4.8 alone; this step never submits it, because a second
+copy of that submission here is a second thing to diverge.
+
 **The refusal changes the REPORTED STATUS ONLY.** It is a verdict computed here,
 never an early return out of Step 5: everything below it still runs. It must not
 suppress the `/name` call above it — labeling is best-effort and non-gating by
