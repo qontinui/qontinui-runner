@@ -6003,6 +6003,42 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 /// title declaration. Without that door, when the title recorded nothing, only the
 /// gate's registrant could move it, and no operator twin of the re-point exists.
 ///
+/// `coord_attest_intent_carried` and its undo `coord_retract_intent_attestation`
+/// are IN beside it (plan
+/// `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished`
+/// Phase 3). They cover the case the declaration above cannot settle: a PR closed
+/// unmerged whose landed successor carries the same intent with DIFFERENT content,
+/// so ancestry, patch-id and tree equality all fail. The tool records an
+/// independently reviewed attestation of that, as a `coord.pr_events` row on the
+/// predecessor. The row names both PRs, the duplicate head sha, the successor land
+/// sha, the reviewer's `independence` object, and the coord finding that holds the
+/// review. The retract writes a newer row, because the newest row per pair wins,
+/// so nothing is deleted. coord reads a live attestation as a fourth `ClosedWork`
+/// evidence form. It counts only when the attested head is the PR's CURRENT head,
+/// the successor's land is `terminal` AT the attested land sha, and the cited
+/// finding still resolves with a body containing both full shas. A record that
+/// fails one of those contributes nothing. One whose successor land or finding
+/// cannot be read, or one read on a card with no head, reads `unknown`.
+/// coord refuses the write when the PR is not closed-unlanded, the successor has
+/// not landed, the caller's tenant does not own both repos, the head does not
+/// match, the finding does not resolve or lacks a sha, or `independence` is
+/// missing or blank.
+///
+/// What a caller can do with it: turn a closed PR's `not_watched` verdict, and
+/// its `failed` `pr_merged` gate's, into `retired`. That is a FINISH input, so it
+/// is not a read. It lands nothing, closes nothing, and clears or moves no gate.
+/// What coord checks mechanically is that the review is bound to those two heads.
+/// The reviewer's independence is recorded, not proven: a session holding this
+/// proxy's nonce can also post the finding (`coord_post_finding` is forwarded
+/// here). coord's grant (`mcp/agent_tool_access.rs`, beside
+/// `coord_declare_supersession`) is the authority on who may call it, and this
+/// list only forwards. The coord half is the same plan's Phase 2 and was not on
+/// coord `origin/main` `674ddb8d7` (read 2026-11-27) when these entries were
+/// written. Until it deploys, coord answers both names as unknown tools, so
+/// forwarding them early is harmless.
+/// Re-verify the tool names against coord `origin/main` when editing this
+/// paragraph.
+///
 /// `coord_correct_gate` is IN for the same gate-verb family's reason (plan
 /// `2026-09-21-a-cleared-gate-is-uncorrectable-and-every-repair-mints-another-false-green-row`
 /// Phase 8). It does NOT correct a gate's predicate or outcome: it records a
@@ -6270,6 +6306,14 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // Phase 3: the agent upstream-adopt (identical body, latest publication only).
     "coord_adopt_upstream_prompt_document",
     "coord_agent_registry_effective",
+    // Plan 2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type
+    // Phase 4: admits the report the agent-spawn guard hook is to send (plan
+    // Phase 5) for an agent type it found no registry row for, so the admin
+    // catalog (Phase 3b, coord) can list it as `observed`. Designed as a
+    // best-effort background call on an `UNKNOWN_AGENT` miss that never blocks
+    // the spawn; until coord serves the tool, a call answers an error the hook
+    // ignores. It confers no spawn authority.
+    "coord_agent_registry_observe",
     "coord_alert_claim",
     "coord_alert_queue",
     "coord_alert_release",
@@ -6277,6 +6321,12 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_answer_agent_question",
     "coord_ask_question",
     "coord_attest_gate",
+    // Plan 2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished
+    // Phase 3: the reviewed intent attestation for a closed duplicate whose
+    // landed successor carries its intent with different content. coord
+    // verifies every precondition and its grant is the authority; this list
+    // only forwards. Risk and limits: the doc comment above.
+    "coord_attest_intent_carried",
     // Plan 2026-11-02-publishing-state-is-unreadable-to-agents-and-to-anchors
     // Phase 1: the auto-publish status read (twin `GET
     // /coord/agent-prompt-documents/auto-publish/status`), served by
@@ -6479,6 +6529,10 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_resolve_origin",
     "coord_resolve_pr_author_session",
     "coord_resolve_session",
+    // Plan 2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished
+    // Phase 3: the undo of `coord_attest_intent_carried`. It writes a
+    // retraction row (the newest row per pair wins) and never deletes one.
+    "coord_retract_intent_attestation",
     "coord_secret_presence",
     "coord_send_message",
     // Plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account
@@ -13065,17 +13119,38 @@ pub fn create_router(
                     )
                 })
             };
+            // On a blocking thread, like its neighbours: per workdir it reads
+            // the config and may run bounded git spawns (the workdir-artifact
+            // exclude), none of which belongs on a tokio worker. A panicked
+            // pass reports zero counts rather than taking the boot task down.
             let session_counts = if workdirs.is_empty() {
                 Default::default()
             } else {
-                crate::coord_mcp::reconcile_session_configs(workdirs, reconcile_bound_port)
+                let session_reconcile = move || {
+                    crate::coord_mcp::reconcile_session_configs(workdirs, reconcile_bound_port)
+                };
+                tokio::task::spawn_blocking(session_reconcile)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("coord_mcp: boot session reconcile task failed ({e}); counts unknown, reported as zero");
+                    Default::default()
+                })
             };
 
             // Plan 2026-07-07 Change 1 secondary gap: root self-heal ALWAYS runs,
             // independent of session presence. Change 1 core fix: on a same-port
             // restart this ADOPTS the on-disk nonce (no file rewrite) instead of
             // minting a fresh one that would strand a live client's cached nonce.
-            let root_action = crate::coord_mcp::reconcile_root_config(reconcile_bound_port);
+            // Blocking thread for the same reason as the session pass above. A
+            // panicked pass reads as `Leave` (nothing applied), with a warning.
+            let root_reconcile =
+                move || crate::coord_mcp::reconcile_root_config(reconcile_bound_port);
+            let root_action = tokio::task::spawn_blocking(root_reconcile)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("coord_mcp: boot root reconcile task failed ({e}); reported as Leave");
+                    crate::coord_mcp::RootReconcileAction::Leave
+                });
 
             // Change 2 observability: one structured summary of restore vs
             // self-heal so a future silent rotation (restored=0 → root Rewrite) is
@@ -17873,6 +17948,48 @@ mod coord_mcp_body_gate_tests {
         assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
     }
 
+    /// Plan `2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type`
+    /// Phase 4: the guard hook's unknown-agent report forwards, in sorted
+    /// position, is not a deliberate exclusion, passes the body gate, and the
+    /// comment above it does not hide it from the source-text parse.
+    #[test]
+    fn coord_agent_registry_observe_is_allowed_and_parses_from_source() {
+        let tool = "coord_agent_registry_observe";
+        assert!(coord_mcp_tool_is_allowed(tool));
+        assert!(
+            COORD_MCP_ALLOWED_TOOLS.binary_search(&tool).is_ok(),
+            "membership is a binary_search over the sorted table (order pinned by \
+             allowlist_tables_are_sorted)"
+        );
+        // It records an observed name, so it is a write; a later read prefix
+        // (e.g. `coord_agent_registry_`) must not reclassify it.
+        assert_eq!(
+            crate::session::coord_transport_rung::operation_for_call("tools/call", Some(tool)),
+            crate::session::coord_transport_rung::OPERATION_WRITE,
+            "{tool} is a write and the proxy must classify it as one"
+        );
+        assert!(
+            !coord_mcp_withholding_is_deliberate(tool),
+            "{tool} must not also be a deliberate exclusion"
+        );
+        assert!(
+            gate(serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":{"agent_name":"explore"}}
+            }))
+            .is_ok(),
+            "{tool} must be callable through the proxy"
+        );
+        let parsed = working_tree_tool_policy();
+        assert_eq!(
+            parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
+            1,
+            "the parser must read the entry exactly once: {:?}",
+            parsed.allowed
+        );
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+    }
+
     /// Plan `2026-10-09-coord-knows-which-box-holds-which-credential` Phase 5:
     /// the capability-placed spawn door forwards, in sorted position.
     #[test]
@@ -17958,6 +18075,52 @@ mod coord_mcp_body_gate_tests {
                 1,
                 "the parser must read {tool} exactly once: {:?}",
                 parsed.allowed
+            );
+        }
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+    }
+
+    /// Plan `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished`
+    /// Phase 3: coord's intent-attestation pair forwards. Membership is a
+    /// `binary_search`, so an out-of-place entry would answer `-32601` while
+    /// this list reads as if it were open; sortedness is pinned by
+    /// `allowlist_tables_are_sorted`, not here. Each name passes the proxy's
+    /// body gate as a `tools/call`, is not also a deliberate exclusion, and is
+    /// read back exactly once by the source-text parser `build_drift` runs over
+    /// this file. The comments above the entries name the tools in backticks,
+    /// so they must not add a phantom.
+    /// Both are WRITES: the transport-rung classifier must not file either
+    /// under its read set.
+    #[test]
+    fn intent_attestation_tools_are_allowed_and_parse_from_source() {
+        let parsed = working_tree_tool_policy();
+        for tool in [
+            "coord_attest_intent_carried",
+            "coord_retract_intent_attestation",
+        ] {
+            assert!(coord_mcp_tool_is_allowed(tool), "{tool} must forward");
+            assert!(
+                !coord_mcp_withholding_is_deliberate(tool),
+                "{tool} must not also be a deliberate exclusion"
+            );
+            assert!(
+                gate(serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":tool,"arguments":{}}
+                }))
+                .is_ok(),
+                "{tool} must be callable through the proxy"
+            );
+            assert_eq!(
+                parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
+                1,
+                "the parser must read {tool} exactly once: {:?}",
+                parsed.allowed
+            );
+            assert_eq!(
+                crate::session::coord_transport_rung::operation_for_call("tools/call", Some(tool)),
+                crate::session::coord_transport_rung::OPERATION_WRITE,
+                "{tool} writes a pr_events row and must classify as a write"
             );
         }
         assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
@@ -23938,6 +24101,17 @@ mod supervised_workers_health_tests {
                 Site::Call,
                 "tokio::task::spawn_blocking(move || {",
                 "one-shot blocking census of on-disk .mcp.json configs, awaited by the restore",
+            ),
+            (
+                Site::Call,
+                "tokio::task::spawn_blocking(session_reconcile)",
+                "awaited one-shot blocking reconcile of the session .mcp.json configs (reads \
+                 each config and may run bounded git spawns for the workdir-artifact exclude)",
+            ),
+            (
+                Site::Call,
+                "tokio::task::spawn_blocking(root_reconcile)",
+                "awaited one-shot blocking reconcile of the root .mcp.json config",
             ),
             (
                 Site::Call,

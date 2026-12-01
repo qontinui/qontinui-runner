@@ -43,9 +43,13 @@
 //!   `TerminalManager` PTY and a `record_open` row). It injects through
 //!   `TerminalSession::submit_prompt`, which writes raw bracketed-paste + CR
 //!   with NO state check, so injecting mid-turn corrupts the running turn.
-//!   We FIRST check the idle gate ([`idle_gate`]); only inject when
-//!   the terminal is quiescent and showing its input prompt. If not idle we
-//!   SKIP this tick (leave the message unacked; retry next poll).
+//!   We FIRST check the paste gate ([`paste_gate`]); only inject when Claude
+//!   Code's own registry record reads exactly `idle`, the input funnel sees
+//!   no draft, no countdown, queued input or work child is pending, and the
+//!   composer is an empty prompt (plan
+//!   `2026-10-28-one-session-lifecycle-authority` Phase 81). If any conjunct
+//!   refuses, or cannot be read, we SKIP this tick (leave the message
+//!   unacked; retry next poll).
 //!
 //!   The registered-`WorkerSession` PTY arm that used to sit beside this one
 //!   was deleted by Phase 4 of
@@ -93,6 +97,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -114,12 +119,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// spam a single session with back-to-back prompts. Messages held off by the
 /// cooldown stay UNACKED and are retried on a later tick.
 const PER_SESSION_COOLDOWN: Duration = Duration::from_secs(30);
-
-/// Idle-gate quiescence debounce. The PTY idle gate reads the grid, waits this
-/// long, then reads again; idle requires the input prompt visible AND the
-/// rendered text UNCHANGED across both reads (no streaming). Short enough to
-/// keep a poll tick snappy, long enough to catch a mid-output frame.
-const IDLE_QUIESCENCE_DEBOUNCE: Duration = Duration::from_millis(600);
 
 /// How long a `message_id` lingers in the delivered-set after a successful
 /// ack. Long enough to cover coord's mark-delivered eventual consistency (so a
@@ -830,11 +829,13 @@ async fn surface_blocked_delivery(
 /// prose that happens to read like a dialog ("Do you want me to…?"), because
 /// this check is retried against an unchanging idle screen.
 ///
-/// This is a conjunct applied ON TOP of the shared predicate, only for a
-/// terminal an operator may be typing into. It is not a change to that
-/// predicate: "is anyone typing" is a question only an injector asks, so
-/// wind-down, the looping-agent supervisor and graceful exit keep reading the
-/// predicate unchanged.
+/// This is the paste gate's composer conjunct, its LAST check. It stays
+/// beside the input funnel until a measurement shows the funnel alone
+/// suffices: Claude Code can restore text into the box with no PTY write (an
+/// interrupted queued input, history recall), which the funnel reads
+/// `NoDraft`. It is not a change to the shared predicate: "is anyone typing"
+/// is a question only an injector asks, so wind-down, the looping-agent
+/// supervisor and graceful exit keep reading the predicate unchanged.
 fn typed_prompt_ready(screen: &crate::terminal::graceful_exit::ScreenText) -> Result<(), GateMiss> {
     crate::terminal::graceful_exit::input_prompt_ready(screen).map_err(|_| GateMiss::PromptNotEmpty)
 }
@@ -923,7 +924,11 @@ fn stat_says_foreground(stat: &str) -> bool {
     }
 }
 
-/// Why the idle gate did not admit an injection this tick.
+/// Why the paste gate did not admit an injection this tick. One variant per
+/// way a conjunct of the gate can refuse — a conjunct that cannot be read
+/// refuses under its own `*Unknown` variant, never under "admitted" — so the
+/// log line names which conjunct held the message (plan
+/// `2026-10-28-one-session-lifecycle-authority`, Phase 81).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateMiss {
     /// No `TerminalManager` in Tauri state — a runner-substrate absence, not
@@ -932,17 +937,69 @@ enum GateMiss {
     NoManager,
     /// The manager holds no terminal under that id: the target is not live.
     Gone,
-    /// The terminal is mid-turn (or not showing its prompt) — defer.
-    NotIdle,
-    /// Typed-terminal arm only: the input box is not an empty, focused prompt
-    /// (an operator's text, a dialog, a numbered choice) — defer rather than
-    /// submit their fragment with ours appended. Counted as `pty_never_idle`
-    /// (coord's reason set has no finer value); the log line names it.
-    PromptNotEmpty,
-    /// Typed-terminal arm only: no `claude` process in the pane's subtree (or
+    /// This platform has no passing E-PT1 cell for the paste arm
+    /// ([`paste_arm_measured_here`]): a paste is not measured safe here, so the
+    /// message stays pending and surfaced. Counted as `pty_never_idle`.
+    PlatformUnmeasured,
+    /// Funnel: the composer holds text nobody submitted (an operator's draft,
+    /// or an earlier writer's). Counted as `pty_never_idle`.
+    DraftInComposer,
+    /// Funnel: the input funnel cannot tell whether the composer holds a
+    /// draft (an adopted pane before its next submit; editing keys it does not
+    /// model). Counted as `pty_never_idle`.
+    DraftUnknown,
+    /// No `claude` process in the pane's subtree that reads its terminal (or
     /// the process table was unreadable) — the pane may be a bare shell.
     /// Counted as `target_not_live`.
     ClaudeNotLive,
+    /// Registry: the outermost `claude`'s session record reads a status other
+    /// than exactly `idle` (`waiting` on a permission or a question, `busy`,
+    /// `shell`, or a status this build does not know). Counted as
+    /// `pty_never_idle`.
+    RegistryNotIdle,
+    /// Registry: that record could not be read as this process's (none, an
+    /// earlier holder's, unparseable, an unlistable dir, a read that failed or
+    /// overran). Counted as `pty_never_idle`.
+    RegistryUnknown,
+    /// Registry: the live process's record names a different session than
+    /// the message's target (a `/clear` or `/resume` moved the pane). Pasting
+    /// would hand the message to the wrong session. Counted as
+    /// `pty_never_idle`.
+    RegistrySessionMismatch,
+    /// Registry: the record names no session, so neither the target check nor
+    /// the transcript lookup has a key. Counted as `pty_never_idle`.
+    RegistrySessionUnknown,
+    /// Registry, re-read AFTER the composer check, right before the paste: it
+    /// no longer reads exactly `idle` for the same session (a turn began, or
+    /// the read failed). Counted as `pty_never_idle`.
+    RegistryChangedBeforePaste,
+    /// Countdown: a usage-limit "continuing automatically" countdown is armed
+    /// (E-LM1's rule over the transcript tail). Counted as `pty_never_idle`.
+    CountdownArmed,
+    /// Countdown: the session's transcript could not be found or read where
+    /// the decision is made. Counted as `pty_never_idle`.
+    CountdownUnknown,
+    /// Queued notice: a `queue-operation` `enqueue` at or after the process
+    /// start, with no other queue record since — Claude Code will submit that
+    /// input itself (the lifecycle kernel's rule; see
+    /// `transcript_facts::queued_input_outstanding`). Counted as
+    /// `pty_never_idle`.
+    QueuedNotice,
+    /// Queued notice: the transcript could not show the whole queue since the
+    /// process start, or holds a queue operation no fixture measures. Counted
+    /// as `pty_never_idle`.
+    QueuedNoticeUnknown,
+    /// Activity: the outermost `claude` has a child process that signals work
+    /// (`tracking_health::child_signals_work_in`). Counted as `pty_never_idle`.
+    WorkChild,
+    /// Activity: the snapshot cannot say whether it has one (an unknown table,
+    /// or the `claude` pid not enumerated in it). Counted as `pty_never_idle`.
+    ActivityUnknown,
+    /// Composer: the input box is not an empty, focused prompt (an operator's
+    /// text, a dialog, a numbered choice) — defer rather than submit their
+    /// fragment with ours appended. Counted as `pty_never_idle` (coord's
+    /// reason set has no finer value); the log line names it.
+    PromptNotEmpty,
 }
 
 impl GateMiss {
@@ -951,44 +1008,435 @@ impl GateMiss {
         match self {
             GateMiss::NoManager => "TerminalManager unavailable",
             GateMiss::Gone => "terminal gone from TerminalManager",
-            GateMiss::NotIdle => "terminal mid-turn or prompt not visible",
-            GateMiss::PromptNotEmpty => {
-                "prompt row not empty or not focused (operator typing, or a dialog)"
+            GateMiss::PlatformUnmeasured => {
+                "the paste arm is DISABLED on this platform (PASTE_ARM_MEASURED_ON_WINDOWS = false: \
+                 no passing E-PT1 cell); the message waits for a pull"
             }
+            GateMiss::DraftInComposer => "funnel: the composer holds an unsubmitted draft",
+            GateMiss::DraftUnknown => "funnel: whether the composer holds a draft is unknown",
             GateMiss::ClaudeNotLive => {
                 "no live foreground claude process in the pane (bare shell, or claude suspended)"
+            }
+            GateMiss::RegistryNotIdle => {
+                "registry: the claude session record does not read exactly `idle`"
+            }
+            GateMiss::RegistryUnknown => "registry: the claude session record could not be read",
+            GateMiss::RegistrySessionMismatch => {
+                "registry: the pane's claude is running a different session than the target"
+            }
+            GateMiss::RegistrySessionUnknown => "registry: the claude session record names no session",
+            GateMiss::RegistryChangedBeforePaste => {
+                "registry: re-read before the paste, the record no longer reads `idle` for the target"
+            }
+            GateMiss::CountdownArmed => "countdown: a usage-limit auto-continue countdown is armed",
+            GateMiss::CountdownUnknown => {
+                "countdown: the transcript could not be read to rule a countdown out"
+            }
+            GateMiss::QueuedNotice => {
+                "queued notice: input is queued for the session and not yet dequeued"
+            }
+            GateMiss::QueuedNoticeUnknown => {
+                "queued notice: the transcript could not show the queue since the process start"
+            }
+            GateMiss::WorkChild => "activity: the claude process has a work child running",
+            GateMiss::ActivityUnknown => {
+                "activity: whether the claude process has a work child is unknown"
+            }
+            GateMiss::PromptNotEmpty => {
+                "prompt row not empty or not focused (operator typing, or a dialog)"
             }
         }
     }
 }
 
-/// The PTY idle gate as one step: find the terminal, require
-/// `TerminalSession::looks_idle_quiescent` (the shared predicate plus its
-/// debounce), and for a typed terminal (`typed`) additionally [`claude_live`]
-/// and then [`typed_prompt_ready`] on a fresh read taken after the probe, so
-/// the last check before the paste is the screen as it is now. Hands back
-/// the live terminal, which the `Terminal` arm injects into directly.
-async fn idle_gate(
+/// Whether a later phase has measured the paste arm on Windows. `false`: no
+/// E-PT1 cell has passed on a Windows (ConPTY) leg, so the arm refuses there
+/// with [`GateMiss::PlatformUnmeasured`] and the message stays pending and
+/// surfaced [plan Phase 6: "not measured stays off"]. The phase whose re-run
+/// cell passes on Windows flips this.
+const PASTE_ARM_MEASURED_ON_WINDOWS: bool = false;
+
+/// Is the paste arm measured on the platform this build runs on?
+fn paste_arm_measured_here() -> bool {
+    !cfg!(windows) || PASTE_ARM_MEASURED_ON_WINDOWS
+}
+
+/// The retirement backstop's in-tree marker for the paste arm (plan
+/// `2026-10-28-one-session-lifecycle-authority` Phase 81). The paste arm is a
+/// legacy delivery path the pump is to sunset; from 2027-03-31 the nightly
+/// `.github/workflows/paste-arm-retirement.yml` opens ONE report while the arm
+/// exists and this is `None`. Keeping the arm past that date is a decision,
+/// recorded in coord as a `decision_record` and named here as
+/// `Some("decision_record/<name>@v<N>")` — runner CI holds no coord credential,
+/// so the name is what it can check. The unit test
+/// `paste_arm_kept_by_is_none_or_a_decision_record` reds only a malformed value.
+pub(crate) const PASTE_ARM_KEPT_BY: Option<&str> = None;
+
+/// Is `marker` of the form `decision_record/<name>@v<N>`: a non-empty name of
+/// ASCII letters, digits, `-`, `_` and `.`, and a version of one or more
+/// digits with no leading zero?
+fn is_decision_record_ref(marker: &str) -> bool {
+    let Some(rest) = marker.strip_prefix("decision_record/") else {
+        return false;
+    };
+    let Some((name, version)) = rest.rsplit_once("@v") else {
+        return false;
+    };
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let version_ok = !version.is_empty()
+        && version.chars().all(|c| c.is_ascii_digit())
+        && !version.starts_with('0');
+    name_ok && version_ok
+}
+
+/// What the input funnel says about the composer, without the event detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftRead {
+    NoDraft,
+    Draft,
+    Unknown,
+}
+
+impl DraftRead {
+    fn of(state: &crate::terminal::input_funnel::PaneDraftState) -> Self {
+        use crate::terminal::input_funnel::PaneDraftState;
+        match state {
+            PaneDraftState::NoDraft => DraftRead::NoDraft,
+            PaneDraftState::Draft { .. } => DraftRead::Draft,
+            PaneDraftState::Unknown { .. } => DraftRead::Unknown,
+        }
+    }
+}
+
+/// Every input the paste gate decides on, already read. Each `Err` carries
+/// why that input could not be read; [`admit`] refuses it as UNKNOWN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateInputs {
+    /// [`paste_arm_measured_here`].
+    platform_measured: bool,
+    /// The input funnel's draft state.
+    draft: DraftRead,
+    /// [`claude_live`] over the pane's process probe.
+    claude_live: bool,
+    /// The session the message is addressed to.
+    target_session: String,
+    /// The outermost `claude`'s own registry record, read before the
+    /// transcript.
+    registry: Result<RegistryRecord, String>,
+    /// Whether a usage-limit countdown is armed.
+    countdown_armed: Result<bool, String>,
+    /// Whether queued input is outstanding since the process start.
+    queued_input: Result<bool, String>,
+    /// Whether the outermost `claude` has a work child.
+    work_child: Result<bool, String>,
+    /// [`typed_prompt_ready`] on the screen read last.
+    composer_ready: bool,
+    /// The same record re-read after the screen check, right before the
+    /// paste.
+    registry_at_paste: Result<RegistryRecord, String>,
+}
+
+/// Platform conjunct.
+fn platform_admits(measured: bool) -> Result<(), GateMiss> {
+    measured.then_some(()).ok_or(GateMiss::PlatformUnmeasured)
+}
+
+/// Funnel conjunct: only `NoDraft` admits.
+fn funnel_admits(draft: DraftRead) -> Result<(), GateMiss> {
+    match draft {
+        DraftRead::NoDraft => Ok(()),
+        DraftRead::Draft => Err(GateMiss::DraftInComposer),
+        DraftRead::Unknown => Err(GateMiss::DraftUnknown),
+    }
+}
+
+use crate::terminal::graceful_exit::RegistryRecord;
+
+/// Registry conjunct: exactly `idle` admits. Never through
+/// `claude_activity::classify_from_record`, which folds `waiting` into `Idle`.
+fn registry_admits(record: &Result<RegistryRecord, String>) -> Result<(), GateMiss> {
+    match record.as_ref().map(|r| r.status.as_str()) {
+        Ok("idle") => Ok(()),
+        Ok(_) => Err(GateMiss::RegistryNotIdle),
+        Err(_) => Err(GateMiss::RegistryUnknown),
+    }
+}
+
+/// Which session's transcript the countdown and queued-notice conjuncts read:
+/// the session the live process's OWN record names, and only when that is the
+/// message's target. A `/clear` or `/resume` moves a live process to another
+/// session while the lifecycle record still names the old one, so the record
+/// is the key; a record naming no session has no key at all. Session ids are
+/// compared case-insensitively (the transcript lookup lowercases them too).
+fn transcript_session(
+    record: &Result<RegistryRecord, String>,
+    target: &str,
+) -> Result<String, GateMiss> {
+    let record = record.as_ref().map_err(|_| GateMiss::RegistryUnknown)?;
+    let session = record
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(GateMiss::RegistrySessionUnknown)?;
+    if !session.eq_ignore_ascii_case(target.trim()) {
+        return Err(GateMiss::RegistrySessionMismatch);
+    }
+    Ok(session.to_string())
+}
+
+/// The re-read before the paste: still exactly `idle`, still the target
+/// session. Any other answer, an unreadable one included, refuses.
+fn registry_still_admits(
+    record: &Result<RegistryRecord, String>,
+    target: &str,
+) -> Result<(), GateMiss> {
+    registry_admits(record)
+        .and_then(|()| transcript_session(record, target).map(|_| ()))
+        .map_err(|_| GateMiss::RegistryChangedBeforePaste)
+}
+
+/// Countdown conjunct.
+fn countdown_admits(armed: &Result<bool, String>) -> Result<(), GateMiss> {
+    match armed {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GateMiss::CountdownArmed),
+        Err(_) => Err(GateMiss::CountdownUnknown),
+    }
+}
+
+/// Queued-notice conjunct.
+fn queued_admits(outstanding: &Result<bool, String>) -> Result<(), GateMiss> {
+    match outstanding {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GateMiss::QueuedNotice),
+        Err(_) => Err(GateMiss::QueuedNoticeUnknown),
+    }
+}
+
+/// Activity conjunct.
+fn activity_admits(work_child: &Result<bool, String>) -> Result<(), GateMiss> {
+    match work_child {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GateMiss::WorkChild),
+        Err(_) => Err(GateMiss::ActivityUnknown),
+    }
+}
+
+/// The paste gate's decision, pure: admit only when EVERY conjunct holds,
+/// checked in the order the gate reads them — the cheap in-memory ones
+/// (platform, funnel) first, then the process probe, then the registry and
+/// transcript reads and the child census, and the composer on the screen
+/// last, then the registry once more right before the paste. The first
+/// refusal is the one reported.
+fn admit(inputs: &GateInputs) -> Result<(), GateMiss> {
+    platform_admits(inputs.platform_measured)?;
+    funnel_admits(inputs.draft)?;
+    if !inputs.claude_live {
+        return Err(GateMiss::ClaudeNotLive);
+    }
+    registry_admits(&inputs.registry)?;
+    transcript_session(&inputs.registry, &inputs.target_session)?;
+    countdown_admits(&inputs.countdown_armed)?;
+    queued_admits(&inputs.queued_input)?;
+    activity_admits(&inputs.work_child)?;
+    if !inputs.composer_ready {
+        return Err(GateMiss::PromptNotEmpty);
+    }
+    registry_still_admits(&inputs.registry_at_paste, &inputs.target_session)
+}
+
+/// Does `claude` have a direct child that signals work in `snapshot`
+/// ([`crate::session::tracking_health::child_signals_work_in`], the one
+/// predicate every census reads a `claude`'s children through)? `Err` when
+/// the snapshot cannot say: an unknown table, or `claude` not enumerated in
+/// it.
+fn work_child_of(
+    claude: u32,
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> Result<bool, String> {
+    if snapshot.is_unknown() {
+        return Err("the process table is stale or empty".to_string());
+    }
+    if !snapshot.names.contains_key(&claude) && !snapshot.creation_times.contains_key(&claude) {
+        return Err(format!("claude pid {claude} is not in the process table"));
+    }
+    Ok(snapshot
+        .parent_map
+        .get(&claude)
+        .into_iter()
+        .flatten()
+        .any(|&kid| crate::session::tracking_health::child_signals_work_in(kid, claude, snapshot)))
+}
+
+/// The two transcript conjuncts for `claude_session_id`, read from its newest
+/// transcript copy: whether a countdown is armed, and whether queued input is
+/// outstanding since `process_started_ms`. Blocking file I/O.
+fn transcript_conjuncts(
+    claude_session_id: &str,
+    claude_pid: u32,
+    process_started_ms: Option<i64>,
+) -> (Result<bool, String>, Result<bool, String>) {
+    let mut roots = crate::terminal::transcript::find_claude_config_dirs();
+    if let Some(own) =
+        crate::process_capture::process_tree::config_dir_of_pid(claude_pid).map(PathBuf::from)
+    {
+        if !roots.contains(&own) {
+            roots.push(own);
+        }
+    }
+    let copy = crate::session::transcript_facts::find_copies(&roots, claude_session_id)
+        .and_then(crate::session::transcript_facts::newest_copy)
+        .and_then(|copy| {
+            copy.ok_or_else(|| {
+                format!(
+                    "no transcript for session {claude_session_id} under any of {} account \
+                     root(s)",
+                    roots.len()
+                )
+            })
+        });
+    let path = match copy {
+        Ok(copy) => copy.path,
+        Err(why) => return (Err(why.clone()), Err(why)),
+    };
+    let countdown = crate::terminal::limit_stop::transcript_countdown_armed(
+        &path,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let queued = match process_started_ms {
+        Some(since) => crate::session::transcript_facts::queued_input_outstanding_in(&path, since),
+        None => Err("the claude process's start time is unknown".to_string()),
+    };
+    (countdown, queued)
+}
+
+/// Transcript reads in flight, capped at
+/// [`crate::terminal::graceful_exit::MAX_REGISTRY_READS_IN_FLIGHT`]: a read
+/// that overran its budget is abandoned but cannot be cancelled, so without a
+/// cap a hung filesystem would leak a blocking-pool thread on every 10 s tick.
+static TRANSCRIPT_READS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// [`transcript_conjuncts`] off the async executor, bounded by the registry
+/// read's budget ([`crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT`])
+/// and by [`TRANSCRIPT_READS_IN_FLIGHT`]; a full cap reads UNKNOWN.
+async fn read_transcript_conjuncts(
+    claude_session_id: &str,
+    claude_pid: u32,
+    process_started_ms: Option<i64>,
+) -> (Result<bool, String>, Result<bool, String>) {
+    let Some(slot) =
+        crate::terminal::graceful_exit::InFlightRead::claim(&TRANSCRIPT_READS_IN_FLIGHT)
+    else {
+        let why = format!(
+            "{} earlier transcript reads are still in flight",
+            crate::terminal::graceful_exit::MAX_REGISTRY_READS_IN_FLIGHT
+        );
+        return (Err(why.clone()), Err(why));
+    };
+    let session = claude_session_id.to_string();
+    let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        // Released when the read ENDS, not when the caller stops waiting.
+        let _slot = slot;
+        transcript_conjuncts(&session, claude_pid, process_started_ms)
+    });
+    let timeout = crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT;
+    let why = match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(both)) => return both,
+        Ok(Err(e)) => format!("the transcript read failed ({e})"),
+        Err(_) => format!("the transcript read exceeded {timeout:?}"),
+    };
+    (Err(why.clone()), Err(why))
+}
+
+/// The paste gate as one step (plan `2026-10-28-one-session-lifecycle-authority`
+/// Phase 81, architecture §L-c): find the terminal, then read every conjunct
+/// in [`admit`]'s order — platform and funnel (in memory), the process probe
+/// and [`claude_live`], the outermost `claude`'s raw registry status, the
+/// transcript's countdown and queued notice, its work children over the
+/// probe's own snapshot, and [`typed_prompt_ready`] on a fresh screen read
+/// late, then the registry re-read, so the final checks before the paste see
+/// the pane as it is now. A refusal stops the reads there; the full set is
+/// then decided by [`admit`].
+/// Hands back the live terminal, which the `Terminal` arm injects into.
+async fn paste_gate(
     terminal_manager: Option<&Arc<crate::terminal::TerminalManager>>,
     terminal_id: &str,
-    typed: bool,
+    claude_session_id: &str,
 ) -> Result<Arc<crate::terminal::session::TerminalSession>, GateMiss> {
     let tm = terminal_manager.ok_or(GateMiss::NoManager)?;
     let term = tm.get(terminal_id).ok_or(GateMiss::Gone)?;
-    if !term.looks_idle_quiescent(IDLE_QUIESCENCE_DEBOUNCE).await {
-        return Err(GateMiss::NotIdle);
+
+    // In memory first.
+    let platform_measured = paste_arm_measured_here();
+    platform_admits(platform_measured)?;
+    let draft = DraftRead::of(&term.draft_state());
+    funnel_admits(draft)?;
+
+    // The process probe: one fresh look, whose snapshot the activity
+    // conjunct reads too. The probe can take seconds (a process-table walk);
+    // anything typed meanwhile is seen by the screen check that ends the gate.
+    let Some(root) = term.child_pid() else {
+        return Err(GateMiss::ClaudeNotLive);
+    };
+    let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
+    let probe = look.probe(root, &[]);
+    claude_live(&probe, pid_reads_its_terminal)?;
+    let crate::terminal::graceful_exit::ClaudeProbe::Readable(pane) = &probe else {
+        return Err(GateMiss::ClaudeNotLive);
+    };
+    let Some(&top) = pane.subtree_claude.first() else {
+        return Err(GateMiss::ClaudeNotLive);
+    };
+
+    // The file reads. The transcript is keyed on the session the live
+    // process's own record names, and only when that is the target.
+    let registry = crate::terminal::graceful_exit::registry_status_for(top).await;
+    if let Err(why) = &registry {
+        debug!("session_message_poller: terminal {terminal_id}: registry unread: {why}");
     }
-    if typed {
-        // Process probe FIRST, screen check LAST: the probe can take seconds
-        // (a process-table snapshot is a PowerShell/CIM call on Windows), and
-        // anything the operator types or any `/exit` in that window must be
-        // seen by the check that immediately precedes the paste. Same order
-        // as `graceful_exit::drive_graceful_exit` (probe, then screen, then write).
-        let probe =
-            crate::terminal::graceful_exit::probe_claude_under(term.child_pid(), Vec::new()).await;
-        claude_live(&probe, pid_reads_its_terminal)?;
-        typed_prompt_ready(&term.grid_screen())?;
+    registry_admits(&registry)?;
+    let session = transcript_session(&registry, claude_session_id)?;
+    let started_ms = (top.started_at > 0).then(|| top.started_at * 1000);
+    let (countdown_armed, queued_input) =
+        read_transcript_conjuncts(&session, top.pid, started_ms).await;
+    for why in [&countdown_armed, &queued_input]
+        .into_iter()
+        .filter_map(|r| r.as_ref().err())
+    {
+        debug!("session_message_poller: terminal {terminal_id}: transcript unread: {why}");
     }
+    countdown_admits(&countdown_armed)?;
+    queued_admits(&queued_input)?;
+    let work_child = work_child_of(top.pid, look.snapshot());
+    activity_admits(&work_child)?;
+
+    // The registry once more, then the screen LAST: a turn that began while
+    // the reads above ran shows in the record (it turns `busy`) even when the
+    // screen has not repainted yet, and the screen read stays the final check
+    // before the paste, so nothing typed during the (bounded, up to
+    // `REGISTRY_READ_TIMEOUT`) re-read goes unseen.
+    let registry_at_paste = crate::terminal::graceful_exit::registry_status_for(top).await;
+    let composer_ready = typed_prompt_ready(&term.grid_screen()).is_ok();
+    if !composer_ready {
+        return Err(GateMiss::PromptNotEmpty);
+    }
+    admit(&GateInputs {
+        platform_measured,
+        draft,
+        claude_live: true,
+        target_session: claude_session_id.to_string(),
+        registry,
+        countdown_armed,
+        queued_input,
+        work_child,
+        composer_ready,
+        registry_at_paste,
+    })?;
     Ok(term)
 }
 
@@ -1640,8 +2088,9 @@ enum Inject {
 /// Report one idle-gate miss for `msg`: the substrate case (`NoManager`) is
 /// warned once per tick via `no_manager_warned` and NOT counted (it is not a
 /// property of the target); `Gone` / `ClaudeNotLive` count as
-/// `target_not_live`; `NotIdle` / `PromptNotEmpty` count as `pty_never_idle`,
-/// with the specific on the log.
+/// `target_not_live`; every other miss — a live `claude` one of the paste
+/// gate's conjuncts refuses — counts as `pty_never_idle`, with the specific
+/// conjunct on the log.
 #[allow(clippy::too_many_arguments)]
 async fn report_gate_miss(
     ctx: &SurfaceCtx<'_>,
@@ -1653,21 +2102,17 @@ async fn report_gate_miss(
     now: Instant,
     no_manager_warned: &mut bool,
 ) {
-    let reason = match miss {
-        GateMiss::NoManager => {
-            if !*no_manager_warned {
-                warn!(
-                    "session_message_poller: TerminalManager unavailable this tick — every \
-                     PTY-targeted message stays pending (first: msg {} for session \
-                     {to_session})",
-                    msg.message_id
-                );
-                *no_manager_warned = true;
-            }
-            return;
+    let Some(reason) = coarse_reason(miss) else {
+        if !*no_manager_warned {
+            warn!(
+                "session_message_poller: TerminalManager unavailable this tick — every \
+                 PTY-targeted message stays pending (first: msg {} for session \
+                 {to_session})",
+                msg.message_id
+            );
+            *no_manager_warned = true;
         }
-        GateMiss::Gone | GateMiss::ClaudeNotLive => BlockReason::TargetNotLive,
-        GateMiss::NotIdle | GateMiss::PromptNotEmpty => BlockReason::PtyNeverIdle,
+        return;
     };
     debug!(
         "session_message_poller: terminal {terminal_id}: {} — msg {} stays pending",
@@ -1680,7 +2125,34 @@ async fn report_gate_miss(
     surface_blocked_delivery(ctx, tracker, msg, to_session, reason, miss.detail(), now).await;
 }
 
-/// One delivery pass: pull pending → resolve → (idle-gate for PTY) → inject via
+/// The coarse coord reason a gate miss is counted under, or `None` for the
+/// substrate case (`NoManager`), which is warned once per tick and not
+/// counted. A process absence is `target_not_live`; a live `claude` that one
+/// of the paste gate's conjuncts refuses is `pty_never_idle`. Exhaustive on
+/// purpose: a new conjunct's miss must be placed here.
+fn coarse_reason(miss: GateMiss) -> Option<BlockReason> {
+    match miss {
+        GateMiss::NoManager => None,
+        GateMiss::Gone | GateMiss::ClaudeNotLive => Some(BlockReason::TargetNotLive),
+        GateMiss::PlatformUnmeasured
+        | GateMiss::DraftInComposer
+        | GateMiss::DraftUnknown
+        | GateMiss::RegistryNotIdle
+        | GateMiss::RegistryUnknown
+        | GateMiss::RegistrySessionMismatch
+        | GateMiss::RegistrySessionUnknown
+        | GateMiss::RegistryChangedBeforePaste
+        | GateMiss::CountdownArmed
+        | GateMiss::CountdownUnknown
+        | GateMiss::QueuedNotice
+        | GateMiss::QueuedNoticeUnknown
+        | GateMiss::WorkChild
+        | GateMiss::ActivityUnknown
+        | GateMiss::PromptNotEmpty => Some(BlockReason::PtyNeverIdle),
+    }
+}
+
+/// One delivery pass: pull pending → resolve → (paste gate for PTY) → inject via
 /// the in-process primitive → mark delivered. Returns `Err` only for a
 /// tick-level failure (no JWT, coord unreachable, decode) — a per-message
 /// resolution miss, idle-skip or refused inject leaves the message pending
@@ -1825,8 +2297,11 @@ async fn deliver_once(
         // admitted on.
         let inject = match &target {
             ResolvedTarget::Sdk { task_run_id } => Inject::Sdk(task_run_id.clone()),
-            ResolvedTarget::Terminal { terminal_id, .. } => {
-                match idle_gate(terminal_manager.as_ref(), terminal_id, true).await {
+            ResolvedTarget::Terminal {
+                terminal_id,
+                claude_session_id,
+            } => {
+                match paste_gate(terminal_manager.as_ref(), terminal_id, claude_session_id).await {
                     Ok(term) => Inject::Terminal(term),
                     Err(miss) => {
                         report_gate_miss(
@@ -3269,13 +3744,13 @@ mod tests {
         let skip_at = loop_src
             .find("skip_finished_recipient(")
             .expect("deliver_once applies the finished-recipient hold");
-        let idle_at = loop_src
-            .find("idle_gate(")
-            .expect("deliver_once gates the typed terminal on idle");
+        let gate_at = loop_src
+            .find("paste_gate(")
+            .expect("deliver_once gates the typed terminal through the paste gate");
         assert!(
-            resolve_at < skip_at && skip_at < idle_at,
-            "skip_finished_recipient must come after resolve_target and before idle_gate \
-             (resolve {resolve_at}, skip {skip_at}, idle {idle_at})"
+            resolve_at < skip_at && skip_at < gate_at,
+            "skip_finished_recipient must come after resolve_target and before paste_gate \
+             (resolve {resolve_at}, skip {skip_at}, gate {gate_at})"
         );
     }
 
@@ -3521,7 +3996,351 @@ mod tests {
             .contains("no live foreground claude"));
         assert_ne!(
             GateMiss::PromptNotEmpty.detail(),
-            GateMiss::NotIdle.detail()
+            GateMiss::RegistryNotIdle.detail()
         );
+    }
+
+    // ---- the paste gate's conjuncts (lifecycle plan Phase 81) --------------
+
+    /// The input every conjunct admits.
+    fn record(status: &str, session: Option<&str>) -> Result<RegistryRecord, String> {
+        Ok(RegistryRecord {
+            status: status.to_string(),
+            session_id: session.map(str::to_string),
+        })
+    }
+
+    const TARGET: &str = "0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
+
+    fn all_pass() -> GateInputs {
+        GateInputs {
+            platform_measured: true,
+            draft: DraftRead::NoDraft,
+            claude_live: true,
+            target_session: TARGET.to_string(),
+            registry: record("idle", Some(TARGET)),
+            countdown_armed: Ok(false),
+            queued_input: Ok(false),
+            work_child: Ok(false),
+            composer_ready: true,
+            registry_at_paste: record("idle", Some(TARGET)),
+        }
+    }
+
+    /// The all-pass input admits — the partner every refusal below flips.
+    #[test]
+    fn the_all_pass_input_admits() {
+        assert_eq!(admit(&all_pass()), Ok(()));
+    }
+
+    /// Each conjunct refuses ALONE, under its own miss: one field changed
+    /// from the all-pass input flips `admit` from Ok to that miss. A gate
+    /// that dropped a conjunct would leave its row admitting.
+    #[test]
+    fn each_conjunct_refuses_alone() {
+        type Mutate = fn(&mut GateInputs);
+        let cases: [(&str, Mutate, GateMiss); 19] = [
+            (
+                "platform",
+                |i| i.platform_measured = false,
+                GateMiss::PlatformUnmeasured,
+            ),
+            (
+                "funnel draft",
+                |i| i.draft = DraftRead::Draft,
+                GateMiss::DraftInComposer,
+            ),
+            (
+                "funnel unknown",
+                |i| i.draft = DraftRead::Unknown,
+                GateMiss::DraftUnknown,
+            ),
+            (
+                "claude live",
+                |i| i.claude_live = false,
+                GateMiss::ClaudeNotLive,
+            ),
+            (
+                "registry waiting",
+                |i| i.registry = record("waiting", Some(TARGET)),
+                GateMiss::RegistryNotIdle,
+            ),
+            (
+                "registry busy",
+                |i| i.registry = record("busy", Some(TARGET)),
+                GateMiss::RegistryNotIdle,
+            ),
+            (
+                "registry unknown",
+                |i| i.registry = Err("no record".to_string()),
+                GateMiss::RegistryUnknown,
+            ),
+            (
+                "registry other session",
+                |i| i.registry = record("idle", Some("11111111-2222-4333-8444-555555555555")),
+                GateMiss::RegistrySessionMismatch,
+            ),
+            (
+                "registry no session",
+                |i| i.registry = record("idle", None),
+                GateMiss::RegistrySessionUnknown,
+            ),
+            (
+                "re-read busy",
+                |i| i.registry_at_paste = record("busy", Some(TARGET)),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "re-read unreadable",
+                |i| i.registry_at_paste = Err("overran".to_string()),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "re-read other session",
+                |i| i.registry_at_paste = record("idle", Some("other")),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "countdown armed",
+                |i| i.countdown_armed = Ok(true),
+                GateMiss::CountdownArmed,
+            ),
+            (
+                "countdown unknown",
+                |i| i.countdown_armed = Err("unreadable".to_string()),
+                GateMiss::CountdownUnknown,
+            ),
+            (
+                "queued",
+                |i| i.queued_input = Ok(true),
+                GateMiss::QueuedNotice,
+            ),
+            (
+                "queued unknown",
+                |i| i.queued_input = Err("unreadable".to_string()),
+                GateMiss::QueuedNoticeUnknown,
+            ),
+            (
+                "work child",
+                |i| i.work_child = Ok(true),
+                GateMiss::WorkChild,
+            ),
+            (
+                "activity unknown",
+                |i| i.work_child = Err("stale table".to_string()),
+                GateMiss::ActivityUnknown,
+            ),
+            (
+                "composer",
+                |i| i.composer_ready = false,
+                GateMiss::PromptNotEmpty,
+            ),
+        ];
+        for (name, mutate, want) in cases {
+            let mut inputs = all_pass();
+            mutate(&mut inputs);
+            assert_eq!(admit(&inputs), Err(want), "{name}");
+            // The detail names the conjunct, and is not another miss's.
+            assert!(!want.detail().is_empty(), "{name}");
+        }
+    }
+
+    /// The registry admits exactly `idle`: a status this build does not know,
+    /// an empty one, and `Idle` in another case are all refused.
+    #[test]
+    fn the_registry_admits_exactly_idle() {
+        assert_eq!(registry_admits(&record("idle", Some(TARGET))), Ok(()));
+        for status in ["waiting", "shell", "Idle", "", "idle ", "compacting"] {
+            assert_eq!(
+                registry_admits(&record(status, Some(TARGET))),
+                Err(GateMiss::RegistryNotIdle),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// The composer is the last check: with every conjunct refusing, the
+    /// first in order is reported, and the composer only when all else
+    /// passes.
+    #[test]
+    fn the_first_refusing_conjunct_is_the_one_reported() {
+        let mut inputs = all_pass();
+        inputs.composer_ready = false;
+        inputs.work_child = Ok(true);
+        assert_eq!(admit(&inputs), Err(GateMiss::WorkChild));
+        inputs.draft = DraftRead::Draft;
+        assert_eq!(admit(&inputs), Err(GateMiss::DraftInComposer));
+        inputs.platform_measured = false;
+        assert_eq!(admit(&inputs), Err(GateMiss::PlatformUnmeasured));
+    }
+
+    /// The transcript key is the record's own session, and only when it is
+    /// the target: the wiring that decides WHICH transcript the countdown and
+    /// queued-notice conjuncts read.
+    #[test]
+    fn the_transcript_is_keyed_on_the_record_s_session_when_it_is_the_target() {
+        let upper = TARGET.to_ascii_uppercase();
+        assert_eq!(
+            transcript_session(&record("idle", Some(upper.as_str())), TARGET),
+            Ok(upper.clone()),
+            "the record's own spelling is the key"
+        );
+        assert_eq!(
+            transcript_session(&record("idle", Some(TARGET)), "someone-else"),
+            Err(GateMiss::RegistrySessionMismatch)
+        );
+        assert_eq!(
+            transcript_session(&record("idle", Some("  ")), TARGET),
+            Err(GateMiss::RegistrySessionUnknown)
+        );
+        assert_eq!(
+            transcript_session(&Err("x".to_string()), TARGET),
+            Err(GateMiss::RegistryUnknown)
+        );
+    }
+
+    /// The funnel's three states map onto the gate's.
+    #[test]
+    fn draft_read_maps_every_funnel_state() {
+        use crate::terminal::input_funnel::{DraftUnknownReason, PaneDraftState};
+        assert_eq!(DraftRead::of(&PaneDraftState::NoDraft), DraftRead::NoDraft);
+        assert_eq!(
+            DraftRead::of(&PaneDraftState::Unknown {
+                reason: DraftUnknownReason::NotObservedFromSpawn
+            }),
+            DraftRead::Unknown
+        );
+    }
+
+    /// Every miss maps onto a coarse reason: a process absence is
+    /// `target_not_live`, a live `claude` the gate refuses is
+    /// `pty_never_idle`, and only the substrate case is uncounted.
+    #[test]
+    fn gate_misses_map_onto_the_coarse_reasons() {
+        assert_eq!(coarse_reason(GateMiss::NoManager), None);
+        assert_eq!(
+            coarse_reason(GateMiss::Gone),
+            Some(BlockReason::TargetNotLive)
+        );
+        assert_eq!(
+            coarse_reason(GateMiss::ClaudeNotLive),
+            Some(BlockReason::TargetNotLive)
+        );
+        for miss in [
+            GateMiss::PlatformUnmeasured,
+            GateMiss::DraftInComposer,
+            GateMiss::DraftUnknown,
+            GateMiss::RegistryNotIdle,
+            GateMiss::RegistryUnknown,
+            GateMiss::RegistrySessionMismatch,
+            GateMiss::RegistrySessionUnknown,
+            GateMiss::RegistryChangedBeforePaste,
+            GateMiss::CountdownArmed,
+            GateMiss::CountdownUnknown,
+            GateMiss::QueuedNotice,
+            GateMiss::QueuedNoticeUnknown,
+            GateMiss::WorkChild,
+            GateMiss::ActivityUnknown,
+            GateMiss::PromptNotEmpty,
+        ] {
+            assert_eq!(
+                coarse_reason(miss),
+                Some(BlockReason::PtyNeverIdle),
+                "{miss:?}"
+            );
+        }
+    }
+
+    /// Every conjunct's miss names itself on the log line.
+    #[test]
+    fn every_conjunct_miss_has_its_own_detail() {
+        let misses = [
+            GateMiss::PlatformUnmeasured,
+            GateMiss::DraftInComposer,
+            GateMiss::DraftUnknown,
+            GateMiss::ClaudeNotLive,
+            GateMiss::RegistryNotIdle,
+            GateMiss::RegistryUnknown,
+            GateMiss::RegistrySessionMismatch,
+            GateMiss::RegistrySessionUnknown,
+            GateMiss::RegistryChangedBeforePaste,
+            GateMiss::CountdownArmed,
+            GateMiss::CountdownUnknown,
+            GateMiss::QueuedNotice,
+            GateMiss::QueuedNoticeUnknown,
+            GateMiss::WorkChild,
+            GateMiss::ActivityUnknown,
+            GateMiss::PromptNotEmpty,
+        ];
+        let details: std::collections::HashSet<&str> = misses.iter().map(|m| m.detail()).collect();
+        assert_eq!(details.len(), misses.len(), "two misses share a detail");
+    }
+
+    /// On Windows the arm refuses until a later phase measures it; elsewhere
+    /// it is measured. Flipping the const is the only way to change this.
+    #[test]
+    fn the_paste_arm_is_unmeasured_on_windows_only() {
+        assert_eq!(paste_arm_measured_here(), !cfg!(windows));
+        assert_eq!(
+            platform_admits(paste_arm_measured_here()).is_err(),
+            cfg!(windows)
+        );
+    }
+
+    /// The activity conjunct over a scripted table: a shell child is work, no
+    /// child is none, and a table that does not enumerate the `claude` (or is
+    /// stale) is UNKNOWN.
+    #[test]
+    fn work_child_of_reads_the_snapshot_and_refuses_an_unknown_one() {
+        use crate::process_capture::process_tree::ProcessSnapshot;
+        let mut snap = ProcessSnapshot {
+            stale: false,
+            ..ProcessSnapshot::default()
+        };
+        snap.parent_map.insert(1, vec![42]);
+        snap.names.insert(42, "claude".to_string());
+        snap.creation_times.insert(42, 1_000);
+        assert_eq!(work_child_of(42, &snap), Ok(false));
+        snap.parent_map.insert(42, vec![43]);
+        snap.names.insert(43, "bash".to_string());
+        snap.creation_times.insert(43, 5_000);
+        assert_eq!(work_child_of(42, &snap), Ok(true));
+        assert!(work_child_of(99, &snap).is_err());
+        snap.stale = true;
+        assert!(work_child_of(42, &snap).is_err());
+    }
+
+    // ---- the retirement backstop's marker ----------------------------------
+
+    /// Reds only when someone sets the marker to a malformed value.
+    #[test]
+    fn paste_arm_kept_by_is_none_or_a_decision_record() {
+        if let Some(marker) = PASTE_ARM_KEPT_BY {
+            assert!(
+                is_decision_record_ref(marker),
+                "PASTE_ARM_KEPT_BY must be `decision_record/<name>@v<N>`, got {marker:?}"
+            );
+        }
+    }
+
+    /// The validator's partners: the form it admits, and each way off it.
+    #[test]
+    fn is_decision_record_ref_admits_only_the_form() {
+        assert!(is_decision_record_ref("decision_record/keep-paste-arm@v1"));
+        assert!(is_decision_record_ref("decision_record/keep_paste.arm@v12"));
+        for bad in [
+            "",
+            "keep-paste-arm@v1",
+            "decision_record/@v1",
+            "decision_record/keep-paste-arm",
+            "decision_record/keep-paste-arm@v",
+            "decision_record/keep-paste-arm@1",
+            "decision_record/keep-paste-arm@v01",
+            "decision_record/keep paste@v1",
+            "decision_record/keep-paste-arm@v1x",
+            "policy/keep-paste-arm@v1",
+        ] {
+            assert!(!is_decision_record_ref(bad), "{bad:?}");
+        }
     }
 }

@@ -1,0 +1,69 @@
+{
+ "id": "T35",
+ "cell": "no-stalled",
+ "title": "D21 over a Finished declaration: Report continue_exhausted, never `stalled`",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T35 | a loop ended by two declines, and a loop ended by `ScheduleWakeup{stop:true}` (S8) | 0 armed after the end; no `stalled` over a `Finished` declaration | drop the keepalive budget |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D21",
+    "action": "report",
+    "detection": "ContinueExhausted",
+    "no_caps": [
+     "MarkStalled"
+    ]
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "custody",
+   "at": -1,
+   "trees": [
+    [
+     "/w",
+     {
+      "c": "dirty",
+      "reason": "uncommitted"
+     }
+    ]
+   ]
+  }
+ ],
+ "state": {
+  "ledger": {
+   "continues": [
+    {
+     "at": -25,
+     "items": [
+      "custody:/w"
+     ]
+    },
+    {
+     "at": -14,
+     "items": [
+      "custody:/w"
+     ]
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "StalledOverFinished"
+   ],
+   "why": "D21 writes `stalled` over the Finished declaration"
+  }
+ ]
+}

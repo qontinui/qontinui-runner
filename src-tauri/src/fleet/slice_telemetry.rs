@@ -12,6 +12,11 @@
 //!
 //! * `memory.current`, `memory.high`, `memory.max`;
 //! * the `memory.events` `high` / `max` / `oom_kill` counters;
+//! * `memory.swap.current` and the `memory.stat` `swapcached` key: the swap
+//!   charged to the slice, and the swap cache charged to its memory side,
+//!   which is usually but not always inside that swap (see `swap.rs`) (plan
+//!   `2026-11-28-devops-nawa-swap-alert-open-five-days-because-no-surface-reads-per-cgroup-swap`,
+//!   Phase 3);
 //! * PSI `memory` / `cpu` / `io` `some` / `full` `avg10` / `avg60` from the
 //!   slice's own `*.pressure` files, and the same from `/proc/pressure/*` for
 //!   the whole system;
@@ -19,7 +24,10 @@
 //!   the host's CPU split into session work, CI and the unattributed rest
 //!   (`cpu`, which documents what each class is made of);
 //! * the session class's memory, from the `memory.current` of the same
-//!   cgroups that split classes as session work (`cpu::memory`).
+//!   cgroups that split classes as session work (`cpu::memory`);
+//! * which cgroups hold the host's swap, from `memory.swap.current` of every
+//!   cgroup to depth 3 (`swap`, which says why the host's swap gauges are not
+//!   enough).
 //!
 //! # Not supported is not zero
 //!
@@ -30,7 +38,9 @@
 //! The same discipline holds inside a Linux read: a file that is missing or
 //! does not parse leaves its key ABSENT from the JSON, and cgroup v2's literal
 //! `max` (no limit) is kept as the string `"max"` rather than being turned
-//! into a number.
+//! into a number. Inside `swap_attribution`, whose keys are a fixed contract
+//! with coord's alert detail, an unmeasured value is `null` instead, and a
+//! host with no swap accounting carries no `swap_attribution` at all.
 //!
 //! # Shape on the wire
 //!
@@ -38,15 +48,23 @@
 //! qontinui-web, which describe `cgroup_slices` as keyed by slice. The CPU
 //! keys extend that contract: a `cpu` object inside each watched slice's
 //! entry, and `cpu_attribution`, a top-level key that is not a slice; the
-//! session class's memory is the other, `memory_attribution`:
+//! session class's memory is another, `memory_attribution`, and the swap
+//! breakdown the third, `swap_attribution` (its full key set is in the `swap`
+//! module):
 //!
 //! ```text
 //! cgroup_slices = {"ci-runners.slice": {"memory_current": N,
 //!                  "memory_high": N | "max", "memory_max": N | "max",
 //!                  "events": {"high": N, "max": N, "oom_kill": N},
+//!                  "memory_swap_current": N, "swapcached": N,
 //!                  "cpu": {"usage_delta_usec": N, "interval_usec": N}},
 //!                  "cpu_attribution": {"session_usec": N, "ci_usec": N, ...},
-//!                  "memory_attribution": {"session_bytes": N, ...}}
+//!                  "memory_attribution": {"session_bytes": N, ...},
+//!                  "swap_attribution": {"maxdepth": 3,
+//!                      "depth1_sum_bytes": N | null, "cgroups_unread": n,
+//!                      "rows": [{"path": "ci.slice/ci-runners.slice",
+//!                                "depth": 2, "swap_bytes": N,
+//!                                "swapcached_bytes": N | null}, ...]}}
 //! psi           = {"system": {"memory": {"some": {"avg10": f, "avg60": f},
 //!                                        "full": {...}}, "cpu": ..., "io": ...},
 //!                  "slices": {"ci-runners.slice": {"memory": ..., ...}}}
@@ -74,6 +92,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 mod cpu;
+mod swap;
 
 /// The slices watched, in publish order. A slice that does not exist on the
 /// machine is absent from the published map.
@@ -136,6 +155,19 @@ pub(crate) fn parse_limit(text: &str) -> Option<CgLimit> {
 /// `memory.current`: a decimal byte count. `max` is not a valid reading here.
 pub(crate) fn parse_bytes(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok()
+}
+
+/// One key of a `memory.stat` file (`key value` lines, bytes for the size
+/// keys). `None` when the key is not there or its value does not parse: a
+/// `memory.stat` with no `swapcached` line is no reading, never `0`.
+pub(crate) fn parse_stat_key(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        if it.next() != Some(key) {
+            return None;
+        }
+        it.next()?.parse::<u64>().ok()
+    })
 }
 
 /// The `memory.events` counters the alert reads.
@@ -236,6 +268,17 @@ fn read_slice_memory(dir: &Path) -> Option<Value> {
     }
     if let Some(ev) = read(&dir.join("memory.events")).and_then(|t| parse_memory_events(&t)) {
         m.insert("events".into(), json!(ev));
+    }
+    // Swap charged to the slice, its descendants included (the file is
+    // hierarchical), and the swap cache charged to its memory side. The two
+    // are separate charges and need not land on the same cgroup, so
+    // `swapcached` can exceed `memory_swap_current`: never subtract one from
+    // the other as a floor.
+    if let Some(v) = read(&dir.join("memory.swap.current")).and_then(|t| parse_bytes(&t)) {
+        m.insert("memory_swap_current".into(), json!(v));
+    }
+    if let Some(v) = read(&dir.join("memory.stat")).and_then(|t| parse_stat_key(&t, "swapcached")) {
+        m.insert("swapcached".into(), json!(v));
     }
     (!m.is_empty()).then_some(Value::Object(m))
 }
@@ -420,8 +463,8 @@ pub(crate) fn read_psi(proc_pressure: &Path) -> Map<String, Value> {
 /// Assemble the three fields from the two roots. `None` fields stay `None`
 /// (unmeasured); a slices map with no watched slice in it is a real answer:
 /// the unified hierarchy was read and none of the watched slices exists here.
-/// From the first call on such a map can still hold `memory_attribution`, and
-/// from the second `cpu_attribution`.
+/// From the first call on such a map can still hold `memory_attribution` and
+/// `swap_attribution` (`swap`), and from the second `cpu_attribution`.
 ///
 /// The CPU keys of `cgroup_slices` are deltas since the previous call for the
 /// same `cgroup_root`, which this keeps between calls, so a first call carries
@@ -459,6 +502,7 @@ pub(crate) fn collect_from(cgroup_root: &Path, proc_pressure: &Path) -> SliceTel
         crate::ci_node::cgroup::dispatch_counts,
         &mut mem,
     );
+    swap::attach(cgroup_root, &mut mem);
     let system = read_psi(proc_pressure);
 
     let psi = if system.is_empty() && slice_psi.is_empty() {
@@ -719,6 +763,85 @@ mod tests {
     fn off_linux_the_live_reading_is_not_supported() {
         let t = collect();
         assert_eq!(t, SliceTelemetry::not_supported());
+    }
+
+    #[test]
+    fn stat_key_reads_one_key_and_an_absent_key_is_none() {
+        let stat = "anon 10\nswapcached 4096\nshmem 7\n";
+        assert_eq!(parse_stat_key(stat, "swapcached"), Some(4096));
+        assert_eq!(parse_stat_key(stat, "shmem"), Some(7));
+        assert_eq!(
+            parse_stat_key("anon 10\nfile 2\n", "swapcached"),
+            None,
+            "a memory.stat with no swapcached line: no reading, not 0"
+        );
+        assert_eq!(parse_stat_key("swapcached lots\n", "swapcached"), None);
+        assert_eq!(parse_stat_key("swapcached\n", "swapcached"), None);
+        assert_eq!(
+            parse_stat_key("swapcached_total 5\n", "swapcached"),
+            None,
+            "a key is matched whole"
+        );
+    }
+
+    /// No `memory.swap.current` anywhere is swap accounting absent: the
+    /// published map carries no `swap_attribution` key and no per-slice swap
+    /// keys, never zeros.
+    #[test]
+    fn no_swap_accounting_publishes_no_swap_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(r, "cgroup.controllers", "memory\n");
+        write(r, "ci.slice/memory.current", "9000\n");
+        write(r, "ci.slice/ci-runners.slice/memory.current", "900\n");
+        let t = collect_from(r, &r.join("no-proc/pressure"));
+        let slices = t.cgroup_slices.unwrap();
+        assert!(slices.get(swap::SWAP_ATTRIBUTION_KEY).is_none());
+        let runners = &slices["ci-runners.slice"];
+        assert_eq!(runners["memory_current"], json!(900));
+        assert!(runners.get("memory_swap_current").is_none());
+        assert!(runners.get("swapcached").is_none());
+    }
+
+    /// The payload builder the 30 s publish reads (`collect_from` ->
+    /// `read_slice_memory`) carries each watched slice's swap and swap cache,
+    /// and the `swap_attribution` breakdown beside the slices, from its first
+    /// read. A watched slice without the files has neither key.
+    #[test]
+    fn collect_from_carries_slice_swap_and_the_swap_attribution() {
+        use swap::fixture::{nawa_swap_tree, row_paths, MIB, NAWA_DEPTH1_SUM, VM_SCOPE};
+        let d = nawa_swap_tree();
+        let r = d.path();
+        let builds = "user.slice/user-1000.slice/user@1000.service/agent.slice/agent-builds.slice";
+        write(r, &format!("{builds}/memory.current"), "800\n");
+        write(r, &format!("{builds}/memory.stat"), "anon 800\n");
+        let procfs = tempfile::tempdir().unwrap();
+        let slices = collect_from(r, &procfs.path().join("pressure"))
+            .cgroup_slices
+            .unwrap();
+        let runners = &slices["ci-runners.slice"];
+        assert_eq!(runners["memory_swap_current"], json!(12_493 * MIB));
+        assert_eq!(runners["swapcached"], json!(3_100 * MIB));
+        let builds = &slices["agent-builds.slice"];
+        assert_eq!(builds["memory_current"], json!(800));
+        assert!(
+            builds.get("memory_swap_current").is_none(),
+            "no file: absent, not 0"
+        );
+        assert!(builds.get("swapcached").is_none(), "no key: absent, not 0");
+        let a = &slices[swap::SWAP_ATTRIBUTION_KEY];
+        assert_eq!(a["depth1_sum_bytes"], json!(NAWA_DEPTH1_SUM));
+        assert_eq!(a["cgroups_unread"], json!(0));
+        assert_eq!(
+            row_paths(a),
+            vec![
+                "ci.slice".to_string(),
+                format!("ci.slice/ci-winvm.slice/{VM_SCOPE}"),
+                "ci.slice/ci-runners.slice".to_string(),
+                "system.slice".to_string(),
+                "user.slice/user-1000.slice/user@1000.service".to_string(),
+            ]
+        );
     }
 
     /// The payload builder the 30 s publish reads (`publish_once` ->
