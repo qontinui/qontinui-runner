@@ -748,8 +748,8 @@ mod manifest_drift_tests {
             // `/control/actions/batch` (`executeBatchAction`) in favour of the
             // one `controlBatch` contract (`/control/batch-execute`); the
             // runner still serves its own handler. Recorded as a
-            // spawned_followup of plan
-            // 2026-11-11-ui-bridge-request-path-loses-fields-successor: move
+            // spawned_followup cf60e5f2 of plan
+            // 2026-11-11-ui-bridge-request-path-loses-fields-successor-runner-twins-and-non-recurrence: move
             // the runner onto controlBatch and delete this route and line.
             ("POST", "/ui-bridge/control/actions/batch"),
             ("POST", "/ui-bridge/render-log"),
@@ -1068,7 +1068,7 @@ mod manifest_drift_tests {
             // tracked separately.
             ("POST", "/ui-bridge/control/sdk/spawn-headless"),
             // Declared by ui-bridge 0.69.0, the version the runner pins since
-            // plan 2026-11-11-ui-bridge-request-path-loses-fields-successor
+            // plan 2026-11-11-ui-bridge-request-path-loses-fields-successor-runner-twins-and-non-recurrence
             // Phase 6 moved the sibling pin from b154df2a to the release
             // commit 9a1feb68. Known divergence with an owner, not new drift:
             //   - design style-guide/infer + tokens/drift: served by the open
@@ -1076,7 +1076,7 @@ mod manifest_drift_tests {
             //     adopt the shared ui-bridge runtime). Delete these two lines
             //     there.
             //   - element/component capture: no runner handler yet; recorded
-            //     as a spawned_followup of that plan. Delete these two lines
+            //     as spawned_followup a1ff56c1 of that plan. Delete these two lines
             //     with the handler.
             ("POST", "/ui-bridge/design/style-guide/infer"),
             ("POST", "/ui-bridge/design/tokens/drift"),
