@@ -1725,9 +1725,7 @@ mod tests {
             None,
             None,
             None,
-            |_: &serde_json::Value| {
-                Err(canonical_refusal())
-            },
+            |_: &serde_json::Value| Err(canonical_refusal()),
         )
         .expect("a refused telemetry hash must not fail the SDK snapshot fetch");
         assert_eq!(hash, None);
@@ -1774,9 +1772,7 @@ mod tests {
             None,
             None,
             None,
-            |_: &serde_json::Value| {
-                Err(canonical_refusal())
-            },
+            |_: &serde_json::Value| Err(canonical_refusal()),
         )
         .expect("a refused telemetry hash must not fail the SDK snapshot fetch");
         assert_eq!(hash, None);
