@@ -2229,9 +2229,14 @@ enum LaunchDeliveryOutcome {
 /// restart while the ack is spooled. Synchronous and free of I/O, so the dedupe
 /// is tested exactly as both paths run it.
 ///
-/// The spool is consulted before the registration: a spooled ack is written
-/// only while its launch's registration is held, so one written after this
-/// read finds the agent_id still registered.
+/// Both bars — `ack_spooled` and the recent-end bar — are applied only AFTER
+/// the registration succeeds, and a delivery they bar drops it again. A run
+/// task records its end, and settles (and if need be spools) its ack, while it
+/// still holds its registration, so a delivery that registers after that
+/// release always sees the record. `ack_spooled` may come from a snapshot taken
+/// earlier in the pass; an ack spooled after that snapshot belongs to a launch
+/// that started, which the recent-end bar (read here, after registering)
+/// covers for [`RECENT_END_BAR`].
 fn deliver_launch<S>(
     payload: LaunchPayload,
     delivery: LaunchDelivery,
@@ -2242,22 +2247,28 @@ where
     S: FnOnce(LaunchPayload, LaunchStop),
 {
     let agent_id = payload.agent_id;
-    if ack_spooled {
-        info!(
-            "agent_runtime: coord spawn-request agent_id={agent_id} via {} already started on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
-            delivery.label()
-        );
-        return LaunchDeliveryOutcome::AckSpooled;
-    }
-    if launch_recently_ended(agent_id) {
-        info!(
-            "agent_runtime: coord spawn-request agent_id={agent_id} via {} started and ended on this runner within the last {}s — not launched again",
-            delivery.label(),
-            RECENT_END_BAR.as_secs()
-        );
-        return LaunchDeliveryOutcome::RecentlyEnded;
-    }
     match register_launch_stop(agent_id) {
+        // Registered first, then barred: both bars are read while THIS
+        // delivery holds the registration, so neither can race a run task that
+        // records its end (or spools its ack) and then drops its own
+        // registration — a run releases only after both are recorded.
+        Some(registration) if ack_spooled => {
+            drop(registration);
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} already started on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::AckSpooled
+        }
+        Some(registration) if launch_recently_ended(agent_id) => {
+            drop(registration);
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} started and ended on this runner within the last {}s — not launched again",
+                delivery.label(),
+                RECENT_END_BAR.as_secs()
+            );
+            LaunchDeliveryOutcome::RecentlyEnded
+        }
         Some(registration) => {
             info!(
                 "agent_runtime: spawn-request received agent_id={} worktrees={} via {}",
@@ -2640,7 +2651,8 @@ enum ConsumedAnswer {
     Delivered,
     /// 2xx `already_refused`: coord superseded the launch. Not a delivery.
     Superseded,
-    /// 404/409/422: coord's verdict on the ack.
+    /// 404/409/422, or 403 naming `not_target_device`: coord's verdict on the
+    /// ack.
     Rejected,
     /// Anything else: retry, then spool.
     Undelivered,
@@ -2656,7 +2668,8 @@ enum LaunchAckSettlement {
     /// stopped ([`note_launch_superseded`]).
     Superseded,
     /// coord refused it — a 404 (a coord predating the ledger has no route),
-    /// 409 or 422. Its verdict; never spooled.
+    /// 409, 422, or a 403 naming `not_target_device`. Its verdict; never
+    /// spooled.
     Rejected,
     /// Undelivered after every live attempt and written to the session outbox;
     /// the `CoordSync` drain delivers it, and until then it bars a re-launch

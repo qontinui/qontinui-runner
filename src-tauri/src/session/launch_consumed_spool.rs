@@ -19,8 +19,9 @@
 //! so a restart re-lists only launches that never started.
 //!
 //! Same shape as [`super::spawn_report_spool`]: only the retryable class is
-//! spooled ([`classify_consumed_response`] — a 404/409/422 is coord's verdict,
-//! and a 2xx `already_refused` is a supersession; neither is spooled), one deterministic synthetic lane per agent because a
+//! spooled ([`classify_consumed_response`] — a 404/409/422, or a 403 naming
+//! `not_target_device`, is coord's verdict, and a 2xx `already_refused` is a
+//! supersession; neither is spooled), one deterministic synthetic lane per agent because a
 //! launch ack has no coord session, and a replayed duplicate is harmless
 //! (coord's `consumed` stamp is idempotent; assumed of the coord half, which
 //! has not landed yet).
@@ -94,8 +95,9 @@ pub enum ConsumedClass {
     /// `not_target_device` (this device is not the launch's target). Re-sending
     /// cannot change it, so it is neither retried nor spooled.
     Verdict,
-    /// Anything else — `401`/`403` (a credential that may refresh), `408`,
-    /// `429`, any 5xx, or no answer at all: retried, then spooled.
+    /// Anything else — `401`, a `403` not naming `not_target_device` (a
+    /// credential that may refresh), `408`, `429`, any 5xx, or no answer at
+    /// all: retried, then spooled.
     Retry,
 }
 

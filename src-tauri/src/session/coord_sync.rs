@@ -2783,9 +2783,11 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // `{}` under the device credential (see `push_credential_scope`).
             // Classed by `classify_consumed_response`, the same rule the live
             // POST uses, and settled HERE rather than by the generic ladder
-            // below: 2xx Ack; 404/409/422 are coord's verdict (Ack-drop: an
-            // older coord's 404 has no row to close); 401/403/408/429, 5xx and
-            // transport failures retry on this lane's backoff.
+            // below: 2xx Ack (a 2xx `already_refused` is a supersession, also
+            // acked); 404/409/422 and a 403 naming `not_target_device` are
+            // coord's verdict (Ack-drop: an older coord's 404 has no row to
+            // close); any other 401/403, 408, 429, 5xx and transport failures
+            // retry on this lane's backoff.
             let Some(agent_id) = super::launch_consumed_spool::replay_agent(&rec.payload) else {
                 return PushOutcome::PermanentFailure(
                     "launch_consumed_ack payload carries no parseable `agent_id`".to_string(),

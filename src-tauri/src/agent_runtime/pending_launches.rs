@@ -62,8 +62,9 @@
 //!   coord has ALREADY recorded from a stale refusal arriving after it. It
 //!   does nothing for a launch not yet acked: a refusal that lands first closes
 //!   the row, and a later `consumed` for it does not reopen it.
-//! - A `consumed` answer of 404, 409 or 422 is coord's verdict on that ack;
-//!   every other failure is retried and then spooled
+//! - A `consumed` answer of 404, 409, 422, or 403 naming `not_target_device`
+//!   is coord's verdict on that ack; every other failure is retried and then
+//!   spooled
 //!   ([`crate::session::launch_consumed_spool::classify_consumed_response`]).
 //! - coord SUPERSEDES a launch it read as not started and revokes its tokens.
 //!   A launch this runner starts after that is told so twice: `spawn-complete`
@@ -277,7 +278,7 @@ pub(super) fn spooled_ack_agents_in(
 /// [`crate::session::launch_consumed_spool::classify_consumed_response`]: 2xx
 /// `Delivered`, unless its body is coord's `already_refused` (`Superseded`:
 /// coord superseded the launch, and the caller stops the agent); 404/409/422
-/// `Rejected` (coord's verdict — a 404 from a coord that predates the route is
+/// or a 403 naming `not_target_device` `Rejected` (coord's verdict — a 404 from a coord that predates the route is
 /// logged at debug only); every other status and any transport failure
 /// `Undelivered`, which the started launch's settle retries and then spools.
 pub(super) async fn post_launch_consumed(agent_id: uuid::Uuid) -> ConsumedAnswer {
@@ -340,10 +341,11 @@ mod tests {
     use super::super::{
         await_launch_ack_settled, deliver_launch, launch_ack_pending, launch_was_admitted,
         launch_was_superseded, note_launch_ack_settled, note_launch_admitted,
-        note_launch_run_ended, note_launch_started, note_launch_superseded, on_ack_settled,
-        on_spooled_ack_superseded, parse_envelope_payload, recent_end_bars, settle_launch_consumed,
-        spawn_complete_superseded, ConsumedAnswer, LaunchAckSettlement, LaunchDelivery,
-        LaunchDeliveryOutcome, LaunchPayload, LaunchStop, RECENT_END_BAR,
+        note_launch_recently_ended, note_launch_run_ended, note_launch_started,
+        note_launch_superseded, on_ack_settled, on_spooled_ack_superseded, parse_envelope_payload,
+        recent_end_bars, request_agent_stop, settle_launch_consumed, spawn_complete_superseded,
+        ConsumedAnswer, LaunchAckSettlement, LaunchDelivery, LaunchDeliveryOutcome, LaunchPayload,
+        LaunchStop, RECENT_END_BAR,
     };
     use super::{parse_pending_launches, replayable_payload, spooled_ack_agents_in};
     use serde_json::json;
@@ -1203,5 +1205,75 @@ mod tests {
             t0,
             t0 + std::time::Duration::from_secs(600)
         ));
+    }
+
+    /// Review round 4 A1: both bars (a spooled ack, a recent end) are read
+    /// only AFTER this delivery's registration succeeds. While the original
+    /// delivery still holds the registration, a barred agent therefore reads as
+    /// `Running` — the registration is tried first — and once the original
+    /// releases it, the bar applies and the barred delivery leaves no
+    /// registration behind.
+    ///
+    /// Mutant killed: check either bar before `register_launch_stop` (the
+    /// deliveries made while the original is registered would read
+    /// `RecentlyEnded` / `AckSpooled` instead of `Running`).
+    #[test]
+    fn the_bars_are_read_after_the_registration() {
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let mut started: Started = Vec::new();
+        deliver(
+            &mut started,
+            replayed_payload(agent, device),
+            LaunchDelivery::PendingReplay,
+            false,
+        );
+        note_launch_admitted(agent);
+        note_launch_started(agent);
+        // The run task records its end while still holding its registration.
+        note_launch_recently_ended(agent, std::time::Instant::now());
+        for spooled in [false, true] {
+            assert_eq!(
+                deliver(
+                    &mut started,
+                    live_frame_payload(agent, device),
+                    LaunchDelivery::LiveFrame,
+                    spooled
+                ),
+                LaunchDeliveryOutcome::Running,
+                "registration is tried before the bars (spooled={spooled})"
+            );
+        }
+        // The run releases its registration: now the bars apply, and a barred
+        // delivery drops the registration it took.
+        note_launch_run_ended(agent);
+        started.clear();
+        assert_eq!(
+            deliver(
+                &mut started,
+                replayed_payload(agent, device),
+                LaunchDelivery::PendingReplay,
+                true
+            ),
+            LaunchDeliveryOutcome::AckSpooled
+        );
+        assert!(
+            !request_agent_stop(agent),
+            "the barred delivery left no registration"
+        );
+        assert_eq!(
+            deliver(
+                &mut started,
+                replayed_payload(agent, device),
+                LaunchDelivery::PendingReplay,
+                false
+            ),
+            LaunchDeliveryOutcome::RecentlyEnded
+        );
+        assert!(
+            !request_agent_stop(agent),
+            "the barred delivery left no registration"
+        );
+        assert!(started.is_empty());
     }
 }
