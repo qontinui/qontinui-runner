@@ -231,6 +231,15 @@ pub struct BufferQuery {
     pub decoded: Option<bool>,
     #[serde(default)]
     pub strip_ansi: Option<bool>,
+    /// Whether the read acks the pane's flow control
+    /// (`TerminalSession::reset_flow_control`). Default `true`: the
+    /// relay-allowed route and a reconnecting pane rely on the reset.
+    /// `?ack=false` is the side-effect-free read a witness takes (plan
+    /// `2026-10-28-one-session-lifecycle-authority` Phase 81). Every response
+    /// echoes what happened as `flow_control_reset`; a reader that sees no echo
+    /// is talking to an older build, which ignores this and acks.
+    #[serde(default)]
+    pub ack: Option<bool>,
 }
 
 /// Request body for submitting a prompt to an interactive TUI in the terminal.
@@ -407,9 +416,20 @@ fn resolve_account_pin(
 }
 
 /// Create a new terminal session.
-pub async fn create_terminal_handler(
+pub async fn create_terminal_detached(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<CreateTerminalRequest>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    // Detached, so a client that disconnects while the create runs off-worker
+    // cannot drop this request after the PTY opened: its isolated context would
+    // release its claims under the new terminal, and its initial command would
+    // never be typed.
+    crate::spawn_off_worker::run_detached(create_terminal_handler(state, request)).await
+}
+
+async fn create_terminal_handler(
+    state: Arc<ApiState>,
+    request: CreateTerminalRequest,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let terminal_manager = get_terminal_manager(&state);
     let app_handle = state.app_handle.clone();
@@ -545,32 +565,41 @@ pub async fn create_terminal_handler(
     let title_for_intent = request.title.clone();
     let working_dir_for_wiring = working_dir.clone();
 
-    // door-scan: spawn — the door's real spawn; the context is in hand until here.
-    match terminal_manager.create(
-        request.title,
-        working_dir,
-        request.page_id,
-        request.cols,
-        request.rows,
-        app_handle,
-        None,
-        extra_env,
-        // UNATTENDED spawn — respect the critical floor. This is the runner's
-        // HTTP `POST /terminals` door: the caller is a script, an MCP tool or a
-        // peer runner, and there is no dialog to show it. The refusal is not
-        // silent — it comes back as the request's error body with the lane, the
-        // live headroom and the floor in it, so the caller can retry when the
-        // box has room. A door that quietly overrode the floor would let any
-        // remote caller undo the machine owner's own protection.
-        false,
-        // With `account` the caller resolved the account and pinned it above, so
-        // trust is derived for that one account; without it the account is chosen
-        // by whatever the caller types into the shell.
-        trust_arm,
-        spawn_tenant,
-        // The HTTP `POST /terminals` door cannot name its caller's reason.
-        crate::coord_drain_state::SpawnOrigin::Unknown,
-    ) {
+    // Off the API runtime's workers: this create can block for seconds to
+    // minutes (see `spawn_off_worker`).
+    let created = {
+        let terminal_manager = terminal_manager.clone();
+        crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+            // door-scan: spawn — the door's real spawn; the context is in hand until here.
+            terminal_manager.create(
+                request.title,
+                working_dir,
+                request.page_id,
+                request.cols,
+                request.rows,
+                app_handle,
+                None,
+                extra_env,
+                // UNATTENDED spawn — respect the critical floor. This is the runner's
+                // HTTP `POST /terminals` door: the caller is a script, an MCP tool or a
+                // peer runner, and there is no dialog to show it. The refusal is not
+                // silent — it comes back as the request's error body with the lane, the
+                // live headroom and the floor in it, so the caller can retry when the
+                // box has room. A door that quietly overrode the floor would let any
+                // remote caller undo the machine owner's own protection.
+                false,
+                // With `account` the caller resolved the account and pinned it above, so
+                // trust is derived for that one account; without it the account is chosen
+                // by whatever the caller types into the shell.
+                trust_arm,
+                spawn_tenant,
+                // The HTTP `POST /terminals` door cannot name its caller's reason.
+                crate::coord_drain_state::SpawnOrigin::Unknown,
+            )
+        })
+        .await
+    };
+    match created {
         Ok(info) => {
             info!("HTTP: Created terminal session: {}", info.id);
 
@@ -652,7 +681,9 @@ fn terminal_exited_response(id: &str, message: &str, bytes_dropped: usize) -> Ap
         crate::mcp::ui_bridge::UiBridgeError {
             code: crate::mcp::ui_bridge::types::UiBridgeErrorCode::ActionFailed,
             message: message.to_string(),
-            recovery: Some(crate::mcp::ui_bridge::types::RecoveryHint::Unrecoverable),
+            recovery: Some(qontinui_types::refusal::NextAction::new(
+                qontinui_types::refusal::NextActionKind::NoneTerminal,
+            )),
             context: Some(serde_json::json!({
                 "terminal_id": id,
                 "reason": crate::terminal::session::TERMINAL_EXITED,
@@ -731,6 +762,9 @@ pub async fn write_terminal_handler(
 ///
 /// Default (no query): base64-encoded raw PTY bytes for byte-fidelity callers
 /// (WS scrollback, reproducible replays).
+///
+/// `?ack=false` (any shape) skips the flow-control reset a read otherwise
+/// does; every shape carries `"flow_control_reset": <bool>` saying which.
 pub async fn get_buffer_handler(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -747,7 +781,7 @@ pub async fn get_buffer_handler(
 
     let (data, start_offset) = session.get_scrollback_buffer();
     let total_bytes_produced = session.info().total_bytes_produced;
-    session.reset_flow_control();
+    let flow_control_reset = ack_buffer_read(&session, query.ack.unwrap_or(true));
 
     // Main-canonical short-circuit: `?format=text` returns the nested
     // `{ data: { text } }` shape for ergonomic consumers (b318ae5ae).
@@ -758,6 +792,7 @@ pub async fn get_buffer_handler(
             "data": { "text": text },
             "start_offset": start_offset,
             "total_bytes_produced": total_bytes_produced,
+            "flow_control_reset": flow_control_reset,
         }))));
     }
 
@@ -783,7 +818,17 @@ pub async fn get_buffer_handler(
         "data": data_value,
         "start_offset": start_offset,
         "total_bytes_produced": total_bytes_produced,
+        "flow_control_reset": flow_control_reset,
     }))))
+}
+
+/// A buffer read's flow-control side effect: reset it when `ack`, leave it
+/// untouched otherwise. Returns whether it reset, which the response echoes.
+fn ack_buffer_read(session: &crate::terminal::session::TerminalSession, ack: bool) -> bool {
+    if ack {
+        session.reset_flow_control();
+    }
+    ack
 }
 
 /// Submit a prompt to an interactive TUI running in the terminal (e.g.
@@ -1293,7 +1338,7 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
     axum::Router::new()
         .route(
             "/terminals",
-            get(list_terminals_handler).post(create_terminal_handler),
+            get(list_terminals_handler).post(create_terminal_detached),
         )
         // Page-centric grouping of live terminals (which sessions on which page).
         .route("/terminal-pages", get(list_terminal_pages_handler))
@@ -1391,6 +1436,7 @@ mod tests {
             page_id: id.to_string(),
             label: Some(label.to_string()),
             order,
+            window: None,
         };
         let labels = PageLabels::new(
             vec![
@@ -2052,5 +2098,43 @@ mod tests {
             paths.len(),
             registered
         );
+    }
+
+    // ---- `?ack=false` buffer read (lifecycle plan Phase 81) ----------------
+
+    /// A side-effect-free read leaves the acked counter where it was; a
+    /// default read raises it to sent — the mutation partner: the same session
+    /// and gap, the only difference the flag.
+    #[test]
+    fn an_ack_false_buffer_read_leaves_flow_control_untouched() {
+        let session = crate::terminal::session::tests::make_test_session(std::sync::Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ));
+        session.count_sent_for_test(50_000);
+        session.ack(10_000);
+        assert_eq!(session.flow_counters_for_test(), (50_000, 10_000));
+
+        assert!(!ack_buffer_read(&session, false));
+        assert_eq!(
+            session.flow_counters_for_test(),
+            (50_000, 10_000),
+            "an ack=false read moved the acked counter"
+        );
+
+        assert!(ack_buffer_read(&session, true));
+        assert_eq!(
+            session.flow_counters_for_test(),
+            (50_000, 50_000),
+            "a default read did not reset flow control"
+        );
+    }
+
+    /// `ack` is absent (so a default read acks) unless the query names it.
+    #[test]
+    fn buffer_query_ack_defaults_to_absent() {
+        let q: BufferQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(q.ack, None);
+        let q: BufferQuery = serde_json::from_value(serde_json::json!({"ack": false})).unwrap();
+        assert_eq!(q.ack, Some(false));
     }
 }

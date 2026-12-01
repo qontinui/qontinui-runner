@@ -684,8 +684,9 @@ fn loopback_handshake_key() -> Option<&'static str> {
 /// Constant-time byte equality. Deliberately NOT `==`: a short-circuiting
 /// comparison on a secret leaks its prefix through timing, and this route is
 /// reachable by any local process, so the oracle is genuinely available.
-/// Backed by `subtle`, already a dependency.
-fn secret_eq(a: &[u8], b: &[u8]) -> bool {
+/// Backed by `subtle`, already a dependency. Shared: the transcript-bind door's
+/// key and terminal-proof checks use it too.
+pub(crate) fn secret_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     // `ct_eq` requires equal lengths; the length itself is not a secret (the
     // key is a fixed-width hex string), so comparing it first is safe and is
@@ -6203,8 +6204,14 @@ pub(crate) fn workdir_for_nonce(nonce: &str) -> Option<String> {
 /// The runner TERMINAL a registered proxy nonce was provisioned for
 /// ([`NonceBinding::terminal_id`]). `None` for an empty, unregistered, or
 /// no-longer-valid nonce ([`live_binding`]) — and also for a live binding that
-/// legitimately has no terminal (restored, adopted, mint-route, in-cwd
-/// `.mcp.json`, agent).
+/// legitimately has no terminal (adopted, mint-route, in-cwd `.mcp.json`,
+/// agent).
+///
+/// A RESTORED binding is NOT terminal-less: the persisted store carries the
+/// terminal, so a key restored at boot names the terminal it was minted for —
+/// a PTY that died with the previous runner process. That `Some` is an
+/// eviction-key fact, not evidence that the terminal hosts anything in this
+/// process: matched against a live host it misses, never answers wrongly.
 ///
 /// This is the **deterministic** leg of session-fabric Phase 0 caller
 /// self-identification: `nonce → terminal_id → the OPEN lifecycle record with
@@ -10209,9 +10216,11 @@ pub(crate) enum StdioShimGate {
 /// and a config checkout. `Probe` runs the REAL selftest path against a
 /// caller-supplied script, uncached — that is how the refused-selftest arms
 /// (missing interpreter, non-zero exit, timeout) are exercised for real.
+/// Crate-visible so a door's tests elsewhere (`mcp::sessions`) can drive the
+/// stdio document every observed session presents.
 #[cfg(test)]
 #[derive(Debug, Clone)]
-enum StdioShimGateOverride {
+pub(crate) enum StdioShimGateOverride {
     Fixed(StdioShimGate),
     Probe {
         shim: std::path::PathBuf,
@@ -10230,11 +10239,11 @@ thread_local! {
 /// tests never see each other's gate, and cleared on drop (panic path
 /// included).
 #[cfg(test)]
-struct StdioShimGateGuard;
+pub(crate) struct StdioShimGateGuard;
 
 #[cfg(test)]
 impl StdioShimGateGuard {
-    fn install(gate: StdioShimGateOverride) -> Self {
+    pub(crate) fn install(gate: StdioShimGateOverride) -> Self {
         STDIO_SHIM_GATE_OVERRIDE.with(|c| *c.borrow_mut() = Some(gate));
         StdioShimGateGuard
     }
@@ -10796,6 +10805,13 @@ fn coord_mcp_agent_proxy_config_json(
 /// reason, so the absent-file case narrows to "healthy or not yet probed".
 pub(crate) const COORD_MCP_STATUS_FILE: &str = ".coord-mcp-status";
 
+/// Filename of the session config [`write_mcp_json`] writes INTO a workdir.
+/// One name for its writer and for the two exclude rosters that keep it out of
+/// `git status`: `fleet::MANAGED_REPO_EXCLUDES` (the primaries the tree
+/// publisher walks) and `provision_exclude::exclude_workdir_artifacts` (every
+/// repository the runner writes it into).
+pub(crate) const MCP_JSON_FILE: &str = ".mcp.json";
+
 /// Env var the runner injects at spawn carrying the absolute path of a
 /// runner-owned coord-mcp `--mcp-config` file (the DEVICE loopback-proxy shape).
 /// The identity shim's `claude` wrapper reads it and appends
@@ -10949,10 +10965,17 @@ pub(crate) fn write_degraded_breadcrumb(
 }
 
 /// Name prefix of the breadcrumb's atomic-replace temp file. Its readers are
-/// the two rosters that must recognise a crash-left temp file:
-/// `fleet::MANAGED_REPO_EXCLUDES` (spelled there as the glob
-/// `.coord-mcp-status.tmp-*`) and `agent_worktree::dirty::is_scaffolding_path`.
+/// the rosters that must recognise a crash-left temp file:
+/// `fleet::MANAGED_REPO_EXCLUDES` and
+/// `provision_exclude::exclude_workdir_artifacts` (both through
+/// [`COORD_MCP_STATUS_TMP_GLOB`]) and `agent_worktree::dirty::is_scaffolding_path`.
 pub(crate) const COORD_MCP_STATUS_TMP_PREFIX: &str = ".coord-mcp-status.tmp-";
+
+/// The exclude glob matching every [`breadcrumb_tmp_name`]: exactly
+/// [`COORD_MCP_STATUS_TMP_PREFIX`] then `*`. Spelled as a literal only because
+/// a `const` slice element (`fleet::MANAGED_REPO_EXCLUDES`) cannot be built by
+/// `format!`; `the_tmp_glob_is_the_tmp_prefix_then_a_star` pins the two together.
+pub(crate) const COORD_MCP_STATUS_TMP_GLOB: &str = ".coord-mcp-status.tmp-*";
 
 /// A fresh, unique temp-file name for [`replace_breadcrumb`]: the prefix, then
 /// this process's id and a v7 uuid, so concurrent writers never share one.
@@ -10976,7 +10999,23 @@ pub(crate) fn breadcrumb_tmp_name() -> String {
 /// (`fleet::MANAGED_REPO_EXCLUDES`) and is runner scaffolding to reclaim
 /// (`agent_worktree::dirty::is_scaffolding_path`), so it neither shows in a
 /// walked repo's `git status` nor pins an agent worktree unreclaimable.
+///
+/// Every breadcrumb writer reaches the file through here, so this is also
+/// where the breadcrumb and its temp glob are excluded in the repository that
+/// holds `path` ([`crate::provision_exclude::exclude_workdir_artifacts`]),
+/// including repos the tree publisher never walks and linked worktrees. That
+/// runs BEFORE the temp write: the `.tmp-*` line exists for a crash between
+/// the write and the rename, and a call after the rename would leave exactly
+/// that residue unexcluded on a repo's first breadcrumb. Best-effort, and
+/// silent outside a work tree.
 fn replace_breadcrumb(path: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(workdir) = path.parent() {
+        crate::provision_exclude::exclude_workdir_artifacts(
+            "coord_mcp breadcrumb",
+            workdir,
+            &[COORD_MCP_STATUS_FILE, COORD_MCP_STATUS_TMP_GLOB],
+        );
+    }
     let tmp = path.with_file_name(breadcrumb_tmp_name());
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -11452,8 +11491,13 @@ pub(crate) fn probe_and_breadcrumb_proxy_with_policy(
 /// Returns whether the write SUCCEEDED. Most callers ignore it (a failed write
 /// already warns, and there is no recovery), but the boot self-heal reports the
 /// rewrite in its own forensics line and must not assert one that never landed.
+///
+/// A successful write also excludes the file from the enclosing repository's
+/// `git status` ([`crate::provision_exclude::exclude_workdir_artifacts`]), so a
+/// runner-written config never reads as untracked work, in a repo the tree
+/// publisher does not walk or a linked worktree as much as in a walked primary.
 fn write_mcp_json(primary_wt: &str, mcp_config: &serde_json::Value) -> bool {
-    let mcp_path = Path::new(primary_wt).join(".mcp.json");
+    let mcp_path = Path::new(primary_wt).join(MCP_JSON_FILE);
     match crate::fs_perms::write_owner_only(
         &mcp_path,
         serde_json::to_string_pretty(mcp_config)
@@ -11465,6 +11509,11 @@ fn write_mcp_json(primary_wt: &str, mcp_config: &serde_json::Value) -> bool {
             // parent is a repo working-tree root that other tooling and the
             // operator must keep using, so it is deliberately left alone.
             info!("coord_mcp: wrote .mcp.json for coord-mcp in {}", primary_wt);
+            crate::provision_exclude::exclude_workdir_artifacts(
+                "coord_mcp .mcp.json",
+                Path::new(primary_wt),
+                &[MCP_JSON_FILE],
+            );
             // Rotation forensics (Phase 4/R6): every write of this file is a
             // client-visible rotation candidate — record which key it now
             // carries. Extraction is infallible-by-shape (the single writer
@@ -11714,6 +11763,16 @@ fn provision_coord_mcp_with_jwt(
                      device nonce on the bound port :{port} — reused (no mint, no \
                      eviction; header shape upgraded={rewritten})"
                 );
+                // The reused file is runner-owned too, and may predate the
+                // exclude: keep it out of `git status`. A rewrite already went
+                // through `write_mcp_json`, which excluded it.
+                if !rewritten {
+                    crate::provision_exclude::exclude_workdir_artifacts(
+                        "coord_mcp .mcp.json",
+                        Path::new(workdir),
+                        &[MCP_JSON_FILE],
+                    );
+                }
                 log_rotation_event_with(
                     "reuse",
                     workdir,
@@ -12813,6 +12872,46 @@ fn session_nonce(terminal_id: &str, workdir: Option<&str>) -> SessionNonce {
         }
         (Some(_), _) => SessionNonce::NoNonce,
         (None, _) => SessionNonce::DeliveryUnrecorded,
+    }
+}
+
+/// The key that IS the credential of the session in `terminal_id`, as a string —
+/// a thin view over the one resolver the tenancy census reads ([`session_nonce`]):
+/// the newest live per-terminal DEVICE key minted for the terminal, else, ONLY
+/// when the seam recorded that the terminal's cwd declares coord-mcp
+/// ([`CoordMcpDelivery::WorkdirDeclared`]), the key in `<workdir>/.mcp.json`
+/// (stdio shape included), whatever its principal. Read by the
+/// `POST /sessions/transcript-bind` ownership check (plan
+/// `2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce`).
+///
+/// `Err` names why no key can be named, in the census's words where they
+/// overlap ([`repo_expectation_from_session_nonce`]); each is UNKNOWN, never
+/// "no credential":
+/// - `coord_mcp_delivery_unrecorded` — this process never recorded a delivery
+///   for the terminal (a previous process's terminal, or an adopted pane whose
+///   restored binding carries no terminal id);
+/// - `no_session_nonce` — the seam delivered the terminal no key, or delivered
+///   the cwd's file but no `workdir` was given to read it from;
+/// - `no_runner_nonce_in_cwd_file` — the cwd's `.mcp.json` holds no runner key
+///   now;
+/// - `nonce_not_live` — a key was found but is not a live binding in this
+///   process (revoked, expired, or another runner's).
+///
+/// `workdir` must be the hosting lifecycle record's cwd, never request input:
+/// the file it names is the credential's source.
+pub(crate) fn terminal_session_credential(
+    terminal_id: &str,
+    workdir: Option<&str>,
+) -> Result<String, &'static str> {
+    match session_nonce(terminal_id, workdir) {
+        // Both arms are checked live here, not only the per-terminal one:
+        // the cwd file can outlive its key (revoked, expired, another
+        // runner's), and a door comparing against a dead key would admit it.
+        SessionNonce::Nonce(Some(nonce)) if live_binding(&nonce).is_some() => Ok(nonce),
+        SessionNonce::Nonce(Some(_)) => Err("nonce_not_live"),
+        SessionNonce::Nonce(None) => Err("no_runner_nonce_in_cwd_file"),
+        SessionNonce::NoNonce => Err("no_session_nonce"),
+        SessionNonce::DeliveryUnrecorded => Err("coord_mcp_delivery_unrecorded"),
     }
 }
 
@@ -14187,6 +14286,15 @@ fn reconcile_root_config_at(root_dir: &Path, bound_port: u16) -> RootReconcileAc
             let rewritten =
                 needs_upgrade && rewrite_config_preserving_nonce(&root, bound_port, &nonce);
             adopt_on_disk_nonce(&root, &nonce, rewritten, minted_at);
+            // A rewrite went through `write_mcp_json`, which excluded the file;
+            // an adopted file left as it was may predate the exclude.
+            if !rewritten {
+                crate::provision_exclude::exclude_workdir_artifacts(
+                    "coord_mcp .mcp.json",
+                    root_dir,
+                    &[MCP_JSON_FILE],
+                );
+            }
             info!(
                 "coord_mcp: boot self-heal ADOPTED on-disk root nonce for {root} \
                  (port :{bound_port} unchanged; nonce preserved verbatim; header shape \
@@ -14472,7 +14580,19 @@ where
             }
         }
         match action {
-            ReconcileAction::Leave => continue,
+            ReconcileAction::Leave => {
+                // A proxy-shaped config is runner-written (device or agent) and
+                // may predate the workdir-artifact exclude: give it its line.
+                // Any other shape may be the operator's own file — left alone.
+                if current_proxy_port.is_some() {
+                    crate::provision_exclude::exclude_workdir_artifacts(
+                        "coord_mcp .mcp.json",
+                        Path::new(&workdir),
+                        &[MCP_JSON_FILE],
+                    );
+                }
+                continue;
+            }
             ReconcileAction::AdoptNonce => {
                 // NO `coord_mcp_safe_to_write` guard, and none is possible.
                 //
@@ -14509,6 +14629,14 @@ where
                 // A legacy-shaped config gets its upgrade on a LATER boot, once
                 // this adoption has made its nonce registered.
                 adopt_on_disk_nonce(&workdir, &nonce, false, config_mtime_or_epoch(&config_path));
+                // The adopted file is runner-written and may predate the
+                // workdir-artifact exclude (it is left byte-identical, so no
+                // `write_mcp_json` ran to exclude it).
+                crate::provision_exclude::exclude_workdir_artifacts(
+                    "coord_mcp .mcp.json",
+                    Path::new(&workdir),
+                    &[MCP_JSON_FILE],
+                );
                 counts.adopted += 1;
                 info!(
                     "coord_mcp: boot reconcile ADOPTED the on-disk nonce of session \
@@ -26981,6 +27109,173 @@ mod spawn_tenant_credential_tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // `terminal_session_credential` — the key the transcript-bind door compares
+    // a presented shared key against (plan
+    // 2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce,
+    // Phase 2 item 2). Every case goes through the real seam:
+    // `write_coord_mcp_proxy_config` + `deliver_terminal_coord_mcp`.
+    // -----------------------------------------------------------------------
+
+    /// A cwd that declares coord-mcp: the seam injects nothing, and the
+    /// terminal's credential is the key in the cwd's `.mcp.json` — a
+    /// terminal-less key every session of that cwd shares.
+    fn declared_cwd_credential_is_the_files_key(
+        amb: &crate::test_env::IsolatedAmbient,
+        stdio: bool,
+    ) {
+        let (wd, term) = (workdir(amb, "cred-declared"), terminal());
+        write_coord_mcp_proxy_config(&wd, PORT, None);
+        let mcp = Path::new(&wd).join(".mcp.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert_eq!(
+            crate::coord_mcp_config::config_doc_is_stdio_shim(&doc),
+            stdio,
+            "the document this test reads is not the shape it names: {doc}"
+        );
+        let file_key = read_proxy_nonce(&mcp).expect("a cwd key");
+
+        let delivered = deliver_terminal_coord_mcp(&wd, &term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::WorkdirDeclared);
+        assert_eq!(
+            terminal_session_credential(&term, Some(&wd)),
+            Ok(file_key.clone())
+        );
+        assert_eq!(
+            terminal_id_for_nonce(&file_key),
+            None,
+            "the cwd key names no terminal — the shape the door's third arm admits"
+        );
+    }
+
+    #[test]
+    fn a_declared_cwds_terminal_credential_is_the_files_key() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        declared_cwd_credential_is_the_files_key(&amb, false);
+    }
+
+    /// The same through the STDIO document — the shape of every observed case
+    /// (a `coord-mcp-shim.py --credential <abs>` entry), whose key the runner
+    /// reads only through the credential file the entry names. The gate is
+    /// forced open and the document asserted stdio, so this cannot pass on the
+    /// http arm `cfg(test)` defaults to.
+    #[test]
+    fn a_declared_cwds_terminal_credential_is_the_files_key_in_the_stdio_shape() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        let _gate =
+            StdioShimGateGuard::install(StdioShimGateOverride::Fixed(StdioShimGate::Open {
+                interpreter: amb.dir().join("fake-python"),
+                shim: amb
+                    .dir()
+                    .join("fake-scripts")
+                    .join(COORD_MCP_STDIO_SHIM_FILE),
+            }));
+        declared_cwd_credential_is_the_files_key(&amb, true);
+    }
+
+    /// A cwd that declares nothing: the seam mints a per-terminal key, and that
+    /// key — not any cwd file — is the terminal's credential.
+    #[test]
+    fn an_undeclared_cwds_terminal_credential_is_the_per_terminal_key() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        let (wd, term) = (workdir(&amb, "cred-undeclared"), terminal());
+
+        let delivered = deliver_terminal_coord_mcp(&wd, &term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::Provisioned);
+        let path = delivered
+            .config_path
+            .expect("a bound port provisions a file");
+        let terminal_key = read_proxy_nonce(&path).expect("the per-terminal key");
+        assert_eq!(
+            terminal_session_credential(&term, Some(&wd)),
+            Ok(terminal_key.clone())
+        );
+        assert_eq!(
+            terminal_id_for_nonce(&terminal_key).as_deref(),
+            Some(term.as_str())
+        );
+    }
+
+    /// Every arm that cannot name a key says why, and none of them falls back
+    /// to "some key": a terminal this process never recorded, one the seam
+    /// gave nothing, a declared cwd read with no workdir, and a declared cwd
+    /// whose file holds no runner key.
+    #[test]
+    fn a_terminal_credential_that_cannot_be_named_is_a_typed_unknown() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        let wd = workdir(&amb, "cred-unknown");
+        write_coord_mcp_proxy_config(&wd, PORT, None);
+
+        assert_eq!(
+            terminal_session_credential(&terminal(), Some(&wd)),
+            Err("coord_mcp_delivery_unrecorded")
+        );
+
+        let unprovisioned = terminal();
+        let plain = workdir(&amb, "cred-unknown-plain");
+        let delivered = deliver_terminal_coord_mcp(&plain, &unprovisioned, None, None).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::Unprovisioned);
+        assert_eq!(
+            terminal_session_credential(&unprovisioned, Some(&wd)),
+            Err("no_session_nonce")
+        );
+
+        let declared = terminal();
+        deliver_terminal_coord_mcp(&wd, &declared, None, Some(PORT)).unwrap();
+        assert_eq!(
+            terminal_session_credential(&declared, None),
+            Err("no_session_nonce"),
+            "a declared delivery with no workdir to read cannot name the file's key"
+        );
+
+        // A coord-mcp entry that is not the runner's proxy: declared, keyless.
+        let foreign = workdir(&amb, "cred-unknown-foreign");
+        std::fs::write(
+            Path::new(&foreign).join(".mcp.json"),
+            r#"{"mcpServers":{"coord-mcp":{"type":"http","url":"https://coord.example/mcp"}}}"#,
+        )
+        .unwrap();
+        let foreign_term = terminal();
+        let delivered =
+            deliver_terminal_coord_mcp(&foreign, &foreign_term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::WorkdirDeclared);
+        assert_eq!(
+            terminal_session_credential(&foreign_term, Some(&foreign)),
+            Err("no_runner_nonce_in_cwd_file")
+        );
+
+        // A runner-shaped key that this process holds no live binding for.
+        let stale = workdir(&amb, "cred-unknown-stale");
+        write_coord_mcp_proxy_config(&stale, PORT, None);
+        let stale_mcp = Path::new(&stale).join(".mcp.json");
+        let live_key = read_proxy_nonce(&stale_mcp).expect("a cwd key");
+        let dead_key = "f".repeat(live_key.len());
+        assert_ne!(live_key, dead_key);
+        let body = std::fs::read_to_string(&stale_mcp).unwrap();
+        assert!(
+            body.contains(&live_key),
+            "the key is inline in the http document"
+        );
+        std::fs::write(&stale_mcp, body.replace(&live_key, &dead_key)).unwrap();
+        assert_eq!(
+            read_proxy_nonce(&stale_mcp).as_deref(),
+            Some(dead_key.as_str())
+        );
+        let stale_term = terminal();
+        let delivered = deliver_terminal_coord_mcp(&stale, &stale_term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::WorkdirDeclared);
+        assert_eq!(
+            terminal_session_credential(&stale_term, Some(&stale)),
+            Err("nonce_not_live"),
+            "a key in the cwd file that no live binding backs is not the credential"
+        );
+    }
+
     /// Every nonce the registry holds bound to `wd`, whatever its class.
     fn nonces_bound_to(wd: &str) -> usize {
         NonceRegistry::global()
@@ -27324,5 +27619,290 @@ mod spawn_tenant_credential_tests {
         assert!(spawn_tenant_credential_enabled_from(Some("")));
         assert!(!spawn_tenant_credential_enabled_from(Some("0")));
         assert!(!spawn_tenant_credential_enabled_from(Some(" 0 ")));
+    }
+}
+
+/// The coord-mcp workdir artifacts are excluded where they are WRITTEN (plan
+/// `2026-11-21-the-coord-mcp-breadcrumb-dirties-every-tree-of-a-repo-the-runner-does-not-walk`).
+/// Every test here enters through the population's own writer — the probe's
+/// breadcrumb write, the agent and device `.mcp.json` writers — never through
+/// `provision_exclude::exclude_workdir_artifacts` directly, so dropping a call
+/// site turns its test red. The helper's own rules are pinned in
+/// `provision_exclude::tests`.
+#[cfg(test)]
+mod workdir_artifact_exclude_tests {
+    use super::*;
+    use crate::provision_exclude::test_support::{
+        block_entries, exclude_lines, linked_worktree, porcelain,
+    };
+    use crate::provision_exclude::WORKDIR_ARTIFACT_EXCLUDE_MARKER;
+    use crate::provision_guard::test_support::assert_not_in_any_repo;
+
+    #[test]
+    fn the_tmp_glob_is_the_tmp_prefix_then_a_star() {
+        assert_eq!(
+            COORD_MCP_STATUS_TMP_GLOB,
+            format!("{COORD_MCP_STATUS_TMP_PREFIX}*")
+        );
+        let tmp_name = breadcrumb_tmp_name();
+        assert!(
+            tmp_name.starts_with(COORD_MCP_STATUS_TMP_PREFIX),
+            "{tmp_name}"
+        );
+    }
+
+    /// Plan tests 1 and 2. A probe that fails at provisioning time writes the
+    /// breadcrumb into a LINKED worktree of a repo the publisher never walked
+    /// (its exclude is empty): the worktree still reads clean, even with a
+    /// crash-left temp file beside the breadcrumb, because the COMMON dir's
+    /// `info/exclude` now carries both names under the workdir marker. A second
+    /// write appends nothing.
+    ///
+    /// Mutants this must turn red: the call in `replace_breadcrumb` dropped;
+    /// the glob routed through `escape_pattern` (`.tmp-\*` matches no file).
+    #[test]
+    fn a_probe_breadcrumb_in_a_linked_worktree_leaves_it_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let (main, wt) = linked_worktree(tmp.path());
+        // Block-scoped: `git init`'s stock template seeds info/exclude with
+        // comment lines, so the file itself need not be empty.
+        assert!(
+            block_entries(&exclude_lines(&main), WORKDIR_ARTIFACT_EXCLUDE_MARKER).is_empty(),
+            "the fixture starts unexcluded"
+        );
+        let wd = wt.to_string_lossy().to_string();
+
+        apply_probe_verdict(
+            &wd,
+            9876,
+            &ProbeVerdict::ConnectRefused,
+            BreadcrumbWritePolicy::MayCreate,
+        );
+        assert!(
+            wt.join(COORD_MCP_STATUS_FILE).is_file(),
+            "the breadcrumb is written"
+        );
+        std::fs::write(wt.join(".coord-mcp-status.tmp-1-x"), "crash residue\n").unwrap();
+
+        assert_eq!(porcelain(&wt), "", "the linked worktree reads clean");
+        let lines = exclude_lines(&main);
+        assert_eq!(
+            block_entries(&lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER),
+            vec![
+                "/.coord-mcp-status".to_string(),
+                "/.coord-mcp-status.tmp-*".to_string()
+            ],
+            "{lines:?}"
+        );
+
+        let exclude = main.join(".git").join("info").join("exclude");
+        let before = std::fs::read_to_string(&exclude).unwrap();
+        apply_probe_verdict(
+            &wd,
+            9876,
+            &ProbeVerdict::Timeout,
+            BreadcrumbWritePolicy::MayCreate,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            before,
+            "a second breadcrumb write appends nothing"
+        );
+    }
+
+    /// Plan test 6. A breadcrumb in a directory that is in no repository is
+    /// written as before; nothing git-shaped is created, nothing panics, and
+    /// the exclude step logs no `warn!` (it would otherwise warn on every
+    /// 5-minute refresh of a non-repo workdir's breadcrumb).
+    #[test]
+    fn a_probe_breadcrumb_in_a_non_repo_workdir_writes_no_exclude_and_no_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let wd = tmp.path().to_string_lossy().to_string();
+
+        let ((), logs) = crate::resource_guard::capture_logs(|| {
+            apply_probe_verdict(
+                &wd,
+                9876,
+                &ProbeVerdict::ConnectRefused,
+                BreadcrumbWritePolicy::MayCreate,
+            )
+        });
+
+        assert!(tmp.path().join(COORD_MCP_STATUS_FILE).is_file());
+        let entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![COORD_MCP_STATUS_FILE.to_string()],
+            "only the breadcrumb: no .git, no info/exclude, no temp file"
+        );
+        assert!(
+            !logs.lines().any(|l| l.contains("WARN")),
+            "a non-repo workdir is normal and must not warn: {logs}"
+        );
+    }
+
+    /// Plan test 3. The AGENT writer puts `.mcp.json` into an untracked linked
+    /// worktree, and that worktree reads clean: `/.mcp.json` sits under the
+    /// workdir marker in the common exclude.
+    ///
+    /// Mutant this must turn red: the call in `write_mcp_json`'s `Ok` arm
+    /// dropped.
+    #[test]
+    fn the_agent_mcp_json_writer_excludes_its_file() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let (main, wt) = linked_worktree(tmp.path());
+        let wd = wt.to_string_lossy().to_string();
+
+        write_coord_mcp_agent_proxy_config(&wd, 31339, uuid::Uuid::new_v4());
+
+        assert!(wt.join(MCP_JSON_FILE).is_file(), "the config is written");
+        let lines = exclude_lines(&main);
+        assert_eq!(
+            block_entries(&lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER),
+            vec!["/.mcp.json".to_string()],
+            "{lines:?}"
+        );
+        assert_eq!(porcelain(&wt), "", "the linked worktree reads clean");
+    }
+
+    /// The provisioning REUSE arm keeps a runner-owned `.mcp.json` already on
+    /// disk out of `git status` too, though it writes nothing: a config that
+    /// predates the exclude gets its line on the next spawn that reuses it.
+    ///
+    /// Mutant this must turn red: the call in the reuse arm dropped.
+    #[test]
+    fn a_reused_device_mcp_json_is_excluded_without_a_rewrite() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let amb = crate::test_env::isolated_ambient();
+        let dev = format!(
+            "h.{}.s",
+            URL_SAFE_NO_PAD.encode(br#"{"sub_type":"device"}"#)
+        );
+        let root = amb
+            .dir()
+            .join(format!("coord-mcp-reuse-excl-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_not_in_any_repo(&root);
+        let (main, wt) = linked_worktree(&root);
+        let wd = wt.to_string_lossy().to_string();
+        let exclude = main.join(".git").join("info").join("exclude");
+
+        // First spawn mints and writes the config.
+        provision_coord_mcp_with_jwt(&wd, &dev, Some(19877), None);
+        let first = std::fs::read_to_string(wt.join(MCP_JSON_FILE)).unwrap();
+
+        // A config that predates the exclude: drop its line (under the lock,
+        // since the first spawn's detached probe may be writing its own).
+        {
+            let _excl = crate::fleet::info_exclude_lock();
+            let text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            let kept: String = text
+                .lines()
+                .filter(|l| *l != "/.mcp.json")
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&exclude, kept).unwrap();
+        }
+
+        // Second spawn into the same cwd reuses the live nonce.
+        provision_coord_mcp_with_jwt(&wd, &dev, Some(19877), None);
+        assert_eq!(
+            std::fs::read_to_string(wt.join(MCP_JSON_FILE)).unwrap(),
+            first,
+            "the reuse arm, not a rewrite: the config is byte-identical"
+        );
+        let lines = exclude_lines(&main);
+        assert!(
+            block_entries(&lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER)
+                .contains(&"/.mcp.json".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !porcelain(&wt).contains(MCP_JSON_FILE),
+            "the reused config does not read as untracked: {}",
+            porcelain(&wt)
+        );
+    }
+
+    /// The boot/session reconcile keeps a runner-written `.mcp.json` it does
+    /// not rewrite out of `git status` too: the `AdoptNonce` arm (an
+    /// unregistered nonce on the bound port, file left byte-identical) and the
+    /// `Leave` arm for a proxy-shaped config (the healthy case) both give it
+    /// its line.
+    ///
+    /// Mutants this must turn red: either reconcile call dropped.
+    #[test]
+    fn the_session_reconcile_excludes_an_adopted_or_left_proxy_config() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let (main, wt) = linked_worktree(tmp.path());
+        let wd = wt.to_string_lossy().to_string();
+        let exclude = main.join(".git").join("info").join("exclude");
+        let mcp_line = |lines: &[String]| {
+            block_entries(lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER)
+                .contains(&"/.mcp.json".to_string())
+        };
+        // A config an OLDER runner wrote: current shape, a nonce this process
+        // never registered, and no exclude line (written by hand, not through
+        // `write_mcp_json`).
+        let nonce = format!("reconcile-excl-{}", uuid::Uuid::now_v7().simple());
+        let cfg = coord_mcp_proxy_config_json(9876, &nonce, ProxyConfigIdentity::device(&wd, None));
+        std::fs::write(
+            wt.join(MCP_JSON_FILE),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(!proxy_nonce_is_valid(&nonce), "precondition: unregistered");
+        assert!(
+            !mcp_line(&exclude_lines(&main)),
+            "precondition: no line yet"
+        );
+
+        let counts = reconcile_session_configs(vec![wd.clone()], 9876);
+        assert_eq!(counts.adopted, 1, "{counts:?}");
+        assert!(
+            mcp_line(&exclude_lines(&main)),
+            "{:?}",
+            exclude_lines(&main)
+        );
+        assert!(
+            !porcelain(&wt).contains(MCP_JSON_FILE),
+            "{}",
+            porcelain(&wt)
+        );
+
+        // Now registered and healthy: the next pass takes `Leave`. Drop the
+        // line first, as a config that predates the exclude would lack it.
+        {
+            let _excl = crate::fleet::info_exclude_lock();
+            let text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            let kept: String = text
+                .lines()
+                .filter(|l| *l != "/.mcp.json")
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&exclude, kept).unwrap();
+        }
+        let counts = reconcile_session_configs(vec![wd.clone()], 9876);
+        assert_eq!(
+            (counts.adopted, counts.rewritten, counts.upgraded),
+            (0, 0, 0),
+            "the healthy config is LEFT: {counts:?}"
+        );
+        assert!(
+            mcp_line(&exclude_lines(&main)),
+            "{:?}",
+            exclude_lines(&main)
+        );
+
+        NonceRegistry::global().test_live().remove(&nonce);
     }
 }

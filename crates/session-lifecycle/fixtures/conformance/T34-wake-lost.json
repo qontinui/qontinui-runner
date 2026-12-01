@@ -1,0 +1,70 @@
+{
+ "id": "T34",
+ "cell": "wake-lost",
+ "title": "a ScheduleWakeup armed, then resumed without a re-arm: LostOnNewInstance -> 'your pending wake was lost' Continue after at + 10 min",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T34 | a `ScheduleWakeup` armed, then resumed without a re-arm (S7) | `LostOnNewInstance` → \"your pending wake was lost\" Continue after `at` + 10 min | as T33 |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D13",
+    "action": "continue",
+    "message": "LostWake"
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -40,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -40,
+   "finished": "false"
+  },
+  {
+   "ev": "selfcont",
+   "at": -30,
+   "entries": [
+    {
+     "s": "wakeup",
+     "at": -15
+    }
+   ]
+  },
+  {
+   "ev": "host_live",
+   "at": -20,
+   "pid": 12,
+   "proc_start": 222
+  },
+  {
+   "ev": "registry_seen",
+   "at": -19.9
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "KeepArmingAcrossInstances"
+   ],
+   "why": "the old instance's wakeup kept: the lost wake is never told"
+  }
+ ]
+}
