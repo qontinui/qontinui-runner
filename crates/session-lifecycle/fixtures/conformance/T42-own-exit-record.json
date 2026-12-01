@@ -1,0 +1,91 @@
+{
+ "id": "T42",
+ "cell": "own-exit-record",
+ "title": "a clean close after which the transcript gains only the lifecycle's own /exit record and its output: Closed{finished}",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T42 | a clean close after which the transcript gains only the lifecycle's own `/exit` command record and its local-command output (SP-N2) | `Closed{finished}`; no revival remedy | count the lifecycle's own `/exit` record as a turn |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 2,
+   "expect": {
+    "rule": "D2",
+    "action": "report",
+    "detection": "Closed"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "exit",
+   "at": 1.5,
+   "initiator": "runner",
+   "door": {
+    "door": "lifecycle_close"
+   },
+   "creator": "s-1",
+   "read_back_gone": true
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "work",
+    "revived"
+   ],
+   "finish": {
+    "coord": "finished",
+    "since": -40,
+    "local_finish_at": -40
+   },
+   "records": [
+    {
+     "r": "open",
+     "at": -60,
+     "origin": "human"
+    },
+    {
+     "r": "declare",
+     "at": -41,
+     "tool": "finish_session"
+    },
+    {
+     "r": "turn_end",
+     "at": -40
+    },
+    {
+     "r": "open",
+     "at": 1,
+     "origin": "human",
+     "no_turn": true
+    },
+    {
+     "r": "open",
+     "at": 1.01,
+     "origin": "human",
+     "no_turn": true
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "CountExitRecordAsTurn"
+   ],
+   "why": "the lifecycle's own /exit record counted as a turn: a revival remedy resumes a cleanly closed session"
+  }
+ ]
+}
