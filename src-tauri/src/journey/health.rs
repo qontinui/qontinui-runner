@@ -132,7 +132,7 @@ pub(crate) const MAX_PASSIVE_APPS: usize = 256;
 
 /// Journey writes that failed or were not attempted (the schema could not
 /// take them), process-wide and monotonic — the explorer compares this at a
-/// run's end with its start (the explorer's `Unsettled::ledger_write_failures`).
+/// run's end with its start ([`super::explorer::Unsettled::ledger_write_failures`]).
 pub(crate) fn write_failures_total() -> u64 {
     WRITE_FAILURES_TOTAL.load(Ordering::Relaxed) + WRITES_NOT_ATTEMPTED.load(Ordering::Relaxed)
 }

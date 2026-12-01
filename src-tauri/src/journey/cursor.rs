@@ -62,7 +62,7 @@ pub(crate) struct CursorKey {
     /// snapshot or a human's relayed click (`/journey/observe` with no
     /// `tabId`), so neither can displace the explorer's pending edge, nor the
     /// explorer theirs. A flag rather than a scope string: no relay tab id can
-    /// collide with it. One per app — the explorer (plan Phase 3) runs one exploration
+    /// collide with it. One per app — [`super::explorer`] runs one exploration
     /// per app at a time. Never evicted: a run reads its snapshot count back, so
     /// losing it mid-run would read as a dropped snapshot.
     pub explorer: bool,

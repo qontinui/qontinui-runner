@@ -119,8 +119,8 @@ pub(crate) type BodyRefusal = (StatusCode, &'static str);
 
 /// Why a body was refused — a fixed phrase, never the body or serde's
 /// message (which can quote a value) — and with which status: the split
-/// axum's `Json` extractor makes on the runner's other JSON routes. A body
-/// that is not JSON at all (a syntax error,
+/// axum's `Json` extractor makes on the runner's other JSON routes, and the
+/// explore route makes too. A body that is not JSON at all (a syntax error,
 /// a truncated body) is a 400; JSON of the wrong shape is a 422.
 fn refusal_reason(e: &serde_json::Error) -> BodyRefusal {
     match e.classify() {
@@ -356,11 +356,11 @@ pub(crate) async fn claim_slot_if_registered(
 /// - 202: recorded;
 /// - 403 (the origin guard, before this handler): a Foreign or Extension
 ///   origin, under every route policy (see the module's Trust section);
-/// - 400: the body is not JSON at all (as axum's `Json` extractor answers on
-///   the runner's other JSON routes);
+/// - 400: the body is not JSON at all (as `POST …/journey/explore`, and as
+///   axum's `Json` extractor answers on the runner's other JSON routes);
 /// - 422: the app id is not an identifier or names the runner's own app
-///   ([`observe_app_id`]) — checked exactly as given, untrimmed —, or the
-///   JSON body is not the closed shape;
+///   ([`observe_app_id`]) — checked exactly as given, untrimmed, as the
+///   explore route checks it —, or the JSON body is not the closed shape;
 /// - 404: no registration holds this app id ([`claim_slot_if_registered`]);
 /// - 429: no room — the journey queue is down to the slots passive capture
 ///   leaves to agents and the explorer (`capture::PASSIVE_QUEUE_RESERVE`), or
@@ -754,23 +754,34 @@ mod tests {
     }
 
     #[test]
-    fn a_body_that_is_not_json_is_a_400() {
-        // axum's `Json` extractor's split on the runner's other JSON routes:
-        // not JSON → 400, the wrong shape → 422.
+    fn a_body_that_is_not_json_is_a_400_as_on_the_explore_route() {
+        // The explore route's split, which is axum's `Json` extractor's on the
+        // runner's other JSON routes: not JSON → 400, the wrong shape → 422.
         for not_json in [&b"{not json"[..], b"", b"{\"actionType\": \"click\""] {
             let (status, why) = parse_interaction(not_json).unwrap_err();
             assert_eq!(status, StatusCode::BAD_REQUEST, "{not_json:?}: {why}");
+            let explore = crate::journey::explorer::parse_explore_request(not_json).unwrap_err();
+            assert_eq!(explore.0, status, "the two routes agree on {not_json:?}");
         }
         let (status, _) = parse_interaction(br#"{"actionType": "click", "x": 1}"#).unwrap_err();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let explore = crate::journey::explorer::parse_explore_request(b"[1]").unwrap_err();
+        assert_eq!(explore.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[test]
-    fn a_padded_app_id_is_refused_never_trimmed() {
+    fn a_padded_app_id_is_refused_by_both_routes_never_trimmed() {
         for padded in [" qontinui-web", "qontinui-web ", "\tqontinui-web"] {
             assert!(observe_app_id(padded).is_err(), "{padded:?}");
+            let refusal = crate::journey::explorer::explore_app_id(padded)
+                .expect_err("the explore route checks the id as given, too");
+            assert_eq!(refusal.0, StatusCode::UNPROCESSABLE_ENTITY, "{padded:?}");
         }
         assert_eq!(observe_app_id("qontinui-web"), Ok("qontinui-web"));
+        assert_eq!(
+            crate::journey::explorer::explore_app_id("qontinui-web").map_err(|r| r.1),
+            Ok("qontinui-web".to_string())
+        );
     }
 
     #[test]

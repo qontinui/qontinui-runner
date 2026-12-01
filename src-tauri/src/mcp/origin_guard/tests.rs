@@ -2458,21 +2458,33 @@ const EVERY_POLICY: [&str; 5] = [
 ];
 const EXTENSION: &str = "chrome-extension://abcdefghijklmnop";
 const OBSERVE_PATH: &str = "/apps/qontinui-web/journey/observe";
+const EXPLORE_PATH: &str = "/apps/qontinui-web/journey/explore";
 
-/// The journey observe route at its real pattern, behind `h`'s guard.
+/// The two journey POST routes at their real patterns, behind `h`'s guard.
 fn journey_post_router(h: &Harness, calls: &Calls) -> Router {
-    let o = calls.clone();
+    let (o, e) = (calls.clone(), calls.clone());
     apply(
-        Router::new().route(
-            JOURNEY_OBSERVE_ROUTE.1,
-            post(move || {
-                let o = o.clone();
-                async move {
-                    o.hit("observe");
-                    "recorded"
-                }
-            }),
-        ),
+        Router::new()
+            .route(
+                JOURNEY_OBSERVE_ROUTE.1,
+                post(move || {
+                    let o = o.clone();
+                    async move {
+                        o.hit("observe");
+                        "recorded"
+                    }
+                }),
+            )
+            .route(
+                "/apps/{app_id}/journey/explore",
+                post(move || {
+                    let e = e.clone();
+                    async move {
+                        e.hit("explore");
+                        "explored"
+                    }
+                }),
+            ),
         h.guard.clone(),
     )
 }
@@ -2556,8 +2568,36 @@ async fn journey_observe_is_refused_to_foreign_and_extension_under_every_policy(
     }
 }
 
-/// Everything the refusal above must leave alone: NonBrowser and FirstParty
-/// reach observe, and Trusted still reaches it, under every route policy.
+/// The explore route is a door: Foreign, Extension and Trusted are all refused
+/// at it under every route policy, the dev frontend's grace included.
+#[tokio::test]
+async fn journey_explore_is_a_door_refused_to_foreign_and_trusted_under_every_policy() {
+    assert!(is_credential_door("POST", "/apps/{app_id}/journey/explore"));
+    assert!(
+        !listed(TRUSTED_DOOR_GRACE, "POST", "/apps/{app_id}/journey/explore"),
+        "no origin keeps it through the grace"
+    );
+    for policy in EVERY_POLICY {
+        let h = harness(policy);
+        let calls = Calls::default();
+        let router = journey_post_router(&h, &calls);
+        for origin in [EVIL, WEB, EXTENSION] {
+            let (status, body) =
+                journey_post(&router, &h, EXPLORE_PATH, &[("origin", origin)]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{policy} {origin}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                v["context"]["reason"], "refused_credential_door",
+                "{policy} {origin}"
+            );
+        }
+        assert_eq!(calls.get("explore"), 0, "{policy}: no handler ran");
+    }
+}
+
+/// Everything the two refusals above must leave alone: NonBrowser and
+/// FirstParty reach both routes, and Trusted still reaches observe, under
+/// every route policy.
 #[tokio::test]
 async fn journey_routes_admit_non_browser_and_first_party_and_observe_admits_trusted() {
     for policy in EVERY_POLICY {
@@ -2573,7 +2613,14 @@ async fn journey_routes_admit_non_browser_and_first_party_and_observe_admits_tru
                 StatusCode::OK,
                 "{policy} observe {headers:?}: {body}"
             );
+            let (status, body) = journey_post(&router, &h, EXPLORE_PATH, headers).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{policy} explore {headers:?}: {body}"
+            );
             assert_eq!(calls.get("observe"), i + 1, "{policy}");
+            assert_eq!(calls.get("explore"), i + 1, "{policy}");
         }
         let (status, body) = journey_post(&router, &h, OBSERVE_PATH, &[("origin", WEB)]).await;
         assert_eq!(status, StatusCode::OK, "{policy} trusted observe: {body}");

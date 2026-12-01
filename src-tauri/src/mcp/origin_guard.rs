@@ -387,6 +387,9 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     "DELETE /wrappers/*",
     "POST /apps/{app_id}/spec/author",
     "POST /apps/{app_id}/spec/proposals/{id}/execute",
+    // Starts an hour-long run that drives the app and writes the journey
+    // ledger (`journey::explorer`). Its callers are agents and the webview.
+    "POST /apps/{app_id}/journey/explore",
     "POST /reflection/trigger/{task_run_id}",
     "POST /execute-action",
     "POST /gui-config/start-executor",
