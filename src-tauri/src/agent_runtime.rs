@@ -11170,8 +11170,8 @@ async fn run_agent_subprocess(
         // bail without (re)spawning.
         if stop.is_cancelled() {
             final_reason = Some("stopped by operator before (re)spawn".to_string());
-            // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             stop_requested = true;
+            // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             break;
         }
         // Pin this attempt's Claude session id so coord can be told which
@@ -11250,8 +11250,8 @@ async fn run_agent_subprocess(
                         }
                         final_reason =
                             Some("stopped by operator (events.agent.stop_requested)".to_string());
-                        // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
                         stop_requested = true;
+                        // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
                         break;
                     }
                 };
@@ -11324,7 +11324,6 @@ async fn run_agent_subprocess(
         restarts,
         primary_push_ref.as_deref(),
     ) {
-        // door-scan: keep(post-child) a child ran and exited cleanly
         // A clean exit is REPORTED, not left silent: `spawn-complete` only
         // said the child started, so without this coord cannot tell a fixer
         // that finished from one that is still running (plan
@@ -11340,6 +11339,7 @@ async fn run_agent_subprocess(
             )
         };
         tokio::spawn(report_spawn_exited(payload.agent_id, body, credential));
+        // door-scan: keep(post-child) a child ran and exited cleanly
         return Ok(());
     }
 
