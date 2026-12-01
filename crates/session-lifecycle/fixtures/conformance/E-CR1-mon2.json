@@ -1,0 +1,48 @@
+{
+ "id": "E-CR1",
+ "cell": "mon2",
+ "title": "E-CR1 mon2: a Monitor listed in Stop background_tasks, the registry reading `shell`: Delegated",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CR1",
+  "note": "§5 monitor cell: Stop lists type monitor, registry shell (0 idle samples once started)",
+  "files": [
+   {
+    "path": "experiments/E-CR1/mon2/hooks.jsonl",
+    "sha256": "32a573be8fd4445565da1713fc2848fbbc30bb234b19b8b2ac16d7533072a3c5"
+   },
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D5",
+    "action": "observe",
+    "observe": "Delegated"
+   }
+  }
+ ],
+ "readers": {
+  "registry": {
+   "status": "shell",
+   "status_updated_at": -1,
+   "stop_shells": 0,
+   "stop_monitors": 1,
+   "turn": "ended",
+   "turn_end": -30
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "DropG3"
+   ],
+   "why": "the monitor uncounted: the session closes while its Monitor runs"
+  }
+ ]
+}

@@ -211,12 +211,39 @@ fn g7_custody() {
             GuardId::G7,
         );
     }
-    // Absence of a discovered tree is not cleanliness.
+    // Discovery that did not run is not cleanliness...
+    expect_not_true(
+        closable(),
+        |s| {
+            s.custody = Observed::new(
+                CustodyAxis::Unknown(Unk::new("custody", "worktrees_unknown")),
+                NOW,
+            )
+        },
+        GuardId::G7,
+    );
+    // ...nor is an empty set with no fact that the cwd is outside every
+    // repository...
     expect_not_true(
         closable(),
         |s| s.custody = Observed::new(CustodyAxis::Known(vec![]), NOW),
         GuardId::G7,
     );
+    // ...but a touched set discovery RAN and found empty, the cwd positively
+    // in no repository, is (E-CU1 C2: a root-cwd session judged by its members
+    // alone once the root `.git` is moved aside).
+    let mut s = closable();
+    s.custody = Observed::new(
+        CustodyAxis::NothingTouched {
+            evidence: "cwd in no repository".into(),
+        },
+        NOW,
+    );
+    let r = evaluate(&s, &[], &dials(), X, NOW);
+    assert!(r
+        .guards
+        .iter()
+        .any(|g| g.id == GuardId::G7 && g.value.is_true()));
 }
 
 #[test]

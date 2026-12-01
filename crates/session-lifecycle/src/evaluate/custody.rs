@@ -15,11 +15,24 @@
 //!   `disabled`, ...) is UNKNOWN, never a definite reason — the Stop hook writes
 //!   the slot at the END of a turn, so a session that commits, pushes and
 //!   finishes in one turn still carries a stale word.
-//! - A primary checkout mixes peers' state: UNKNOWN `shared_checkout`.
+//! - A primary checkout mixes peers' state. The repository holding the
+//!   session's cwd, when that is a primary, is never judged clean: UNKNOWN
+//!   `primary_cwd_hold` (§4.2 item 1; counted and reported, never owed). A
+//!   primary the session TOUCHED (§4.2 item 4) is judged by the same test as any
+//!   tree — Clean only when its whole tree is clean and nothing is ahead
+//!   (E-CU1 C5-C8) — and its WIP slot is a cross-check only there: a primary
+//!   holds no slot of this session's, so a missing one is no reason.
+//! - Commits on no remote are judged by patch-equivalence: every one
+//!   patch-equal to a commit on a remote's default branch (`git cherry`, a
+//!   fast-forward or single-commit squash land whose branch is gone) is Clean;
+//!   any other is definite `unpushed`, a gone upstream included (§4.2
+//!   Clean(tree); T11 `460934fe`; E-CU1 C9-C12 — a multi-commit squash fails
+//!   safe as Dirty).
 //! - A tree that is gone is `Absent`, which is not `Clean` (T14, P-3).
 //! - Any definite reason makes the tree [`Custody::Dirty`], listing every reason
 //!   (C18); else any UNKNOWN reason makes it [`Custody::Unknown`]; else `Clean`.
 
+use crate::mutation::{mutated, Mutation};
 use crate::state::{Custody, CustodyAxis, Unk};
 
 /// A probe that may have failed.
@@ -212,10 +225,24 @@ pub fn attribute_dirty_path(
     }
 }
 
+/// Which member of the touched set (architecture §4.2) a tree is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeMember {
+    /// Item 1: the repository holding the session's cwd.
+    Cwd,
+    /// Items 2-3: a `coord.agent_worktrees` row attributed to the session, or
+    /// a materialized isolated-edit worktree.
+    Attributed,
+    /// Item 4: a primary checkout the session wrote to (a file-tool write path,
+    /// a git command run in it, or a Bash command naming a path inside it).
+    TouchedPrimary,
+}
+
 /// One touched tree's probes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeProbe {
     pub path: String,
+    pub member: TreeMember,
     pub exists: bool,
     /// `rev-parse --git-dir` == `--git-common-dir` (a primary checkout, a
     /// `--separate-git-dir` primary and a submodule included).
@@ -244,25 +271,40 @@ pub fn custody_of_tree(probe: &TreeProbe) -> Custody {
             evidence: format!("{}: worktree_missing", probe.path),
         };
     }
-    match &probe.is_primary {
-        Probe::Failed(why) => {
+    let touched_primary = match (&probe.is_primary, probe.member) {
+        (Probe::Failed(why), _) => {
             return Custody::Unknown {
                 reason: format!("probe_failed: rev-parse: {why}"),
             }
         }
+        // A primary the session wrote to is judged by the same test (E-CU1).
+        (Probe::Ok(true), TreeMember::TouchedPrimary) => true,
+        // The cwd's primary is never judged clean (§4.2 item 1): a hold,
+        // counted and reported, not owed work (a Continue would ask the session
+        // to commit peers' WIP in a shared checkout).
+        (Probe::Ok(true), TreeMember::Cwd) if !mutated(Mutation::DropPrimaryCwdHold) => {
+            return Custody::Unknown {
+                reason: "primary_cwd_hold".to_string(),
+            }
+        }
         // Peers' WIP in a shared tree is not this session's owed work.
-        Probe::Ok(true) => {
+        (Probe::Ok(true), TreeMember::Attributed) => {
             return Custody::Unknown {
                 reason: "shared_checkout".to_string(),
             }
         }
-        Probe::Ok(false) => {}
-    }
+        (Probe::Ok(true), TreeMember::Cwd) => true,
+        (Probe::Ok(false), _) => false,
+    };
     let mut definite: Vec<String> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
 
-    // The custody slot: a cross-check that must POSITIVELY read clean.
+    // The custody slot: a cross-check that must POSITIVELY read clean. A
+    // touched primary holds no slot of this session's, so there only a slot
+    // that READS a WIP word holds (§4.2: "a cross-check, never the source").
+    let slot_is_source = !touched_primary || mutated(Mutation::SlotCrossCheckAsSource);
     match &probe.slot {
+        SlotRead::Missing if !slot_is_source => {}
         SlotRead::Missing => unknown.push("custody_record_missing".into()),
         SlotRead::Unreadable | SlotRead::OtherSession => {
             unknown.push("custody_record_unreadable".into())
@@ -297,16 +339,28 @@ pub fn custody_of_tree(probe: &TreeProbe) -> Custody {
             }
             let mut dirty_paths: Vec<&String> = Vec::new();
             dirty_paths.extend(st.tracked_changes.iter());
-            dirty_paths.extend(st.untracked.iter());
+            if !mutated(Mutation::IgnoreUntracked) {
+                dirty_paths.extend(st.untracked.iter());
+            }
             // Attribution applies when peers hold the tree.
             let attributed = !probe.peers.is_empty();
             let mut own: Vec<String> = Vec::new();
             let mut peer: Vec<String> = Vec::new();
             let mut ambig: Vec<String> = Vec::new();
             let mut unread: Vec<String> = Vec::new();
+            let mut shared: Vec<String> = Vec::new();
             for path in &dirty_paths {
                 if !attributed {
-                    own.push((*path).clone());
+                    // A primary checkout is shared: with no peer slots to
+                    // attribute against, its dirt cannot be charged to THIS
+                    // session as owed work (a Continue would ask it to commit
+                    // other sessions' WIP). It holds, UNKNOWN (§4.2: "a shared
+                    // primary dirtied by anyone holds the session").
+                    if touched_primary && !mutated(Mutation::ChargeSharedPrimaryDirtToSession) {
+                        shared.push((*path).clone());
+                    } else {
+                        own.push((*path).clone());
+                    }
                     continue;
                 }
                 let dp = probe
@@ -348,6 +402,12 @@ pub fn custody_of_tree(probe: &TreeProbe) -> Custody {
             if !unread.is_empty() {
                 unknown.push(format!("attribution_unreadable: {}", unread.join(", ")));
             }
+            if !shared.is_empty() {
+                unknown.push(format!(
+                    "uncommitted_in_shared_primary_unattributed: {}",
+                    shared.join(", ")
+                ));
+            }
             if !served_unknown.is_empty() {
                 unknown.push(format!(
                     "served_corpus_unverifiable: {}",
@@ -357,6 +417,7 @@ pub fn custody_of_tree(probe: &TreeProbe) -> Custody {
             // A non-empty listing that yields no reason, no residue verdict and
             // no left-out cache went unjudged.
             if st.listing_nonempty
+                && !mutated(Mutation::IgnoreUntracked)
                 && dirty_paths.is_empty()
                 && st.served_corpus.is_empty()
                 && !st.stderr_nonempty
@@ -380,11 +441,20 @@ pub fn custody_of_tree(probe: &TreeProbe) -> Custody {
             }
         }
         Probe::Ok(n) => match (&probe.patch_landed, &probe.upstream) {
+            _ if mutated(Mutation::ReplacePatchEquivWithRevList) => {
+                definite.push(format!("unpushed: {n} commit(s) on no remote"))
+            }
             (PatchLanded::ProbeFailed(why), _) => {
                 unknown.push(format!("probe_failed: patch-landed: {why}"))
             }
-            (PatchLanded::AllLanded, _) => unknown.push("unpushed_but_patch_landed".into()),
-            (_, UpstreamProbe::Gone) => unknown.push("upstream_gone".into()),
+            // Every commit on no remote is patch-equal to one on a remote's
+            // default branch: landed (§4.2 Clean(tree); T11, E-CU1 C9/C12).
+            (PatchLanded::AllLanded, _) => {}
+            (_, UpstreamProbe::Gone) if mutated(Mutation::GoneUpstreamIsUnknown) => {
+                unknown.push("upstream_gone".into())
+            }
+            // Not every commit landed (a multi-commit squash reads here too and
+            // fails safe; E-CU1 C10/C11), whether or not the upstream is gone.
             (PatchLanded::NotAll | PatchLanded::NoRemotes, _) => {
                 definite.push(format!("unpushed: {n} commit(s) on no remote"))
             }
@@ -416,14 +486,18 @@ pub struct CoordTreeRef {
 
 /// K over the touched set. Every coord-named worktree that exists on this box
 /// must be a tree the run judged, else UNKNOWN `coord_names_unjudged_tree`
-/// (one that is not on this box is a note, not a fault). No tree at all is
-/// `Unknown(worktrees_unknown)`: absence of a discovered tree is not cleanliness.
+/// (one that is not on this box is a note, not a fault). Discovery that did not
+/// run is `Unknown(worktrees_unknown)`. An empty touched set is
+/// [`CustodyAxis::NothingTouched`] only when `cwd_in_repo` is positively
+/// `False` (the cwd's `git rev-parse` answered "not a git repository"); with any
+/// other reading it stays an empty `Known`, which G7 reads `Unknown`.
 pub fn custody_axis(
     trees: &[TreeProbe],
     coord: &[CoordTreeRef],
     discovery_ran: bool,
+    cwd_in_repo: &crate::state::Tri,
 ) -> CustodyAxis {
-    if !discovery_ran {
+    if !discovery_ran && !mutated(Mutation::UnreadableTranscriptIsEmptySet) {
         return CustodyAxis::Unknown(Unk::new(
             "custody",
             "worktrees_unknown: discovery did not run",
@@ -431,6 +505,9 @@ pub fn custody_axis(
     }
     let mut out: Vec<(String, Custody)> = trees
         .iter()
+        .filter(|t| {
+            !(mutated(Mutation::TouchedPrimaryNotJudged) && t.member == TreeMember::TouchedPrimary)
+        })
         .map(|t| (t.path.clone(), custody_of_tree(t)))
         .collect();
     for c in coord {
@@ -443,6 +520,13 @@ pub fn custody_axis(
             ));
         }
     }
+    if out.is_empty() && cwd_in_repo.is_false() {
+        return CustodyAxis::NothingTouched {
+            evidence:
+                "discovery ran; no attributed tree, no touched primary; the cwd is in no repository"
+                    .to_string(),
+        };
+    }
     CustodyAxis::Known(out)
 }
 
@@ -453,6 +537,7 @@ mod tests {
     fn clean_tree() -> TreeProbe {
         TreeProbe {
             path: "/w/t".into(),
+            member: TreeMember::Attributed,
             exists: true,
             is_primary: Probe::Ok(false),
             slot: SlotRead::Record {
@@ -526,13 +611,17 @@ mod tests {
         let mut t = clean_tree();
         t.unpushed = Probe::Ok(2);
         assert!(dirty(&custody_of_tree(&t)));
-        // C35: every patch landed on a remote's default branch (rebase + prune).
+        // C35: every patch landed on a remote's default branch (rebase + prune):
+        // Clean (architecture §4.2 Clean(tree); T11 `460934fe`; E-CU1 C9, C12).
         t.patch_landed = PatchLanded::AllLanded;
-        assert!(unknown(&custody_of_tree(&t)));
-        // C46: the configured upstream's remote branch is gone.
-        t.patch_landed = PatchLanded::NotAll;
+        assert!(matches!(custody_of_tree(&t), Custody::Clean { .. }));
         t.upstream = UpstreamProbe::Gone;
-        assert!(unknown(&custody_of_tree(&t)));
+        assert!(matches!(custody_of_tree(&t), Custody::Clean { .. }));
+        // C46: the configured upstream's remote branch is gone and NOT every
+        // commit is patch-equal to a landed one: definite (E-CU1 C10, C11 —
+        // a multi-commit squash fails safe as Dirty).
+        t.patch_landed = PatchLanded::NotAll;
+        assert!(dirty(&custody_of_tree(&t)));
         // C39 / C47 / C51: the patch-landed probe fails, never definite.
         t.upstream = UpstreamProbe::None;
         t.patch_landed = PatchLanded::ProbeFailed("no default branch".into());
@@ -770,7 +859,7 @@ mod tests {
     #[test]
     fn the_axis_requires_discovery_and_judges_every_coord_tree() {
         assert!(matches!(
-            custody_axis(&[], &[], false),
+            custody_axis(&[], &[], false, &crate::state::Tri::False),
             CustodyAxis::Unknown(_)
         ));
         let CustodyAxis::Known(v) = custody_axis(
@@ -790,10 +879,21 @@ mod tests {
                 },
             ],
             true,
+            &crate::state::Tri::unknown("cwd", "x"),
         ) else {
             panic!()
         };
         assert_eq!(v.len(), 2);
+        // An empty set is NothingTouched only with the cwd positively outside
+        // every repository.
+        assert!(matches!(
+            custody_axis(&[], &[], true, &crate::state::Tri::False),
+            CustodyAxis::NothingTouched { .. }
+        ));
+        assert_eq!(
+            custody_axis(&[], &[], true, &crate::state::Tri::unknown("cwd", "x")),
+            CustodyAxis::Known(vec![])
+        );
         assert!(v.iter().any(|(p, c)| p == "/w/other" && unknown(c)));
     }
 }
