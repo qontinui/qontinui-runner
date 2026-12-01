@@ -350,9 +350,11 @@ fn command_refusal_response(
     use crate::scheduler_command::CommandTaskRefusal;
     match verdict {
         Ok(()) => Ok(()),
-        Err(CommandTaskRefusal::Invalid(e)) => {
-            Err(refusal_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", e))
-        }
+        Err(CommandTaskRefusal::Invalid(e)) => Err(refusal_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            e,
+        )),
         Err(CommandTaskRefusal::PolicyDenied(e)) => {
             Err(refusal_response(StatusCode::FORBIDDEN, "FORBIDDEN", e))
         }
@@ -374,7 +376,9 @@ fn refusal_response(
     );
     (
         status,
-        Json(ApiResponse::<()>::error_with_refusal(message, code, refusal)),
+        Json(ApiResponse::<()>::error_with_refusal(
+            message, code, refusal,
+        )),
     )
 }
 
