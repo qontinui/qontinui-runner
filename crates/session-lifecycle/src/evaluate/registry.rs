@@ -5,6 +5,7 @@
 //! SIG-1): a turn is positively open only when a hook or the transcript says so,
 //! so a `busy` with no turn evidence and no delegated work reads `Unknown`.
 
+use crate::mutation::{mutated, Mutation};
 use crate::state::{Activity, DialogKind, Input, Timestamp, Unk, Writer};
 
 /// The registry's status word.
@@ -82,7 +83,12 @@ pub fn activity_from(
     if agents > 0 || workflows > 0 {
         return Activity::Delegated { agents, workflows };
     }
-    let reg_shell = u32::from(reg.status == RegStatus::Shell);
+    // The registry's `shell` counts shells a SUBAGENT started, which the main
+    // transcript and the Stop payload of the main loop never list (T16:
+    // `35a525cc`, 47 subagent shells, record `shell`).
+    let reg_shell = u32::from(
+        reg.status == RegStatus::Shell && !mutated(Mutation::ReadOnlyMainTranscriptShells),
+    );
     let shells = stop.map_or(0, |s| s.shells).max(reg_shell);
     let monitors = stop.map_or(0, |s| s.monitors);
     let mcp_tasks = stop.map_or(0, |s| s.mcp_tasks);
@@ -101,7 +107,19 @@ pub fn activity_from(
                 at,
                 last_compact_end,
             },
+        ) if mutated(Mutation::IdleClockFromStatusUpdatedAt) => Activity::Idle {
+            since_turn_end: reg.status_updated_at,
+            grace_from: reg.status_updated_at,
+        },
+        (
+            RegStatus::Idle | RegStatus::Waiting,
+            TurnState::Ended {
+                at,
+                last_compact_end,
+            },
         ) => Activity::Idle {
+            // The idle clock is the last turn end, never `statusUpdatedAt`
+            // (reset by idle compaction at 53.8 min, SIG-11; T17).
             since_turn_end: *at,
             grace_from: last_compact_end.map_or(*at, |c| c.max(*at)),
         },
@@ -184,7 +202,11 @@ pub fn input_from(
     }
     match witness {
         Some(ComposerWitness::Empty) => Input::Clear,
-        Some(ComposerWitness::Text { .. }) if countdown_armed => Input::Clear,
+        Some(ComposerWitness::Text { .. })
+            if countdown_armed || mutated(Mutation::TextClearWithoutCountdown) =>
+        {
+            Input::Clear
+        }
         Some(ComposerWitness::Text { bytes }) => Input::Draft {
             bytes: *bytes,
             writer: Writer::OperatorKeystroke,

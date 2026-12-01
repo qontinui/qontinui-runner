@@ -456,12 +456,17 @@ fn d13_finished_yet_armed() {
 // ---- D1 / D14 / D15 --------------------------------------------------------
 
 #[test]
-fn d14_a_revival_withdraws_the_finish() {
+fn d1_a_revival_withdraws_the_finish() {
+    // A finished session that revived is D1's (first match, §3.2), Stopped or
+    // not; D14 is the Stopped/Revived of one no longer declared finished.
     let mut s = closable();
     s.revived = Observed::new(Tri::True, NOW);
     let dec = d(&s, &[]);
-    assert_eq!(rule(&dec), RuleId::D14);
+    assert_eq!(rule(&dec), RuleId::D1);
     assert_eq!(dec.action, Action::WithdrawFinish);
+    s.work = Observed::new(Declared::Working, NOW);
+    let dec = d(&s, &[]);
+    assert_eq!(rule(&dec), RuleId::D14);
 }
 
 #[test]
@@ -500,7 +505,7 @@ fn d15_a_finished_session_that_owes_is_withdrawn_first() {
 }
 
 #[test]
-fn d15_an_impeded_item_is_owed_and_an_unknown_one_triggers_nothing() {
+fn d15_an_impeded_item_is_not_owed_and_an_unknown_one_triggers_nothing() {
     let mut s = closable();
     idle_unfinish_work(&mut s);
     let impeded = item(
@@ -510,7 +515,13 @@ fn d15_an_impeded_item_is_owed_and_an_unknown_one_triggers_nothing() {
             refusal: "reversal_gate_not_green".into(),
         },
     );
-    assert!(matches!(d(&s, &[impeded]).action, Action::Continue { .. }));
+    // Not owed (§3.2 D15: "an agent-clearable escalate hit not `Impeded`"): the
+    // unfinished session gets D16's closeout request, never D15's owed list.
+    let dec = d(&s, std::slice::from_ref(&impeded));
+    assert_eq!(rule(&dec), RuleId::D16);
+    // Not terminal either: a finished session holding it never closes (T21).
+    let dec = d(&closable(), &[impeded]);
+    assert_eq!(rule(&dec), RuleId::D19);
     // An item whose state is Unknown fires nothing: the phase is not Owing.
     let unknown = item(
         "u",
@@ -1151,6 +1162,7 @@ fn a_relayed_exit_whose_resume_would_bring_back_a_schedule_stays_down() {
             next: NOW,
             kind: CronKind::Recurring {
                 created: Timestamp(NOW.0 - 60 * MIN),
+                max_age: Dur::days(30),
             },
             armed_by: instance(),
         },
@@ -1297,16 +1309,26 @@ fn a_held_session_is_noticed_again_only_when_it_newly_owes_and_once_per_day() {
     let mut s = held_live();
     let dec = d(&s, &[]);
     assert!(dec.notices.is_empty(), "owes nothing: no notice");
-    let dec = d(&s, &[owed("pr-1")]);
-    // Notice interval not elapsed (60 min < 24 h).
-    assert!(dec.notices.is_empty());
-    s.hold.as_mut().unwrap().last_notice = Some(Timestamp(NOW.0 - 25 * 60 * MIN));
+    // The hold-start notice (60 min ago) does not spend the newly-owes budget
+    // (T48 8a: one notice at the start, one more when the red becomes owed).
     let dec = d(&s, &[owed("pr-1")]);
     assert!(matches!(dec.notices[..], [Notice::HoldNewlyOwes { .. }]));
     // The same owed set already noticed: nothing new.
     let key = format!("hold-owed:{}", item_set_hash(&["pr-1".to_string()]));
-    s.ledger.notices.insert(key, NOW);
+    s.ledger.notices.insert(key, Timestamp(NOW.0 - 60 * MIN));
     assert!(d(&s, &[owed("pr-1")]).notices.is_empty());
+    // A different owed set inside 24 h of that notice: still nothing (at most
+    // once per session per 24 h)...
+    let both = [owed("pr-1"), owed("pr-2")];
+    assert!(d(&s, &both).notices.is_empty());
+    // ...and past 24 h, one.
+    for t in s.ledger.notices.values_mut() {
+        *t = Timestamp(NOW.0 - 25 * 60 * MIN);
+    }
+    assert!(matches!(
+        d(&s, &both).notices[..],
+        [Notice::HoldNewlyOwes { .. }]
+    ));
 }
 
 #[test]
@@ -1582,14 +1604,18 @@ fn l2_a_held_session_never_receives_a_continue_whatever_its_phase() {
 }
 
 #[test]
-fn a_recurring_cron_over_seven_days_old_is_not_restored_by_a_resume() {
-    let at = Timestamp(10 * 24 * 60 * MIN);
+fn a_recurring_cron_is_restored_by_a_resume_until_its_max_age() {
+    // E-CR1 CR-5: the cron's own `maxAgeMs` (30 d by default), the value S
+    // expires it by — not the 7 days PRES-9 read before CR-5. A 10-day-old cron
+    // is still alive and a resume brings it back (T48 8b at 10 days).
+    let at = Timestamp(40 * 24 * 60 * MIN);
     let cron = |created: u64| {
         SelfConts::Known(vec![SelfCont::Cron {
             id: "c".into(),
             next: at,
             kind: CronKind::Recurring {
                 created: Timestamp(created),
+                max_age: Dur::days(30),
             },
             armed_by: instance(),
         }])
@@ -1599,7 +1625,11 @@ fn a_recurring_cron_over_seven_days_old_is_not_restored_by_a_resume() {
         Tri::False
     );
     assert_eq!(
-        resume_would_restore_schedule(Some(&cron(5 * 24 * 60 * MIN)), at),
+        resume_would_restore_schedule(Some(&cron(30 * 24 * 60 * MIN)), at),
+        Tri::True
+    );
+    assert_eq!(
+        resume_would_restore_schedule(Some(&cron(15 * 24 * 60 * MIN)), at),
         Tri::True
     );
 }
@@ -1645,8 +1675,8 @@ fn phases_are_covered_by_some_rule() {
         RuleId::D4,
         RuleId::D5,
         RuleId::D8,
+        RuleId::D1,
         RuleId::D12,
-        RuleId::D14,
         RuleId::D15,
         RuleId::D20,
     ] {
