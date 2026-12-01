@@ -2474,7 +2474,15 @@ jobs:
   # is overwritten with `skipped` the way the job-level-`if:` trap above
   # (`labeled`) would.
   holder-changes:
-    runs-on: ubuntu-latest
+    # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
+    # hosted for a fork PR or when the lane is not `self-hosted`. git + python3
+    # only: no apt, no sudo, no Rust, so ram-2g. A hosted slot cost this 1 s job
+    # a 42 min queue wait in run 46658662456 (plan
+    # 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane). A
+    # python without `tomllib` fails the selector, which falls back to BOTH
+    # platforms below: a costlier matrix, never lost coverage.
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2603,7 +2611,12 @@ jobs:
         # Windows slot, never coverage.
         platform: ${{ fromJSON(needs['holder-changes'].outputs.platforms || '["ubuntu-latest","windows-latest"]') }}
     # Only the windows arm routes (like `test`'s windows leg, see
-    # `route-windows`); ubuntu-latest stays hosted. `!cancelled()` keeps both
+    # `route-windows`); ubuntu-latest stays hosted ON PURPOSE (plan
+    # 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane): its
+    # tests spawn and reap real processes and bind sockets under the uid-wide
+    # /run/user/<uid>/qontinui-pty, so on a light host shared with live sessions
+    # it needs the `test` job's per-job HOME/TMPDIR, sibling clear and compile
+    # caps, none of which is proven there yet. `!cancelled()` keeps both
     # arms from being SKIPPED on a pull_request, where route-windows is, and
     # keeps this job running when `holder-changes` fails (the matrix then
     # falls back to both arms, above).

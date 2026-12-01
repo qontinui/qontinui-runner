@@ -1843,3 +1843,45 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
         }
     }
 }
+
+/// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
+/// `holder-changes` is git + python3 only and waited 42 min on the hosted queue
+/// for a 1 s job, so it runs on the light lane. Two neighbours are pinned HOSTED
+/// on purpose, so a later edit cannot move them without meeting the reason:
+/// `design-guide` installs Chromium's system libraries with `sudo apt`, and the
+/// ubuntu arm of `holder-crates` spawns processes and binds sockets under the
+/// uid-wide `/run/user/<uid>` root.
+#[test]
+fn holder_changes_runs_on_the_light_lane_and_its_two_hosted_neighbours_stay_hosted() {
+    let doc = ci_workflow();
+    assert_eq!(
+        job_runs_on(&doc, "holder-changes"),
+        LIGHT_LANE_RUNS_ON,
+        "`holder-changes` (git + python3 only) must run on the light self-hosted lane at \
+         ram-2g with the ubuntu-latest fallback"
+    );
+    let steps = job_steps(&doc, "holder-changes");
+    assert!(
+        steps
+            .iter()
+            .all(|s| s.get("run").and_then(|r| r.as_str()).is_none_or(|r| {
+                !r.contains("sudo ") && !r.contains("apt-get") && !r.contains("cargo ")
+            })),
+        "`holder-changes` must stay free of sudo, apt and cargo: the light lane has none of them \
+         for a job account"
+    );
+    assert_eq!(
+        job_runs_on(&doc, "design-guide"),
+        "ubuntu-latest",
+        "`design-guide` runs `playwright install-deps` (sudo apt-get), which a pool job account \
+         lacks: it stays hosted until the light hosts carry Chromium's libraries"
+    );
+    let holder = job_runs_on(&doc, "holder-crates");
+    assert!(
+        holder.ends_with("|| '[\"ubuntu-latest\"]') }}")
+            && !holder.contains("qontinui-host-nawa")
+            && !holder.contains("\"Linux\""),
+        "`holder-crates`' ubuntu arm stays hosted until its tests are proven safe on a shared \
+         light host: {holder}"
+    );
+}
