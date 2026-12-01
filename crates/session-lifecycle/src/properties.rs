@@ -66,18 +66,23 @@ impl Rng {
 
 const CASES: usize = 4_000;
 
-/// The mutations this suite's `*_can_fail_*` tests show it catches (read by the
-/// conformance meta-test that every mutation site is exercised).
-pub(crate) const PARTNERS: &[Mutation] = &[
+/// Each property's partners: the `*_can_fail_*` tests iterate exactly these, and
+/// the conformance meta-test that every mutation site is exercised reads
+/// [`PARTNERS`], their union, so the two cannot drift apart.
+const P1_PARTNERS: &[Mutation] = &[
     Mutation::DropG5,
     Mutation::DropG6,
     Mutation::DropG7,
     Mutation::ReadOwnedUnknownAsKnown,
     Mutation::ReadAbsentAsClean,
+];
+const P2_PARTNERS: &[Mutation] = &[Mutation::DropG5, Mutation::DropG6, Mutation::DropG7];
+const P3_PARTNERS: &[Mutation] = &[
     Mutation::HeldSessionContinued,
     Mutation::HoldNoticeOnlyWhenOwed,
     Mutation::HoldCapOnlyOnD4,
 ];
+pub(crate) const PARTNERS: [&[Mutation]; 3] = [P1_PARTNERS, P2_PARTNERS, P3_PARTNERS];
 
 fn u(probe: &str) -> Unk {
     Unk::new(probe, "generated unknown")
@@ -264,12 +269,14 @@ fn gen_dials(r: &mut Rng) -> Dials {
     if r.chance(20) {
         d.grace_override = Some(Dur::mins(r.below(15)));
     }
-    // The latch: tripped, or unreadable past its poll interval (G9).
-    d.latch = match r.below(20) {
+    // The latch: tripped or unreadable past its poll interval (G9 False), or
+    // unreadable within it (G9 Unknown).
+    d.latch = match r.below(30) {
         0 => Latch::Tripped,
         1 => Latch::Unreadable {
             since: Timestamp(NOW.0 - 60 * MIN),
         },
+        2 => Latch::Unreadable { since: NOW },
         _ => Latch::Clear,
     };
     d
@@ -490,13 +497,7 @@ fn p1_no_generated_state_closes_with_an_unknown_conjunct() {
 fn p1_can_fail_each_dropped_conjunct_yields_a_counter_example() {
     // Each mutation lets one Unknown conjunct read True; the same generator must
     // then find a close over an Unknown input.
-    for m in [
-        Mutation::DropG5,
-        Mutation::DropG6,
-        Mutation::DropG7,
-        Mutation::ReadOwnedUnknownAsKnown,
-        Mutation::ReadAbsentAsClean,
-    ] {
+    for &m in P1_PARTNERS {
         let (_, bad) = mutation::with(&[m], || run_guard_property(0x5e55_1013));
         assert!(
             bad.is_some(),
@@ -708,15 +709,14 @@ fn p2_no_folded_event_sequence_closes_with_an_unknown_conjunct() {
 
 #[test]
 fn p2_can_fail_a_dropped_conjunct_yields_a_counter_example() {
-    // G7 (custody) is the conjunct the fold reaches most: a CustodyRead of an
-    // Unknown or empty set after the clean prefix. G6 (input) is p1's: a folded
-    // close past an Unknown input is rare enough that this generator need not
-    // reach it.
-    let (_, bad) = mutation::with(&[Mutation::DropG7], || run_fold_property(0xf01d_0039));
-    assert!(
-        bad.is_some(),
-        "DropG7: the fold property found no counter-example"
-    );
+    // An Unknown read after the clean prefix lands on a closable state.
+    for &m in P2_PARTNERS {
+        let (_, bad) = mutation::with(&[m], || run_fold_property(0xf01d_0039));
+        assert!(
+            bad.is_some(),
+            "{m:?}: the fold property found no counter-example"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +810,9 @@ struct HeldTally {
 }
 
 /// A held verdict queues nothing: no Continue, and no resume carrying a message.
+/// The `WithMessage` arm is a guard with no partner: `relayed_hold` resumes only
+/// bare, and `d4_resume` (the one `WithMessage` producer) is not reached by a
+/// relayed exit, so no mutation in the kernel today routes a held session there.
 fn queues_a_message(dec: &crate::model::Decision) -> bool {
     dec.action.is_continue()
         || matches!(
@@ -938,11 +941,7 @@ fn p3_l2_a_held_session_is_never_continued_always_carries_the_hold_and_is_told_o
 
 #[test]
 fn p3_can_fail_each_hold_rule_dropped_yields_a_counter_example() {
-    for m in [
-        Mutation::HeldSessionContinued,
-        Mutation::HoldNoticeOnlyWhenOwed,
-        Mutation::HoldCapOnlyOnD4,
-    ] {
+    for &m in P3_PARTNERS {
         let (_, bad) = mutation::with(&[m], || run_l2_property(0x0011_2a8e));
         assert!(
             bad.is_some(),
