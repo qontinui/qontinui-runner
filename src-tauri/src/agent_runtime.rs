@@ -14425,6 +14425,91 @@ fn spool_undelivered_report(
 
 #[cfg(test)]
 mod tests {
+    /// ARMING TEST (plan
+    /// 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
+    /// Phase 1.3): a launch coord lists on `GET /coord/agents/pending-launches`
+    /// is LAUNCHED by the runner's pending-list pass — the one entry every
+    /// replay trigger (WS connect, backstop tick, runtime-ready,
+    /// capacity-freed) reaches. Entered exactly where the population enters:
+    /// `pending_list_pass`, against a local stand-in for coord that serves one
+    /// pending launch row for this device. The launch registers its stop token
+    /// the moment the pass hands it to the launch seam, so a stop request for
+    /// the listed agent finds it. Without the replay the pass never asks for
+    /// pending launches, nothing registers, and the stop finds no agent.
+    #[tokio::test]
+    async fn a_pending_launch_row_is_launched_by_the_pending_list_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let amb = crate::test_env::isolated_ambient();
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let row = serde_json::json!({
+            "pending": [{
+                "agent_id": agent,
+                "payload": {
+                    "agent_id": agent,
+                    "target_device_id": device,
+                    "worktrees": [],
+                    "jwt": "",
+                    "jwt_exp": 0,
+                    "initial_prompt": "arming probe",
+                    "claim_token": format!("agent:{agent}"),
+                },
+            }],
+            "total": 1,
+        })
+        .to_string();
+
+        // A stand-in coord: the pending-launches route serves the row, every
+        // other pending list is empty, and any report is accepted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let launches_served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = launches_served.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let row = row.clone();
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = if target.starts_with("/coord/agents/pending-launches") {
+                        served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        row
+                    } else if target.starts_with("/coord/agents/pending-") {
+                        r#"{"pending":[],"total":0}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        std::env::set_var("COORD_HTTP_URL", format!("http://{addr}"));
+
+        pending_list_pass(device).await;
+
+        let registered = request_agent_stop(agent);
+        let served = launches_served.load(std::sync::atomic::Ordering::SeqCst);
+        drop(amb);
+        assert!(
+            registered,
+            "the pending launch row was not launched by the pass (pending-launches served {served} time(s))"
+        );
+    }
+
     /// Serve one HTTP response, `head` then `tail` after `gap`, on an ephemeral
     /// port, and return its URL.
     async fn serve_in_two_parts(
@@ -14646,28 +14731,16 @@ mod tests {
             2,
             "pending_list_pass notes a step between each of its three polls: {pass}"
         );
-        // The agent-launch poll lives in its own module; it too runs only
-        // inside the pass, and notes a step per row.
-        let launches = include_str!("agent_runtime/pending_launches.rs");
+        // The agent-launch poll lives in its own module; it runs only inside
+        // the pass (its per-row step is pinned in that module's tests).
         assert!(
             pass.contains("pending_launches::poll_pending_launches(device_id).await"),
             "the agent-launch replay runs inside pending_list_pass: {pass}"
         );
         assert_eq!(
-            calls("poll_pending_launches") + launches.matches("poll_pending_launches(").count()
-                - launches.matches("fn poll_pending_launches(").count(),
+            calls("poll_pending_launches"),
             1,
             "poll_pending_launches is called outside pending_list_pass"
-        );
-        let (_, launch_rows) = launches
-            .split_once("    for row in rows {")
-            .expect("poll_pending_launches loops over its rows");
-        let (launch_loop, _) = launch_rows
-            .split_once("\n    }\n")
-            .expect("poll_pending_launches' row loop ends");
-        assert!(
-            launch_loop.contains("PENDING_REPLAY.note_progress();"),
-            "poll_pending_launches notes a step per row: {launch_loop}"
         );
         assert_eq!(
             calls("pending_list_pass"),
