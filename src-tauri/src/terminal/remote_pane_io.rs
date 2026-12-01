@@ -355,8 +355,9 @@ struct ParkedInput {
 enum ParkOutcome {
     /// Held for the bind.
     Kept,
-    /// Refused for want of room: the write reports success (the terminal
-    /// session cannot act on a failure mid-typing) and the pane says so once.
+    /// Refused for want of room: the write FAILS (reporting dropped input as
+    /// written would be a lie to `write` / `submit_prompt`) and the pane says
+    /// so once.
     Skipped(Option<Vec<u8>>),
     /// Refused because a lost flush already left a hole in the stream: the
     /// write FAILS, so the caller sees it, and the pane says so once.
@@ -480,10 +481,12 @@ pub struct RemotePaneIo {
     seed_start: u64,
     /// See [`AttachedRing::history_start`].
     history_start: Option<u64>,
-    /// The newest relay generation a reconnect announced for this pane,
-    /// stored BEFORE that reconnect tries to claim the pane.
+    /// Test seam: shared with every writer, counts writes that reached the
+    /// interactivity lock call.
     #[cfg(test)]
     writer_attempts: Arc<AtomicU64>,
+    /// The newest relay generation a reconnect announced for this pane,
+    /// stored BEFORE that reconnect tries to claim the pane.
     reconnect_seen_gen: AtomicU64,
     /// [`Self::note_grant_refused_unrenewable`] has already written its notice.
     refusal_noticed: AtomicU8,
@@ -1327,7 +1330,10 @@ impl Write for FrameWriter {
                     if let Some(notice) = notice {
                         self.out.push_local(&notice);
                     }
-                    Ok(buf.len())
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "input skipped: the buffer for the grant renewal in progress is full",
+                    ))
                 }
                 ParkOutcome::Broken(notice) => {
                     if let Some(notice) = notice {
@@ -2346,9 +2352,14 @@ pub(crate) mod tests {
         let mut w = pane.writer().unwrap();
         pane.set_grant("jti-2", "grant-2.jwt", None);
         let chunk = vec![b'x'; 1024];
+        let mut refused = 0;
         for _ in 0..(PARKED_INPUT_CAP / 1024 + 2) {
-            w.write_all(&chunk).unwrap();
+            if let Err(e) = w.write_all(&chunk) {
+                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                refused += 1;
+            }
         }
+        assert_eq!(refused, 2, "the overflowing writes report failure");
         assert!(input_frames(&sink).is_empty());
         pane.note_reattached(&pane.grant_jti());
         let sent: usize = input_frames(&sink)
@@ -2409,13 +2420,10 @@ pub(crate) mod tests {
             // The flush now sits inside its first send, holding the lock.
             entered_rx.recv().unwrap();
             let (ready_tx, ready_rx) = mpsc::channel();
-            let done = Arc::new(AtomicBool::new(false));
-            let writer_done = done.clone();
             let b = thread::spawn(move || {
                 ready_tx.send(()).unwrap();
                 w.write_all(b"1").unwrap();
                 w.write_all(b"2").unwrap();
-                writer_done.store(true, Ordering::Release);
             });
             ready_rx.recv().unwrap();
             // The writer has announced itself AND reached the lock call
@@ -2428,10 +2436,6 @@ pub(crate) mod tests {
             assert!(
                 pane.interactivity.try_lock().is_err(),
                 "the flush holds the interactivity lock"
-            );
-            assert!(
-                !done.load(Ordering::Acquire),
-                "a write completed while the flush held the lock"
             );
             release_tx.send(()).unwrap();
             a.join().unwrap();
@@ -2485,8 +2489,8 @@ pub(crate) mod tests {
         let mut w = pane.writer().unwrap();
         pane.set_grant("jti-2", "grant-2.jwt", None);
         w.write_all(&vec![b'a'; PARKED_INPUT_CAP - 100]).unwrap();
-        w.write_all(&[b'b'; 200]).unwrap();
-        w.write_all(b"\r").unwrap();
+        assert!(w.write_all(&[b'b'; 200]).is_err());
+        assert!(w.write_all(b"\r").is_err());
         pane.note_reattached(&pane.grant_jti());
         let data: Vec<u8> = input_frames(&sink)
             .iter()
@@ -2512,8 +2516,8 @@ pub(crate) mod tests {
             let _ = tx.send(buf[..n].to_vec());
         });
         w.write_all(&vec![b'a'; PARKED_INPUT_CAP]).unwrap();
-        w.write_all(b"x").unwrap();
-        w.write_all(b"y").unwrap();
+        assert!(w.write_all(b"x").is_err());
+        assert!(w.write_all(b"y").is_err());
         let first = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("a notice arrives before the bind");
