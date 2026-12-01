@@ -25409,17 +25409,23 @@ mod unspawned_door_tests {
 
     /// The measured 2026-11 defect on the coord-dispatched launch path: coord's
     /// `parent_sha` is origin's NEW default-branch head, which the source
-    /// checkout has never fetched. The add half must fetch it first. Kills the
-    /// mutant that skips `ensure_parent_commit` in `add_worktree_serialized` — the add
-    /// then fails with `fatal: invalid reference: <sha>`.
+    /// checkout has never fetched. Driven through `materialize_worktrees` —
+    /// the function `run_launch` calls — with a coord launch payload, so the
+    /// checkout is resolved by the production resolver. Kills the mutant that
+    /// skips `ensure_parent_commit` in `add_worktree_serialized` (and the
+    /// pre-fix launch path): the add then fails with
+    /// `fatal: invalid reference: <sha>`.
     #[tokio::test]
     async fn a_launch_fetches_a_parent_the_checkout_has_never_seen() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let origin = tmp.path().join("origin.git");
-        let pusher = tmp.path().join("pusher");
-        let canonical = tmp.path().join("canon");
+        let _amb = crate::test_env::isolated_ambient();
+        let ws = crate::workspace_paths::runner_workspace_root()
+            .into_root()
+            .expect("the isolated ambient workspace root");
+        let origin = ws.join("origin.git");
+        let pusher = ws.join("pusher");
+        let canonical = ws.join("canon");
         git(
-            tmp.path(),
+            &ws,
             &[
                 "init",
                 "-q",
@@ -25430,7 +25436,7 @@ mod unspawned_door_tests {
             ],
         );
         git(
-            tmp.path(),
+            &ws,
             &[
                 "clone",
                 "-q",
@@ -25439,13 +25445,13 @@ mod unspawned_door_tests {
             ],
         );
         git(&pusher, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        // No newline: a box with `core.autocrlf` checks out `\r\n`.
+        // No newline: a box with `core.autocrlf` checks out CRLF.
         std::fs::write(pusher.join("README.md"), "one").unwrap();
         git(&pusher, &["add", "README.md"]);
         git(&pusher, &["commit", "-q", "-m", "one"]);
         git(&pusher, &["push", "-q", "origin", "main"]);
         git(
-            tmp.path(),
+            &ws,
             &[
                 "clone",
                 "-q",
@@ -25457,24 +25463,48 @@ mod unspawned_door_tests {
         git(&pusher, &["commit", "-q", "-am", "two"]);
         git(&pusher, &["push", "-q", "origin", "main"]);
         let sha = git(&pusher, &["rev-parse", "HEAD"]);
+        let unfetched = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&canonical)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .status()
+            .expect("git runs");
+        assert!(
+            !unfetched.success(),
+            "precondition: the checkout lacks {sha}"
+        );
+        assert_eq!(
+            crate::agent_worktree::canonical_paths::worktree_source_checkout("canon").ok(),
+            Some(canonical.clone()),
+            "the resolver finds the repo placed under the isolated root"
+        );
 
-        let fresh = tmp.path().join("wt").join(ID).join("canon");
-        let row = AllocatedWorktree {
-            repo: "canon".to_string(),
-            branch: "agent/fresh".to_string(),
-            parent_sha: sha.clone(),
-            worktree_path: fresh.to_string_lossy().into_owned(),
-            status: "allocated".to_string(),
-            push_ref: None,
-            parent_sha_provenance: Default::default(),
-        };
+        let agent = uuid::Uuid::new_v4();
+        let fresh = ws.join("wt").join(agent.to_string()).join("canon");
+        let payload: LaunchPayload = serde_json::from_value(serde_json::json!({
+            "agent_id": agent,
+            "target_device_id": uuid::Uuid::new_v4(),
+            "worktrees": [{
+                "repo": "canon",
+                "branch": "agent/fresh",
+                "parent_sha": sha,
+                "worktree_path": fresh.to_string_lossy(),
+                "status": "allocated",
+            }],
+            "initial_prompt": "p",
+            "claim_token": "t",
+        }))
+        .expect("a launch payload");
+
         let mut added = Vec::new();
-        add_planned_worktrees(vec![(&row, canonical.clone())], &mut added)
+        materialize_worktrees(&payload, &mut added)
             .await
             .expect("materialized after fetching the parent");
 
         assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(added[0].worktree_path, fresh);
         assert_eq!(added[0].parent_sha, sha);
+        assert_eq!(git(&fresh, &["rev-parse", "HEAD"]), sha);
         assert_eq!(
             std::fs::read_to_string(fresh.join("README.md")).unwrap(),
             "two"
