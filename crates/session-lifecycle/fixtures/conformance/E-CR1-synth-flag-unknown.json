@@ -35,6 +35,16 @@
    }
   },
   {
+   "now": 28.0,
+   "expect": {
+    "action": "observe",
+    "observe": "Unknown(Unk { probe: \"keepalive_flag\"",
+    "axes": {
+     "selfcont": "Unknown"
+    }
+   }
+  },
+  {
    "now": 35.0,
    "expect": {
     "rule": "D20",
