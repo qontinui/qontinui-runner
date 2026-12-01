@@ -86,7 +86,7 @@ pub const STEP_ORDER: [&str; 8] = [
 #[serde(rename_all = "camelCase")]
 pub struct NameCheckResult {
     /// "available" | "taken" | "invalid" | "owner_unbound" | "repo_bound_to_another_tenant".
-    /// With an owner: coord's `NameStatus` (qontinui-coord `crates/coord/src/repo_provision.rs`),
+    /// With an owner: coord's `NameStatus` (`repo_provision.rs` in qontinui-coord's `coord` crate),
     /// relayed verbatim by `check_name_remote` (absent or non-string → "invalid").
     /// Without one, or when local validation fails, `check_project_name` answers
     /// "available" / "invalid" itself.
