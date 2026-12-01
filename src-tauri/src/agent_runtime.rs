@@ -1754,7 +1754,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
                 }
             } else {
                 match parse_envelope_payload(&value) {
-                    Some(payload) => spawn_run_task(payload, LaunchDelivery::LiveFrame),
+                    Some(payload) => spawn_live_launch(payload),
                     None => {
                         warn!(
                         "agent_runtime: spawn envelope on {channel} had no parseable payload/body"
@@ -1790,7 +1790,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
         if payload.target_device_id != device_id {
             return Ok(());
         }
-        spawn_run_task(payload, LaunchDelivery::LiveFrame);
+        spawn_live_launch(payload);
     }
     Ok(())
 }
@@ -1951,23 +1951,21 @@ impl Drop for LaunchStop {
 ///
 /// The duplicate check and the insert happen under ONE hold of the
 /// [`agent_stops`] lock, so two deliveries of the same agent_id cannot both
-/// register. `None` means the agent_id is already live on this runner (coord
-/// re-dispatches on reconnect): the caller must not start it and must not
-/// report it, because the original run is alive. The entry lives exactly as
-/// long as the returned guard, which outlives the launch's admitted slot — so
-/// an agent_id holding a slot always holds an entry.
+/// register. `None` means the agent_id is already registered on this runner
+/// (coord re-dispatches on reconnect, and the `pending-launches` replay
+/// re-lists a row until its `consumed` lands): the caller must not start it
+/// and must not report it, because the original delivery owns it.
 ///
-/// It ALSO refuses an agent_id this process already ADMITTED and whose run has
-/// since ended ([`admitted_launches`]): a launch has two deliveries now (the
-/// live frame and the `pending-launches` replay), and the replay of a row whose
-/// `consumed` ack was lost can arrive after the run finished. Both sets are
-/// read under the [`agent_stops`] hold, and an admitted id is recorded while
-/// its stop entry is still held (it is released only when the run task ends),
-/// so a delivery racing the end of a run sees one set or the other — never
-/// neither. Together they are the launch path's duplicate gate.
+/// The entry is held from delivery until the run task has fully settled what
+/// it owes coord: a refusal's `spawn-failed` report (delivered or spooled), and
+/// for a launch that started, its `consumed` ack (delivered, refused, or
+/// spooled). So a second delivery can never slip in between a launch's end and
+/// its report reaching coord or the spool; after the entry is released, a
+/// spooled `consumed` bars the agent ([`deliver_launch`]) and a spooled refusal
+/// is withdrawn by any later admission of it.
 fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
     let mut stops = lock_recover(agent_stops(), "agent_stops");
-    if stops.contains_key(&agent_id) || launch_was_admitted(agent_id) {
+    if stops.contains_key(&agent_id) {
         return None;
     }
     let token = NEXT_LAUNCH_STOP_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1980,28 +1978,25 @@ fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
     })
 }
 
-/// What this process knows about one ADMITTED launch: whether its agent
-/// process has started (the only state in which `consumed` may be sent),
-/// whether coord has confirmed its `consumed` ack (a 2xx), and whether its run
-/// has ended.
+/// What this process knows about one ADMITTED launch, from admission until its
+/// run task ends: whether its agent process has started (the only state in
+/// which `consumed` may be sent), and whether that ack has been SETTLED —
+/// delivered, refused by coord, spooled, or lost with no store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AdmittedLaunch {
     started: bool,
-    consumed_confirmed: bool,
-    run_ended: bool,
+    ack_settled: bool,
 }
 
-/// The agent_ids this process has ADMITTED — authorized, past the load
-/// admission, handed to `run_agent_subprocess`. A refused, load-deferred or
-/// drain-stopped launch is NOT recorded, so a re-delivery of one of those is
-/// judged afresh, exactly as before the replay existed.
+/// The launches this process has ADMITTED and whose run task has not yet
+/// ended. A refused, load-deferred or drain-stopped launch is never recorded.
 ///
-/// Bounded (review finding A4): an entry is evicted once coord has CONFIRMED
-/// the `consumed` ack AND the run has ended. From then on nothing re-lists the
-/// launch (its ledger row is closed) and the run holds nothing to protect. An
-/// entry whose ack is still unconfirmed stays, because the replay may list the
-/// row again; across a restart that duty passes to the spooled ack
-/// ([`crate::session::launch_consumed_spool`]).
+/// Bounded (review findings A2, A4, A5): an entry is removed in exactly one
+/// place, [`note_launch_run_ended`], when the run task ends — whatever became
+/// of the ack, and whether or not the launch ever started — while the launch's
+/// stop entry is still held. Nothing else removes one, so no late ack answer
+/// can reopen a window. Past the run's end, the duty to bar a re-launch belongs
+/// to coord's closed ledger row or, until it is closed, to the spooled ack.
 #[allow(clippy::type_complexity)]
 fn admitted_launches(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>> {
@@ -2012,32 +2007,28 @@ fn admitted_launches(
 }
 
 /// Record that `agent_id` was admitted. Called while the launch's stop entry
-/// is still held (see [`register_launch_stop`]).
+/// is held (see [`register_launch_stop`]).
 fn note_launch_admitted(agent_id: uuid::Uuid) {
     lock_recover(admitted_launches(), "admitted_launches")
         .entry(agent_id)
         .or_default();
 }
 
-/// Apply `update` to an admitted entry, evicting it once it is both confirmed
-/// and ended. No-op for an id that is not (or no longer) recorded.
+/// Apply `update` to an admitted entry. No-op for an id not recorded.
 fn update_admitted(agent_id: uuid::Uuid, update: impl FnOnce(&mut AdmittedLaunch)) {
-    let mut admitted = lock_recover(admitted_launches(), "admitted_launches");
-    let evict = match admitted.get_mut(&agent_id) {
-        Some(entry) => {
-            update(entry);
-            entry.consumed_confirmed && entry.run_ended
-        }
-        None => false,
-    };
-    if evict {
-        admitted.remove(&agent_id);
+    if let Some(entry) = lock_recover(admitted_launches(), "admitted_launches").get_mut(&agent_id) {
+        update(entry);
     }
 }
 
 /// The admitted launch's agent process has spawned for the first time.
 fn note_launch_started(agent_id: uuid::Uuid) {
     update_admitted(agent_id, |e| e.started = true);
+}
+
+/// The started launch's `consumed` ack has settled, whatever the outcome.
+fn note_launch_ack_settled(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.ack_settled = true);
 }
 
 /// Has the admitted `agent_id` started? `false` for an id not recorded.
@@ -2047,29 +2038,45 @@ fn launch_has_started(agent_id: uuid::Uuid) -> bool {
         .is_some_and(|e| e.started)
 }
 
-/// Does a delivery with this `outcome` owe coord a re-sent `consumed`? Only a
-/// delivery of a launch that was admitted AND has started: one admitted but
-/// still materialising (or that failed before its start, and so reported
-/// `spawn-failed`) must not be acked, because coord ignores a `spawn-failed`
-/// that follows a `consumed`.
-fn reack_owed(outcome: LaunchDeliveryOutcome, agent_id: uuid::Uuid) -> bool {
-    outcome == LaunchDeliveryOutcome::AlreadyAdmitted && launch_has_started(agent_id)
+/// Is an ack still owed and unsettled for `agent_id` — started, not settled?
+fn launch_ack_pending(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .get(&agent_id)
+        .is_some_and(|e| e.started && !e.ack_settled)
 }
 
-/// coord answered the `consumed` ack with a 2xx.
-fn note_launch_consumed_confirmed(agent_id: uuid::Uuid) {
-    update_admitted(agent_id, |e| e.consumed_confirmed = true);
-}
-
-/// The admitted launch's run task is done (called while its stop entry is
-/// still held).
+/// The admitted launch's run task is done: remove its entry. The ONLY removal
+/// (see [`admitted_launches`]); called while the stop entry is still held.
 fn note_launch_run_ended(agent_id: uuid::Uuid) {
-    update_admitted(agent_id, |e| e.run_ended = true);
+    lock_recover(admitted_launches(), "admitted_launches").remove(&agent_id);
 }
 
-/// Is `agent_id` recorded as admitted by this process (and not yet evicted)?
+/// Is `agent_id` recorded as admitted (its run task not yet ended)?
+#[cfg(test)]
 fn launch_was_admitted(agent_id: uuid::Uuid) -> bool {
     lock_recover(admitted_launches(), "admitted_launches").contains_key(&agent_id)
+}
+
+/// How long a run task that has ended waits for its started launch's
+/// `consumed` ack to settle before releasing its stop entry. The settle is
+/// bounded by three 5 s POSTs and 6 s of backoff, so this only waits out an
+/// ack still in flight from a run that ended within seconds of starting.
+const LAUNCH_ACK_SETTLE_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait (bounded by `limit`) until `agent_id` owes no unsettled ack. Polls the
+/// admitted entry; returns at once for a launch that never started.
+async fn await_launch_ack_settled(agent_id: uuid::Uuid, limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    while launch_ack_pending(agent_id) {
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                "agent_runtime: agent_id={agent_id}'s consumed ack had not settled {}s after its run ended; releasing the launch anyway",
+                limit.as_secs()
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Which delivery carried a coord agent launch to [`spawn_run_task`].
@@ -2095,29 +2102,49 @@ impl LaunchDelivery {
 enum LaunchDeliveryOutcome {
     /// Registered and handed to `start`: this delivery owns the launch.
     Started,
-    /// Another delivery of the same agent_id is registered and not yet ended
-    /// (held by the drain, being authorized, or running). Left untouched.
+    /// Another delivery of the same agent_id is registered and has not
+    /// started its agent (being authorized, held by the drain, materialising,
+    /// or settling a refusal report). Left untouched, and owed no ack.
     InFlight,
-    /// This process already admitted the agent_id and its run has ended.
-    /// Not launched again; the caller re-sends `consumed`.
-    AlreadyAdmitted,
+    /// Another delivery of the same agent_id is registered and its agent
+    /// process has started. Not launched again; the caller re-sends `consumed`.
+    Running,
+    /// A `consumed` ack for this agent_id is waiting in the spool: it started
+    /// on this device (in this process or before a restart) and coord has not
+    /// yet been told. Not launched again.
+    AckSpooled,
 }
 
-/// The ONE dedupe seam both deliveries of a coord agent launch go through:
-/// register the agent_id ([`register_launch_stop`]) and, only when that
-/// succeeds, hand the payload and its registration to `start`. A live frame
+/// The ONE dedupe seam both deliveries of a coord agent launch go through.
+/// `ack_spooled` is whether the spool holds an undelivered `consumed` for this
+/// agent (read by the caller: once per pass for the replay, per frame for the
+/// live path). Only when it does not, and the agent_id registers
+/// ([`register_launch_stop`]), is the payload handed to `start`. A live frame
 /// and a replayed `pending-launches` row for one agent_id therefore launch
-/// once, whichever arrives first and however close together. Synchronous and
-/// free of I/O, so the dedupe is tested exactly as both paths run it.
+/// once, whichever arrives first, however close together, and across a
+/// restart while the ack is spooled. Synchronous and free of I/O, so the dedupe
+/// is tested exactly as both paths run it.
+///
+/// The spool is consulted before the registration: a spooled ack is written
+/// only while its launch's registration is held, so one written after this
+/// read finds the agent_id still registered.
 fn deliver_launch<S>(
     payload: LaunchPayload,
     delivery: LaunchDelivery,
+    ack_spooled: bool,
     start: S,
 ) -> LaunchDeliveryOutcome
 where
     S: FnOnce(LaunchPayload, LaunchStop),
 {
     let agent_id = payload.agent_id;
+    if ack_spooled {
+        info!(
+            "agent_runtime: coord spawn-request agent_id={agent_id} via {} already started on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
+            delivery.label()
+        );
+        return LaunchDeliveryOutcome::AckSpooled;
+    }
     match register_launch_stop(agent_id) {
         Some(registration) => {
             info!(
@@ -2129,19 +2156,16 @@ where
             start(payload, registration);
             LaunchDeliveryOutcome::Started
         }
-        None if launch_was_admitted(agent_id) => {
+        None if launch_has_started(agent_id) => {
             info!(
-                "agent_runtime: coord spawn-request agent_id={agent_id} via {} was already \
-                 launched by this runner — not launched again",
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is already running on this runner — not launched again",
                 delivery.label()
             );
-            LaunchDeliveryOutcome::AlreadyAdmitted
+            LaunchDeliveryOutcome::Running
         }
         None => {
             info!(
-                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is a duplicate \
-                 delivery of a launch already live or finishing on this runner — ignored, \
-                 original run left untouched",
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is a duplicate delivery of a launch already registered on this runner — ignored, original left untouched",
                 delivery.label()
             );
             LaunchDeliveryOutcome::InFlight
@@ -2260,29 +2284,29 @@ where
     }
 }
 
-fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery) {
-    // A DUPLICATE delivery of a launch this runner is already running (coord
-    // re-dispatches on reconnect, and the `pending-launches` replay re-lists a
-    // row until its `consumed` lands) is refused in [`deliver_launch`],
-    // atomically with the stop registration: a second insert would overwrite
-    // the live run's stop token and make it unstoppable. It is NOT reported as
-    // spawn-failed: the original run is alive (or ran), and a failure post
-    // would tell coord otherwise. A delivery of a launch this process already
-    // admitted AND started re-sends `consumed` instead, so a lost ack is healed
-    // by the next replay pass rather than re-listed forever.
+fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery, ack_spooled: bool) {
+    // A DUPLICATE delivery of a launch this runner already holds is refused in
+    // [`deliver_launch`], atomically with the stop registration: a second
+    // insert would overwrite the live run's stop token and make it
+    // unstoppable. It is NOT reported as spawn-failed: the original delivery
+    // owns the launch, and a failure post would tell coord otherwise. A
+    // delivery of a launch whose agent is RUNNING re-sends `consumed`, so a
+    // lost ack is healed by the next replay pass rather than re-listed.
     let agent_id = payload.agent_id;
-    let outcome = deliver_launch(payload, delivery, start_launch_task);
-    if reack_owed(outcome, agent_id) {
+    let outcome = deliver_launch(payload, delivery, ack_spooled, start_launch_task);
+    if outcome == LaunchDeliveryOutcome::Running {
         // One live attempt and no spool: the start already settled (and, if it
         // had to, spooled) this ack; this only shortcuts a lost one.
-        tokio::spawn(async move {
-            if pending_launches::post_launch_consumed(agent_id).await
-                == SpawnReportOutcome::Delivered
-            {
-                note_launch_consumed_confirmed(agent_id);
-            }
-        });
+        tokio::spawn(pending_launches::post_launch_consumed(agent_id));
     }
+}
+
+/// A live `spawn_requested` frame's launch: reads the spool for this one agent
+/// (live frames are rare enough to read it per frame), then the shared seam.
+fn spawn_live_launch(payload: LaunchPayload) {
+    let spooled = pending_launches::spooled_ack_agents_now();
+    let ack_spooled = spooled.contains(&payload.agent_id);
+    spawn_run_task(payload, LaunchDelivery::LiveFrame, ack_spooled);
 }
 
 /// The run task for a launch [`deliver_launch`] registered: authorize (holding
@@ -2359,8 +2383,9 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
                 authz.reason().unwrap_or("no reason recorded")
             );
             warn!("agent_runtime: coord spawn-request agent_id={agent_id} NOT launched — {reason}");
-            drop(stop_registration);
-            // Report a TERMINAL outcome to coord. `run_agent_subprocess` is the
+            // Report a TERMINAL outcome to coord, and only THEN release the
+            // registration: until the report is delivered or spooled a second
+            // delivery of this agent reads `InFlight` rather than racing it. `run_agent_subprocess` is the
             // only thing that posts spawn_complete/spawn_failed, so returning
             // silently would leave coord's agent row in `spawning` forever and
             // re-dispatch the same request on every reconnect — an endless
@@ -2369,6 +2394,7 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
             // it, and here is why". (A LOAD refusal, below, is not standing and
             // is reported differently.)
             report_spawn_failed(agent_id, &reason, None, 0, None).await;
+            drop(stop_registration);
             return;
         }
         // Machine-load backstop (plan
@@ -2399,8 +2425,11 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
                 "agent_runtime: coord spawn-request agent_id={agent_id} deferred under \
                  machine load, NOT launched — {reason}"
             );
-            drop(stop_registration);
+            // Settled (delivered or spooled) BEFORE the registration is
+            // released, so a second delivery cannot start between the two;
+            // a later admission withdraws the spooled report.
             report_launch_deferral(agent_id, &reason).await;
+            drop(stop_registration);
             return;
         }
         // ADMITTED. Recorded while the stop entry is still held, so no later
@@ -2412,8 +2441,10 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         //
         // The `consumed` ack is NOT sent here. Admission is not a start: the
         // worktree materialisation inside `run_agent_subprocess` is where most
-        // launches fail, that failure must reach coord as `spawn-failed`, and
-        // coord ignores a `spawn-failed` that arrives after `consumed`. The ack
+        // launches fail (12 of 21 in Phase 0, coord finding
+        // cb6af09b-4c16-4e75-85b5-aff1474b9e77), that failure must reach coord
+        // as `spawn-failed`, and coord ignores a `spawn-failed` that arrives
+        // after `consumed`. The ack
         // is sent from `run_agent_subprocess` once the agent process has
         // actually spawned ([`ack_launch_started`]).
         note_launch_admitted(agent_id);
@@ -2433,8 +2464,10 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         // registering; otherwise it could strip a newer run's token, nonces and
         // daemons.
         drop(teardown);
-        // Still under the stop entry: a confirmed, ended launch is evicted
-        // from the admitted set here (review finding A4).
+        // Still under the stop entry: a started launch's `consumed` ack must
+        // settle (delivered, refused or spooled) before the registration goes,
+        // then the admitted entry is removed — its only removal.
+        await_launch_ack_settled(agent_id, LAUNCH_ACK_SETTLE_WAIT).await;
         note_launch_run_ended(agent_id);
         drop(stop_registration);
     });
@@ -2443,15 +2476,16 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
 /// Settle the launch-ledger `consumed` ack for a launch that has STARTED: its
 /// worktrees are materialised and its agent process has spawned (the point the
 /// `spawn-complete` report also marks). Bounded retry, then the durable spool
-/// ([`settle_launch_consumed`]); a 2xx confirms the admitted-set entry so it
-/// can be evicted once the run ends.
+/// ([`settle_launch_consumed`]); whatever the outcome, the admitted entry is
+/// marked settled so the run task's end can release the launch.
 ///
 /// Only ever called from `run_agent_subprocess` on the first successful spawn —
 /// never at admission. coord treats `consumed` as final and ignores a later
 /// `spawn-failed`, so an ack sent before the start would swallow a
 /// materialisation failure (a worktree `add` refused with `invalid reference`
-/// was 12 of 21 launch failures in the plan's Phase 0), which must instead
-/// reach coord as `spawn-failed`.
+/// was 12 of 21 launch failures in the plan's Phase 0 — coord finding
+/// `cb6af09b-4c16-4e75-85b5-aff1474b9e77`, from coord CloudWatch
+/// 2026-11-16..30), which must instead reach coord as `spawn-failed`.
 async fn ack_launch_started(agent_id: uuid::Uuid) {
     note_launch_started(agent_id);
     let spool = crate::session::closeout_spool::global();
@@ -2463,9 +2497,8 @@ async fn ack_launch_started(agent_id: uuid::Uuid) {
         spool.as_deref(),
     )
     .await;
-    if ack == LaunchAckSettlement::Delivered {
-        note_launch_consumed_confirmed(agent_id);
-    }
+    debug!("agent_runtime: agent_id={agent_id} consumed ack settled: {ack:?}");
+    note_launch_ack_settled(agent_id);
 }
 
 /// Live attempts for a started launch's `consumed` ack before it is spooled.
@@ -2478,8 +2511,8 @@ const LAUNCH_CONSUMED_ATTEMPTS: u32 = 3;
 enum LaunchAckSettlement {
     /// coord took it (2xx): the ledger row is closed.
     Delivered,
-    /// coord refused it (4xx — e.g. a coord predating the ledger has no
-    /// route). Its verdict; never spooled.
+    /// coord refused it — a 404 (a coord predating the ledger has no route),
+    /// 409 or 422. Its verdict; never spooled.
     Rejected,
     /// Undelivered after every live attempt and written to the session outbox;
     /// the `CoordSync` drain delivers it, and until then it bars a re-launch
@@ -2547,9 +2580,9 @@ where
 
 /// Withdraw any spooled `spawn-failed` report for an agent being admitted
 /// ([`crate::session::spawn_report_spool::withdraw_spawn_failed`]). Best
-/// effort: a failed withdraw is logged, and coord's own rule (a `refused_at` is
-/// stamped only while `consumed_at` is unset) still keeps the launch counted
-/// as started.
+/// effort: a failed withdraw is logged and the stale report may still reach
+/// coord. coord's rule that `refused_at` is stamped only while `consumed_at` is
+/// unset helps only if this launch's `consumed` lands first.
 fn withdraw_spooled_refusals(
     agent_id: uuid::Uuid,
     spool: Option<&crate::session::closeout_spool::CloseoutSpool>,

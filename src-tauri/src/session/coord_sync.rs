@@ -2781,20 +2781,38 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
             // Phase 1.3). POST /coord/agents/launches/:agent_id/consumed with
             // `{}` under the device credential (see `push_credential_scope`).
-            // 2xx Ack, 4xx PermanentFailure (Ack-drop: an older coord's 404
-            // has no row to close), transport / 5xx retry on this lane.
+            // Classed by `classify_consumed_status`, the same rule the live
+            // POST uses, and settled HERE rather than by the generic ladder
+            // below: 2xx Ack; 404/409/422 are coord's verdict (Ack-drop: an
+            // older coord's 404 has no row to close); 401/403/408/429, 5xx and
+            // transport failures retry on this lane's backoff.
             let Some(agent_id) = super::launch_consumed_spool::replay_agent(&rec.payload) else {
                 return PushOutcome::PermanentFailure(
                     "launch_consumed_ack payload carries no parseable `agent_id`".to_string(),
                 );
             };
             let url = format!("{base}/coord/agents/launches/{agent_id}/consumed");
-            crate::auth::attach_device_auth_for(
+            let sent = crate::auth::attach_device_auth_for(
                 inner.http.post(&url).json(&serde_json::json!({})),
                 scope,
             )
             .send()
-            .await
+            .await;
+            return match sent {
+                Ok(resp) => {
+                    let status = resp.status();
+                    drain_body(resp).await;
+                    use super::launch_consumed_spool::{classify_consumed_status, ConsumedClass};
+                    match classify_consumed_status(Some(status.as_u16())) {
+                        ConsumedClass::Delivered => PushOutcome::Acked,
+                        ConsumedClass::Verdict => {
+                            PushOutcome::PermanentFailure(format!("{status}: consumed refused"))
+                        }
+                        ConsumedClass::Retry => PushOutcome::Transport(format!("{status}")),
+                    }
+                }
+                Err(e) => PushOutcome::Transport(transport_error(&e)),
+            };
         }
         "agent_notification" => {
             // Sensitive-action notification (plan
@@ -5896,8 +5914,7 @@ mod tests {
             for other in DRAINED_KINDS.into_iter().filter(|k| {
                 *k != SessionEventKind::SpawnFailedReport
                     && *k != SessionEventKind::LaunchConsumedAck
-            })
-            {
+            }) {
                 assert_eq!(
                     push_credential_scope(other.as_str(), record_scope),
                     record_scope,
