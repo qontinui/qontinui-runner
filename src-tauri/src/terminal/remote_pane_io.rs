@@ -351,10 +351,22 @@ struct ParkedInput {
     notified: bool,
 }
 
+/// What [`ParkedInput::park`] did with one write.
+enum ParkOutcome {
+    /// Held for the bind.
+    Kept,
+    /// Refused for want of room: the write reports success (the terminal
+    /// session cannot act on a failure mid-typing) and the pane says so once.
+    Skipped(Option<Vec<u8>>),
+    /// Refused because a lost flush already left a hole in the stream: the
+    /// write FAILS, so the caller sees it, and the pane says so once.
+    Broken(Option<Vec<u8>>),
+}
+
 impl ParkedInput {
-    /// Park `buf`, or refuse it. Returns the in-band notice to write when
-    /// this call is the first refusal of the window.
-    fn park(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
+    /// Park `buf`, or refuse it. The in-band notice rides the first refusal
+    /// of the window.
+    fn park(&mut self, buf: &[u8]) -> ParkOutcome {
         if self.dropped == 0 && !self.gap && self.bytes + buf.len() <= PARKED_INPUT_CAP {
             self.bytes += buf.len();
             // Bounded in chunks too: once the table is full, later writes
@@ -366,17 +378,23 @@ impl ParkedInput {
                 Some(last) if full => last.extend_from_slice(buf),
                 _ => self.chunks.push(buf.to_vec()),
             }
-            return None;
+            return ParkOutcome::Kept;
         }
         self.dropped += buf.len();
-        if std::mem::replace(&mut self.notified, true) {
-            return None;
+        let first = !std::mem::replace(&mut self.notified, true);
+        if self.gap {
+            ParkOutcome::Broken(first.then(|| {
+                b"\r\n\x1b[1;31m[qontinui] input is paused: an earlier part of it could not be \
+                  sent, so later input is not delivered until the tab reconnects\x1b[0m\r\n"
+                    .to_vec()
+            }))
+        } else {
+            ParkOutcome::Skipped(first.then(|| {
+                b"\r\n\x1b[1;33m[qontinui] this tab's grant is being renewed and its input buffer is \
+                  full - further input is being skipped until it completes\x1b[0m\r\n"
+                    .to_vec()
+            }))
         }
-        Some(
-            b"\r\n\x1b[1;33m[qontinui] this tab's grant is being renewed and its input buffer is \
-              full - further input is being skipped until it completes\x1b[0m\r\n"
-                .to_vec(),
-        )
     }
 }
 
@@ -464,6 +482,8 @@ pub struct RemotePaneIo {
     history_start: Option<u64>,
     /// The newest relay generation a reconnect announced for this pane,
     /// stored BEFORE that reconnect tries to claim the pane.
+    #[cfg(test)]
+    writer_attempts: Arc<AtomicU64>,
     reconnect_seen_gen: AtomicU64,
     /// [`Self::note_grant_refused_unrenewable`] has already written its notice.
     refusal_noticed: AtomicU8,
@@ -532,6 +552,8 @@ impl RemotePaneIo {
             rows: AtomicU16::new(rows),
             seed_start,
             history_start,
+            #[cfg(test)]
+            writer_attempts: Arc::new(AtomicU64::new(0)),
             reconnect_seen_gen: AtomicU64::new(0),
             refusal_noticed: AtomicU8::new(0),
             reconnect_presented_gen: AtomicU64::new(0),
@@ -719,16 +741,18 @@ impl RemotePaneIo {
             if let Err(e) = send_input_frame(g, &self.sink, &jti, &self.terminal_id, &chunk) {
                 warn!(grant_jti = %jti, error = %e, "remote pane: parked input could not be sent");
                 lost += chunk.len();
-                why = "were lost: the tab could not send them";
+                why = "were lost: the tab could not send them, and further input is not \
+                       delivered until the tab reconnects";
                 failed = true;
             }
         }
         if failed {
             // The stream now has a hole: keep refusing input (and counting
             // it) until the next bind, which reports it.
+            // `notified` stays false: the first refused write says so afresh,
+            // however long after the lost-input notice it happens.
             g.parked = Some(ParkedInput {
                 gap: true,
-                notified: true,
                 ..ParkedInput::default()
             });
         }
@@ -832,12 +856,16 @@ impl RemotePaneIo {
             &self.terminal_id,
         )?;
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
-        if g.parked.is_some() {
-            return Err(
+        if let Some(parked) = g.parked.as_ref() {
+            return Err(if parked.gap {
+                "input is paused after a lost flush — no probe is queued until the tab \
+                 reconnects"
+                    .to_string()
+            } else {
                 "input is parked while the tab's grant is being renewed — no probe is queued \
                  under the unbound grant"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         if g.snapshot.acks_since_attach == 0 && !target_known_to_ack {
             return Err(format!(
@@ -1258,6 +1286,10 @@ struct FrameWriter {
     close_gate: Arc<CloseGate>,
     /// For the in-band notice when parked input starts being skipped.
     out: Arc<PaneOutput>,
+    /// Test seam: how many writes have reached the interactivity lock call,
+    /// so a test knows a writer is contending without sleeping.
+    #[cfg(test)]
+    attempts: Arc<AtomicU64>,
 }
 
 impl Write for FrameWriter {
@@ -1272,6 +1304,8 @@ impl Write for FrameWriter {
         // takes `flow_paused` then ident and never this lock, so there is no
         // cycle. Held across the (non-blocking) queue attempt so seq order on
         // the wire is seq order here, whichever writer sends.
+        #[cfg(test)]
+        self.attempts.fetch_add(1, Ordering::AcqRel);
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
         let jti = self
             .ident
@@ -1287,10 +1321,24 @@ impl Write for FrameWriter {
         if let Some(parked) = g.parked.as_mut() {
             // Pushed under the lock, ordered before a racing close's settle
             // (see `RemotePaneIo::note_reattached`).
-            if let Some(notice) = parked.park(buf) {
-                self.out.push_local(&notice);
-            }
-            return Ok(buf.len());
+            return match parked.park(buf) {
+                ParkOutcome::Kept => Ok(buf.len()),
+                ParkOutcome::Skipped(notice) => {
+                    if let Some(notice) = notice {
+                        self.out.push_local(&notice);
+                    }
+                    Ok(buf.len())
+                }
+                ParkOutcome::Broken(notice) => {
+                    if let Some(notice) = notice {
+                        self.out.push_local(&notice);
+                    }
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "input is paused after a lost flush until the tab reconnects",
+                    ))
+                }
+            };
         }
         send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf)
             .map_err(std::io::Error::other)?;
@@ -1315,6 +1363,8 @@ impl PaneIo for RemotePaneIo {
             interactivity: self.interactivity.clone(),
             close_gate: self.close_gate.clone(),
             out: self.out.clone(),
+            #[cfg(test)]
+            attempts: self.writer_attempts.clone(),
         }))
     }
 
@@ -2368,13 +2418,21 @@ pub(crate) mod tests {
                 writer_done.store(true, Ordering::Release);
             });
             ready_rx.recv().unwrap();
-            for _ in 0..1000 {
-                assert!(
-                    !done.load(Ordering::Acquire),
-                    "a write completed while the flush held the lock"
-                );
+            // The writer has announced itself AND reached the lock call
+            // (`attempts`); the flush is still inside its send holding that
+            // lock, so the writer MUST be blocked behind it. Spin on the
+            // counter, not on a timer.
+            while pane.writer_attempts.load(Ordering::Acquire) < 2 {
                 thread::yield_now();
             }
+            assert!(
+                pane.interactivity.try_lock().is_err(),
+                "the flush holds the interactivity lock"
+            );
+            assert!(
+                !done.load(Ordering::Acquire),
+                "a write completed while the flush held the lock"
+            );
             release_tx.send(()).unwrap();
             a.join().unwrap();
             b.join().unwrap();
@@ -2624,12 +2682,29 @@ pub(crate) mod tests {
         w.write_all(b"c").unwrap();
         pane.note_reattached(&pane.grant_jti());
         assert_eq!(sent_data(&sink), b"a", "b failed, c was lost with it");
-        w.write_all(b"x").unwrap();
+        // Refused LOUDLY: the caller sees a failure, not a silent Ok.
+        let err = w.write_all(b"x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(w.write_all(b"z").is_err());
         assert_eq!(sent_data(&sink), b"a", "nothing is delivered after the gap");
+        let probe = pane.send_input_probe_given(true).unwrap_err();
+        assert!(probe.contains("lost flush"), "{probe}");
         pane.note_reattached(&pane.grant_jti());
         assert_eq!(sent_data(&sink), b"a", "the refused input is not replayed");
         w.write_all(b"y").unwrap();
         assert_eq!(sent_data(&sink), b"ay", "a clean bind resumes delivery");
+        pane.mark_exit(0);
+        let out = read_to_end_blocking(pane.reader().unwrap());
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("not delivered until the tab reconnects"),
+            "the lost-input notice says later input is held back too: {text}"
+        );
+        assert_eq!(
+            text.matches("input is paused").count(),
+            1,
+            "the first refused write says so once: {text}"
+        );
     }
 
     /// The unrenewable-refusal notice is re-armed by a successful bind.
