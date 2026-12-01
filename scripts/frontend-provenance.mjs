@@ -40,7 +40,7 @@
 // `unknown` with the reason, never `mismatch`.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -401,6 +401,23 @@ export function main(argv) {
   return 64;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Run as a CLI only when this file IS the entry script. Node gives
+// import.meta.url as the REALPATH, so argv[1] is compared after realpath too:
+// a symlinked or junctioned checkout (an allocated agent worktree linked into a
+// data volume) otherwise matched nothing and the CLI printed nothing and exited
+// 0 -- which a launcher reading "no verdict" refused, and one reading "exit 0"
+// would have taken for success.
+export function isEntryScript(argv1, moduleUrl = import.meta.url) {
+  if (!argv1) return false;
+  let entry = path.resolve(argv1);
+  try {
+    entry = realpathSync(entry);
+  } catch {
+    // an unresolvable argv[1] is compared as written
+  }
+  return entry === fileURLToPath(moduleUrl);
+}
+
+if (isEntryScript(process.argv[1])) {
   process.exit(main(process.argv.slice(2)));
 }
