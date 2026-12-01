@@ -2539,7 +2539,11 @@ fn every_mutation_is_exercised_by_some_partner() {
         }
     }
     // The property suite's partners (Phase 39) exercise sites no fixture names.
-    used.extend(crate::properties::PARTNERS.iter().copied());
+    used.extend(
+        crate::properties::PARTNERS
+            .iter()
+            .flat_map(|p| p.iter().copied()),
+    );
     let unused: Vec<&Mutation> = mutation::ALL.iter().filter(|m| !used.contains(m)).collect();
     assert!(
         unused.is_empty(),
