@@ -14,9 +14,15 @@ use crate::mutation::{mutated, Mutation};
 use crate::state::{AccountId, ApiErrorKind, Digest, Dur, Timestamp, Tri, Unk};
 
 /// The kernel's version, stamped on every `Decision` (§3.1: version-stamped).
+///
+/// 0.2.0 (Phase 39) is the first version whose closeability is RECORDED
+/// (`fixtures/closeability/0.2.0.json`); it names the behaviour Phase 38 shipped
+/// under the unchanged 0.1.0 stamp (E-CU1 C2/C5/C6, T11 patch equivalence,
+/// E-CR1's keepalive gate). 0.1.0 is reconstructed in the cross-version test.
+/// A change to what closes bumps this and records a new matrix.
 pub const FN_VERSION: SemVer = SemVer {
     major: 0,
-    minor: 1,
+    minor: 2,
     patch: 0,
 };
 
