@@ -4420,7 +4420,15 @@ mod tests {
         let wt = clone.path().join("wt");
         git(
             &c,
-            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "agent/x", &peer_sha],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt.to_str().unwrap(),
+                "-b",
+                "agent/x",
+                &peer_sha,
+            ],
         );
         assert_eq!(git(&wt, &["rev-parse", "HEAD"]), peer_sha);
     }
