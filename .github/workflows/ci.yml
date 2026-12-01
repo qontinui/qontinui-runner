@@ -694,9 +694,12 @@ jobs:
       # binary's embedded hashes to; a silent no-op there (its CLI guard once
       # exited 0 with no output when invoked through a symlinked checkout)
       # turns every temp-runner launch into "no verdict". Node built-ins only,
-      # and each test builds its own throwaway git repo with a local identity,
-      # so this needs no install and no repo state.
+      # and each git-using test builds its own throwaway repo with a local
+      # identity, so this needs no install. Linux only: these steps are the
+      # `test-steps` anchor test-windows reuses, and one test makes an untyped
+      # directory symlink that needs symlink privilege on Windows.
       - name: Run frontend-provenance unit tests
+        if: runner.os == 'Linux'
         run: node --test scripts/__tests__/frontend-provenance.test.mjs
 
       # Pin matches rust-toolchain.toml (channel = "1.95.0"). The toolchain
