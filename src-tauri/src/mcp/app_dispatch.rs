@@ -260,6 +260,40 @@ impl Dispatched {
         }
     }
 
+    /// The answer to an ACTION whose outcome a caller must classify, in the
+    /// `{success, data}` envelope shape, with that outcome.
+    ///
+    /// Strict on both transports ([`normalize_action_result`]): an answer
+    /// with no boolean `success` (or no answer at all) is an explicit
+    /// `success: false` with the `INDETERMINATE:` error, AND is tagged
+    /// `failure_origin: "unknown"` at the top level — the app answered, but
+    /// whether it acted cannot be read from what it said. The HTTP arm's
+    /// body already is the envelope; the WebSocket arm's bare result is
+    /// read first and then wrapped ([`ws_result_envelope`]).
+    ///
+    /// [`normalize_action_result`]: crate::mcp::ui_bridge::request::normalize_action_result
+    pub(crate) fn into_tagged_action_envelope(
+        self,
+    ) -> (
+        serde_json::Value,
+        crate::mcp::ui_bridge::request::ActionOutcome,
+    ) {
+        use crate::mcp::ui_bridge::request::{normalize_action_result, ActionOutcome};
+        let (mut envelope, outcome) = match self {
+            Self::Http(body) => normalize_action_result(body),
+            Self::Websocket(result) => {
+                let (normalized, outcome) = normalize_action_result(result);
+                (ws_result_envelope(normalized), outcome)
+            }
+        };
+        if outcome == ActionOutcome::Indeterminate {
+            if let Some(obj) = envelope.as_object_mut() {
+                obj.insert("failure_origin".to_string(), serde_json::json!("unknown"));
+            }
+        }
+        (envelope, outcome)
+    }
+
     /// The body as the transport delivered it, unnormalized.
     pub fn into_raw(self) -> serde_json::Value {
         match self {
@@ -1650,6 +1684,34 @@ mod tests {
         let failed = ws_action_result_envelope(json!({"success": false, "error": "nope"}));
         assert_eq!(failed["success"], json!(false));
         assert_eq!(failed["error"], json!("nope"));
+    }
+
+    /// A named action's answer is read strictly on BOTH transports: an
+    /// outcome-less answer is an indeterminate failure tagged
+    /// `failure_origin: "unknown"`, never the read envelope's default
+    /// `success: true`; an explicit outcome is kept in the envelope.
+    #[test]
+    fn a_tagged_action_envelope_reads_an_outcome_less_answer_as_unknown() {
+        for answer in [
+            Dispatched::Websocket(serde_json::Value::Null),
+            Dispatched::Websocket(json!({"elementId": "x"})),
+            Dispatched::Http(json!({})),
+        ] {
+            let (body, outcome) = answer.into_tagged_action_envelope();
+            assert!(!outcome.succeeded(), "{body}");
+            assert_eq!(body["success"], json!(false), "{body}");
+            assert_eq!(body["failure_origin"], json!("unknown"), "{body}");
+        }
+        for answer in [
+            Dispatched::Websocket(json!({"success": true})),
+            Dispatched::Http(json!({"success": true, "data": {}})),
+        ] {
+            let (body, outcome) = answer.into_tagged_action_envelope();
+            assert!(outcome.succeeded(), "{body}");
+            assert_eq!(body["success"], json!(true), "{body}");
+            assert!(body.get("failure_origin").is_none(), "{body}");
+            assert!(body.get("data").is_some(), "{body}");
+        }
     }
 
     /// The HTTP arm's body is the SDK's own envelope, forwarded verbatim by
