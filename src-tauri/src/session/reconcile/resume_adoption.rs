@@ -491,6 +491,34 @@ mod tests {
         assert_eq!(ranked(&store, "term-1"), "resume-closed-x");
     }
 
+    /// The adopted id's own record names the project folder its transcript
+    /// lives under; the pane's startup row may sit elsewhere. The adoption
+    /// moves the layout to the pane and leaves the working dir alone.
+    #[test]
+    fn an_adopted_record_keeps_its_own_working_dir() {
+        let (_d, store) = store();
+        let mut x = bind_record(
+            &live_pty("term-old"),
+            "resume-wd-x",
+            ROOT_A,
+            ORIGIN_AUTHORITATIVE,
+            true,
+            UNZONED_ZONE_INDEX,
+        );
+        x.working_dir = Some("/other-worktree".to_string());
+        store.record_open(x);
+        store.record_close("resume-wd-x", "exited");
+        open_pane_row(&store, "resume-p", "term-1");
+        let rows = ProviderRows::from_pairs([valid("term-1", "resume-wd-x", ROOT_A)]);
+
+        let adopted = tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
+
+        assert_eq!(adopted.len(), 1, "{adopted:?}");
+        let x = store.get("resume-wd-x").unwrap();
+        assert_eq!(x.working_dir.as_deref(), Some("/other-worktree"));
+        assert_eq!(x.page_id, "page-2", "layout still follows the pane");
+    }
+
     /// X's WORK axis reads `finished`. The adoption reopens its lifecycle row
     /// (the provider runs it) but never clears the finished mark: reviving a
     /// finished session is the coord seam's call, behind its revival guard
