@@ -161,4 +161,41 @@ mod tests {
         assert!(detail.contains(CLAUDECODE_ENV));
         assert!(detail.contains(CLAUDE_CHILD_SESSION_ENV));
     }
+
+    /// The `.bash` and `.cmd` identity shims carry their own copies of the
+    /// "user already chose a session" token set. They cannot call Rust, so
+    /// this pins them to `claude_argv_chooses_session`: every bare token the
+    /// Rust spelling matches must appear in both scripts, and the bash one
+    /// must also carry the inline `=` forms.
+    #[test]
+    fn script_shims_carry_the_same_session_token_set() {
+        const BASH: &str = include_str!("../resources/intercept/identity_shim.bash");
+        const CMD: &str = include_str!("../resources/intercept/identity_shim.cmd");
+        let bare = [
+            "--session-id",
+            "--resume",
+            "-r",
+            "resume",
+            "--continue",
+            "-c",
+        ];
+        for tok in bare {
+            assert!(
+                claude_argv_chooses_session(&[tok]),
+                "Rust spelling lost `{tok}`"
+            );
+            assert!(
+                BASH.contains(&format!("|{tok}")) || BASH.contains(&format!("{tok}|")),
+                "identity_shim.bash lost `{tok}`"
+            );
+            assert!(
+                CMD.contains(&format!("\"!TOK!\"==\"{tok}\" set \"USER_CHOSE=1\"")),
+                "identity_shim.cmd lost `{tok}`"
+            );
+        }
+        for inline in ["--session-id=x", "--resume=x"] {
+            assert!(claude_argv_chooses_session(&[inline]));
+        }
+        assert!(BASH.contains("--session-id=*") && BASH.contains("--resume=*"));
+    }
 }
