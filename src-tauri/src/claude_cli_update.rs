@@ -49,7 +49,10 @@
 //!   ([`OPT_OUT_ENV_VARS`]) when the runner started, or a Claude config file
 //!   opts out the way the CLI's own update check reads it (`autoUpdates: false`
 //!   in `.claude.json`, or an opt-out variable in a `settings.json` `env` block;
-//!   [`config_opt_out_in`]), the updater installs nothing.
+//!   [`config_opt_out_in`]), the updater installs nothing. Only the two
+//!   box-scope dirs count — the runner's `$CLAUDE_CONFIG_DIR` and `~/.claude`
+//!   (with `~/.claude.json` beside it) — never a per-account dir, since the
+//!   binary is shared by every account ([`config_dirs`]).
 //!   That environment is read BEFORE the runner exports its own
 //!   `DISABLE_AUTOUPDATER=1` ([`capture_user_opt_out`]), so the runner's own
 //!   export is never mistaken for the user's opt-out.
@@ -929,10 +932,11 @@ fn log_report(r: &TickReport) {
     }
 }
 
-/// The Claude settings files whose `autoUpdatesChannel` this box's CLI reads:
-/// `$CLAUDE_CONFIG_DIR` (the runner's own), the runner's resolved default
-/// account dir, and `~/.claude`. Per-account dirs beyond the default are not
-/// enumerated — a channel set only in a secondary account is not seen.
+/// The Claude settings files whose `autoUpdatesChannel` decides which dist-tag
+/// this box's shared CLI binary follows: the `settings.json` of each box-scope
+/// dir [`config_dirs`] names (`$CLAUDE_CONFIG_DIR`, then `~/.claude`). No
+/// per-account dir is read — a channel set only in one account is not seen, so
+/// the channel cannot flip when the runner rotates accounts.
 fn channel_settings_files() -> Vec<PathBuf> {
     config_dirs()
         .into_iter()
@@ -945,25 +949,35 @@ fn dirs_home_default() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude"))
 }
 
-/// The Claude config dirs this box's CLI reads: `$CLAUDE_CONFIG_DIR` (the
-/// runner's own), the runner's resolved default account dir, and `~/.claude`,
-/// deduplicated in that order. Account dirs beyond the default are NOT read,
-/// so an opt-out set only in a secondary account (e.g. one account's
-/// `autoUpdates: false`) is not seen — it never protected the shared binary
+/// The BOX-SCOPE Claude config dirs whose opt-out and channel govern the
+/// shared npm-global binary: `$CLAUDE_CONFIG_DIR` of the runner process, then
+/// `~/.claude`, deduplicated in that order ([`config_dirs_from`]).
+///
+/// No per-account dir is read, resolved or not, because the binary is
+/// box-wide:
+/// - the runner's resolved account (`ai_provider::get_resolved_config_dir`) is
+///   rewritten after every usage check and on rate-limit rotation, so reading it
+///   made the verdict depend on which account happened to be resolved at tick
+///   time (plan `2026-12-01-cli-updater-opt-out-reads-rotating-resolved-account`);
+/// - reading EVERY account dir would let one account's preference halt updates
+///   for all of them.
+///
+/// A single account's `autoUpdates: false` never protected the shared binary
 /// from the other accounts' own updaters either.
 fn config_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(d));
-    }
-    if let Some(d) = crate::ai_provider::get_resolved_config_dir() {
-        dirs.push(PathBuf::from(d));
-    }
-    if let Some(h) = dirs_home_default() {
-        dirs.push(h);
-    }
+    config_dirs_from(std::env::var_os("CLAUDE_CONFIG_DIR"), dirs_home_default())
+}
+
+/// [`config_dirs`] over explicit inputs. PURE. `env` is `$CLAUDE_CONFIG_DIR`
+/// (ignored when empty); `home_default` is `~/.claude`. Returns them in that
+/// order, a duplicate dropped.
+fn config_dirs_from(
+    env: Option<std::ffi::OsString>,
+    home_default: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for d in dirs {
+    let env = env.filter(|d| !d.is_empty()).map(PathBuf::from);
+    for d in env.into_iter().chain(home_default) {
         if !out.contains(&d) {
             out.push(d);
         }
@@ -1550,8 +1564,8 @@ impl CliOps for RealOps {
     async fn non_default_channel(&self) -> Option<String> {
         tokio::task::spawn_blocking(|| {
             // The FIRST file that names a channel decides (the runner's own
-            // `$CLAUDE_CONFIG_DIR` before the default account, before
-            // `~/.claude`), `latest` included.
+            // `$CLAUDE_CONFIG_DIR` before `~/.claude`; no per-account dir),
+            // `latest` included.
             channel_settings_files()
                 .iter()
                 .filter_map(|f| std::fs::read_to_string(f).ok())
@@ -2886,6 +2900,108 @@ mod tests {
             ops3.installs.load(Ordering::SeqCst),
             0,
             "bounded by the backoff"
+        );
+    }
+
+    /// The box-scope dir list: `$CLAUDE_CONFIG_DIR` (non-empty) then `~/.claude`,
+    /// a duplicate dropped, and nothing else.
+    #[test]
+    fn cli_update_config_dirs_from_is_env_then_home_default() {
+        use std::ffi::OsString;
+        let env = || Some(OsString::from("/box/claude-config"));
+        let home = || Some(PathBuf::from("/home/u/.claude"));
+        assert_eq!(
+            config_dirs_from(env(), home()),
+            vec![
+                PathBuf::from("/box/claude-config"),
+                PathBuf::from("/home/u/.claude")
+            ]
+        );
+        assert_eq!(
+            config_dirs_from(None, home()),
+            vec![PathBuf::from("/home/u/.claude")]
+        );
+        assert_eq!(
+            config_dirs_from(Some(OsString::new()), home()),
+            vec![PathBuf::from("/home/u/.claude")],
+            "an empty $CLAUDE_CONFIG_DIR is not a dir"
+        );
+        assert_eq!(
+            config_dirs_from(env(), None),
+            vec![PathBuf::from("/box/claude-config")]
+        );
+        assert!(config_dirs_from(None, None).is_empty());
+        assert_eq!(
+            config_dirs_from(Some(OsString::from("/home/u/.claude")), home()),
+            vec![PathBuf::from("/home/u/.claude")],
+            "env == home default is listed once"
+        );
+    }
+
+    /// The account the runner happens to have resolved (which rotates) is
+    /// never one of the dirs the updater reads, for the opt-out or the channel.
+    #[test]
+    fn cli_update_config_dirs_never_read_the_resolved_account() {
+        let _amb = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
+        let _restore = crate::ai_provider::ResolvedConfigDirRestore::capture();
+        let account = tempfile::tempdir().unwrap();
+        std::fs::write(
+            account.path().join(".claude.json"),
+            r#"{"autoUpdates": false}"#,
+        )
+        .unwrap();
+        crate::ai_provider::set_resolved_config_dir(Some(
+            account.path().to_string_lossy().into_owned(),
+        ));
+
+        let dirs = config_dirs();
+        assert!(
+            !dirs.contains(&account.path().to_path_buf()),
+            "the rotating resolved account must not be read: {dirs:?}"
+        );
+        let files = channel_settings_files();
+        assert!(
+            !files.contains(&account.path().join("settings.json")),
+            "the resolved account's settings.json must not set the channel: {files:?}"
+        );
+    }
+
+    /// End to end: an opted-out resolved account does not opt the box out,
+    /// while the same opt-out in the box-scope `~/.claude.json` still does.
+    #[tokio::test]
+    async fn cli_update_config_opt_out_ignores_the_resolved_account() {
+        let _amb = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
+        let _restore = crate::ai_provider::ResolvedConfigDirRestore::capture();
+        let account = tempfile::tempdir().unwrap();
+        std::fs::write(
+            account.path().join(".claude.json"),
+            r#"{"autoUpdates": false}"#,
+        )
+        .unwrap();
+        crate::ai_provider::set_resolved_config_dir(Some(
+            account.path().to_string_lossy().into_owned(),
+        ));
+        let ops = RealOps {
+            ledger: std::sync::Arc::new(ReportLedger::default()),
+        };
+
+        assert_eq!(
+            ops.config_opt_out().await,
+            None,
+            "an opt-out only the resolved account carries must not halt the shared binary"
+        );
+
+        // Control: the box-scope home config opting out is still honoured, so
+        // the `None` above is not a reader that reads nothing.
+        let home_default = dirs_home_default().expect("the fixture sets HOME");
+        std::fs::write(
+            home_default.with_extension("json"),
+            r#"{"autoUpdates": false}"#,
+        )
+        .unwrap();
+        assert!(
+            ops.config_opt_out().await.is_some(),
+            "~/.claude.json opting out must still count"
         );
     }
 }
