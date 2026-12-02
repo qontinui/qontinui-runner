@@ -1,0 +1,128 @@
+{
+ "id": "T16",
+ "cell": "7feeb9a9",
+ "title": "shells started inside subagents, record `shell`, none in the main loop's Stop payload: Observe (Delegated)",
+ "source": {
+  "kind": "measured",
+  "sessions": [
+   "7feeb9a9"
+  ],
+  "row": "| T16 | `35a525cc` / `7feeb9a9`: shells started inside subagents, record `shell` | Observe | read only main-transcript shells |",
+  "facts": {
+   "census-4.status": "shell",
+   "census-4.version": "2.1.310",
+   "hazards-4.bg_open_current_process": [],
+   "hazards-4.last_turn_end": 1792846093261.0,
+   "work_status": {
+    "coord_session_id": "01a15ff5-053d-7fbc-9103-da97188793df",
+    "session_status": null,
+    "since": null,
+    "state": "active"
+   },
+   "drafts.state": "empty"
+  },
+  "files": [
+   {
+    "path": "fixtures/cap2/allsess.json",
+    "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+   },
+   {
+    "path": "fixtures/census/gfi__census-2.json",
+    "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+   },
+   {
+    "path": "fixtures/census/gfi__census-3.json",
+    "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+   },
+   {
+    "path": "fixtures/census/gfi__census-4.json",
+    "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+   },
+   {
+    "path": "fixtures/census/gfi__drafts.json",
+    "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+   },
+   {
+    "path": "fixtures/census/gfi__flags.json",
+    "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+   },
+   {
+    "path": "fixtures/census/gfi__gaps_live.json",
+    "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+   },
+   {
+    "path": "fixtures/census/gfi__hazards-4.json",
+    "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+   },
+   {
+    "path": "fixtures/census/gfi__sess2term.json",
+    "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+   },
+   {
+    "path": "fixtures/census/gfi__work_status.json",
+    "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+   },
+   {
+    "path": "fixtures/census/rr.json",
+    "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+   },
+   {
+    "path": "fixtures/census/sessions_history.json",
+    "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+   },
+   {
+    "path": "fixtures/sessions/gaps14d_T.json",
+    "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+   },
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D5",
+    "action": "observe",
+    "observe": "Delegated"
+   }
+  }
+ ],
+ "t0_ms": 1793210351721,
+ "state": {
+  "mode": "unknown"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -0.5,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -0.5,
+   "finished": "false"
+  }
+ ],
+ "readers": {
+  "registry": {
+   "status": "shell",
+   "status_updated_at": -6070.974183,
+   "stop_shells": 0,
+   "turn": "ended",
+   "turn_end": -6070.974333
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ReadOnlyMainTranscriptShells"
+   ],
+   "why": "only main-transcript shells read: the subagent shells are invisible and the session reads Stopped"
+  }
+ ]
+}

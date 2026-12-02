@@ -441,6 +441,48 @@ pub fn terminal_set_title(
     })
 }
 
+/// Move a terminal onto a different terminal page, keeping its PTY alive.
+///
+/// The IPC twin of `POST /terminals/{id}/move` (`mcp/terminals.rs`), routed to
+/// [`TerminalManager::set_page`] as [`terminal_set_title`] is to `set_title`:
+/// the manager mutates the session, flushes the move into the durable lifecycle
+/// registry and emits `terminal-page-changed`, which the webview answers by
+/// adopting the tab on its new page and evicting it from the old one WITHOUT a
+/// `terminal_close` — so the process in the PTY (an AI session included) runs
+/// on. The page reorganize moves panes through this instead of the
+/// close-and-recreate that ended every session it touched.
+///
+/// Refuses an empty `page_id`, as the HTTP twin answers 400 for one.
+#[tauri::command]
+pub fn terminal_set_page(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    app_handle: tauri::AppHandle,
+    terminal_id: String,
+    page_id: String,
+) -> Result<CommandResponse, String> {
+    route_set_page(page_id, |page_id| {
+        terminal_manager.set_page(&terminal_id, page_id, &app_handle)
+    })?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: None,
+    })
+}
+
+/// [`terminal_set_page`]'s routing: refuse an empty page id — it names no page,
+/// and a terminal parked there renders on no tab — and otherwise hand the id to
+/// `set`. `set` is never called for a refused id.
+fn route_set_page(
+    page_id: String,
+    set: impl FnOnce(String) -> Result<(), String>,
+) -> Result<(), String> {
+    if page_id.is_empty() {
+        return Err("pageId is required and must be non-empty".to_string());
+    }
+    set(page_id)
+}
+
 /// Resize a terminal's PTY dimensions.
 #[tauri::command]
 pub fn terminal_resize(
@@ -687,6 +729,17 @@ pub fn terminal_get_bracketed_paste(
 /// - `remote` — the pane has no local pid; the subtree cannot be observed.
 /// - `unknown` — a LOCAL pane whose process table could not be read. Says
 ///   nothing either way, and the caller must not treat it as `absent`.
+///
+/// On `live` / `absent` the answer also carries the pane's ROOT process, read
+/// from the same single process-table snapshot as the claude half:
+/// `rootImage` (the root's image name, `null` when the table does not hold
+/// the root pid), `rootIsShell` (that image is a shell — the runner's one
+/// shell list, `claude_hook::is_shell_program`, so never a `claude` of any
+/// install) and `rootDescendants` (processes under the root at any depth).
+/// A bare idle shell is `rootIsShell && rootDescendants == 0`, which the
+/// project move ("Move them") requires before it replaces a pane: an
+/// npm-installed claude runs as `node … cli.js`, reads `absent` here, and is
+/// still a descendant. On `remote` / `unknown` the three are `null`.
 #[tauri::command]
 pub async fn terminal_probe_claude(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
@@ -701,11 +754,7 @@ pub async fn terminal_probe_claude(
         return Ok(CommandResponse {
             success: true,
             message: None,
-            data: Some(serde_json::json!({
-                "state": "remote",
-                "claudePids": [],
-                "sessionIds": [],
-            })),
+            data: Some(probe_unobservable_answer("remote", None)),
         });
     };
     let data = match probe_claude_under(Some(root_pid), Vec::new()).await {
@@ -727,18 +776,9 @@ pub async fn terminal_probe_claude(
                     })
                     .collect()
             };
-            serde_json::json!({
-                "state": if pids.is_empty() { "absent" } else { "live" },
-                "claudePids": pids,
-                "sessionIds": session_ids,
-            })
+            probe_readable_answer(&p, session_ids)
         }
-        ClaudeProbe::Unreadable(detail) => serde_json::json!({
-            "state": "unknown",
-            "claudePids": [],
-            "sessionIds": [],
-            "detail": detail,
-        }),
+        ClaudeProbe::Unreadable(detail) => probe_unobservable_answer("unknown", Some(detail)),
     };
     Ok(CommandResponse {
         success: true,
@@ -820,6 +860,46 @@ pub async fn terminal_agent_panes(
         message: None,
         data: Some(serde_json::json!({ "panes": serde_json::Value::Object(result) })),
     })
+}
+
+/// [`terminal_probe_claude`]'s answer for a readable pane: the claude half and
+/// the root half of ONE snapshot. PURE.
+fn probe_readable_answer(
+    p: &crate::terminal::graceful_exit::PaneProcesses,
+    session_ids: Vec<String>,
+) -> serde_json::Value {
+    let pids: Vec<u32> = p.subtree_claude.iter().map(|id| id.pid).collect();
+    let root_is_shell = p
+        .root
+        .image
+        .as_deref()
+        .is_some_and(crate::session::claude_hook::is_shell_program);
+    serde_json::json!({
+        "state": if pids.is_empty() { "absent" } else { "live" },
+        "claudePids": pids,
+        "sessionIds": session_ids,
+        "rootImage": p.root.image,
+        "rootIsShell": root_is_shell,
+        "rootDescendants": p.root.descendants,
+    })
+}
+
+/// [`terminal_probe_claude`]'s answer when the pane's subtree was not read
+/// (`remote`: no local pid; `unknown`: the table could not be read). The root
+/// fields are `null` — UNKNOWN, never a bare shell. PURE.
+fn probe_unobservable_answer(state: &str, detail: Option<String>) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "state": state,
+        "claudePids": [],
+        "sessionIds": [],
+        "rootImage": null,
+        "rootIsShell": null,
+        "rootDescendants": null,
+    });
+    if let Some(detail) = detail {
+        answer["detail"] = serde_json::Value::String(detail);
+    }
+    answer
 }
 
 /// Compact text-only snapshot for verifiers and external tools.
@@ -1319,6 +1399,65 @@ pub fn terminal_session_record_open(
     origin: Option<String>,
     provider: Option<String>,
 ) -> Result<CommandResponse, String> {
+    record_session_open(
+        &store,
+        SessionRecordOpenArgs {
+            claude_session_id,
+            config_dir,
+            working_dir,
+            page_id,
+            zone_index,
+            title,
+            terminal_id,
+            origin,
+            provider,
+        },
+    )
+}
+
+/// The arguments of [`terminal_session_record_open`], as one value — what the
+/// webview passes as the command's camelCase args and what the tauri invoke
+/// proxy (`mcp::tauri_proxy`, `"terminal_session_record_open"`) deserializes
+/// from its JSON `args`. Unknown keys are refused rather than dropped, so a
+/// misspelled `configDir` cannot record a row with no account.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionRecordOpenArgs {
+    pub claude_session_id: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<String>,
+    pub zone_index: i32,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub terminal_id: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+/// [`terminal_session_record_open`]'s body, callable without `tauri::State` —
+/// the Tauri command and the invoke proxy both enter here, so a headless
+/// driver's pane gets exactly the provisional row the webview writes.
+pub(crate) fn record_session_open(
+    store: &Arc<SessionLifecycleStore>,
+    args: SessionRecordOpenArgs,
+) -> Result<CommandResponse, String> {
+    let SessionRecordOpenArgs {
+        claude_session_id,
+        config_dir,
+        working_dir,
+        page_id,
+        zone_index,
+        title,
+        terminal_id,
+        origin,
+        provider,
+    } = args;
     // Blank identity fields are refused before anything is written — the same
     // guard the seed-lifecycle fixture door applies. See the helper for why,
     // and for why `config_dir` is deliberately not among them.
@@ -1379,11 +1518,11 @@ pub fn terminal_session_record_open(
     store.record_open(record);
     // The verified-resume re-assert of a boot restore lands here: adopt a
     // resumed gate continuation into this generation (plan 2026-10-03 D3).
-    adopt_restored_continuation(&store, &session_id);
+    adopt_restored_continuation(store, &session_id);
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(record_open_confirmation_report(&store, &session_id)),
+        data: Some(record_open_confirmation_report(store, &session_id)),
     })
 }
 
@@ -2315,17 +2454,20 @@ fn live_sessions_payload(
 ///
 /// **This call can take minutes to resolve, and it reports no progress
 /// meanwhile.** It resolves only once the resumed CLI is PROVEN alive or the
-/// respawn has given up (`respawn_liveness::confirm_respawn`). Worst case, per
-/// attempt: up to 45 s for a launchable `claude` to reappear on PATH
-/// (`claude_cli_spawn::RESUME_RESOLVE_DELAYS`), plus up to 180 s for the pane
-/// to paint (`respawn_liveness::RESUME_LIVENESS_DEADLINE`). With
+/// respawn has given up (`respawn_liveness::confirm_respawn`). Worst case: the
+/// migration HOLDS for a stably launchable `claude` for up to 15 min in all
+/// (`cli_availability::MIGRATION_CLI_HOLD_CEILING`, one budget across every
+/// attempt — a CLI mid-reinstall), and each attempt then gets up to 180 s to
+/// paint (`respawn_liveness::RESUME_LIVENESS_DEADLINE`) plus, for a death that
+/// reads as a launch failure, a 3 s stamp grace
+/// (`respawn_liveness::LAUNCH_STAMP_GRACE`). With
 /// `respawn_liveness::MAX_RESPAWN_ATTEMPTS` (3) attempts and the 1 s and 3 s
-/// pauses between them, that comes to about 11 minutes (3 × 225 s + 4 s =
-/// 679 s), plus the transcript carry before the first spawn. While a
+/// pauses between them, that comes to about 24 minutes (900 s + 3 × 183 s +
+/// 4 s = 1453 s), plus the transcript carry before the first spawn. While a
 /// runner-owned CLI install is running, each attempt first waits it out, for
-/// up to `claude_cli_spawn::CLI_UPDATE_WAIT` (120 s) more. Only an install
-/// running at the start of each of the three attempts reaches the full
-/// 3 × 345 s + 4 s = 1039 s, about 17 minutes. A caller with a
+/// up to `claude_cli_spawn::CLI_UPDATE_WAIT` (120 s) more: an install running
+/// at the start of each of the three attempts reaches 1453 s + 360 s = 1813 s,
+/// about 30 minutes. A caller with a
 /// UI should show the migration as pending for that long, and must not read a
 /// slow answer as a hang. Returning at the first spawn and reporting the
 /// verdict by event would take a new event contract with the webview. That is
@@ -2337,8 +2479,57 @@ pub async fn terminal_migrate_session_account(
     claude_session_id: String,
     target_config_dir: Option<String>,
 ) -> Result<CommandResponse, String> {
+    migrate_session_account(
+        &app,
+        &store,
+        &claude_session_id,
+        target_config_dir,
+        crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+    )
+    .await
+}
+
+/// [`terminal_migrate_session_account`]'s body, callable without
+/// `tauri::State` — the Tauri command and the tauri invoke proxy
+/// (`mcp::tauri_proxy`, `"terminal_migrate_session_account"`) both enter here,
+/// so a headless driver runs the operator migration, not a second path. Its
+/// duration is the command's (see there: up to ~17 minutes). `origin` is the
+/// caller's: the webview's command passes `OperatorTerminal`, the proxy
+/// `Unknown` (see [`run_session_migration`]).
+pub(crate) async fn migrate_session_account(
+    app: &tauri::AppHandle,
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    target_config_dir: Option<String>,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<CommandResponse, String> {
+    let plan = plan_session_migration(store, claude_session_id, target_config_dir)?;
+    run_session_migration(app, plan, origin).await
+}
+
+/// What [`plan_session_migration`] resolved: the session's row and the two
+/// accounts, before anything is moved or recorded.
+#[derive(Debug)]
+pub(crate) struct SessionMigrationPlan {
+    pub record: TerminalSessionRecord,
+    pub src: String,
+    pub dst: String,
+    /// The caller named `dst`, so the handoff ledger does not hold it yet.
+    pub explicit_target: bool,
+}
+
+/// The refusals a migration answers before it touches anything: an unknown
+/// session, an unknown current account, a target that is not a configured
+/// `claude_config_dir`, no usable auto-picked target, or a target equal to the
+/// source. Side-effect free — the handoff is recorded by
+/// [`run_session_migration`].
+pub(crate) fn plan_session_migration(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    target_config_dir: Option<String>,
+) -> Result<SessionMigrationPlan, String> {
     let record = store
-        .get(&claude_session_id)
+        .get(claude_session_id)
         .ok_or_else(|| format!("unknown session: {claude_session_id}"))?;
     let src = record
         .config_dir
@@ -2361,6 +2552,43 @@ pub async fn terminal_migrate_session_account(
     if dst == src {
         return Err("target account equals the session's current account".to_string());
     }
+    Ok(SessionMigrationPlan {
+        record,
+        src,
+        dst,
+        explicit_target,
+    })
+}
+
+/// Carry out a resolved [`SessionMigrationPlan`]: record the handoff, migrate,
+/// and answer the command's payload.
+///
+/// `origin` labels the replacement pane's spawn (the focus coalescer,
+/// `intent.spawn_origin`, `is_autonomous`), so a caller passes its own: the
+/// webview's command `OperatorTerminal`, the invoke proxy `Unknown` — the same
+/// split the two `terminal_create` doors make.
+///
+/// No coord device-drain check, deliberately, on either door. A drain
+/// withholds NEW work from a device; a migration moves a session that is
+/// already live here onto another account and closes the old pane only once
+/// the new one is proven, so the device's session count does not grow. The
+/// automatic token-exhaustion migration (`account_migration::handle_usage_limit_hint`'s
+/// `migrate_session_off_runtime` call, `SpawnOrigin::Respawn`) is the precedent
+/// and is not drain-gated either; the doors that ARE (`session::respawn`,
+/// `session::resume_door`) start a session that is not running on this device.
+/// Deferring a migration would leave a token-exhausted session stuck instead.
+pub(crate) async fn run_session_migration(
+    app: &tauri::AppHandle,
+    plan: SessionMigrationPlan,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<CommandResponse, String> {
+    let SessionMigrationPlan {
+        record,
+        src,
+        dst,
+        explicit_target,
+    } = plan;
+    let claude_session_id = record.claude_session_id.clone();
     // A picked target is already in the handoff ledger; an explicit one is not.
     if explicit_target {
         crate::ai_provider::record_handoff(&dst);
@@ -2372,11 +2600,7 @@ pub async fn terminal_migrate_session_account(
     // (the new pane closed), unless the old pane is read to host no CLI — then
     // the new pane keeps the session.
     let outcome = crate::terminal::account_migration::migrate_session_off_runtime(
-        &app,
-        &record,
-        &src,
-        &dst,
-        crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+        app, &record, &src, &dst, origin,
     )
     .await
     .map_err(|e| {
@@ -3414,6 +3638,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_write,
             terminal_resize,
             terminal_set_title,
+            terminal_set_page,
             terminal_close,
             terminal_list,
             terminal_ack,
@@ -3443,6 +3668,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::graceful_exit::PaneProcesses;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -3592,6 +3818,101 @@ mod tests {
 
         let env = gate_identity_env(gate, FlagReading::Explicit(Mode::Off));
         assert_eq!(get(&env, FLAG_ENV).as_deref(), Some("off"));
+    }
+
+    /// `terminal_set_page` refuses an empty page id before it reaches the
+    /// manager, as its HTTP twin answers 400 for one; a real id is handed on.
+    #[test]
+    fn set_page_refuses_an_empty_page_id() {
+        let mut reached = Vec::new();
+        let refused = route_set_page(String::new(), |id| {
+            reached.push(id);
+            Ok(())
+        })
+        .expect_err("an empty page id must be refused");
+        assert!(refused.contains("pageId"), "{refused}");
+        assert!(reached.is_empty(), "the manager must not see a refused id");
+
+        route_set_page("default".to_string(), |id| {
+            reached.push(id);
+            Ok(())
+        })
+        .expect("a real page id is routed");
+        assert_eq!(reached, vec!["default".to_string()]);
+
+        // The manager's own refusal (an unknown terminal) comes back as is.
+        let unknown = route_set_page("p".to_string(), |_| {
+            Err("Terminal session not found: t".into())
+        });
+        assert_eq!(unknown, Err("Terminal session not found: t".to_string()));
+    }
+
+    fn pane(image: Option<&str>, descendants: usize, claude: &[u32]) -> PaneProcesses {
+        use crate::terminal::graceful_exit::{PaneRoot, ProcIdentity};
+        PaneProcesses {
+            subtree_claude: claude
+                .iter()
+                .map(|&pid| ProcIdentity { pid, started_at: 1 })
+                .collect(),
+            top_level_children: 0,
+            exempted_children: Vec::new(),
+            tracked_alive: Vec::new(),
+            root: PaneRoot {
+                image: image.map(str::to_string),
+                descendants,
+            },
+        }
+    }
+
+    /// The widened probe answer: the root's image, whether that image is a
+    /// shell, and its descendant count — the three facts the project move reads
+    /// to tell a bare idle shell from a pane with anything running in it.
+    #[test]
+    fn probe_answer_carries_the_root_image_shellness_and_descendants() {
+        let idle = probe_readable_answer(&pane(Some("pwsh.exe"), 0, &[]), Vec::new());
+        assert_eq!(idle["state"], "absent");
+        assert_eq!(idle["rootImage"], "pwsh.exe");
+        assert_eq!(idle["rootIsShell"], true);
+        assert_eq!(idle["rootDescendants"], 0);
+
+        // `node … cli.js` (an npm-installed claude) under the shell: `absent`
+        // to the image test, but the shell has a descendant.
+        let npm = probe_readable_answer(&pane(Some("bash"), 1, &[]), Vec::new());
+        assert_eq!(npm["state"], "absent");
+        assert_eq!(npm["rootIsShell"], true);
+        assert_eq!(npm["rootDescendants"], 1);
+
+        // A pane spawned as `claude` directly: its root is no shell.
+        let direct = probe_readable_answer(
+            &pane(Some("claude"), 0, &[42]),
+            vec!["0d9f8e7c-6b5a-4f3e-9d2c-1b0a9f8e7d6c".to_string()],
+        );
+        assert_eq!(direct["state"], "live");
+        assert_eq!(direct["claudePids"], serde_json::json!([42]));
+        assert_eq!(direct["rootIsShell"], false);
+
+        // A root the table does not hold has no image and is no shell.
+        let gone = probe_readable_answer(&pane(None, 0, &[]), Vec::new());
+        assert_eq!(gone["rootImage"], serde_json::Value::Null);
+        assert_eq!(gone["rootIsShell"], false);
+    }
+
+    /// A pane whose subtree was not read reports its root as UNKNOWN (`null`),
+    /// never as a bare shell.
+    #[test]
+    fn an_unobserved_pane_reports_no_root() {
+        for answer in [
+            probe_unobservable_answer("remote", None),
+            probe_unobservable_answer("unknown", Some("table unreadable".to_string())),
+        ] {
+            assert_eq!(answer["rootImage"], serde_json::Value::Null);
+            assert_eq!(answer["rootIsShell"], serde_json::Value::Null);
+            assert_eq!(answer["rootDescendants"], serde_json::Value::Null);
+        }
+        assert_eq!(
+            probe_unobservable_answer("unknown", Some("table unreadable".to_string()))["detail"],
+            "table unreadable"
+        );
     }
 
     /// The close envelope carries the outcome as a TYPED value in `data`, never

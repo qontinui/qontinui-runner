@@ -1,0 +1,86 @@
+{
+ "id": "T33",
+ "cell": "instance-replaced",
+ "title": "countdown armed (reset 40 min out), then the instance replaced by a restart: Limit{withdrawn} -> D10, never stuck in D8",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-LM1",
+  "note": "E-LM1 §3.3: 51 + 97 measured instance replacements read Limit{withdrawn}",
+  "files": [
+   {
+    "path": "experiments/E-LM1.md",
+    "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+   },
+   {
+    "path": "experiments/E-LM1/results/merytshost_t33.json",
+    "sha256": "449fe432cfee0fa8ca332857cf0ede613271a3a5dc0f592f983eee232e7e71b2"
+   },
+   {
+    "path": "experiments/E-LM1/results/spaceship_t33.json",
+    "sha256": "d8c0c352f1532cf21b81710a6c91b925842ca5646ef9d08e91e055724bdabd62"
+   }
+  ],
+  "row": "| T33 | a countdown armed (reset 40 min out), then the instance replaced by a restart (S7) | `Limit{withdrawn}` → D9/D10, continued; never stuck in D8 | keep arming across instances |"
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D10",
+    "action": "resume_at",
+    "axes": {
+     "parked": "Withdrawn"
+    }
+   }
+  }
+ ],
+ "dials": {
+  "budgets": []
+ },
+ "state": {
+  "mode": "unattended"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -2,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -2,
+   "finished": "false"
+  },
+  {
+   "ev": "stop_failure",
+   "at": -2,
+   "parked": {
+    "p": "limit",
+    "limit_type": "five_hour",
+    "resets_at": 40,
+    "account": "a",
+    "armed": true
+   }
+  },
+  {
+   "ev": "host_live",
+   "at": -1,
+   "pid": 12,
+   "proc_start": 222
+  },
+  {
+   "ev": "registry_seen",
+   "at": -0.9
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "KeepArmingAcrossInstances"
+   ],
+   "why": "arming kept across instances: the session waits in D8 on a countdown that no longer exists"
+  }
+ ]
+}

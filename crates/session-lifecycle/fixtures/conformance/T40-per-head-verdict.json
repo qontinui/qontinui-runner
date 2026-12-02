@@ -1,0 +1,172 @@
+{
+ "id": "T40",
+ "cell": "per-head-verdict",
+ "title": "T40's eight cells: the kernel's reading of coord's per-head CI verdict (each cell a step)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T40 | a finished session pushed before the ledger existed, every pushed head green in the per-head CI verdict of §5.5 (X4); in further cells (R3-B, NC3-9): (2) a head carrying ONLY coord's `Qontinui merge gate` row (`neutral`) and no real row, its merge predicate holding `ci-pending` or `external-ci-pending`; (3) one fast real check green while a check that ran on the PR's earlier head has not reported on this one; (4) every real row green 4 min ago, inside the settle; (5) a red head superseded by a later green head of the same PR; (6) a red whose check has a never-started job observation (0 steps, empty runner name); (7) a red labelled `flake_infra` by `repair_cause` with no such observation; (8) a DRAFT PR's head whose real rows are a lint check green and the main CI `skipped` (its workflow skips drafts until `ready_for_review`, m5-3) | (1), (5) and (6): Close after g on P16b-1; (2), (3), (4) and (8): held (`AwaitingFirstVerdict`, D17) — (8) until the PR is marked ready, merged or closed (or L4 once the ledger is live); (7): owed (D15) | require a ledger item for every head (cell 1 never closes); read the raw `rollup_check_rows` over the unfiltered `load_checks` (cell 2 closes before CI reports); drop the expected set or the settle (cells 3 and 4 close); read each head alone (cell 5 never closes); read `flake_infra` as hard-infra (cell 7 closes over a red); read `skipped` as a pass, or exempt a draft head from the hold (cell 8 closes before its CI runs) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_first_verdict",
+     "state": "done"
+    }
+   ]
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_first_verdict",
+     "state": "pending",
+     "until": -1,
+     "hold": true
+    }
+   ]
+  },
+  {
+   "now": 2,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_first_verdict",
+     "state": "pending",
+     "until": -1,
+     "hold": true
+    }
+   ]
+  },
+  {
+   "now": 3,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_first_verdict",
+     "state": "pending",
+     "until": -1,
+     "hold": true
+    }
+   ]
+  },
+  {
+   "now": 4,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_first_verdict",
+     "state": "done"
+    }
+   ]
+  },
+  {
+   "now": 5,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_red",
+     "state": "deferred",
+     "detail": "hard_infra"
+    }
+   ]
+  },
+  {
+   "now": 6,
+   "expect": {
+    "rule": "D15",
+    "action": "withdraw_finish"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_red",
+     "state": "open"
+    }
+   ]
+  },
+  {
+   "now": 7,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   },
+   "items": [
+    {
+     "id": "h",
+     "kind": "ci_first_verdict",
+     "state": "pending",
+     "until": -1,
+     "hold": true
+    }
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "TimeCapEndsHold"
+   ],
+   "why": "a time cap ends the first-verdict hold: cells 2-4 and 8 close before their head's verdict"
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "require a ledger item for every head (cell 1 never closes)",
+   "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+  },
+  {
+   "mutation": "read the raw rollup_check_rows over the unfiltered load_checks (cell 2)",
+   "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+  },
+  {
+   "mutation": "drop the expected set or the settle (cells 3 and 4)",
+   "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+  },
+  {
+   "mutation": "read each head alone (cell 5)",
+   "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+  },
+  {
+   "mutation": "read flake_infra as hard-infra (cell 7)",
+   "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+  },
+  {
+   "mutation": "read `skipped` as a pass, or exempt a draft head from the hold (cell 8)",
+   "lands_in": "Phase 35 (C2's obligations read serves the per-head CI verdict, T40's cells)"
+  }
+ ]
+}

@@ -191,6 +191,9 @@ pub struct RecordEvidence {
     /// only for `busy`/`shell` records. `None` when not read, not located, or
     /// no such line was in the tail.
     pub last_message_ms: Option<i64>,
+    /// The record's `sessionId`: which Claude Code session this process is
+    /// running now (a `/clear` or `/resume` moves it). `None` when absent.
+    pub session_id: Option<String>,
 }
 
 /// A live `claude` pid whose record should be read, with the start time the
@@ -337,6 +340,7 @@ fn parse_record(bytes: &str, pid: u32) -> Result<(RawRecord, RecordEvidence), ()
         status: raw.status.clone().unwrap_or_default(),
         status_updated_at_ms: raw.status_updated_at,
         last_message_ms: None,
+        session_id: raw.session_id.clone(),
     };
     Ok((raw, evidence))
 }
@@ -971,6 +975,7 @@ mod tests {
             status: status.to_string(),
             status_updated_at_ms: status_age_min.map(|m| NOW - m * MIN),
             last_message_ms: msg_age_min.map(|m| NOW - m * MIN),
+            session_id: None,
         })
     }
 
