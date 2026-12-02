@@ -280,9 +280,8 @@ mod tests {
         let HashError::Canonicalize(msg) = &mapped;
         assert_eq!(*msg, rendered);
         assert!(rendered.contains("boom"));
-        assert_eq!(
-            mapped.to_string(),
-            format!("canonicalize failed: {rendered}")
-        );
+        // `HashError::Canonicalize` displays as `{0}`: the source's message
+        // already carries its own prefix, so it is rendered exactly once.
+        assert_eq!(mapped.to_string(), rendered);
     }
 }
