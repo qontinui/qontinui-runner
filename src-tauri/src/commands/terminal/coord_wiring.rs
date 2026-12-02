@@ -703,7 +703,7 @@ pub(crate) async fn wire_coord_session_decided(
     // exit hook, so the drain pipe is the only one writing its output.
     let pane_gone = match terminal_manager.get(terminal_id) {
         None => Some(true),
-        Some(session) if !session.is_alive() => {
+        Some(session) if session.has_really_exited() => {
             terminal_manager.bind_coord_session(&session, coord_id);
             Some(false)
         }
@@ -737,7 +737,7 @@ pub(crate) async fn wire_coord_session_decided(
             // the bound pipe's).
             let gone_in_bind = match terminal_manager.get(terminal_id) {
                 None => Some(true),
-                Some(session) if !session.is_alive() => Some(false),
+                Some(session) if session.has_really_exited() => Some(false),
                 Some(_) => None,
             };
             if let Some(removed) = gone_in_bind {

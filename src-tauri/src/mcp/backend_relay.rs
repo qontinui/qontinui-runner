@@ -5399,7 +5399,14 @@ async fn register_remote_created_session(
                 )),
                 "relay_remote_create",
             );
-            if !session.is_alive() {
+            // A REAL exit, never a handoff detach: a detached pane's process
+            // lives on in its holder, and the next runner resumes its row.
+            if session.has_really_exited() {
+                if let Some(store) = crate::commands::terminal::coord_wiring::binding_store_of(
+                    Some(&api_state.app_handle),
+                ) {
+                    store.remove_terminal(terminal_id);
+                }
                 return Err(terminal_gone_after_confirm(&registry, coord_id));
             }
             let rx = session.subscribe_output();
