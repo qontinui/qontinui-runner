@@ -162,8 +162,8 @@ pub(crate) fn cli_session_pin(cli_session_ctx: Option<&CliSessionContext>) -> Cl
 pub(crate) fn one_shot_session_id_args() -> [String; 2] {
     match cli_session_pin(None).into_spec_ids() {
         (Some(id), _) => ["--session-id".to_string(), id],
-        // `cli_session_pin(None)` never resumes; keep the pair well-formed
-        // rather than panic if that ever changes.
+        // `cli_session_pin(None)` never resumes; if that ever changes this arm
+        // keeps the pair well-formed (the caller still gets exactly one id).
         (None, Some(id)) => ["--resume".to_string(), id],
         (None, None) => unreachable!("a CliPin always carries exactly one id"),
     }
