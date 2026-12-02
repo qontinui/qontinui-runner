@@ -4945,7 +4945,7 @@ static SETTINGS_CACHE: once_cell::sync::Lazy<std::sync::Mutex<HashMap<PathBuf, C
 /// Drop every cached parse. Called after any in-process write so a
 /// read-modify-write never observes its own pre-write document, independent of
 /// filesystem timestamp granularity.
-fn invalidate_settings_cache() {
+pub(crate) fn invalidate_settings_cache() {
     if let Ok(mut c) = SETTINGS_CACHE.lock() {
         c.clear();
     }
@@ -5388,15 +5388,7 @@ pub fn load_settings_full() -> LoadedSettings {
         )
         .is_ok()
     {
-        let to_persist = document_to_persist(&on_disk, &settings, tier_migration);
-        if let Err(e) = save_settings(&to_persist) {
-            error!("Failed to persist tier/local_user_id migration: {}", e);
-        } else {
-            info!(
-                "Persisted tier/local_user_id migration (tier={:?}, local_user_id set)",
-                to_persist.tier
-            );
-        }
+        persist_load_migration(&on_disk, &settings, tier_migration);
     }
 
     // Tier env-var overlay. In-memory only; never persisted. Lets a parent
@@ -5451,6 +5443,58 @@ pub fn load_settings_full() -> LoadedSettings {
 // Provenance-checked write path (C3)
 // ============================================================================
 
+/// The load path's tier/`local_user_id` migration persist, serialized with
+/// every other in-process settings writer.
+///
+/// When THIS thread already holds [`SETTINGS_WRITE_LOCK`] — a load inside a
+/// writer's closure — the persist is SKIPPED: writing in the middle of the
+/// outer write would be overwritten by that write's own save from its own
+/// base anyway. Without this early return the persist would still write
+/// nothing: [`acquire_settings_write_lock`] refuses a same-thread re-entry and
+/// logs it at error, so this return only keeps a routine nested load from
+/// logging an error. The next load outside a writer persists it.
+///
+/// Otherwise it takes the lock, re-reads the file, and persists only when the
+/// file still equals `on_disk`, the document the migration was computed from:
+/// if a writer landed in between (a CI-node directive's revoke, say), the
+/// stale document is NOT written over it, and the next load migrates again
+/// from the fresh file.
+fn persist_load_migration(on_disk: &Settings, migrated: &Settings, tier_migration: TierMigration) {
+    if HOLDS_SETTINGS_WRITE_LOCK.with(|held| held.get()) {
+        tracing::debug!(
+            "Skipping tier/local_user_id migration persist inside a settings write; \
+             the next load outside it persists the migration"
+        );
+        return;
+    }
+    let _guard = match acquire_settings_write_lock("settings::load_settings_full") {
+        Ok(guard) => guard,
+        Err(e) => {
+            error!("Skipping tier/local_user_id migration persist: {e}");
+            return;
+        }
+    };
+    let fresh = read_settings_from_disk();
+    let unchanged = fresh.is_authoritative()
+        && serde_json::to_value(&fresh.settings).ok() == serde_json::to_value(on_disk).ok();
+    if !unchanged {
+        info!(
+            "Skipping tier/local_user_id migration persist: settings.json changed since it \
+             was read; the next load migrates from the current file"
+        );
+        return;
+    }
+    let to_persist = document_to_persist(on_disk, migrated, tier_migration);
+    if let Err(e) = save_settings(&to_persist) {
+        error!("Failed to persist tier/local_user_id migration: {}", e);
+    } else {
+        info!(
+            "Persisted tier/local_user_id migration (tier={:?}, local_user_id set)",
+            to_persist.tier
+        );
+    }
+}
+
 /// Read-modify-write a single settings field WITHOUT the whole-file clobber
 /// that `load_settings() → mutate one field → save_settings()` invites.
 ///
@@ -5479,12 +5523,150 @@ pub fn update_settings<F>(mutate: F) -> Result<(), String>
 where
     F: FnOnce(&mut Settings),
 {
+    update_settings_if(|settings| {
+        mutate(settings);
+        SettingsWrite::Persist(())
+    })
+}
+
+/// What an [`update_settings_if`] closure decided.
+pub enum SettingsWrite<R> {
+    /// Save the (mutated) document.
+    Persist(R),
+    /// Write nothing — the file, and its mtime, are left exactly as they were.
+    /// Any mutation the closure made to its copy is discarded.
+    Skip(R),
+}
+
+/// Serializes the read-modify-writes of `settings.json` in this process. Taken
+/// by:
+///
+/// - [`update_settings_if`], across its read, closure and write — and so by
+///   [`update_settings`], [`update_ci_node_settings`] and every `config_facade`
+///   writer, which all go through it;
+/// - [`promote_tier_to_account`], across the lib's whole-file tier edit;
+/// - the load path's tier/`local_user_id` migration persist in
+///   [`load_settings_full`], which re-reads the file under it and persists
+///   only when the file is still the document the migration was computed from
+///   (and skips when this thread is already inside a settings write);
+/// - `backup::restore_backup`, across its write of the archive's
+///   `settings.json` entry (written atomically; the settings cache is dropped
+///   after every attempt). A restore — which any loopback caller the origin
+///   guard admits can request through `POST /restore` — carries the
+///   `canonical_converge` that the file it overwrites holds, read under this
+///   lock, in both directions: it can neither grant nor revoke, so only an
+///   owner's directive (or a hand edit) changes it. That file is the running
+///   runner's own whenever `backup`'s settings path and
+///   [`resolve_settings_path`] agree; they diverge for a non-subject runner
+///   with `QONTINUI_CONFIG_DIR` set (a pre-existing split; never `POST
+///   /restore` against a temp runner).
+///
+/// Without it, a writer of an unrelated field (say `last_workflow_id`) that
+/// read the document just before a CI-node directive's revoke would save its
+/// stale `canonical_converge = true` straight back over it. Plan
+/// `2026-11-28-a-coord-relayed-ci-node-directive-revokes-the-canonical-convergence-grant`.
+///
+/// NOT taken by a direct [`save_settings`] call (outside the paths above its
+/// only callers are test fixtures).
+///
+/// PER-PROCESS ONLY: a second process sharing the same `settings.json` — a
+/// second runner, or the `qontinui_profile` bin promoting a tier — is not
+/// serialized by it.
+///
+/// Lock order: [`AI_SETTINGS_WRITE_LOCK`] (taken by [`update_ai_settings`],
+/// which then saves through this path) BEFORE this lock, never the reverse —
+/// so no closure handed to [`update_settings_if`] may take the AI lock.
+static SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    /// Does THIS thread hold [`SETTINGS_WRITE_LOCK`]? `std::sync::Mutex` is not
+    /// reentrant, so a writer called from inside a writer's closure would
+    /// deadlock; this flag turns that into a refusal instead.
+    static HOLDS_SETTINGS_WRITE_LOCK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Clears [`HOLDS_SETTINGS_WRITE_LOCK`] when the write ends, panics included.
+struct SettingsWriteLockHeld;
+
+impl Drop for SettingsWriteLockHeld {
+    fn drop(&mut self) {
+        HOLDS_SETTINGS_WRITE_LOCK.with(|held| held.set(false));
+    }
+}
+
+/// [`SETTINGS_WRITE_LOCK`] held by this thread, with
+/// [`HOLDS_SETTINGS_WRITE_LOCK`] set; both released on drop, panics included.
+pub(crate) struct SettingsWriteGuard {
+    _held: SettingsWriteLockHeld,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Take [`SETTINGS_WRITE_LOCK`] for a write through `door`, or refuse when
+/// THIS thread already holds it — a writer called from inside a writer's
+/// closure, which would otherwise deadlock on the non-reentrant mutex.
+///
+/// The refusal only works on the SAME thread. A closure that hands a write to
+/// another thread and then waits for it still deadlocks: that thread does not
+/// hold the flag, so it blocks on the mutex this one holds.
+pub(crate) fn acquire_settings_write_lock(door: &str) -> Result<SettingsWriteGuard, String> {
+    if HOLDS_SETTINGS_WRITE_LOCK.with(|held| held.get()) {
+        let msg = format!(
+            "{door} refused: a settings writer was called from inside another \
+             settings writer's closure (the write lock is not reentrant)"
+        );
+        error!("{msg}");
+        return Err(msg);
+    }
+    // Poison-tolerant: a panic in another writer leaves no partial state
+    // behind this lock (the save itself is atomic on disk).
+    let lock = SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    HOLDS_SETTINGS_WRITE_LOCK.with(|held| held.set(true));
+    Ok(SettingsWriteGuard {
+        _held: SettingsWriteLockHeld,
+        _lock: lock,
+    })
+}
+
+/// Test probe: does this thread hold [`SETTINGS_WRITE_LOCK`] right now, by
+/// the mutex itself (not the thread-local flag)? Lets a test prove
+/// [`update_settings_if`] holds it across its closure.
+#[cfg(test)]
+pub(crate) fn settings_write_lock_is_held() -> bool {
+    matches!(
+        SETTINGS_WRITE_LOCK.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    )
+}
+
+/// [`update_settings`] for a writer that decides, from the on-disk document,
+/// whether to write at all — a compare-and-write whose "no" must leave the file
+/// untouched (a refused CI-node settings directive). Same guarantees as
+/// [`update_settings`]: the closure sees the RAW persisted document, and a
+/// non-authoritative base is refused before the closure runs.
+///
+/// Holds [`SETTINGS_WRITE_LOCK`] across the read, the closure and the write,
+/// so no other in-process writer can land between them (per-process only).
+///
+/// **The closure must not call any settings writer** — [`update_settings`],
+/// [`update_settings_if`], [`update_ci_node_settings`], a `config_facade`
+/// save, [`update_ai_settings`], [`promote_tier_to_account`]. The lock is not
+/// reentrant: such a call on the same thread is refused with an `Err` rather
+/// than deadlocking, but a closure that hands a write to ANOTHER thread and
+/// waits for it still deadlocks. A load inside the closure is fine.
+pub fn update_settings_if<F, R>(decide: F) -> Result<R, String>
+where
+    F: FnOnce(&mut Settings) -> SettingsWrite<R>,
+{
     // Gated before the read, so a refused update neither reads nor writes
     // ([`qontinui_runner_lib::env_write_gate`]).
     qontinui_runner_lib::env_write_gate::check(
         "settings::update_settings",
         resolve_settings_path().ok().as_deref(),
     )?;
+    let _guard = acquire_settings_write_lock("update_settings")?;
     let loaded = read_settings_from_disk();
     if !loaded.is_authoritative() {
         let msg = loaded.unreadable_message();
@@ -5492,8 +5674,277 @@ where
         return Err(msg);
     }
     let mut settings = loaded.settings;
-    mutate(&mut settings);
-    save_settings(&settings)
+    match decide(&mut settings) {
+        SettingsWrite::Persist(r) => {
+            save_settings(&settings)?;
+            Ok(r)
+        }
+        SettingsWrite::Skip(r) => Ok(r),
+    }
+}
+
+#[cfg(test)]
+mod settings_write_tests {
+    use super::*;
+
+    /// Seed a real `settings.json` inside the fixture, through the plain
+    /// whole-document writer, and return its bytes. The load path's one-time
+    /// migration persist (it mints a `local_user_id` for a document without
+    /// one) is settled FIRST, by a load, so a later load in the test cannot
+    /// rewrite the file and be mistaken for the write under test.
+    fn seed_file(amb: &crate::test_env::IsolatedAmbient) -> Vec<u8> {
+        save_settings(&Settings::default()).expect("seed settings.json");
+        let _ = load_settings_full();
+        let settled = std::fs::read(amb.dir().join("settings.json")).expect("seeded file reads");
+        let _ = load_settings_full();
+        let again = std::fs::read(amb.dir().join("settings.json")).expect("seeded file reads");
+        assert_eq!(
+            settled, again,
+            "the seeded file must be stable under a load"
+        );
+        settled
+    }
+
+    /// A closure that MUTATES its copy and then returns `Skip` writes nothing:
+    /// the file's bytes are unchanged and a fresh load does not see the
+    /// mutation. A refused CI-node directive relies on exactly this.
+    #[test]
+    fn a_skip_discards_the_closures_mutation() {
+        let amb = crate::test_env::isolated_ambient();
+        let before = seed_file(&amb);
+        let was = load_settings_full().settings.setup_completed;
+
+        let r = update_settings_if(|settings| {
+            settings.setup_completed = !settings.setup_completed;
+            SettingsWrite::Skip(7)
+        })
+        .expect("an authoritative base is not refused");
+        assert_eq!(r, 7, "the closure's value is returned");
+
+        let after = std::fs::read(amb.dir().join("settings.json")).expect("file reads");
+        assert_eq!(
+            after, before,
+            "a Skip must leave settings.json byte-identical"
+        );
+        assert_eq!(load_settings_full().settings.setup_completed, was);
+    }
+
+    /// The process-wide write lock is held across the closure — the property
+    /// that stops an unrelated writer saving a stale section between a
+    /// directive's read and its write.
+    #[test]
+    fn the_write_lock_is_held_across_the_closure() {
+        let amb = crate::test_env::isolated_ambient();
+        seed_file(&amb);
+        assert!(!settings_write_lock_is_held(), "free before the write");
+        let held = update_settings_if(|_| SettingsWrite::Skip(settings_write_lock_is_held()))
+            .expect("not refused");
+        assert!(
+            held,
+            "update_settings_if must hold the lock across its closure"
+        );
+        assert!(!settings_write_lock_is_held(), "released after the write");
+    }
+
+    /// The tier promote rewrites the whole file, so it is serialized with the
+    /// other writers: called from inside a writer's closure it is refused like
+    /// any nested writer instead of running unlocked.
+    #[test]
+    fn a_tier_promote_inside_a_writers_closure_is_refused() {
+        let amb = crate::test_env::isolated_ambient();
+        seed_file(&amb);
+        let inner = update_settings_if(|_| {
+            SettingsWrite::Skip(promote_tier_to_account().map_err(|e| e.to_string()))
+        })
+        .expect("the outer write is not refused");
+        let err = inner.expect_err("a nested promote must be refused");
+        assert!(err.contains("not reentrant"), "{err}");
+        assert!(err.contains("promote_tier_to_account"), "{err}");
+    }
+
+    /// Run `body` on a spawned thread inside its OWN `isolated_ambient`
+    /// fixture (only a thread holding `env_lock` may write settings), and wait
+    /// at most 30 s for it ONCE it holds that fixture. Waiting for the fixture
+    /// itself is unbounded: in one `cargo test` process this thread may queue
+    /// behind hundreds of other fixture users, which is not a deadlock. A
+    /// deadlock in the body then FAILS the run instead of hanging it: on
+    /// timeout the process is aborted with the test named, because the stuck
+    /// thread still holds `env_lock` and every later fixture test would hang
+    /// behind it. A panic in `body` is re-raised here.
+    fn bounded<T: Send + 'static>(
+        name: &str,
+        body: impl FnOnce(&crate::test_env::IsolatedAmbient) -> T + Send + 'static,
+    ) -> T {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let amb = crate::test_env::isolated_ambient();
+                let _ = started_tx.send(());
+                let _ = tx.send(body(&amb));
+            })
+            .expect("spawn the bounded test body");
+        if started_rx.recv().is_err() {
+            // The thread ended before holding its fixture: re-raise its panic.
+            match handle.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => panic!("{name}: the body thread ended before its fixture"),
+            }
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(value) => value,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("{name}: did not finish within 30 s — a settings write deadlocked");
+                std::process::abort();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => panic!("{name}: the body ended without a result"),
+            },
+        }
+    }
+
+    /// A load inside a writer's closure that would persist a migration (here a
+    /// document with no `local_user_id`) SKIPS the persist rather than writing
+    /// in the middle of the outer write — and rather than re-taking the lock
+    /// this thread holds, which would deadlock. The next load outside a writer
+    /// persists it. Bounded, so a deadlock fails instead of hanging.
+    #[test]
+    fn a_load_inside_a_writers_closure_skips_its_migration_persist() {
+        bounded("load-inside-a-writer", |amb| {
+            save_settings(&Settings::default()).expect("seed a document with no local_user_id");
+            let path = amb.dir().join("settings.json");
+            let before = std::fs::read(&path).expect("file reads");
+            update_settings_if(|_| {
+                let _ = load_settings_full();
+                SettingsWrite::Skip(())
+            })
+            .expect("not refused");
+            assert_eq!(
+                std::fs::read(&path).expect("file reads"),
+                before,
+                "a load inside a writer must not persist its migration"
+            );
+            let _ = load_settings_full();
+            assert_ne!(
+                std::fs::read(&path).expect("file reads"),
+                before,
+                "the next load outside a writer persists it"
+            );
+        });
+    }
+
+    /// A writer called from inside a writer's closure is refused with an
+    /// error rather than deadlocking on the non-reentrant lock, and the outer
+    /// write still completes. Bounded, so a deadlock fails instead of hanging.
+    #[test]
+    fn a_nested_settings_write_is_refused_not_deadlocked() {
+        bounded("nested-settings-write", |amb| {
+            seed_file(amb);
+            let inner = update_settings_if(|_| {
+                SettingsWrite::Skip(update_settings(|s| s.setup_completed = true))
+            })
+            .expect("the outer write is not refused");
+            let err = inner.expect_err("the nested write must be refused");
+            assert!(err.contains("not reentrant"), "{err}");
+            // The flag was cleared: a later, un-nested write goes through.
+            update_settings(|s| s.setup_completed = true).expect("a later write is not refused");
+            assert!(load_settings_full().settings.setup_completed);
+        });
+    }
+
+    /// The load path's migration persist, driven through `load_settings_full`
+    /// itself: a document with no `local_user_id` is persisted as EXACTLY the
+    /// seeded document plus the migration's own fields — the minted
+    /// `local_user_id` and, on this never-initialized document, the durable
+    /// `tier` / `tier_initialized` — and nothing from the env-overlaid view the
+    /// load returns. Catches a regression that hands the overlaid view to the
+    /// persist as its `on_disk` base: an overlay is ACTIVE here
+    /// (`QONTINUI_RESTATE_INGRESS_PORT`, captured and restored by the fixture),
+    /// so the overlaid view differs from the raw document, and the seeded port
+    /// must still be the one on disk afterwards.
+    #[test]
+    fn a_load_persists_its_migration_onto_the_raw_document_only() {
+        let amb = crate::test_env::isolated_ambient();
+        let path = amb.dir().join("settings.json");
+        let mut seeded = Settings::default();
+        seeded.local_user_id = String::new();
+        seeded.ci_node.canonical_converge = true;
+        seeded.restate.ingress_port = 18080;
+        save_settings(&seeded).expect("seed a document with no local_user_id");
+        // An in-memory-only overlay the load applies and must never persist.
+        std::env::set_var("QONTINUI_RESTATE_INGRESS_PORT", "1");
+        let mut want: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("file reads")).expect("parses");
+
+        let _ = load_settings_full();
+
+        let got: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("file reads")).expect("parses");
+        let minted = got["local_user_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !minted.is_empty(),
+            "the load must persist a minted local_user_id"
+        );
+        // The overlay stayed in memory: the file keeps the seeded port.
+        assert_eq!(
+            got["restate"]["ingress_port"], 18080,
+            "an overlay leaked to disk"
+        );
+        // The migration's own fields, pinned: a never-initialized document
+        // migrates DURABLY to the local tier (`document_to_persist`).
+        assert_eq!(got["tier"], "local");
+        assert_eq!(got["tier_initialized"], true);
+        want["local_user_id"] = serde_json::Value::String(minted);
+        want["tier"] = serde_json::json!("local");
+        want["tier_initialized"] = serde_json::json!(true);
+        assert_eq!(
+            got, want,
+            "only the migration's own fields may change on disk"
+        );
+    }
+
+    /// The migration persist's compare-and-skip: a migration computed from a
+    /// document holding a convergence GRANT must not be written over the file
+    /// once a revoke has landed on it — the file keeps the revoke, byte for
+    /// byte. The positive control shows the same call persists when the file
+    /// is still the document it was computed from.
+    #[test]
+    fn a_migration_persist_does_not_write_a_stale_grant_over_a_revoke() {
+        let amb = crate::test_env::isolated_ambient();
+        let path = amb.dir().join("settings.json");
+        let read = |path: &std::path::Path| -> Settings {
+            serde_json::from_slice(&std::fs::read(path).expect("file reads")).expect("parses")
+        };
+
+        let mut granted = Settings::default();
+        granted.ci_node.canonical_converge = true;
+        granted.local_user_id = String::new();
+        save_settings(&granted).expect("seed the granted document");
+        let on_disk = read(&path);
+        let mut migrated = on_disk.clone();
+        migrated.local_user_id = "minted-by-the-migration".to_string();
+
+        // A revoke lands between the load's read and its persist.
+        let mut revoked = on_disk.clone();
+        revoked.ci_node.canonical_converge = false;
+        save_settings(&revoked).expect("write the revoke");
+        let before = std::fs::read(&path).expect("file reads");
+
+        persist_load_migration(&on_disk, &migrated, TierMigration::Unchanged);
+
+        assert_eq!(std::fs::read(&path).expect("file reads"), before);
+        assert!(!read(&path).ci_node.canonical_converge, "the revoke stands");
+
+        // Positive control: with the file still equal to `on_disk`, it persists.
+        save_settings(&on_disk).expect("restore the read document");
+        persist_load_migration(&on_disk, &migrated, TierMigration::Unchanged);
+        assert_eq!(read(&path).local_user_id, "minted-by-the-migration");
+    }
 }
 
 /// Tri-state runner tier: a settings-read failure means the tier is UNKNOWN,
@@ -6028,6 +6479,21 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
 /// directly.
 pub(crate) fn promote_tier_to_account(
 ) -> anyhow::Result<(qontinui_runner_lib::profiles::TierWrite, std::path::PathBuf)> {
+    // The lib's tier edit rewrites the whole file, so it takes the same
+    // in-process write lock as every other settings writer: without it, a
+    // promote that read the file just before a CI-node directive's revoke
+    // would write the stale grant back. The `qontinui_profile` bin promotes
+    // from its own process and is not covered (the lock is per-process).
+    //
+    // The env-write gate runs FIRST, under the lib's own door name, so a thread
+    // the gate refuses never takes the global lock (the lib re-checks it).
+    qontinui_runner_lib::env_write_gate::check(
+        "profiles::promote_tier_to_account",
+        resolve_settings_path().ok().as_deref(),
+    )
+    .map_err(|refused| anyhow::anyhow!(refused))?;
+    let _guard = acquire_settings_write_lock("settings::promote_tier_to_account")
+        .map_err(|e| anyhow::anyhow!(e))?;
     let outcome = qontinui_runner_lib::profiles::promote_tier_to_account();
     if matches!(
         outcome,
@@ -6186,28 +6652,39 @@ pub fn get_ai_settings() -> AiSettings {
 /// Get the current CI-node settings (plan
 /// `2026-07-15-runner-as-ci-node-migration`). The heartbeat, budget publish,
 /// and `ci_node` executor all read it at the moment they need it, so a write
-/// through [`save_ci_node_settings`] is visible to the next reader without a
+/// through [`update_ci_node_settings`] is visible to the next reader without a
 /// restart.
 pub fn get_ci_node_settings() -> CiNodeSettings {
     load_settings().ci_node
 }
 
-/// Persist CI-node settings.
+/// Read-modify-write the persisted `ci_node` section: THE ONLY writer for it.
 ///
-/// THE ONLY writer for `ci_node`, and deliberately built on [`update_settings`]
-/// rather than a bespoke one: that path starts from the RAW on-disk document
-/// (never the env-overlaid view), refuses to write at all when the existing
-/// file could not be read or parsed, writes atomically, and drops the parse
-/// cache afterwards. Hand-rolling a second writer here would have reintroduced
-/// exactly the bug that comment describes — a secondary runner persisting its
-/// in-memory overlays over the primary's document as a side effect of an
-/// unrelated save.
+/// Built on [`update_settings_if`] rather than a bespoke writer: that path
+/// starts from the RAW on-disk document (never the env-overlaid view), refuses
+/// to write at all when the existing file could not be read or parsed, writes
+/// atomically, and drops the parse cache afterwards. Hand-rolling a second
+/// writer here would reintroduce exactly the bug that comment describes — a
+/// secondary runner persisting its in-memory overlays over the primary's
+/// document as a side effect of an unrelated save.
+///
+/// A thin wrapper over [`update_settings_if`], which holds the process-wide
+/// [`SETTINGS_WRITE_LOCK`] across the read, the closure and the write — so
+/// the closure decides against the document it writes over, and no other
+/// in-process settings writer can save a stale `ci_node` section between
+/// them (per-process only). A closure that returns [`SettingsWrite::Skip`]
+/// writes nothing. **The closure must not call any settings writer**: the lock
+/// is not reentrant, so such a call is refused rather than deadlocking.
 ///
 /// Callers: the qontinui-web configuration directive
-/// (`ci_node::settings_directive::apply`). The values are validated BEFORE they
-/// reach this function — this is a writer, not a gate.
-pub fn save_ci_node_settings(ci_node: CiNodeSettings) -> Result<(), String> {
-    update_settings(|settings| settings.ci_node = ci_node)
+/// (`ci_node::settings_directive::apply`) and the local Tauri save
+/// (`commands::resource_guard_settings`). Values are validated inside or before
+/// the closure — this is a writer, not a gate.
+pub fn update_ci_node_settings<F, R>(decide: F) -> Result<R, String>
+where
+    F: FnOnce(&mut CiNodeSettings) -> SettingsWrite<R>,
+{
+    update_settings_if(|settings| decide(&mut settings.ci_node))
 }
 
 /// Persist AI settings WITHOUT the write lock — private on purpose: every
@@ -7012,7 +7489,7 @@ pub fn get_transcript_watcher_settings() -> TranscriptWatcherSettings {
 /// Persist the live-session protection floors.
 ///
 /// Built on [`update_settings`] for the same reason
-/// [`save_ci_node_settings`] is: that path starts from the RAW on-disk
+/// [`update_ci_node_settings`] is: that path starts from the RAW on-disk
 /// document rather than the env-overlaid view, refuses to write at all when the
 /// existing file could not be read or parsed, writes atomically, and drops the
 /// parse cache afterwards. A secondary runner must never persist its in-memory

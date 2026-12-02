@@ -368,6 +368,29 @@ pub fn get_ci_node_settings() -> Result<CommandResponse, String> {
     get_ci_node_settings_impl().map_err(String::from)
 }
 
+/// Write the four fields this form owns onto the persisted section, in place.
+///
+/// The form has no field for `canonical_converge`, so it must not DECIDE it:
+/// this runs inside [`settings::update_ci_node_settings`]'s closure over the
+/// on-disk document, so every field it does not own keeps the value read
+/// under the write lock. An unrelated save here (toggling `enabled`, editing
+/// the allowlist) can therefore neither revoke a convergence grant nor
+/// write back a stale one a coord directive revoked a moment earlier (plan
+/// `2026-11-28-a-coord-relayed-ci-node-directive-revokes-the-canonical-convergence-grant`).
+/// The same rule protects any field added to `CiNodeSettings` later.
+fn apply_local_edit(
+    ci: &mut CiNodeSettings,
+    enabled: bool,
+    max_concurrent_builds: Option<u32>,
+    repo_allowlist: Vec<String>,
+    min_free_disk_gb: u64,
+) {
+    ci.enabled = enabled;
+    ci.max_concurrent_builds = max_concurrent_builds;
+    ci.repo_allowlist = repo_allowlist;
+    ci.min_free_disk_gb = min_free_disk_gb;
+}
+
 /// Internal implementation of [`save_ci_node_settings`].
 fn save_ci_node_settings_impl(
     enabled: bool,
@@ -416,25 +439,22 @@ fn save_ci_node_settings_impl(
         ));
     }
 
-    let ci_node = CiNodeSettings {
-        enabled,
-        max_concurrent_builds,
-        repo_allowlist: repo_allowlist
-            .into_iter()
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-            .collect(),
-        min_free_disk_gb,
-        // This form has no field for `canonical_converge`, so it must not
-        // DECIDE it. Struct-update carries the persisted value through, which
-        // means an unrelated save here (toggling `enabled`, editing the
-        // allowlist) cannot silently revoke a convergence grant the owner made
-        // through the audited web/coord directive — nor, in the other
-        // direction, invent one: the only writer that can set it true is that
-        // directive. The same rule protects any field added here later.
-        ..settings::get_ci_node_settings()
-    };
-    settings::save_ci_node_settings(ci_node).map_err(AppError::ConfigError)?;
+    let repo_allowlist: Vec<String> = repo_allowlist
+        .into_iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    settings::update_ci_node_settings(|ci| {
+        apply_local_edit(
+            ci,
+            enabled,
+            max_concurrent_builds,
+            repo_allowlist,
+            min_free_disk_gb,
+        );
+        settings::SettingsWrite::Persist(())
+    })
+    .map_err(AppError::ConfigError)?;
 
     Ok(CommandResponse {
         success: true,
@@ -617,6 +637,45 @@ mod tests {
             let err = save_ci_node_settings_impl(true, Some(n), Vec::new(), 20)
                 .expect_err("out-of-range concurrency must not persist");
             assert!(String::from(err).contains("concurrent"), "n={n}");
+        }
+    }
+
+    /// The local form owns four fields and nothing else: a save writes them
+    /// and leaves the persisted convergence grant exactly as it found it on
+    /// disk, whichever way it was set — so an unrelated local save can neither
+    /// revoke a grant nor write back one a directive just revoked.
+    #[test]
+    fn a_local_save_leaves_the_persisted_convergence_grant_alone() {
+        let _amb = crate::test_env::isolated_ambient();
+        for granted in [true, false] {
+            // Seeded through the whole-document writer, NOT the `ci_node`
+            // writer under test.
+            let mut doc = settings::Settings::default();
+            doc.ci_node.canonical_converge = granted;
+            settings::save_settings(&doc).expect("seed the device's grant");
+            assert_eq!(settings::get_ci_node_settings().canonical_converge, granted);
+
+            save_ci_node_settings_impl(
+                true,
+                Some(3),
+                vec![" qontinui/qontinui-runner ".to_string(), "".to_string()],
+                25,
+            )
+            .expect("a valid local save persists");
+
+            let after = settings::get_ci_node_settings();
+            assert!(after.enabled, "granted={granted}");
+            assert_eq!(after.max_concurrent_builds, Some(3), "granted={granted}");
+            assert_eq!(
+                after.repo_allowlist,
+                vec!["qontinui/qontinui-runner"],
+                "granted={granted}"
+            );
+            assert_eq!(after.min_free_disk_gb, 25, "granted={granted}");
+            assert_eq!(
+                after.canonical_converge, granted,
+                "a local save must not change the convergence grant"
+            );
         }
     }
 
