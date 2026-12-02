@@ -849,15 +849,24 @@ mod tests {
             let at = task
                 .find(report)
                 .unwrap_or_else(|| panic!("{report} is in the launch task"));
-            let after = task[at + report.len()..].trim_start();
+            let after = task
+                .get(at + report.len()..)
+                .expect("the report ends on a char boundary")
+                .trim_start();
             assert!(
                 after.starts_with("drop(stop_registration);"),
                 "the registration is released right after {report}"
             );
             // Nothing between the refusal arm's start and its report releases it.
-            let arm_start = task[..at].rfind("{\n").expect("the arm opens");
+            let arm_start = task
+                .get(..at)
+                .and_then(|head| head.rfind("{\n"))
+                .expect("the arm opens");
             assert!(
-                !task[arm_start..at].contains("drop(stop_registration)"),
+                !task
+                    .get(arm_start..at)
+                    .expect("the arm is on char boundaries")
+                    .contains("drop(stop_registration)"),
                 "the registration is released before {report} settles"
             );
         }
@@ -917,7 +926,10 @@ mod tests {
             .expect("the started ack");
         assert!(spawned < ack, "the ack follows the spawn");
         assert!(
-            subprocess[spawned..ack].contains("if !child_ever_started {"),
+            subprocess
+                .get(spawned..ack)
+                .expect("spawn..ack is on char boundaries")
+                .contains("if !child_ever_started {"),
             "only the first successful spawn acks"
         );
 
@@ -1061,13 +1073,19 @@ mod tests {
         let report = run
             .find("let superseded = report_spawn_complete(")
             .expect("the launch reads spawn-complete's answer");
-        let stop = run[report..]
-            .find("if superseded {")
+        let stop = run
+            .get(report..)
+            .and_then(|tail| tail.find("if superseded {"))
             .map(|i| report + i)
             .expect("and acts on it");
-        let next = run[stop..].find("note_launch_superseded(").expect("stops") + stop;
-        let select = run[report..]
-            .find("tokio::select!")
+        let next = run
+            .get(stop..)
+            .and_then(|tail| tail.find("note_launch_superseded("))
+            .expect("stops")
+            + stop;
+        let select = run
+            .get(report..)
+            .and_then(|tail| tail.find("tokio::select!"))
             .expect("the pump select")
             + report;
         assert!(next < select, "the stop is requested before the pump runs");
