@@ -1,6 +1,6 @@
 ---
 name: audience-task-analysis
-description: "Derive what a page, screen or panel should contain from what each audience role comes to it to do, before any layout is chosen. Seven written steps: one arrival per role; what they answer for and how far they are from it; their ranked questions; what could answer each; the rent test, element by element; layout by question, per role and situation; the walk as each role. Leaves a per-surface section in the audience profile and a question-to-element map in the plan. Use when a plan or a spec creates a surface or changes what one shows or its order."
+description: "Derive what a page, screen or panel should contain from what each audience role comes to it to do, before any layout is chosen. Seven written steps: one arrival per role; what they answer for and how far they are from it; their ranked questions; what could answer each; the rent test, element by element; layout by question, per role and situation; the walk as each role. Leaves a per-surface section in the audience profile, a question-to-element map in the plan, and, when the product's shell is in scope, the shell's derivation in its shell spec. Use when a plan or a spec creates a surface or changes what one shows or its order."
 user-invocable: true
 ---
 
@@ -147,6 +147,13 @@ surface it is; or showing the gap needs a capability a declared non-goal exclude
 2. **In the plan or the spec**, the section `## Audience and questions`: who arrives, the questions by id, every
    first-screen element with the question it answers, per role and per width, what you decided NOT to put on the
    surface and why, and each question the product cannot answer yet with the definition, field or read you chose.
+3. **In the product's shell spec**, when the product has none yet or the change touches the shell (what stays
+   the same around every page). The product's shell is one more surface. Derive it, or revise it, with the seven steps
+   above, for every role, from every page. The derivation finds at least what each role comes to it for: the
+   areas that role's permissions open, which account and role is acting, and the cart where the product has one.
+   Each of those is one step away from any scroll position, at every width the product supports, and nothing
+   pinned hides what has focus. Where your tenant's `ux-priorities` carries a clause about the product's shell,
+   that clause governs.
 
 The rule this method serves is the served `ux-priorities` clause
 `a-surface-is-designed-from-what-its-audiences-come-to-do`. Read it; this file does not replace it.

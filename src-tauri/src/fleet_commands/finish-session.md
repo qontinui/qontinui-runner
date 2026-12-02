@@ -765,34 +765,45 @@ set (load them via `ToolSearch` if they are deferred names):
    step 1 if its `origin` is `scheduled` or not an origin word: the update
    carries no `id`, so it lands on the subproject THIS read names. If
    `next_steps_note_at` moved, another closer wrote in between: merge its note
-   into yours once, then write without checking again;
+   into yours once;
 4. call `coord_subproject_update` with `{"next_steps_note": "<the paragraph>",
-   "if_note_at": "<the next_steps_note_at step 3 read, or "" when it was null>"}`
-   and no `id`. A `note_moved` answer (409) means another closer wrote after
-   that read: re-read, merge its note into yours, and write once more with the
-   new `if_note_at`. If coord refuses the argument itself (a build predating
-   plan `2026-11-22-subproject-next-steps-note-refuses-scheduled-buckets-and-keeps-history`
-   Phase 4: over MCP ``unknown argument `if_note_at` ``, over HTTP
-   `bad_request: unknown field`), send once without it and report the
-   precondition as UNKNOWN, never as a failure;
+   "if_note_at": "<the next_steps_note_at of the note your paragraph merged>"}`
+   and no `id`: step 3's when you merged there, else step 1's (the two are
+   equal when nothing moved). Send `""` as `if_note_at` when that read served
+   `next_steps_note_at` as null;
 5. call `coord_subproject_get` again and compare its
    `subproject.next_steps_note` with what you sent.
 
-With `if_note_at` served, coord compares it with the locked row and refuses a
-stale write (`note_moved`), so two closers can no longer silently race; every
-accepted write is also kept in coord's note ledger (`note_events` on
-`coord_subproject_get`), so an overwritten note is recoverable.
+`if_note_at` is coord's precondition (plan
+`2026-11-22-subproject-next-steps-note-refuses-scheduled-buckets-and-keeps-history`
+Phase 4). When the stored note has moved since the read it echoes, coord writes
+nothing and refuses `note_moved` (409). That closes the window between two
+closers that the re-read in step 3 only narrows. On `note_moved`, run steps 3
+and 4 ONCE more: re-read, merge the note you find into yours, and re-write with
+the new `next_steps_note_at`. A second `note_moved` is reported, not retried.
+A coord that predates the argument refuses it: over MCP with ``unknown argument
+`if_note_at` ``, over the HTTP PATCH door with axum's JSON
+rejection, ``unknown field `if_note_at` ``. Then send the same write once more WITHOUT `if_note_at` and
+report the precondition as UNKNOWN (the table below), never as a failure.
+
+Every accepted note write is ledgered with the note it replaced, so an
+overwrite is recoverable: `coord_subproject_get` serves the newest writes as
+`note_events[]` (each with `note`, `prior_note`, `prior_note_by` and
+`prior_note_at`), and its `history` carries a `note_written` event for each of those newest 20.
+`knowledge-base/qontinui-specific/subprojects.md` → "Recovering an
+overwritten note" has the recipe.
 
 **The bucket arm.** A `scheduled` subproject is a coord producer's standing
 `scheduled:<label>` bucket (`auto_pr_merged_gate`'s held about 1531 sessions on
-2026-11-22, as finding `6d031ecb-4090-4f64-b4e3-f64463b987c8` records it). Two `resolve.rs` rules put sessions there: rule 3 (a gate-continuation session coord finds no lineage for joins its producer's bucket) and rule 5 (runner loops, roles and task runs join their task's standing `scheduled:<task>` subproject). A gate-continuation session lands there when coord finds no lineage
-for it. The bucket is not one piece of work, so no member knows what its note
-should say, and a write would overwrite, unrecoverably, a note that belongs to
+2026-11-22, as finding `6d031ecb-4090-4f64-b4e3-f64463b987c8` records it). Two `resolve.rs` rules put sessions there. Rule 3: a gate-continuation session spawned for a coord internal producer (a post-merge follow-up from `auto_pr_merged_gate`, say) joins that producer's `scheduled:<label>` bucket when neither the PR's author session nor the gate's work unit has a subproject membership to inherit. Rule 5: runner loops, roles and task runs join their task's standing `scheduled:<task>` subproject. The bucket is not one piece of work, so no member knows what its note
+should say, and a write would overwrite a note that belongs to
 nothing this session did (findings `f91fe800-ca40-41be-ba9d-14fd3429c8a0`,
 `4676a062-9d2b-4004-80db-26c66fdadd6d`, `6d031ecb-4090-4f64-b4e3-f64463b987c8`). coord
-will refuse the write itself with the same code once plan
+now refuses the write itself with the same code, `subproject_is_a_scheduler_bucket`
+(422), whatever the closer's command version (plan
 `2026-11-22-subproject-next-steps-note-refuses-scheduled-buckets-and-keeps-history`
-Phase 4 deploys; this pre-check holds until then, against any coord. The
+Phase 4). The pre-check stays: it saves the round-trip, and it holds against a
+coord that predates the refusal. The
 remainder this session would have written is still owed, and the bucket has no
 owner who would read it. Put it where `/unattended` Step 2 puts owed work: the
 plan's status block when the work belongs to a plan, or a gate with a
@@ -850,9 +861,27 @@ elif [ "$OV" = unknown ]; then
 elif [ "$OV" = placeholder ]; then
   echo "PLACEHOLDER LEFT IN: paste the read's ORIGIN= line into ORIGIN, then run this block again (nothing was sent)"
 else
-IFAT="$(printf %s "$AT0" | tr -d '"')"; [ "$IFAT" = null ] && IFAT=""
-ARGS="$(python3 -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1], "if_note_at": sys.argv[2]}))' "$NOTE" "$IFAT" 2>/dev/null \
-  || python -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1], "if_note_at": sys.argv[2]}))' "$NOTE" "$IFAT" 2>/dev/null)"
+# The update's arguments: the note, plus `if_note_at` = AT0, the
+# next_steps_note_at of the read your note merged (a JSON value: a quoted
+# instant, or null, sent as ""). Never the re-read's AT1: on the REMERGED=1
+# run a third closer's write moves AT1, and sending it would pass coord's
+# check and overwrite that write unmerged.
+# The instant comes in MKARGS_AT (never a positional parameter: a command
+# body's dollar-digits are harness argument slots). "-" sends no precondition.
+mkargs() {
+  for py in python3 python; do
+    "$py" -c 'import json,sys
+d = {"next_steps_note": sys.argv[1]}
+if sys.argv[2] != "-":
+    try:
+        v = json.loads(sys.argv[2])
+    except ValueError:
+        v = sys.argv[2]
+    d["if_note_at"] = v if isinstance(v, str) else ""
+print(json.dumps(d))' "$NOTE" "$MKARGS_AT" 2>/dev/null && return 0
+  done
+  return 1
+}
 . <session-workdir>/.claude/skills/coord-revive/_scripts/lib/envelope.sh
 REVIVE=<session-workdir>/.claude/skills/coord-revive/coord-revive.sh; R=$(mktemp -d)
 bash "$REVIVE" call coord_subproject_get '{}' > "$R/p"; RX=$?; echo "re-read door exit: $RX"
@@ -866,34 +895,39 @@ esac
 if [ "$RX" != 0 ] && grep -q METHOD_NOT_ALLOWED "$R/p" 2>/dev/null; then
   echo "next_steps_note NOT written: tool not served: METHOD_NOT_ALLOWED"
 elif [ "$RX" = 3 ]; then
-  echo "next_steps_note NOT written: re-read refused (a JSON-RPC error; its code is in the re-read output)"
+  echo "next_steps_note NOT written: re-read refused: door exit 3 (a JSON-RPC error, its code printed above)"
 elif [ "$RX" != 0 ]; then
-  echo "next_steps_note NOT written: transport: door exit 1 (on the re-read; the exact exit is the line above)"
+  echo "next_steps_note NOT written: transport: re-read door exit non-zero (the exact exit is the re-read line above)"
 elif [ "$OV1" = bucket ]; then
   echo "next_steps_note NOT written: subproject_is_a_scheduler_bucket (on the re-read)"
 elif [ "$OV1" != ok ]; then
   echo "next_steps_note NOT written: origin_unknown (on the re-read)"
-elif echo "origin check: ok (read 1 and re-read)" && [ -z "$ARGS" ]; then
+elif echo "origin check: ok (read 1 and re-read)" && ! ARGS=$(MKARGS_AT="${AT0:--}" mkargs); then
   echo "next_steps_note NOT written: no python"
 elif [ -z "$NOTE" ] || [ "$NOTE" = '<the paragraph>' ] || [ "$AT0" = '<the value from the AT0= line the read printed>' ]; then
   echo "PLACEHOLDER LEFT IN: paste the paragraph into NOTE and the read's AT0= line into AT0, then run this block again (nothing was sent)"
 elif [ -n "$AT1" ] && [ "$AT1" != "$AT0" ] && [ "$REMERGED" = 0 ]; then
   echo "NOTE MOVED to $AT1: re-read it, merge it into yours, then run this block once more with AT0='$AT1' and REMERGED=1"
+elif [ -n "$AT1" ] && [ "$AT1" != "$AT0" ]; then
+  echo "next_steps_note NOT written: note_moved (on the one retry; nothing was sent)"
 else
+  [ -n "$AT0" ] || echo "if_note_at: not sent (read 1 served no next_steps_note_at)"
   bash "$REVIVE" call coord_subproject_update "$ARGS" > "$R/u"; WX=$?; echo "write door exit: $WX"
-  if grep -q 'unknown argument .if_note_at\|unknown field .if_note_at' "$R/u" 2>/dev/null; then
-    echo "if_note_at UNKNOWN: this coord predates the precondition; sending without it"
-    ARGS="$(python3 -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1]}))' "$NOTE" 2>/dev/null \
-      || python -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1]}))' "$NOTE" 2>/dev/null)"
-    bash "$REVIVE" call coord_subproject_update "$ARGS" > "$R/u"; WX=$?; echo "write door exit (no precondition): $WX"
-  fi
-  if grep -q note_moved "$R/u" 2>/dev/null; then
-    echo "next_steps_note NOT written: note_moved"
-  fi
   # envelope-ok: the update's answer is not the verdict; the coord_subproject_get read-back below is
   envelope_mcp_body coord_subproject_update "$R/u" > /dev/null; EX=$?; echo "write envelope exit: $EX"
-  if grep -q note_moved "$R/u" 2>/dev/null; then
-    echo "re-read, merge the newer note into yours, then run this block once more with AT0 set to the new next_steps_note_at and REMERGED=1"
+  if [ "$EX" != 0 ] && grep -qE 'unknown (argument|field) .?if_note_at' "$R/u"; then
+    echo "if_note_at: UNKNOWN (this coord refuses the argument; sending once without it)"
+    ARGS=$(MKARGS_AT=- mkargs)
+    bash "$REVIVE" call coord_subproject_update "$ARGS" > "$R/u"; WX=$?; echo "write door exit (no precondition): $WX"
+    # envelope-ok: as above, the read-back is the verdict
+    envelope_mcp_body coord_subproject_update "$R/u" > /dev/null; EX=$?; echo "write envelope exit: $EX"
+  fi
+  if [ "$EX" != 0 ] && grep -q note_moved "$R/u"; then
+    if [ "$REMERGED" = 0 ]; then
+      echo "NOTE MOVED (coord refused note_moved): run the read block again, merge the note it shows into yours, paste its AT0= line into AT0, then run this block once more with REMERGED=1"
+    else
+      echo "next_steps_note NOT written: note_moved (on the one retry)"
+    fi
   elif [ "$WX" = 0 ] && [ "$EX" = 0 ]; then
     bash "$REVIVE" call coord_subproject_get '{}' > "$R/g"; echo "read door exit: $?"
     envelope_mcp_body coord_subproject_get "$R/g" > "$R/b"
@@ -930,13 +964,16 @@ note's text, and never a question mark.
 |---|---|
 | `write door exit: 0`, `write envelope exit: 0` (no UNKNOWN line) and `READ-BACK MATCH`. Natively: the update answered without an error, and the read-back's `subproject.next_steps_note` equals what you sent | `next_steps_note written — subproject <subproject.id>, read back` |
 | `METHOD_NOT_ALLOWED (cause=…)` from the runner's proxy (its `COORD_MCP_PROXY_METHOD_NOT_ALLOWED`, a JSON-RPC `-32601`), or an `unknown tool: <name>` tool error from coord. Natively the tool is then absent from the tool set, and the `call` fallback answers the same | `next_steps_note NOT written: tool not served: METHOD_NOT_ALLOWED`, with `unknown tool` in place of the code when coord itself answered it |
-| `subproject.origin` read `scheduled` (the pre-check after read 1, or the `NOT written` line the write block prints), or the update's answer names `subproject_is_a_scheduler_bucket` (coord's own refusal once it serves one) | `next_steps_note NOT written: subproject_is_a_scheduler_bucket`. Nothing was sent; the remainder goes to the plan's status block or a gate with a continuation (the bucket arm, above) |
-| the update answers `note_moved` (`if_note_at` stale: another closer wrote after the read) | `next_steps_note NOT written: note_moved`, after the one re-read, merge and re-write the step describes. Best-effort: report it and go on |
+| `subproject.origin` read `scheduled` (the pre-check after read 1, or the `NOT written` line the write block prints), or the update's answer names `subproject_is_a_scheduler_bucket` (coord's own 422 refusal, which holds whatever the command version) | `next_steps_note NOT written: subproject_is_a_scheduler_bucket`. Nothing was sent; the remainder goes to the plan's status block or a gate with a continuation (the bucket arm, above) |
 | `subproject.origin` absent, unreadable, or not one of the six origin words | `next_steps_note NOT written: origin_unknown` (the write block's re-read arm adds `(on the re-read)`; the bucket row's line may carry it too). Nothing was sent: an unread origin is never taken for "not scheduled" |
+| on the one retry the first `NOTE MOVED` line asked for, the update's answer named `note_moved` (coord's 409: the stored note moved since the `if_note_at` you sent), or the re-read already showed the note moved again, so the block printed `note_moved (on the one retry)`, plus `; nothing was sent` when the re-read caught it | `next_steps_note NOT written: note_moved`. The retry was refused or withheld and nothing was written; a third closer is writing the same subproject, so leave the note to it and put your remainder in the plan's status block or a gate |
+| the write was refused ``unknown argument `if_note_at` `` (MCP) or axum's ``unknown field `if_note_at` `` JSON rejection (HTTP PATCH), so the block printed `if_note_at: UNKNOWN` and sent once without it | the line the resend's outcome earns, from the rows here, followed by `(if_note_at UNKNOWN: this coord predates the precondition)`. Never a failure on its own |
+| the re-read printed `re-read refused: door exit 3` (coord answered the re-read with a JSON-RPC error) | `next_steps_note NOT written: <coord's code>` (the JSON-RPC error code printed above), as the any-other-refusal row below |
+| the block printed `if_note_at: not sent` (read 1 served no `next_steps_note_at`) | the line the write's outcome earns, from the rows here, followed by `(if_note_at not sent: read 1 served no next_steps_note_at)` |
 | the answer names `schema_migration_pending` | `next_steps_note NOT written: schema_migration_pending`. coord's subproject tables are not migrated on the serving database yet |
 | the answer names `caller_session_unproven` | `next_steps_note NOT written: caller_session_unproven`. The door carried no verified caller session, and no other agent door writes the note |
 | the answer names any other refusal: this session has no subproject yet (coord may still hold its membership pending), or is not a member of the one named | `next_steps_note NOT written: <coord's code>` |
-| `write door exit: 1` with no `METHOD_NOT_ALLOWED` in what the call printed, or `"Command failed with no output"` from the native tool | `next_steps_note NOT written: transport: door exit 1`, or `transport: no output` natively. A no-output write is presumed LOST |
+| `write door exit: 1` with no `METHOD_NOT_ALLOWED` in what the call printed, or `"Command failed with no output"` from the native tool | `next_steps_note NOT written: transport: door exit 1`, or `transport: no output` natively; a re-read the door did not carry prints its own line, `transport: re-read door exit non-zero (…)`. A no-output write is presumed LOST |
 | the write answered cleanly, but `READ-BACK DIFFERS`, no `READ-BACK` line, or a non-zero read exit | `next_steps_note NOT written: unverified: DIFFERS`, or `unverified: no READ-BACK line`, or `unverified: read exit <n>` |
 | anything no row above describes (a usage or local-fault exit, the no-python line) | `next_steps_note NOT written: <the exit or code>` |
 
@@ -950,9 +987,10 @@ the re-read the write depends on) with a non-`scheduled` origin word: natively,
 both checks passed; in the bash block, it printed `origin check: ok (read 1 and
 re-read)`. Without that, send nothing here and report `topics re-tag: NOT
 written: <the note's code>`, or `origin_unchecked` when the block printed no
-origin verdict at all. The topics update carries no `id` either, so the topics
-step's own first read is a third check: stop the same way if its `origin` is
-`scheduled` or not an origin word**. A bucket's topics belong to no single piece
+origin verdict at all. The topics update carries no `id` either, so call
+`coord_subproject_get` once more immediately before it, even when step 1 below
+reuses an earlier read for the topics themselves, and stop the same way if that
+read's `origin` is `scheduled` or not an origin word: a third origin check**. A bucket's topics belong to no single piece
 of work, exactly as its note does. Topics
 group subprojects (plan
 `2026-11-16-subproject-topics-agents-and-coord-group-subprojects-into-topics-without-the-operator`,
@@ -1187,8 +1225,11 @@ header shapes are live** — `Authorization: Bearer <nonce>` and the legacy
 either. A nonce written as `${QONTINUI_COORD_MCP_NONCE_<K>:-<nonce>}` is an env reference
 (plan `2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages`):
 expand it from your own environment before use - the variable when set and
-non-empty, else the default - with `mcp_expand_env_ref` from
-`<session-workdir>/.claude/skills/coord-revive/_scripts/lib/mcp-env-ref.sh`, and never send the literal text as a bearer. Only the
+non-empty, else the default - with `mcp_expand_env_ref_for_url <var> <door url> <value>` from
+`<session-workdir>/.claude/skills/coord-revive/_scripts/lib/mcp-env-ref.sh`, handed the SAME url you
+send to (it reads the environment only for `127.0.0.1:$QONTINUI_RUNNER_API_PORT`; every other door
+gets the file's own default - never the plain `mcp_expand_env_ref`, which reads it for any
+destination), and never send the literal text as a bearer. Only the
 allowlisted `QONTINUI_COORD_MCP_(NONCE|CREDENTIAL)[_<K>]` names are ever read from
 the environment - any other name reads as unset - so a sibling `.mcp.json` from a
 cloned repo cannot pull a `${GH_TOKEN}` into a header it sends elsewhere.
