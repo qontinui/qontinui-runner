@@ -84,10 +84,11 @@ fn role_arms(sources: &Sources) -> BTreeSet<String> {
     let start = code
         .find("fn role_slash_command")
         .expect("role_slash_command exists");
-    let body = &code[start..];
+    // `find` returns char boundaries, so these `get`s cannot miss.
+    let body = code.get(start..).expect("start is a char boundary");
     let end = body.find("\n}\n").expect("role_slash_command ends");
     let arm = Regex::new(r#"(?m)^\s*"([^"]+)"\s*=>"#).expect("regex");
-    arm.captures_iter(&body[..end])
+    arm.captures_iter(body.get(..end).expect("end is a char boundary"))
         .map(|c| c[1].to_string())
         .collect()
 }
