@@ -1004,7 +1004,12 @@ fn dirs_home_default() -> Option<PathBuf> {
 ///   for all of them.
 ///
 /// A single account's `autoUpdates: false` never protected the shared binary
-/// from the other accounts' own updaters either.
+/// from the other accounts' own updaters either. Deliberately, that holds even
+/// when EVERY account opts out on a box with no box-scope dir (runner started
+/// without `$CLAUDE_CONFIG_DIR`, no `~/.claude`): the opt-out for a box-wide
+/// binary is a box-scope switch — `DISABLE_AUTOUPDATER` in the runner's
+/// environment, the `claude_cli.runner_manages_cli_updates` setting, or a
+/// `$CLAUDE_CONFIG_DIR` / `~/.claude` config file.
 fn config_dirs() -> Vec<PathBuf> {
     config_dirs_from(std::env::var_os("CLAUDE_CONFIG_DIR"), dirs_home_default())
 }
@@ -3008,10 +3013,23 @@ mod tests {
     }
 
     /// End to end: an opted-out resolved account does not opt the box out,
-    /// while the same opt-out in the box-scope `~/.claude.json` still does.
+    /// while the same opt-out in a box-scope dir (`$CLAUDE_CONFIG_DIR`) still
+    /// does.
+    ///
+    /// Unix only: `config_opt_out` also reads `~/.claude`, and on Windows
+    /// `dirs::home_dir()` ignores the fixture's `USERPROFILE` and answers the
+    /// real profile, so the `None` below would read the operator's real config.
+    /// Every file this test WRITES is inside a fixture tempdir regardless.
+    #[cfg(unix)]
     #[tokio::test]
     async fn cli_update_config_opt_out_ignores_the_resolved_account() {
-        let _amb = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
+        let (_pin, amb) = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
+        let home_default = dirs_home_default().expect("the fixture sets HOME");
+        assert!(
+            home_default.starts_with(amb.dir()),
+            "~/.claude must resolve inside the fixture, got {}",
+            home_default.display()
+        );
         let _restore = crate::ai_provider::ResolvedConfigDirRestore::capture();
         let account = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3032,17 +3050,19 @@ mod tests {
             "an opt-out only the resolved account carries must not halt the shared binary"
         );
 
-        // Control: the box-scope home config opting out is still honoured, so
-        // the `None` above is not a reader that reads nothing.
-        let home_default = dirs_home_default().expect("the fixture sets HOME");
+        // Control: the same opt-out in a box-scope dir is still honoured, so
+        // the `None` above is not a reader that reads nothing. The dir is a
+        // fixture tempdir, and the fixture restores `CLAUDE_CONFIG_DIR` on drop.
+        let box_dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            home_default.with_extension("json"),
+            box_dir.path().join(".claude.json"),
             r#"{"autoUpdates": false}"#,
         )
         .unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", box_dir.path());
         assert!(
             ops.config_opt_out().await.is_some(),
-            "~/.claude.json opting out must still count"
+            "$CLAUDE_CONFIG_DIR/.claude.json opting out must still count"
         );
     }
 }
