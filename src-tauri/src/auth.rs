@@ -4995,7 +4995,7 @@ mod bearer_selection_tests {
     /// A tenant-STATING read on a multi-bound device — first measured on the
     /// operator box on 2026-09-17 for the (since deleted) tenant-policy poll,
     /// and still the situation of every `coord_get_for(.., Owned(t))` caller
-    /// (`commands/fleet_sessions.rs`, `session/transcript_autobind.rs`): the
+    /// (`commands/fleet_sessions.rs`, `mcp/continuation_verdict.rs`): the
     /// legacy `access_token` slot holds the DEFAULT binding's JWT while the
     /// request names a NON-default tenant.
     ///
