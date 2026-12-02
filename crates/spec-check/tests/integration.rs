@@ -22,7 +22,10 @@ fn smoke_evaluate_returns_full_match_on_matching_fixture() {
     assert_eq!(result.result_schema_version, 1);
     assert_eq!(result.spec_version, "1.0");
     assert_eq!(result.page_id, "smoke-page");
-    assert!(result.spec_content_hash.starts_with("sha256-"));
+    assert!(result
+        .spec_content_hash
+        .as_deref()
+        .is_some_and(|h| h.starts_with("sha256-")));
 
     // One state, three assertions, all passing.
     assert_eq!(result.state_results.len(), 1);

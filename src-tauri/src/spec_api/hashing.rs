@@ -2,13 +2,13 @@
 //!
 //! Two public entry points:
 //! - `canonical_hash<T: Serialize>(&T) -> Result<String, HashError>` — generic
-//!   canonical-hash. Serializes via `serde_jcs` (sorted keys, canonical number
-//!   form, RFC 8785 string escapes), hashes with SHA-256, returns
+//!   canonical-hash. Serializes via `qontinui_types::canonical_hash` (sorted keys, canonical number
+//!   form, RFC 8785 string escapes; refuses NaN/infinity and integers beyond 2^53-1), hashes with SHA-256, returns
 //!   `"sha256-<hex>"`. Used by callers that already hold a fully-pruned
 //!   value (e.g. the spec-version dedupe hash in
 //!   `spec_experimentation::versioning`). The script-emitter cache key
 //!   (`step_output::script_emitter`) does NOT go through here: it calls
-//!   `serde_jcs` directly.
+//!   `qontinui_types::canonical_hash::canonical_json` directly.
 //! - `hash_ir_page_spec(&IrPageSpec) -> Result<String, HashError>` — strips
 //!   cosmetic provenance fields (`file`, `line`, `column`) at every level
 //!   before canonicalizing. Per §5.10 those are authoring artifacts that
@@ -57,7 +57,7 @@ fn clear_cosmetic_provenance(prov: &mut Option<qontinui_types::ir::IrProvenance>
 #[derive(Debug, Error)]
 pub enum HashError {
     /// Carries the source error's full rendered message, which already
-    /// names the failure (`"canonicalize failed: ..."`), so it is displayed
+    /// names the failure (`"serialize failed: ..."`), so it is displayed
     /// verbatim rather than prefixed a second time.
     #[error("{0}")]
     Canonicalize(String),
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn ir_hash_independent_of_state_field_order() {
-        // Serializing through serde_jcs always emits sorted object keys, so
+        // Serializing through the canonicalizer always emits sorted object keys, so
         // two IRs with the same content always hash the same — this test
         // demonstrates that explicitly by hashing the same spec twice.
         let a = empty_spec();
@@ -264,11 +264,11 @@ mod tests {
     fn canonical_hash_error_maps_to_canonicalize_with_its_message_once() {
         // Pins the non-exhaustive mapping: whatever the source variant, the
         // runner error is `Canonicalize` carrying the source's rendered
-        // message, displayed once (not "canonicalize failed: canonicalize
+        // message, displayed once (not "serialize failed: serialize
         // failed: ...").
-        let mapped: HashError = CanonicalHashError::Canonicalize("boom".to_string()).into();
+        let mapped: HashError = CanonicalHashError::Serialize("boom".to_string()).into();
         let HashError::Canonicalize(msg) = &mapped;
-        assert_eq!(msg, "canonicalize failed: boom");
-        assert_eq!(mapped.to_string(), "canonicalize failed: boom");
+        assert_eq!(msg, "serialize failed: boom");
+        assert_eq!(mapped.to_string(), "serialize failed: boom");
     }
 }

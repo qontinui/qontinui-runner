@@ -99,8 +99,41 @@ fn count_spec_stats(spec_json: &str) -> (i64, i64) {
     (assertions, groups)
 }
 
+/// Digest recorded for a spec the canonicalizer refuses (an integer beyond
+/// 2^53 - 1, or NaN/infinity): SHA-256 of the raw `spec_json` bytes, under a
+/// distinct prefix so it is never mistaken for an RFC 8785 digest.
+fn raw_bytes_digest(spec_json: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "sha256raw-{}",
+        hex::encode(Sha256::digest(spec_json.as_bytes()))
+    )
+}
+
+/// Does `latest` already hold the spec `spec_json` (parsed as `parsed`)?
+///
+/// The comparison recomputes the canonical hash from `latest.spec_json`
+/// rather than trusting `latest.content_hash`: that column holds whatever
+/// algorithm wrote the row, so a digest stored by an older canonicalizer
+/// would make an unchanged spec look changed and mint a spurious version.
+/// When either side has no canonical hash (RFC 8785 cannot carry the number
+/// exactly, so a hash could merge two distinct specs) it falls back to
+/// byte-equality of the `spec_json` text.
+fn latest_holds_spec(latest: &SpecVersion, parsed: &serde_json::Value, spec_json: &str) -> bool {
+    let latest_parsed: serde_json::Value =
+        serde_json::from_str(&latest.spec_json).unwrap_or(serde_json::Value::Null);
+    if let (Ok(new_hash), Ok(latest_hash)) = (
+        crate::spec_api::hashing::canonical_hash(parsed),
+        crate::spec_api::hashing::canonical_hash(&latest_parsed),
+    ) {
+        return new_hash == latest_hash;
+    }
+    latest.spec_json == spec_json
+}
+
 /// Snapshot a spec's current state into the version history.
-/// Skips if content_hash matches the latest version (no changes).
+/// Skips if the latest version already holds the same spec (see
+/// [`latest_holds_spec`]). Never fails because a spec cannot be hashed.
 #[expect(
     clippy::string_slice,
     reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
@@ -114,14 +147,22 @@ pub async fn snapshot_spec_version(
 ) -> Result<SpecVersion, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(spec_json).unwrap_or(serde_json::Value::Null);
-    let content_hash = crate::spec_api::hashing::canonical_hash(&parsed)
-        .map_err(|e| format!("hash failed: {e}"))?;
+    let content_hash = match crate::spec_api::hashing::canonical_hash(&parsed) {
+        Ok(hash) => hash,
+        Err(e) => {
+            tracing::warn!(
+                spec_id = %spec_id,
+                error = %e,
+                "spec has no canonical hash; recording a raw-bytes digest and deduping by byte equality"
+            );
+            raw_bytes_digest(spec_json)
+        }
+    };
     let (assertion_count, group_count) = count_spec_stats(spec_json);
 
-    // Check if latest version has same hash
     let latest = get_latest_version(pg, spec_id).await?;
     if let Some(ref latest) = latest {
-        if latest.content_hash == content_hash {
+        if latest_holds_spec(latest, &parsed, spec_json) {
             return Ok(latest.clone());
         }
     }
@@ -498,5 +539,89 @@ mod key_order_tests {
         )
         .unwrap();
         assert!(diff_assertion(&old, &new, "a1").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod latest_comparison_tests {
+    use super::*;
+
+    fn version_with(content_hash: &str, spec_json: &str) -> SpecVersion {
+        SpecVersion {
+            id: "sv-test".to_string(),
+            spec_id: "spec".to_string(),
+            version_number: 1,
+            content_hash: content_hash.to_string(),
+            spec_json: spec_json.to_string(),
+            change_summary: None,
+            change_type: "manual".to_string(),
+            parent_version_id: None,
+            assertion_count: 0,
+            group_count: 0,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    // Two keys whose UTF-8 and UTF-16 orders disagree: U+FF5E (UTF-8 EF BD 9E,
+    // UTF-16 FF5E) and U+1F600 (UTF-8 F0 9F 98 80, UTF-16 D83D DE00). The
+    // retired UTF-8-sorting canonicalizer sorted by UTF-8 bytes; RFC 8785 sorts by UTF-16.
+    const DIVERGING: &str = "{\"\u{ff5e}\":1,\"\u{1f600}\":2}";
+    // sha256 of the retired UTF-8-sorting canonicalizer text {"U+FF5E":1,"U+1F600":2}.
+    const OLD_UTF8_SORTED_DIGEST: &str =
+        "sha256-5b193f2083e51ba1638f64eec3345f3112c630633cdd63740c16c9565d2069d9";
+    // sha256 of the RFC 8785 text {"U+1F600":2,"U+FF5E":1}.
+    const RFC8785_DIGEST: &str =
+        "sha256-c44a324298283d910e4120a2ff3c2d7746b4a5c9f2d9625c67f6abb58748cf31";
+
+    #[test]
+    fn unchanged_spec_with_old_utf8_sorted_stored_hash_is_not_a_new_version() {
+        let parsed: serde_json::Value = serde_json::from_str(DIVERGING).unwrap();
+        // The new digest really is the RFC 8785 one and differs from the
+        // stored one: a stored-hash comparison would call this spec changed.
+        let new_hash = crate::spec_api::hashing::canonical_hash(&parsed).unwrap();
+        assert_eq!(new_hash, RFC8785_DIGEST);
+        assert_ne!(new_hash, OLD_UTF8_SORTED_DIGEST);
+
+        let latest = version_with(OLD_UTF8_SORTED_DIGEST, DIVERGING);
+        assert!(latest_holds_spec(&latest, &parsed, DIVERGING));
+    }
+
+    #[test]
+    fn changed_spec_is_a_new_version() {
+        let parsed: serde_json::Value = serde_json::from_str(r#"{"a":2}"#).unwrap();
+        let latest = version_with(OLD_UTF8_SORTED_DIGEST, r#"{"a":1}"#);
+        assert!(!latest_holds_spec(&latest, &parsed, r#"{"a":2}"#));
+    }
+
+    #[test]
+    fn key_order_only_change_is_not_a_new_version() {
+        let parsed: serde_json::Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
+        let latest = version_with("sha256-whatever", r#"{"a":2,"b":1}"#);
+        assert!(latest_holds_spec(&latest, &parsed, r#"{"b":1,"a":2}"#));
+    }
+
+    #[test]
+    fn unsafe_integer_spec_resnapshotted_unchanged_adds_no_version() {
+        let spec = r#"{"limit":9007199254740993}"#; // 2^53 + 1
+        let parsed: serde_json::Value = serde_json::from_str(spec).unwrap();
+        assert!(crate::spec_api::hashing::canonical_hash(&parsed).is_err());
+        let latest = version_with(&raw_bytes_digest(spec), spec);
+        assert!(latest_holds_spec(&latest, &parsed, spec));
+    }
+
+    #[test]
+    fn unsafe_integer_specs_differing_only_past_double_precision_are_distinct() {
+        // 2^53+1 and 2^53+2 round to the same double, so a hash over the
+        // rounded value would merge them; byte equality keeps both.
+        let a = r#"{"limit":9007199254740993}"#;
+        let b = r#"{"limit":9007199254740994}"#;
+        let parsed_b: serde_json::Value = serde_json::from_str(b).unwrap();
+        let latest = version_with(&raw_bytes_digest(a), a);
+        assert!(!latest_holds_spec(&latest, &parsed_b, b));
+    }
+
+    #[test]
+    fn raw_bytes_digest_has_a_distinct_prefix() {
+        assert!(raw_bytes_digest("{}").starts_with("sha256raw-"));
     }
 }

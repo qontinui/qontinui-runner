@@ -670,7 +670,7 @@ fn build_cache_key(goal: &str, schema_hint: &serde_json::Value, output_preview: 
     let mut hasher = Sha256::new();
     hasher.update(goal.as_bytes());
     hasher.update(b"|");
-    let canonical = serde_jcs::to_string(schema_hint).unwrap_or_default();
+    let canonical = qontinui_types::canonical_hash::canonical_json(schema_hint);
     hasher.update(canonical.as_bytes());
     hasher.update(b"|");
     let preview_slice = if output_preview.len() > CACHE_KEY_PREVIEW_BYTES {
@@ -1233,6 +1233,18 @@ fn spawn_activity_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two keys whose UTF-8 and UTF-16 orders disagree (U+FF5E vs U+1F600).
+    // RFC 8785 sorts by UTF-16, so the canonical text puts U+1F600 first; a
+    // UTF-8-sorting canonicalizer would key this hint to db2f7b53... instead.
+    #[test]
+    fn cache_key_for_utf16_diverging_schema_hint_is_rfc8785_literal() {
+        let hint = serde_json::json!({"\u{ff5e}": 1, "\u{1f600}": 2});
+        assert_eq!(
+            build_cache_key("g", &hint, "p"),
+            "61dda68fc95a76230edfe03f25d297fb0cbe0d35b243b86d454d6b0d45ecdf91"
+        );
+    }
 
     fn unique_task_run_id(tag: &str) -> String {
         format!(
