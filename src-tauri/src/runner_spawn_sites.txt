@@ -53,7 +53,7 @@ commands/session.rs | session_start | operator | -
 commands/terminal.rs | create_terminal_session_backend | helper | create_terminal_session_backend(
 commands/terminal.rs | create_tracked_terminal_session_backend | helper | create_tracked_terminal_session_backend(
 commands/terminal.rs | terminal_create | operator | -
-commands/terminal.rs | terminal_migrate_session_account | operator | -
+commands/terminal.rs | run_session_migration | exempt | moves a live session onto another account — the work is already running (both the webview's `terminal_migrate_session_account` and the invoke proxy's arm enter here, each passing its own SpawnOrigin)
 config_report_cmd.rs | seam_reports | exempt | builds the fix-agent command ONLY to report its environment (the seam table); never spawns it
 fixer/trigger.rs | launch_fixer | autonomous | launch_fixer
 follow_up/trigger.rs | launch_follow_up | autonomous | launch_follow_up
@@ -102,6 +102,9 @@ terminal/account_migration.rs | migrate_session_off_runtime | helper | migrate_s
 terminal/account_migration.rs | confirm_migration | helper | confirm_migration(
 terminal/account_migration.rs | spawn_resumed_pane | helper | spawn_resumed_pane(
 terminal/account_migration.rs | spawn_next | helper | .spawn_next(
+# The migration's spawn_next holds for a launchable `claude` and then spawns through spawn_with
+# — plan 2026-11-10-migration-holds-for-missing-claude-cli Phase 4.
+terminal/account_migration.rs | spawn_with | helper | .spawn_with(
 # confirm_respawn drives each caller's own `spawn_next` (the first spawn and every retry after a
 # resumed CLI died) — plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn Phase 4.
 terminal/respawn_liveness.rs | confirm_respawn | helper | confirm_respawn(
