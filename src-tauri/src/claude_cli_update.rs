@@ -49,13 +49,14 @@
 //!   ([`OPT_OUT_ENV_VARS`]) when the runner started, or a Claude config file
 //!   opts out the way the CLI's own update check reads it (`autoUpdates: false`
 //!   in `.claude.json`, or an opt-out variable in a `settings.json` `env` block;
-//!   [`config_opt_out_in`]), the updater installs nothing. Only the two
-//!   box-scope dirs count — the runner's `$CLAUDE_CONFIG_DIR` and `~/.claude`
-//!   (with `~/.claude.json` beside it) — never a per-account dir, since the
-//!   binary is shared by every account ([`config_dirs`]).
+//!   [`config_opt_out_in`]), the updater installs nothing.
 //!   That environment is read BEFORE the runner exports its own
 //!   `DISABLE_AUTOUPDATER=1` ([`capture_user_opt_out`]), so the runner's own
-//!   export is never mistaken for the user's opt-out.
+//!   export is never mistaken for the user's opt-out. The config files read
+//!   are only those of the two box-scope dirs, fixed for the process's life —
+//!   the runner's `$CLAUDE_CONFIG_DIR` and `~/.claude` (with `~/.claude.json`
+//!   beside it) — never the account the runner resolves or rotates to, since
+//!   the binary is shared by every account ([`config_dirs`]).
 //! - A setting that cannot be read resolves to the last value that WAS read, and
 //!   to "unknown" (no install) before any read has succeeded. It never falls
 //!   back to the permissive default.
@@ -953,8 +954,9 @@ fn dirs_home_default() -> Option<PathBuf> {
 /// shared npm-global binary: `$CLAUDE_CONFIG_DIR` of the runner process, then
 /// `~/.claude`, deduplicated in that order ([`config_dirs_from`]).
 ///
-/// No per-account dir is read, resolved or not, because the binary is
-/// box-wide:
+/// Both are fixed for the life of the process. The account the runner
+/// resolves or rotates to is never read, nor is any other per-account dir,
+/// because the binary is box-wide:
 /// - the runner's resolved account (`ai_provider::get_resolved_config_dir`) is
 ///   rewritten after every usage check and on rate-limit rotation, so reading it
 ///   made the verdict depend on which account happened to be resolved at tick
@@ -2949,12 +2951,8 @@ mod tests {
     fn cli_update_config_dirs_never_read_the_resolved_account() {
         let _amb = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
         let _restore = crate::ai_provider::ResolvedConfigDirRestore::capture();
+        // Path lists only; the opt-out READ is exercised end to end below.
         let account = tempfile::tempdir().unwrap();
-        std::fs::write(
-            account.path().join(".claude.json"),
-            r#"{"autoUpdates": false}"#,
-        )
-        .unwrap();
         crate::ai_provider::set_resolved_config_dir(Some(
             account.path().to_string_lossy().into_owned(),
         ));
