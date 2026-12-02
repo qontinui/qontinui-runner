@@ -52,6 +52,7 @@
 //! No message-pump chain has been measured, so none is admitted; the class keeps
 //! the clause's name so the pump joins it when one is.
 
+use crate::mutation::{mutated, Mutation};
 use crate::stray::{stray_verdict, StrayContext, StrayEvidence, StrayProc, StrayVerdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -756,6 +757,10 @@ fn classify_child_inner(
         .map(|i| image_name(platform, i))
         .filter(|i| !i.is_empty());
     if let Some(image) = &child_image {
+        // The T13 partner reads a bash child as infrastructure (admitted).
+        if image == "bash" && mutated(Mutation::CountBashAsInfra) {
+            return ChildVerdict::new(child, ShimOrPump, "mutated: bash read as infrastructure");
+        }
         if WORK_IMAGES.contains(&image.as_str())
             && !(platform == Platform::Windows && image == "cmd")
         {
@@ -829,6 +834,12 @@ fn classify_child_inner(
         Platform::Other => Err("no chain has been measured on this platform"),
     };
     match matched {
+        // The T12/T13 partner counts the session's own shim as work.
+        Ok(chain) if mutated(Mutation::CountShimAsWork) => ChildVerdict::new(
+            child,
+            Work,
+            format!("mutated: the {chain} shim counted as work"),
+        ),
         Ok(chain) => ChildVerdict {
             pid: child,
             class: ShimOrPump,
