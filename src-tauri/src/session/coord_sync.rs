@@ -10346,9 +10346,19 @@ mod tests {
     /// Phase 2). `.setup()` cannot be driven from a unit test (it needs a live
     /// Tauri app), so this reads source text and fails on either of two
     /// edits: any change to the pinned set of `start_*` calls in that block,
-    /// or a second builder of a tenant-policy URL anywhere in `src` besides
-    /// `transcript_autobind.rs`. Comment lines are skipped in both scans, so
-    /// prose that names a loop or spells the URL cannot trip (or satisfy) it.
+    /// or any builder of a tenant-policy URL anywhere in `src`. The last one,
+    /// the transcript-sync licence read in `transcript_autobind.rs`, was
+    /// removed on main by plan
+    /// `2026-11-26-the-transcript-adoption-licence-reads-a-tenant-policy-field-coord-retired-so-no-transcript-binds`,
+    /// so the runner reads `/tenant-policy` nowhere and a revived poll is a
+    /// new builder (plan
+    /// `2026-12-02-boot-path-tenant-policy-census-is-stale-against-main`).
+    /// Comment lines are skipped in both scans, so prose that names a loop or
+    /// spells the URL cannot trip (or satisfy) it. Known blind spots of the
+    /// line scan: the needle inside a `/* */` block still counts (a false
+    /// red), and a URL split across `concat!`/`format!` pieces does not (a
+    /// false green). Do not re-add an allow-list entry here: a new reader of
+    /// `/tenant-policy` is exactly what this guard exists to catch.
     #[test]
     fn the_boot_path_registers_no_tenant_policy_flag_poll() {
         let main_src = include_str!("../main.rs");
@@ -10409,8 +10419,8 @@ mod tests {
         builders.sort();
         assert_eq!(
             builders,
-            ["session/transcript_autobind.rs"],
-            "only the cached transcript-sync read may build a tenant-policy URL"
+            Vec::<String>::new(),
+            "no runner source may build a tenant-policy URL"
         );
     }
 
