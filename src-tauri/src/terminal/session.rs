@@ -1493,10 +1493,17 @@ static COORD_BIND_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct TerminalSession {
     /// Unique identifier for this terminal.
     id: TerminalId,
-    /// Display title. Mutated post-spawn by [`Self::set_title`] (Phase 2 of
-    /// the bi-directional title sync — frontend OSC 0 observers in xterm.js
-    /// call back via `terminal_set_title` Tauri command).
-    title: Arc<Mutex<String>>,
+    /// Display title: the spawn-time name, immutable after spawn. The OSC-0/2
+    /// title the child emits does NOT land here — it is
+    /// [`Self::activity_title`] (plan
+    /// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
+    title: String,
+    /// The child's current-activity title: the latest OSC-0/2 string the
+    /// frontend's xterm.js `onTitleChange` relayed through
+    /// `terminal_set_title` (e.g. Claude Code's "Fix Phase 5b round 11").
+    /// `None` until the child emits one. Runtime-only: never persisted into
+    /// the lifecycle record, whose `title` names the conversation (D3).
+    activity_title: Arc<Mutex<Option<String>>>,
     /// Working directory the shell was started in.
     working_dir: String,
     /// Which terminal page this session belongs to. Mutated post-spawn by
@@ -2660,7 +2667,8 @@ impl TerminalSession {
 
         Ok(Self {
             id,
-            title: Arc::new(Mutex::new(title)),
+            title,
+            activity_title: Arc::new(Mutex::new(None)),
             working_dir: cwd,
             page_id: Arc::new(Mutex::new(page_id)),
             writer,
@@ -4093,11 +4101,7 @@ impl TerminalSession {
         };
         for line in completed {
             if let Some(parsed) = super::claude_resume_sniff::parse_typed_claude_resume(&line) {
-                let title = self
-                    .title
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_else(|e| e.into_inner().clone());
+                let title = self.title.clone();
                 super::claude_resume_sniff::spawn_register_typed_resume(
                     app_handle.clone(),
                     self.id.clone(),
@@ -4637,17 +4641,9 @@ impl TerminalSession {
 
     /// Get terminal info for the frontend.
     pub fn info(&self) -> TerminalInfo {
-        // Phase 2: title is now `Arc<Mutex<String>>`. Clone under the lock
-        // so the returned snapshot doesn't observe a torn write from a
-        // concurrent `set_title`.
-        let title = self
-            .title
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone());
         TerminalInfo {
             id: self.id.clone(),
-            title,
+            title: self.title.clone(),
             pid: self.child_pid,
             cols: self.cols.load(Ordering::Relaxed),
             rows: self.rows.load(Ordering::Relaxed),
@@ -4660,28 +4656,12 @@ impl TerminalSession {
         }
     }
 
-    /// Update the session's display title. Phase 2 of bi-directional
-    /// title sync: the frontend's xterm.js `onTitleChange` handler relays
-    /// observed OSC 0/2 titles back to the runner via the
-    /// `terminal_set_title` Tauri command, which routes through
-    /// `TerminalManager::set_title` to here. Subsequent `info()` calls
-    /// (and `GET /terminals`) see the new value; other observers get the
-    /// `terminal-title-changed` event emitted by the manager.
-    pub fn set_title(&self, title: String) {
-        match self.title.lock() {
-            Ok(mut g) => *g = title,
-            // Poisoned: recover and overwrite. Title is a pure-text field
-            // with no invariants to preserve, so this is safe.
-            Err(e) => *e.into_inner() = title,
-        }
-    }
-
     /// Move this session onto a different terminal page. The
     /// `POST /terminals/{id}/move` surface routes through
     /// `TerminalManager::set_page` to here; subsequent `info()` calls (and
     /// `GET /terminals` / `GET /terminal-pages`) see the new value, and the
     /// manager emits a `terminal-page-changed` event so the grid re-mounts
-    /// the tab under its new page. Mirrors [`Self::set_title`] exactly.
+    /// the tab under its new page.
     pub fn set_page(&self, page_id: String) {
         match self.page_id.lock() {
             Ok(mut g) => *g = page_id,
@@ -4980,13 +4960,31 @@ impl TerminalSession {
         &self.working_dir
     }
 
-    /// Read the session's current display title (see [`Self::set_title`]).
-    /// Poison-tolerant: title is pure text with no invariants to preserve.
-    pub fn title(&self) -> String {
-        self.title
+    /// Record the child's current-activity title (the OSC-0/2 string). Phase 2
+    /// of the bi-directional title sync relays it from xterm.js
+    /// `onTitleChange` via `terminal_set_title` and
+    /// `TerminalManager::set_title`. A blank title clears it.
+    pub fn set_activity_title(&self, title: Option<String>) {
+        let title = title.filter(|t| !t.trim().is_empty());
+        match self.activity_title.lock() {
+            Ok(mut g) => *g = title,
+            // Poisoned: recover and overwrite — pure text, no invariants.
+            Err(e) => *e.into_inner() = title,
+        }
+    }
+
+    /// The child's current-activity title, `None` until one was relayed.
+    /// Poison-tolerant, like [`Self::page_id`].
+    pub fn activity_title(&self) -> Option<String> {
+        self.activity_title
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    /// The session's display title: the spawn-time name (see the field doc).
+    pub fn title(&self) -> String {
+        self.title.clone()
     }
 
     /// R1 — install the on-exit hook the waiter thread fires the instant
@@ -6276,7 +6274,8 @@ pub(crate) mod tests {
         let (output_tx, _) = broadcast::channel::<String>(1);
         TerminalSession {
             id: "test".to_string(),
-            title: Arc::new(Mutex::new("test".to_string())),
+            title: "test".to_string(),
+            activity_title: Arc::new(Mutex::new(None)),
             working_dir: ".".to_string(),
             page_id: Arc::new(Mutex::new("default".to_string())),
             writer: Arc::new(Mutex::new(writer)),
@@ -9792,18 +9791,26 @@ pub(crate) mod tests {
         assert!(slots.last_write.is_none() && slots.last_submit.is_none());
     }
 
+    /// D3: the activity title is held apart from the display title, so OSC
+    /// churn never rewrites the name `info()` (and `GET /terminals` `title`)
+    /// reports.
     #[test]
-    fn set_title_updates_info() {
-        // Phase 2: bi-directional title sync. set_title must be visible
-        // via info() so subsequent /terminals reads see the new value.
+    fn set_activity_title_leaves_the_display_title_alone() {
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let session = make_test_session(buf);
-        assert_eq!(session.info().title, "test");
-        session.set_title("✳ Claude Code".to_string());
-        assert_eq!(session.info().title, "✳ Claude Code");
-        // Idempotent overwrite.
-        session.set_title("Worker 1".to_string());
-        assert_eq!(session.info().title, "Worker 1");
+        assert_eq!(session.activity_title(), None);
+        session.set_activity_title(Some("Fix Phase 5b round 11".to_string()));
+        assert_eq!(
+            session.activity_title().as_deref(),
+            Some("Fix Phase 5b round 11")
+        );
+        assert_eq!(
+            session.info().title,
+            "test",
+            "the display title is untouched"
+        );
+        session.set_activity_title(Some("   ".to_string()));
+        assert_eq!(session.activity_title(), None, "a blank title clears it");
     }
 
     // --- typed-input observer: line assembly + the write() funnel ----------

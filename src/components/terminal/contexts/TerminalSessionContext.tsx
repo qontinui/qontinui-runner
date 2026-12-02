@@ -82,9 +82,8 @@ import { type TerminalInstanceHandle } from "../TerminalInstance";
 import { TerminalBridgeProxies } from "../TerminalBridgeProxies";
 import { type ZoneSessionInfo } from "../zoneProfileStorage";
 import { fetchLiveClaudeSessionIds } from "../liveClaudeSessions";
-import { decideColdResume } from "../useTerminalInitialization";
 import { buildSessionOpenArgs } from "../sessionRecordArgs";
-import { resumeProfileSession } from "../resumeInNewTab";
+import { resumeProfileBatch, resumeProfileSession } from "../resumeInNewTab";
 import { createLogger } from "@/lib/logger";
 
 import { useSessionStateTracking } from "../useSessionStateTracking";
@@ -95,14 +94,14 @@ import { useFileConflicts } from "../useFileConflicts";
 import { useFileLockTracking } from "../useFileLockTracking";
 import { useSessionPersistence } from "../useSessionPersistence";
 
-import { useShellIntegration } from "../useShellIntegration";
+import { useShellIntegration, withdrawNoticeUpdate } from "../useShellIntegration";
 import { useWorkflowGeneration } from "../useWorkflowGeneration";
 import { useAnalysis } from "../useAnalysis";
 import { useFindingsActions } from "../useFindingsActions";
 import { useTranscriptSessions } from "../useTranscriptSessions";
 import { useSessionManager } from "../useSessionManager";
 import { deriveSyntheticTabs } from "../syntheticTabs";
-import { planTabReveal } from "../tabReveal";
+import { revealTabInLayout } from "../tabReveal";
 import { rightPanelModeAfterRowSelect } from "../sessionManagerLiveRows";
 import { useZoneLabelsAndTags } from "../useZoneLabelsAndTags";
 import { TerminalOutputCoalescer, base64ToBytes, chunkEndOffset } from "../terminalOutputTap";
@@ -228,6 +227,8 @@ interface PageSessionScopeProps {
   register: (pageId: string, value: TerminalSessionContextValue | null) => void;
   onNavigateToBuilder?: () => void;
   onNavigateToActive?: () => void;
+  /** Whether this page is the one being viewed (resume dialogs cancel while not). */
+  isActive: boolean;
 }
 
 /**
@@ -262,6 +263,7 @@ const PageSessionScope = memo(function PageSessionScope({
   register,
   onNavigateToBuilder,
   onNavigateToActive,
+  isActive,
 }: PageSessionScopeProps) {
   // Phase 1 (pop-out windows): render only the tabs THIS window owns. With a
   // single ("main") window and no assignments every tab is owned by "main", so
@@ -434,84 +436,91 @@ const PageSessionScope = memo(function PageSessionScope({
     pendingProfileSessionsRef.current = remaining.length > 0 ? remaining : null;
     if (toResume.length === 0) return;
 
-    void (async () => {
-      // P1 restore idempotence: a zone profile can name sessions that are
-      // ALREADY alive elsewhere (another page, another window, a process
-      // outside the runner) — typing `--resume <id>` for one forks it: two
-      // live processes on one transcript. Gate every typed resume on the same
-      // liveness oracle the cold-restore drain uses (fetchLiveClaudeSessionIds
-      // + decideColdResume). One fetch covers the batch — unlike the drain's
-      // ~500 ms-spaced typing, this loop types back-to-back within
-      // milliseconds, so the read IS "immediately before typing" for all of
-      // them. `null` (registry unreadable) fails CLOSED: skip the whole
-      // batch. Skipped sessions are dropped, not re-parked — the profile's
-      // layout/tabs are untouched, and the operator can still resume any of
-      // them by hand (single-id operator-clicked resume paths stay ungated
-      // by design: the click is the intent).
-      const liveIds = await fetchLiveClaudeSessionIds();
-      for (const { s, tabId } of toResume) {
-        const decision = decideColdResume(liveIds, s.claudeSessionId);
-        if (decision !== "respawn") {
+    // P1 restore idempotence: a zone profile can name sessions that are
+    // ALREADY alive elsewhere (another page, another window, a process outside
+    // the runner) — typing `--resume <id>` for one forks it: two live
+    // processes on one transcript. Every typed resume is gated on the same
+    // liveness oracle the cold-restore drain uses (fetchLiveClaudeSessionIds +
+    // decideColdResume, one read for the batch) AND held under the id's
+    // in-flight claim, so a click in the seconds before the restored claude
+    // registers reads the id as in flight rather than free
+    // (`resumeProfileBatch`). `null` (registry unreadable) fails CLOSED: skip
+    // the whole batch. Skipped sessions are dropped, not re-parked — the
+    // profile's layout/tabs are untouched, and the operator can still resume
+    // any of them by hand. A hand resume is gated too, by the CLICK gate
+    // (`resumeGate.ts` `runClickResume`, entered through
+    // `useShellIntegration`'s `handleResumeSession` / `resumeClick`): a live id
+    // opens the resume-live dialog (go to the pane, fork, or resume anyway) and
+    // an unreadable registry opens its UNKNOWN form, so a click is no longer
+    // taken as intent to fork a conversation the operator could not find.
+    void resumeProfileBatch(
+      toResume.map(({ s, tabId }) => ({ s, tabId, claudeSessionId: s.claudeSessionId })),
+      {
+        readLiveIds: fetchLiveClaudeSessionIds,
+        onSkip: ({ s }, why) =>
           console.warn(
             `[TerminalSession] profile resume SKIPPED for session ${s.claudeSessionId}: ` +
-              (decision === "skip-alive"
-                ? "a live Claude process already hosts this id (typing --resume would fork it)"
-                : "live-session registry unreadable — failing closed toward not-respawning"),
-          );
-          continue;
-        }
-        // The open record for the VERIFIED branch.
-        //
-        // Built by `buildSessionOpenArgs` rather than by hand, so this writer
-        // cannot drift from the command's signature the way it once did:
-        // `origin`, NOT the retired `bindOrigin` (a hand-built literal let the
-        // dead key survive migration, and the row landed `origin: None`, which
-        // reads as "reconciled" and keeps it off the auto-resume track). A
-        // profile resume types the exact id in `--resume`, so it is the most
-        // authoritative bind there is.
-        //
-        // The builder resolves `workingDir`/`title` off the live tab list and
-        // the zone by reverse lookup over `zoneLayout.assignments` — which
-        // yields `s.zoneIndex` here by construction, since `tabId` came from
-        // `zoneLayout.assignments[s.zoneIndex]` a few lines up.
-        const recordOpen = buildSessionOpenArgs({
-          assignments: zoneLayout.assignments,
-          tabs,
-          tabId,
-          claudeSessionId: s.claudeSessionId,
-          configDir: s.claudeConfigDir,
-          pageId,
-          origin: "authoritative",
-        });
-        // THE resume choke point, shared with the boot restore and every
-        // one-click resume: the account rule (`resolveAccountDir` — the
-        // default home is never typed, an unsafe dir is refused), the typed
-        // command (`runVerifiedResume`), a verified handshake, and the open
-        // record written only once it verified. Fire-and-forget per tab, like
-        // the boot drain: a failed verification parks the tab in its Retry.
-        void resumeProfileSession(
-          {
-            terminalRefs: terminalRefs.current,
-            updateTab,
-            notify: (message) => notificationSetterRef.current({ message, type: "error" }),
-          },
-          {
+              (why === "in-flight"
+                ? "a resume of this id is already in flight in this window"
+                : why === "skip-alive"
+                  ? "a live Claude process already hosts this id (typing --resume would fork it)"
+                  : "live-session registry unreadable — failing closed toward not-respawning"),
+          ),
+        resumeOne: ({ s, tabId }) => {
+          // The open record for the VERIFIED branch.
+          //
+          // Built by `buildSessionOpenArgs` rather than by hand, so this writer
+          // cannot drift from the command's signature the way it once did:
+          // `origin`, NOT the retired `bindOrigin` (a hand-built literal let
+          // the dead key survive migration, and the row landed `origin: None`,
+          // which reads as "reconciled" and keeps it off the auto-resume
+          // track). A profile resume types the exact id in `--resume`, so it
+          // is the most authoritative bind there is.
+          //
+          // The builder resolves `workingDir`/`title` off the live tab list and
+          // the zone by reverse lookup over `zoneLayout.assignments` — which
+          // yields `s.zoneIndex` here by construction, since `tabId` came from
+          // `zoneLayout.assignments[s.zoneIndex]` a few lines up.
+          const recordOpen = buildSessionOpenArgs({
+            assignments: zoneLayout.assignments,
+            tabs,
             tabId,
             claudeSessionId: s.claudeSessionId,
             configDir: s.claudeConfigDir,
-            recordOpen,
-          },
-        )
-          .then((attempt) =>
-            recordOpenLogger.debug(
-              `profile resume ${s.claudeSessionId} → ${tabId}: ${
-                attempt.kind === "verified" ? "verified" : attempt.failure
-              }`,
-            ),
+            pageId,
+            origin: "authoritative",
+          });
+          // THE resume choke point, shared with the boot restore and every
+          // one-click resume: the account rule (`resolveAccountDir` — the
+          // default home is never typed, an unsafe dir is refused), the typed
+          // command (`runVerifiedResume`), a verified handshake, and the open
+          // record written only once it verified. Not awaited by the batch,
+          // like the boot drain: a failed verification parks the tab in its
+          // Retry, and the claim is held until this settles.
+          return resumeProfileSession(
+            {
+              terminalRefs: terminalRefs.current,
+              updateTab,
+              notify: (message) => notificationSetterRef.current({ message, type: "error" }),
+            },
+            {
+              tabId,
+              claudeSessionId: s.claudeSessionId,
+              configDir: s.claudeConfigDir,
+              recordOpen,
+            },
           )
-          .catch((err) => console.warn(`[TerminalSession] profile resume threw:`, err));
-      }
-    })();
+            .then((attempt) =>
+              recordOpenLogger.debug(
+                `profile resume ${s.claudeSessionId} → ${tabId}: ${
+                  attempt.kind === "verified" ? "verified" : attempt.failure
+                }`,
+              ),
+            )
+            .catch((err) => console.warn(`[TerminalSession] profile resume threw:`, err));
+        },
+      },
+    ).catch((err) => console.warn(`[TerminalSession] profile restore threw:`, err));
   }, [zoneLayout.assignments, updateTab, tabs, pageId]);
 
   // Transcripts are read up here (rather than in the AiFeatures block below)
@@ -755,6 +764,40 @@ const PageSessionScope = memo(function PageSessionScope({
     () => {},
   );
 
+  // Stable identities for the callbacks the resume funnel closes over: each
+  // forwards through a ref, so none needs to change between renders, and an
+  // inline arrow here would hand `gatedResume`, `handleResumeSession`,
+  // `resumeClick` and the bulk `bulkResume` a new identity every render.
+  const setRightPanelModeViaRef = useCallback(
+    (
+      v: React.SetStateAction<
+        "transcript" | "workflow" | "analysis" | "findings" | "file-ownership" | null
+      >,
+    ) => rightPanelModeSetterRef.current(v),
+    [],
+  );
+  const setSelectedTranscriptSessionIdViaRef = useCallback(
+    (v: React.SetStateAction<string | null>) => selectedSessionSetterRef.current(v),
+    [],
+  );
+  // A click-resume that did not come back says so on the page's notice.
+  const notifyResume = useCallback(
+    (message: string, type: "success" | "error") =>
+      notificationSetterRef.current({ message, type }),
+    [],
+  );
+  // ...and withdraws its "checking…" acknowledgement once the check is done,
+  // leaving any newer notice in place.
+  const withdrawResumeNotice = useCallback(
+    (message: string) => notificationSetterRef.current(withdrawNoticeUpdate(message)),
+    [],
+  );
+  // The bulk "resume selected" summary (resumed / already live / unknown).
+  const notifyBulkResume = useCallback(
+    (n: { message: string; type: "success" | "error" }) => notificationSetterRef.current(n),
+    [],
+  );
+
   const shellIntegration = useShellIntegration({
     tabs,
     updateTab,
@@ -762,11 +805,14 @@ const PageSessionScope = memo(function PageSessionScope({
     createTerminal,
     setSessionStates: stateTracking.setSessionStates,
     terminalRefs,
-    setRightPanelMode: (v) => rightPanelModeSetterRef.current(v as never),
-    setSelectedTranscriptSessionId: (v) => selectedSessionSetterRef.current(v as never),
+    setRightPanelMode: setRightPanelModeViaRef,
+    setSelectedTranscriptSessionId: setSelectedTranscriptSessionIdViaRef,
     pageId,
     // A session the operator resumes is shown (tmux `new-window`; no-op in grid).
     onResumedTab: zoneLayout.showSpawnedTab,
+    notify: notifyResume,
+    withdrawNotice: withdrawResumeNotice,
+    isActive,
   });
 
   const getScrollback = useCallback(
@@ -815,32 +861,16 @@ const PageSessionScope = memo(function PageSessionScope({
     onFocusSessionTab: (sessionId: string, tabId: string, source: "transcript" | "tab") => {
       // Defensive: `zoneTabId` only ever names a tab this window owns, but a
       // stale or synthetic id must fall back to the transcript, not a no-op.
-      const plan = tabs.some((t) => t.id === tabId)
-        ? planTabReveal(
-            zoneLayout.assignments,
-            zoneLayout.layout.zones.length,
-            zoneLayout.focusedZone,
-            tabId,
-            zoneLayout.getReservedZones(),
-          )
-        : null;
-      if (!plan) {
+      // Place, focus and reveal it — the one reveal (`revealTabInLayout`),
+      // shared with the resume-live dialog's "go to the existing pane".
+      const revealed = tabs.some((t) => t.id === tabId) && revealTabInLayout(zoneLayout, tabId);
+      if (!revealed) {
         // A tab row has no transcript to fall back to — its id is a tab id.
         if (source === "tab") return;
         selectedSessionSetterRef.current(sessionId);
         rightPanelModeSetterRef.current("transcript" as never);
         return;
       }
-      if (plan.assign) zoneLayout.assignTabToZone(plan.zone, tabId);
-      // A maximized pane would hide the zone we focus — carry the maximize
-      // over to it so the session actually comes into view.
-      if (zoneLayout.maximizedZone !== null && zoneLayout.maximizedZone !== plan.zone) {
-        zoneLayout.setMaximizedZone(plan.zone);
-      }
-      zoneLayout.setFocusedZone(plan.zone);
-      // Scroll it into view (flow mode) and hand it the keyboard — also when
-      // it was already the focused zone, where none of the above changes state.
-      zoneLayout.requestReveal(tabId);
       // Keep the card highlighted as the current session.
       selectedSessionSetterRef.current(sessionId);
       // A tab row's id names no transcript: an open transcript panel would
@@ -848,6 +878,7 @@ const PageSessionScope = memo(function PageSessionScope({
       rightPanelModeSetterRef.current((mode) => rightPanelModeAfterRowSelect(source, mode));
     },
     onCloseSessionTab: terminalManager.closeTerminal,
+    onNotify: notifyBulkResume,
   });
 
   const workflowGen = useWorkflowGeneration({
@@ -1109,6 +1140,7 @@ export function TerminalSessionProvider({
           register={register}
           onNavigateToBuilder={onNavigateToBuilder}
           onNavigateToActive={onNavigateToActive}
+          isActive={p.id === activePageId}
         />
       ))}
       {/* Gate the page tree on the active page's value. A freshly-mounted
