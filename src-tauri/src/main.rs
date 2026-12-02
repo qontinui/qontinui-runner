@@ -242,6 +242,11 @@ mod pm_detect;
 mod process_capture;
 pub(crate) use qontinui_runner_lib::process_deadline;
 pub(crate) use qontinui_runner_lib::process_helpers;
+/// The durable record of every resource-guard refusal or deferral, posted to
+/// coord with the box's stats (plan
+/// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3). Every
+/// hook site is a `resource_guard` verdict.
+mod pressure_stop;
 /// Projects dashboard — the server-side join over the saved-project
 /// registry (`ProjectSnapshot`). See `commands::saved_projects` for the
 /// registry itself.
@@ -2031,7 +2036,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Row 2 Phase 1: publish this runner's DeviceBudget to coord.devices
-    // (role = agent, max_concurrent_agents derived from RAM via §3.2 policy).
+    // (the box's hardware and CI reservation; coord derives the agent count).
     // Best-effort — failures log a warning and the runner still boots.
     // Phase 3 (Unified Devices Registry): now POSTs to coord HTTP rather
     // than direct-PG UPSERT, with exponential-backoff retry preserving the
@@ -2153,6 +2158,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // The `runner_database` report rides this thread too: it must
+                // keep reporting when the box is in trouble, which is exactly
+                // when the publishers runtime is blocked.
+                fleet::database_report::spawn_database_report_publisher();
                 // Park this thread's runtime forever so the spawned
                 // interval task keeps ticking for the runner's lifetime.
                 std::future::pending::<()>().await;
@@ -3037,8 +3046,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::checkpoints::checkpoint_list_active,
             commands::checkpoints::checkpoint_save,
             commands::checkpoints::checkpoint_status,
-            commands::checkpoints::session_create,
-            commands::checkpoints::session_update_status,
             commands::checkpoints::setting_get,
             commands::checkpoints::setting_set,
             commands::checkpoints::settings_get_all,
@@ -3698,6 +3705,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_record_open,
             commands::terminal::terminal_session_rebind_terminal,
             commands::terminal::terminal_set_title,
+            commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
@@ -6943,8 +6951,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `pick_best_account`. Its account half is served from the
                 // probe cache the startup refresh just filled.
                 tauri::async_runtime::spawn(async {
-                    let mut tick =
-                        tokio::time::interval(tokio::time::Duration::from_secs(10 * 60));
+                    let mut tick = tokio::time::interval(
+                        ai_provider::usage_probe::FLEET_USAGE_REPORT_INTERVAL,
+                    );
                     loop {
                         tick.tick().await;
                         commands::ai_settings::refresh_fleet_usage_report().await;

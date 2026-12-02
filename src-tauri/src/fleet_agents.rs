@@ -75,7 +75,7 @@
 //! operator's absolute paths — see
 //! [`tests::bundled_agent_defs_have_no_operator_local_paths`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use include_dir::{include_dir, Dir};
 
@@ -121,9 +121,24 @@ static FLEET_AGENTS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/src/fleet_agent
 /// remove — `claude` cannot resolve the named subagent, the review never runs,
 /// and coord ages the PR out as `specialist_timeout` with no error at the point
 /// of cause — so "how many" was never the interesting half.
+///
+/// **Names, for the caller's `info/exclude` pass.** Every file name it writes
+/// is pushed onto `written`, and every name it holds back because a person
+/// owns the file there (an [`SkipReason::OperatorAuthored`] keep: a foreign,
+/// edited or uninspectable file, or a symlink) onto `disowned`, both as
+/// one-component paths relative to `dst_dir`. The caller excludes the first and
+/// un-excludes the second ([`crate::provision_exclude::exclude_written_paths`]).
+/// A name kept because the repository tracks it, or may (`GitTracked`,
+/// `ProbeUnknownInRepo`), or held back absent (`RootVersioned`), or whose write
+/// failed, is in neither: the exclude pass already reads tracked and absent
+/// paths itself, and a failed write changes nothing about who owns the file.
+/// On `Err` (the directory could not be created) nothing was written and
+/// neither list is touched.
 pub(crate) fn provision_fleet_agents_into(
     dst_dir: &Path,
     keep: &KeepDecisions,
+    written: &mut Vec<PathBuf>,
+    disowned: &mut Vec<PathBuf>,
 ) -> std::io::Result<ProvisionReport> {
     std::fs::create_dir_all(dst_dir)?;
     let mut out = ProvisionReport::new(
@@ -146,6 +161,14 @@ pub(crate) fn provision_fleet_agents_into(
                 dst_dir.join(name).display(),
                 reason.describe()
             );
+            // `OperatorAuthored` also covers an owner the pass could not
+            // establish (a history probe that did not answer, a destination
+            // it could not inspect). Disowning that too is deliberate: an
+            // unproven owner is never hidden from `git status`, at the cost of
+            // one dirty pass when a slow probe misses a runner-written copy.
+            if matches!(reason, SkipReason::OperatorAuthored(_)) {
+                disowned.push(PathBuf::from(name));
+            }
             out.skip(unit, reason.clone());
             continue;
         }
@@ -159,6 +182,7 @@ pub(crate) fn provision_fleet_agents_into(
                 dst.display(),
                 reason.describe()
             );
+            disowned.push(PathBuf::from(name));
             out.skip(unit, reason);
             continue;
         }
@@ -168,7 +192,10 @@ pub(crate) fn provision_fleet_agents_into(
         // hard link that appeared since the check above is REPLACED as a
         // directory entry, never written through.
         match write_atomically(&dst, file.contents(), None) {
-            Ok(()) => out.record_written(),
+            Ok(()) => {
+                out.record_written();
+                written.push(PathBuf::from(name));
+            }
             Err(e) => out.skip(unit, SkipReason::WriteFailed(e.to_string())),
         }
     }
@@ -402,6 +429,7 @@ pub(crate) const SHIPPED_AGENTS: &[&str] = &[
     "debugging-specialist.md 1d1851df238088b5d0b646470bdc0a54b48d9593 4197dd492b8e9ead49ae1486e49ea670122ee7bf a9e6b6e25535c13ad85e50dccafa4b2178e1e20e d10848df68d3731545f0f740ef8979d2e7fd5a7c f8d86dae7e6e5b1bcd9e995678f30f3c01ed6e06",
     "merge-specialist.md 2c2c6b8f16c8c6d802031bd633a07a2bb1c39c06 34d940fae8d8dea82c2edb6f71d935b49d67927e 61496d273875945aa0d978c6c1acf3bf8d087e56 647e942b3b9e31ac2ce85c24202d4ad3db75e8b9 8f7de9f8c71b0aac0a8025c32d9e0b6b7c571169 cbced9b9855b4f21dc3310872ad1a6ec54640b82 ce8ecbe3210ce14497b5a57d47fd6a3dff78c2cd d22a06aa0b0313d77091d910313cf30d11995bff e094d49328098d0198a210b4901a224904081f78 e5ce959417a0ea4fd89c3d5c3ed4739f22181312 f35d49a5fddc93fbf6d3090106c6b3d0a5e6069f",
     "repo-auditor.md 45954e716979d2d6e6c6ecc7d1616db1ff19f58e 5781f39d5c0a2f7abe9455b661fd72cde6784a8e 64764a4119d9277a1ce58a09ad7e683cd2111367 6e3b88232bd59f0569aa8ab459d8f6396a025b1e a877ff7aa55ec01b3a29ed08250aa0f32b85c7c6 aba1edddfec2c7f0806685ba9cc184f2439b0df3 e5ec73ffb9ab0389102e6f737ac10ea288f9571d",
+    "user-advocate.md 0a3ec73c45928e084e0d000acb890d21d2d68b57 0b4e3746d11f512bddb8705d324fa19984781fbf 185ec6745b7001a91d7a52ba145efbf40e18d983",
 ];
 
 /// How long the overlay checkout's history may take to say whether its
@@ -769,13 +797,31 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dst = tmp.path().join(".claude").join("agents");
 
-        let report =
-            provision_fleet_agents_into(&dst, &KeepDecisions::default()).expect("provision");
+        let (mut written, mut disowned) = (Vec::new(), Vec::new());
+        let report = provision_fleet_agents_into(
+            &dst,
+            &KeepDecisions::default(),
+            &mut written,
+            &mut disowned,
+        )
+        .expect("provision");
         assert_eq!(
             report.written,
             embedded_agent_count(),
             "should write every embedded definition"
         );
+        let mut named: Vec<String> = written
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        named.sort();
+        let mut embedded = embedded_agent_names();
+        embedded.sort();
+        assert_eq!(
+            named, embedded,
+            "every written definition is named, as a bare file name"
+        );
+        assert!(disowned.is_empty(), "nothing is disowned: {disowned:?}");
         assert_eq!(report.expected, embedded_agent_count());
         assert!(report.skipped.is_empty(), "nothing should be skipped here");
         assert!(
@@ -804,11 +850,23 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dst = tmp.path().join(".claude").join("agents");
 
-        let first = provision_fleet_agents_into(&dst, &KeepDecisions::default()).expect("first");
+        let first = provision_fleet_agents_into(
+            &dst,
+            &KeepDecisions::default(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("first");
         let victim = dst.join("code-reviewer.md");
         std::fs::write(&victim, b"CLOBBERED").expect("clobber");
 
-        let second = provision_fleet_agents_into(&dst, &KeepDecisions::default()).expect("second");
+        let second = provision_fleet_agents_into(
+            &dst,
+            &KeepDecisions::default(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("second");
         assert_eq!(
             (first.written, first.skipped.len()),
             (second.written, second.skipped.len()),
@@ -928,9 +986,23 @@ mod tests {
         std::fs::create_dir_all(&dst).unwrap();
         std::os::unix::fs::symlink(&target, dst.join("code-reviewer.md")).unwrap();
 
-        let report = provision_fleet_agents_into(&dst, &KeepDecisions::default()).unwrap();
+        let (mut written, mut disowned) = (Vec::new(), Vec::new());
+        let report = provision_fleet_agents_into(
+            &dst,
+            &KeepDecisions::default(),
+            &mut written,
+            &mut disowned,
+        )
+        .unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"OPERATOR SOURCE");
+        assert_eq!(
+            disowned,
+            vec![PathBuf::from("code-reviewer.md")],
+            "the symlink is disowned, so no exclude line may hide it"
+        );
+        assert!(!written.contains(&PathBuf::from("code-reviewer.md")));
+        assert_eq!(written.len(), embedded_agent_count() - 1);
         assert!(std::fs::symlink_metadata(dst.join("code-reviewer.md"))
             .unwrap()
             .file_type()

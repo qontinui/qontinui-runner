@@ -1,0 +1,820 @@
+{
+ "id": "E-CR1",
+ "cell": "mix3",
+ "title": "E-CR1 cell mix3: S reads armed exactly when work is scheduled",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CR1",
+  "note": "the mix3 cell's S reconstruction from its content-free trim (keepalive on, launch-env.txt); the session is set finished and attended so S alone decides: armed -> D13 finished_yet_armed, empty -> Close. Armed samples 2 s before the first and last fire; the end sample at the end event + the record's needed window.",
+  "files": [
+   {
+    "path": "experiments/E-CR1/mix3/transcript.trim.jsonl",
+    "sha256": "90488e33c6ca3737ab9d929f6a69055068ebc4e7360a193716e62fd2fce26cd9"
+   },
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   },
+   {
+    "path": "experiments/E-CR1/results.json",
+    "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+   },
+   {
+    "path": "experiments/E-CR1/launch-env.txt",
+    "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 1.739317,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 22.6531,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed",
+    "axes": {
+     "selfcont": "KeepaliveInferred { at: Timestamp(1795739580000)"
+    }
+   }
+  },
+  {
+   "now": 23.736433,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 45.224483,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "t0_ms": 1795738161159,
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -1
+   ],
+   "keepalive_flag": "true",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": 1.0,
+     "origin": "human"
+    },
+    {
+     "r": "cron_create",
+     "at": 1.03805,
+     "id": "37ef0507",
+     "next": 1.756583,
+     "interval_min": 1,
+     "recurring": true,
+     "durable": false,
+     "max_age_days": 30.0
+    },
+    {
+     "r": "turn_end",
+     "at": 1.04955,
+     "loop": false
+    },
+    {
+     "r": "open",
+     "at": 1.345467,
+     "origin": "human"
+    },
+    {
+     "r": "wakeup",
+     "at": 1.381167,
+     "target": 2.64735,
+     "stop": false
+    },
+    {
+     "r": "turn_end",
+     "at": 1.404333,
+     "loop": true
+    },
+    {
+     "r": "cron_fired",
+     "at": 1.77265,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 1.772683,
+     "id": "q1"
+    },
+    {
+     "r": "queue",
+     "at": 1.772867,
+     "id": "q1",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 1.773117,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 1.787733,
+     "loop": false
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 2.65615
+    },
+    {
+     "r": "queue",
+     "at": 2.656167,
+     "id": "q2"
+    },
+    {
+     "r": "queue",
+     "at": 2.6563,
+     "id": "q2",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 2.65695,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 2.6715,
+     "loop": true
+    },
+    {
+     "r": "cron_fired",
+     "at": 2.772817,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 2.772833,
+     "id": "q3"
+    },
+    {
+     "r": "queue",
+     "at": 2.772983,
+     "id": "q3",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 2.773183,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 2.787783,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 3.773033,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 3.77305,
+     "id": "q4"
+    },
+    {
+     "r": "queue",
+     "at": 3.7732,
+     "id": "q4",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 3.773383,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 3.787533,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 4.773183,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 4.7732,
+     "id": "q5"
+    },
+    {
+     "r": "queue",
+     "at": 4.773333,
+     "id": "q5",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 4.773517,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 4.788817,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 5.75675,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 5.756767,
+     "id": "q6"
+    },
+    {
+     "r": "queue",
+     "at": 5.756883,
+     "id": "q6",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 5.757067,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 5.775517,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 6.756867,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 6.7569,
+     "id": "q7"
+    },
+    {
+     "r": "queue",
+     "at": 6.757033,
+     "id": "q7",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 6.75725,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 6.7729,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 7.7671,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 7.767133,
+     "id": "q8"
+    },
+    {
+     "r": "queue",
+     "at": 7.76725,
+     "id": "q8",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 7.767417,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 7.801583,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 8.76725,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 8.767267,
+     "id": "q9"
+    },
+    {
+     "r": "queue",
+     "at": 8.7674,
+     "id": "q9",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 8.767567,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 8.782467,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 9.767417,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 9.767433,
+     "id": "q10"
+    },
+    {
+     "r": "queue",
+     "at": 9.76755,
+     "id": "q10",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 9.767683,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 9.782667,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 10.767583,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 10.7676,
+     "id": "q11"
+    },
+    {
+     "r": "queue",
+     "at": 10.767717,
+     "id": "q11",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 10.767867,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 10.783217,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 11.767733,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 11.76775,
+     "id": "q12"
+    },
+    {
+     "r": "queue",
+     "at": 11.767867,
+     "id": "q12",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 11.768017,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 11.7825,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 12.76805,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 12.768067,
+     "id": "q13"
+    },
+    {
+     "r": "queue",
+     "at": 12.7682,
+     "id": "q13",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 12.768383,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 12.78385,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 13.768183,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 13.7682,
+     "id": "q14"
+    },
+    {
+     "r": "queue",
+     "at": 13.768317,
+     "id": "q14",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 13.768483,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 13.782967,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 14.768417,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 14.768433,
+     "id": "q15"
+    },
+    {
+     "r": "queue",
+     "at": 14.768567,
+     "id": "q15",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 14.768767,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 14.78615,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 15.768533,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 15.768567,
+     "id": "q16"
+    },
+    {
+     "r": "queue",
+     "at": 15.768683,
+     "id": "q16",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 15.768833,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 15.78425,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 16.7687,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 16.768717,
+     "id": "q17"
+    },
+    {
+     "r": "queue",
+     "at": 16.768833,
+     "id": "q17",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 16.769,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 16.78565,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 17.768817,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 17.768833,
+     "id": "q18"
+    },
+    {
+     "r": "queue",
+     "at": 17.76895,
+     "id": "q18",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 17.7691,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 17.785467,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 18.768983,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 18.769,
+     "id": "q19"
+    },
+    {
+     "r": "queue",
+     "at": 18.76915,
+     "id": "q19",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 18.76935,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 18.784417,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 19.769117,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 19.76915,
+     "id": "q20"
+    },
+    {
+     "r": "queue",
+     "at": 19.769283,
+     "id": "q20",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 19.769467,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 19.784167,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 20.76925,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 20.769267,
+     "id": "q21"
+    },
+    {
+     "r": "queue",
+     "at": 20.769417,
+     "id": "q21",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 20.769583,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 20.78455,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 21.769467,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 21.769483,
+     "id": "q22"
+    },
+    {
+     "r": "queue",
+     "at": 21.7696,
+     "id": "q22",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 21.769767,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 21.7856,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 22.7696,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 22.769617,
+     "id": "q23"
+    },
+    {
+     "r": "queue",
+     "at": 22.769767,
+     "id": "q23",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 22.76995,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 22.7843,
+     "loop": false
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 23.6531
+    },
+    {
+     "r": "queue",
+     "at": 23.653117,
+     "id": "q24"
+    },
+    {
+     "r": "queue",
+     "at": 23.653233,
+     "id": "q24",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 23.65385,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 23.668367,
+     "loop": true
+    },
+    {
+     "r": "cron_fired",
+     "at": 23.769767,
+     "id": "37ef0507"
+    },
+    {
+     "r": "queue",
+     "at": 23.769783,
+     "id": "q25"
+    },
+    {
+     "r": "queue",
+     "at": 23.769883,
+     "id": "q25",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 23.770033,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 23.801717,
+     "loop": false
+    },
+    {
+     "r": "open",
+     "at": 24.132483,
+     "origin": "human"
+    },
+    {
+     "r": "cron_delete",
+     "at": 24.174483,
+     "id": "37ef0507"
+    },
+    {
+     "r": "turn_end",
+     "at": 24.186117,
+     "loop": false
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "NoCronDelete"
+   ],
+   "why": "CronDelete ignored"
+  },
+  {
+   "mutations": [
+    "DropKeepaliveRule"
+   ],
+   "why": "never arm"
+  },
+  {
+   "mutations": [
+    "NoKeepaliveBudget"
+   ],
+   "why": "the keepalive's tick re-arms"
+  },
+  {
+   "mutations": [
+    "NoFireConsume"
+   ],
+   "why": "a fire does not consume its one-shot"
+  },
+  {
+   "mutations": [
+    "NoKeepaliveRound"
+   ],
+   "why": "the keepalive time not rounded"
+  },
+  {
+   "mutations": [
+    "CronFireClearsKeepalive"
+   ],
+   "why": "a cron turn resets the keepalive (CR-6)"
+  }
+ ]
+}

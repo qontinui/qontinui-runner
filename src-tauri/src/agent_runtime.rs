@@ -4471,6 +4471,26 @@ fn admit_launch(
     let pending = lock_recover(continuation_sessions(), "continuation_sessions").reserved_spawns;
     let (decision, shadowed) = launch_admission(&reading, pending);
     crate::resource_guard::note_admission_shadowed_lane(shadowed.as_ref());
+    if decision.is_err() {
+        // The same projection the decision was taken from (pure arithmetic),
+        // re-read for the tripped lane's observation: the decision itself
+        // carries only the stamp string.
+        let (projected, _) = reading.projected(pending);
+        if let Some((severity, observation)) = projected.tripped() {
+            crate::pressure_stop::record_observation(
+                crate::pressure_stop::StopKind::DeferredLaunch,
+                severity,
+                crate::pressure_stop::WhatClass::CoordLaunch,
+                observation,
+                // The reading is charged with admitted, not-yet-running
+                // continuations: a projection whenever any are pending.
+                serde_json::json!({
+                    "observed_is_projection": pending > 0,
+                    "projected_pending_spawns": pending,
+                }),
+            );
+        }
+    }
     decision
 }
 
@@ -7075,7 +7095,10 @@ fn commit_pressure_stamp_reason(
 /// [`thread_pressure_stamp_reason`] (a wire class coord and the web already
 /// group on), the memory lane stamps [`commit_pressure_stamp_reason`]. The lane
 /// is read off the observation's METRIC, never re-derived from the severity.
-fn load_pressure_stamp_reason(
+///
+/// `pub(crate)` so `pressure_stop` records the same grammar as a stop event's
+/// `reason` rather than spelling it a second time.
+pub(crate) fn load_pressure_stamp_reason(
     severity: &str,
     observation: &crate::resource_guard::GateObservation,
 ) -> String {
@@ -7671,6 +7694,16 @@ async fn run_gate_continuation_inner(
                 observation.clause(severity),
                 payload.anchor_key
             );
+            crate::pressure_stop::record_observation(
+                crate::pressure_stop::StopKind::DeferredContinuation,
+                severity,
+                crate::pressure_stop::WhatClass::GateContinuation,
+                &observation,
+                // The guard judges a reading charged with admitted,
+                // not-yet-running spawns, and the verdict does not carry the
+                // pending count: say the number may be a projection.
+                serde_json::json!({"observed_may_be_projection": true}),
+            );
             // The stamp reason names the lane and the REAL numbers, in the
             // `<class>:<detail>` shape coord-side grouping keys on:
             // `thread_pressure:warn:300_over_256` or
@@ -8094,10 +8127,12 @@ pub(crate) fn build_continuation_claude_command(
     // by [`LaunchFrame::resolve`]). Bound into `LaunchSpec.model`, which
     // renders exactly one `--model` and drops any template `--model`, in
     // either the `--model <m>` or the attached `--model=<m>` spelling. `None`
-    // keeps the template / account default — today's argv. The effort half is
-    // `LaunchSpec::effort`, owned by qontinui-runner#2569 (plan
-    // `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` V8).
+    // keeps the template / account default — today's argv.
     launch_model: Option<String>,
+    // The reasoning effort coord decided for this spawn (`launch_effort`),
+    // bound into `LaunchSpec.effort`: one `--effort`, any template `--effort`
+    // dropped. `None` keeps the template / account default.
+    launch_effort: Option<String>,
 ) -> Vec<String> {
     use crate::claude_session::launch_spec::{render_argv, LaunchSpec, PermissionMode};
 
@@ -8145,6 +8180,7 @@ pub(crate) fn build_continuation_claude_command(
         session_id: Some(pinned_session_id.to_string()),
         name: session_name.map(str::to_string),
         model: launch_model,
+        effort: launch_effort,
         extra_required,
         ..Default::default()
     };
@@ -8362,8 +8398,8 @@ async fn run_continuation_terminal(
     let mut ctx = ctx;
     let mut attempt: u32 = 1;
     // coord's launch decision, validated and logged once for every attempt
-    // below. The model binds into `LaunchSpec.model`; the effort waits on
-    // `LaunchSpec::effort` (qontinui-runner#2569) and the line says so.
+    // below. The model binds into `LaunchSpec.model`, the effort into
+    // `LaunchSpec.effort`.
     let launch = payload.launch.resolve();
     launch.log(
         LaunchSeam::Terminal,
@@ -8507,6 +8543,7 @@ async fn run_continuation_terminal(
             crate::session::claude_hook::spawn_settings_args(reportable_gate.is_some()),
             &launch_cfg,
             launch.spec_model(),
+            launch.spec_effort(),
         );
         // ...unless an operator template put a replacement prompt in the final
         // argv (the uniform rule, `spawn_prompt::argv_carries_replacement_prompt`).
@@ -9562,7 +9599,7 @@ async fn run_condition_check_terminal(
     );
     // coord's launch decision for this check (`conditions/dispatch.rs`
     // `spawn_frame` stamps the same `launch_*` keys): model via
-    // `LaunchSpec.model`; effort waits on qontinui-runner#2569.
+    // `LaunchSpec.model`, effort via `LaunchSpec.effort`.
     let launch = payload.launch.resolve();
     launch.log(
         LaunchSeam::Terminal,
@@ -9613,6 +9650,7 @@ async fn run_condition_check_terminal(
         crate::session::claude_hook::direct_spawn_settings_args(),
         &launch_cfg,
         launch.spec_model(),
+        launch.spec_effort(),
     );
     // Withheld when an operator template adds a replacement prompt.
     let policy_delivery =
@@ -11819,7 +11857,17 @@ fn provision_agent_definitions_layers(
     // Deliberately NOT fatal: if the embedded write fails we warn and continue
     // to the checkout overlay, because a checkout present on this device is a
     // complete answer on its own.
-    let embedded_report = match crate::fleet_agents::provision_fleet_agents_into(&dst_dir, &keep) {
+    //
+    // Both layers name what they WROTE and what they DISOWNED (kept as a
+    // person's file), relative to `dst_dir`, for the exclude pass at the end.
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut disowned: Vec<PathBuf> = Vec::new();
+    let embedded_report = match crate::fleet_agents::provision_fleet_agents_into(
+        &dst_dir,
+        &keep,
+        &mut written,
+        &mut disowned,
+    ) {
         Ok(report) => report,
         Err(e) => {
             warn!(
@@ -11880,6 +11928,8 @@ fn provision_agent_definitions_layers(
             &candidates,
             floor,
             retired,
+            &mut written,
+            &mut disowned,
         ),
         // No root: no overlay to read. The row states why (the typed error) and
         // which copy the floor left serving.
@@ -11928,6 +11978,41 @@ fn provision_agent_definitions_layers(
         retired,
         &mut report,
     );
+    // A retired copy the pass KEPT because somebody edited it, or because it
+    // could not be read (so nothing shows it is the runner's), is disowned like
+    // a layer's operator-authored keep: a line an earlier pass wrote for it,
+    // before the definition was retired, must not keep hiding it. A shipped
+    // copy kept for any other reason (tracked, behind a symlink, a failed
+    // removal) is still the runner's own or the repository's.
+    disowned.extend(
+        report
+            .retained_retired
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.reason,
+                    capability_manifest::RetainedReason::LocallyModified(_)
+                        | capability_manifest::RetainedReason::ReadFailed(_)
+                )
+            })
+            .map(|r| PathBuf::from(&r.unit)),
+    );
+
+    // EXCLUDED LAST: what either layer wrote is kept out of the checkout's
+    // `git status`, one anchored line per definition (never a blanket
+    // `.claude/agents/` line: a repository may author agents of its own), and
+    // the block's stale lines are pruned. It runs after the retirement pass, so
+    // a definition removed above loses its line in this same pass (its path is
+    // now absent). `tracked` is the probe both layers' keep decisions were
+    // taken from, before either wrote. Best-effort, as for commands and skills:
+    // it never fails the spawn.
+    crate::provision_exclude::exclude_written_paths(
+        "fleet_agents",
+        &dst_dir,
+        &written,
+        &disowned,
+        &tracked,
+    );
     report
 }
 
@@ -11958,6 +12043,14 @@ struct FloorOutcome<'a> {
 /// `src_dir` again, so a definition that appeared there since has no decision;
 /// such a name gets the same [`crate::fleet_agents::foreign_destination_reason`]
 /// check here, before its copy, so no name reaches the write unchecked.
+///
+/// Every file name it copies is pushed onto `written`, and every name it keeps
+/// because a person owns the file there (an `OperatorAuthored` keep: foreign,
+/// edited or uninspectable, or a symlink) onto `disowned`, as one-component
+/// paths relative to `dst_dir`, exactly as
+/// [`crate::fleet_agents::provision_fleet_agents_into`] does. A retired name, a
+/// tracked or root-versioned keep, a destination served in place and a failed
+/// copy are in neither. An early return or `Err` leaves what was pushed so far.
 fn overlay_checkout_agent_definitions(
     src_dir: &Path,
     dst_dir: &Path,
@@ -11965,6 +12058,8 @@ fn overlay_checkout_agent_definitions(
     decided: &[String],
     floor: FloorOutcome<'_>,
     retired: &[&str],
+    written: &mut Vec<PathBuf>,
+    disowned: &mut Vec<PathBuf>,
 ) -> anyhow::Result<ProvisionReport> {
     let embedded = floor.written;
     let retired_names = crate::fleet_agents::retired_agent_names(retired);
@@ -12072,6 +12167,9 @@ fn overlay_checkout_agent_definitions(
                 dst.display(),
                 reason.describe()
             );
+            if matches!(reason, capability_manifest::SkipReason::OperatorAuthored(_)) {
+                disowned.push(PathBuf::from(name));
+            }
             report.skip(unit, reason.clone());
             continue;
         }
@@ -12086,6 +12184,7 @@ fn overlay_checkout_agent_definitions(
                     dst.display(),
                     reason.describe()
                 );
+                disowned.push(PathBuf::from(name));
                 report.skip(unit, reason);
                 continue;
             }
@@ -12100,6 +12199,7 @@ fn overlay_checkout_agent_definitions(
                 dst.display(),
                 reason.describe()
             );
+            disowned.push(PathBuf::from(name));
             report.skip(unit, reason);
             continue;
         }
@@ -12136,6 +12236,7 @@ fn overlay_checkout_agent_definitions(
             continue;
         }
         report.record_written();
+        written.push(PathBuf::from(name));
         copied += 1;
     }
     info!(
@@ -14874,7 +14975,7 @@ mod tests {
     /// frame up, correctly named `:9877`.
     #[test]
     fn headless_finalize_child_env_stamps_the_bound_port_not_the_configured_one() {
-        use crate::install_effects_producer::intercept::{set_bound_port, BoundPortRestore};
+        use crate::mcp::types::{set_bound_port, BoundPortRestore};
         let _env_lock = env_lock();
         // `runner_context` reads the process-global plan-capture level AND the
         // briefing-document cache, whose only serializer is this pin (its `Drop`
@@ -15113,6 +15214,7 @@ mod tests {
                 Vec::new(),
                 &crate::claude_session::launch_spec::LaunchConfig::default(),
                 None,
+                None,
             )
         };
         let without = build(None);
@@ -15141,6 +15243,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(
             cmd.join("|"),
@@ -15168,6 +15271,7 @@ mod tests {
             None,
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         assert_eq!(
@@ -15200,6 +15304,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(
             cmd.join("|"),
@@ -15225,6 +15330,7 @@ mod tests {
             )),
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         // The prompt stays the trailing positional behind `--`.
@@ -15283,6 +15389,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         let flag = cmd
             .iter()
@@ -15324,6 +15431,7 @@ mod tests {
             ],
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(cmd.last().map(String::as_str), Some("do the thing"));
         assert_eq!(cmd.get(cmd.len() - 2).map(String::as_str), Some("--"));
@@ -15357,6 +15465,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(
             cmd.join("|"),
@@ -15382,6 +15491,7 @@ mod tests {
             )),
             vec!["--settings".to_string(), "C:/hooks/s.json".to_string()],
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         assert_eq!(
@@ -15414,6 +15524,7 @@ mod tests {
             Some(carrier),
             vec!["--settings".to_string(), "C:/hooks/s.json".to_string()],
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         assert_eq!(
@@ -15454,6 +15565,7 @@ mod tests {
                     account_command: None,
                     ..Default::default()
                 },
+                None,
                 None,
             )
         };
@@ -15498,6 +15610,7 @@ mod tests {
                     ..Default::default()
                 },
                 launch.resolve().spec_model(),
+                launch.resolve().spec_effort(),
             )
         };
         let model_values = |argv: &[String]| -> Vec<String> {
@@ -15607,6 +15720,7 @@ mod tests {
                 carrier.clone(),
                 vec!["--settings".to_string(), "/h/s.json".to_string()],
                 &crate::claude_session::launch_spec::LaunchConfig::default(),
+                None,
                 None,
             );
             let flags: Vec<usize> = cmd
@@ -16831,6 +16945,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         let flag = cmd
             .iter()
@@ -17081,6 +17196,7 @@ mod tests {
             write_failure: None,
         };
 
+        let (mut written, mut disowned) = (Vec::new(), Vec::new());
         let report = overlay_checkout_agent_definitions(
             &src,
             &dst,
@@ -17088,6 +17204,8 @@ mod tests {
             &[],
             floor,
             &[],
+            &mut written,
+            &mut disowned,
         )
         .unwrap();
 
@@ -17096,6 +17214,12 @@ mod tests {
             b"# the operator's own\n"
         );
         assert_eq!(std::fs::read(dst.join("fresh.md")).unwrap(), b"# fresh\n");
+        assert_eq!(written, vec![PathBuf::from("fresh.md")]);
+        assert_eq!(
+            disowned,
+            vec![PathBuf::from("late.md")],
+            "the operator's late.md is disowned, so no exclude line may hide it"
+        );
         assert!(
             report.skipped.iter().any(|u| u.unit == "late.md"
                 && matches!(
@@ -17126,6 +17250,7 @@ mod tests {
             write_failure: None,
         };
 
+        let (mut written, mut disowned) = (Vec::new(), Vec::new());
         let report = overlay_checkout_agent_definitions(
             &src,
             &dst,
@@ -17133,8 +17258,14 @@ mod tests {
             &["linked.md".to_string()],
             floor,
             &[],
+            &mut written,
+            &mut disowned,
         )
         .unwrap();
+        assert!(
+            written.is_empty() && disowned.is_empty(),
+            "served in place is neither written nor disowned: {written:?} {disowned:?}"
+        );
 
         assert_eq!(std::fs::read(src.join("linked.md")).unwrap(), b"# linked\n");
         assert!(
@@ -25081,6 +25212,12 @@ mod gateway_spawn_refusal_tests {
 /// continuation's gateway refusal, driven end to end through the remover.
 #[cfg(test)]
 mod headless_refusal_tests;
+
+/// Plan `2026-11-26-runner-provisioned-subagent-definitions-dirty-every-tree-they-are-written-into`
+/// Phase 1: the subagent-definitions pass excludes what it writes from
+/// `git status`, in a file of its own so an arming proof can isolate it.
+#[cfg(test)]
+mod agent_defs_exclude_tests;
 
 /// Plan `2026-11-08-a-spawn-refused-after-its-worktree-allocation-leaves-the-tree-on-disk`
 /// Phase 3: what the gate-continuation and coord-launch doors hand the remover.
