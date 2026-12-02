@@ -37,11 +37,12 @@
 //! [`ERROR_EXIT_CODE`] (`1`), matching `LocalPty`'s "non-zero falls back to 1".
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
@@ -130,6 +131,91 @@ pub fn lost_output_marker(lost_bytes: u64) -> Vec<u8> {
 pub const RELAY_LOST_MARKER: &[u8] =
     b"\r\n\x1b[1;33m[qontinui] relay connection lost \xe2\x80\x94 the remote session is still \
 running; this tab reattaches when the relay returns\x1b[0m\r\n";
+
+/// In-band notice written when the TARGET's relay socket is gone while this
+/// pane is live or reattaching — the backend answered `target_not_connected`.
+/// Written once per supervision; the reattach supervisor keeps retrying.
+pub const TARGET_NOT_CONNECTED_MARKER: &[u8] =
+    b"\r\n\x1b[1;33m[qontinui] the remote machine is not connected to the relay \xe2\x80\x94 \
+retrying until it returns\x1b[0m\r\n";
+
+/// In-band notice written when a reattach that followed a lost marker
+/// succeeded. Without it the lost marker stayed the pane's last word even
+/// after the tab was live again, whenever the target had produced nothing new.
+pub const REATTACHED_MARKER: &[u8] = b"\r\n\x1b[1;32m[qontinui] reattached\x1b[0m\r\n";
+
+/// In-band notice written when the pane closes on a fatal remote error, so a
+/// dead tab says it is dead (and why) instead of leaving an earlier "will
+/// reattach" notice as its last line.
+pub fn closed_marker(code: &str, message: &str) -> Vec<u8> {
+    let detail = if message.is_empty() {
+        String::new()
+    } else {
+        format!(": {message}")
+    };
+    format!(
+        "\r\n\x1b[1;31m[qontinui] remote tab closed ({code}){detail} — close this tab and \
+         attach again\x1b[0m\r\n"
+    )
+    .into_bytes()
+}
+
+/// The grant a pane presents. Shared with the pane's writers and swapped in
+/// place when the reattach supervisor renews an expired grant, so every frame
+/// after the swap carries the new jti.
+#[derive(Debug, Clone)]
+pub struct GrantIdent {
+    pub jti: String,
+    pub grant: String,
+    /// When coord says this grant expires. `None` when the mint did not say
+    /// (or said something unparseable): UNKNOWN, not "never" — such a grant
+    /// gets no scheduled renewal and relies on the reactive path alone.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Coord's `expires_at` on a grant mint, read as RFC 3339 (coord serialises a
+/// `DateTime<Utc>`). Anything else — absent, not a string, unparseable — is
+/// `None`, the UNKNOWN arm.
+pub fn parse_grant_expiry(raw: Option<&Value>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw?.as_str()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// Shared between a pane and every writer it hands out: once the pane has
+/// finished, no frame but its detach may leave (plan
+/// `2026-10-03-a-live-remote-tab-dies-when-its-attach-grant-expires`, D2 — a
+/// closed tab kept sending keystrokes, flow and resizes under its dead grant,
+/// and the relay answered each one `attach_not_registered`).
+#[derive(Debug, Default)]
+struct CloseGate {
+    closed: AtomicBool,
+    /// Frames refused because the pane had closed. The first is logged at
+    /// WARN with its type, so the caller still sending is named once.
+    refused: AtomicU64,
+}
+
+impl CloseGate {
+    /// `Err` (and the frame is NOT sent) once the pane has closed.
+    fn admit(&self, frame_type: &str, grant_jti: &str, terminal_id: &str) -> Result<(), String> {
+        if !self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.refused.fetch_add(1, Ordering::AcqRel) == 0 {
+            warn!(
+                grant_jti,
+                terminal_id,
+                frame_type,
+                "remote pane: a frame was sent after the pane closed — refused, not queued \
+                 (further refusals on this pane are counted, not logged)"
+            );
+        }
+        Err(REMOTE_PANE_CLOSED.to_string())
+    }
+}
+
+/// The error a closed pane's writer, resize, flow and probe answer with.
+pub const REMOTE_PANE_CLOSED: &str = "remote pane is closed";
 
 /// Wall-clock milliseconds since the Unix epoch — the clock every
 /// [`RemoteInteractivity`] timestamp is on, so the frontend's "Ns ago" reads
@@ -227,10 +313,31 @@ struct InteractivityState {
 
 /// A [`PaneIo`] over the backend relay for one remote terminal.
 pub struct RemotePaneIo {
-    grant_jti: String,
+    /// The grant JWT and its jti, kept so a relay reconnect can re-present it
+    /// — and replaced when an expired one is renewed.
+    ident: Arc<RwLock<GrantIdent>>,
     terminal_id: String,
-    /// The grant JWT, kept so a relay reconnect can re-present it.
-    grant: String,
+    /// The coord session this pane views — what a grant renewal mints for.
+    /// `None` for a pane built without one, which therefore cannot renew.
+    session_id: Option<String>,
+    /// The device the pane was attached to. A renewal coord now places on a
+    /// different device is refused rather than silently followed.
+    target_device_id: Option<String>,
+    /// A reattach supervisor owns this pane right now (at most one does).
+    reattaching: AtomicBool,
+    /// A "relay lost" / "target not connected" notice is the pane's latest
+    /// word, so a successful reattach must say it recovered.
+    awaiting_reattach: AtomicBool,
+    /// The last `remote_terminal_flow` this pane queued asked for a pause.
+    /// The target keys its flow gate by grant and drops it on detach, so a
+    /// reattach (a relay reconnect or a renewal) comes back unpaused unless
+    /// this is re-asserted — see [`Self::reassert_flow`].
+    ///
+    /// A lock, not an atomic: every flow frame is queued and its state stored
+    /// under it, so a re-assert racing the session's own flow edge cannot
+    /// queue a stale pause AFTER a resume and leave the target paused while
+    /// the session believes it open.
+    flow_paused: Mutex<bool>,
     sink: Arc<dyn RemoteFrameSink>,
     /// The output channel, the absolute target offset of the next byte this
     /// pane expects (the reconnect splice point), and the exit slot — shared
@@ -259,6 +366,8 @@ pub struct RemotePaneIo {
         crate::mcp::remote_interactivity::SourceReportContext,
         Arc<crate::mcp::remote_interactivity::Reporter>,
     )>,
+    /// Shut in [`Self::mark_exit`]; every writer holds it too.
+    close_gate: Arc<CloseGate>,
 }
 
 impl RemotePaneIo {
@@ -291,9 +400,17 @@ impl RemotePaneIo {
         );
         let next_offset = out.offset();
         Self {
-            grant_jti,
+            ident: Arc::new(RwLock::new(GrantIdent {
+                jti: grant_jti,
+                grant: grant.into(),
+                expires_at: None,
+            })),
             terminal_id: terminal_id.into(),
-            grant: grant.into(),
+            session_id: None,
+            target_device_id: None,
+            reattaching: AtomicBool::new(false),
+            awaiting_reattach: AtomicBool::new(false),
+            flow_paused: Mutex::new(false),
             sink,
             out,
             detach: Mutex::new(DetachOutcome::NotAttempted),
@@ -319,6 +436,7 @@ impl RemotePaneIo {
                     }),
                 },
             })),
+            close_gate: Arc::new(CloseGate::default()),
             report: OnceLock::new(),
         }
     }
@@ -400,7 +518,7 @@ impl RemotePaneIo {
         };
         if !accepted {
             warn!(
-                grant_jti = %self.grant_jti,
+                grant_jti = %self.grant_jti(),
                 terminal_id = %self.terminal_id,
                 seq = ?acked.seq,
                 error = ?acked.error,
@@ -422,9 +540,19 @@ impl RemotePaneIo {
     /// The relay re-established this pane's attachment (a reattach after a
     /// relay drop). The target behind it may now be a different build, so
     /// what it proved about acknowledging input no longer holds.
+    ///
+    /// When a lost / not-connected notice is the pane's latest word, the
+    /// recovery is written into the pane too — otherwise a reattach that
+    /// delivered no new bytes left "relay connection lost" as the last line
+    /// of a tab that was live again.
     pub fn note_reattached(&self) {
-        let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
-        g.snapshot.acks_since_attach = 0;
+        {
+            let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+            g.snapshot.acks_since_attach = 0;
+        }
+        if self.awaiting_reattach.swap(false, Ordering::AcqRel) {
+            self.push_local(REATTACHED_MARKER);
+        }
     }
 
     /// Queue a zero-byte WRITE PROBE (`probe: true`) — plan
@@ -448,6 +576,11 @@ impl RemotePaneIo {
     /// answering `supports` for input acknowledgement. An unknown capability
     /// is `false`, never a guess: the probe sweep passes exactly that.
     pub fn send_input_probe_given(&self, target_known_to_ack: bool) -> Result<u64, String> {
+        self.close_gate.admit(
+            "remote_terminal_input",
+            &self.grant_jti(),
+            &self.terminal_id,
+        )?;
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
         if g.snapshot.acks_since_attach == 0 && !target_known_to_ack {
             return Err(format!(
@@ -460,7 +593,7 @@ impl RemotePaneIo {
         g.next_seq = g.next_seq.saturating_add(1);
         self.sink.send_frame(json!({
             "type": "remote_terminal_input",
-            "grant_jti": self.grant_jti,
+            "grant_jti": self.grant_jti(),
             "terminal_id": self.terminal_id,
             "data": "",
             "seq": seq,
@@ -496,8 +629,105 @@ impl RemotePaneIo {
         (start < self.seed_start).then_some((start, self.seed_start))
     }
 
-    pub fn grant_jti(&self) -> &str {
-        &self.grant_jti
+    /// Record the coord session this pane views, so an expired grant can be
+    /// renewed for it.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Record the device this pane is attached to, so a grant renewal can
+    /// refuse a session coord has since placed elsewhere.
+    pub fn with_target_device_id(mut self, device_id: impl Into<String>) -> Self {
+        self.target_device_id = Some(device_id.into());
+        self
+    }
+
+    pub fn target_device_id(&self) -> Option<&str> {
+        self.target_device_id.as_deref()
+    }
+
+    /// Record when the pane's FIRST grant expires (see
+    /// [`GrantIdent::expires_at`]); a renewal replaces it via [`Self::set_grant`].
+    pub fn with_grant_expires_at(self, expires_at: Option<DateTime<Utc>>) -> Self {
+        self.ident
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .expires_at = expires_at;
+        self
+    }
+
+    /// When the CURRENT grant expires, if coord said.
+    pub fn grant_expires_at(&self) -> Option<DateTime<Utc>> {
+        self.ident
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .expires_at
+    }
+
+    /// Frames refused because the pane had already closed.
+    pub fn frames_refused_after_close(&self) -> u64 {
+        self.close_gate.refused.load(Ordering::Acquire)
+    }
+
+    pub fn grant_jti(&self) -> String {
+        self.ident
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .jti
+            .clone()
+    }
+
+    pub fn grant(&self) -> String {
+        self.ident
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .grant
+            .clone()
+    }
+
+    /// Replace the grant this pane presents (a renewal). Every frame built
+    /// after this — input, resize, flow, detach, reattach — carries the new
+    /// jti. Returns the jti it replaced.
+    pub fn set_grant(
+        &self,
+        jti: impl Into<String>,
+        grant: impl Into<String>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> String {
+        let mut g = self.ident.write().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut g.jti, jti.into());
+        g.grant = grant.into();
+        g.expires_at = expires_at;
+        old
+    }
+
+    /// Claim the pane for a reattach supervisor. `false` when one already
+    /// owns it — the caller must not start a second.
+    pub fn try_begin_reattach(&self) -> bool {
+        self.reattaching
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release the claim taken by [`Self::try_begin_reattach`].
+    pub fn end_reattach(&self) {
+        self.reattaching.store(false, Ordering::Release);
+    }
+
+    pub fn is_reattaching(&self) -> bool {
+        self.reattaching.load(Ordering::Acquire)
+    }
+
+    /// The target's relay socket is gone: say so, and remember that a
+    /// recovery must be announced.
+    pub fn note_target_not_connected(&self) {
+        self.awaiting_reattach.store(true, Ordering::Release);
+        self.push_local(TARGET_NOT_CONNECTED_MARKER);
     }
 
     pub fn terminal_id(&self) -> &str {
@@ -522,6 +752,13 @@ impl RemotePaneIo {
         self.out.is_finished()
     }
 
+    /// True once the close gate has shut (the pane was detached or released),
+    /// which can precede [`Self::is_finished`]: a released pane is never
+    /// settled. Nothing may be sent for it but its detach.
+    pub fn is_closed(&self) -> bool {
+        self.close_gate.closed.load(Ordering::Acquire)
+    }
+
     /// Queue one output chunk from the target (already decoded). Silently
     /// dropped once the pane is closed — a late frame after exit has nowhere
     /// to go, exactly like bytes after a local PTY's EOF.
@@ -542,6 +779,7 @@ impl RemotePaneIo {
     /// stays open (a drop is not an exit) and the client reattaches on
     /// reconnect.
     pub fn note_relay_lost(&self) {
+        self.awaiting_reattach.store(true, Ordering::Release);
         self.push_local(RELAY_LOST_MARKER);
     }
 
@@ -560,8 +798,10 @@ impl RemotePaneIo {
     }
 
     /// Settle the exit code (first writer wins) and close the output channel
-    /// so a reader blocked in `read()` sees EOF.
+    /// so a reader blocked in `read()` sees EOF. From here on the pane sends
+    /// nothing but its detach.
     pub fn mark_exit(&self, code: i32) {
+        self.close_gate.closed.store(true, Ordering::Release);
         self.out.settle(Ok(code));
     }
 
@@ -569,7 +809,7 @@ impl RemotePaneIo {
     /// exit with [`ERROR_EXIT_CODE`].
     pub fn mark_error(&self, code: &str, message: &str) {
         warn!(
-            grant_jti = %self.grant_jti,
+            grant_jti = %self.grant_jti(),
             terminal_id = %self.terminal_id,
             code,
             message,
@@ -589,6 +829,9 @@ impl RemotePaneIo {
                 reporter.observe(obs);
             }
         }
+        // Written BEFORE the channel closes, so the reader delivers it ahead
+        // of EOF and a dead tab says why it is dead.
+        self.push_local(&closed_marker(code, message));
         self.mark_exit(ERROR_EXIT_CODE);
     }
 
@@ -612,24 +855,29 @@ impl RemotePaneIo {
     /// is held across the (non-blocking) queue attempt so a concurrent
     /// `kill`/`release` cannot queue a second frame. Only a successful queue
     /// latches: a failure is recorded and left retryable.
+    ///
+    /// The close gate is shut HERE, under the detach lock: a reattach checks
+    /// the gate under the same lock ([`Self::send_reattach`]), so none can be
+    /// queued behind this detach and re-bind the terminal to a closed tab.
     fn send_detach_once(&self) -> Result<(), String> {
         let mut slot = match self.detach.lock() {
             Ok(slot) => slot,
             Err(poisoned) => poisoned.into_inner(),
         };
+        self.close_gate.closed.store(true, Ordering::Release);
         if *slot == DetachOutcome::Queued {
             return Ok(());
         }
         let sent = self.send(json!({
             "type": "remote_terminal_detach",
-            "grant_jti": self.grant_jti,
+            "grant_jti": self.grant_jti(),
             "terminal_id": self.terminal_id,
         }));
         *slot = match &sent {
             Ok(()) => DetachOutcome::Queued,
             Err(e) => {
                 warn!(
-                    grant_jti = %self.grant_jti,
+                    grant_jti = %self.grant_jti(),
                     terminal_id = %self.terminal_id,
                     error = %e,
                     "remote pane: remote_terminal_detach could not be queued — the relay keeps the binding until the source socket drops or the grant expires"
@@ -638,6 +886,60 @@ impl RemotePaneIo {
             }
         };
         sent
+    }
+
+    /// Queue this pane's [`Self::reattach_frame`] — refused with
+    /// [`REMOTE_PANE_CLOSED`] once the pane has closed or detached. Checked
+    /// under the detach lock, so a reattach can never follow the detach.
+    pub fn send_reattach(&self, request_id: &str) -> Result<(), String> {
+        let _detach = match self.detach.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.close_gate.closed.load(Ordering::Acquire) {
+            return Err(REMOTE_PANE_CLOSED.to_string());
+        }
+        self.send(self.reattach_frame(request_id))
+    }
+
+    /// `Err` once the pane has closed, for a frame built OUTSIDE the pane (a
+    /// history request). Counted and logged like the pane's own refusals.
+    pub fn admit_frame(&self, frame_type: &str) -> Result<(), String> {
+        self.close_gate
+            .admit(frame_type, &self.grant_jti(), &self.terminal_id)
+    }
+
+    /// After a reattach: re-send a pause that was in force, under the CURRENT
+    /// jti. The target dropped the old attachment's flow gate with it, so
+    /// without this a paused tab streams again until its next flow edge.
+    /// Nothing is sent for a pane that was not paused.
+    pub fn reassert_flow(&self) -> Result<(), String> {
+        let mut flow = self.flow_paused.lock().unwrap_or_else(|e| e.into_inner());
+        if !*flow {
+            return Ok(());
+        }
+        self.queue_flow(&mut flow, true)
+    }
+
+    fn send_flow(&self, paused: bool) -> Result<(), String> {
+        let mut flow = self.flow_paused.lock().unwrap_or_else(|e| e.into_inner());
+        self.queue_flow(&mut flow, paused)
+    }
+
+    /// Queue one flow frame and record it, under the caller's `flow_paused`
+    /// guard — so the order of frames on the wire is the order of the
+    /// recorded state.
+    fn queue_flow(&self, flow: &mut bool, paused: bool) -> Result<(), String> {
+        self.close_gate
+            .admit("remote_terminal_flow", &self.grant_jti(), &self.terminal_id)?;
+        self.send(json!({
+            "type": "remote_terminal_flow",
+            "grant_jti": self.grant_jti(),
+            "terminal_id": self.terminal_id,
+            "paused": paused,
+        }))?;
+        *flow = paused;
+        Ok(())
     }
 
     /// The `remote_terminal_attach` frame a reconnect re-presents for this
@@ -658,7 +960,7 @@ impl RemotePaneIo {
         json!({
             "type": "remote_terminal_attach",
             "request_id": request_id,
-            "grant": self.grant,
+            "grant": self.grant(),
             "cols": cols,
             "rows": rows,
             "have_offset": self.remote_offset(),
@@ -669,10 +971,11 @@ impl RemotePaneIo {
 /// `Write` that ships each write as one `remote_terminal_input` frame,
 /// stamped with the pane's next `seq`.
 struct FrameWriter {
-    grant_jti: String,
+    ident: Arc<RwLock<GrantIdent>>,
     terminal_id: String,
     sink: Arc<dyn RemoteFrameSink>,
     interactivity: Arc<Mutex<InteractivityState>>,
+    close_gate: Arc<CloseGate>,
 }
 
 impl Write for FrameWriter {
@@ -680,6 +983,17 @@ impl Write for FrameWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        let jti = self
+            .ident
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .jti
+            .clone();
+        // What a local PTY's writer answers after exit, which the session
+        // layer already handles.
+        self.close_gate
+            .admit("remote_terminal_input", &jti, &self.terminal_id)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
         // The lock is held across the (non-blocking) queue attempt so seq
         // order on the wire is seq order here, whichever writer sends. A seq
         // whose frame failed to queue is consumed anyway: seq need only be
@@ -691,7 +1005,7 @@ impl Write for FrameWriter {
         self.sink
             .send_frame(json!({
                 "type": "remote_terminal_input",
-                "grant_jti": self.grant_jti,
+                "grant_jti": jti,
                 "terminal_id": self.terminal_id,
                 "data": STANDARD.encode(buf),
                 "seq": seq,
@@ -717,19 +1031,25 @@ impl PaneIo for RemotePaneIo {
 
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
         Ok(Box::new(FrameWriter {
-            grant_jti: self.grant_jti.clone(),
+            ident: self.ident.clone(),
             terminal_id: self.terminal_id.clone(),
             sink: self.sink.clone(),
             interactivity: self.interactivity.clone(),
+            close_gate: self.close_gate.clone(),
         }))
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         self.cols.store(cols, Ordering::Relaxed);
         self.rows.store(rows, Ordering::Relaxed);
+        self.close_gate.admit(
+            "remote_terminal_resize",
+            &self.grant_jti(),
+            &self.terminal_id,
+        )?;
         self.send(json!({
             "type": "remote_terminal_resize",
-            "grant_jti": self.grant_jti,
+            "grant_jti": self.grant_jti(),
             "terminal_id": self.terminal_id,
             "cols": cols,
             "rows": rows,
@@ -748,12 +1068,7 @@ impl PaneIo for RemotePaneIo {
     }
 
     fn set_paused(&self, paused: bool) -> Result<(), String> {
-        self.send(json!({
-            "type": "remote_terminal_flow",
-            "grant_jti": self.grant_jti,
-            "terminal_id": self.terminal_id,
-            "paused": paused,
-        }))
+        self.send_flow(paused)
     }
 
     fn pid(&self) -> Option<u32> {
@@ -1315,8 +1630,194 @@ pub(crate) mod tests {
         let pane = pane(&sink, AttachedRing::default());
         let reader = pane.reader().unwrap();
         pane.mark_error("session_not_local", "no such session here");
-        assert!(read_to_end_blocking(reader).is_empty());
+        // The close is announced in the pane before EOF — a dead tab says
+        // why it is dead rather than leaving an older notice as its last line.
+        assert_eq!(
+            read_to_end_blocking(reader),
+            closed_marker("session_not_local", "no such session here")
+        );
         assert_eq!(pane.wait(), Ok(ERROR_EXIT_CODE));
+    }
+
+    /// Plan 2026-10-02 D3: a reattach after a lost notice says it recovered;
+    /// a reattach with no notice outstanding writes nothing (an ordinary
+    /// flow resync must not spam the pane).
+    #[test]
+    fn a_reattach_after_a_lost_notice_announces_the_recovery() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        let reader = pane.reader().unwrap();
+        pane.note_reattached();
+        pane.note_relay_lost();
+        pane.note_reattached();
+        pane.note_reattached();
+        pane.note_target_not_connected();
+        pane.note_reattached();
+        pane.mark_exit(0);
+        let mut expected = RELAY_LOST_MARKER.to_vec();
+        expected.extend_from_slice(REATTACHED_MARKER);
+        expected.extend_from_slice(TARGET_NOT_CONNECTED_MARKER);
+        expected.extend_from_slice(REATTACHED_MARKER);
+        assert_eq!(read_to_end_blocking(reader), expected);
+    }
+
+    /// Plan 2026-10-02 D2: a renewed grant replaces the jti on EVERY frame
+    /// the pane builds afterwards — including a writer taken before the swap.
+    #[test]
+    fn a_renewed_grant_is_carried_by_every_later_frame() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        let mut w = pane.writer().unwrap();
+        assert_eq!(pane.set_grant("jti-2", "grant-2.jwt", None), "jti-1");
+        assert_eq!(pane.grant_jti(), "jti-2");
+        w.write_all(b"x").unwrap();
+        pane.resize(90, 30).unwrap();
+        let f = pane.reattach_frame("reattach:jti-2");
+        assert_eq!(f["grant"], "grant-2.jwt");
+        for frame in sink.frames() {
+            assert_eq!(frame["grant_jti"], "jti-2", "{frame}");
+        }
+    }
+
+    /// Plan 2026-10-03 D2: once the pane has finished, its writer (taken
+    /// before the close), resize, flow and probe queue nothing and answer
+    /// "closed" — counted per pane — while its detach still goes out.
+    #[test]
+    fn a_finished_pane_sends_nothing_but_its_detach() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        let mut w = pane.writer().unwrap();
+        pane.record_input_ack(&json!({"seq": 1, "accepted": true, "bytes": 1}));
+        pane.mark_exit(0);
+
+        let err = w
+            .write(b"ls\r")
+            .expect_err("a closed pane's writer refuses");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            pane.resize(90, 30).unwrap_err(),
+            REMOTE_PANE_CLOSED.to_string()
+        );
+        assert!(pane.set_paused(true).is_err());
+        assert!(pane.send_input_probe().is_err());
+        assert!(pane.writer().unwrap().write(b"x").is_err());
+        assert!(sink.frames().is_empty(), "{:?}", sink.frames());
+        assert_eq!(pane.frames_refused_after_close(), 5);
+
+        pane.release(Duration::from_millis(10)).unwrap();
+        let frames = sink.frames();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0]["type"], "remote_terminal_detach");
+        assert_eq!(pane.detach_outcome(), DetachOutcome::Queued);
+    }
+
+    /// Coord's `expires_at` is an RFC 3339 string; anything else is UNKNOWN,
+    /// never a guessed time.
+    #[test]
+    fn grant_expiry_parses_rfc3339_and_nothing_else() {
+        let at = parse_grant_expiry(Some(&json!("2026-10-03T11:30:16Z"))).unwrap();
+        assert_eq!(at.to_rfc3339(), "2026-10-03T11:30:16+00:00");
+        let offset = parse_grant_expiry(Some(&json!("2026-10-03T13:30:16.5+02:00"))).unwrap();
+        assert_eq!(offset.timestamp(), at.timestamp());
+        assert_eq!(parse_grant_expiry(None), None);
+        assert_eq!(parse_grant_expiry(Some(&json!(1_790_000_000))), None);
+        assert_eq!(parse_grant_expiry(Some(&json!("tomorrow"))), None);
+        assert_eq!(parse_grant_expiry(Some(&Value::Null)), None);
+
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default()).with_grant_expires_at(Some(at));
+        assert_eq!(pane.grant_expires_at(), Some(at));
+        pane.set_grant("jti-2", "g2", None);
+        assert_eq!(
+            pane.grant_expires_at(),
+            None,
+            "a renewal replaces the expiry"
+        );
+    }
+
+    /// A sink that parks the first `paused: true` flow frame once armed, so a
+    /// test can land another call while that frame is mid-queue.
+    #[derive(Default)]
+    struct ParkingSink {
+        frames: Mutex<Vec<Value>>,
+        armed: AtomicBool,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl RemoteFrameSink for ParkingSink {
+        fn send_frame(&self, frame: Value) -> Result<(), String> {
+            if frame["paused"] == true && self.armed.swap(false, Ordering::AcqRel) {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                let rx = self.release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    rx.recv().unwrap();
+                }
+            }
+            self.frames.lock().unwrap().push(frame);
+            Ok(())
+        }
+    }
+
+    /// Review round 2, M1: a resume landing while a re-assert of the pause is
+    /// mid-queue must not end with the target paused and the pane recording
+    /// "open". Both hold the flow lock across admit, queue and store, so the
+    /// LAST frame on the wire is the recorded state.
+    #[test]
+    fn a_resume_during_a_pause_reassert_is_the_last_word() {
+        let sink = Arc::new(ParkingSink::default());
+        let dyn_sink: Arc<dyn RemoteFrameSink> = sink.clone();
+        let pane = Arc::new(RemotePaneIo::new(
+            "jti-1",
+            "term-9",
+            "grant.jwt",
+            dyn_sink,
+            100,
+            40,
+            AttachedRing::default(),
+        ));
+        pane.set_paused(true).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *sink.entered.lock().unwrap() = Some(entered_tx);
+        *sink.release.lock().unwrap() = Some(release_rx);
+        sink.armed.store(true, Ordering::Release);
+
+        let reasserting = pane.clone();
+        let a = thread::spawn(move || reasserting.reassert_flow().unwrap());
+        entered_rx.recv().unwrap();
+        let resuming = pane.clone();
+        let b = thread::spawn(move || resuming.set_paused(false).unwrap());
+        // Before the fix the resume queued here, ahead of the parked pause.
+        thread::sleep(Duration::from_millis(50));
+        release_tx.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+
+        let frames = sink.frames.lock().unwrap().clone();
+        let paused: Vec<bool> = frames
+            .iter()
+            .map(|f| f["paused"].as_bool().unwrap())
+            .collect();
+        assert_eq!(paused, vec![true, true, false], "{frames:?}");
+        assert!(!*pane.flow_paused.lock().unwrap(), "recorded state agrees");
+        // And nothing is re-asserted on the next reattach.
+        pane.reassert_flow().unwrap();
+        assert_eq!(sink.frames.lock().unwrap().len(), 3);
+    }
+
+    /// Only one supervisor may claim a pane at a time.
+    #[test]
+    fn reattach_claim_is_exclusive_until_released() {
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        assert!(pane.try_begin_reattach());
+        assert!(!pane.try_begin_reattach());
+        assert!(pane.is_reattaching());
+        pane.end_reattach();
+        assert!(pane.try_begin_reattach());
     }
 
     /// Reattach splice: bytes already delivered are skipped; a ring that

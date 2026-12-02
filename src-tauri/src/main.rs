@@ -54,6 +54,7 @@ mod auth;
 mod auto_commit;
 mod automation_stack; // Can this box drive a GUI? — /health `automationStack` + the shared $DISPLAY resolution
 mod backup;
+mod boot_stage; // How far the boot got toward binding the listener — read by the wedge detector
 mod build_drift;
 // Which RUNG answered for each capability this binary delivers — the spine of
 // the published-vs-development parity check
@@ -226,6 +227,10 @@ mod online_learning;
 mod orchestration_loop;
 mod orchestration_loop_configs;
 mod orchestrator;
+/// Kernel pool, kernel objects and OS process-creation latency, measured on
+/// EVERY instance by one `os-health` thread (plan
+/// `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`).
+mod os_health;
 mod otel;
 mod outbound_trace; // Plan 2026-07-08-ui-bridge-reach-and-verify-gated-flows P5 — redacted outbound-call trace
 mod paths;
@@ -235,6 +240,11 @@ mod pm_detect;
 mod process_capture;
 pub(crate) use qontinui_runner_lib::process_deadline;
 pub(crate) use qontinui_runner_lib::process_helpers;
+/// The durable record of every resource-guard refusal or deferral, posted to
+/// coord with the box's stats (plan
+/// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3). Every
+/// hook site is a `resource_guard` verdict.
+mod pressure_stop;
 /// Projects dashboard — the server-side join over the saved-project
 /// registry (`ProjectSnapshot`). See `commands::saved_projects` for the
 /// registry itself.
@@ -284,6 +294,7 @@ mod semantic_conventions;
 mod served_corpus;
 mod server_mode;
 mod session; // Plan 2026-05-22-coord-native-session-coordination Phase 2 — unified Session primitive
+mod session_placement; // Runner page/terminal/window placement on the session census + debounced early census post (plan 2026-11-16-runner-page-name-reaches-the-coord-session-identity-card, Phase 4)
 mod session_pr_reconciler; // Runner-local per-session PR attribution → project.session_prs (Terminal dropdown)
                            // Hook-free, runner-side WIP-attribution capture (mirrors fleet::tree_publisher).
                            // Reads each hosted session's transcript and POSTs file-edit attribution to
@@ -300,6 +311,10 @@ mod model_gateway;
 // pick up. Must come before any module that panics during static init.
 mod skills;
 mod slash_commands;
+/// The synchronous steps of a session spawn (the PTY create, the session-cwd
+/// provisioning), run on the blocking pool instead of an async worker. Plan
+/// 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2.
+mod spawn_off_worker;
 mod spawn_placement;
 mod spec_api;
 mod spec_experimentation;
@@ -842,6 +857,7 @@ const DEGRADED_PLACEHOLDER_DSN: &str = "postgresql://qontinui@127.0.0.1:1/qontin
     reason = "borrows the process-lived APP_RUNTIME during synchronous boot, predates the disallowed_types gate — migrate to a tokio::runtime::Handle; plan 2026-09-12-residual-work-from-the-april-2026-plan-audit"
 )]
 fn boot_embedded_pg(rt: &tokio::runtime::Runtime) -> Arc<crate::database::pg::PgDb> {
+    boot_stage::stamp(boot_stage::BootStage::EmbeddedPostgresBootstrap);
     // Honours `QONTINUI_EMBEDDED_PG_DIR` (blank ⇒ unset), falling back to the
     // machine-shared default. A temp/test runner sets it and gets a cluster of
     // its own — install dir, data dir, password file and attach probe all hang
@@ -1052,6 +1068,7 @@ fn select_db_arm(
         return boot_embedded_pg(rt);
     };
 
+    boot_stage::stamp(boot_stage::BootStage::ConfiguredPostgresConnect);
     info!(
         "Connecting to the configured PostgreSQL via profile '{}'",
         profile.source
@@ -1125,8 +1142,8 @@ enum ManifestMode {
     Json,
     /// `--capability-manifest-doc` — the GENERATED roster checked in at
     /// `docs/runner-capabilities.md`. A pure function of `CAPABILITY_SPECS`
-    /// and `Rung::ALL`, carrying no runtime value, which is what lets
-    /// `.github/workflows/capability-manifest-fresh.yml` gate it.
+    /// and `Rung::ALL`, carrying no runtime value, which is what lets the test
+    /// `the_checked_in_capability_doc_matches_a_fresh_render` gate it.
     Doc,
 }
 
@@ -1698,6 +1715,13 @@ fn main() {
     // `tests/arena_cap_is_mains_first_statement.rs` keeps it first.
     qontinui_runner_lib::malloc_tuning::apply_arena_cap_at_startup();
 
+    // Anchor the process clock (`health_monitor::MONOTONIC_EPOCH`) as early as
+    // possible: every boot-stage offset and the bind latency are measured from
+    // it, and the never-answered grace starts from it. This stamp precedes
+    // `init_logging`, so its log line goes nowhere; the stage is still
+    // recorded (it is the `+0` the later stage lines are offsets from).
+    boot_stage::stamp(boot_stage::BootStage::ProcessStart);
+
     // A SUBJECT runner (`QONTINUI_INSTANCE_ROOT` set) validates its launch env
     // and roots its locations BEFORE anything below reads a path; a no-op for
     // the primary. Right after the arena cap, while still single-threaded —
@@ -1858,6 +1882,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start health monitoring to detect resource exhaustion
     health_monitor::start_health_monitor();
+    boot_stage::stamp(boot_stage::BootStage::HealthMonitorStarted);
+
+    // Kernel objects, kernel pool and OS process-creation latency (plan
+    // `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`
+    // D1): ONE `os-health` std::thread, started here on EVERY instance —
+    // primary, secondary/temp, with or without a coord credential. It is
+    // deliberately NOT behind `fleet::machine_state_publish_allowed` or the
+    // secondary-instance gate (those govern PUBLISHING, which the primary's
+    // resource sampler still alone does), and it never runs on a tokio
+    // runtime: it must keep measuring while every runtime here is starved.
+    os_health::start();
 
     // Initialize Windows Job Object so spawned AI processes are auto-killed
     // if the runner crashes (safety net for the explicit tree kill in shutdown).
@@ -1958,7 +1993,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             .build()
             .expect("Failed to create tokio runtime for PG initialization");
 
+        boot_stage::stamp(boot_stage::BootStage::DatabaseArmSelect);
         let pg = select_db_arm(&rt, &profile);
+        boot_stage::stamp(boot_stage::BootStage::DevAppsAndOnlineLearning);
 
         // Gated on `pg_available_since_boot()` rather than on the arm: before
         // P4 `bootstrap_dev_apps` sat INSIDE the external arm's success branch,
@@ -1997,7 +2034,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Row 2 Phase 1: publish this runner's DeviceBudget to coord.devices
-    // (role = agent, max_concurrent_agents derived from RAM via §3.2 policy).
+    // (the box's hardware and CI reservation; coord derives the agent count).
     // Best-effort — failures log a warning and the runner still boots.
     // Phase 3 (Unified Devices Registry): now POSTs to coord HTTP rather
     // than direct-PG UPSERT, with exponential-backoff retry preserving the
@@ -2051,6 +2088,13 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = plans_dir_migration::persist_env_plans_dir() {
         warn!("plans dir migration failed (non-fatal): {}", e);
     }
+
+    // The login-shell PATH read every hosted-session child's base PATH folds
+    // in (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path).
+    // It runs on its own thread with a hard timeout, so neither this boot nor
+    // any spawn waits for it; until it answers children get the cargo-home
+    // fallback dirs.
+    terminal::child_path::start_login_shell_read();
 
     // fleet heartbeat — see plan §5 and fleet.rs::spawn_heartbeat.
     //
@@ -2112,6 +2156,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // The `runner_database` report rides this thread too: it must
+                // keep reporting when the box is in trouble, which is exactly
+                // when the publishers runtime is blocked.
+                fleet::database_report::spawn_database_report_publisher();
                 // Park this thread's runtime forever so the spawned
                 // interval task keeps ticking for the runner's lifetime.
                 std::future::pending::<()>().await;
@@ -2727,6 +2775,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // plugin — it would prevent them from starting since they share the same binary.
     let is_secondary_instance = instance::is_secondary();
 
+    boot_stage::stamp(boot_stage::BootStage::TauriBuilder);
     let mut builder = tauri::Builder::default();
 
     if !is_secondary_instance {
@@ -2899,6 +2948,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::ai_session::commit_session_progress,
             commands::ai_session::create_ai_session,
             coord_drain_state::coord_drain_state_get,
+            os_health::os_health_get,
             commands::operator_doors::operator_run_prompt,
             commands::operator_doors::operator_run_unified_workflow,
             commands::operator_doors::operator_execute_inline_workflow,
@@ -2994,8 +3044,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::checkpoints::checkpoint_list_active,
             commands::checkpoints::checkpoint_save,
             commands::checkpoints::checkpoint_status,
-            commands::checkpoints::session_create,
-            commands::checkpoints::session_update_status,
             commands::checkpoints::setting_get,
             commands::checkpoints::setting_set,
             commands::checkpoints::settings_get_all,
@@ -3655,6 +3703,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_record_open,
             commands::terminal::terminal_session_rebind_terminal,
             commands::terminal::terminal_set_title,
+            commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
@@ -3820,6 +3869,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         // deleted as each module moves.
         .setup(|app| {
             info!("Tauri application setup starting");
+            boot_stage::stamp(boot_stage::BootStage::TauriSetup);
 
             // Capture the primary's boot instant ONCE, synchronously, before
             // anything can serve a request. It is the reference the PID-reuse
@@ -3882,6 +3932,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // heartbeats from `agent_claims`) can emit Tauri events
             // to the webview without taking an AppHandle parameter.
             tauri_app_handle::set(app.handle().clone());
+            boot_stage::stamp(boot_stage::BootStage::AppHandleSet);
 
             // Plan 2026-05-24-federation-verify-and-gitop.md Phase 4 —
             // initialize the process-wide observable-bridge registry.
@@ -4904,6 +4955,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                         let open = poll_lifecycle_store.open_records();
                         let live = poll_tm.list();
+
+                        // Remember what this boot has seen come back (and
+                        // each row's finished / closed-by-user reading)
+                        // before `prune` can delete the row a day after it
+                        // closes — the since-restart report reads through
+                        // this memory (plan
+                        // 2026-11-20-since-restart-back-sessions-turn-missing-when-registry-rows-prune).
+                        session::session_ledger::observe_tick(&poll_lifecycle_store, live.iter().cloned());
 
                         // Keep the SHARED always-on identity shim dir alive
                         // while any terminal is running. Materializing it is the
@@ -5999,6 +6058,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         is_secondary,
                     };
 
+                    boot_stage::stamp(boot_stage::BootStage::MainWindowBuild);
                     match webview_recovery::build_main_window(app.handle(), &spec) {
                         Ok(win) => {
                             // Phase 1a: subscribe to WebView2 `ProcessFailed` so a
@@ -6085,6 +6145,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             info!("Starting MCP API server on port {}", api_port);
             let mcp_app_handle = app.handle().clone();
             let mcp_instance_manager = app.state::<Arc<instance_manager::InstanceManager>>().inner().clone();
+            boot_stage::stamp(boot_stage::BootStage::ApiServerSpawn);
             tauri::async_runtime::spawn(async move {
                 info!("MCP API server task starting...");
                 match mcp_api::start_server(mcp_app_state, mcp_rag_state, mcp_app_handle, api_port, mcp_instance_manager).await {
@@ -6888,8 +6949,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `pick_best_account`. Its account half is served from the
                 // probe cache the startup refresh just filled.
                 tauri::async_runtime::spawn(async {
-                    let mut tick =
-                        tokio::time::interval(tokio::time::Duration::from_secs(10 * 60));
+                    let mut tick = tokio::time::interval(
+                        ai_provider::usage_probe::FLEET_USAGE_REPORT_INTERVAL,
+                    );
                     loop {
                         tick.tick().await;
                         commands::ai_settings::refresh_fleet_usage_report().await;
@@ -7088,6 +7150,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             info!("Tauri application setup complete");
+            boot_stage::stamp(boot_stage::BootStage::SetupComplete);
             Ok(())
         })
         .on_window_event(|window, event| {

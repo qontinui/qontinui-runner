@@ -581,6 +581,10 @@ pub fn export_all_schemas() -> Value {
     add!("TerminalInfo", qtm::TerminalInfo);
     add!("TerminalOutputEvent", qtm::TerminalOutputEvent);
     add!("TerminalExitEvent", qtm::TerminalExitEvent);
+    add!("TerminalLayout", qtm::TerminalLayout);
+    add!("TerminalLayoutRunner", qtm::TerminalLayoutRunner);
+    add!("TerminalLayoutPage", qtm::TerminalLayoutPage);
+    add!("TerminalLayoutSession", qtm::TerminalLayoutSession);
 
     // ── runner-local: findings (Tauri `finding_detected` / `finding_resolved`
     // payloads). Distinct from `qontinui_types::verification::Finding`
@@ -733,11 +737,9 @@ pub fn export_all_schemas() -> Value {
     add!("DomainAssignment", qv::DomainAssignment);
     add!("WorkerStatus", qv::WorkerStatus);
     add!("WorkerInstance", qv::WorkerInstance);
-    add!("WorkerCoordinationMessage", qv::WorkerCoordinationMessage);
     add!("WorkerSignal", qv::WorkerSignal);
     add!("Finding", qv::Finding);
     add!("Confidence", qv::Confidence);
-    add!("ExtendIterationsRequest", qv::ExtendIterationsRequest);
     add!("CriterionOverride", qv::CriterionOverride);
     add!("OverrideCollection", qv::OverrideCollection);
     add!("StageTransition", qv::StageTransition);
@@ -1233,11 +1235,20 @@ mod tests {
         // - VerificationAgentContext (its only producer, the orchestrator
         // verifier's context builder, went with the types above; coord
         // finding 7c536351) = 619.
+        // + the 4 terminal-layout types (TerminalLayout, TerminalLayoutRunner,
+        // TerminalLayoutPage, TerminalLayoutSession — the GET /terminal-layout
+        // body, plan
+        // 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days
+        // Phase 1) = 623.
+        // - WorkerCoordinationMessage and ExtendIterationsRequest (no producer
+        // and no consumer; deleted from qontinui-types, plan
+        // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
+        // Phase 9) = 621.
         // + the 41 session-4e runner-local types (9 execution-status, 13 known
         // issues, 17 skills, 2 action-plan responses; plan
-        // 2026-09-12-residual-work-from-the-april-2026-plan-audit Phase 3) = 660.
-        // The codegen's "Processing N top-level types" line should read 660 here.
-        assert_eq!(obj.len(), 660, "Expected 660 schema entries");
+        // 2026-09-12-residual-work-from-the-april-2026-plan-audit Phase 3) = 662.
+        // The codegen's "Processing N top-level types" line should read 662 here.
+        assert_eq!(obj.len(), 662, "Expected 662 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1246,11 +1257,21 @@ mod tests {
             "IterationVerificationResults",
             "TaskCompletionResult",
             "VerificationAgentContext",
+            "WorkerCoordinationMessage",
+            "ExtendIterationsRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),
-                "{removed} was deleted with the orchestrator verifier and must not be exported"
+                "{removed} has no producer and must not be exported"
             );
+        }
+        for layout in [
+            "TerminalLayout",
+            "TerminalLayoutRunner",
+            "TerminalLayoutPage",
+            "TerminalLayoutSession",
+        ] {
+            assert!(obj.contains_key(layout), "Missing {layout} schema");
         }
         for recurring in [
             "ManagedBy",
