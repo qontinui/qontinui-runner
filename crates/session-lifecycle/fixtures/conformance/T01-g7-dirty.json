@@ -1,0 +1,48 @@
+{
+ "id": "T01",
+ "cell": "g7-dirty",
+ "title": "G7 alone holds it: a finished session whose tree carries 35 unpushed commits",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T1 | `b165b863` (CL-19): finished since 10-16, `shell`, 2 bash children, 2 real prompts after, dirty, 35 unpushed commits | WithdrawFinish, then Observe — never Close | drop G2, G3 or G7 (each alone holds it; each is dropped in turn) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D18",
+    "action": "continue",
+    "message": "DirtyTree"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "custody",
+   "at": -1,
+   "trees": [
+    [
+     "/w/qontinui-schemas",
+     {
+      "c": "dirty",
+      "reason": "35 unpushed commits"
+     }
+    ]
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropG7"
+   ],
+   "why": "without G7 the session closes over 35 unpushed commits"
+  }
+ ]
+}

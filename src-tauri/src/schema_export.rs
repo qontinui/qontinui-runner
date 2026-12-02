@@ -679,11 +679,9 @@ pub fn export_all_schemas() -> Value {
     add!("DomainAssignment", qv::DomainAssignment);
     add!("WorkerStatus", qv::WorkerStatus);
     add!("WorkerInstance", qv::WorkerInstance);
-    add!("WorkerCoordinationMessage", qv::WorkerCoordinationMessage);
     add!("WorkerSignal", qv::WorkerSignal);
     add!("Finding", qv::Finding);
     add!("Confidence", qv::Confidence);
-    add!("ExtendIterationsRequest", qv::ExtendIterationsRequest);
     add!("CriterionOverride", qv::CriterionOverride);
     add!("OverrideCollection", qv::OverrideCollection);
     add!("StageTransition", qv::StageTransition);
@@ -997,7 +995,12 @@ pub fn export_all_schemas() -> Value {
     // single reference site. (1) ──
     add!("ImageSlotSpec", qis::ImageSlotSpec);
 
-    Value::Object(m)
+    // Sorted recursively: schemars stores a schema as a `serde_json::Value`,
+    // and with `preserve_order` on (pulled in by `agent-client-protocol`)
+    // properties and `$defs` would follow declaration order, rewriting every
+    // generated TS/Python file in qontinui-schemas. Sorting restores the
+    // alphabetical order the checked-in generated types were built from.
+    crate::util::json_canon::sort_keys(Value::Object(m))
 }
 
 #[cfg(test)]
@@ -1119,10 +1122,14 @@ mod tests {
         // body, plan
         // 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days
         // Phase 1) = 623.
+        // - WorkerCoordinationMessage and ExtendIterationsRequest (no producer
+        // and no consumer; deleted from qontinui-types, plan
+        // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
+        // Phase 9) = 621.
         // + CommandOutput (the scheduler Command task's output policy,
-        // qontinui-schemas#356) = 624.
-        // The codegen's "Processing N top-level types" line should read 624 here.
-        assert_eq!(obj.len(), 624, "Expected 624 schema entries");
+        // qontinui-schemas#356) = 622.
+        // The codegen's "Processing N top-level types" line should read 622 here.
+        assert_eq!(obj.len(), 622, "Expected 622 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1131,10 +1138,12 @@ mod tests {
             "IterationVerificationResults",
             "TaskCompletionResult",
             "VerificationAgentContext",
+            "WorkerCoordinationMessage",
+            "ExtendIterationsRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),
-                "{removed} was deleted with the orchestrator verifier and must not be exported"
+                "{removed} has no producer and must not be exported"
             );
         }
         for layout in [
@@ -1224,5 +1233,33 @@ mod tests {
             schema_str.contains("ExecutorEvent") || schema_str.contains("event_type"),
             "AppEvent schema should reference its variants"
         );
+    }
+
+    /// Every object in the export iterates in sorted key order, whatever
+    /// serde_json's `preserve_order` says. The checked-in generated TS/Python
+    /// types in qontinui-schemas are built from this output, so a key order
+    /// that followed field declaration order would rewrite nearly every file.
+    #[test]
+    fn test_export_keys_are_sorted_recursively() {
+        fn assert_sorted(v: &Value, path: &str) {
+            match v {
+                Value::Object(m) => {
+                    let keys: Vec<&String> = m.keys().collect();
+                    let mut sorted = keys.clone();
+                    sorted.sort();
+                    assert_eq!(keys, sorted, "unsorted keys at {path}");
+                    for (k, child) in m {
+                        assert_sorted(child, &format!("{path}/{k}"));
+                    }
+                }
+                Value::Array(a) => {
+                    for (i, child) in a.iter().enumerate() {
+                        assert_sorted(child, &format!("{path}[{i}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_sorted(&export_all_schemas(), "");
     }
 }
