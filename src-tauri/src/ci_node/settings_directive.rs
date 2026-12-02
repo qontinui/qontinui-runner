@@ -416,8 +416,11 @@ pub(crate) enum ApplyOutcome {
     /// FETCHED with no `directive_id` / `requested_at`, so it cannot be
     /// ordered against what is on disk; nothing written.
     Unordered,
-    /// Validated and chosen, but `settings.json` could not be written (or its
-    /// base could not be read); the previous settings stand.
+    /// `settings.json` could not be written, or its base could not be read (or
+    /// the env write gate refused). Validation runs inside the writer, so a
+    /// directive that WOULD have been refused also lands here when the base is
+    /// unreadable; nothing is written either way and the previous settings
+    /// stand.
     PersistFailed(String),
 }
 
@@ -744,7 +747,7 @@ mod tests {
         let _amb = crate::test_env::isolated_ambient();
         seed(current(true));
 
-        apply(lean_directive());
+        apply_live(lean_directive());
 
         let after = crate::settings::get_ci_node_settings();
         // The directive was persisted, not refused — without these a kept
@@ -773,7 +776,7 @@ mod tests {
             "canonical_converge": false,
         }))
         .expect("parses");
-        apply(d);
+        apply_live(d);
 
         let after = crate::settings::get_ci_node_settings();
         assert!(after.enabled, "the directive must have been applied");
@@ -794,7 +797,10 @@ mod tests {
         let mut d = directive();
         d.canonical_converge = Some(false);
         d.repo_allowlist = vec!["*".to_string()];
-        apply(d);
+        assert!(
+            matches!(apply_live(d), ApplyOutcome::Refused(_)),
+            "a wildcard allowlist must be refused, not skipped for another reason"
+        );
 
         assert_eq!(crate::settings::get_ci_node_settings(), before);
     }
