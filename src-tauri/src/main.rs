@@ -2034,7 +2034,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Row 2 Phase 1: publish this runner's DeviceBudget to coord.devices
-    // (role = agent, max_concurrent_agents derived from RAM via §3.2 policy).
+    // (the box's hardware and CI reservation; coord derives the agent count).
     // Best-effort — failures log a warning and the runner still boots.
     // Phase 3 (Unified Devices Registry): now POSTs to coord HTTP rather
     // than direct-PG UPSERT, with exponential-backoff retry preserving the
@@ -2156,6 +2156,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // The `runner_database` report rides this thread too: it must
+                // keep reporting when the box is in trouble, which is exactly
+                // when the publishers runtime is blocked.
+                fleet::database_report::spawn_database_report_publisher();
                 // Park this thread's runtime forever so the spawned
                 // interval task keeps ticking for the runner's lifetime.
                 std::future::pending::<()>().await;
@@ -3699,6 +3703,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_record_open,
             commands::terminal::terminal_session_rebind_terminal,
             commands::terminal::terminal_set_title,
+            commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
