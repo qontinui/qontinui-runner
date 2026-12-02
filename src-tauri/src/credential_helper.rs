@@ -2677,8 +2677,12 @@ mod tests {
         let stale = temp.path().join("qontinui-git-cred-worktree-session.json");
         install_and_record(&wt, &stale);
         let recorded = git_local_config_file(&wt).unwrap();
+        // Canonicalize both sides: on Windows git reports the long path while
+        // `tempdir()` may hand back an 8.3 short form (`RUNNER~1`).
         assert!(
-            recorded.starts_with(main.path().join(".git").join("worktrees")),
+            std::fs::canonicalize(&recorded).unwrap().starts_with(
+                std::fs::canonicalize(main.path().join(".git").join("worktrees")).unwrap()
+            ),
             "precondition: the install is recorded in the worktree's own config.worktree, \
              got {}",
             recorded.display()
