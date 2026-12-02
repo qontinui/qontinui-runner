@@ -101,10 +101,7 @@ fn run_claude_cli_with_file(
     // spawned process carries an id in argv for the fleet's census), and the
     // model override when there is one.
     let session_id = crate::claude_session::runner::one_shot_session_id_args();
-    let model_flag = model_override
-        .map(|m| format!(" --model {}", m))
-        .unwrap_or_default();
-    let print_flags = format!("--print {} {}{}", session_id[0], session_id[1], model_flag);
+    let print_flags = print_flags(&session_id, model_override);
     let script = file_mode_script(
         effective_mode,
         config_dir,
@@ -155,6 +152,15 @@ fn run_claude_cli_with_file(
             AiResponse::error(error_msg)
         }
     }
+}
+
+/// The flags after the program for a file-piped one-shot: `--print`, the minted
+/// session-id pair, then the model override when there is one.
+fn print_flags(session_id: &[String; 2], model_override: Option<&str>) -> String {
+    let model_flag = model_override
+        .map(|m| format!(" --model {}", m))
+        .unwrap_or_default();
+    format!("--print {} {}{}", session_id[0], session_id[1], model_flag)
 }
 
 /// The shell script the file-piping one-shot hands its interpreter, per
@@ -571,7 +577,7 @@ fn process_cli_output(output: std::process::Output) -> AiResponse {
 mod tests {
     use super::{
         arg_mode_argv, build_scorer_command, build_scorer_command_with_session_id_args,
-        file_mode_script,
+        file_mode_script, print_flags,
     };
     use crate::settings::CliExecutionMode;
 
@@ -705,6 +711,16 @@ mod tests {
                 "--model",
                 "haiku"
             ]
+        );
+    }
+
+    #[test]
+    fn print_flags_orders_print_then_id_then_model() {
+        let id = ["--session-id".to_string(), ID.to_string()];
+        assert_eq!(print_flags(&id, None), format!("--print --session-id {ID}"));
+        assert_eq!(
+            print_flags(&id, Some("haiku")),
+            format!("--print --session-id {ID} --model haiku")
         );
     }
 
