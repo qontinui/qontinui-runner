@@ -231,6 +231,15 @@ pub struct BufferQuery {
     pub decoded: Option<bool>,
     #[serde(default)]
     pub strip_ansi: Option<bool>,
+    /// Whether the read acks the pane's flow control
+    /// (`TerminalSession::reset_flow_control`). Default `true`: the
+    /// relay-allowed route and a reconnecting pane rely on the reset.
+    /// `?ack=false` is the side-effect-free read a witness takes (plan
+    /// `2026-10-28-one-session-lifecycle-authority` Phase 81). Every response
+    /// echoes what happened as `flow_control_reset`; a reader that sees no echo
+    /// is talking to an older build, which ignores this and acks.
+    #[serde(default)]
+    pub ack: Option<bool>,
 }
 
 /// Request body for submitting a prompt to an interactive TUI in the terminal.
@@ -753,6 +762,9 @@ pub async fn write_terminal_handler(
 ///
 /// Default (no query): base64-encoded raw PTY bytes for byte-fidelity callers
 /// (WS scrollback, reproducible replays).
+///
+/// `?ack=false` (any shape) skips the flow-control reset a read otherwise
+/// does; every shape carries `"flow_control_reset": <bool>` saying which.
 pub async fn get_buffer_handler(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -769,7 +781,7 @@ pub async fn get_buffer_handler(
 
     let (data, start_offset) = session.get_scrollback_buffer();
     let total_bytes_produced = session.info().total_bytes_produced;
-    session.reset_flow_control();
+    let flow_control_reset = ack_buffer_read(&session, query.ack.unwrap_or(true));
 
     // Main-canonical short-circuit: `?format=text` returns the nested
     // `{ data: { text } }` shape for ergonomic consumers (b318ae5ae).
@@ -780,6 +792,7 @@ pub async fn get_buffer_handler(
             "data": { "text": text },
             "start_offset": start_offset,
             "total_bytes_produced": total_bytes_produced,
+            "flow_control_reset": flow_control_reset,
         }))));
     }
 
@@ -805,7 +818,17 @@ pub async fn get_buffer_handler(
         "data": data_value,
         "start_offset": start_offset,
         "total_bytes_produced": total_bytes_produced,
+        "flow_control_reset": flow_control_reset,
     }))))
+}
+
+/// A buffer read's flow-control side effect: reset it when `ack`, leave it
+/// untouched otherwise. Returns whether it reset, which the response echoes.
+fn ack_buffer_read(session: &crate::terminal::session::TerminalSession, ack: bool) -> bool {
+    if ack {
+        session.reset_flow_control();
+    }
+    ack
 }
 
 /// Submit a prompt to an interactive TUI running in the terminal (e.g.
@@ -2075,5 +2098,43 @@ mod tests {
             paths.len(),
             registered
         );
+    }
+
+    // ---- `?ack=false` buffer read (lifecycle plan Phase 81) ----------------
+
+    /// A side-effect-free read leaves the acked counter where it was; a
+    /// default read raises it to sent — the mutation partner: the same session
+    /// and gap, the only difference the flag.
+    #[test]
+    fn an_ack_false_buffer_read_leaves_flow_control_untouched() {
+        let session = crate::terminal::session::tests::make_test_session(std::sync::Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ));
+        session.count_sent_for_test(50_000);
+        session.ack(10_000);
+        assert_eq!(session.flow_counters_for_test(), (50_000, 10_000));
+
+        assert!(!ack_buffer_read(&session, false));
+        assert_eq!(
+            session.flow_counters_for_test(),
+            (50_000, 10_000),
+            "an ack=false read moved the acked counter"
+        );
+
+        assert!(ack_buffer_read(&session, true));
+        assert_eq!(
+            session.flow_counters_for_test(),
+            (50_000, 50_000),
+            "a default read did not reset flow control"
+        );
+    }
+
+    /// `ack` is absent (so a default read acks) unless the query names it.
+    #[test]
+    fn buffer_query_ack_defaults_to_absent() {
+        let q: BufferQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(q.ack, None);
+        let q: BufferQuery = serde_json::from_value(serde_json::json!({"ack": false})).unwrap();
+        assert_eq!(q.ack, Some(false));
     }
 }

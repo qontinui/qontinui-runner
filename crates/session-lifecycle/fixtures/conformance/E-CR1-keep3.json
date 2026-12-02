@@ -1,0 +1,175 @@
+{
+ "id": "E-CR1",
+ "cell": "keep3",
+ "title": "E-CR1 cell keep3: S reads armed exactly when work is scheduled",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CR1",
+  "note": "the keep3 cell's S reconstruction from its content-free trim (keepalive on, launch-env.txt); the session is set finished and attended so S alone decides: armed -> D13 finished_yet_armed, empty -> Close. Armed samples 2 s before the first and last fire; the end sample at the end event + the record's needed window.",
+  "files": [
+   {
+    "path": "experiments/E-CR1/keep3/transcript.trim.jsonl",
+    "sha256": "4d34b1b5b43756d732b1ee0bd05bd222942b15762dd08b86665fac8c62ca3e1f"
+   },
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   },
+   {
+    "path": "experiments/E-CR1/results.json",
+    "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+   },
+   {
+    "path": "experiments/E-CR1/launch-env.txt",
+    "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 2.641233,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 22.679983,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed",
+    "axes": {
+     "selfcont": "KeepaliveInferred { at: Timestamp(1795739580000)"
+    }
+   }
+  },
+  {
+   "now": 23.64665,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 45.248367,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "t0_ms": 1795738159746,
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -1
+   ],
+   "keepalive_flag": "true",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": 1.0,
+     "origin": "human"
+    },
+    {
+     "r": "wakeup",
+     "at": 1.0368,
+     "target": 2.6709,
+     "stop": false
+    },
+    {
+     "r": "turn_end",
+     "at": 1.05345,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 2.674567
+    },
+    {
+     "r": "queue",
+     "at": 2.674617,
+     "id": "q1"
+    },
+    {
+     "r": "queue",
+     "at": 2.675033,
+     "id": "q1",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 2.67645,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 2.693867,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 23.679983
+    },
+    {
+     "r": "queue",
+     "at": 23.680033,
+     "id": "q2"
+    },
+    {
+     "r": "queue",
+     "at": 23.6804,
+     "id": "q2",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 23.6814,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 23.698367,
+     "loop": true
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "DropKeepaliveRule"
+   ],
+   "why": "never arm: the keepalive window reads empty"
+  },
+  {
+   "mutations": [
+    "NoKeepaliveBudget"
+   ],
+   "why": "the keepalive's own tick re-arms"
+  },
+  {
+   "mutations": [
+    "NoFireConsume"
+   ],
+   "why": "a fire does not consume its one-shot"
+  },
+  {
+   "mutations": [
+    "NoKeepaliveRound"
+   ],
+   "why": "the keepalive time not rounded up to the minute"
+  }
+ ]
+}

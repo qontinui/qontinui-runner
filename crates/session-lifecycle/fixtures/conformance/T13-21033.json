@@ -1,0 +1,154 @@
+{
+ "id": "T13",
+ "cell": "21033",
+ "title": "the 10th: claude 21033 with 8 bash children is held",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T13 | the 10 coord-finished sessions vetoed by `live_children` (9 shim-only; pid 21033 with 8 bash children) | the 9 Close when G1-G9 hold; the 10th is held | as T12; and counting bash as infrastructure must fail on the 10th |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D5",
+    "action": "observe",
+    "observe": "Delegated"
+   }
+  }
+ ],
+ "readers": {
+  "children": {
+   "claude_pid": 1893,
+   "table": [
+    {
+     "pid": 1893,
+     "ppid": 1907422,
+     "image": "claude",
+     "start": 1793827619
+    },
+    {
+     "pid": 11153,
+     "ppid": 1893,
+     "image": "python3",
+     "start": 1793827620,
+     "argv": [
+      "/usr/bin/python3",
+      "/home/user/Projects/qontinui-root/qontinui-claude-config/scripts/coord-mcp-shim.py",
+      "--credential",
+      "/home/user/.qontinui/coord-mcp-shim/0123456789abcdef.json"
+     ]
+    },
+    {
+     "pid": 90000,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1000,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90001,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1001,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90002,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1002,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90003,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1003,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90004,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1004,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90005,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1005,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90006,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1006,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    },
+    {
+     "pid": 90007,
+     "ppid": 1893,
+     "image": "bash",
+     "start": 1007,
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "-l",
+      "<redacted>"
+     ]
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "CountBashAsInfra"
+   ],
+   "why": "bash counted as infrastructure: the 10th closes over 8 live shells"
+  }
+ ]
+}

@@ -3526,7 +3526,7 @@ impl TerminalSession {
         if !shim_materializer::intercept_enabled() {
             return; // ships dark — byte-identical child env
         }
-        let port = crate::install_effects_producer::intercept::bound_port();
+        let port = crate::mcp::types::bound_port();
         // The MODE the terminal gets is resolved from the runner's OWN env
         // (`QONTINUI_INSTALL_INTERCEPT_MODE`; default observe, `gate` enables
         // Phase-3 gating, anything else fails open to observe — plan §3 step 3).
@@ -3617,7 +3617,7 @@ impl TerminalSession {
         // this port. Inject it even when install-interception is OFF so the
         // confirmation works out of the box (the var is shared but harmless when
         // install interception is dark — no install shims are on PATH then).
-        let port = crate::install_effects_producer::intercept::bound_port();
+        let port = crate::mcp::types::bound_port();
         cmd.env(shim_materializer::PORT_ENV, port.to_string());
 
         // ---- Claude SessionStart hook delivery (plan §4, Phase 2) -----------
@@ -4807,6 +4807,23 @@ impl TerminalSession {
     /// against the real gate and coalescer.
     pub fn reset_flow_control(&self) {
         self.reset_flow_control_around(|| {});
+    }
+
+    /// `(bytes_sent, bytes_acked)`, for a test outside this module that
+    /// asserts on flow control. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn flow_counters_for_test(&self) -> (u64, u64) {
+        (
+            self.bytes_sent.load(Ordering::Acquire),
+            self.bytes_acked.load(Ordering::Acquire),
+        )
+    }
+
+    /// Count `len` bytes as sent, as the reader does before an emit. Test
+    /// builds only.
+    #[cfg(test)]
+    pub(crate) fn count_sent_for_test(&self, len: u64) {
+        self.bytes_sent.fetch_add(len, Ordering::Release);
     }
 
     /// [`Self::reset_flow_control`], running `between` after `sent` is read and
@@ -6572,6 +6589,12 @@ pub(crate) mod tests {
         /// How many times the pane's process was killed.
         pub(crate) fn kills(&self) -> usize {
             self.io.kills()
+        }
+
+        /// The scripted `claude` exits, as it does once a typed `/exit` is
+        /// honoured: every later probe of the pane finds none.
+        pub(crate) fn claude_leaves(&self) {
+            self._scripted.claude_leaves();
         }
     }
 
