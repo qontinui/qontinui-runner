@@ -2913,6 +2913,13 @@ async fn health(
         // snapshot that gated it. `notifySocket: false` = inert (every
         // desktop/dev runner); `lastDecision: null` = UNKNOWN, not healthy.
         "sdNotify": crate::sd_notify::health_json(),
+        // The runner-owned Claude CLI updater (plan 2026-11-26-runner-cli-
+        // updater-fails-silently-on-a-read-only-install-dir, Phase 2): the last
+        // tick's decision and versions, the last install's outcome (persisted,
+        // so a restart serves it as `fromPriorProcess`), and `inProgress`.
+        // `null` = the updater has not ticked yet (UNKNOWN);
+        // `{"updaterRunsHere": false}` = no updater in this process (secondary).
+        "cliUpdate": crate::claude_cli_update::health_json(),
         // The six per-tenant egress switches (plan
         // 2026-10-10-spec-front-end-phase-9-generic-boundary, Phase 7): for
         // each flow, whether it may send right now, which rung decided it
@@ -6305,6 +6312,10 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // Plan 2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy
     // Phase 3: the agent upstream-adopt (identical body, latest publication only).
     "coord_adopt_upstream_prompt_document",
+    // The operator's agent-action exception list, read-only (coord plan
+    // `2026-11-27-every-action-is-agent-performable-unless-on-the-operator-exception-list`
+    // Phase 2).
+    "coord_agent_action_exceptions",
     "coord_agent_registry_effective",
     // Plan 2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type
     // Phase 4: admits the report the agent-spawn guard hook is to send (plan
@@ -6543,6 +6554,11 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_session_worktrees",
     "coord_sessions_unfinished",
     "coord_set_gate_audience",
+    // Plan 2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to
+    // Phase 6, allowlisted ahead of coord: the tool itself is that plan's coord
+    // Phase 3 (set the session's default tenant for resource-less calls,
+    // admitted against `may_act_in`). Until it lands coord answers unknown-tool.
+    "coord_set_session_tenant",
     "coord_signature",
     "coord_slo_metrics",
     "coord_snooze_gate",
@@ -9849,6 +9865,20 @@ async fn coord_mcp_apply_tenant_verdict(
                 None,
             ),
         };
+    // A routed answer (plan 2026-11-29-a-session-acts-in-the-tenant-each-
+    // operation-belongs-to Phase 6) is judged against the tenants this device
+    // holds. That read touches secure storage, so it is made only when an
+    // answer actually carries a ROUTED `acting_tenant` stamp — coord also
+    // stamps `source: claim` on most resource-naming calls, which never
+    // consult the held set.
+    let held = if crate::coord_mcp_tenant::response_has_routed_answer(&response) {
+        coord_mcp_held_tenants().await
+    } else {
+        crate::coord_mcp_tenant::HeldTenants {
+            held: std::collections::BTreeSet::new(),
+            unread: Some("not read: the answer carries no routed acting_tenant stamp".to_string()),
+        }
+    };
     let key = nonce.unwrap_or("").to_string();
     let mut claim_first_notice = || crate::coord_mcp_tenant::claim_unverified_notice(&key);
     let (out, verdicts) = crate::coord_mcp_tenant::apply_tenant_verdict(
@@ -9856,23 +9886,61 @@ async fn coord_mcp_apply_tenant_verdict(
         response,
         &expected,
         caller_named.as_ref(),
+        &held,
         &mut claim_first_notice,
     );
     for v in &verdicts {
-        if let crate::coord_mcp_tenant::TenantVerdict::Mismatch { expected, answered } = &v.verdict
-        {
-            warn!(
-                verdict = "mismatch",
-                expected_tenant = %expected.label(),
-                expected_source = %expected.source,
-                answered_tenant = ?answered.tenant_id,
-                "coord-mcp proxy: a coord answer came from a different tenant than this \
-                 session's working directory implies — annotated TENANT MISMATCH"
-            );
+        match &v.verdict {
+            crate::coord_mcp_tenant::TenantVerdict::Mismatch { expected, answered } => {
+                warn!(
+                    verdict = "mismatch",
+                    expected_tenant = %expected.label(),
+                    expected_source = %expected.source,
+                    answered_tenant = ?answered.tenant_id,
+                    "coord-mcp proxy: a coord answer came from a different tenant than this \
+                     session's working directory implies — annotated TENANT MISMATCH"
+                );
+            }
+            crate::coord_mcp_tenant::TenantVerdict::Routed {
+                answered,
+                source,
+                held: crate::coord_mcp_tenant::RoutedHeld::Unheld { held },
+            } => {
+                warn!(
+                    verdict = "mismatch",
+                    routed_source = %source,
+                    answered_tenant = ?answered.tenant_id,
+                    held_tenants = ?held,
+                    "coord-mcp proxy: coord routed a call to a tenant this device holds no \
+                     credential for — annotated TENANT MISMATCH (a coord routing defect)"
+                );
+            }
+            _ => {}
         }
     }
     crate::coord_mcp_tenant::record_verdicts(nonce, &verdicts);
     out
+}
+
+/// The tenants this device holds a credential for, as a routed answer's
+/// verdict reads them ([`crate::coord_mcp_tenant::HeldTenants`], composed by
+/// [`crate::auth::HeldDeviceTenants::positively_held`]). Read on the blocking
+/// pool, since it touches secure storage. A route that could not be read is
+/// named in `unread`, so "not held" is never inferred from it.
+async fn coord_mcp_held_tenants() -> crate::coord_mcp_tenant::HeldTenants {
+    let read = tokio::task::spawn_blocking(|| {
+        let (held, unread) = crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new())
+            .positively_held();
+        crate::coord_mcp_tenant::HeldTenants {
+            held,
+            unread: unread.map(|e| e.to_string()),
+        }
+    })
+    .await;
+    read.unwrap_or_else(|e| crate::coord_mcp_tenant::HeldTenants {
+        held: std::collections::BTreeSet::new(),
+        unread: Some(format!("the held-tenant read did not complete ({e})")),
+    })
 }
 
 /// The ONLY coord READ routes the nonce-gated read passthrough may reach:
