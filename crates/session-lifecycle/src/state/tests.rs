@@ -88,7 +88,15 @@ fn known(now: u64) -> SessionState {
     s.input = Observed::new(Input::Clear, t(now));
     s.work = Observed::new(Declared::Undeclared, t(now));
     s.owned = Observed::new(OwnedAxis::Known, t(now));
-    s.custody = Observed::new(CustodyAxis::Known(vec![]), t(now));
+    s.custody = Observed::new(
+        CustodyAxis::Known(vec![(
+            "/t".into(),
+            Custody::Clean {
+                evidence: "e".into(),
+            },
+        )]),
+        t(now),
+    );
     s.revived = Observed::new(Tri::False, t(now));
     s.coord_finished = Observed::new(Tri::False, t(now));
     s
@@ -381,7 +389,15 @@ fn finished_sub_phases() {
         phase_of(&s, none, false, t(now)),
         Phase::Stopped(Stopped::FinishedUnverified)
     );
-    s.custody = Observed::new(CustodyAxis::Known(vec![]), t(now));
+    s.custody = Observed::new(
+        CustodyAxis::Known(vec![(
+            "/t".into(),
+            Custody::Clean {
+                evidence: "e".into(),
+            },
+        )]),
+        t(now),
+    );
     s.revived = Observed::new(Tri::True, t(now));
     assert_eq!(
         phase_of(&s, none, false, t(now)),
