@@ -1334,6 +1334,17 @@ pub(crate) fn record_session_open(
             ("default".to_string(), 0, working_dir, title)
         }
     };
+    // An ADOPTION of an id that already has a record keeps that record's own
+    // `working_dir` and title: the working dir is the transcript key (the
+    // project folder the conversation lives under), and the pane's startup
+    // row may sit in another worktree. Only the layout follows the pane.
+    let (working_dir, title) = match (guard.is_some(), existing.as_ref()) {
+        (true, Some(ex)) if ex.working_dir.as_deref().is_some_and(|w| !w.is_empty()) => (
+            ex.working_dir.clone().unwrap_or_default(),
+            ex.title.clone().unwrap_or(title),
+        ),
+        _ => (working_dir, title),
+    };
     let page_id = live_page.map(str::to_string).unwrap_or(page_id);
     // config_dir: the hook DOES know the real account (CLAUDE_CONFIG_DIR) —
     // take it when present, but never erase a known one with None. The terminal
