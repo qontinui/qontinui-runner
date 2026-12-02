@@ -999,9 +999,21 @@ pub async fn ui_bridge_get_element_state_handler(
     let projection = match StateProjection::from_raw_query(raw.as_deref()) {
         Ok(p) => p,
         Err(refusal) => {
-            let mut body = api_error(refusal.message);
-            body.code = Some(REFUSAL_CODE.to_string());
-            return Err((StatusCode::BAD_REQUEST, Json(body)));
+            let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
+                REFUSAL_CODE,
+                StatusCode::BAD_REQUEST,
+                Some(&refusal.message),
+                None,
+                None,
+            );
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error_with_refusal(
+                    refusal.message,
+                    REFUSAL_CODE,
+                    typed,
+                )),
+            ));
         }
     };
 
