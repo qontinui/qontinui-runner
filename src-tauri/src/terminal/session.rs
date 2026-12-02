@@ -5551,6 +5551,20 @@ impl TerminalSession {
         self.is_alive.load(Ordering::Relaxed)
     }
 
+    /// Whether the pane's process REALLY exited, as opposed to a handoff
+    /// detach. A handoff close (or an abandoned one) clears `is_alive` while
+    /// the process lives on in its holder, so `!is_alive()` alone reads a
+    /// detach as an exit. The waiter clears `is_alive` before it records the
+    /// exit snapshot, so the snapshot alone would miss a just-exited pane:
+    /// an exit is a cleared `is_alive` with either a snapshot or no handoff
+    /// intent (a handoff records its intent before it clears the flag, and a
+    /// holder that died under a handoff records a snapshot).
+    pub fn has_really_exited(&self) -> bool {
+        !self.is_alive()
+            && (self.exit_snapshot().is_some()
+                || CloseIntent::load(&self.close_intent) != CloseIntent::Handoff)
+    }
+
     /// The waiter's frozen exit facts and exit instant, `None` while the
     /// process runs. See the `exit_snapshot` field.
     pub fn exit_snapshot(&self) -> Option<(PaneExitFacts, std::time::Instant)> {
@@ -11504,6 +11518,38 @@ pub(crate) mod tests {
         assert_eq!(closes.load(Ordering::SeqCst), 1, "the coord row is closed");
         assert!(facts.lock().unwrap().unwrap().close_requested);
         assert_eq!(session.exit_code(), Some(1));
+    }
+
+    /// A handoff detach clears `is_alive` while the process lives on, so it
+    /// is not a real exit; an ordinary cleared flag and a holder that died
+    /// under a handoff (snapshot recorded) are.
+    #[test]
+    fn a_handoff_detach_is_not_a_real_exit() {
+        let io = Arc::new(FakeHolderIo::holder());
+        let (session, _) = handoff_fixture(io, "really-exited");
+        session.set_alive_for_test(true);
+        assert!(!session.has_really_exited(), "a live pane has not exited");
+        session.set_alive_for_test(false);
+        assert!(
+            session.has_really_exited(),
+            "a cleared flag with no handoff is an exit"
+        );
+        CloseIntent::Handoff.store(&session.close_intent);
+        assert!(
+            !session.has_really_exited(),
+            "a handoff detach is not an exit"
+        );
+        *session.exit_snapshot.lock().unwrap() = Some((
+            PaneExitFacts {
+                code: Some(1),
+                close_requested: true,
+            },
+            std::time::Instant::now(),
+        ));
+        assert!(
+            session.has_really_exited(),
+            "a recorded exit under a handoff is an exit"
+        );
     }
 
     /// Review round 1, item 5: a pane the handoff budget never reached is
