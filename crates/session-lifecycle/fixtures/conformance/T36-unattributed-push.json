@@ -1,0 +1,45 @@
+{
+ "id": "T36",
+ "cell": "unattributed-push",
+ "title": "a pushed head with no lineage row and no trailer, in the host's push record: O = Unknown(unattributed_push) -> no close",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T36 | a pushed head with no lineage row and no trailer, seen in the host's own push record (S9) | `O = Unknown(unattributed_push)` → no close | ignore the host push record |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D0",
+    "action": "observe"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "owned",
+   "at": -1,
+   "unknown": "unattributed_push"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "ReadOwnedUnknownAsKnown"
+   ],
+   "why": "the UNKNOWN owned axis read as known: the unattributed push no longer holds the close"
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "ignore the host push record",
+   "lands_in": "Phase 35 (C2's obligations read: a push the host's record shows that attribution does not cover -> Unknown(unattributed_push))"
+  }
+ ]
+}

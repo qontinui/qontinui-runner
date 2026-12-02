@@ -351,7 +351,7 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "get_access_token_for_websocket",
         dispatch: Dispatch::InProcess,
-        description: "Return the signed-in operator's Cognito ACCESS token from the runner's keychain (already registered in Tauri — this entry allowlists it over HTTP so the fleet's credential doors can mint it WITHOUT `page/evaluate`, which the WebView CSP refuses). What it returns is the OPERATOR's Cognito access token, NOT a coord device JWT — the fleet's `COORD_DEVICE_JWT` name for it is a misnomer. Served in-process, so it answers on a headless runner. `require_tier_2()` runs FIRST: a Tier-0/1 runner answers the structured 'Tier 0/1 …' error and a signed-out Tier-2 runner 'Not authenticated…', both as a 500 `{ success: false, error }` envelope — never an empty 200. Success is `{ success: true, data: \"<token>\" }`.",
+        description: "Return the legacy `access_token` slot from the runner's keychain/store: the DEFAULT binding's coord DEVICE JWT (already registered in Tauri — this entry allowlists it over HTTP so the fleet's credential doors can mint it WITHOUT `page/evaluate`, which the WebView CSP refuses). It is NOT the operator's Cognito token — those live in the separate OAuth slots, which no UI-Bridge-reachable path may return — and a past-`exp` JWT is refused rather than handed out. Served in-process, so it answers on a headless runner. `require_tier_2()` runs FIRST: a Tier-0/1 runner answers the structured 'Tier 0/1 …' error and a signed-out Tier-2 runner 'Not authenticated…', both as a 500 `{ success: false, error }` envelope — never an empty 200. Success is `{ success: true, data: \"<token>\" }`.",
         args_schema: "{}",
         response_schema: "string",
         // Minting a credential is not a boot probe — never call it with empty
@@ -482,6 +482,21 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":["object","null"]}}}"#,
         // Required `terminalId` + `title`; empty-args probe would always
         // fail, and a real call would mutate session state.
+        probe_with_empty_args: false,
+        observe_projection: None,
+    },
+    // The page twin of `terminal_set_title` — the live move the page
+    // reorganize makes (plan `2026-10-28-one-session-lifecycle-authority`
+    // Phase 15 (a)). The same move `POST /terminals/{id}/move` already serves
+    // over HTTP, so allowlisting it here widens no door; it lets a UI Bridge
+    // caller drive the move the way the webview does.
+    ProxyableCommand {
+        name: "terminal_set_page",
+        dispatch: Dispatch::Frontend,
+        description: "Move a terminal onto another terminal page WITHOUT closing it: the PTY and whatever runs in it (an AI session included) keep running. Mirrors `POST /terminals/{id}/move` — flushes the move into the durable lifecycle registry (a restart restores the pane on its new page) and broadcasts terminal-page-changed, which the target page answers by adopting the tab and the source page by evicting it. Errors on an empty `pageId` and on an unknown `terminalId`.",
+        args_schema: r#"{"type":"object","required":["terminalId","pageId"],"properties":{"terminalId":{"type":"string"},"pageId":{"type":"string","minLength":1}},"additionalProperties":false}"#,
+        response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":["object","null"]}}}"#,
+        // Required args and it moves a live terminal -- never probe it.
         probe_with_empty_args: false,
         observe_projection: None,
     },
@@ -921,6 +936,8 @@ mod tests {
     #[test]
     fn is_allowlisted_recognizes_coord_terminal_commands() {
         assert!(is_allowlisted("terminal_set_title"));
+        assert!(is_allowlisted("terminal_set_page"));
+        assert_eq!(dispatch_for("terminal_set_page"), Some(Dispatch::Frontend));
     }
 
     /// Plan `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
