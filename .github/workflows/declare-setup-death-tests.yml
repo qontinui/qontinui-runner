@@ -3,9 +3,9 @@ name: declare-setup-death tests
 # Fixture tests for .github/scripts/declare-setup-death.sh, the reporter that
 # decides whether a CI job's setup death may be titled
 # "(not a verdict on this PR)" -- the phrase coord's repair classifier re-runs
-# on instead of blaming the PR. (The wiring check against clippy-tiers.yml's
-# declare step arrives with the change that wires the reporter in.) Builds
-# real merge commits in local fixture repos; no network. Plan
+# on instead of blaming the PR -- plus a wiring check that clippy-tiers.yml's
+# declare step names every setup step. Builds real merge commits in local
+# fixture repos; no network. Plan
 # 2026-11-17-runner-clippy-setup-death-guards-frontend-steps.
 
 on:
@@ -57,6 +57,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+
+      # The wiring check parses the workflow with PyYAML; it FAILS (never
+      # skips) when the module is missing, so make sure it is present.
+      - name: Ensure PyYAML
+        shell: bash
+        run: python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
 
       - name: Test the setup-death reporter (fixture repos, no network)
         shell: bash
