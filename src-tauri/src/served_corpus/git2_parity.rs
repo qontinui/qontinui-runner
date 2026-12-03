@@ -1465,18 +1465,18 @@ fn cli_rev_parse(dir: &Path, extra: &[(&str, &str)]) -> Result<String, String> {
     }
 }
 
-/// The `--show-origin` line of a host-level (system or global config)
-/// `safe.directory` entry that covers `dir`, when there is one. Read with the
-/// same scrubbed environment as every parity CLI child, so an entry injected
-/// through the environment never counts — only the config files libgit2 reads
-/// as well.
+/// The `--show-scope --show-origin` line of a host-level `safe.directory=*`
+/// still in force, when there is one. Only `system` and `global` rows count:
+/// git never reads a repo-local entry for the ownership check, and the
+/// scrubbed environment ([`cli_env`]) keeps an injected one out. An empty
+/// value resets the list, as it does for git, so a `*` cleared by a later
+/// reset does not count.
 #[cfg(test)]
-fn host_safe_directory(dir: &Path) -> Option<String> {
+fn host_safe_directory_star() -> Option<String> {
     let mut cmd = crate::process_helpers::scrubbed_git(OsStr::new("git"));
-    // Outside any repository: git ignores a repo-local safe.directory, so
-    // only the system and global files may answer.
     cmd.current_dir(std::env::temp_dir()).args([
         "config",
+        "--show-scope",
         "--show-origin",
         "--get-all",
         "safe.directory",
@@ -1493,25 +1493,35 @@ fn host_safe_directory(dir: &Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let dir = dir.to_string_lossy().replace('\\', "/");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find(|line| {
-            let value = line.rsplit('\t').next().unwrap_or("").trim();
-            let value = value.replace('\\', "/");
-            value == "*" || dir.trim_end_matches('/') == value.trim_end_matches('/')
-        })
-        .map(str::to_owned)
+    let mut in_force = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(scope), Some(_origin), Some(value)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if scope != "system" && scope != "global" {
+            continue;
+        }
+        match value.trim() {
+            "" => in_force = None,
+            "*" => in_force = Some(line.to_owned()),
+            _ => {}
+        }
+    }
+    in_force
 }
 
-/// An owner-mismatch case this host cannot pose to either back end, because
-/// its own config trusts every owner: a printed skip naming the entry, under
-/// `CI` too. Only this one, named cause skips under `CI`; any other reason
-/// the fixture is missing still fails there through [`unproducible`].
-fn host_trusts_every_owner(case: &str, origin: &str) {
+/// An owner-mismatch case this host cannot pose to either back end: its own
+/// config trusts every owner and libgit2 was measured opening the
+/// foreign-owned repository too. A printed skip naming the entry, under `CI`
+/// as well. Only this measured cause skips under `CI`; any other reason the
+/// fixture is missing still fails there through [`unproducible`].
+fn host_trusts_every_owner(case: &str, entry: &str) {
     println!(
-        "git2-parity | {case:<46} | SKIPPED (host config trusts this owner, \
-         libgit2 reads it too): {origin}"
+        "git2-parity | {case:<46} | SKIPPED (host config trusts every owner; \
+         the CLI and libgit2 both opened the foreign-owned repo): {entry}"
     );
 }
 
@@ -1536,21 +1546,42 @@ fn owner_mismatch(case: &str, extra: &[(&str, &str)]) {
     };
     match cli_rev_parse(repo.path(), &[]) {
         Err(e) if e.contains("dubious ownership") => {}
-        other => {
-            if let Some(origin) = host_safe_directory(repo.path()) {
-                // The host's own config trusts this directory, and libgit2
-                // reads the same system/global files, so the premise "git2
-                // must decline" does not hold on this host at all. GitHub's
-                // hosted runner images ship such an entry; that is a property
-                // of the host, not a fixture this harness failed to build.
-                return host_trusts_every_owner(case, &origin);
+        Ok(top) => {
+            // A trusting host config explains an answer, never an error. When
+            // it is in force, the case is posable only if libgit2 still
+            // refuses the repository (its system config path can differ from
+            // the CLI's); measure that rather than assume it.
+            match host_safe_directory_star() {
+                Some(entry) => {
+                    let git2_opens = git2::Repository::open_ext(
+                        repo.path(),
+                        git2::RepositoryOpenFlags::empty(),
+                        std::iter::empty::<&OsStr>(),
+                    )
+                    .is_ok();
+                    if git2_opens {
+                        return host_trusts_every_owner(case, &entry);
+                    }
+                    if !extra.is_empty() {
+                        // The injected entry adds nothing the host's `*` does
+                        // not already grant, so this case collapses into the
+                        // plain one; run the check without claiming it
+                        // exercised the injection.
+                        println!(
+                            "git2-parity | {case:<46} | NOTE: host config already trusts every owner ({entry}); the injection is not what the CLI answered under"
+                        );
+                    }
+                }
+                None => {
+                    return unproducible(
+                        case,
+                        &format!("the CLI does not see a dubious owner: Ok({top:?})"),
+                    )
+                }
             }
-            return unproducible(
-                case,
-                &format!(
-                    "the CLI does not see a dubious owner (a global safe.directory?): {other:?}"
-                ),
-            );
+        }
+        Err(e) => {
+            return unproducible(case, &format!("the CLI failed for another reason: {e}"));
         }
     }
     if !extra.is_empty() {
