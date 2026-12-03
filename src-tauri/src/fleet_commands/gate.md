@@ -128,12 +128,14 @@ Do this first, regardless of which transport ends up carrying it.
 | A branch becoming safe to delete | `branch_reapable` | `{repo, branch, pr_number?, merged_at?, grace_secs}` — clears once the grace window since `merged_at` (default: registration time) has elapsed AND no live `branch_name` claim, no non-terminal `coord.agent_worktrees` row, and no open/draft PR basing on it remain; coord's reap worker then DELETES the ref. `grace_secs` has NO default at this door — pass the reap-on-merge hook's window (2100s today) unless you mean otherwise. You rarely register one: the reap-on-merge hook registers it on PR close/merge for a branch with session coverage (a claims-audit row, an `agent_worktrees` row or a `Session-Id:` trailer); an uncovered branch gets an `operator_approval` gate instead, so do not assume every closed PR's branch is being watched. **Every guard is a LIVENESS check, none a landedness proof** — a hand-registered PR-less one (`pr_number` omitted) is YOUR assertion that the branch's content already landed (e.g. by `land-evidence.sh`), which coord does not verify before deleting. The door refuses `main` / `master` LITERALLY (it has no webhook payload to learn the real default branch, so a repo whose default branch has another name is NOT protected there) and coord's scratch prefixes `merge-candidate/`, `merge-candidate-spec/`, `speculative/`, as well as a non-`owner/name` or padded `repo`, a blank `branch` and a non-positive `pr_number`. Declared by qontinui-coord `GatePredicate`; missing from this table until 2026-09-25. |
 | A git ref/tag appearing | `ref_exists` | the ref (refs, **not** file contents) |
 | A metric crossing a threshold | `metric_threshold` | `{metric, labels, op, value, window_secs?}` — name `labels` explicitly |
+| A plan held by the **repo-intake cap** (`/implement-plan` Step 0.47 HOLD or `repo_intake_unknown`) | `repo_intake` | `{repo}` — clears when the repo's intake read says LAUNCH; stays open on HOLD and UNKNOWN, never `failed`; tenant comes from the row. Proposed in qontinui-coord#4694, so whether the coord answering you serves it is a read (`coord_check_gate_predicate`); when it is not served, register `time_elapsed` `{duration_secs: 86400}` instead (canonical: `_gate-registration`) |
 | A time window / burn-in elapsing | `time_elapsed` | `{since (default now), duration_secs}` |
 | **A vetted plan that is ready, dispatchable work** | `unit_ready` | `{work_unit_id, ready_status}` — auto-clears when the unit reaches `ready_status` + sibling gates cleared; **NOT** `operator_approval` |
 | The WHOLE alembic chain applied to the serving database (database-wide) | `migration_at_head` | `{schema: "coord"}` — reads coord's PERSISTED schema observation, not a live probe. `schema` is a constant guard (any value but `"coord"` sits `Open` forever), and a gate registered before coord's observation reflects the new chain head is born cleared (canonical: `_gate-registration` → the SCHEMA-change traps; *What "born cleared" means*). For ONE table/column, use `schema_object_exists` below |
 | A specific **schema object** (table or column) existing on the database coord itself is connected to | `schema_object_exists` | `{schema, object, column?}` — `information_schema` tables/columns only; no `constraint`/`index` arity (a name there silently probes a nonexistent table and sits `Open` forever), a **view** reachable via the table arm. found → `Cleared`; definitive empty → `Open`; failed read → `Indeterminate{reason}`, stored as the `open` tag — read `verdict_reason`, not the tag. `schema` is not pinned to one value; name it. |
 | Infra drift / active-negation clearing | `infra_drift_clear` | `{}` — live infra observer |
 | A repo file / workflow / migration file existing | `file_exists` — **usable again.** The 2026-08-05 fleet-wide 403 was root-caused and FIXED by coord `e6f486b8` (2026-08-15), which is deployed; a live re-probe on 2026-08-31 registered `201` and cleared. Residual: that probe was one PUBLIC repo — re-probe before relying on it against a private one. | `{repo, path, on_ref?}` — file contents/presence |
+| A specific change landing in a file that ALREADY exists | `content_matches` | `{repo, path, pattern, on_ref?}` — clears when the Rust regex matches the decoded file (pattern ≤512 bytes; `^`/`$` are line anchors; `(?s)` to span lines). A non-compiling or empty-matching pattern is refused at registration; a file not there yet stays `open`, a file over ~1 MB evaluates `misconfigured`. Anchor on something distinctive to the change. Prefer `file_exists` when the change creates the file. Pre-flight with `coord_check_gate_predicate`. |
 | A coord data count crossing a bound | `sql_count` | `{query_id, op, n}` — whitelisted `query_id` only (`devices_null_tenant`\|`open_gates`\|`draft_plans`), never raw SQL |
 | An umbrella plan (work unit) reaching a status | `unit_status` | `{work_unit_id, status}` — reads the work unit's `status` |
 | Another, cross-anchor gate clearing | `gate_cleared` | `{gate_id}` — composition |
@@ -655,8 +657,9 @@ fi
 # 2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages). Expand
 # it from THIS shell's environment exactly as Claude Code does, through the one
 # bash owner - never stage the literal reference as a bearer. The _for_url form
-# reads the environment only for a strictly-loopback $url (else the default), so
-# a sibling .mcp.json naming another host never receives an environment value.
+# reads the environment only for 127.0.0.1 on this terminal's hosting-runner port
+# ($QONTINUI_RUNNER_API_PORT; else the file's default), so a sibling .mcp.json
+# naming another host or port never receives an environment value.
 # Without the helper a key carrying a reference is skipped; a literal key still works.
 MCP_ENV_REF_LIB="$ROOT/qontinui-claude-config/scripts/lib/mcp-env-ref.sh"
 if [ -r "$MCP_ENV_REF_LIB" ]; then . "$MCP_ENV_REF_LIB"; else MCP_ENV_REF_LIB=""; fi
@@ -857,7 +860,15 @@ runner_curl -- -fsS -X POST "$LIVE_URL/gates/<gate_id>/attest" \
   -H @"$(hdrp)" "${DECL_W[@]}"
 ```
 
-A successful register returns **`201` with `{ "gate_id": "<uuid>" }`**.
+A successful register returns **`201` with `{ "gate_id": "<uuid>" }`** on a new
+gate, and **`200` with `deduplicated: true`** when it de-duplicated onto an
+existing open gate with the same anchor + predicate (coord build containing
+qontinui-coord#3802). On a `200` the body's `registered_by`,
+`clearance_audience` and `expires_at` are that row's, not what you sent, and
+`caller_is_registrant` says whether you pass withdraw's registrant check (the
+operator door, which records no registrant, always reads `false`). Read
+`_gate-registration` → "The dedup-hit disclosure". A build predating #3802 answers
+`201` either way, so an absent `deduplicated` is UNKNOWN, not `false`.
 `register-gate` does NOT upsert (404s `work_unit_not_found` if you skip the
 upsert). That first call is the REST twin of Step 2's `coord_work_unit_upsert`
 — same handler, same idempotence on the slug, same `work_unit_id` back — so if
@@ -1938,7 +1949,8 @@ success.
   **cannot be evaluated**, or when `initial_verdict` is a terminal state it can
   never clear from (`misconfigured` / `failed`). A non-empty `warnings[]` is
   **not** that signal: most warnings are informational — every `pr_merged` gate
-  on a coord-orchestrated repo carries one; so does
+  on a coord-orchestrated repo carries one (the `ℹ` steer, prefix
+  `pr_merged_orchestrated_repo:`); so does
   `continuation_dropped_born_cleared:`, which drops only the continuation and
   leaves a healthy gate (on ANY predicate kind — it branches on the verdict, not
   the predicate); so does `registered_as_record_not_watch:`, which says a gate
@@ -1960,6 +1972,18 @@ success.
   like a patient one and nothing escalates on it — the wrapper fails open, so it
   sits `open` until the ~7-day rot check. Full rule: `_gate-registration` →
   "Registration warnings".
+- **A `gate_id` from a dedup hit is a real gate that may not be yours.** When
+  the reply reads `deduplicated: true`, report "deduplicated onto `<gate_id>`,
+  registrant `<registered_by>`", never "registered". Read
+  `caller_is_registrant`. `false` means registering did not make you the
+  registrant, so do not withdraw on the strength of it (the only other withdraw
+  arm is the landed-supersession discharge for coord's auto `pr_merged` gate).
+  `null` is UNKNOWN: read the gate back first. The prefixes
+  (`dedup_hit_foreign_registrant:`, `dedup_hit_no_device_registrant:`,
+  `dedup_hit_registrant_unconfirmed:`, `clearance_audience_not_applied_dedup_hit:`,
+  `expires_at_not_applied_dedup_hit:`, `gate_class_not_applied_dedup_hit:`,
+  `gate_class_unconfirmed_dedup_hit:`) are check-intent, or verify-before-relying
+  (UNKNOWN), never not-usable. Full reading: `_gate-registration` → "The dedup-hit disclosure".
 - **A masked/unknown native tool is not the end** — fall through
   Step 1 → 2 → 3 → 4.
 - **Always name the transport used** (native MCP / proxy `<url>` / remote MCP
