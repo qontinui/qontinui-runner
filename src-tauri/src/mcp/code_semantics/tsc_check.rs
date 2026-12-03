@@ -411,6 +411,9 @@ async fn run_tsc(tsc: &Path, tsconfig: &Path) -> Envelope {
         .arg("--pretty")
         .arg("false")
         .current_dir(project_dir)
+        // The timeout below drops `wait_with_output`'s future, and with it the
+        // child: without this a timed-out `tsc` kept running.
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -636,12 +639,17 @@ Found 2 errors.";
     /// LIVE: requires a repo-local `tsc` in the runner frontend. Skips (passes)
     /// when unavailable. Asserts a deliberate type error is observed and a clean
     /// project is `ok`.
+    ///
+    /// `tsc` is a `node` image, so it runs inside an
+    /// [`crate::test_env::IsolatedAmbient`] (`session::npm_claude_fixture`
+    /// says why). The scope and `tsc` are resolved first, under the env lock,
+    /// because the sandbox's empty `QONTINUI_ROOT` would hide the scope. Not
+    /// gated on [`is_available`]: that probe runs `tsc --version` into a
+    /// process-wide `Lazy`, so it would either run unsandboxed or cache
+    /// `available = false` for the whole test process.
     #[tokio::test]
     async fn live_tsc_observes_a_deliberate_type_error() {
-        if !is_available() {
-            eprintln!("skipping live tsc test: no repo-local tsc for the default scope");
-            return;
-        }
+        let _env = crate::test_env::env_lock();
         let scope = match default_ts_scope() {
             Some(s) => s,
             None => {
@@ -668,6 +676,7 @@ Found 2 errors.";
         let bad = tmp.path().join("bad.ts");
         std::fs::write(&bad, "const n: number = \"not a number\";\n").unwrap();
 
+        let _ambient = crate::test_env::isolated_ambient();
         let env = run_tsc(&tsc, &tmp.path().join("tsconfig.json")).await;
         if env.provenance == PROV_TSC {
             assert_eq!(env.coverage, 1.0);

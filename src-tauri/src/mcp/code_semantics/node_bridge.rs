@@ -213,6 +213,9 @@ impl NodeBridge {
         );
         let mut cmd = crate::process_helpers::tokio_no_window(&self.node);
         cmd.arg(&self.script)
+            // A dropped handle (a failed write clears `inner.child`, a
+            // replaced bridge, a test that panics) must not orphan the helper.
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -464,12 +467,13 @@ impl NodeBridge {
         self.request(body).await
     }
 
-    /// Kill the child on shutdown.
+    /// Kill the child on shutdown, and reap it: `kill` waits for the exit, so
+    /// no zombie (and no still-running helper) outlives the call.
     pub async fn shutdown(&self) {
         let mut inner = self.inner.lock().await;
         inner.stdin = None;
         if let Some(mut child) = inner.child.take() {
-            let _ = child.start_kill();
+            let _ = child.kill().await;
         }
         inner.initialized = false;
     }
