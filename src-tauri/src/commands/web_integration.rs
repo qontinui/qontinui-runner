@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
-use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri::{Emitter, Runtime, State};
 use tracing::{debug, info, warn};
 
 use crate::commands::compartments::IntegrationCompartment;
@@ -33,8 +33,12 @@ use crate::server_mode::{ServerModeConfig, ServerModeState};
 use crate::settings::{self, WebIntegrationSettings};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
-/// Name of the Tauri event emitted when web-integration state is hot-reloaded.
-/// Frontend should re-fetch status when it sees this event.
+/// Name of the Tauri event emitted when the saved web-integration state
+/// changed under the UI. Frontend should re-fetch status when it sees this
+/// event. Emitted only through [`notify_web_integration_changed`], by its two
+/// callers: `save_web_integration_settings` (the Settings save and its
+/// hot-reload) and `finalize_signed_in` (behind both sign-in commands, which
+/// rewrite the backend URL, the enabled flag and the tier).
 pub const WEB_INTEGRATION_CHANGED_EVENT: &str = "web-integration-changed";
 
 /// Name of the Tauri event emitted when the device's binding set
@@ -59,6 +63,22 @@ pub fn notify_tenant_bindings_changed() {
     };
     if let Err(e) = app.emit(TENANT_BINDINGS_CHANGED_EVENT, ()) {
         warn!("failed to emit {TENANT_BINDINGS_CHANGED_EVENT} event: {e}");
+    }
+}
+
+/// Emit [`WEB_INTEGRATION_CHANGED_EVENT`]. Its two callers, each once its
+/// write has landed: [`apply_web_integration_settings`] (reached from
+/// `save_web_integration_settings`) after the hot-reload, and
+/// `finalize_signed_in` in `commands/auth.rs` (shared by `cognito_sign_in` and
+/// `cognito_sign_in_password`) after the tier promotion and the `coord_url`
+/// write, so a listener's re-read sees the signed-in state. Dropped silently
+/// when there is no UI to tell.
+pub fn notify_web_integration_changed() {
+    let Some(app) = crate::tauri_app_handle::current() else {
+        return;
+    };
+    if let Err(e) = app.emit(WEB_INTEGRATION_CHANGED_EVENT, ()) {
+        warn!("failed to emit {WEB_INTEGRATION_CHANGED_EVENT} event: {e}");
     }
 }
 
@@ -314,9 +334,8 @@ pub fn get_settings_health() -> Result<SettingsHealthResponse, String> {
 ///
 /// Safe to call with `settings` equal to the currently-persisted values:
 /// the no-op short-circuit preserves idempotency.
-pub async fn apply_web_integration_settings<R: Runtime>(
+pub async fn apply_web_integration_settings(
     app_state: &AppState,
-    app_handle: &AppHandle<R>,
     settings: WebIntegrationSettings,
 ) -> Result<(), String> {
     let normalized = normalize_for_compare(&settings);
@@ -376,13 +395,10 @@ pub async fn apply_web_integration_settings<R: Runtime>(
         );
     }
 
-    // Notify frontend so status views can refresh.
-    if let Err(e) = app_handle.emit(WEB_INTEGRATION_CHANGED_EVENT, ()) {
-        warn!(
-            "failed to emit {} event: {}",
-            WEB_INTEGRATION_CHANGED_EVENT, e
-        );
-    }
+    // Notify frontend so status views can refresh. Through the global handle,
+    // the same app instance Tauri hands a command, so the event has one
+    // emission function.
+    notify_web_integration_changed();
 
     Ok(())
 }
@@ -418,9 +434,8 @@ pub async fn apply_web_integration_settings<R: Runtime>(
 /// Emits [`WEB_INTEGRATION_CHANGED_EVENT`] on success so live status views
 /// can refresh.
 #[tauri::command]
-pub async fn save_web_integration_settings<R: Runtime>(
+pub async fn save_web_integration_settings(
     integration: State<'_, IntegrationCompartment>,
-    app_handle: AppHandle<R>,
     enabled: bool,
     backend_url: String,
     runner_token: String,
@@ -439,7 +454,7 @@ pub async fn save_web_integration_settings<R: Runtime>(
     // `apply_web_integration_settings` takes `&AppState`. The compartment's
     // inner `Arc<AppState>` is `pub(crate)`, so we can deref it cross-module
     // to satisfy the signature without restructuring the helper.
-    apply_web_integration_settings(&integration.0, &app_handle, settings).await
+    apply_web_integration_settings(&integration.0, settings).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,5 +1594,90 @@ mod tenant_bindings_event_tests {
                 "{item}: announce the binding only after persist_pairing's `?`"
             );
         }
+    }
+
+    /// A sign-in rewrites the saved backend URL, the enabled flag and the tier,
+    /// so `finalize_signed_in` (behind both sign-in commands) emits
+    /// `web-integration-changed` exactly once, and only after step 6's
+    /// `update_settings(` and 6b's `ensure_coord_url(`, so every listener's
+    /// re-read sees the signed-in state. The Settings save emits through the
+    /// same helper, never a bare `emit`.
+    #[test]
+    fn a_sign_in_announces_web_integration_after_the_settings_write() {
+        // A top-level fn's body in a file's production code (see
+        // `a_pairing_door_announces_after_the_persist`).
+        let body_of = |file: &str, item: &str| -> String {
+            let text = production_source(file);
+            let start = text
+                .find(item)
+                .unwrap_or_else(|| panic!("{item} exists in {file}'s production code"));
+            let len = text
+                .get(start..)
+                .and_then(|rest| rest.find("\n}\n"))
+                .unwrap_or_else(|| panic!("{item} in {file} has a closing brace"));
+            text.get(start..start + len).unwrap_or_default().to_string()
+        };
+
+        let body = body_of("src/commands/auth.rs", "async fn finalize_signed_in(");
+        assert_eq!(
+            body.matches("notify_web_integration_changed();").count(),
+            1,
+            "finalize_signed_in announces web-integration-changed exactly once"
+        );
+        let notified = body
+            .find("notify_web_integration_changed();")
+            .unwrap_or_default();
+        let written = body
+            .find("update_settings(")
+            .expect("finalize_signed_in writes the settings in step 6");
+        let coord_url = body
+            .find("ensure_coord_url(")
+            .expect("finalize_signed_in persists coord_url in step 6b");
+        assert!(
+            notified > written,
+            "finalize_signed_in: announce only after the step-6 update_settings"
+        );
+        assert!(
+            notified > coord_url,
+            "finalize_signed_in: announce only after 6b's ensure_coord_url"
+        );
+        // Both arms of step 6 (a secondary runner's sign-in lands credentials
+        // too): the announce sits at the fn body's own depth (four spaces of
+        // leading whitespace), so it is not nested in a block, and no early
+        // `return` or `?` sits between 6b and it.
+        let line_start = body
+            .get(..notified)
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |i| i + 1);
+        let line = body.get(line_start..notified).unwrap_or_default();
+        let indent = line.len() - line.trim_start().len();
+        assert_eq!(
+            indent, 4,
+            "finalize_signed_in: the announce is not nested in a block (fn body depth)"
+        );
+        assert!(
+            line.trim_start()
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == ':'),
+            "finalize_signed_in: the announce is a statement of its own line"
+        );
+        let after_6b = body.get(coord_url..notified).unwrap_or_default();
+        assert!(
+            !after_6b.contains("return") && !after_6b.contains('?'),
+            "finalize_signed_in: no early return or `?` between 6b and the announce"
+        );
+
+        let apply = body_of(
+            "src/commands/web_integration.rs",
+            "pub async fn apply_web_integration_settings(",
+        );
+        assert!(
+            apply.contains("notify_web_integration_changed();"),
+            "apply_web_integration_settings announces through the helper"
+        );
+        assert!(
+            !apply.contains("WEB_INTEGRATION_CHANGED_EVENT"),
+            "apply_web_integration_settings must not emit the event directly"
+        );
     }
 }

@@ -536,6 +536,41 @@ pub struct CustodyInputs {
     pub resolutions: Vec<WorktreeResolution>,
 }
 
+/// What reading a session's transcript, main and subagent sidechains,
+/// established for [`custody_gate`] (plan
+/// `2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd`,
+/// D2 and D6). There is deliberately no default: a value that read as "read
+/// whole, no write" by default would be a proof nobody made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptRead {
+    /// Why the transcript was not read whole: no copy was found, a file could
+    /// not be read or parsed, or a bound was exceeded. `None` only when every
+    /// file was read to its end.
+    pub incomplete: Option<String>,
+    /// The first `tool_use` of a write-capable tool it holds, if any.
+    pub write_call: Option<String>,
+}
+
+impl TranscriptRead {
+    /// A transcript that was not read, for the reason given.
+    pub fn unread(why: impl Into<String>) -> Self {
+        Self {
+            incomplete: Some(why.into()),
+            write_call: None,
+        }
+    }
+
+    /// Read whole, with no write-capable call: the only proof that a session
+    /// naming no worktree touched none. `Err` says why the proof is not held.
+    pub fn no_write_proof(&self) -> Result<(), String> {
+        match (&self.write_call, &self.incomplete) {
+            (Some(call), _) => Err(format!("{call}, a write-capable tool")),
+            (None, Some(why)) => Err(format!("the transcript was not read whole: {why}")),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
 /// Why custody rules a session out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustodyDirty {
