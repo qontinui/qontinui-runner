@@ -1393,13 +1393,18 @@ mod tests {
         // `frame_source_failure`: a bad target keeps its typed refusal, a
         // failed capture becomes a typed `unknown` observation.
         assert_eq!(
-            src.matches(".map_err(|e| frame_source_failure(&e))").count(),
+            src.matches(".map_err(|e| frame_source_failure(&e))")
+                .count(),
             2
         );
         // The soft-fail frame observation (analyze, assert) and the model
         // routes carry the code through `frame_source_unknown`, which keeps
         // the source's `CODE: message` as the detail.
         assert_eq!(src.matches(".to_frame_error()").count(), 1);
-        assert_eq!(src.matches(".map_err(|e| frame_source_unknown(&e))").count(), 1);
+        assert_eq!(
+            src.matches(".map_err(|e| frame_source_unknown(&e))")
+                .count(),
+            1
+        );
     }
 }

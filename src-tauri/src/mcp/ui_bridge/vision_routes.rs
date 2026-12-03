@@ -385,7 +385,16 @@ pub struct ExtractRequest {
 /// Present only under `status: "measured"`. The other two answers carry no
 /// value at all: `absent` ("the model looked, with full coverage, and saw no
 /// text") and `unknown` (with a typed `unknown.code`: `below_confidence_floor`,
-/// `model_reply_unparseable`, `producer_failed`, `input_missing`).
+/// `model_reply_unparseable`, `producer_failed`, `app_unreachable`).
+///
+/// **`provenance.confidence` departs from the envelope's reading here.** The
+/// envelope defines `confidence: null` as "a deduction, not an estimate";
+/// every extract answer rests on an OCR model's estimate. A `measured` answer
+/// stamps the weakest kept block's confidence. An `absent` answer (the model
+/// returned no text block, or only whitespace/duplicates) and an `unknown`
+/// one carry `null` because the model reported NO number to stamp — not
+/// because the answer was deduced. Read `null` on this route as "no
+/// confidence was reported", never as "certain".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractValue {
@@ -430,6 +439,16 @@ pub struct DescribeRequest {
 
 /// The measured value of `POST /ui-bridge/vision/describe`, carried inside an
 /// [`Observation`]. No pixels.
+///
+/// **`provenance.confidence` departs from the envelope's reading here.** The
+/// envelope defines `confidence: null` as "a deduction, not an estimate";
+/// every describe answer rests on a VLM's estimate. Only a structured twin
+/// that passed strict validation carries a model-reported number, and that
+/// number is stamped on the outer answer and on `structured`. A prose-only
+/// reply (`structured` absent) and an invalid twin (`structured` unknown —
+/// its self-reported number is not trusted, since the twin failed
+/// validation) carry `null` because no usable number was reported, not
+/// because the caption was deduced.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DescribeValue {
@@ -1759,7 +1778,6 @@ async fn vision_raw_handler(
     })))
 }
 
-
 // ============================================================================
 // Observation envelope for the model-backed routes (extract / describe)
 //
@@ -1866,9 +1884,12 @@ fn read_cached_observation<T: serde::de::DeserializeOwned>(
 ///   `cache: {hit: true, storedAt, keyInputs}` and its ORIGINAL `observedAt`.
 ///   An entry that cannot be read or decoded is treated as a miss.
 /// - Miss: `produce` runs; its answer carries `cache: {hit: false,
-///   storedAt: null, keyInputs}`. Only `measured` and `absent` answers are
-///   stored — an `unknown` is a failure to look, and caching it would keep
-///   answering "could not look" after the cause has gone.
+///   storedAt: null, keyInputs}`. It is stored only when `cacheable` says so.
+///   An `unknown` is a failure to look, and caching it would keep answering
+///   "could not look" after the cause has gone — and the same holds for a
+///   `measured` answer that CONTAINS an unknown (describe's `structured`
+///   twin), so each route passes its own predicate ([`answer_is_cacheable`],
+///   [`describe_is_cacheable`]).
 ///
 /// `produce` returns `Err` only for a malformed request, which the handler
 /// turns into a non-2xx; nothing is cached for it.
@@ -1877,6 +1898,7 @@ async fn serve_cached_observation<T, E, F, Fut>(
     key: &[u8; 32],
     force: bool,
     route: &str,
+    cacheable: fn(&Observation<T>) -> bool,
     produce: F,
 ) -> Result<Observation<T>, E>
 where
@@ -1908,7 +1930,7 @@ where
     let obs = restamp(produce().await?, |p| {
         p.cache = Some(model_cache_provenance(false, None));
     });
-    if obs.status() != ObservationStatus::Unknown {
+    if cacheable(&obs) {
         let entry = CachedObservation {
             stored_at: chrono::Utc::now(),
             observed_at: obs.provenance().observed_at,
@@ -1924,6 +1946,22 @@ where
         }
     }
     Ok(obs)
+}
+
+/// Whether an answer may be stored: anything but an `unknown`.
+fn answer_is_cacheable<T>(obs: &Observation<T>) -> bool {
+    obs.status() != ObservationStatus::Unknown
+}
+
+/// Whether a describe answer may be stored: not `unknown`, AND its nested
+/// `structured` twin not `unknown` either. A twin the model offered and
+/// botched is a failure to look at the structure; caching it would pin
+/// `model_reply_unparseable` to this key until the page mutates.
+fn describe_is_cacheable(obs: &Observation<DescribeValue>) -> bool {
+    answer_is_cacheable(obs)
+        && obs
+            .value()
+            .is_none_or(|v| v.structured.status() != ObservationStatus::Unknown)
 }
 
 /// The typed reason for a failed model call. A reply that arrived and could
@@ -2000,15 +2038,15 @@ fn judge_extraction(
         ObservationCoverage {
             considered: x.raw_count,
             measured: x.raw_count.saturating_sub(below),
-        unmeasured: if below > 0 {
-            vec![UnmeasuredDimension::new(
-                "text",
-                below,
-                UnknownCode::BelowConfidenceFloor,
-            )]
-        } else {
-            Vec::new()
-        },
+            unmeasured: if below > 0 {
+                vec![UnmeasuredDimension::new(
+                    "text",
+                    below,
+                    UnknownCode::BelowConfidenceFloor,
+                )]
+            } else {
+                Vec::new()
+            },
         }
     };
 
@@ -2288,6 +2326,7 @@ async fn vision_extract_handler(
         &cache_key,
         force,
         "vision/extract",
+        answer_is_cacheable,
         || async {
             let captured =
                 capture_for_model(&state, &req.region, &req.element, &req.target).await?;
@@ -2333,6 +2372,7 @@ async fn vision_describe_handler(
         &cache_key,
         force,
         "vision/describe",
+        describe_is_cacheable,
         || async {
             let captured =
                 capture_for_model(&state, &req.region, &req.element, &req.target).await?;
@@ -3551,7 +3591,9 @@ pub struct AnalyzedFrameInfo {
     ///
     /// Never absent. Every [`FrameSource`] the runner constructs stamps it,
     /// so a frame that exists has a capture time; a frame that does not
-    /// exist is reported as an absent `frame` plus a `frameError`.
+    /// exist is reported as a `frame` observation with `status: "unknown"`
+    /// (its `unknown.code` and `unknown.detail` say why), which carries no
+    /// value and therefore no `capturedAt`.
     pub captured_at: chrono::DateTime<chrono::Utc>,
     /// Device pixel ratio of the capture: `1.0` unscaled, `2.0` Retina. The
     /// snapshot's geometry is in CSS pixels while the frame's is in device
@@ -5491,7 +5533,10 @@ mod tests {
             .is_some_and(|d| d.contains("Runner window not found")));
         assert!(v["frame"].get("value").is_none());
         assert!(v["frame"]["provenance"]["observedAt"].is_null());
-        assert!(v.get("frameError").is_none(), "the error-string key is gone");
+        assert!(
+            v.get("frameError").is_none(),
+            "the error-string key is gone"
+        );
         assert_eq!(v["provenance"]["producer"]["id"], "vision-core/layout");
         assert_eq!(v["provenance"]["coverage"]["measured"], 0);
         assert_eq!(
@@ -7440,7 +7485,10 @@ mod observation_tests {
         let v = &resp["data"];
         assert_eq!(v["status"], "unknown");
         assert_eq!(v["unknown"]["code"], "producer_failed");
-        assert!(v.get("value").is_none(), "no `value` key on an unknown: {v}");
+        assert!(
+            v.get("value").is_none(),
+            "no `value` key on an unknown: {v}"
+        );
         assert_eq!(v["provenance"]["producer"]["id"], EXTRACT_PRODUCER_ID);
         assert_eq!(
             v["provenance"]["observedAt"], "2026-09-30T10:00:00Z",
@@ -7530,7 +7578,12 @@ mod observation_tests {
     async fn extract_producer_failure_is_unknown_producer_failed() {
         let client = OcrClient::new(closed_port_endpoint(), "paddleocr");
         let v = envelope_wire(
-            &run_extract(&client, Err("Runner window not found".to_string().into()), 0.5).await,
+            &run_extract(
+                &client,
+                Err("Runner window not found".to_string().into()),
+                0.5,
+            )
+            .await,
         );
         assert_eq!(v["status"], "unknown");
         assert_eq!(v["unknown"]["code"], "producer_failed");
@@ -7643,7 +7696,10 @@ mod observation_tests {
             assert_full_provenance(v);
             assert_full_provenance(&v["frame"]);
             assert_eq!(v["frame"]["status"], "measured", "{v}");
-            assert_eq!(v["frame"]["provenance"]["observedAt"], "2026-09-30T10:00:00Z");
+            assert_eq!(
+                v["frame"]["provenance"]["observedAt"],
+                "2026-09-30T10:00:00Z"
+            );
             assert_eq!(v["provenance"]["observedAt"], "2026-09-30T10:00:00Z");
             assert!(v["provenance"]["evaluatedAt"].is_string());
             assert!(v.get("frameError").is_none() && v.get("allPassed").is_none());
@@ -7673,6 +7729,7 @@ mod observation_tests {
                 &key,
                 false,
                 "vision/extract",
+                answer_is_cacheable,
                 || async {
                     // A fresh sample time per call: a second call that re-ran
                     // capture would carry a different observedAt.
@@ -7698,7 +7755,9 @@ mod observation_tests {
             .unwrap_or_else(|| panic!("a hit states when its entry was stored: {second}"));
         let stored_at = chrono::DateTime::parse_from_rfc3339(stored_at).expect("rfc3339");
         let observed_at = chrono::DateTime::parse_from_rfc3339(
-            first["provenance"]["observedAt"].as_str().expect("observedAt"),
+            first["provenance"]["observedAt"]
+                .as_str()
+                .expect("observedAt"),
         )
         .expect("rfc3339");
         assert!(stored_at >= observed_at, "stored after it was observed");
@@ -7724,6 +7783,7 @@ mod observation_tests {
             &key,
             false,
             "vision/extract",
+            answer_is_cacheable,
             || async { Ok(run_extract(&client, Ok(image(sample_time())), 0.5).await) },
         )
         .await;
@@ -7822,7 +7882,10 @@ mod observation_tests {
             ks.iter().map(|k| (*k).to_string()).collect()
         };
         assert_eq!(keys(&v), set(&["provenance", "status", "value"]));
-        assert_eq!(keys(&v["value"]), set(&["aggregateText", "blocks", "dropped"]));
+        assert_eq!(
+            keys(&v["value"]),
+            set(&["aggregateText", "blocks", "dropped"])
+        );
         assert_eq!(
             keys(&v["value"]["dropped"]),
             set(&["belowConfidence", "deduplicated", "emptyText"])
@@ -7878,8 +7941,139 @@ mod observation_tests {
             })
         );
         assert_eq!(v["provenance"]["producer"]["id"], "vision-core/assertions");
-        assert_eq!(wire(vec![r(O::Passed), r(O::Unknown)])["outcome"], "unknown");
+        assert_eq!(
+            wire(vec![r(O::Passed), r(O::Unknown)])["outcome"],
+            "unknown"
+        );
         assert_eq!(wire(vec![r(O::Passed), r(O::Passed)])["outcome"], "passed");
         assert_eq!(wire(vec![])["outcome"], "unknown");
+    }
+    /// Describe through the cache, the way the handler calls it.
+    async fn describe_cached(
+        cache: &qontinui_vision_core::VisionCache,
+        key: &[u8; 32],
+        client: &VlmClient,
+    ) -> serde_json::Value {
+        envelope_wire(
+            &serve_cached_observation::<_, std::convert::Infallible, _, _>(
+                cache,
+                key,
+                false,
+                "vision/describe",
+                describe_is_cacheable,
+                || async {
+                    Ok(run_describe(client, Ok(image(chrono::Utc::now())), None, 256).await)
+                },
+            )
+            .await
+            .expect("infallible"),
+        )
+    }
+
+    /// A `measured` describe whose nested `structured` twin is `unknown` is a
+    /// partial failure to look: it must not be cached, or the botched twin
+    /// would be served for this key until the page mutates.
+    #[tokio::test]
+    async fn a_measured_describe_with_an_unknown_twin_is_not_cached() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let invalid = stub_model(
+            r#"{"description":"d","structured":{"layout":"sidebar","confidence":0.8}}"#,
+            hits.clone(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache =
+            qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+        let key = qontinui_vision_core::sha256_of(b"v=2|describe|invalid-twin");
+        let client = VlmClient::new(invalid, "vlm");
+
+        let first = describe_cached(&cache, &key, &client).await;
+        assert_eq!(first["status"], "measured");
+        assert_eq!(first["value"]["structured"]["status"], "unknown");
+        assert_eq!(cache.stats().entries, 0, "nothing stored: {first}");
+        let second = describe_cached(&cache, &key, &client).await;
+        assert_eq!(second["provenance"]["cache"]["hit"], false);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "the model ran again");
+    }
+
+    /// The describe cache path: a prose-only answer (twin `absent`) IS cached,
+    /// and the hit round-trips the nested observation with its stored age and
+    /// the original `observedAt`.
+    #[tokio::test]
+    async fn describe_cache_hit_round_trips_the_nested_structured_observation() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let prose = stub_model("A login form.", hits.clone()).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache =
+            qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+        let key = qontinui_vision_core::sha256_of(b"v=2|describe|prose");
+        let client = VlmClient::new(prose, "vlm");
+
+        let first = describe_cached(&cache, &key, &client).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let second = describe_cached(&cache, &key, &client).await;
+        assert_eq!(first["provenance"]["cache"]["hit"], false);
+        assert_eq!(second["provenance"]["cache"]["hit"], true);
+        assert!(second["provenance"]["cache"]["storedAt"].is_string());
+        assert_eq!(
+            second["provenance"]["observedAt"],
+            first["provenance"]["observedAt"]
+        );
+        assert_eq!(second["value"]["description"], "A login form.");
+        assert_eq!(second["value"]["structured"]["status"], "absent");
+        assert_eq!(second["value"], first["value"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the model ran once");
+    }
+
+    /// raw > 0, kept == 0, belowConfidence == 0 (every block was whitespace):
+    /// the model looked at its blocks in full and found no text — `absent`
+    /// over coverage `{considered: raw, measured: raw}`.
+    #[tokio::test]
+    async fn extract_whitespace_only_blocks_is_absent_over_the_raw_blocks() {
+        let blank = stub_model(
+            r#"[{"bbox":{"x":0,"y":0,"w":10,"h":10},"text":"   ","confidence":0.9},
+                {"bbox":{"x":0,"y":20,"w":10,"h":10},"text":"\n","confidence":0.1}]"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let v = envelope_wire(&extract_against(&blank, 0.5).await);
+        assert_eq!(v["status"], "absent", "{v}");
+        assert_eq!(
+            v["provenance"]["coverage"],
+            serde_json::json!({"considered": 2, "measured": 2, "unmeasured": []})
+        );
+    }
+
+    /// An invalid twin degrades the caption: the outer coverage names
+    /// `structured` as the unmeasured dimension, and the sum holds.
+    #[tokio::test]
+    async fn describe_invalid_twin_outer_coverage_names_structured_unmeasured() {
+        let invalid = stub_model(
+            r#"{"description":"d","structured":{"layout":"sidebar","confidence":0.8}}"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let v = envelope_wire(
+            &run_describe(
+                &VlmClient::new(invalid, "vlm"),
+                Ok(image(sample_time())),
+                None,
+                256,
+            )
+            .await,
+        );
+        assert_eq!(v["status"], "measured");
+        assert_eq!(
+            v["provenance"]["coverage"],
+            serde_json::json!({
+                "considered": 1,
+                "measured": 0,
+                "unmeasured": [{"dimension": "structured", "count": 1, "code": "model_reply_unparseable"}]
+            })
+        );
+        assert!(
+            v["provenance"]["confidence"].is_null(),
+            "an invalid twin's self-reported number is not stamped"
+        );
     }
 }

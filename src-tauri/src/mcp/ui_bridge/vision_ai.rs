@@ -556,14 +556,17 @@ fn parse_vlm_structured(content: &str) -> Result<(String, VlmStructuredSummary),
 /// rules on the reply's shape:
 ///
 /// 1. The strict envelope parses → `Parsed`, caption from `description`.
-/// 2. The reply is not JSON at all → `ProseOnly`, caption = the reply.
-/// 3. A JSON object with a string `description` and NO `structured` key →
-///    `ProseOnly`, caption = that string (the model captioned and offered no
-///    twin).
-/// 4. Anything else that is JSON (a `structured` key that fails strict
-///    validation, a non-object, an object without `description`) →
-///    `Invalid(reason)`, caption = the object's `description` string when it
-///    has one, else the raw reply.
+/// 2. The reply is not a JSON object (not JSON at all, or a bare JSON
+///    string / number / array) → `ProseOnly`, caption = the JSON string's
+///    text for a bare string, else the reply. No object, so no twin was
+///    offered.
+/// 3. A JSON object with a string `description` and NO usable `structured`
+///    key (absent, or an explicit `null`) → `ProseOnly`, caption = that
+///    string (the model captioned and offered no twin).
+/// 4. Any other JSON object (a non-null `structured` that fails strict
+///    validation, an object without `description`) → `Invalid(reason)`,
+///    caption = the object's `description` string when it has one, else the
+///    raw reply.
 fn classify_vlm_reply(raw_content: &str) -> (String, StructuredTwin) {
     let strict_err = match parse_vlm_structured(raw_content) {
         Ok((desc, summary)) => {
@@ -572,14 +575,19 @@ fn classify_vlm_reply(raw_content: &str) -> (String, StructuredTwin) {
         Err(reason) => reason,
     };
     let raw_caption = raw_content.trim().to_string();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(strip_fence(raw_content)) else {
-        return (raw_caption, StructuredTwin::ProseOnly);
+    let value = match serde_json::from_str::<serde_json::Value>(strip_fence(raw_content)) {
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        Ok(serde_json::Value::String(text)) => {
+            return (text.trim().to_string(), StructuredTwin::ProseOnly);
+        }
+        Ok(_) | Err(_) => return (raw_caption, StructuredTwin::ProseOnly),
     };
     let description = value
         .get("description")
         .and_then(|d| d.as_str())
         .map(|d| d.trim().to_string());
-    let has_structured = value.get("structured").is_some();
+    // An explicit `"structured": null` offers no twin, exactly like no key.
+    let has_structured = value.get("structured").is_some_and(|s| !s.is_null());
     match (description, has_structured) {
         (Some(desc), false) => (desc, StructuredTwin::ProseOnly),
         (Some(desc), true) => (desc, StructuredTwin::Invalid(strict_err)),
@@ -1071,5 +1079,28 @@ mod tests {
             r#"{"description":"d","structured":{"layout":"grid","confidence":0.8}}"#,
         );
         assert!(matches!(twin, StructuredTwin::Parsed(_)));
+    }
+
+    /// An explicit `"structured": null` offers no twin — it is prose-only, not
+    /// an invalid twin — and so is any JSON reply that is not an object.
+    #[test]
+    fn classify_vlm_reply_null_twin_and_non_object_json_are_prose_only() {
+        let (caption, twin) = classify_vlm_reply(r#"{"description":"d","structured":null}"#);
+        assert_eq!(caption, "d");
+        assert_eq!(twin, StructuredTwin::ProseOnly);
+
+        let (caption, twin) = classify_vlm_reply(r#""A settings page.""#);
+        assert_eq!(caption, "A settings page.");
+        assert_eq!(twin, StructuredTwin::ProseOnly);
+
+        for reply in ["42", "[1, 2]", "true", "null"] {
+            let (caption, twin) = classify_vlm_reply(reply);
+            assert_eq!(caption, reply);
+            assert_eq!(twin, StructuredTwin::ProseOnly, "{reply}");
+        }
+
+        // A non-null twin that fails validation is still Invalid.
+        let (_, twin) = classify_vlm_reply(r#"{"description":"d","structured":{}}"#);
+        assert!(matches!(twin, StructuredTwin::Invalid(_)), "{twin:?}");
     }
 }
