@@ -77,6 +77,8 @@ pub mod identity_stamp; // Reports every session id this machine can resolve (ac
 pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 pub mod intent;
 pub mod local_store;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod npm_claude_fixture; // A real-process npm-installed `claude` (`node`, registry-named) for tests that cross the real /proc table and registry read (plan 2026-11-18-runner-npm-claude-liveness-follow-ups-arming-through-population-entries-and-round-3-nits, Phase 1)
 pub mod observation_epoch; // The last instant the liveness poll could SEE the process table — bounds open-row restore admission (plan 2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set, Phase 2)
 pub mod operator_touch; // Operator-touch idempotency-key + payload builder, shared by every B2 trigger (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_pipe;
@@ -114,6 +116,7 @@ pub mod transcript_autobind; // The watcher binds EVERY transcript it sees to a 
 pub mod transcript_emitter;
 pub mod transcript_facts; // What a transcript says happened after a finish (prompt, turn opener, assistant work), from the newest copy — the close guard's revival input (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions, D6)
 pub mod transcript_last_turn; // When a transcript last had a TURN, cached per (len, mtime) — orders a migrated session's copies and stamps last_acted_at (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
+pub mod transcript_trees; // The directories a session's transcript names (record cwds, write-tool targets, main + subagent sidechains) and the no-write proof — the finished_close custody gather's transcript source (plan 2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd, D6)
 pub mod transport;
 pub mod wind_down_executor; // The wind-down TICK — the only place that closes a session for wind-down, drained (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4) or finished (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
 pub mod wind_down_observer; // Wind-down eligibility observation — the one entry point readiness and the drain wind-down tick share (plan 2026-09-13-drained-runner-never-reaches-idle)
