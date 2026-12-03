@@ -43,9 +43,13 @@
 //!   `TerminalManager` PTY and a `record_open` row). It injects through
 //!   `TerminalSession::submit_prompt`, which writes raw bracketed-paste + CR
 //!   with NO state check, so injecting mid-turn corrupts the running turn.
-//!   We FIRST check the idle gate ([`idle_gate`]); only inject when
-//!   the terminal is quiescent and showing its input prompt. If not idle we
-//!   SKIP this tick (leave the message unacked; retry next poll).
+//!   We FIRST check the paste gate ([`paste_gate`]); only inject when Claude
+//!   Code's own registry record reads exactly `idle`, the input funnel sees
+//!   no draft, no countdown, queued input or work child is pending, and the
+//!   composer is an empty prompt (plan
+//!   `2026-10-28-one-session-lifecycle-authority` Phase 81). If any conjunct
+//!   refuses, or cannot be read, we SKIP this tick (leave the message
+//!   unacked; retry next poll).
 //!
 //!   The registered-`WorkerSession` PTY arm that used to sit beside this one
 //!   was deleted by Phase 4 of
@@ -76,7 +80,11 @@
 //!   `RUNNER_MSG_SURFACE_REPEAT_SECS` (default 1800 s), so a 10 s poll does
 //!   not spam. A `blocking` message ([`posts_to_coord`]) is also reported to
 //!   coord via a fail-open `delivery-blocked` POST: past the 60 s threshold
-//!   for `target_not_live`, past the repeat window for `pty_never_idle` (a busy
+//!   for `target_not_live` and `no_pusher` (a recipient the runner's own
+//!   session census sees live on this device with no runner — this one or any
+//!   other — as its host or process ancestor — plan
+//!   `2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account`
+//!   Phase 4), past the repeat window for `pty_never_idle` (a busy
 //!   live recipient) — evidence for the
 //!   stall-watchdog supervisor, never a change to delivery behavior. Gated
 //!   (default ON) by `RUNNER_DELIVERY_SURFACING_ENABLED`.
@@ -89,6 +97,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -110,12 +119,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// spam a single session with back-to-back prompts. Messages held off by the
 /// cooldown stay UNACKED and are retried on a later tick.
 const PER_SESSION_COOLDOWN: Duration = Duration::from_secs(30);
-
-/// Idle-gate quiescence debounce. The PTY idle gate reads the grid, waits this
-/// long, then reads again; idle requires the input prompt visible AND the
-/// rendered text UNCHANGED across both reads (no streaming). Short enough to
-/// keep a poll tick snappy, long enough to catch a mid-output frame.
-const IDLE_QUIESCENCE_DEBOUNCE: Duration = Duration::from_millis(600);
 
 /// How long a `message_id` lingers in the delivered-set after a successful
 /// ack. Long enough to cover coord's mark-delivered eventual consistency (so a
@@ -149,6 +152,20 @@ struct PendingMessage {
     priority: String,
     #[serde(default)]
     body: String,
+    /// When coord wrote the row (RFC 3339, coord's `created_at`). Rendered
+    /// with its age into the frame so the recipient can tell a fresh message
+    /// from one that sat pending for hours about a world that has since moved
+    /// (plan `2026-11-19-coord-message-reaches-a-session-that-cannot-act-on-it`,
+    /// Phase 6). Kept as the raw string: an unparseable stamp is still shown,
+    /// just without an age.
+    #[serde(default)]
+    created_at: Option<String>,
+    /// coord's `action` JSONB. Only a PR subject
+    /// (`{"subject":"pr","repo","pr_number","head_sha",…}`) is read, by
+    /// [`pr_subject_clause`], and rendered as data the message carries — not
+    /// as coord-attested metadata; any other shape is ignored.
+    #[serde(default)]
+    action: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -173,6 +190,11 @@ struct DeliveryGuard {
     /// `to_session -> Instant of last successful injection`. Enforces the
     /// per-session [`PER_SESSION_COOLDOWN`].
     last_injected: HashMap<String, Instant>,
+    /// Message ids currently held because their recipient is finished
+    /// ([`skip_finished_recipient`]), so `recipient_finished` counts each
+    /// held message once rather than once per poll tick. Trimmed to coord's
+    /// pending set every tick.
+    finished_held: std::collections::HashSet<String>,
 }
 
 impl DeliveryGuard {
@@ -315,7 +337,7 @@ fn surface_repeat() -> Duration {
 }
 
 /// Why a message could not be delivered — the typed `reason` the surfacing
-/// POST carries (coord validates the two values) and the key of the
+/// POST carries (coord validates the values) and the key of the
 /// `push_miss` counter on `/health`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BlockReason {
@@ -325,17 +347,31 @@ enum BlockReason {
     TargetNotLive,
     /// Fix 3: the target PTY keeps failing the idle gate, deferring injection.
     PtyNeverIdle,
+    /// The target IS a live Claude process on this device — the runner's own
+    /// session census ([`crate::session::census`]) saw its registry row with a
+    /// live pid — but the runner does not host it (a tmux pane launched from an
+    /// account shortcut), so no push primitive here can reach it. Distinct
+    /// from `target_not_live` because the remedy differs: the recipient is
+    /// alive and only a `coord_inbox` pull will deliver. Plan
+    /// `2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account`
+    /// Phase 4.
+    NoPusher,
 }
 
 impl BlockReason {
     /// Every reason, for rendering the counter family with no series absent.
-    const ALL: [BlockReason; 2] = [BlockReason::TargetNotLive, BlockReason::PtyNeverIdle];
+    const ALL: [BlockReason; 3] = [
+        BlockReason::TargetNotLive,
+        BlockReason::PtyNeverIdle,
+        BlockReason::NoPusher,
+    ];
 
     /// The wire value for the POST body's `reason` field.
     fn as_str(self) -> &'static str {
         match self {
             BlockReason::TargetNotLive => "target_not_live",
             BlockReason::PtyNeverIdle => "pty_never_idle",
+            BlockReason::NoPusher => "no_pusher",
         }
     }
 }
@@ -380,7 +416,14 @@ impl DeliveredArm {
 const PUSH_OK_SLOT: usize = 0;
 const PUSH_MISS_SLOT_BASE: usize = 1;
 const DELIVERED_ARM_SLOT_BASE: usize = PUSH_MISS_SLOT_BASE + BlockReason::ALL.len();
-const PUSH_COUNTER_SLOTS: usize = DELIVERED_ARM_SLOT_BASE + DeliveredArm::ALL.len();
+/// Distinct messages left pending because their resolved recipient's
+/// lifecycle record is marked finished, with no session start since (plan
+/// `2026-11-19-coord-message-reaches-a-session-that-cannot-act-on-it`,
+/// Phase 6). Local-only: deliberately NOT a [`BlockReason`], because coord's
+/// `DELIVERY_BLOCKED_REASONS` refuses unknown reasons and a POST would raise
+/// an alert for correct behaviour.
+const RECIPIENT_FINISHED_SLOT: usize = DELIVERED_ARM_SLOT_BASE + DeliveredArm::ALL.len();
+const PUSH_COUNTER_SLOTS: usize = RECIPIENT_FINISHED_SLOT + 1;
 
 fn push_counters() -> &'static [std::sync::atomic::AtomicU64; PUSH_COUNTER_SLOTS] {
     static COUNTERS: std::sync::OnceLock<[std::sync::atomic::AtomicU64; PUSH_COUNTER_SLOTS]> =
@@ -416,12 +459,20 @@ fn record_push_ok(arm: DeliveredArm) {
     push_counters()[arm_slot(arm)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// One more message held back because its recipient is finished — counted
+/// once per message id, not per tick (see [`skip_finished_recipient`]).
+/// Never reported to coord.
+fn record_recipient_finished() {
+    push_counters()[RECIPIENT_FINISHED_SLOT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The `data.sessionMessages` block of `GET /health`:
 ///
 /// ```json
 /// { "push_ok": n,
-///   "push_miss": { "target_not_live": n, "pty_never_idle": n },
-///   "delivered_arm": { "sdk": n, "terminal": n } }
+///   "push_miss": { "target_not_live": n, "pty_never_idle": n, "no_pusher": n },
+///   "delivered_arm": { "sdk": n, "terminal": n },
+///   "recipient_finished": n }
 /// ```
 ///
 /// Every series is present even at zero — an absent key would read as "this
@@ -447,6 +498,7 @@ pub(crate) fn health_snapshot() -> serde_json::Value {
         "push_ok": counters[PUSH_OK_SLOT].load(Relaxed),
         "push_miss": serde_json::Value::Object(push_miss),
         "delivered_arm": serde_json::Value::Object(delivered_arm),
+        "recipient_finished": counters[RECIPIENT_FINISHED_SLOT].load(Relaxed),
     })
 }
 
@@ -575,13 +627,15 @@ impl SurfacingTracker {
         };
         // `pty_never_idle` means a LIVE recipient is busy: a long turn, a
         // draft in the box, an open dialog. Those are ordinary for well past
-        // 60 s, and coord's alert is per message and never resolved, so the
+        // 60 s, and coord's alert is per message and stays open until the
+        // message is delivered, acked, expired or reaped, so the
         // first POST for that reason waits the repeat window (the
         // pre-2026-09-07 threshold). `target_not_live` keeps the short
         // threshold: nothing on this device can deliver it.
         let post_threshold = match reason {
             BlockReason::PtyNeverIdle => threshold.max(repeat),
-            BlockReason::TargetNotLive => threshold,
+            // Nothing on this device can push either — same short threshold.
+            BlockReason::TargetNotLive | BlockReason::NoPusher => threshold,
         };
         let surface_since = if should_surface(
             entry.first_seen,
@@ -604,6 +658,16 @@ impl SurfacingTracker {
             surface_since,
             next_log_in,
         }
+    }
+
+    /// Has `message_id` been noted blocked for `reason`?
+    fn has(&self, message_id: &str, reason: BlockReason) -> bool {
+        self.entries.contains_key(&(message_id.to_string(), reason))
+    }
+
+    /// Drop one `(message, reason)` entry.
+    fn forget(&mut self, message_id: &str, reason: BlockReason) {
+        self.entries.remove(&(message_id.to_string(), reason));
     }
 
     /// A successful delivery clears every tracking entry for the message.
@@ -632,7 +696,8 @@ struct SurfaceCtx<'a> {
 /// local counter and log line?
 ///
 /// Only a `blocking` message does: its sender is waiting on it. coord opens
-/// one alert per message and nothing resolves it, so a non-blocking message
+/// one alert per message, which stays open until the message is delivered,
+/// acked, expired or reaped, so a non-blocking message
 /// must not post, whatever the reason. `target_not_live` is the EXPECTED
 /// outcome for a message to a session closed on this device (it is collected
 /// on the recipient's next `coord_inbox` drain), and `pty_never_idle` covers
@@ -764,11 +829,13 @@ async fn surface_blocked_delivery(
 /// prose that happens to read like a dialog ("Do you want me to…?"), because
 /// this check is retried against an unchanging idle screen.
 ///
-/// This is a conjunct applied ON TOP of the shared predicate, only for a
-/// terminal an operator may be typing into. It is not a change to that
-/// predicate: "is anyone typing" is a question only an injector asks, so
-/// wind-down, the looping-agent supervisor and graceful exit keep reading the
-/// predicate unchanged.
+/// This is the paste gate's composer conjunct, its LAST check. It stays
+/// beside the input funnel until a measurement shows the funnel alone
+/// suffices: Claude Code can restore text into the box with no PTY write (an
+/// interrupted queued input, history recall), which the funnel reads
+/// `NoDraft`. It is not a change to the shared predicate: "is anyone typing"
+/// is a question only an injector asks, so wind-down, the looping-agent
+/// supervisor and graceful exit keep reading the predicate unchanged.
 fn typed_prompt_ready(screen: &crate::terminal::graceful_exit::ScreenText) -> Result<(), GateMiss> {
     crate::terminal::graceful_exit::input_prompt_ready(screen).map_err(|_| GateMiss::PromptNotEmpty)
 }
@@ -857,7 +924,11 @@ fn stat_says_foreground(stat: &str) -> bool {
     }
 }
 
-/// Why the idle gate did not admit an injection this tick.
+/// Why the paste gate did not admit an injection this tick. One variant per
+/// way a conjunct of the gate can refuse — a conjunct that cannot be read
+/// refuses under its own `*Unknown` variant, never under "admitted" — so the
+/// log line names which conjunct held the message (plan
+/// `2026-10-28-one-session-lifecycle-authority`, Phase 81).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateMiss {
     /// No `TerminalManager` in Tauri state — a runner-substrate absence, not
@@ -866,17 +937,69 @@ enum GateMiss {
     NoManager,
     /// The manager holds no terminal under that id: the target is not live.
     Gone,
-    /// The terminal is mid-turn (or not showing its prompt) — defer.
-    NotIdle,
-    /// Typed-terminal arm only: the input box is not an empty, focused prompt
-    /// (an operator's text, a dialog, a numbered choice) — defer rather than
-    /// submit their fragment with ours appended. Counted as `pty_never_idle`
-    /// (coord's reason set has no finer value); the log line names it.
-    PromptNotEmpty,
-    /// Typed-terminal arm only: no `claude` process in the pane's subtree (or
+    /// This platform has no passing E-PT1 cell for the paste arm
+    /// ([`paste_arm_measured_here`]): a paste is not measured safe here, so the
+    /// message stays pending and surfaced. Counted as `pty_never_idle`.
+    PlatformUnmeasured,
+    /// Funnel: the composer holds text nobody submitted (an operator's draft,
+    /// or an earlier writer's). Counted as `pty_never_idle`.
+    DraftInComposer,
+    /// Funnel: the input funnel cannot tell whether the composer holds a
+    /// draft (an adopted pane before its next submit; editing keys it does not
+    /// model). Counted as `pty_never_idle`.
+    DraftUnknown,
+    /// No `claude` process in the pane's subtree that reads its terminal (or
     /// the process table was unreadable) — the pane may be a bare shell.
     /// Counted as `target_not_live`.
     ClaudeNotLive,
+    /// Registry: the outermost `claude`'s session record reads a status other
+    /// than exactly `idle` (`waiting` on a permission or a question, `busy`,
+    /// `shell`, or a status this build does not know). Counted as
+    /// `pty_never_idle`.
+    RegistryNotIdle,
+    /// Registry: that record could not be read as this process's (none, an
+    /// earlier holder's, unparseable, an unlistable dir, a read that failed or
+    /// overran). Counted as `pty_never_idle`.
+    RegistryUnknown,
+    /// Registry: the live process's record names a different session than
+    /// the message's target (a `/clear` or `/resume` moved the pane). Pasting
+    /// would hand the message to the wrong session. Counted as
+    /// `pty_never_idle`.
+    RegistrySessionMismatch,
+    /// Registry: the record names no session, so neither the target check nor
+    /// the transcript lookup has a key. Counted as `pty_never_idle`.
+    RegistrySessionUnknown,
+    /// Registry, re-read AFTER the composer check, right before the paste: it
+    /// no longer reads exactly `idle` for the same session (a turn began, or
+    /// the read failed). Counted as `pty_never_idle`.
+    RegistryChangedBeforePaste,
+    /// Countdown: a usage-limit "continuing automatically" countdown is armed
+    /// (E-LM1's rule over the transcript tail). Counted as `pty_never_idle`.
+    CountdownArmed,
+    /// Countdown: the session's transcript could not be found or read where
+    /// the decision is made. Counted as `pty_never_idle`.
+    CountdownUnknown,
+    /// Queued notice: a `queue-operation` `enqueue` at or after the process
+    /// start, with no other queue record since — Claude Code will submit that
+    /// input itself (the lifecycle kernel's rule; see
+    /// `transcript_facts::queued_input_outstanding`). Counted as
+    /// `pty_never_idle`.
+    QueuedNotice,
+    /// Queued notice: the transcript could not show the whole queue since the
+    /// process start, or holds a queue operation no fixture measures. Counted
+    /// as `pty_never_idle`.
+    QueuedNoticeUnknown,
+    /// Activity: the outermost `claude` has a child process that signals work
+    /// (`tracking_health::child_signals_work_in`). Counted as `pty_never_idle`.
+    WorkChild,
+    /// Activity: the snapshot cannot say whether it has one (an unknown table,
+    /// or the `claude` pid not enumerated in it). Counted as `pty_never_idle`.
+    ActivityUnknown,
+    /// Composer: the input box is not an empty, focused prompt (an operator's
+    /// text, a dialog, a numbered choice) — defer rather than submit their
+    /// fragment with ours appended. Counted as `pty_never_idle` (coord's
+    /// reason set has no finer value); the log line names it.
+    PromptNotEmpty,
 }
 
 impl GateMiss {
@@ -885,44 +1008,435 @@ impl GateMiss {
         match self {
             GateMiss::NoManager => "TerminalManager unavailable",
             GateMiss::Gone => "terminal gone from TerminalManager",
-            GateMiss::NotIdle => "terminal mid-turn or prompt not visible",
-            GateMiss::PromptNotEmpty => {
-                "prompt row not empty or not focused (operator typing, or a dialog)"
+            GateMiss::PlatformUnmeasured => {
+                "the paste arm is DISABLED on this platform (PASTE_ARM_MEASURED_ON_WINDOWS = false: \
+                 no passing E-PT1 cell); the message waits for a pull"
             }
+            GateMiss::DraftInComposer => "funnel: the composer holds an unsubmitted draft",
+            GateMiss::DraftUnknown => "funnel: whether the composer holds a draft is unknown",
             GateMiss::ClaudeNotLive => {
                 "no live foreground claude process in the pane (bare shell, or claude suspended)"
+            }
+            GateMiss::RegistryNotIdle => {
+                "registry: the claude session record does not read exactly `idle`"
+            }
+            GateMiss::RegistryUnknown => "registry: the claude session record could not be read",
+            GateMiss::RegistrySessionMismatch => {
+                "registry: the pane's claude is running a different session than the target"
+            }
+            GateMiss::RegistrySessionUnknown => "registry: the claude session record names no session",
+            GateMiss::RegistryChangedBeforePaste => {
+                "registry: re-read before the paste, the record no longer reads `idle` for the target"
+            }
+            GateMiss::CountdownArmed => "countdown: a usage-limit auto-continue countdown is armed",
+            GateMiss::CountdownUnknown => {
+                "countdown: the transcript could not be read to rule a countdown out"
+            }
+            GateMiss::QueuedNotice => {
+                "queued notice: input is queued for the session and not yet dequeued"
+            }
+            GateMiss::QueuedNoticeUnknown => {
+                "queued notice: the transcript could not show the queue since the process start"
+            }
+            GateMiss::WorkChild => "activity: the claude process has a work child running",
+            GateMiss::ActivityUnknown => {
+                "activity: whether the claude process has a work child is unknown"
+            }
+            GateMiss::PromptNotEmpty => {
+                "prompt row not empty or not focused (operator typing, or a dialog)"
             }
         }
     }
 }
 
-/// The PTY idle gate as one step: find the terminal, require
-/// `TerminalSession::looks_idle_quiescent` (the shared predicate plus its
-/// debounce), and for a typed terminal (`typed`) additionally [`claude_live`]
-/// and then [`typed_prompt_ready`] on a fresh read taken after the probe, so
-/// the last check before the paste is the screen as it is now. Hands back
-/// the live terminal, which the `Terminal` arm injects into directly.
-async fn idle_gate(
+/// Whether a later phase has measured the paste arm on Windows. `false`: no
+/// E-PT1 cell has passed on a Windows (ConPTY) leg, so the arm refuses there
+/// with [`GateMiss::PlatformUnmeasured`] and the message stays pending and
+/// surfaced [plan Phase 6: "not measured stays off"]. The phase whose re-run
+/// cell passes on Windows flips this.
+const PASTE_ARM_MEASURED_ON_WINDOWS: bool = false;
+
+/// Is the paste arm measured on the platform this build runs on?
+fn paste_arm_measured_here() -> bool {
+    !cfg!(windows) || PASTE_ARM_MEASURED_ON_WINDOWS
+}
+
+/// The retirement backstop's in-tree marker for the paste arm (plan
+/// `2026-10-28-one-session-lifecycle-authority` Phase 81). The paste arm is a
+/// legacy delivery path the pump is to sunset; from 2027-03-31 the nightly
+/// `.github/workflows/paste-arm-retirement.yml` opens ONE report while the arm
+/// exists and this is `None`. Keeping the arm past that date is a decision,
+/// recorded in coord as a `decision_record` and named here as
+/// `Some("decision_record/<name>@v<N>")` — runner CI holds no coord credential,
+/// so the name is what it can check. The unit test
+/// `paste_arm_kept_by_is_none_or_a_decision_record` reds only a malformed value.
+pub(crate) const PASTE_ARM_KEPT_BY: Option<&str> = None;
+
+/// Is `marker` of the form `decision_record/<name>@v<N>`: a non-empty name of
+/// ASCII letters, digits, `-`, `_` and `.`, and a version of one or more
+/// digits with no leading zero?
+fn is_decision_record_ref(marker: &str) -> bool {
+    let Some(rest) = marker.strip_prefix("decision_record/") else {
+        return false;
+    };
+    let Some((name, version)) = rest.rsplit_once("@v") else {
+        return false;
+    };
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let version_ok = !version.is_empty()
+        && version.chars().all(|c| c.is_ascii_digit())
+        && !version.starts_with('0');
+    name_ok && version_ok
+}
+
+/// What the input funnel says about the composer, without the event detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftRead {
+    NoDraft,
+    Draft,
+    Unknown,
+}
+
+impl DraftRead {
+    fn of(state: &crate::terminal::input_funnel::PaneDraftState) -> Self {
+        use crate::terminal::input_funnel::PaneDraftState;
+        match state {
+            PaneDraftState::NoDraft => DraftRead::NoDraft,
+            PaneDraftState::Draft { .. } => DraftRead::Draft,
+            PaneDraftState::Unknown { .. } => DraftRead::Unknown,
+        }
+    }
+}
+
+/// Every input the paste gate decides on, already read. Each `Err` carries
+/// why that input could not be read; [`admit`] refuses it as UNKNOWN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateInputs {
+    /// [`paste_arm_measured_here`].
+    platform_measured: bool,
+    /// The input funnel's draft state.
+    draft: DraftRead,
+    /// [`claude_live`] over the pane's process probe.
+    claude_live: bool,
+    /// The session the message is addressed to.
+    target_session: String,
+    /// The outermost `claude`'s own registry record, read before the
+    /// transcript.
+    registry: Result<RegistryRecord, String>,
+    /// Whether a usage-limit countdown is armed.
+    countdown_armed: Result<bool, String>,
+    /// Whether queued input is outstanding since the process start.
+    queued_input: Result<bool, String>,
+    /// Whether the outermost `claude` has a work child.
+    work_child: Result<bool, String>,
+    /// [`typed_prompt_ready`] on the screen read last.
+    composer_ready: bool,
+    /// The same record re-read after the screen check, right before the
+    /// paste.
+    registry_at_paste: Result<RegistryRecord, String>,
+}
+
+/// Platform conjunct.
+fn platform_admits(measured: bool) -> Result<(), GateMiss> {
+    measured.then_some(()).ok_or(GateMiss::PlatformUnmeasured)
+}
+
+/// Funnel conjunct: only `NoDraft` admits.
+fn funnel_admits(draft: DraftRead) -> Result<(), GateMiss> {
+    match draft {
+        DraftRead::NoDraft => Ok(()),
+        DraftRead::Draft => Err(GateMiss::DraftInComposer),
+        DraftRead::Unknown => Err(GateMiss::DraftUnknown),
+    }
+}
+
+use crate::terminal::graceful_exit::RegistryRecord;
+
+/// Registry conjunct: exactly `idle` admits. Never through
+/// `claude_activity::classify_from_record`, which folds `waiting` into `Idle`.
+fn registry_admits(record: &Result<RegistryRecord, String>) -> Result<(), GateMiss> {
+    match record.as_ref().map(|r| r.status.as_str()) {
+        Ok("idle") => Ok(()),
+        Ok(_) => Err(GateMiss::RegistryNotIdle),
+        Err(_) => Err(GateMiss::RegistryUnknown),
+    }
+}
+
+/// Which session's transcript the countdown and queued-notice conjuncts read:
+/// the session the live process's OWN record names, and only when that is the
+/// message's target. A `/clear` or `/resume` moves a live process to another
+/// session while the lifecycle record still names the old one, so the record
+/// is the key; a record naming no session has no key at all. Session ids are
+/// compared case-insensitively (the transcript lookup lowercases them too).
+fn transcript_session(
+    record: &Result<RegistryRecord, String>,
+    target: &str,
+) -> Result<String, GateMiss> {
+    let record = record.as_ref().map_err(|_| GateMiss::RegistryUnknown)?;
+    let session = record
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(GateMiss::RegistrySessionUnknown)?;
+    if !session.eq_ignore_ascii_case(target.trim()) {
+        return Err(GateMiss::RegistrySessionMismatch);
+    }
+    Ok(session.to_string())
+}
+
+/// The re-read before the paste: still exactly `idle`, still the target
+/// session. Any other answer, an unreadable one included, refuses.
+fn registry_still_admits(
+    record: &Result<RegistryRecord, String>,
+    target: &str,
+) -> Result<(), GateMiss> {
+    registry_admits(record)
+        .and_then(|()| transcript_session(record, target).map(|_| ()))
+        .map_err(|_| GateMiss::RegistryChangedBeforePaste)
+}
+
+/// Countdown conjunct.
+fn countdown_admits(armed: &Result<bool, String>) -> Result<(), GateMiss> {
+    match armed {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GateMiss::CountdownArmed),
+        Err(_) => Err(GateMiss::CountdownUnknown),
+    }
+}
+
+/// Queued-notice conjunct.
+fn queued_admits(outstanding: &Result<bool, String>) -> Result<(), GateMiss> {
+    match outstanding {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GateMiss::QueuedNotice),
+        Err(_) => Err(GateMiss::QueuedNoticeUnknown),
+    }
+}
+
+/// Activity conjunct.
+fn activity_admits(work_child: &Result<bool, String>) -> Result<(), GateMiss> {
+    match work_child {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GateMiss::WorkChild),
+        Err(_) => Err(GateMiss::ActivityUnknown),
+    }
+}
+
+/// The paste gate's decision, pure: admit only when EVERY conjunct holds,
+/// checked in the order the gate reads them — the cheap in-memory ones
+/// (platform, funnel) first, then the process probe, then the registry and
+/// transcript reads and the child census, and the composer on the screen
+/// last, then the registry once more right before the paste. The first
+/// refusal is the one reported.
+fn admit(inputs: &GateInputs) -> Result<(), GateMiss> {
+    platform_admits(inputs.platform_measured)?;
+    funnel_admits(inputs.draft)?;
+    if !inputs.claude_live {
+        return Err(GateMiss::ClaudeNotLive);
+    }
+    registry_admits(&inputs.registry)?;
+    transcript_session(&inputs.registry, &inputs.target_session)?;
+    countdown_admits(&inputs.countdown_armed)?;
+    queued_admits(&inputs.queued_input)?;
+    activity_admits(&inputs.work_child)?;
+    if !inputs.composer_ready {
+        return Err(GateMiss::PromptNotEmpty);
+    }
+    registry_still_admits(&inputs.registry_at_paste, &inputs.target_session)
+}
+
+/// Does `claude` have a direct child that signals work in `snapshot`
+/// ([`crate::session::tracking_health::child_signals_work_in`], the one
+/// predicate every census reads a `claude`'s children through)? `Err` when
+/// the snapshot cannot say: an unknown table, or `claude` not enumerated in
+/// it.
+fn work_child_of(
+    claude: u32,
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> Result<bool, String> {
+    if snapshot.is_unknown() {
+        return Err("the process table is stale or empty".to_string());
+    }
+    if !snapshot.names.contains_key(&claude) && !snapshot.creation_times.contains_key(&claude) {
+        return Err(format!("claude pid {claude} is not in the process table"));
+    }
+    Ok(snapshot
+        .parent_map
+        .get(&claude)
+        .into_iter()
+        .flatten()
+        .any(|&kid| crate::session::tracking_health::child_signals_work_in(kid, claude, snapshot)))
+}
+
+/// The two transcript conjuncts for `claude_session_id`, read from its newest
+/// transcript copy: whether a countdown is armed, and whether queued input is
+/// outstanding since `process_started_ms`. Blocking file I/O.
+fn transcript_conjuncts(
+    claude_session_id: &str,
+    claude_pid: u32,
+    process_started_ms: Option<i64>,
+) -> (Result<bool, String>, Result<bool, String>) {
+    let mut roots = crate::terminal::transcript::find_claude_config_dirs();
+    if let Some(own) =
+        crate::process_capture::process_tree::config_dir_of_pid(claude_pid).map(PathBuf::from)
+    {
+        if !roots.contains(&own) {
+            roots.push(own);
+        }
+    }
+    let copy = crate::session::transcript_facts::find_copies(&roots, claude_session_id)
+        .and_then(crate::session::transcript_facts::newest_copy)
+        .and_then(|copy| {
+            copy.ok_or_else(|| {
+                format!(
+                    "no transcript for session {claude_session_id} under any of {} account \
+                     root(s)",
+                    roots.len()
+                )
+            })
+        });
+    let path = match copy {
+        Ok(copy) => copy.path,
+        Err(why) => return (Err(why.clone()), Err(why)),
+    };
+    let countdown = crate::terminal::limit_stop::transcript_countdown_armed(
+        &path,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let queued = match process_started_ms {
+        Some(since) => crate::session::transcript_facts::queued_input_outstanding_in(&path, since),
+        None => Err("the claude process's start time is unknown".to_string()),
+    };
+    (countdown, queued)
+}
+
+/// Transcript reads in flight, capped at
+/// [`crate::terminal::graceful_exit::MAX_REGISTRY_READS_IN_FLIGHT`]: a read
+/// that overran its budget is abandoned but cannot be cancelled, so without a
+/// cap a hung filesystem would leak a blocking-pool thread on every 10 s tick.
+static TRANSCRIPT_READS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// [`transcript_conjuncts`] off the async executor, bounded by the registry
+/// read's budget ([`crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT`])
+/// and by [`TRANSCRIPT_READS_IN_FLIGHT`]; a full cap reads UNKNOWN.
+async fn read_transcript_conjuncts(
+    claude_session_id: &str,
+    claude_pid: u32,
+    process_started_ms: Option<i64>,
+) -> (Result<bool, String>, Result<bool, String>) {
+    let Some(slot) =
+        crate::terminal::graceful_exit::InFlightRead::claim(&TRANSCRIPT_READS_IN_FLIGHT)
+    else {
+        let why = format!(
+            "{} earlier transcript reads are still in flight",
+            crate::terminal::graceful_exit::MAX_REGISTRY_READS_IN_FLIGHT
+        );
+        return (Err(why.clone()), Err(why));
+    };
+    let session = claude_session_id.to_string();
+    let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        // Released when the read ENDS, not when the caller stops waiting.
+        let _slot = slot;
+        transcript_conjuncts(&session, claude_pid, process_started_ms)
+    });
+    let timeout = crate::terminal::graceful_exit::REGISTRY_READ_TIMEOUT;
+    let why = match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(both)) => return both,
+        Ok(Err(e)) => format!("the transcript read failed ({e})"),
+        Err(_) => format!("the transcript read exceeded {timeout:?}"),
+    };
+    (Err(why.clone()), Err(why))
+}
+
+/// The paste gate as one step (plan `2026-10-28-one-session-lifecycle-authority`
+/// Phase 81, architecture §L-c): find the terminal, then read every conjunct
+/// in [`admit`]'s order — platform and funnel (in memory), the process probe
+/// and [`claude_live`], the outermost `claude`'s raw registry status, the
+/// transcript's countdown and queued notice, its work children over the
+/// probe's own snapshot, and [`typed_prompt_ready`] on a fresh screen read
+/// late, then the registry re-read, so the final checks before the paste see
+/// the pane as it is now. A refusal stops the reads there; the full set is
+/// then decided by [`admit`].
+/// Hands back the live terminal, which the `Terminal` arm injects into.
+async fn paste_gate(
     terminal_manager: Option<&Arc<crate::terminal::TerminalManager>>,
     terminal_id: &str,
-    typed: bool,
+    claude_session_id: &str,
 ) -> Result<Arc<crate::terminal::session::TerminalSession>, GateMiss> {
     let tm = terminal_manager.ok_or(GateMiss::NoManager)?;
     let term = tm.get(terminal_id).ok_or(GateMiss::Gone)?;
-    if !term.looks_idle_quiescent(IDLE_QUIESCENCE_DEBOUNCE).await {
-        return Err(GateMiss::NotIdle);
+
+    // In memory first.
+    let platform_measured = paste_arm_measured_here();
+    platform_admits(platform_measured)?;
+    let draft = DraftRead::of(&term.draft_state());
+    funnel_admits(draft)?;
+
+    // The process probe: one fresh look, whose snapshot the activity
+    // conjunct reads too. The probe can take seconds (a process-table walk);
+    // anything typed meanwhile is seen by the screen check that ends the gate.
+    let Some(root) = term.child_pid() else {
+        return Err(GateMiss::ClaudeNotLive);
+    };
+    let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
+    let probe = look.probe(root, &[]);
+    claude_live(&probe, pid_reads_its_terminal)?;
+    let crate::terminal::graceful_exit::ClaudeProbe::Readable(pane) = &probe else {
+        return Err(GateMiss::ClaudeNotLive);
+    };
+    let Some(&top) = pane.subtree_claude.first() else {
+        return Err(GateMiss::ClaudeNotLive);
+    };
+
+    // The file reads. The transcript is keyed on the session the live
+    // process's own record names, and only when that is the target.
+    let registry = crate::terminal::graceful_exit::registry_status_for(top).await;
+    if let Err(why) = &registry {
+        debug!("session_message_poller: terminal {terminal_id}: registry unread: {why}");
     }
-    if typed {
-        // Process probe FIRST, screen check LAST: the probe can take seconds
-        // (a process-table snapshot is a PowerShell/CIM call on Windows), and
-        // anything the operator types or any `/exit` in that window must be
-        // seen by the check that immediately precedes the paste. Same order
-        // as `graceful_exit::drive` (probe, then screen, then write).
-        let probe =
-            crate::terminal::graceful_exit::probe_claude_under(term.child_pid(), Vec::new()).await;
-        claude_live(&probe, pid_reads_its_terminal)?;
-        typed_prompt_ready(&term.grid_screen())?;
+    registry_admits(&registry)?;
+    let session = transcript_session(&registry, claude_session_id)?;
+    let started_ms = (top.started_at > 0).then(|| top.started_at * 1000);
+    let (countdown_armed, queued_input) =
+        read_transcript_conjuncts(&session, top.pid, started_ms).await;
+    for why in [&countdown_armed, &queued_input]
+        .into_iter()
+        .filter_map(|r| r.as_ref().err())
+    {
+        debug!("session_message_poller: terminal {terminal_id}: transcript unread: {why}");
     }
+    countdown_admits(&countdown_armed)?;
+    queued_admits(&queued_input)?;
+    let work_child = work_child_of(top.pid, look.snapshot());
+    activity_admits(&work_child)?;
+
+    // The registry once more, then the screen LAST: a turn that began while
+    // the reads above ran shows in the record (it turns `busy`) even when the
+    // screen has not repainted yet, and the screen read stays the final check
+    // before the paste, so nothing typed during the (bounded, up to
+    // `REGISTRY_READ_TIMEOUT`) re-read goes unseen.
+    let registry_at_paste = crate::terminal::graceful_exit::registry_status_for(top).await;
+    let composer_ready = typed_prompt_ready(&term.grid_screen()).is_ok();
+    if !composer_ready {
+        return Err(GateMiss::PromptNotEmpty);
+    }
+    admit(&GateInputs {
+        platform_measured,
+        draft,
+        claude_live: true,
+        target_session: claude_session_id.to_string(),
+        registry,
+        countdown_armed,
+        queued_input,
+        work_child,
+        composer_ready,
+        registry_at_paste,
+    })?;
     Ok(term)
 }
 
@@ -960,16 +1474,22 @@ enum ResolvedTarget {
 fn resolve_open_record(
     rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
 ) -> Option<ResolvedTarget> {
-    if rec.state != "open" {
-        return None;
-    }
-    if !typed_record_is_bound(rec) {
-        return None;
-    }
     Some(ResolvedTarget::Terminal {
-        terminal_id: rec.terminal_id.clone(),
+        terminal_id: bound_open_terminal_id(rec)?.to_string(),
         claude_session_id: rec.claude_session_id.clone(),
     })
+}
+
+/// The terminal an `open` lifecycle record may be ACTED ON through, by
+/// nothing but its own binding — `None` for a record in any other state (a
+/// closed session's terminal may already host someone else) or one whose
+/// binding is not known ([`typed_record_is_bound`]). The one predicate both
+/// the message injector ([`resolve_open_record`]) and the relay's remote
+/// attach/end resolver (`backend_relay::resolve_coord_terminal_id`) route on.
+pub(crate) fn bound_open_terminal_id(
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+) -> Option<&str> {
+    (rec.state == "open" && typed_record_is_bound(rec)).then_some(rec.terminal_id.as_str())
 }
 
 /// May a typed terminal's record route a message by itself, on nothing but
@@ -1069,6 +1589,147 @@ fn resolve_target(
     }
 
     None
+}
+
+/// Is the resolved recipient a session its own lifecycle record marks
+/// FINISHED, with no session start since? Such a pane has declared its work
+/// done and may sit at its prompt for hours; injecting a message there wakes a
+/// session that cannot act on it (plan
+/// `2026-11-19-coord-message-reaches-a-session-that-cannot-act-on-it`,
+/// Phase 6).
+///
+/// `finished_at` is sticky — `record_open` never clears it — so a finished
+/// session that was resumed (`/resume`, or a fresh `claude` in the pane) would
+/// otherwise have its messages held forever. The skip therefore holds only
+/// when `last_session_start_at` (the provider SessionStart hook stamp, set on
+/// startup AND resume) is absent or not newer than `finished_at`.
+/// Poll liveness is deliberately NOT used — neither the row's `last_seen_at`
+/// (bumped by `touch`) nor the in-memory KeepAlive stamp
+/// (`terminal::launch_failure::LaunchFailureRegistry::note_alive`): the
+/// liveness poll refreshes both on every tick while the finished pane idles at
+/// its prompt, so either would be newer than `finished_at` for every live
+/// finished session and void the skip.
+///
+/// The record is looked up by the target's own key — the terminal's
+/// `claude_session_id`, or an SDK session's `task_run_id`. An SDK session with
+/// no lifecycle record is NOT finished by this test: absence of a record says
+/// nothing about the work axis, so it is delivered as before.
+fn recipient_finished(
+    lifecycle_store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    target: &ResolvedTarget,
+) -> bool {
+    let key = match target {
+        ResolvedTarget::Sdk { task_run_id } => task_run_id.as_str(),
+        ResolvedTarget::Terminal {
+            claude_session_id, ..
+        } => claude_session_id.as_str(),
+    };
+    lifecycle_store.get(key).is_some_and(|rec| {
+        rec.finished_at.is_some_and(|finished| {
+            rec.last_session_start_at
+                .is_none_or(|started| started <= finished)
+        })
+    })
+}
+
+/// The finished-recipient skip [`deliver_once`] applies after a successful
+/// [`resolve_target`]: `true` ⇒ hold the message (it stays pending), and — the
+/// first time this message id is held — bump the local `recipient_finished`
+/// counter and log at info. `held` is the per-loop set of ids already counted
+/// ([`DeliveryGuard::finished_held`]), so a message held for an hour counts
+/// once, not once per poll tick. NO `delivery-blocked` POST — coord's
+/// `DELIVERY_BLOCKED_REASONS` refuses an unknown reason, and a finished
+/// recipient is correct behaviour, not an alert. Coord itself does not yet
+/// stop offering such a row: a drain gate that does is the companion coord
+/// change (Phase 1 of the plan), not existing behaviour.
+fn skip_finished_recipient(
+    lifecycle_store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    target: &ResolvedTarget,
+    held: &mut std::collections::HashSet<String>,
+    message_id: &str,
+    to_session: &str,
+) -> bool {
+    if !recipient_finished(lifecycle_store, target) {
+        held.remove(message_id);
+        return false;
+    }
+    if held.insert(message_id.to_string()) {
+        record_recipient_finished();
+        info!(
+            "session_message_poller: msg {message_id} to session {to_session} ({target:?}) held — \
+             the recipient's lifecycle record is finished with no session start since; \
+             leaving it pending"
+        );
+    }
+    true
+}
+
+/// Does the runner host `session_id` — would [`resolve_target`] route a
+/// message to it right now? The ONE "live local session the runner hosts"
+/// predicate, shared with the session census's `runner_hosted` column so the
+/// census and the poller can never disagree about what this device can push to.
+pub(crate) fn runner_hosts(
+    session_manager: &crate::claude_session::SessionManager,
+    registrar: Option<&crate::claude_session::coord_register::AiCoordRegistrar>,
+    lifecycle_store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    session_id: &str,
+) -> bool {
+    resolve_target(session_manager, registrar, lifecycle_store, session_id).is_some()
+}
+
+/// The reason to report for a target [`resolve_target`] could not route,
+/// given what the runner's own session census says about it.
+///
+/// Only [`LocalVerdict::LiveUnhosted`] — a live Claude process on this device
+/// with NO runner (this one or any other) as host or ancestor — yields
+/// `no_pusher`. A session under another runner is that runner's to push; an
+/// absent, stale or unreadable census is UNKNOWN; neither is upgraded to
+/// `no_pusher`, both keep the pre-census `target_not_live`.
+///
+/// Sticky per message, but ONLY through an `Unknown` verdict: once
+/// `no_pusher` has been reported for a message (`already_no_pusher`), a census
+/// that later goes stale or unreadable keeps it `no_pusher` rather than
+/// flipping it to `target_not_live`. A FRESH `NotLive` (the session exited) or
+/// `LiveUnderARunner` (a runner now hosts it) is evidence, and wins.
+///
+/// [`LocalVerdict::LiveUnhosted`]: crate::session::census::LocalVerdict::LiveUnhosted
+fn unhosted_reason(
+    verdict: crate::session::census::LocalVerdict,
+    already_no_pusher: bool,
+) -> (BlockReason, &'static str) {
+    use crate::session::census::LocalVerdict;
+    let sticky = already_no_pusher && verdict == LocalVerdict::Unknown;
+    if sticky || verdict == LocalVerdict::LiveUnhosted {
+        (
+            BlockReason::NoPusher,
+            "live on this device (session census) and hosted by no runner — no push primitive \
+             reaches it; delivered only by the recipient's coord_inbox pull",
+        )
+    } else if verdict == LocalVerdict::LiveUnderARunner {
+        (
+            BlockReason::TargetNotLive,
+            "live under another runner on this device (session census); not hosted by this runner",
+        )
+    } else {
+        (BlockReason::TargetNotLive, "no live session on this device")
+    }
+}
+
+/// FRESH evidence (`NotLive`: the session exited; `LiveUnderARunner`: a
+/// runner now hosts it) ends a message's sticky `no_pusher`, so a later
+/// `Unknown` census cannot re-assert it with the old entry's clock.
+fn forget_stale_no_pusher(
+    tracker: &mut SurfacingTracker,
+    message_id: &str,
+    verdict: crate::session::census::LocalVerdict,
+) {
+    use crate::session::census::LocalVerdict;
+    if matches!(
+        verdict,
+        LocalVerdict::NotLive | LocalVerdict::LiveUnderARunner
+    ) {
+        tracker.forget(message_id, BlockReason::NoPusher);
+    }
 }
 
 /// The envelope's tag name, matched case-insensitively by
@@ -1175,6 +1836,76 @@ fn neutralize_reminder_close(s: &str) -> Cow<'_, str> {
 /// recipient directly. The `kind`/`priority` blank defaults are unaffected —
 /// those literals are ours, not coord's.
 fn frame_message(msg: &PendingMessage) -> String {
+    frame_message_at(msg, chrono::Utc::now())
+}
+
+/// Render a non-negative age as its two largest units (`45s`, `12m30s`,
+/// `3h05m`, `2d04h`). A stamp in the future (clock skew) reads `0s`.
+fn render_age(age: chrono::Duration) -> String {
+    let secs = age.num_seconds().max(0);
+    let (d, h, m, s) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60, secs % 60);
+    if d > 0 {
+        format!("{d}d{h:02}h")
+    } else if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// `created <ts> (<age> ago)` — or `created <ts> (age unknown)` for a stamp
+/// that does not parse, or `created at an unknown time` when coord sent none.
+/// An absent stamp is UNKNOWN, never "just now".
+fn created_clause(created_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> String {
+    match created_at.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "created at an unknown time".to_string(),
+        Some(raw) => {
+            let ts = neutralize_reminder_close(raw);
+            match chrono::DateTime::parse_from_rfc3339(raw) {
+                Ok(at) => format!(
+                    "created {ts} ({} ago)",
+                    render_age(now.signed_duration_since(at.with_timezone(&chrono::Utc)))
+                ),
+                Err(_) => format!("created {ts} (age unknown)"),
+            }
+        }
+    }
+}
+
+/// `, about <repo>#<pr> @ <head> (from the message's action)` when the
+/// message's `action.subject` is `"pr"`; empty otherwise. It is rendered as
+/// data the message carries, not as coord-attested metadata. A missing head
+/// is simply not rendered.
+fn pr_subject_clause(action: Option<&serde_json::Value>) -> String {
+    let Some(action) = action else {
+        return String::new();
+    };
+    if action.get("subject").and_then(|v| v.as_str()) != Some("pr") {
+        return String::new();
+    }
+    let field = |key: &str| -> Option<String> {
+        match action.get(key)? {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    let repo = field("repo").unwrap_or_else(|| "<unknown repo>".to_string());
+    let pr = field("pr_number").unwrap_or_else(|| "?".to_string());
+    let head = field("head_sha")
+        .map(|h| format!(" @ {}", neutralize_reminder_close(&h)))
+        .unwrap_or_default();
+    format!(
+        ", about {}#{}{head} (from the message's action)",
+        neutralize_reminder_close(&repo),
+        neutralize_reminder_close(&pr)
+    )
+}
+
+/// [`frame_message`] with `now` injected, so the rendered age is testable.
+fn frame_message_at(msg: &PendingMessage, now: chrono::DateTime<chrono::Utc>) -> String {
     let from = msg
         .from_session
         .as_deref()
@@ -1190,9 +1921,29 @@ fn frame_message(msg: &PendingMessage) -> String {
     } else {
         neutralize_reminder_close(&msg.priority)
     };
+    let created = created_clause(msg.created_at.as_deref(), now);
+    let subject = pr_subject_clause(msg.action.as_ref());
+    // The addressee is named so a session reading a message meant for a
+    // sibling pane (or a finished predecessor) can tell; the ack carries it
+    // as `session_id` so the ack is matched against the row's own recipient.
+    let (addressed, ack_session) = match msg.to_session.as_deref() {
+        Some(to) => {
+            let to = neutralize_reminder_close(to);
+            (
+                format!("addressed to session {to}"),
+                format!(" session_id={to}"),
+            )
+        }
+        None => ("addressed to no session".to_string(), String::new()),
+    };
     format!(
-        "<system-reminder>Session Bus {kind} message ({priority} priority{from}). \
-         Act on it, then coord_ack_message message_id={}. Message: {}</system-reminder>",
+        "<system-reminder>Session Bus {kind} message ({priority} priority{from}), \
+         {created}, {addressed}{subject}. \
+         Act on it, then coord_ack_message message_id={}{ack_session} \
+         (if coord answers already_acked, or on an older coord acked:false, the inbox \
+         hook may already have closed it; re-check session_id if you suspect a wrong \
+         addressee). \
+         Message: {}</system-reminder>",
         neutralize_reminder_close(&msg.message_id),
         neutralize_reminder_close(&msg.body)
     )
@@ -1337,8 +2088,9 @@ enum Inject {
 /// Report one idle-gate miss for `msg`: the substrate case (`NoManager`) is
 /// warned once per tick via `no_manager_warned` and NOT counted (it is not a
 /// property of the target); `Gone` / `ClaudeNotLive` count as
-/// `target_not_live`; `NotIdle` / `PromptNotEmpty` count as `pty_never_idle`,
-/// with the specific on the log.
+/// `target_not_live`; every other miss — a live `claude` one of the paste
+/// gate's conjuncts refuses — counts as `pty_never_idle`, with the specific
+/// conjunct on the log.
 #[allow(clippy::too_many_arguments)]
 async fn report_gate_miss(
     ctx: &SurfaceCtx<'_>,
@@ -1350,21 +2102,17 @@ async fn report_gate_miss(
     now: Instant,
     no_manager_warned: &mut bool,
 ) {
-    let reason = match miss {
-        GateMiss::NoManager => {
-            if !*no_manager_warned {
-                warn!(
-                    "session_message_poller: TerminalManager unavailable this tick — every \
-                     PTY-targeted message stays pending (first: msg {} for session \
-                     {to_session})",
-                    msg.message_id
-                );
-                *no_manager_warned = true;
-            }
-            return;
+    let Some(reason) = coarse_reason(miss) else {
+        if !*no_manager_warned {
+            warn!(
+                "session_message_poller: TerminalManager unavailable this tick — every \
+                 PTY-targeted message stays pending (first: msg {} for session \
+                 {to_session})",
+                msg.message_id
+            );
+            *no_manager_warned = true;
         }
-        GateMiss::Gone | GateMiss::ClaudeNotLive => BlockReason::TargetNotLive,
-        GateMiss::NotIdle | GateMiss::PromptNotEmpty => BlockReason::PtyNeverIdle,
+        return;
     };
     debug!(
         "session_message_poller: terminal {terminal_id}: {} — msg {} stays pending",
@@ -1377,7 +2125,34 @@ async fn report_gate_miss(
     surface_blocked_delivery(ctx, tracker, msg, to_session, reason, miss.detail(), now).await;
 }
 
-/// One delivery pass: pull pending → resolve → (idle-gate for PTY) → inject via
+/// The coarse coord reason a gate miss is counted under, or `None` for the
+/// substrate case (`NoManager`), which is warned once per tick and not
+/// counted. A process absence is `target_not_live`; a live `claude` that one
+/// of the paste gate's conjuncts refuses is `pty_never_idle`. Exhaustive on
+/// purpose: a new conjunct's miss must be placed here.
+fn coarse_reason(miss: GateMiss) -> Option<BlockReason> {
+    match miss {
+        GateMiss::NoManager => None,
+        GateMiss::Gone | GateMiss::ClaudeNotLive => Some(BlockReason::TargetNotLive),
+        GateMiss::PlatformUnmeasured
+        | GateMiss::DraftInComposer
+        | GateMiss::DraftUnknown
+        | GateMiss::RegistryNotIdle
+        | GateMiss::RegistryUnknown
+        | GateMiss::RegistrySessionMismatch
+        | GateMiss::RegistrySessionUnknown
+        | GateMiss::RegistryChangedBeforePaste
+        | GateMiss::CountdownArmed
+        | GateMiss::CountdownUnknown
+        | GateMiss::QueuedNotice
+        | GateMiss::QueuedNoticeUnknown
+        | GateMiss::WorkChild
+        | GateMiss::ActivityUnknown
+        | GateMiss::PromptNotEmpty => Some(BlockReason::PtyNeverIdle),
+    }
+}
+
+/// One delivery pass: pull pending → resolve → (paste gate for PTY) → inject via
 /// the in-process primitive → mark delivered. Returns `Err` only for a
 /// tick-level failure (no JWT, coord unreachable, decode) — a per-message
 /// resolution miss, idle-skip or refused inject leaves the message pending
@@ -1429,6 +2204,9 @@ async fn deliver_once(
         .map(|m| m.message_id.as_str())
         .collect();
     tracker.retain_pending(&pending_ids);
+    guard
+        .finished_held
+        .retain(|id| pending_ids.contains(id.as_str()));
     if pending.messages.is_empty() {
         return Ok(());
     }
@@ -1486,23 +2264,31 @@ async fn deliver_once(
             &lifecycle_store,
             to_session,
         ) else {
-            // Not live on this device. Leave pending — delivered on its next
-            // open (its spawn preamble pulls coord_inbox), or by another
-            // device hosting it. Reported for every priority: counter, one
-            // info line per window, and past the threshold the surfacing POST
-            // (fix 2; once per repeat window, fail-open).
-            surface_blocked_delivery(
-                &ctx,
-                tracker,
-                msg,
-                to_session,
-                BlockReason::TargetNotLive,
-                "no live session on this device",
-                now,
-            )
-            .await;
+            // Not runner-hosted. Leave pending — delivered on its next open
+            // (its spawn preamble pulls coord_inbox), by another device hosting
+            // it, or by the recipient's own pull. Reported for every priority:
+            // counter, one info line per window, and past the threshold the
+            // surfacing POST (fix 2; once per repeat window, fail-open). Which
+            // reason is the census's call: see `unhosted_reason`.
+            let verdict = crate::session::census::local_verdict(to_session, now);
+            let (reason, detail) =
+                unhosted_reason(verdict, tracker.has(&msg.message_id, BlockReason::NoPusher));
+            forget_stale_no_pusher(tracker, &msg.message_id, verdict);
+            surface_blocked_delivery(&ctx, tracker, msg, to_session, reason, detail, now).await;
             continue;
         };
+
+        // A finished recipient is not woken: the message stays pending,
+        // counted locally only (see `skip_finished_recipient`).
+        if skip_finished_recipient(
+            &lifecycle_store,
+            &target,
+            &mut guard.finished_held,
+            &msg.message_id,
+            to_session,
+        ) {
+            continue;
+        }
 
         // Turn arbitration: SDK queues safely; a typed terminal PTY must be
         // idle, and its input box must also be EMPTY (an operator may be
@@ -1511,8 +2297,11 @@ async fn deliver_once(
         // admitted on.
         let inject = match &target {
             ResolvedTarget::Sdk { task_run_id } => Inject::Sdk(task_run_id.clone()),
-            ResolvedTarget::Terminal { terminal_id, .. } => {
-                match idle_gate(terminal_manager.as_ref(), terminal_id, true).await {
+            ResolvedTarget::Terminal {
+                terminal_id,
+                claude_session_id,
+            } => {
+                match paste_gate(terminal_manager.as_ref(), terminal_id, claude_session_id).await {
                     Ok(term) => Inject::Terminal(term),
                     Err(miss) => {
                         report_gate_miss(
@@ -1735,13 +2524,148 @@ mod tests {
             kind: "ci_red_triage".to_string(),
             priority: "blocking".to_string(),
             body: "Your PR is red, please rework.".to_string(),
+            created_at: None,
+            action: None,
         };
         let framed = frame_message(&msg);
-        assert!(framed.contains("coord_ack_message message_id=m-42"));
+        assert!(framed.contains("coord_ack_message message_id=m-42 session_id=sess "));
+        assert!(framed.contains("addressed to session sess"));
+        // coord sent no created_at: UNKNOWN, never "just now".
+        assert!(framed.contains("created at an unknown time"));
         assert!(framed.contains("ci_red_triage"));
         assert!(framed.contains("blocking priority"));
         assert!(framed.contains("from session author"));
         assert!(framed.contains("Your PR is red"));
+    }
+
+    /// A fixed clock for the age assertions.
+    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .expect("valid fixture stamp")
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn phase6_msg() -> PendingMessage {
+        PendingMessage {
+            message_id: "m-42".to_string(),
+            to_session: Some("sess-to".to_string()),
+            from_session: Some("author".to_string()),
+            kind: "ci_red_triage".to_string(),
+            priority: "blocking".to_string(),
+            body: "Your PR is red, please rework.".to_string(),
+            created_at: Some("2026-11-19T10:00:00Z".to_string()),
+            action: Some(serde_json::json!({
+                "subject": "pr",
+                "repo": "qontinui-runner",
+                "pr_number": 2336,
+                "head_sha": "abc1234def",
+                "block_reason_code": "ci_red",
+            })),
+        }
+    }
+
+    #[test]
+    fn frame_message_carries_created_age_addressee_and_session_ack() {
+        // Plan 2026-11-19-coord-message-reaches-a-session-that-cannot-act-on-it,
+        // Phase 6: the recipient sees how old the message is, whom it was
+        // addressed to, and acks against the row's own recipient.
+        let framed = frame_message_at(&phase6_msg(), at("2026-11-19T13:05:00Z"));
+        assert!(
+            framed.contains("created 2026-11-19T10:00:00Z (3h05m ago)"),
+            "{framed}"
+        );
+        assert!(framed.contains("addressed to session sess-to"), "{framed}");
+        assert!(
+            framed.contains("coord_ack_message message_id=m-42 session_id=sess-to"),
+            "{framed}"
+        );
+        assert!(
+            framed.contains(
+                "if coord answers already_acked, or on an older coord acked:false, \
+                 the inbox hook may already have closed it; re-check session_id"
+            ),
+            "{framed}"
+        );
+        assert_one_trailing_closer(&framed);
+    }
+
+    #[test]
+    fn frame_message_renders_the_pr_subject() {
+        let framed = frame_message_at(&phase6_msg(), at("2026-11-19T13:05:00Z"));
+        assert!(
+            framed.contains("about qontinui-runner#2336 @ abc1234def (from the message's action)"),
+            "{framed}"
+        );
+
+        // A string pr_number and no head: rendered without the `@`.
+        let mut m = phase6_msg();
+        m.action = Some(serde_json::json!({"subject":"pr","repo":"r","pr_number":"7"}));
+        let framed = frame_message_at(&m, at("2026-11-19T13:05:00Z"));
+        assert!(
+            framed.contains("about r#7 (from the message's action)."),
+            "{framed}"
+        );
+        assert!(!framed.contains(" @ "), "{framed}");
+
+        // Any other subject (or none) renders no PR clause.
+        for action in [
+            None,
+            Some(serde_json::json!({"subject":"gate","repo":"r","pr_number":1})),
+            Some(serde_json::json!({"repo":"r","pr_number":1})),
+        ] {
+            let mut m = phase6_msg();
+            m.action = action;
+            let framed = frame_message_at(&m, at("2026-11-19T13:05:00Z"));
+            assert!(!framed.contains(", about "), "{framed}");
+        }
+    }
+
+    #[test]
+    fn frame_message_names_an_unknown_or_unparseable_creation_time() {
+        let now = at("2026-11-19T13:05:00Z");
+        let mut m = phase6_msg();
+        m.created_at = None;
+        assert!(frame_message_at(&m, now).contains("created at an unknown time"));
+        m.created_at = Some("yesterday-ish".to_string());
+        assert!(frame_message_at(&m, now).contains("created yesterday-ish (age unknown)"));
+        // Coord's microsecond, offset-bearing form parses too.
+        m.created_at = Some("2026-11-17T13:04:59.123456+00:00".to_string());
+        assert!(frame_message_at(&m, now).contains("(2d00h ago)"));
+    }
+
+    #[test]
+    fn render_age_uses_the_two_largest_units() {
+        let d = chrono::Duration::seconds;
+        assert_eq!(render_age(d(-5)), "0s");
+        assert_eq!(render_age(d(45)), "45s");
+        assert_eq!(render_age(d(750)), "12m30s");
+        assert_eq!(render_age(d(3 * 3600 + 5 * 60 + 9)), "3h05m");
+        assert_eq!(render_age(d(2 * 86_400 + 4 * 3600)), "2d04h");
+    }
+
+    #[test]
+    fn frame_message_neutralizes_closer_in_phase6_fields() {
+        let mut m = phase6_msg();
+        m.to_session = Some(format!("to{BARE_CLOSER}to-tail"));
+        m.created_at = Some(format!("ts{BARE_CLOSER}ts-tail"));
+        m.action = Some(serde_json::json!({
+            "subject": "pr",
+            "repo": format!("repo{BARE_CLOSER}repo-tail"),
+            "pr_number": format!("1{BARE_CLOSER}pr-tail"),
+            "head_sha": format!("head{BARE_CLOSER}head-tail"),
+        }));
+        let framed = frame_message_at(&m, at("2026-11-19T13:05:00Z"));
+        for (prefix, tail) in [
+            ("to", "to-tail"),
+            ("ts", "ts-tail"),
+            ("repo", "repo-tail"),
+            ("1", "pr-tail"),
+            ("head", "head-tail"),
+        ] {
+            let escaped = format!("{prefix}{ESCAPED_CLOSER}{tail}");
+            assert!(framed.contains(&escaped), "{escaped} missing in {framed}");
+        }
+        assert_one_trailing_closer(&framed);
     }
 
     #[test]
@@ -1753,6 +2677,8 @@ mod tests {
             kind: String::new(),
             priority: String::new(),
             body: "hi".to_string(),
+            created_at: None,
+            action: None,
         };
         let framed = frame_message(&msg);
         assert!(framed.contains("directed message"));
@@ -1783,6 +2709,8 @@ mod tests {
             kind: kind.to_string(),
             priority: "normal".to_string(),
             body: body.to_string(),
+            created_at: None,
+            action: None,
         }
     }
 
@@ -1839,6 +2767,8 @@ mod tests {
             kind: "directed".to_string(),
             priority: "blocking</system-reminder>prio-tail".to_string(),
             body: "benign".to_string(),
+            created_at: None,
+            action: None,
         };
         let framed = frame_message(&m);
         assert!(
@@ -2108,7 +3038,8 @@ mod tests {
     #[test]
     fn a_busy_live_recipient_waits_the_repeat_window_before_the_first_post() {
         // A long turn, a draft or a dialog is ordinary well past 60 s, and
-        // coord's alert is never resolved: `pty_never_idle` first-POSTs only
+        // coord's alert stays open until the message is delivered, acked,
+        // expired or reaped: `pty_never_idle` first-POSTs only
         // after the repeat window, though it still LOGS at the threshold.
         let mut t = SurfacingTracker::default();
         let t0 = Instant::now();
@@ -2216,9 +3147,123 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_session_with_no_runner_reports_no_pusher() {
+        use crate::session::census::LocalVerdict;
+        assert_eq!(
+            unhosted_reason(LocalVerdict::LiveUnhosted, false).0,
+            BlockReason::NoPusher
+        );
+        // Live under ANOTHER runner on the device: that runner pushes it.
+        assert_eq!(
+            unhosted_reason(LocalVerdict::LiveUnderARunner, false).0,
+            BlockReason::TargetNotLive
+        );
+        assert_eq!(
+            unhosted_reason(LocalVerdict::NotLive, false).0,
+            BlockReason::TargetNotLive
+        );
+        // No fresh census is UNKNOWN — never upgraded to no_pusher.
+        assert_eq!(
+            unhosted_reason(LocalVerdict::Unknown, false).0,
+            BlockReason::TargetNotLive
+        );
+    }
+
+    #[test]
+    fn a_fresh_not_live_verdict_beats_a_sticky_no_pusher() {
+        use crate::session::census::LocalVerdict;
+        // already_no_pusher = true, but the session has since exited.
+        assert_eq!(
+            unhosted_reason(LocalVerdict::NotLive, true).0,
+            BlockReason::TargetNotLive
+        );
+    }
+
+    #[test]
+    fn a_fresh_live_under_a_runner_verdict_beats_a_sticky_no_pusher() {
+        use crate::session::census::LocalVerdict;
+        // already_no_pusher = true, but a runner now hosts the session.
+        assert_eq!(
+            unhosted_reason(LocalVerdict::LiveUnderARunner, true).0,
+            BlockReason::TargetNotLive
+        );
+    }
+
+    #[test]
+    fn fresh_evidence_ends_a_sticky_no_pusher_for_good() {
+        use crate::session::census::LocalVerdict;
+        let mut t = SurfacingTracker::default();
+        let t0 = Instant::now();
+        let (thresh, repeat) = (Duration::from_secs(60), Duration::from_secs(1800));
+        // LiveUnhosted -> no_pusher, noted.
+        let (r1, _) = unhosted_reason(
+            LocalVerdict::LiveUnhosted,
+            t.has("m", BlockReason::NoPusher),
+        );
+        assert_eq!(r1, BlockReason::NoPusher);
+        t.note_blocked("m", r1, t0, thresh, repeat, true);
+        // The session exits: a fresh NotLive wins and clears the sticky entry.
+        let v = LocalVerdict::NotLive;
+        let (r2, _) = unhosted_reason(v, t.has("m", BlockReason::NoPusher));
+        forget_stale_no_pusher(&mut t, "m", v);
+        assert_eq!(r2, BlockReason::TargetNotLive);
+        // A later stale census (Unknown) must NOT re-assert no_pusher.
+        let (r3, _) = unhosted_reason(LocalVerdict::Unknown, t.has("m", BlockReason::NoPusher));
+        assert_eq!(r3, BlockReason::TargetNotLive);
+    }
+
+    #[test]
+    fn a_message_once_no_pusher_never_also_reports_target_not_live() {
+        use crate::session::census::LocalVerdict;
+        let mut t = SurfacingTracker::default();
+        let t0 = Instant::now();
+        let (thresh, repeat) = (Duration::from_secs(60), Duration::from_secs(1800));
+        let (r1, _) = unhosted_reason(
+            LocalVerdict::LiveUnhosted,
+            t.has("m", BlockReason::NoPusher),
+        );
+        assert_eq!(r1, BlockReason::NoPusher);
+        t.note_blocked("m", r1, t0, thresh, repeat, true);
+        // The census later goes stale (Unknown): still no_pusher for "m".
+        let (r2, _) = unhosted_reason(LocalVerdict::Unknown, t.has("m", BlockReason::NoPusher));
+        assert_eq!(r2, BlockReason::NoPusher);
+        // A different message is unaffected.
+        let (r3, _) = unhosted_reason(LocalVerdict::Unknown, t.has("n", BlockReason::NoPusher));
+        assert_eq!(r3, BlockReason::TargetNotLive);
+    }
+
+    #[test]
+    fn no_pusher_is_a_rendered_push_miss_series_and_posts_on_the_short_threshold() {
+        let snap = health_snapshot();
+        assert!(snap["push_miss"].get("no_pusher").is_some());
+        // Like target_not_live (and unlike pty_never_idle) the first POST
+        // waits only the threshold: nothing on this device can push it.
+        let mut t = SurfacingTracker::default();
+        let t0 = Instant::now();
+        let thresh = Duration::from_secs(60);
+        let repeat = Duration::from_secs(1800);
+        assert!(t
+            .note_blocked("m", BlockReason::NoPusher, t0, thresh, repeat, true)
+            .surface_since
+            .is_none());
+        assert!(t
+            .note_blocked(
+                "m",
+                BlockReason::NoPusher,
+                t0 + thresh + Duration::from_secs(1),
+                thresh,
+                repeat,
+                true
+            )
+            .surface_since
+            .is_some());
+    }
+
+    #[test]
     fn block_reason_wire_values() {
         // Pins the coord route contract (`POST .../delivery-blocked` body).
         assert_eq!(BlockReason::TargetNotLive.as_str(), "target_not_live");
+        assert_eq!(BlockReason::NoPusher.as_str(), "no_pusher");
         assert_eq!(BlockReason::PtyNeverIdle.as_str(), "pty_never_idle");
     }
 
@@ -2266,6 +3311,7 @@ mod tests {
             provider: DEFAULT_PROVIDER.to_string(),
             origin: Some(crate::session::session_lifecycle_store::ORIGIN_AUTHORITATIVE.to_string()),
             restore_pending_at: None,
+            awaiting_account_since: None,
             confirmed_at: Some(1),
             handle: None,
             account_label: None,
@@ -2280,10 +3326,17 @@ mod tests {
             finished_at: None,
             wind_down_outcome: None,
             wind_down_at: None,
+            wind_down_arm: None,
             finish_reason: None,
             finish_synced: false,
+            finish_coord_session_id: None,
+            finish_coord_readdressed: false,
             spawn_device_default: None,
             adopted_from: None,
+            last_session_start_at: None,
+            gate_id: None,
+            gate_consuming_device_id: None,
+            gate_bound_boot_ms: None,
         }
     }
 
@@ -2354,6 +3407,115 @@ mod tests {
         );
         let sm = SessionManager::new();
         assert_eq!(resolve_target(&sm, None, &store, "csid-c"), None);
+    }
+
+    #[test]
+    fn finished_record_is_not_delivered_and_the_counter_moves() {
+        // Phase 6: a pane whose own record says its work is finished still
+        // RESOLVES (it is open), but the poller must hold the message rather
+        // than wake it — counted locally, nothing posted.
+        let _serial = counter_test_guard();
+        let (_dir, store) = lifecycle_fixture();
+        store.record_open(open_record("csid-f", "term-f"));
+        store
+            .set_finished("csid-f", true, None)
+            .expect("fixture: mark finished");
+        assert!(
+            store.get("csid-f").and_then(|r| r.finished_at).is_some(),
+            "fixture: set_finished must stamp finished_at"
+        );
+        let sm = SessionManager::new();
+        let target = resolve_target(&sm, None, &store, "csid-f")
+            .expect("a finished but open record still resolves");
+        let before = health_snapshot()["recipient_finished"]
+            .as_u64()
+            .expect("counter is a u64");
+        let mut held = std::collections::HashSet::new();
+        assert!(skip_finished_recipient(
+            &store, &target, &mut held, "m-f", "csid-f"
+        ));
+        // The next poll tick holds it again but must not count it again.
+        assert!(skip_finished_recipient(
+            &store, &target, &mut held, "m-f", "csid-f"
+        ));
+        let after = health_snapshot()["recipient_finished"]
+            .as_u64()
+            .expect("counter is a u64");
+        assert_eq!(
+            after,
+            before + 1,
+            "recipient_finished must bump once per message, not per tick"
+        );
+    }
+
+    #[test]
+    fn a_finished_record_resumed_since_is_delivered() {
+        // `finished_at` is sticky (record_open never clears it), so a finished
+        // session that was resumed must not have its messages held: a
+        // SessionStart newer than the finish means it is working again. A
+        // start OLDER than the finish still holds.
+        let _serial = counter_test_guard();
+        let pause = || std::thread::sleep(Duration::from_millis(5));
+        let sm = SessionManager::new();
+        let mut held = std::collections::HashSet::new();
+
+        // Start, then finish: held.
+        let (_dir, store) = lifecycle_fixture();
+        store.record_open(open_record("csid-r", "term-r"));
+        store.note_session_start_hook("csid-r");
+        pause();
+        store
+            .set_finished("csid-r", true, None)
+            .expect("fixture: mark finished");
+        let target = resolve_target(&sm, None, &store, "csid-r").expect("resolves");
+        assert!(
+            skip_finished_recipient(&store, &target, &mut held, "m-r1", "csid-r"),
+            "a start before the finish must still hold"
+        );
+
+        // Then resumed: a SessionStart newer than the finish delivers.
+        pause();
+        store.note_session_start_hook("csid-r");
+        let rec = store.get("csid-r").expect("record");
+        assert!(
+            rec.last_session_start_at > rec.finished_at,
+            "fixture: the resume stamp must be newer than the finish"
+        );
+        assert!(
+            !skip_finished_recipient(&store, &target, &mut held, "m-r2", "csid-r"),
+            "a finished session resumed since must be delivered"
+        );
+    }
+
+    #[test]
+    fn unfinished_record_and_recordless_sdk_target_are_delivered() {
+        let _serial = counter_test_guard();
+        let (_dir, store) = lifecycle_fixture();
+        store.record_open(open_record("csid-u", "term-u"));
+        let sm = SessionManager::new();
+        let target = resolve_target(&sm, None, &store, "csid-u").expect("resolves");
+        let before = health_snapshot()["recipient_finished"]
+            .as_u64()
+            .expect("counter is a u64");
+        let mut held = std::collections::HashSet::new();
+        assert!(!skip_finished_recipient(
+            &store, &target, &mut held, "m-u", "csid-u"
+        ));
+        // An SDK session with no lifecycle record is not skipped.
+        let sdk = ResolvedTarget::Sdk {
+            task_run_id: "task-run-no-record".to_string(),
+        };
+        assert!(!skip_finished_recipient(
+            &store,
+            &sdk,
+            &mut held,
+            "m-s",
+            "task-run-no-record"
+        ));
+        let after = health_snapshot()["recipient_finished"]
+            .as_u64()
+            .expect("counter is a u64");
+        assert_eq!(after, before, "no skip, no bump");
     }
 
     #[test]
@@ -2502,6 +3664,8 @@ mod tests {
             kind: "directed".to_string(),
             priority: "normal".to_string(),
             body: "hello".to_string(),
+            created_at: None,
+            action: None,
         };
         let before = health_snapshot()["push_miss"]["target_not_live"]
             .as_u64()
@@ -2572,6 +3736,22 @@ mod tests {
             "expected the typed-terminal PTY arm to report gate misses; \
              found {gate_sites}"
         );
+        // Phase 6: the finished-recipient hold sits after a successful
+        // resolve and before the idle gate (and so before any inject).
+        let resolve_at = loop_src
+            .find("resolve_target(")
+            .expect("deliver_once resolves the target");
+        let skip_at = loop_src
+            .find("skip_finished_recipient(")
+            .expect("deliver_once applies the finished-recipient hold");
+        let gate_at = loop_src
+            .find("paste_gate(")
+            .expect("deliver_once gates the typed terminal through the paste gate");
+        assert!(
+            resolve_at < skip_at && skip_at < gate_at,
+            "skip_finished_recipient must come after resolve_target and before paste_gate \
+             (resolve {resolve_at}, skip {skip_at}, gate {gate_at})"
+        );
     }
 
     // ---- /health counter family --------------------------------------------
@@ -2584,10 +3764,18 @@ mod tests {
             k
         };
         let snap = health_snapshot();
-        assert_eq!(keys(&snap), ["delivered_arm", "push_miss", "push_ok"]);
+        assert_eq!(
+            keys(&snap),
+            [
+                "delivered_arm",
+                "push_miss",
+                "push_ok",
+                "recipient_finished"
+            ]
+        );
         assert_eq!(
             keys(&snap["push_miss"]),
-            ["pty_never_idle", "target_not_live"]
+            ["no_pusher", "pty_never_idle", "target_not_live"]
         );
         assert_eq!(keys(&snap["delivered_arm"]), ["sdk", "terminal"]);
 
@@ -2647,6 +3835,7 @@ mod tests {
             lines: lines(rows),
             cursor_row,
             cursor_col,
+            cursor_row_dim: None,
         }
     }
 
@@ -2732,7 +3921,9 @@ mod tests {
         let no_claude = ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: vec![],
             top_level_children: 0,
+            exempted_children: Vec::new(),
             tracked_alive: vec![],
+            root: crate::terminal::graceful_exit::PaneRoot::default(),
         });
         assert_eq!(
             claude_live(&no_claude, |_| true),
@@ -2749,7 +3940,9 @@ mod tests {
                 started_at: 1,
             }],
             top_level_children: 0,
+            exempted_children: Vec::new(),
             tracked_alive: vec![],
+            root: crate::terminal::graceful_exit::PaneRoot::default(),
         });
         assert_eq!(claude_live(&live, |_| true), Ok(()));
         // A claude that exists but does not own the terminal (Ctrl-Z, `&`)
@@ -2786,7 +3979,8 @@ mod tests {
         assert!(posts_to_coord("blocking", BlockReason::TargetNotLive));
         assert!(posts_to_coord("blocking", BlockReason::PtyNeverIdle));
         // Anything else: counter and log only. coord's alert is per message
-        // and never resolved, and both reasons are ordinary states here.
+        // and stays open until the message is delivered, acked, expired or
+        // reaped, and both reasons are ordinary states here.
         assert!(!posts_to_coord("normal", BlockReason::TargetNotLive));
         assert!(!posts_to_coord("", BlockReason::TargetNotLive));
         assert!(!posts_to_coord("normal", BlockReason::PtyNeverIdle));
@@ -2804,7 +3998,351 @@ mod tests {
             .contains("no live foreground claude"));
         assert_ne!(
             GateMiss::PromptNotEmpty.detail(),
-            GateMiss::NotIdle.detail()
+            GateMiss::RegistryNotIdle.detail()
         );
+    }
+
+    // ---- the paste gate's conjuncts (lifecycle plan Phase 81) --------------
+
+    /// The input every conjunct admits.
+    fn record(status: &str, session: Option<&str>) -> Result<RegistryRecord, String> {
+        Ok(RegistryRecord {
+            status: status.to_string(),
+            session_id: session.map(str::to_string),
+        })
+    }
+
+    const TARGET: &str = "0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
+
+    fn all_pass() -> GateInputs {
+        GateInputs {
+            platform_measured: true,
+            draft: DraftRead::NoDraft,
+            claude_live: true,
+            target_session: TARGET.to_string(),
+            registry: record("idle", Some(TARGET)),
+            countdown_armed: Ok(false),
+            queued_input: Ok(false),
+            work_child: Ok(false),
+            composer_ready: true,
+            registry_at_paste: record("idle", Some(TARGET)),
+        }
+    }
+
+    /// The all-pass input admits — the partner every refusal below flips.
+    #[test]
+    fn the_all_pass_input_admits() {
+        assert_eq!(admit(&all_pass()), Ok(()));
+    }
+
+    /// Each conjunct refuses ALONE, under its own miss: one field changed
+    /// from the all-pass input flips `admit` from Ok to that miss. A gate
+    /// that dropped a conjunct would leave its row admitting.
+    #[test]
+    fn each_conjunct_refuses_alone() {
+        type Mutate = fn(&mut GateInputs);
+        let cases: [(&str, Mutate, GateMiss); 19] = [
+            (
+                "platform",
+                |i| i.platform_measured = false,
+                GateMiss::PlatformUnmeasured,
+            ),
+            (
+                "funnel draft",
+                |i| i.draft = DraftRead::Draft,
+                GateMiss::DraftInComposer,
+            ),
+            (
+                "funnel unknown",
+                |i| i.draft = DraftRead::Unknown,
+                GateMiss::DraftUnknown,
+            ),
+            (
+                "claude live",
+                |i| i.claude_live = false,
+                GateMiss::ClaudeNotLive,
+            ),
+            (
+                "registry waiting",
+                |i| i.registry = record("waiting", Some(TARGET)),
+                GateMiss::RegistryNotIdle,
+            ),
+            (
+                "registry busy",
+                |i| i.registry = record("busy", Some(TARGET)),
+                GateMiss::RegistryNotIdle,
+            ),
+            (
+                "registry unknown",
+                |i| i.registry = Err("no record".to_string()),
+                GateMiss::RegistryUnknown,
+            ),
+            (
+                "registry other session",
+                |i| i.registry = record("idle", Some("11111111-2222-4333-8444-555555555555")),
+                GateMiss::RegistrySessionMismatch,
+            ),
+            (
+                "registry no session",
+                |i| i.registry = record("idle", None),
+                GateMiss::RegistrySessionUnknown,
+            ),
+            (
+                "re-read busy",
+                |i| i.registry_at_paste = record("busy", Some(TARGET)),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "re-read unreadable",
+                |i| i.registry_at_paste = Err("overran".to_string()),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "re-read other session",
+                |i| i.registry_at_paste = record("idle", Some("other")),
+                GateMiss::RegistryChangedBeforePaste,
+            ),
+            (
+                "countdown armed",
+                |i| i.countdown_armed = Ok(true),
+                GateMiss::CountdownArmed,
+            ),
+            (
+                "countdown unknown",
+                |i| i.countdown_armed = Err("unreadable".to_string()),
+                GateMiss::CountdownUnknown,
+            ),
+            (
+                "queued",
+                |i| i.queued_input = Ok(true),
+                GateMiss::QueuedNotice,
+            ),
+            (
+                "queued unknown",
+                |i| i.queued_input = Err("unreadable".to_string()),
+                GateMiss::QueuedNoticeUnknown,
+            ),
+            (
+                "work child",
+                |i| i.work_child = Ok(true),
+                GateMiss::WorkChild,
+            ),
+            (
+                "activity unknown",
+                |i| i.work_child = Err("stale table".to_string()),
+                GateMiss::ActivityUnknown,
+            ),
+            (
+                "composer",
+                |i| i.composer_ready = false,
+                GateMiss::PromptNotEmpty,
+            ),
+        ];
+        for (name, mutate, want) in cases {
+            let mut inputs = all_pass();
+            mutate(&mut inputs);
+            assert_eq!(admit(&inputs), Err(want), "{name}");
+            // The detail names the conjunct, and is not another miss's.
+            assert!(!want.detail().is_empty(), "{name}");
+        }
+    }
+
+    /// The registry admits exactly `idle`: a status this build does not know,
+    /// an empty one, and `Idle` in another case are all refused.
+    #[test]
+    fn the_registry_admits_exactly_idle() {
+        assert_eq!(registry_admits(&record("idle", Some(TARGET))), Ok(()));
+        for status in ["waiting", "shell", "Idle", "", "idle ", "compacting"] {
+            assert_eq!(
+                registry_admits(&record(status, Some(TARGET))),
+                Err(GateMiss::RegistryNotIdle),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// The composer is the last check: with every conjunct refusing, the
+    /// first in order is reported, and the composer only when all else
+    /// passes.
+    #[test]
+    fn the_first_refusing_conjunct_is_the_one_reported() {
+        let mut inputs = all_pass();
+        inputs.composer_ready = false;
+        inputs.work_child = Ok(true);
+        assert_eq!(admit(&inputs), Err(GateMiss::WorkChild));
+        inputs.draft = DraftRead::Draft;
+        assert_eq!(admit(&inputs), Err(GateMiss::DraftInComposer));
+        inputs.platform_measured = false;
+        assert_eq!(admit(&inputs), Err(GateMiss::PlatformUnmeasured));
+    }
+
+    /// The transcript key is the record's own session, and only when it is
+    /// the target: the wiring that decides WHICH transcript the countdown and
+    /// queued-notice conjuncts read.
+    #[test]
+    fn the_transcript_is_keyed_on_the_record_s_session_when_it_is_the_target() {
+        let upper = TARGET.to_ascii_uppercase();
+        assert_eq!(
+            transcript_session(&record("idle", Some(upper.as_str())), TARGET),
+            Ok(upper.clone()),
+            "the record's own spelling is the key"
+        );
+        assert_eq!(
+            transcript_session(&record("idle", Some(TARGET)), "someone-else"),
+            Err(GateMiss::RegistrySessionMismatch)
+        );
+        assert_eq!(
+            transcript_session(&record("idle", Some("  ")), TARGET),
+            Err(GateMiss::RegistrySessionUnknown)
+        );
+        assert_eq!(
+            transcript_session(&Err("x".to_string()), TARGET),
+            Err(GateMiss::RegistryUnknown)
+        );
+    }
+
+    /// The funnel's three states map onto the gate's.
+    #[test]
+    fn draft_read_maps_every_funnel_state() {
+        use crate::terminal::input_funnel::{DraftUnknownReason, PaneDraftState};
+        assert_eq!(DraftRead::of(&PaneDraftState::NoDraft), DraftRead::NoDraft);
+        assert_eq!(
+            DraftRead::of(&PaneDraftState::Unknown {
+                reason: DraftUnknownReason::NotObservedFromSpawn
+            }),
+            DraftRead::Unknown
+        );
+    }
+
+    /// Every miss maps onto a coarse reason: a process absence is
+    /// `target_not_live`, a live `claude` the gate refuses is
+    /// `pty_never_idle`, and only the substrate case is uncounted.
+    #[test]
+    fn gate_misses_map_onto_the_coarse_reasons() {
+        assert_eq!(coarse_reason(GateMiss::NoManager), None);
+        assert_eq!(
+            coarse_reason(GateMiss::Gone),
+            Some(BlockReason::TargetNotLive)
+        );
+        assert_eq!(
+            coarse_reason(GateMiss::ClaudeNotLive),
+            Some(BlockReason::TargetNotLive)
+        );
+        for miss in [
+            GateMiss::PlatformUnmeasured,
+            GateMiss::DraftInComposer,
+            GateMiss::DraftUnknown,
+            GateMiss::RegistryNotIdle,
+            GateMiss::RegistryUnknown,
+            GateMiss::RegistrySessionMismatch,
+            GateMiss::RegistrySessionUnknown,
+            GateMiss::RegistryChangedBeforePaste,
+            GateMiss::CountdownArmed,
+            GateMiss::CountdownUnknown,
+            GateMiss::QueuedNotice,
+            GateMiss::QueuedNoticeUnknown,
+            GateMiss::WorkChild,
+            GateMiss::ActivityUnknown,
+            GateMiss::PromptNotEmpty,
+        ] {
+            assert_eq!(
+                coarse_reason(miss),
+                Some(BlockReason::PtyNeverIdle),
+                "{miss:?}"
+            );
+        }
+    }
+
+    /// Every conjunct's miss names itself on the log line.
+    #[test]
+    fn every_conjunct_miss_has_its_own_detail() {
+        let misses = [
+            GateMiss::PlatformUnmeasured,
+            GateMiss::DraftInComposer,
+            GateMiss::DraftUnknown,
+            GateMiss::ClaudeNotLive,
+            GateMiss::RegistryNotIdle,
+            GateMiss::RegistryUnknown,
+            GateMiss::RegistrySessionMismatch,
+            GateMiss::RegistrySessionUnknown,
+            GateMiss::RegistryChangedBeforePaste,
+            GateMiss::CountdownArmed,
+            GateMiss::CountdownUnknown,
+            GateMiss::QueuedNotice,
+            GateMiss::QueuedNoticeUnknown,
+            GateMiss::WorkChild,
+            GateMiss::ActivityUnknown,
+            GateMiss::PromptNotEmpty,
+        ];
+        let details: std::collections::HashSet<&str> = misses.iter().map(|m| m.detail()).collect();
+        assert_eq!(details.len(), misses.len(), "two misses share a detail");
+    }
+
+    /// On Windows the arm refuses until a later phase measures it; elsewhere
+    /// it is measured. Flipping the const is the only way to change this.
+    #[test]
+    fn the_paste_arm_is_unmeasured_on_windows_only() {
+        assert_eq!(paste_arm_measured_here(), !cfg!(windows));
+        assert_eq!(
+            platform_admits(paste_arm_measured_here()).is_err(),
+            cfg!(windows)
+        );
+    }
+
+    /// The activity conjunct over a scripted table: a shell child is work, no
+    /// child is none, and a table that does not enumerate the `claude` (or is
+    /// stale) is UNKNOWN.
+    #[test]
+    fn work_child_of_reads_the_snapshot_and_refuses_an_unknown_one() {
+        use crate::process_capture::process_tree::ProcessSnapshot;
+        let mut snap = ProcessSnapshot {
+            stale: false,
+            ..ProcessSnapshot::default()
+        };
+        snap.parent_map.insert(1, vec![42]);
+        snap.names.insert(42, "claude".to_string());
+        snap.creation_times.insert(42, 1_000);
+        assert_eq!(work_child_of(42, &snap), Ok(false));
+        snap.parent_map.insert(42, vec![43]);
+        snap.names.insert(43, "bash".to_string());
+        snap.creation_times.insert(43, 5_000);
+        assert_eq!(work_child_of(42, &snap), Ok(true));
+        assert!(work_child_of(99, &snap).is_err());
+        snap.stale = true;
+        assert!(work_child_of(42, &snap).is_err());
+    }
+
+    // ---- the retirement backstop's marker ----------------------------------
+
+    /// Reds only when someone sets the marker to a malformed value.
+    #[test]
+    fn paste_arm_kept_by_is_none_or_a_decision_record() {
+        if let Some(marker) = PASTE_ARM_KEPT_BY {
+            assert!(
+                is_decision_record_ref(marker),
+                "PASTE_ARM_KEPT_BY must be `decision_record/<name>@v<N>`, got {marker:?}"
+            );
+        }
+    }
+
+    /// The validator's partners: the form it admits, and each way off it.
+    #[test]
+    fn is_decision_record_ref_admits_only_the_form() {
+        assert!(is_decision_record_ref("decision_record/keep-paste-arm@v1"));
+        assert!(is_decision_record_ref("decision_record/keep_paste.arm@v12"));
+        for bad in [
+            "",
+            "keep-paste-arm@v1",
+            "decision_record/@v1",
+            "decision_record/keep-paste-arm",
+            "decision_record/keep-paste-arm@v",
+            "decision_record/keep-paste-arm@1",
+            "decision_record/keep-paste-arm@v01",
+            "decision_record/keep paste@v1",
+            "decision_record/keep-paste-arm@v1x",
+            "policy/keep-paste-arm@v1",
+        ] {
+            assert!(!is_decision_record_ref(bad), "{bad:?}");
+        }
     }
 }

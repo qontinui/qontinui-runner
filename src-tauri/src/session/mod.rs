@@ -57,21 +57,35 @@
 //! has fully absorbed the old surface.
 
 pub mod attach; // Remote-attach grants: the `attach_request` directive arm + device-bound catch-up poll (plan 2026-08-31-remote-session-tabs-in-runner-terminal, Phase 3c)
+pub mod census; // Machine-wide live Claude session census → POST /coord/session-census/:device_id (plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account, Phases 2+4)
+pub mod classify_finished; // `classify_child` ARMED for the finished_close arm: the census replaces the 60 s boot-window rule with it and the close exempts a proven shim (plan 2026-11-04-runner-finished-close-closes-nothing-on-any-box, Phase 2b)
 pub mod claude_activity; // The ACTIVITY axis of a live `claude` (working/idle/stale/unknown) — report-only, rendered as /restart-readiness live_claude.by_activity (plan 2026-09-29-quiet-is-measured-by-session-existence-and-machine-wide-so-a-24x7-box-never-gets-one, Phase 6)
 pub mod claude_hook;
 pub mod claude_session_registry;
 pub mod closeout_spool; // Producer for the two closeout outbox kinds — the loopback coord-write forwarders spool here when coord is UNREACHABLE (plan 2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline, Phase 3)
+pub mod continuation_finish_relay; // Relays a gate continuation's own work_completed/work_abandoned onto session_status finished, on its own ticker (plan 2026-10-28-finished-gate-continuations-never-free-a-slot-so-the-box-deadlocks-at-the-continuation-cap, Phase 2)
+pub mod coord_identity; // THE seam that re-keys a pane's coord row to the harness id pid-exact evidence names — hook, rung 2, R2 resume (plan 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row, D1)
 pub mod coord_sync;
+pub(crate) mod coord_sync_finish_ack; // What a coord answer to the runner's `finished` PATCH proves — finish_synced is stamped only on an observed `finished` row (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status, Phase 4)
 pub mod coord_transport_rung; // WHICH transport rung carried a coord call — the producer for `coord-transport-rung` session events (plan 2026-09-07-no-per-session-record-of-which-transport-rung-carried-a-coord-read, Phase 1)
 pub mod create; // Remote-CREATE grants: the `create_request` directive arm + device-bound catch-up poll — the attach twin, so the target verifies a create grant itself instead of trusting the relay (plan 2026-09-11-headless-runner-parity-from-a-headed-runner, Phase 3b)
+#[cfg(test)]
+pub(crate) mod drain_probe; // Loopback coord that fails a test when a response body is left unread (lifecycle plan Phase 85)
 pub mod dual_write;
 pub mod handoff;
+pub mod identity_stamp; // Reports every session id this machine can resolve (account root + names, live or ended) to coord's POST /coord/session-identity/:device_id (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
+pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 pub mod intent;
 pub mod local_store;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod npm_claude_fixture; // A real-process npm-installed `claude` (`node`, registry-named) for tests that cross the real /proc table and registry read (plan 2026-11-18-runner-npm-claude-liveness-follow-ups-arming-through-population-entries-and-round-3-nits, Phase 1)
+pub mod observation_epoch; // The last instant the liveness poll could SEE the process table — bounds open-row restore admission (plan 2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set, Phase 2)
 pub mod operator_touch; // Operator-touch idempotency-key + payload builder, shared by every B2 trigger (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_pipe;
 pub mod pane_store;
 pub mod past_sessions;
+pub mod permission_accept; // The ONE decision on whether the runner pad answers a PermissionRequest dialog, behind the permission_auto_accept dial (plan 2026-10-23-runner-sessions-stop-at-permission-dialogs-so-accept-them-by-default-with-a-tenant-switch, Phase 2)
+pub mod permission_prompt_capture; // Classify every permission prompt the Notification intake hears into a per-class hourly aggregator (plan 2026-10-14-permission-prompts-are-never-recorded-so-guard-rules-grow-on-anecdote, Phase 2)
 pub mod provider_adapter;
 pub mod reconcile;
 pub mod redact;
@@ -90,11 +104,21 @@ pub mod spawn_prompt; // The spawn-time system-prompt carrier: ONE composed file
                       // can read the same pin the proxy does — see the lib declaration for why.
                       // Re-exported here so every `crate::session::tenant_pin::…` path is unchanged.
 pub use qontinui_runner_lib::tenant_pin;
+pub mod finish_heal; // Heal finished marks stamped synced over a write coord never applied; the finish read-back's coord.observed (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status, Phase 5)
+pub mod finished_close; // The wind-down executor's `finished_close` arm: switch, cadence, candidates, published custody (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
+pub mod finished_close_guard; // The finished_close arm's close guard: every served close condition judged fresh per close, SHADOW in Phase 1 (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions)
+pub mod spawn_report_spool; // Undelivered `spawn-failed` reports spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling, Phase 6)
+pub mod stop_reason; // "Why did my session stop?" — the typed answer behind GET /sessions/{id}/stop-reason (plan 2026-09-20-the-published-product-works-without-knowing-a-development-environment-exists, C5)
+pub mod stray_wait; // Tells a wait loop that can never end from work, so a finished session it holds can close (plan 2026-10-23-finished-sessions-stay-busy-behind-background-wait-loops-that-can-never-exit, Phase 4)
+pub mod terminal_door_key; // Door-scoped keys derived from a terminal's per-spawn secret (beside permission_accept's grant registry): how a loopback request proves WHICH terminal it comes from (plan 2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce, Phase 2)
 pub mod tracking_health;
 pub mod transcript_autobind; // The watcher binds EVERY transcript it sees to a coord session (plan 2026-10-06-closed-sessions-whose-work-is-unfinished-are-found-fleet-wide-and-resumed, Phase 1)
 pub mod transcript_emitter;
+pub mod transcript_facts; // What a transcript says happened after a finish (prompt, turn opener, assistant work), from the newest copy — the close guard's revival input (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions, D6)
+pub mod transcript_last_turn; // When a transcript last had a TURN, cached per (len, mtime) — orders a migrated session's copies and stamps last_acted_at (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
+pub mod transcript_trees; // The directories a session's transcript names (record cwds, write-tool targets, main + subagent sidechains) and the no-write proof — the finished_close custody gather's transcript source (plan 2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd, D6)
 pub mod transport;
-pub mod wind_down_executor; // The wind-down TICK — the only place a drain closes a session (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4)
+pub mod wind_down_executor; // The wind-down TICK — the only place that closes a session for wind-down, drained (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4) or finished (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
 pub mod wind_down_observer; // Wind-down eligibility observation — the one entry point readiness and the drain wind-down tick share (plan 2026-09-13-drained-runner-never-reaches-idle)
 pub mod workspace_tenant; // The workspace's own tenant declaration — tiers 1-3 of coord_mcp's authority order (plan 2026-09-20-per-tenant-coord-credentials-and-a-workspace-tenant-pin, D1/Phase 1)
 
@@ -274,6 +298,7 @@ pub enum SessionEventKind {
     ///   "phase_name":     "Phase 2",                 // required
     ///   "continuation_spawn": { … },                 // optional
     ///   "clearance_audience": "operator",            // optional
+    ///   "expires_at":         "<rfc3339>",           // optional
     ///   "gate_class":         "…",                   // optional
     ///   "work_unit_upsert":   { "title": …, "status": … } // optional bootstrap
     /// }
@@ -308,8 +333,9 @@ pub enum SessionEventKind {
     FindingPosted,
     /// Session FINISHED marker (plan
     /// `2026-09-01-session-finished-marker-and-unfinished-resume`, Phase 2).
-    /// Drained to `PATCH /sessions/:id {progress:{session_status:"finished"}}`
-    /// — the same door `Progress` uses, so the target is the URL path and the
+    /// Drained to `PATCH /sessions/:id {progress:{session_status:"finished",
+    /// last_progress_at}}` (the payload's `finished_at`, so coord dates the
+    /// finish at the mark rather than at the drain) — the same door `Progress` uses, so the target is the URL path and the
     /// peer-clobber trap in `coord_report_status` (which resolves an omitted
     /// `claude_code_session_id` to the device's most-recently-started session)
     /// does not apply to this rung.
@@ -406,6 +432,23 @@ pub enum SessionEventKind {
     /// `every_session_outbox_kind_has_a_dispatch_arm` fails if it is missed.
     #[serde(rename = "operator_touch")]
     OperatorTouch,
+    /// A `spawn-failed` report coord did not receive (plan
+    /// `2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling`,
+    /// Phase 6). Written by [`spawn_report_spool::spool_spawn_failed`] once the
+    /// live POST's bounded attempts end UNDELIVERED (transport class only — a
+    /// 4xx is coord's verdict and is never spooled), on a deterministic
+    /// per-agent synthetic lane, because a refused launch has no session.
+    ///
+    /// Drained to `POST /agents/<agent_id>/spawn-failed` under the device
+    /// credential, with the payload minus `agent_id` as the body
+    /// (`{reason, exit_code, restarts_attempted, phase?, push_ref?, pr?}`):
+    /// 2xx → Ack, 4xx → PermanentFailure (Ack-drop), transport/5xx → retry on
+    /// the lane's backoff. NOT best-effort: until coord hears it, coord counts
+    /// the allocation in flight.
+    ///
+    /// ⚠️ Like [`Self::CoordTransportRung`], a kind with no [`coord_sync`]
+    /// `push_record` arm is ACK-DROPPED silently. This kind HAS an arm.
+    SpawnFailedReport,
 }
 
 impl SessionEventKind {
@@ -430,6 +473,7 @@ impl SessionEventKind {
             SessionEventKind::CoordTransportRung => "coord-transport-rung",
             SessionEventKind::AgentNotification => "agent_notification",
             SessionEventKind::OperatorTouch => "operator_touch",
+            SessionEventKind::SpawnFailedReport => "spawn_failed_report",
         }
     }
 }
@@ -512,9 +556,51 @@ struct SessionRecord {
     /// for the session's lifetime; aborted on close. `None` for the
     /// default (non-shared) session — zero overhead off the opt-in path.
     output_pipe: Option<tokio::task::JoinHandle<()>>,
+    /// What this process knows about the tenant coord's row for this record
+    /// carries — see [`RowTenant`]. Read by [`session_row_tenant`].
+    row_tenant: RowTenant,
+}
+
+/// What this process knows about the tenant of a session's coord row, as
+/// distinct from `intent.tenant_id` (the CURRENT stamp the data plane writes
+/// under, which [`session_tenant_scope`] reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowTenant {
+    /// The row was created FRESH from this record (`start_inner` /
+    /// `write_external_started`): this process AUTHORED the `Started` create
+    /// body, which names `intent.tenant_id`. That is what was SENT, not a coord
+    /// confirmation — nothing read the row back — so it says only that the
+    /// stamp and the create body are the same value.
+    Authored,
+    /// The record was RESUMED ([`SessionRegistry::resume_external`]) and coord's
+    /// 2xx answer to the resume probe's `PATCH /sessions/:id` — the row itself
+    /// (`SessionRow`) — named this `tenant_id`. Coord never updates a row's
+    /// tenant on a PATCH, so this is the tenant the row was created under. It
+    /// need not equal `intent.tenant_id`, which a resume re-stamps from the
+    /// CURRENT resolution.
+    Observed(Uuid),
+    /// The record was RESUMED and nothing observed the row's tenant: the probe
+    /// was unreachable or refused, or its 2xx body carried no parseable
+    /// `tenant_id`. The stamp is today's resolution; the row was created under
+    /// whatever resolved at its first registration.
+    Unobserved,
 }
 
 impl SessionRecord {
+    /// Move `claude_code_session_id` from `expected` to `restore_to`, only when
+    /// it still holds `expected`. `true` when it moved.
+    fn restore_claude_code_session_id(
+        &mut self,
+        expected: &str,
+        restore_to: Option<String>,
+    ) -> bool {
+        if self.claude_code_session_id.as_deref() != Some(expected) {
+            return false;
+        }
+        self.claude_code_session_id = restore_to;
+        true
+    }
+
     fn describe(&self) -> SessionDescription {
         SessionDescription {
             id: self.id,
@@ -539,7 +625,14 @@ pub struct SessionRegistry {
     sessions: Mutex<HashMap<Uuid, SessionRecord>>,
     transports: SessionTransports,
     coord_sync: coord_sync::CoordSync,
+    /// The re-key seam's observer ([`Self::attach_rekey_observer`]), told
+    /// `(coord row, harness id, evidence source)` each time the seam answers
+    /// `Queued` or `AlreadyCurrent`.
+    rekey_observer: std::sync::OnceLock<RekeyObserver>,
 }
+
+/// See [`SessionRegistry::attach_rekey_observer`].
+type RekeyObserver = Box<dyn Fn(Uuid, &str, coord_identity::RekeySource) + Send + Sync>;
 
 /// Bag of per-kind transports.
 pub struct SessionTransports {
@@ -619,11 +712,508 @@ pub(crate) fn resolve_new_session_tenant() -> Option<Uuid> {
     tenant_for_new_session(tenant_pin::resolve_tenant_pin())
 }
 
-fn stamp_session_tenant(mut intent: Intent) -> Intent {
+/// What [`resolve_new_session_tenant_in`] decided for a new session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewSessionTenant {
+    /// This tenant owns the session.
+    Stated(Uuid),
+    /// The machine states no tenant (unresolvable or unpaired) — today's
+    /// `None`, which downstream consumers may still fill from their own
+    /// device-level sources.
+    Unstated,
+    /// The workspace or the repo's ownership stated something this device
+    /// cannot act on: a tenant it holds no credential for, a declaration it
+    /// cannot read as a tenant, or several owning tenants none of which is the
+    /// default. A STANDING answer, recorded for the session's life. **Nothing
+    /// may fill this with the device default**: that would file the session
+    /// under another project.
+    Refused,
+    /// Whether this device may act as the named tenant could not be
+    /// established NOW (its credential store could not be read, or the
+    /// decision did not complete). Treated like [`Self::Refused`] — no tenant
+    /// stamped, never the default — but it is NOT a standing answer, so the AI
+    /// registrar does not record it: a later reader (the session's federation
+    /// at spawn) asks again. A TERMINAL's registry intent is different: the
+    /// create door stamps it (no tenant) onto the pane's coord row for that
+    /// row's life, and nothing re-decides it later (a resume of the same row
+    /// keeps it tenant-less while the decision stays undetermined).
+    Undetermined,
+}
+
+impl NewSessionTenant {
+    /// Whether this is a standing decision worth recording for the session's
+    /// life — everything but [`Self::Undetermined`].
+    pub(crate) fn is_standing(self) -> bool {
+        self != NewSessionTenant::Undetermined
+    }
+
+    /// The tenant to stamp, if any.
+    pub(crate) fn tenant(self) -> Option<Uuid> {
+        match self {
+            NewSessionTenant::Stated(t) => Some(t),
+            NewSessionTenant::Unstated
+            | NewSessionTenant::Refused
+            | NewSessionTenant::Undetermined => None,
+        }
+    }
+
+    fn from_machine(tenant: Option<Uuid>) -> Self {
+        tenant.map_or(NewSessionTenant::Unstated, NewSessionTenant::Stated)
+    }
+}
+
+/// [`resolve_new_session_tenant`] for a session whose spawn directory is
+/// known: the SAME authority order the coord-mcp proxy applies to a session
+/// nobody named a tenant for ([`crate::coord_mcp::decide_session_tenant`]) —
+/// the workspace's
+/// declaration (rows 1a-1c), then the tenant owning the repo in `workdir`
+/// (row 1d), then the machine rows — so an AI session spawned into a repo
+/// owned by tenant B is recorded and federated as B even while the machine's
+/// default is A (plan
+/// `2026-09-20-a-sessions-tenant-follows-its-repo-and-every-coord-answer-names-its-tenant`
+/// Phase 5, the federation half #2029 deferred).
+///
+/// `workdir: None` is today's answer exactly. Note tier 1a reads the RUNNER
+/// process's `$QONTINUI_TENANT_ID`, exactly as the proxy does.
+///
+/// **One deliberate difference from the proxy:** a repo answer that has not
+/// SETTLED (a transient unknown — coord slow, a worktree not readable yet)
+/// falls through to the machine rows here, where the proxy refuses retryably
+/// on a multi-bound device. The proxy can afford that because its client asks
+/// again; this decision is made once and recorded for the session's life, so
+/// refusing on a transient would leave the session unregistered and
+/// unfederated for good. The machine rows are exactly the pre-repo-tier
+/// answer, and the warning below says so.
+///
+/// The repo read is bounded by `repo_tenant::CWD_TENANT_BUDGET`; callers pay
+/// it once per session, before the spawn.
+pub(crate) async fn resolve_new_session_tenant_in(
+    workdir: Option<&std::path::Path>,
+) -> NewSessionTenant {
+    resolve_new_session_tenant_settled_in(workdir).await.0
+}
+
+/// [`resolve_new_session_tenant_in`], plus whether the repo answer SETTLED
+/// (`false` when the repo read was a transient unknown and the answer fell
+/// through to the machine rows; `true` with no `workdir`, where no repo read is
+/// made). A caller for whom a machine-row answer is not good enough on a
+/// multi-bound device — the spawn-time policy body, which must never brief a
+/// session under the default tenant's documents — reads the flag; recording
+/// callers keep the plain answer.
+pub(crate) async fn resolve_new_session_tenant_settled_in(
+    workdir: Option<&std::path::Path>,
+) -> (NewSessionTenant, bool) {
+    let answer = resolve_new_session_tenant_answer_in(workdir).await;
+    (answer.tenant, answer.repo_settled)
+}
+
+/// What [`resolve_new_session_tenant_answer_in`] answered: the decision, the
+/// settled flag of [`resolve_new_session_tenant_settled_in`], and WHICH row of
+/// the authority order decided it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewSessionTenantAnswer {
+    pub(crate) tenant: NewSessionTenant,
+    /// `false` when the repo read was a transient unknown and the answer fell
+    /// through to the machine rows. `true` when no repo read was needed or it
+    /// settled: with no `workdir`, and — on the declaration-first entry point
+    /// — when a declaration decided, and on its executor-failure arm.
+    pub(crate) repo_settled: bool,
+    /// A static label for the deciding row, for logs: `declared`, `repo`,
+    /// `binding_pin`, `live_pin`, `jwt_claim`, `default_slot`, `unresolvable`,
+    /// `refused`, `undetermined`, or `machine` (no `workdir`: the machine pin
+    /// alone, [`resolve_new_session_tenant`]). [`NewSessionTenant`] alone
+    /// cannot say it — `Stated` is the answer of six different rows
+    /// (`DefaultSlot` too, through the default binding).
+    pub(crate) tier: &'static str,
+    /// Whether the MACHINE rows decided (the pin, the default slot, the JWT
+    /// claim, or nothing at all) — the rows an unsettled repo answer falls
+    /// through to. A declaration, a repo answer, a refusal or an undetermined
+    /// admission did not come from them, so an unsettled repo read cannot
+    /// have changed it ([`decided_by_machine_rows`]).
+    pub(crate) machine_row: bool,
+}
+
+/// Whether `decision` came from the machine rows of the authority order — the
+/// set `coord_mcp::repo_unsettled_refusal` treats as replaceable while a repo
+/// answer is unsettled, plus `Unresolvable` (the machine stating nothing is no
+/// more settled than the machine stating its pin). One inexactness: that guard
+/// counts `BindingPin` only for `PinOrigin::MachineSampled`, while this counts
+/// every `BindingPin`; the difference is unreachable here, because a new
+/// session's binding is `Unpinned` and never decides at row 1.
+fn decided_by_machine_rows(decision: &crate::coord_mcp::SessionTenantDecision) -> bool {
+    use crate::coord_mcp::SessionTenantDecision as D;
+    matches!(
+        decision,
+        D::BindingPin { .. } | D::LivePin(_) | D::DefaultSlot | D::JwtClaim(_) | D::Unresolvable
+    )
+}
+
+/// [`resolve_new_session_tenant_settled_in`], plus the deciding row's label
+/// ([`NewSessionTenantAnswer::tier`]). The one implementation; the two plainer
+/// answers are projections of it.
+pub(crate) async fn resolve_new_session_tenant_answer_in(
+    workdir: Option<&std::path::Path>,
+) -> NewSessionTenantAnswer {
+    let Some(workdir) = workdir else {
+        return NewSessionTenantAnswer {
+            tenant: NewSessionTenant::from_machine(resolve_new_session_tenant()),
+            repo_settled: true,
+            tier: "machine",
+            machine_row: true,
+        };
+    };
+    let repo = qontinui_runner_lib::repo_tenant::cwd_tenant_for_path(workdir).await;
+    let repo_settled = !repo.is_transient();
+    if !repo_settled {
+        tracing::warn!(
+            "new-session tenant: the repo in {} has not settled ({repo:?}); the plain answer \
+             comes from the machine rows, as before the repo tier existed; callers that refuse \
+             an unsettled machine-row answer treat it as undetermined",
+            workdir.display()
+        );
+    }
+    let workdir = workdir.to_string_lossy().into_owned();
+    // The declaration and admission reads are filesystem I/O.
+    let decided = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let decision = decide_new_session_tenant(
+            workspace_tenant::read_workspace_declaration(Some(&workdir)),
+            repo,
+            tenant_pin::resolve_tenant_pin(),
+            crate::auth::default_binding_tenant,
+            crate::coord_mcp::validate_spawn_tenant,
+        );
+        (workdir, decision)
+    })
+    .await;
+    match decided {
+        Ok((workdir, decision)) => new_session_tenant_answer(
+            &workdir,
+            decision,
+            repo_settled,
+            crate::auth::default_binding_tenant,
+        ),
+        // An executor failure is not evidence for the default — nor a standing
+        // answer.
+        Err(e) => {
+            tracing::warn!(
+                "new-session tenant: the tenant decision did not complete ({e}); stating no \
+                 tenant rather than the device default"
+            );
+            NewSessionTenantAnswer {
+                tenant: NewSessionTenant::Undetermined,
+                repo_settled,
+                tier: "undetermined",
+                machine_row: false,
+            }
+        }
+    }
+}
+
+/// [`resolve_new_session_tenant_answer_in`] for a TERMINAL create, which
+/// waits on the answer under a short budget: the workspace DECLARATION (rows
+/// 1a-1c) is read first, and when it states anything — a tenant (admitted or
+/// refused) or an unusable value — it decides on its own, so the repo read
+/// (bounded only by `repo_tenant::CWD_TENANT_BUDGET`, up to 10 s) is skipped
+/// and its answer counts as settled: rows 1a-1c outrank the repo row, which
+/// `coord_mcp::decide_session_tenant` never even consults when a declaration
+/// is present. Only with no declaration is the repo read made, exactly as
+/// [`resolve_new_session_tenant_answer_in`] makes it.
+///
+/// A separate entry point so the AI door and the spawn-time policy body,
+/// which read [`resolve_new_session_tenant_in`] /
+/// [`resolve_new_session_tenant_settled_in`], keep their behaviour.
+pub(crate) async fn resolve_new_session_tenant_answer_declaration_first_in(
+    workdir: &std::path::Path,
+) -> NewSessionTenantAnswer {
+    let declared_in = workdir.to_string_lossy().into_owned();
+    // The declaration and admission reads are filesystem I/O.
+    let declared = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let declaration = workspace_tenant::read_workspace_declaration(Some(&declared_in));
+        if matches!(declaration, workspace_tenant::WorkspaceDeclaration::Absent) {
+            return None;
+        }
+        let decision = decide_new_session_tenant(
+            declaration,
+            // Never consulted: a present declaration decides at rows 1a-1c.
+            qontinui_runner_lib::repo_tenant::CwdTenant::NoRepo,
+            tenant_pin::resolve_tenant_pin(),
+            crate::auth::default_binding_tenant,
+            crate::coord_mcp::validate_spawn_tenant,
+        );
+        Some((declared_in, decision))
+    })
+    .await;
+    match declared {
+        Ok(Some((workdir, decision))) => new_session_tenant_answer(
+            &workdir,
+            decision,
+            true,
+            crate::auth::default_binding_tenant,
+        ),
+        // No declaration: the plain answer, which reads the declaration again
+        // (cheap filesystem reads) rather than taking a second entry point.
+        Ok(None) => resolve_new_session_tenant_answer_in(Some(workdir)).await,
+        // An executor failure is not evidence for the default — nor a standing
+        // answer.
+        Err(e) => {
+            tracing::warn!(
+                "new-session tenant: the declaration read did not complete ({e}); stating no \
+                 tenant rather than the device default"
+            );
+            NewSessionTenantAnswer {
+                tenant: NewSessionTenant::Undetermined,
+                repo_settled: true,
+                tier: "undetermined",
+                machine_row: false,
+            }
+        }
+    }
+}
+
+/// The pure composition of [`resolve_new_session_tenant_answer_in`]: one
+/// decision and the repo read's settled flag, as an answer. Pure apart from
+/// `default_binding` (read only on the default-slot arm).
+fn new_session_tenant_answer(
+    workdir: &str,
+    decision: crate::coord_mcp::SessionTenantDecision,
+    repo_settled: bool,
+    default_binding: impl FnOnce() -> Option<Uuid>,
+) -> NewSessionTenantAnswer {
+    let machine_row = decided_by_machine_rows(&decision);
+    let row = decision_row_tier(&decision);
+    let tenant = new_session_tenant_from_decision(workdir, decision, default_binding);
+    NewSessionTenantAnswer {
+        tenant,
+        repo_settled,
+        tier: new_session_tier(row, tenant),
+        machine_row,
+    }
+}
+
+/// The authority order for a NEW session, every input injected: a session
+/// with no binding of its own (so no row-1 pin) whose workspace declared
+/// `declaration` and whose repo resolved to `repo`, on a machine whose pin
+/// reads `live_pin`. `default_binding` is the default slot's tenant as
+/// [`tenant_for_new_session`] reads it; an `Unresolvable` machine states none
+/// (fail-closed, as there).
+fn decide_new_session_tenant(
+    declaration: workspace_tenant::WorkspaceDeclaration,
+    repo: qontinui_runner_lib::repo_tenant::CwdTenant,
+    live_pin: tenant_pin::TenantPin,
+    default_binding: impl FnOnce() -> Option<Uuid>,
+    admit: impl FnOnce(Uuid) -> Result<(), crate::coord_mcp::SpawnTenantRefusal>,
+) -> crate::coord_mcp::SessionTenantDecision {
+    crate::coord_mcp::decide_session_tenant(
+        // A new session has no binding of its own yet.
+        tenant_pin::TenantPin::Unpinned,
+        crate::coord_mcp::PinOrigin::MachineSampled,
+        || declaration,
+        || Some(repo),
+        live_pin,
+        move || {
+            (live_pin != tenant_pin::TenantPin::Unresolvable)
+                .then(default_binding)
+                .flatten()
+        },
+        admit,
+    )
+}
+
+/// The recorded tenant for one [`crate::coord_mcp::SessionTenantDecision`]
+/// (see [`resolve_new_session_tenant_in`]). Pure apart from `default_binding`,
+/// which is read only on the default-slot arm.
+fn new_session_tenant_from_decision(
+    workdir: &str,
+    decision: crate::coord_mcp::SessionTenantDecision,
+    default_binding: impl FnOnce() -> Option<Uuid>,
+) -> NewSessionTenant {
+    use crate::coord_mcp::SessionTenantDecision as D;
+    match decision {
+        D::BindingPin { tenant, .. }
+        | D::Declared { tenant, .. }
+        | D::RepoDerived { tenant, .. }
+        | D::LivePin(tenant)
+        | D::JwtClaim(tenant) => NewSessionTenant::Stated(tenant),
+        D::DefaultSlot => NewSessionTenant::from_machine(default_binding()),
+        D::Unresolvable => NewSessionTenant::Unstated,
+        // Admission could not be READ (the credential store was unreadable),
+        // or the repo has not settled: UNKNOWN now, not a standing refusal.
+        unknown @ (D::DeclaredTenantUnbound {
+            refusal: crate::coord_mcp::SpawnTenantRefusal::CredentialStoreUnreadable { .. },
+            ..
+        }
+        | D::RepoTenantUnbound {
+            refusal: crate::coord_mcp::SpawnTenantRefusal::CredentialStoreUnreadable { .. },
+            ..
+        }
+        | D::RepoUnsettled { .. }) => {
+            tracing::warn!(
+                "new-session tenant: whether a session spawned in {workdir} may act as its \
+                 tenant could not be established ({unknown:?}); stating no tenant rather than \
+                 the device default"
+            );
+            NewSessionTenant::Undetermined
+        }
+        refused @ (D::DeclaredTenantUnbound { .. }
+        | D::DeclaredTenantUnusable { .. }
+        | D::RepoTenantUnbound { .. }
+        | D::RepoTenantAmbiguous { .. }) => {
+            tracing::warn!(
+                "new-session tenant: no tenant can be stated for a session spawned in {workdir} \
+                 ({refused:?}); refusing rather than recording the device default"
+            );
+            NewSessionTenant::Refused
+        }
+    }
+}
+
+/// The static label of the authority row that decided `decision`
+/// ([`NewSessionTenantAnswer::tier`]), for the rows that name themselves. The
+/// refusal and unknown variants answer `None`: whether one is `refused` or
+/// `undetermined` is what [`new_session_tenant_from_decision`] decided, so the
+/// caller reads it off that answer rather than re-deriving it here.
+fn decision_row_tier(decision: &crate::coord_mcp::SessionTenantDecision) -> Option<&'static str> {
+    use crate::coord_mcp::SessionTenantDecision as D;
+    match decision {
+        D::BindingPin { .. } => Some("binding_pin"),
+        D::Declared { .. } => Some("declared"),
+        D::RepoDerived { .. } => Some("repo"),
+        D::LivePin(_) => Some("live_pin"),
+        D::JwtClaim(_) => Some("jwt_claim"),
+        D::DefaultSlot => Some("default_slot"),
+        D::Unresolvable => Some("unresolvable"),
+        D::DeclaredTenantUnbound { .. }
+        | D::DeclaredTenantUnusable { .. }
+        | D::RepoTenantUnbound { .. }
+        | D::RepoTenantAmbiguous { .. }
+        | D::RepoUnsettled { .. } => None,
+    }
+}
+
+/// The tier label for an answer: the deciding row's own
+/// ([`decision_row_tier`]), else what [`new_session_tenant_from_decision`]
+/// made of a refusal or an unknown.
+fn new_session_tier(row: Option<&'static str>, tenant: NewSessionTenant) -> &'static str {
+    row.unwrap_or(match tenant {
+        NewSessionTenant::Undetermined => "undetermined",
+        _ => "refused",
+    })
+}
+
+/// Stamp a new (or resumed) session's tenant onto its intent.
+///
+/// An explicit `intent.tenant_id` — a caller-chosen spawn tenant — always
+/// wins. Otherwise `decided` says whether the CALLER already decided the
+/// tenant (plan
+/// `2026-11-27-terminal-sessions-are-registered-under-the-machine-pin-not-their-workspace-tenant`
+/// Design §2, the shape of the AI door's `RegisterOverrides.decided_tenant`):
+///
+/// - `None` — undecided: fill from the machine pin
+///   ([`resolve_new_session_tenant`]), as every caller did before.
+/// - `Some(d)` — stamp `d.tenant()` VERBATIM and never fall back. A decided
+///   [`NewSessionTenant::Refused`] or [`NewSessionTenant::Undetermined`] stays
+///   `None`: re-filling it with the pin would file the session under another
+///   project, which is exactly what those answers forbid.
+///
+/// A parameter, not a marker on [`Intent`]: the intent is the serialized coord
+/// wire and outbox payload, so a marker would either leak onto coord's wire or
+/// be `serde(skip)`ped and reset to "undecided" — so to the pin — on any round
+/// trip.
+///
+/// A decided [`NewSessionTenant::Unstated`] (the machine states no tenant) is
+/// stamped `None` WITHOUT the explicit null `Refused`/`Undetermined` get on the
+/// `started` row, so the drain's create body fills it from the machine pin, as
+/// it always has — deliberately: `Unstated` is today's answer, not a
+/// withholding one.
+fn stamp_session_tenant(mut intent: Intent, decided: Option<NewSessionTenant>) -> Intent {
     if intent.tenant_id.is_none() {
-        intent.tenant_id = resolve_new_session_tenant();
+        intent.tenant_id = match decided {
+            Some(decided) => decided.tenant(),
+            None => resolve_new_session_tenant(),
+        };
     }
     intent
+}
+
+/// What [`SessionRegistry::resume_external`] does with the persisted coord row
+/// under the caller's tenant decision. Pure, so the choice is testable apart
+/// from the probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeDisposition {
+    /// Probe the persisted row and (on any answer but a 404) resume it — the
+    /// path every resume took before the decision existed.
+    Resume,
+    /// Resume the persisted row OPTIMISTICALLY, without the probe — the arm an
+    /// unreachable coord takes: the persisted id is kept and its record
+    /// re-inserted, stamped with no tenant. That record's re-activation
+    /// (`state_change`) therefore goes `TenantScope::Unresolved`: on a device
+    /// whose `paired_user.json` lists several bindings it is sent
+    /// unauthenticated and dropped, so the persisted row stays INACTIVE for
+    /// this runner's life (the pane key keeps naming it, and the next decided
+    /// start re-probes it); where the file lists one binding it presents the
+    /// default slot and re-activates the row by id. The reason is logged.
+    ResumeWithoutProbe(&'static str),
+    /// Leave the persisted row alone and register a fresh one under the
+    /// decision. The reason is logged.
+    RegisterFresh(&'static str),
+}
+
+/// [`ResumeDisposition`] before the probe, for the two decisions that
+/// withhold a tenant:
+///
+/// - [`NewSessionTenant::Refused`] — a STANDING answer: the workspace stated a
+///   tenant this device cannot act as. The persisted row (filed under
+///   whatever this pane was stamped with before, typically the machine pin) is
+///   neither probed — the probe is a re-activating `PATCH` — nor re-activated;
+///   a fresh row with no tenant is registered instead, whose writes go
+///   `TenantScope::Unresolved` (unauthenticated where the device lists several
+///   bindings — the credential seam's D2 degrade).
+/// - [`NewSessionTenant::Undetermined`] — NOT a standing answer (a timeout, an
+///   unsettled repo, a door that could not wait). The persisted row is resumed
+///   optimistically without the probe, exactly as when coord is unreachable:
+///   re-using the persisted id is strictly better than minting a duplicate row
+///   for a transient. It is stamped with no tenant, never the pin.
+///
+/// Undecided (`None`), a stated tenant and [`NewSessionTenant::Unstated`] (the
+/// machine states none, today's answer) all probe as before.
+fn resume_disposition_before_probe(decided: Option<NewSessionTenant>) -> ResumeDisposition {
+    match decided {
+        Some(NewSessionTenant::Refused) => ResumeDisposition::RegisterFresh(
+            "the workspace stated a tenant this device cannot act as, so the persisted row \
+             is not re-activated",
+        ),
+        Some(NewSessionTenant::Undetermined) => ResumeDisposition::ResumeWithoutProbe(
+            "the tenant could not be established now, so the persisted row is resumed \
+             optimistically without the probe, as when coord is unreachable",
+        ),
+        None | Some(NewSessionTenant::Stated(_) | NewSessionTenant::Unstated) => {
+            ResumeDisposition::Resume
+        }
+    }
+}
+
+/// [`ResumeDisposition`] once the probe answered `Found(row_tenant)`. A row
+/// coord says was created under a DIFFERENT tenant than the one the caller
+/// decided is RE-HOMED: resuming it would keep the session's row in the wrong
+/// tenant across every restart (coord's non-close `PATCH` matches by id
+/// alone). A fresh row under the decided tenant replaces it. The old row was
+/// just re-activated by the probe itself (its `PATCH` carries
+/// `heartbeat: true`), so it stays active for one stale window; nothing
+/// heartbeats it after that, and coord's stale reaper closes it. An unobserved
+/// row tenant, or an undecided resume, resumes as before.
+fn resume_disposition_on_found(
+    decided: Option<NewSessionTenant>,
+    row_tenant: Option<Uuid>,
+) -> ResumeDisposition {
+    match (decided, row_tenant) {
+        (Some(NewSessionTenant::Stated(decided)), Some(row)) if row != decided => {
+            ResumeDisposition::RegisterFresh(
+                "the persisted row was filed under another tenant than the decided one — \
+                 re-homing it to a fresh row",
+            )
+        }
+        _ => ResumeDisposition::Resume,
+    }
 }
 
 /// Resolve the [`TenantScope`] of the session that owns a coord write, from
@@ -683,6 +1273,21 @@ pub fn session_tenant_scope(session_id: Option<Uuid>) -> TenantScope {
     registry.tenant_scope_of(id)
 }
 
+/// What this process knows about the tenant of `session_id`'s coord row
+/// ([`RowTenant`]; [`TenantScope::Owned`] from [`session_tenant_scope`] is the
+/// CURRENT stamp, which for a resumed record need not be the row's). `None`
+/// when the registry is unreachable or does not hold the id. In-process only.
+///
+/// **Never call this while holding `SessionRegistry::sessions`** — same
+/// constraint as [`session_tenant_scope`].
+pub fn session_row_tenant(session_id: Option<Uuid>) -> Option<RowTenant> {
+    use tauri::Manager;
+    let id = session_id?;
+    let app = crate::tauri_app_handle::current()?;
+    let registry = app.try_state::<Arc<SessionRegistry>>()?;
+    registry.row_tenant_of(id)
+}
+
 impl SessionRegistry {
     pub fn new(
         machine_id: Uuid,
@@ -694,7 +1299,41 @@ impl SessionRegistry {
             sessions: Mutex::new(HashMap::new()),
             transports,
             coord_sync,
+            rekey_observer: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Attach the re-key seam's observer (once, at startup; plan
+    /// `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`
+    /// D2). [`coord_identity`]'s seam calls it with `(coord row, harness id,
+    /// source)`
+    /// whenever it answers `Queued` or `AlreadyCurrent` — through every door
+    /// that reaches it (`confirm_for_terminal`, and `confirm_for_session` from
+    /// the restored, deferred and resume retries) — AFTER
+    /// [`Self::confirm_claude_code_session_id`] has returned and outside every
+    /// registry lock, so the observer may read this registry. main.rs wires it
+    /// to `AiCoordRegistrar::note_pane_row`.
+    pub fn attach_rekey_observer(
+        &self,
+        f: impl Fn(Uuid, &str, coord_identity::RekeySource) + Send + Sync + 'static,
+    ) {
+        if self.rekey_observer.set(Box::new(f)).is_err() {
+            tracing::warn!("session registry: re-key observer already attached — ignoring");
+        }
+    }
+
+    /// Tell the re-key observer, if one is attached, that the seam confirmed
+    /// `claude_id` on `coord_session_id`. Must be called with no registry lock
+    /// held (see [`Self::attach_rekey_observer`]).
+    pub(crate) fn notify_rekey_confirmed(
+        &self,
+        coord_session_id: Uuid,
+        claude_id: &str,
+        source: coord_identity::RekeySource,
+    ) {
+        if let Some(f) = self.rekey_observer.get() {
+            f(coord_session_id, claude_id, source);
+        }
     }
 
     pub fn machine_id(&self) -> Uuid {
@@ -725,7 +1364,7 @@ impl SessionRegistry {
         parent_session_id: Option<Uuid>,
     ) -> Result<SessionHandle, SessionError> {
         intent.validate()?;
-        let intent = stamp_session_tenant(intent);
+        let intent = stamp_session_tenant(intent, None);
 
         let transport = self.transports.pick(intent.kind);
         let transport_handle = transport.start(&intent)?;
@@ -780,6 +1419,8 @@ impl SessionRegistry {
             transport: transport.clone(),
             transport_handle,
             output_pipe,
+            // A fresh `Started` row: this process authored its create body.
+            row_tenant: RowTenant::Authored,
         };
 
         // Outbox row first (durability before in-memory commit so a crash
@@ -889,11 +1530,39 @@ impl SessionRegistry {
     ///   spawn path that holds the pinned id passes it. `None` keeps the
     ///   ambient value; it is never defaulted to a nil UUID or an empty
     ///   string, either of which would read downstream as a real, joinable id.
+    ///
+    /// The session's tenant is UNDECIDED here: a missing `intent.tenant_id` is
+    /// filled from the machine pin ([`stamp_session_tenant`]). A caller that
+    /// decided it goes through
+    /// [`SessionRegistry::register_external_with_lineage_decided`].
     pub fn register_external_with_lineage(
         self: &Arc<Self>,
         intent: Intent,
         parent_session_id: Option<Uuid>,
         claude_code_session_id_override: Option<String>,
+    ) -> Result<Uuid, SessionError> {
+        self.register_external_with_lineage_decided(
+            intent,
+            parent_session_id,
+            claude_code_session_id_override,
+            None,
+        )
+    }
+
+    /// [`SessionRegistry::register_external_with_lineage`] for a caller that
+    /// DECIDED the session's tenant (plan
+    /// `2026-11-27-terminal-sessions-are-registered-under-the-machine-pin-not-their-workspace-tenant`).
+    /// `decided_tenant` applies only to a session with no `intent.tenant_id`
+    /// (see [`stamp_session_tenant`]): `None` fills it from the machine pin, as
+    /// the plain variant does; `Some(d)` stamps `d.tenant()` verbatim with no
+    /// fallback. The terminal create doors decide it from the pane's workspace
+    /// (`commands::terminal::coord_wiring`).
+    pub fn register_external_with_lineage_decided(
+        self: &Arc<Self>,
+        intent: Intent,
+        parent_session_id: Option<Uuid>,
+        claude_code_session_id_override: Option<String>,
+        decided_tenant: Option<NewSessionTenant>,
     ) -> Result<Uuid, SessionError> {
         let id = uuid_v7();
         let (_, record) = self.write_external_started(
@@ -901,6 +1570,7 @@ impl SessionRegistry {
             intent,
             parent_session_id,
             claude_code_session_id_override,
+            decided_tenant,
         )?;
         self.sessions
             .lock()
@@ -986,6 +1656,9 @@ impl SessionRegistry {
                 intent,
                 parent_session_id,
                 claude_code_session_id_override,
+                // The remote create stays on the device default deliberately
+                // (`mcp/backend_relay.rs`): undecided.
+                None,
             )
             .map_err(|e| coord_sync::CoordRegistrationFailure {
                 kind: "local",
@@ -1024,9 +1697,10 @@ impl SessionRegistry {
         intent: Intent,
         parent_session_id: Option<Uuid>,
         claude_code_session_id_override: Option<String>,
+        decided_tenant: Option<NewSessionTenant>,
     ) -> Result<(local_store::OutboxRecord, SessionRecord), SessionError> {
         intent.validate()?;
-        let intent = stamp_session_tenant(intent);
+        let intent = stamp_session_tenant(intent, decided_tenant);
 
         let now = chrono::Utc::now();
         let claude_code_session_id =
@@ -1050,9 +1724,12 @@ impl SessionRegistry {
             // through this primitive). Phase 8 streaming only attaches to
             // sessions started via `start`/`start_with_parent`.
             output_pipe: None,
+            // A fresh `Started` row: this process authored its create body,
+            // which carries this tenant. Not a coord confirmation.
+            row_tenant: RowTenant::Authored,
         };
 
-        let payload = json!({
+        let mut payload = json!({
             "id": id,
             "kind": intent.kind.as_str(),
             "intent": intent,
@@ -1063,6 +1740,24 @@ impl SessionRegistry {
             "parent_session_id": parent_session_id,
             "claude_code_session_id": claude_code_session_id,
         });
+        // A DECIDED "no tenant" (`Refused` / `Undetermined`) is stated on the
+        // row as an explicit top-level `null`. `Intent::tenant_id` is skipped
+        // when `None`, and `coord_sync::rebuild_create_body` fills a create
+        // body that names no tenant from the machine pin — exactly the default
+        // these decisions withhold. Coord's create requires a tenant, so it
+        // refuses the null (a 4xx, which the drain ACK-drops): the session gets
+        // no row rather than a row under the pin. `record_session_tenant` reads
+        // the null as no tenant and falls through to the registry
+        // (`Unresolved`). Undecided rows and `Unstated` (today's answer) keep
+        // their payload exactly.
+        if intent.tenant_id.is_none()
+            && matches!(
+                decided_tenant,
+                Some(NewSessionTenant::Refused | NewSessionTenant::Undetermined)
+            )
+        {
+            payload["tenant_id"] = JsonValue::Null;
+        }
         let started = self
             .coord_sync
             .outbox()
@@ -1114,10 +1809,17 @@ impl SessionRegistry {
     /// including the `heartbeat` this event also carries. Refusing locally
     /// keeps a provider that reports a non-UUID id (none does today) from
     /// costing the session its liveness stamp.
+    ///
+    /// Callers go through [`coord_identity`]'s seam, which labels the evidence
+    /// (`source`) and counts coord's answer. The label and the record's previous
+    /// id ride the outbox row (`rekey_source` / `rekey_previous`) so the drain
+    /// can report a refusal back without calling into this registry;
+    /// `state_change_body` forwards neither to coord.
     pub fn confirm_claude_code_session_id(
         &self,
         id: Uuid,
         confirmed: &str,
+        source: coord_identity::RekeySource,
     ) -> Result<bool, SessionError> {
         let confirmed = confirmed.trim();
         if Uuid::parse_str(confirmed).is_err() {
@@ -1126,16 +1828,18 @@ impl SessionRegistry {
             ));
         }
 
-        let changed = self.with_record(id, |rec| {
+        // Held across the move AND the append, so coord's last queued row and
+        // the record cannot name different ids.
+        let _record_move = self.coord_sync.rekeys().record_move_guard();
+        let previous = self.with_record(id, |rec| {
             if rec.claude_code_session_id.as_deref() == Some(confirmed) {
-                return false;
+                return None;
             }
-            rec.claude_code_session_id = Some(confirmed.to_string());
-            true
+            Some(rec.claude_code_session_id.replace(confirmed.to_string()))
         })?;
-        if !changed {
+        let Some(previous) = previous else {
             return Ok(false);
-        }
+        };
 
         // Its OWN `state_change`, carrying only the corrected id (plus the
         // heartbeat every state change carries). Coord refuses the whole PATCH
@@ -1145,12 +1849,42 @@ impl SessionRegistry {
         let payload = json!({
             "id": id,
             "claude_code_session_id": confirmed,
+            "rekey_source": source.as_str(),
+            "rekey_previous": previous,
         });
-        self.coord_sync
-            .outbox()
-            .record(self.machine_id, id, SessionEventKind::StateChange, payload)
-            .map_err(|e| SessionError::Outbox(e.to_string()))?;
+        if let Err(e) = self.coord_sync.outbox().record(
+            self.machine_id,
+            id,
+            SessionEventKind::StateChange,
+            payload,
+        ) {
+            // Nothing was queued, so the record must not claim the id either —
+            // otherwise every later confirmation of it would read "already
+            // current" and the row would never be re-keyed.
+            let _ = self.with_record(id, |rec| {
+                rec.restore_claude_code_session_id(confirmed, previous)
+            });
+            return Err(SessionError::Outbox(e.to_string()));
+        }
         Ok(true)
+    }
+
+    /// Move a record's `claude_code_session_id` from `expected` back to
+    /// `restore_to` — only when it still holds `expected` (a newer re-key has
+    /// otherwise superseded it). `Ok(true)` when it moved. Used by
+    /// [`coord_identity`] to undo a re-key coord REFUSED, since
+    /// [`Self::confirm_claude_code_session_id`] moves the record before coord
+    /// answers. Emits nothing: the row in coord never moved.
+    pub fn restore_claude_code_session_id(
+        &self,
+        id: Uuid,
+        expected: &str,
+        restore_to: Option<String>,
+    ) -> Result<bool, SessionError> {
+        let _record_move = self.coord_sync.rekeys().record_move_guard();
+        self.with_record(id, |rec| {
+            rec.restore_claude_code_session_id(expected, restore_to)
+        })
     }
 
     /// R2 (session-lifecycle-cleanup) — RESUME a previously-registered
@@ -1190,22 +1924,123 @@ impl SessionRegistry {
     ///   simply won't show it until the operator re-launches). A fresh POST
     ///   here would fail identically while coord is down, so re-using the
     ///   persisted id is the strictly-better choice (idempotent reconnect).
+    /// - **401 / 403** (coord refused the probe's credential) ->
+    ///   [`ResumeProbe::Refused`]: resumed exactly as the transient arm, but
+    ///   logged as a refusal, never as an outage.
+    ///
+    /// The resumed record's `intent.tenant_id` is re-stamped from the CURRENT
+    /// resolution and is NOT re-stamped from the row (that would change which
+    /// credential its writes use). What coord's row carries is recorded
+    /// separately (`SessionRecord::row_tenant`): [`RowTenant::Observed`] when
+    /// the 2xx answer — the row itself — named a `tenant_id`, else
+    /// [`RowTenant::Unobserved`]. The 404 fallback's fresh row is
+    /// [`RowTenant::Authored`].
     ///
     /// Returns the coord session id the pane should now persist (either the
     /// resumed `persisted_id` or the fresh fallback id).
+    ///
+    /// ## The pane's current pin (Phase 2 of plan
+    /// `2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row`)
+    ///
+    /// `pinned` is the harness id the identity seam pinned THIS spawn's PTY
+    /// child to — the same value the fresh-register arm keys a new row by.
+    /// Without it a resumed row kept the first-ever pin it was registered
+    /// under, through every restart, while nothing ran under it. After
+    /// `Found`, `Unreachable` or `Refused` the row is re-keyed to `pinned`
+    /// through [`coord_identity::confirm_for_session`] (`source=r2_resume`),
+    /// which queues its OWN `state_change` behind the re-activation row, so a
+    /// coord `harness_session_already_bound` refusal cannot cost the
+    /// re-activation. `insert_resumed_record` deliberately does NOT pre-stamp
+    /// the pin: the confirm would then compare it with itself and queue
+    /// nothing. `NotFound` registers fresh WITH the pin, so its `Started` row
+    /// already carries it.
+    ///
+    /// The session's tenant is UNDECIDED here (the machine pin fills a missing
+    /// `intent.tenant_id`); a caller that decided it goes through
+    /// [`SessionRegistry::resume_external_decided`].
     pub async fn resume_external(
         self: &Arc<Self>,
         persisted_id: Uuid,
         intent: Intent,
+        pinned: Option<String>,
+    ) -> Result<Uuid, SessionError> {
+        self.resume_external_decided(persisted_id, intent, pinned, None)
+            .await
+    }
+
+    /// [`SessionRegistry::resume_external`] for a caller that DECIDED the
+    /// session's tenant.
+    ///
+    /// ## The tenant decision (plan
+    /// `2026-11-27-terminal-sessions-are-registered-under-the-machine-pin-not-their-workspace-tenant`
+    /// Design §3)
+    ///
+    /// `decided_tenant` is stamped as [`stamp_session_tenant`] stamps it, and
+    /// it also decides whether the persisted row is resumed at all
+    /// ([`resume_disposition_before_probe`], [`resume_disposition_on_found`]):
+    ///
+    /// - `Some(Refused)` — the workspace stated a tenant this device cannot act
+    ///   as: the persisted row is NOT probed and NOT re-activated, and a fresh
+    ///   row with no tenant is registered instead (its writes go
+    ///   `TenantScope::Unresolved`); its id is returned for the pane store.
+    /// - `Some(Undetermined)` — the tenant could not be established NOW: the
+    ///   persisted row is resumed optimistically WITHOUT the probe, the arm an
+    ///   unreachable coord takes (persisted id kept, record re-inserted with no
+    ///   tenant stamped, re-keyed to `pinned`), so a transient never mints a
+    ///   duplicate row.
+    /// - `Some(Stated(t))` and the probe answers `Found(Some(r))` with
+    ///   `r != t` — the row is RE-HOMED: a fresh row under `t` replaces it, and
+    ///   its id is returned for the pane store to persist. The probe has just
+    ///   heartbeated the old row, so it lingers active for one stale window
+    ///   before coord's stale reaper closes it.
+    /// - the 404 fallback carries the decision too.
+    /// - `None` (undecided) — exactly [`SessionRegistry::resume_external`].
+    pub async fn resume_external_decided(
+        self: &Arc<Self>,
+        persisted_id: Uuid,
+        intent: Intent,
+        pinned: Option<String>,
+        decided_tenant: Option<NewSessionTenant>,
     ) -> Result<Uuid, SessionError> {
         intent.validate()?;
+        // A caller-chosen tenant wins over any decision — the stamp keeps it —
+        // so the decision then governs neither the stamp nor the resume.
+        let decided_tenant = decided_tenant.filter(|_| intent.tenant_id.is_none());
         // Stamp before the probe, for the same reason `start_inner` and
         // `register_external` stamp: the resumed record must carry a tenant, and
         // the probe's bearer is selected from it. Unstamped, a resumed session
         // was the one session shape whose in-memory record held `tenant_id:
         // None`, which also made `record_session_tenant`'s registry arm return
         // `None` for it on every later drain.
-        let intent = stamp_session_tenant(intent);
+        let intent = stamp_session_tenant(intent, decided_tenant);
+
+        match resume_disposition_before_probe(decided_tenant) {
+            ResumeDisposition::RegisterFresh(reason) => {
+                tracing::info!(
+                    session = %persisted_id,
+                    decided_tenant = ?decided_tenant,
+                    "session: not resuming the persisted coord row ({reason}) — registering a \
+                     fresh row with no tenant, whose create coord will refuse"
+                );
+                return self.register_external_with_lineage_decided(
+                    intent,
+                    None,
+                    pinned,
+                    decided_tenant,
+                );
+            }
+            ResumeDisposition::ResumeWithoutProbe(reason) => {
+                self.insert_resumed_record(persisted_id, intent, RowTenant::Unobserved);
+                tracing::warn!(
+                    session = %persisted_id,
+                    decided_tenant = ?decided_tenant,
+                    "session: resuming the persisted coord row without the probe ({reason})"
+                );
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
+                return Ok(persisted_id);
+            }
+            ResumeDisposition::Resume => {}
+        }
 
         // The probe runs BEFORE `insert_resumed_record`, so the registry cannot
         // answer this — the tenant has to come from the intent. `None` selects
@@ -1218,12 +2053,49 @@ impl SessionRegistry {
             .await;
 
         match probe {
-            ResumeProbe::Found => {
-                self.insert_resumed_record(persisted_id, intent);
+            ResumeProbe::Found(row_tenant) => {
+                if let ResumeDisposition::RegisterFresh(reason) =
+                    resume_disposition_on_found(decided_tenant, row_tenant)
+                {
+                    tracing::warn!(
+                        session = %persisted_id,
+                        row_tenant = ?row_tenant,
+                        decided_tenant = ?decided_tenant,
+                        "session: not resuming the persisted coord row ({reason}); the probe \
+                         just heartbeated it, and nothing heartbeats it from here, so coord's \
+                         stale reaper closes it after its stale window"
+                    );
+                    return self.register_external_with_lineage_decided(
+                        intent,
+                        None,
+                        pinned,
+                        decided_tenant,
+                    );
+                }
+                match (row_tenant, intent.tenant_id) {
+                    (Some(row), Some(stamp)) if stamp != row => tracing::warn!(
+                        session = %persisted_id,
+                        row_tenant = %row,
+                        stamp = %stamp,
+                        "session: resumed coord row was created under a different tenant than \
+                         today's stamp — writes keep the stamp; session info shows the row's"
+                    ),
+                    (Some(row), None) => tracing::warn!(
+                        session = %persisted_id,
+                        row_tenant = %row,
+                        "session: resumed coord row names its tenant but today's stamp is \
+                         unresolved — session info shows the row's"
+                    ),
+                    _ => {}
+                }
+                let observed = row_tenant.map_or(RowTenant::Unobserved, RowTenant::Observed);
+                self.insert_resumed_record(persisted_id, intent, observed);
                 tracing::info!(
                     session = %persisted_id,
+                    row_tenant_observed = row_tenant.is_some(),
                     "session: resumed existing coord session (PATCH 2xx)"
                 );
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
                 Ok(persisted_id)
             }
             ResumeProbe::NotFound => {
@@ -1231,18 +2103,49 @@ impl SessionRegistry {
                     session = %persisted_id,
                     "session: persisted coord session gone (404) — registering fresh"
                 );
-                self.register_external(intent)
+                self.register_external_with_lineage_decided(intent, None, pinned, decided_tenant)
             }
             ResumeProbe::Unreachable => {
                 // Optimistic resume — coord is down, not the row. Re-use the
                 // persisted id so reconnect is idempotent.
-                self.insert_resumed_record(persisted_id, intent);
+                self.insert_resumed_record(persisted_id, intent, RowTenant::Unobserved);
                 tracing::warn!(
                     session = %persisted_id,
                     "session: coord unreachable during resume — resuming optimistically, drain loop will retry"
                 );
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
                 Ok(persisted_id)
             }
+            ResumeProbe::Refused(status) => {
+                // Coord answered but refused the probe's credential (401/403).
+                // Resumption is unchanged — the same optimistic re-insert as
+                // `Unreachable`, so the pane keeps its row — but this is NOT a
+                // transient outage and is logged as what it is: nothing about
+                // the row, its existence or its tenant, was observed.
+                self.insert_resumed_record(persisted_id, intent, RowTenant::Unobserved);
+                tracing::warn!(
+                    session = %persisted_id,
+                    status,
+                    "session: coord REFUSED the resume probe's credential — resuming optimistically; \
+                     the row's existence and tenant are unconfirmed"
+                );
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
+                Ok(persisted_id)
+            }
+        }
+    }
+
+    /// Re-key a just-resumed row to the pane's current pin through the seam
+    /// (`source=r2_resume`). `None` (the terminal vanished before its pin was
+    /// read) re-keys nothing.
+    fn rekey_resumed_to_pin(&self, persisted_id: Uuid, pinned: Option<&str>) {
+        if let Some(pin) = pinned {
+            coord_identity::confirm_for_session(
+                self,
+                persisted_id,
+                pin,
+                coord_identity::RekeySource::R2Resume,
+            );
         }
     }
 
@@ -1251,7 +2154,12 @@ impl SessionRegistry {
     /// the drain loop reconciles coord. Mirrors [`Self::register_external`]'s
     /// record shape but reuses `persisted_id` and emits `StateChange`
     /// instead of `Started`.
-    fn insert_resumed_record(self: &Arc<Self>, persisted_id: Uuid, intent: Intent) {
+    fn insert_resumed_record(
+        self: &Arc<Self>,
+        persisted_id: Uuid,
+        intent: Intent,
+        row_tenant: RowTenant,
+    ) {
         let now = chrono::Utc::now();
         let claude_code_session_id = ambient_claude_code_session_id();
         let transport: DynTransport = Arc::new(transport::ExternalTransport);
@@ -1269,6 +2177,10 @@ impl SessionRegistry {
             transport,
             transport_handle: TransportHandle::External,
             output_pipe: None,
+            // A resumed row was created under whatever tenant resolved when it
+            // was FIRST registered; `intent.tenant_id` is today's resolution.
+            // Only coord's probe answer can name the row's (passed in).
+            row_tenant,
         };
 
         // Emit a state_change → PATCH so the drain loop re-activates the row
@@ -1322,16 +2234,25 @@ impl SessionRegistry {
         sessions.values().map(SessionRecord::describe).collect()
     }
 
-    fn close(&self, id: Uuid) -> Result<(), SessionError> {
+    /// Close a session by id: tear down its git credential material and its
+    /// transport, and outbox the close. Idempotent: closing an already-closed
+    /// session succeeds.
+    ///
+    /// The registry's ONE close (plan `2026-10-28-one-session-lifecycle-authority`,
+    /// Phase 14). For a PTY-hosted session the transport close is
+    /// `TerminalManager::close`, so the close-site roster
+    /// (`runner_close_sites.txt`) classes every production caller of
+    /// `close_by_id(`, and no other path reaches the transport.
+    pub fn close_by_id(&self, id: Uuid) -> Result<(), SessionError> {
         // Phase 4 (2026-07-15-vscode-coord-git-credential-prompt) — tear
         // down the per-session git credential material (repo-local
         // credential.helper unset + token config file removal, which is
         // also the refresh loop's exit signal). This runs FIRST,
         // unconditionally: cleanup is idempotent and must happen even on a
-        // double-close or an already-removed session. `close` is the
-        // single narrowest funnel — every teardown path (terminal_close,
-        // the PTY exit watchers, session_close, SessionHandle::close)
-        // reaches it via close_by_id/close. The id here is the coord
+        // double-close or an already-removed session. This is the single
+        // narrowest funnel — every production teardown path (terminal_close,
+        // the PTY exit watchers, session_close) reaches it; the test-only
+        // `SessionHandle::close` does too. The id here is the coord
         // session UUID, the same value the install sites stringify
         // (`sid.to_string()` in commands/terminal.rs + productivity.rs),
         // so `id.to_string()` reproduces the exact registry key.
@@ -1502,10 +2423,15 @@ impl SessionRegistry {
         }
     }
 
-    /// Close-by-id — same idempotent semantics as
-    /// [`SessionHandle::close`].
-    pub fn close_by_id(&self, id: Uuid) -> Result<(), SessionError> {
-        self.close(id)
+    /// What this process knows about the tenant of `id`'s coord row — see
+    /// [`RowTenant`]. `None` for an id the registry does not hold. The
+    /// hermetically testable half of [`session_row_tenant`].
+    pub fn row_tenant_of(&self, id: Uuid) -> Option<RowTenant> {
+        self.sessions
+            .lock()
+            .expect("session registry poisoned")
+            .get(&id)
+            .map(|r| r.row_tenant)
     }
 
     /// Focus-by-id surface for the Tauri command layer.
@@ -1600,8 +2526,16 @@ impl SessionHandle {
     }
 
     /// Tear the session down. Idempotent.
+    ///
+    /// Test-only (plan `2026-10-28-one-session-lifecycle-authority`, Phase 14).
+    /// For a PTY-hosted session this reaches `TerminalManager::close` through
+    /// the session transport. The close-site roster (`runner_close_sites.txt`)
+    /// classes every production caller of `SessionRegistry::close_by_id`. A
+    /// production `handle.close()` would be a path it cannot see, so outside
+    /// tests this does not exist. Close by id instead.
+    #[cfg(test)]
     pub fn close(self) -> Result<(), SessionError> {
-        self.registry.close(self.id)
+        self.registry.close_by_id(self.id)
     }
 
     /// Phase 4 "Focus this session" command — heartbeats the session
@@ -1680,6 +2614,231 @@ mod tests {
         assert!(wire
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    }
+
+    // ── A new session's tenant follows its workspace and repo (plan
+    //    2026-09-20 Phase 5, the federation half) ──────────────────────────
+
+    const MACHINE_A: Uuid = Uuid::from_u128(0xa0a0_0000_0000_4000_8000_0000000000a1);
+    const REPO_B: Uuid = Uuid::from_u128(0xb0b0_0000_0000_4000_8000_0000000000b2);
+    const OTHER_C: Uuid = Uuid::from_u128(0xc0c0_0000_0000_4000_8000_0000000000c3);
+
+    fn resolved(tenant_id: Uuid) -> qontinui_runner_lib::repo_tenant::CwdTenant {
+        qontinui_runner_lib::repo_tenant::CwdTenant::Resolved {
+            tenant_id,
+            repo: "acme/widgets".into(),
+            source: "test".into(),
+            observed_at: "2026-10-14T00:00:00Z".into(),
+        }
+    }
+
+    /// The whole new-session path with every input injected: decision, then
+    /// the recorded tenant.
+    fn new_session_tenant(
+        repo: qontinui_runner_lib::repo_tenant::CwdTenant,
+        live_pin: tenant_pin::TenantPin,
+        default_binding: Option<Uuid>,
+        admitted: &[Uuid],
+    ) -> Option<Uuid> {
+        new_session_decision(repo, live_pin, default_binding, admitted).tenant()
+    }
+
+    fn new_session_decision(
+        repo: qontinui_runner_lib::repo_tenant::CwdTenant,
+        live_pin: tenant_pin::TenantPin,
+        default_binding: Option<Uuid>,
+        admitted: &[Uuid],
+    ) -> NewSessionTenant {
+        let decision = decide_new_session_tenant(
+            workspace_tenant::WorkspaceDeclaration::Absent,
+            repo,
+            live_pin,
+            || default_binding,
+            |t| {
+                if admitted.contains(&t) {
+                    Ok(())
+                } else {
+                    Err(crate::coord_mcp::SpawnTenantRefusal::NotPaired { tenant: t })
+                }
+            },
+        );
+        new_session_tenant_from_decision("/w", decision, || default_binding)
+    }
+
+    #[test]
+    fn a_new_session_in_a_repo_owned_by_another_paired_tenant_is_that_tenant() {
+        // Machine pinned to A, the repo owned by B (paired): B — the
+        // divergence the plan closes for AI/federation sessions.
+        assert_eq!(
+            new_session_tenant(
+                resolved(REPO_B),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                Some(MACHINE_A),
+                &[MACHINE_A, REPO_B],
+            ),
+            Some(REPO_B)
+        );
+        // Unpinned machine: the repo still outranks the paired default.
+        assert_eq!(
+            new_session_tenant(
+                resolved(REPO_B),
+                tenant_pin::TenantPin::Unpinned,
+                Some(MACHINE_A),
+                &[MACHINE_A, REPO_B],
+            ),
+            Some(REPO_B)
+        );
+    }
+
+    #[test]
+    fn a_new_session_whose_repo_tenant_is_not_paired_records_no_tenant() {
+        // Refusal, never the machine default: that would file the session's
+        // records under another project.
+        assert_eq!(
+            new_session_decision(
+                resolved(REPO_B),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                Some(MACHINE_A),
+                &[MACHINE_A],
+            ),
+            NewSessionTenant::Refused
+        );
+    }
+
+    #[test]
+    fn several_owners_keep_the_default_only_when_it_is_one_of_them() {
+        let several = |ids: Vec<Uuid>| qontinui_runner_lib::repo_tenant::CwdTenant::Several {
+            repo: "acme/widgets".into(),
+            tenant_ids: ids,
+        };
+        // Pinned machine among the owners.
+        assert_eq!(
+            new_session_tenant(
+                several(vec![MACHINE_A, REPO_B]),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                Some(MACHINE_A),
+                &[MACHINE_A, REPO_B],
+            ),
+            Some(MACHINE_A)
+        );
+        // Unpinned machine: the default slot's tenant is the paired default,
+        // and it is among the owners.
+        assert_eq!(
+            new_session_tenant(
+                several(vec![MACHINE_A, REPO_B]),
+                tenant_pin::TenantPin::Unpinned,
+                Some(MACHINE_A),
+                &[MACHINE_A, REPO_B],
+            ),
+            Some(MACHINE_A)
+        );
+        // The default is not among them: no tenant can be stated.
+        assert_eq!(
+            new_session_decision(
+                several(vec![REPO_B, OTHER_C]),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                Some(MACHINE_A),
+                &[MACHINE_A, REPO_B, OTHER_C],
+            ),
+            NewSessionTenant::Refused
+        );
+    }
+
+    #[test]
+    fn a_repo_that_names_no_owner_keeps_todays_answer() {
+        use qontinui_runner_lib::repo_tenant::CwdTenant;
+        for repo in [
+            CwdTenant::NoRepo,
+            CwdTenant::RepoUnregistered {
+                repo: "acme/widgets".into(),
+            },
+            CwdTenant::unknown("coord unreachable"),
+        ] {
+            // Exactly `tenant_for_new_session`: the pin, else the paired
+            // default, and nothing for an unresolvable machine.
+            assert_eq!(
+                new_session_tenant(
+                    repo.clone(),
+                    tenant_pin::TenantPin::Pinned(MACHINE_A),
+                    Some(OTHER_C),
+                    &[],
+                ),
+                Some(MACHINE_A)
+            );
+            assert_eq!(
+                new_session_tenant(
+                    repo.clone(),
+                    tenant_pin::TenantPin::Unpinned,
+                    Some(OTHER_C),
+                    &[]
+                ),
+                Some(OTHER_C)
+            );
+            // `Unstated`, not `Refused`: nothing was named, so device-level
+            // fallbacks downstream keep today's behaviour.
+            assert_eq!(
+                new_session_decision(
+                    repo,
+                    tenant_pin::TenantPin::Unresolvable,
+                    Some(OTHER_C),
+                    &[],
+                ),
+                NewSessionTenant::Unstated
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_credential_store_is_undetermined_not_a_standing_refusal() {
+        // The store may be mid-write; a session decided ONCE must not be
+        // frozen out of its tenant by that. Nor may it take the default.
+        let decision = decide_new_session_tenant(
+            workspace_tenant::WorkspaceDeclaration::Absent,
+            resolved(REPO_B),
+            tenant_pin::TenantPin::Pinned(MACHINE_A),
+            || Some(MACHINE_A),
+            |t| {
+                Err(
+                    crate::coord_mcp::SpawnTenantRefusal::CredentialStoreUnreadable {
+                        tenant: t,
+                        error: "slot store mid-write".into(),
+                    },
+                )
+            },
+        );
+        let answer = new_session_tenant_from_decision("/w", decision, || Some(MACHINE_A));
+        assert_eq!(answer, NewSessionTenant::Undetermined);
+        assert_eq!(answer.tenant(), None);
+        assert!(!answer.is_standing());
+        assert!(NewSessionTenant::Refused.is_standing());
+    }
+
+    #[test]
+    fn an_unsettled_repo_is_decided_from_the_machine_rows_never_refused() {
+        // A transient unknown would settle later, but this decision is made
+        // ONCE and recorded for the session's life: refusing would leave the
+        // session unregistered and unfederated for good. The machine rows —
+        // the pre-repo-tier answer — decide it instead.
+        let unsettled =
+            || qontinui_runner_lib::repo_tenant::CwdTenant::unknown_transient("coord timed out");
+        assert_eq!(
+            new_session_decision(
+                unsettled(),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                Some(MACHINE_A),
+                &[MACHINE_A, REPO_B],
+            ),
+            NewSessionTenant::Stated(MACHINE_A)
+        );
+        assert_eq!(
+            new_session_decision(
+                unsettled(),
+                tenant_pin::TenantPin::Unpinned,
+                Some(OTHER_C),
+                &[OTHER_C, REPO_B],
+            ),
+            NewSessionTenant::Stated(OTHER_C)
+        );
     }
 
     /// In-memory transport that records every call for test inspection.
@@ -2078,7 +3237,7 @@ mod tests {
         let id = handle.id();
         handle.clone().close().unwrap();
         // Second close — no panic, no error.
-        reg.close(id).unwrap();
+        reg.close_by_id(id).unwrap();
     }
 
     #[test]
@@ -2177,7 +3336,9 @@ mod tests {
             "registration emits `started`, never a state change"
         );
 
-        assert!(reg.confirm_claude_code_session_id(id, confirmed).unwrap());
+        assert!(reg
+            .confirm_claude_code_session_id(id, confirmed, coord_identity::RekeySource::Hook)
+            .unwrap());
         assert_eq!(
             reg.describe(id).unwrap().claude_code_session_id.as_deref(),
             Some(confirmed),
@@ -2186,6 +3347,7 @@ mod tests {
         let emitted = state_changes(&reg);
         assert_eq!(emitted.len(), 1, "exactly one confirmation event");
         assert_eq!(emitted[0]["claude_code_session_id"], confirmed);
+        assert_eq!(emitted[0]["rekey_source"], "hook");
         assert!(
             emitted[0].get("state").is_none(),
             "the confirmation rides alone — coord refuses the WHOLE patch when \
@@ -2193,17 +3355,23 @@ mod tests {
         );
 
         // Idempotent: the hook can fire again for the same session.
-        assert!(!reg.confirm_claude_code_session_id(id, confirmed).unwrap());
+        assert!(!reg
+            .confirm_claude_code_session_id(id, confirmed, coord_identity::RekeySource::Hook)
+            .unwrap());
         assert_eq!(state_changes(&reg).len(), 1, "no second event");
 
         // Whitespace is trimmed, so a padded re-send is still the same value.
         assert!(!reg
-            .confirm_claude_code_session_id(id, &format!("  {confirmed}  "))
+            .confirm_claude_code_session_id(
+                id,
+                &format!("  {confirmed}  "),
+                coord_identity::RekeySource::Hook
+            )
             .unwrap());
 
         // A non-uuid never reaches the outbox, and never moves the record.
         assert!(matches!(
-            reg.confirm_claude_code_session_id(id, "not-a-uuid"),
+            reg.confirm_claude_code_session_id(id, "not-a-uuid", coord_identity::RekeySource::Hook),
             Err(SessionError::InvalidClaudeCodeSessionId(_))
         ));
         assert_eq!(
@@ -2214,7 +3382,11 @@ mod tests {
 
         // An unknown session is NotFound, not a silent success.
         assert!(matches!(
-            reg.confirm_claude_code_session_id(Uuid::new_v4(), confirmed),
+            reg.confirm_claude_code_session_id(
+                Uuid::new_v4(),
+                confirmed,
+                coord_identity::RekeySource::Hook
+            ),
             Err(SessionError::NotFound(_))
         ));
     }
@@ -2289,5 +3461,301 @@ mod tests {
         let json = serde_json::to_value(&desc).unwrap();
         assert_eq!(json["kind"], "terminal_shell");
         assert_eq!(json["state"], "active");
+    }
+}
+
+// Tests for the new-session tenant ANSWER (its row label and machine-row
+// flag), the decided stamp and the resume disposition (plan
+// `2026-11-27-terminal-sessions-are-registered-under-the-machine-pin-not-their-workspace-tenant`).
+// A module of its own so it can be built — and removed — whole.
+#[cfg(test)]
+mod session_tenant_decision_tests {
+    use super::*;
+
+    const MACHINE_A: Uuid = Uuid::from_u128(0xa0a0_0000_0000_4000_8000_0000_0000_00a1);
+    const REPO_B: Uuid = Uuid::from_u128(0xb0b0_0000_0000_4000_8000_0000_0000_00b2);
+    const THIRD_TENANT_C: Uuid = Uuid::from_u128(0xc0c0_0000_0000_4000_8000_0000_0000_00c3);
+
+    fn resolved(tenant_id: Uuid) -> qontinui_runner_lib::repo_tenant::CwdTenant {
+        qontinui_runner_lib::repo_tenant::CwdTenant::Resolved {
+            tenant_id,
+            repo: "acme/widgets".into(),
+            source: "test".into(),
+            observed_at: "2026-10-14T00:00:00Z".into(),
+        }
+    }
+
+    fn shell_intent() -> Intent {
+        Intent {
+            kind: SessionKind::TerminalShell,
+            purpose: "smoke test".into(),
+            repo: None,
+            branch: None,
+            work_unit_slug: None,
+            plan_slug: None,
+            correlation_topic: None,
+            page_id: None,
+            declared_paths: vec![],
+            share_output: false,
+            redact_secrets: None,
+            tenant_id: None,
+        }
+    }
+
+    /// Every row of the authority order names itself: the label the terminal
+    /// doors log beside the decided tenant, which `NewSessionTenant` alone
+    /// cannot carry (`Stated` is the answer of six rows).
+    #[test]
+    fn each_decision_row_has_its_own_tier_label() {
+        use qontinui_runner_lib::repo_tenant::CwdTenant;
+        let tier = |repo: CwdTenant, pin: tenant_pin::TenantPin, default: Option<Uuid>| {
+            let decision = decide_new_session_tenant(
+                workspace_tenant::WorkspaceDeclaration::Absent,
+                repo,
+                pin,
+                || default,
+                |t| {
+                    if t == REPO_B || t == MACHINE_A {
+                        Ok(())
+                    } else {
+                        Err(crate::coord_mcp::SpawnTenantRefusal::NotPaired { tenant: t })
+                    }
+                },
+            );
+            let row = decision_row_tier(&decision);
+            let tenant = new_session_tenant_from_decision("/w", decision, || default);
+            (tenant, new_session_tier(row, tenant))
+        };
+        assert_eq!(
+            tier(
+                resolved(REPO_B),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                None
+            ),
+            (NewSessionTenant::Stated(REPO_B), "repo")
+        );
+        assert_eq!(
+            tier(
+                CwdTenant::NoRepo,
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                None
+            ),
+            (NewSessionTenant::Stated(MACHINE_A), "live_pin")
+        );
+        assert_eq!(
+            tier(
+                CwdTenant::NoRepo,
+                tenant_pin::TenantPin::Unpinned,
+                Some(THIRD_TENANT_C)
+            ),
+            (NewSessionTenant::Stated(THIRD_TENANT_C), "default_slot")
+        );
+        assert_eq!(
+            tier(
+                resolved(THIRD_TENANT_C),
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                None
+            ),
+            (NewSessionTenant::Refused, "refused")
+        );
+        assert_eq!(
+            tier(CwdTenant::NoRepo, tenant_pin::TenantPin::Unresolvable, None).1,
+            "unresolvable"
+        );
+        // An admission that could not be READ is undetermined, not refused.
+        let unreadable = decide_new_session_tenant(
+            workspace_tenant::WorkspaceDeclaration::Absent,
+            resolved(REPO_B),
+            tenant_pin::TenantPin::Pinned(MACHINE_A),
+            || Some(MACHINE_A),
+            |t| {
+                Err(
+                    crate::coord_mcp::SpawnTenantRefusal::CredentialStoreUnreadable {
+                        tenant: t,
+                        error: "slot store mid-write".into(),
+                    },
+                )
+            },
+        );
+        let row = decision_row_tier(&unreadable);
+        assert_eq!(row, None);
+        let tenant = new_session_tenant_from_decision("/w", unreadable, || Some(MACHINE_A));
+        assert_eq!(
+            (tenant, new_session_tier(row, tenant)),
+            (NewSessionTenant::Undetermined, "undetermined")
+        );
+        // Only the machine rows are what an unsettled repo answer falls
+        // through to.
+        use crate::coord_mcp::SessionTenantDecision as D;
+        assert!(decided_by_machine_rows(&D::LivePin(MACHINE_A)));
+        assert!(decided_by_machine_rows(&D::DefaultSlot));
+        assert!(decided_by_machine_rows(&D::JwtClaim(MACHINE_A)));
+        assert!(decided_by_machine_rows(&D::Unresolvable));
+        assert!(!decided_by_machine_rows(&D::RepoDerived {
+            tenant: REPO_B,
+            repo: "acme/widgets".into(),
+            source: "test".into(),
+        }));
+        assert!(!decided_by_machine_rows(&D::RepoTenantAmbiguous {
+            repo: "acme/widgets".into(),
+            tenant_ids: vec![REPO_B, THIRD_TENANT_C],
+        }));
+        let env = || workspace_tenant::TenantDeclarationSource::Env;
+        assert!(!decided_by_machine_rows(&D::Declared {
+            tenant: REPO_B,
+            source: env(),
+        }));
+        assert!(!decided_by_machine_rows(&D::DeclaredTenantUnbound {
+            tenant: REPO_B,
+            source: env(),
+            refusal: crate::coord_mcp::SpawnTenantRefusal::NotPaired { tenant: REPO_B },
+        }));
+        assert!(!decided_by_machine_rows(&D::DeclaredTenantUnusable {
+            source: env(),
+            detail: "not a uuid".into(),
+        }));
+        assert!(!decided_by_machine_rows(&D::RepoTenantUnbound {
+            tenant: REPO_B,
+            repo: "acme/widgets".into(),
+            refusal: crate::coord_mcp::SpawnTenantRefusal::NotPaired { tenant: REPO_B },
+        }));
+        assert!(!decided_by_machine_rows(&D::RepoUnsettled {
+            reason: "coord timed out".into(),
+        }));
+    }
+
+    /// The answer composition with a workspace DECLARATION and a repo read that
+    /// did not settle: the declaration (rows 1a-1c) outranks the repo row, so
+    /// the answer is the declared tenant, NOT from the machine rows — which is
+    /// what lets the terminal doors keep it on a multi-bound device. Without
+    /// the declaration the same unsettled read falls through to the machine
+    /// pin, which IS a machine-row answer.
+    #[test]
+    fn a_declaration_with_an_unsettled_repo_is_not_a_machine_row_answer() {
+        use qontinui_runner_lib::repo_tenant::CwdTenant;
+        let answer = |declaration: workspace_tenant::WorkspaceDeclaration| {
+            let repo = CwdTenant::unknown_transient("coord timed out");
+            let repo_settled = !repo.is_transient();
+            let decision = decide_new_session_tenant(
+                declaration,
+                repo,
+                tenant_pin::TenantPin::Pinned(MACHINE_A),
+                || Some(MACHINE_A),
+                |_| Ok(()),
+            );
+            new_session_tenant_answer("/w", decision, repo_settled, || Some(MACHINE_A))
+        };
+        assert_eq!(
+            answer(workspace_tenant::WorkspaceDeclaration::Declared {
+                tenant: REPO_B,
+                source: workspace_tenant::TenantDeclarationSource::Env,
+            }),
+            NewSessionTenantAnswer {
+                tenant: NewSessionTenant::Stated(REPO_B),
+                repo_settled: false,
+                tier: "declared",
+                machine_row: false,
+            }
+        );
+        assert_eq!(
+            answer(workspace_tenant::WorkspaceDeclaration::Absent),
+            NewSessionTenantAnswer {
+                tenant: NewSessionTenant::Stated(MACHINE_A),
+                repo_settled: false,
+                tier: "live_pin",
+                machine_row: true,
+            }
+        );
+    }
+
+    /// `stamp_session_tenant` under each kind of caller decision, on a machine
+    /// pinned to A: undecided fills the pin (today's stamp); a decision is
+    /// stamped verbatim and a decided "no tenant" is NEVER re-filled with the
+    /// pin; an explicit intent tenant wins over everything.
+    #[test]
+    fn a_decided_tenant_is_stamped_verbatim_and_never_re_filled_with_the_pin() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(MACHINE_A);
+        let stamp = |intent_tenant: Option<Uuid>, decided: Option<NewSessionTenant>| {
+            let mut intent = shell_intent();
+            intent.tenant_id = intent_tenant;
+            stamp_session_tenant(intent, decided).tenant_id
+        };
+        assert_eq!(stamp(None, None), Some(MACHINE_A), "undecided → the pin");
+        assert_eq!(
+            stamp(None, Some(NewSessionTenant::Stated(REPO_B))),
+            Some(REPO_B)
+        );
+        for withheld in [
+            NewSessionTenant::Refused,
+            NewSessionTenant::Undetermined,
+            NewSessionTenant::Unstated,
+        ] {
+            assert_eq!(stamp(None, Some(withheld)), None, "{withheld:?}");
+        }
+        for decided in [
+            None,
+            Some(NewSessionTenant::Stated(REPO_B)),
+            Some(NewSessionTenant::Refused),
+        ] {
+            assert_eq!(
+                stamp(Some(THIRD_TENANT_C), decided),
+                Some(THIRD_TENANT_C),
+                "an explicit spawn tenant wins over {decided:?}"
+            );
+        }
+    }
+
+    /// The resume choice, before and after the probe. Neither decision that
+    /// withholds a tenant probes: a standing `Refused` registers a fresh row,
+    /// a transient `Undetermined` resumes the persisted row optimistically
+    /// without the probe. A row coord says was created under another tenant
+    /// than the decided one is re-homed to a fresh row; undecided and matching
+    /// rows resume.
+    #[test]
+    fn the_resume_disposition_re_homes_a_foreign_row_and_never_probes_a_withheld_one() {
+        use ResumeDisposition::{RegisterFresh, Resume, ResumeWithoutProbe};
+        let fresh = |d: ResumeDisposition| matches!(d, RegisterFresh(_));
+
+        assert_eq!(resume_disposition_before_probe(None), Resume);
+        assert_eq!(
+            resume_disposition_before_probe(Some(NewSessionTenant::Stated(REPO_B))),
+            Resume
+        );
+        assert_eq!(
+            resume_disposition_before_probe(Some(NewSessionTenant::Unstated)),
+            Resume
+        );
+        assert!(fresh(resume_disposition_before_probe(Some(
+            NewSessionTenant::Refused
+        ))));
+        assert!(
+            matches!(
+                resume_disposition_before_probe(Some(NewSessionTenant::Undetermined)),
+                ResumeWithoutProbe(_)
+            ),
+            "a transient Undetermined resumes the persisted row, never a duplicate"
+        );
+
+        let stated_b = Some(NewSessionTenant::Stated(REPO_B));
+        assert!(
+            fresh(resume_disposition_on_found(stated_b, Some(MACHINE_A))),
+            "Found(Some(A)) under Stated(B) re-homes"
+        );
+        assert_eq!(resume_disposition_on_found(stated_b, Some(REPO_B)), Resume);
+        assert_eq!(
+            resume_disposition_on_found(stated_b, None),
+            Resume,
+            "an unobserved row tenant cannot be told apart, so it resumes"
+        );
+        assert_eq!(
+            resume_disposition_on_found(None, Some(MACHINE_A)),
+            Resume,
+            "undecided keeps today's resume"
+        );
+        assert_eq!(
+            resume_disposition_on_found(Some(NewSessionTenant::Unstated), Some(MACHINE_A)),
+            Resume
+        );
     }
 }

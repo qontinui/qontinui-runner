@@ -1153,6 +1153,16 @@ impl TrustGateDecision {
     /// [`is_spawn_blocked_refusal`].
     pub fn refusal(&self) -> Option<String> {
         match self {
+            TrustGateDecision::SpawnBlocked { rule, failed }
+                if *rule == RULE_GRANT_DID_NOT_LAND_ON_INTERACTIVE_PTY =>
+            {
+                Some(format!(
+                    "{SPAWN_BLOCKED_REFUSAL_PREFIX} ({rule}): the workspace-trust grant for this \
+                     target did not land, so an interactive child would wait on Claude Code's \
+                     trust dialog — {}",
+                    failed.join("; ")
+                ))
+            }
             TrustGateDecision::SpawnBlocked { rule, failed } => Some(format!(
                 "{SPAWN_BLOCKED_REFUSAL_PREFIX} ({rule}): workspace trust could not be DERIVED \
                  for this target and the tenant's autonomy dial forbids minting it — {}",
@@ -1177,6 +1187,48 @@ pub const SPAWN_BLOCKED_REFUSAL_PREFIX: &str = "spawn_blocked";
 /// [`TrustGateDecision::refusal`].
 pub fn is_spawn_blocked_refusal(message: &str) -> bool {
     message.starts_with(SPAWN_BLOCKED_REFUSAL_PREFIX)
+}
+
+/// The entry [`annotate_unread_dial`] appends to a block's `failed` list when
+/// the decision rests on a tenant dial that could NOT be read. It is NOT a
+/// conjunct: it is always the LAST entry, after the failing conjuncts.
+pub const DIAL_UNREAD_REFUSAL_MARKER: &str = "dial=unresolved-read";
+
+/// Mark a [`TrustGateDecision::SpawnBlocked`] that rests on an UNREAD dial, so
+/// the refusal TEXT says so. A caller that holds only the rendered string can
+/// then tell a failed coord read, which is worth retrying at once, from a
+/// standing verdict, without peeking the dial again after the fact. A second
+/// peek can see a different dial than the one that decided: the cache may
+/// refresh or expire in between. Every other decision, and a block reached on
+/// a dial that WAS read, is returned unchanged.
+pub fn annotate_unread_dial(
+    decision: TrustGateDecision,
+    dial: &DialResolution,
+) -> TrustGateDecision {
+    match (decision, dial) {
+        (
+            TrustGateDecision::SpawnBlocked { rule, mut failed },
+            DialResolution::Unresolved { error },
+        ) => {
+            failed.push(format!(
+                "{DIAL_UNREAD_REFUSAL_MARKER} (the tenant's autonomy dial could not be read: {error})"
+            ));
+            TrustGateDecision::SpawnBlocked { rule, failed }
+        }
+        (other, _) => other,
+    }
+}
+
+/// Whether a [`TrustGateDecision::refusal`] string rests on an unread dial
+/// (see [`annotate_unread_dial`]).
+pub fn refusal_rests_on_unread_dial(message: &str) -> bool {
+    // `refusal` joins `failed` with "; " after an em dash, so the marker always
+    // opens an entry: match it at that boundary, not anywhere in the text (a
+    // conjunct detail may quote a path). Not by splitting, either: the dial
+    // error embedded in the marker's own entry may itself contain "; ".
+    is_spawn_blocked_refusal(message)
+        && (message.contains(&format!("— {DIAL_UNREAD_REFUSAL_MARKER} ("))
+            || message.contains(&format!("; {DIAL_UNREAD_REFUSAL_MARKER} (")))
 }
 
 /// The pure decision core: no HTTP, no clock, no globals.
@@ -1270,6 +1322,45 @@ pub fn promote_for_surface(
             }
         }
         (other, _) => other,
+    }
+}
+
+/// Rule name for the decision [`promote_unlanded_grant`] produces.
+pub const RULE_GRANT_DID_NOT_LAND_ON_INTERACTIVE_PTY: &str =
+    "grant-did-not-land-on-interactive-pty";
+
+/// Refuse an interactive spawn whose trust GRANT did not land.
+///
+/// Pure. `landing` is the grant's write result: `None` when no grant was
+/// attempted, `Some(Ok(()))` when the flag now reads trusted (`Trusted` or
+/// `AlreadyTrusted`), `Some(Err(why))` when it does not (`Skipped`, `Failed`,
+/// or no account config file / project key to write). Exactly one arm changes:
+/// a [`TrustGateDecision::Grant`] whose write did not land, reaching an
+/// [`SpawnSurface::InteractivePty`], becomes [`TrustGateDecision::SpawnBlocked`]
+/// under its own rule. The reasoning is [`promote_for_surface`]'s: a PTY child
+/// in an untrusted directory does not degrade, it waits on Claude Code's trust
+/// dialog with nobody to answer it. Measured 2026-10-28 (plan
+/// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+/// D6): a Merge Shepherd tab sat on that dialog. Which path let it through is
+/// still to be probed, but a grant whose write made no change was recorded
+/// only as a `debug!` line and the spawn went ahead, which is the gap this
+/// closes. A refusal is a typed `spawn_blocked` the operator can see; a
+/// hang is a live terminal with nobody in it. This only ever tightens: it can
+/// turn a spawn into a refusal, never a refusal into a spawn, and it writes
+/// nothing.
+pub fn promote_unlanded_grant(
+    decision: TrustGateDecision,
+    surface: SpawnSurface,
+    landing: Option<&Result<(), String>>,
+) -> TrustGateDecision {
+    match (&decision, surface, landing) {
+        (TrustGateDecision::Grant { .. }, SpawnSurface::InteractivePty, Some(Err(why))) => {
+            TrustGateDecision::SpawnBlocked {
+                rule: RULE_GRANT_DID_NOT_LAND_ON_INTERACTIVE_PTY,
+                failed: vec![format!("the workspace-trust grant did not land ({why})")],
+            }
+        }
+        _ => decision,
     }
 }
 
@@ -1822,10 +1913,19 @@ fn finish(
         child_reads.as_deref(),
         read_parent,
     );
-    let decision = promote_for_surface(decide(trust, &conjuncts, posture), surface);
+    let decision = annotate_unread_dial(
+        promote_for_surface(decide(trust, &conjuncts, posture), surface),
+        &dial,
+    );
 
     let mut write_outcome = None;
+    // Whether a GRANT actually left the flag trusted — read by
+    // `promote_unlanded_grant` below. `None`: no grant was attempted.
+    let mut grant_landing: Option<Result<(), String>> = None;
     if decision.writes_trust() {
+        grant_landing = Some(Err(
+            "no account config file or project key resolved, so nothing was written".to_string(),
+        ));
         if let (Some(file), Some(key)) = (&write_target, &project_key) {
             // A derived grant projects a human's trust; an underived one is the
             // runner's own and is stamped so it can never be derived FROM.
@@ -1857,9 +1957,14 @@ fn finish(
                     "trust gate: grant made no change"
                 ),
             }
+            grant_landing = Some(match &outcome {
+                TrustOutcome::Trusted | TrustOutcome::AlreadyTrusted => Ok(()),
+                other => Err(format!("{other:?}")),
+            });
             write_outcome = Some(format!("{outcome:?}"));
         }
     }
+    let decision = promote_unlanded_grant(decision, surface, grant_landing.as_ref());
 
     let mut primary_checkout_write_outcome = None;
     if mints_primary_checkout_trust(&decision, &conjuncts, posture, parent.is_some()) {
@@ -1933,6 +2038,21 @@ fn finish(
             "trust gate: WITHHELD the trust write — the spawn proceeds and may face the \
              workspace-trust dialog or silently lose this workspace's hooks and MCP servers"
         ),
+        TrustGateDecision::SpawnBlocked { rule, failed }
+            if *rule == RULE_GRANT_DID_NOT_LAND_ON_INTERACTIVE_PTY =>
+        {
+            warn!(
+                cwd = %cwd,
+                project_key = project_key.as_deref().unwrap_or("<underivable>"),
+                rule,
+                dial = ?dial,
+                surface = ?surface,
+                failed = %failed.join("; "),
+                write_outcome = write_outcome.as_deref().unwrap_or("<no write>"),
+                "trust gate: SPAWN BLOCKED — the trust grant did not land, and an interactive \
+                 child in an untrusted directory waits on the trust dialog with nobody to answer it"
+            )
+        }
         TrustGateDecision::SpawnBlocked { rule, failed } => warn!(
             cwd = %cwd,
             project_key = project_key.as_deref().unwrap_or("<underivable>"),
@@ -1963,8 +2083,65 @@ fn finish(
     }
 }
 
+/// Real-git fixtures shared by the trust tests here and in
+/// [`super::spawn_preconditions`], so the worktree layout both modules assert
+/// on is built one way.
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use std::path::{Path, PathBuf};
+
+    /// Run `git` in `dir`, scrubbed of the repo-selecting variables a git hook
+    /// exports — without that, a `cargo test` run from a hook would init and
+    /// add worktrees in the OUTER repository — and of the machine's global and
+    /// system config, so a `commit.gpgsign` or `core.hooksPath` there cannot
+    /// fail the fixture or run hooks inside it. The global path is a file that
+    /// does not exist, which git reads as empty on every platform.
+    pub(crate) fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_CONFIG_GLOBAL", dir.join("no-global-gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A real primary + `git worktree add` fixture: `(tempdir, primary, worktree)`.
+    pub(crate) fn linked_worktree_fixture(extra: &[&str]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("repo");
+        std::fs::create_dir(&primary).unwrap();
+        git(&primary, &["init", "-q"]);
+        git(
+            &primary,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        let wt = tmp.path().join("wt");
+        let mut args: Vec<&str> = extra.to_vec();
+        args.extend(["worktree", "add", "-q", wt.to_str().unwrap()]);
+        git(&primary, &args);
+        (tmp, primary, wt)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_fixtures::linked_worktree_fixture;
     use super::*;
 
     // ------------------------------------------------- allocation index lookup
@@ -2573,42 +2750,6 @@ THE AUTONOMY DIAL. One of:
         ));
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-    }
-
-    /// A real primary + `git worktree add` fixture: `(tempdir, primary, worktree)`.
-    fn linked_worktree_fixture(extra: &[&str]) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let primary = tmp.path().join("repo");
-        std::fs::create_dir(&primary).unwrap();
-        git(&primary, &["init", "-q"]);
-        git(
-            &primary,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "i",
-            ],
-        );
-        let wt = tmp.path().join("wt");
-        let mut args: Vec<&str> = extra.to_vec();
-        args.extend(["worktree", "add", "-q", wt.to_str().unwrap()]);
-        git(&primary, &args);
-        (tmp, primary, wt)
-    }
-
     #[test]
     fn verified_primary_checkout_accepts_a_real_linked_worktree() {
         let (_tmp, primary, wt) = linked_worktree_fixture(&[]);
@@ -2746,6 +2887,25 @@ THE AUTONOMY DIAL. One of:
         assert!(workspace_trust::is_runner_minted(&cfg, &wk));
     }
 
+    /// The spawn instrument's explicit-trust reading keys the very entry this
+    /// gate mints: untrusted before `finish`, trusted after, same key. If the
+    /// two ever derived the primary differently, the reading would stay
+    /// `untrusted` here.
+    #[test]
+    fn the_explicit_trust_reading_keys_the_entry_finish_mints() {
+        use crate::claude_session::spawn_preconditions::explicit_trust_for;
+        let (_tmp, _primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
+        let before = explicit_trust_for(&wt, Some(cfg.as_path())).unwrap();
+        assert!(matches!(before.verdict, TrustVerdict::Untrusted { .. }));
+
+        let r = run_finish(&wt, &acct, AutonomyTier::Proceed);
+        assert_eq!(r.primary_checkout_write_outcome.as_deref(), Some("Trusted"));
+
+        let after = explicit_trust_for(&wt, Some(cfg.as_path())).unwrap();
+        assert_eq!(after.primary_key, before.primary_key);
+        assert_eq!(after.verdict, TrustVerdict::Trusted);
+    }
+
     /// The laundering sequence: a stamped primary does not satisfy conjunct 2
     /// under a stricter dial, so nothing is written.
     #[test]
@@ -2762,6 +2922,41 @@ THE AUTONOMY DIAL. One of:
             r.decision
         );
         assert_eq!(std::fs::read(&cfg).unwrap(), before);
+    }
+
+    /// `finish` itself marks a PTY block that rests on an UNREAD dial, and
+    /// leaves one on a dial that was read unmarked, so a caller holding only
+    /// the refusal text can tell a failed read from a standing verdict.
+    #[test]
+    fn finish_marks_a_pty_block_on_an_unread_dial_and_only_that() {
+        let (_tmp, _primary, wt, _cfg, acct) = finish_fixture(serde_json::json!({}));
+        let cwd = wt.to_string_lossy().into_owned();
+        let run = |dial: DialResolution| {
+            let trust =
+                crate::claude_session::spawn_preconditions::trust_precondition(&cwd, Some(&acct));
+            finish(
+                &cwd,
+                &trust.verdict,
+                Some(&acct),
+                Some(&acct),
+                CoordRowLookup::Matched {
+                    session_id: "test".to_string(),
+                },
+                dial,
+                SpawnSurface::InteractivePty,
+            )
+            .decision
+            .refusal()
+            .expect("an underived mint on a PTY under a withholding dial is a block")
+        };
+        let unread = run(DialResolution::Unresolved {
+            error: "coord unreachable".to_string(),
+        });
+        assert!(refusal_rests_on_unread_dial(&unread), "{unread}");
+        let read = run(DialResolution::Fresh {
+            tier: AutonomyTier::DraftRequired,
+        });
+        assert!(!refusal_rests_on_unread_dial(&read), "{read}");
     }
 
     /// A human-trusted primary IS a derivation source: the worktree grant is
@@ -2948,6 +3143,42 @@ THE AUTONOMY DIAL. One of:
         assert!(!c.all_satisfied());
         assert_eq!(c.failing().len(), 1);
         assert!(!decide(&untrusted(), &c, EnforcementPosture::Block).allows_spawn());
+    }
+
+    #[test]
+    fn only_a_block_on_an_unread_dial_is_marked_unread() {
+        let block = || {
+            decide(
+                &untrusted(),
+                &conj(true, false, true),
+                EnforcementPosture::Block,
+            )
+        };
+        let unread = DialResolution::Unresolved {
+            error: "transport: reset; retry — later".to_string(),
+        };
+        let r = annotate_unread_dial(block(), &unread)
+            .refusal()
+            .expect("still a block");
+        assert!(refusal_rests_on_unread_dial(&r), "{r}");
+        assert!(r.contains("transport: reset; retry — later"), "{r}");
+        // A block on a dial that WAS read stays unmarked.
+        for dial in [
+            DialResolution::Absent,
+            DialResolution::Fresh {
+                tier: AutonomyTier::AskFirst,
+            },
+        ] {
+            let r = annotate_unread_dial(block(), &dial).refusal().unwrap();
+            assert!(!refusal_rests_on_unread_dial(&r), "{dial:?}: {r}");
+        }
+        // A non-block decision is never changed, and carries no refusal.
+        let grant = TrustGateDecision::Grant {
+            rule: "dial-permits-underived-mint",
+        };
+        assert_eq!(annotate_unread_dial(grant.clone(), &unread), grant);
+        // A string that is not a trust-gate refusal is never read as one.
+        assert!(!refusal_rests_on_unread_dial(DIAL_UNREAD_REFUSAL_MARKER));
     }
 
     #[test]
@@ -3211,5 +3442,73 @@ THE AUTONOMY DIAL. One of:
             "{refusal}"
         );
         assert!(pty_child.write_outcome.is_none(), "still nothing minted");
+    }
+
+    #[test]
+    fn an_interactive_grant_that_did_not_land_is_refused_spawn_blocked() {
+        // D6: a granted trust write that left the flag untrusted must not start
+        // a PTY child that can only hang on the dialog.
+        let grant = TrustGateDecision::Grant {
+            rule: "derived-from-parent-repo",
+        };
+        for why in ["Skipped(\"no-projects-map\")", "Failed(\"disk full\")"] {
+            let landing: Result<(), String> = Err(why.to_string());
+            let d =
+                promote_unlanded_grant(grant.clone(), SpawnSurface::InteractivePty, Some(&landing));
+            assert_eq!(
+                d.rule(),
+                RULE_GRANT_DID_NOT_LAND_ON_INTERACTIVE_PTY,
+                "{why}"
+            );
+            assert!(!d.allows_spawn(), "{why}");
+            let refusal = d.refusal().expect("a block always renders a refusal");
+            assert!(is_spawn_blocked_refusal(&refusal), "{refusal}");
+            assert!(refusal.contains("did not land"), "{refusal}");
+            assert!(
+                refusal.contains(why),
+                "the refusal names the write outcome: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_landed_or_absent_grant_and_a_print_child_are_left_alone() {
+        let grant = TrustGateDecision::Grant {
+            rule: "derived-from-parent-repo",
+        };
+        let landed: Result<(), String> = Ok(());
+        let failed: Result<(), String> = Err("Failed(\"x\")".to_string());
+        // The grant landed: spawn as before.
+        assert_eq!(
+            promote_unlanded_grant(grant.clone(), SpawnSurface::InteractivePty, Some(&landed)),
+            grant
+        );
+        // A `--print` child degrades instead of hanging, so it is not blocked.
+        assert_eq!(
+            promote_unlanded_grant(grant.clone(), SpawnSurface::NonInteractive, Some(&failed)),
+            grant
+        );
+        // Nothing to promote when no grant was attempted, whatever the decision.
+        for d in [
+            TrustGateDecision::AlreadyTrusted,
+            TrustGateDecision::Withhold {
+                rule: "w",
+                failed: vec![],
+            },
+            TrustGateDecision::SpawnBlocked {
+                rule: "b",
+                failed: vec![],
+            },
+        ] {
+            assert_eq!(
+                promote_unlanded_grant(d.clone(), SpawnSurface::InteractivePty, None),
+                d
+            );
+            assert_eq!(
+                promote_unlanded_grant(d.clone(), SpawnSurface::InteractivePty, Some(&failed)),
+                d,
+                "only a Grant is promoted"
+            );
+        }
     }
 }

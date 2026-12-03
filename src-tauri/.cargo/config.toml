@@ -21,6 +21,12 @@
 # inheritance (the User-env value was not inherited by all contexts).
 SCCACHE_SERVER_PORT = { value = "4230", force = false }
 
+# The bundled PostgreSQL pin (POSTGRESQL_VERSION) lives in the REPO-ROOT
+# .cargo/config.toml, not here. Cargo reads config files from its CWD upward, so
+# a pin here applied only to runs started under src-tauri/, and a build started
+# at the repo root floated to upstream's newest release (2026-11-24: PG 19.0.0
+# against a PG 18 cluster). The root file is read from both CWDs.
+
 # Increase linker stack size to prevent STATUS_STACK_BUFFER_OVERRUN
 # when linking the large test binary on Windows. Default MSVC stack is
 # 1 MB; this binary needs more due to deep async-graphql type expansion

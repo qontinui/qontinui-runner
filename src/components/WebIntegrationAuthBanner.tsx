@@ -17,16 +17,18 @@
  *     access, and a dismissed banner is a silent runner again.
  *
  * The Authorize button invokes the `cognito_sign_in` Tauri command — the
- * canonical one-click connect path. It opens the system browser for Cognito
+ * canonical one-click connect path. Its target is decided by the one sign-in
+ * rule in `@/lib/savedBackendUrl` for an "operator" surface. It opens the system browser for Cognito
  * Hosted-UI sign-in (RFC 8252 PKCE), then pairs this device server-side
- * (minting a device JWT) and promotes the runner to Tier 2. On success it
- * emits `web-integration-changed`, which refreshes the status + device-JWT
+ * (minting a device JWT) and promotes the runner to Tier 2. On success its
+ * shared tail, `finalize_signed_in`, emits `web-integration-changed`, which refreshes the status + device-JWT
  * probe below and dismisses the banner. (The legacy `start_web_token_flow`
  * browser-token flow it used to call was removed — it was broken and
  * redundant with Cognito sign-in.)
  *
  * Status source: invokes `get_web_integration_status` and refreshes on the
- * `web-integration-changed` Tauri event (emitted by save + token-flow).
+ * `web-integration-changed` Tauri event (emitted by `save_web_integration_settings`
+ * and by `finalize_signed_in`, behind both sign-in commands).
  *
  * UI Bridge: registers the banner root and both buttons via `useUIElement`
  * so the integration showcase can find and interact with them via id.
@@ -39,7 +41,18 @@ import { useUIElement } from "@qontinui/ui-bridge";
 import { AlertCircle, X } from "lucide-react";
 
 import { useRunnerTier } from "@/hooks/useRunnerTier";
+import { signInControl, useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { useTenant } from "@/contexts/TenantContext";
+import {
+  signInBackendUrlFrom,
+  signInTargetExplanation,
+  type SavedBackendStatus,
+} from "@/lib/savedBackendUrl";
+import {
+  NO_BROWSER_HINT,
+  PendingSignInNotice,
+  isSignInCancelled,
+} from "@/components/PendingSignInNotice";
 
 import {
   applyCredentialDarkSignal,
@@ -68,8 +81,14 @@ import {
 /** Session-storage key used for dismissal persistence across re-renders. */
 const DISMISS_STORAGE_KEY = "qontinui:web-integration-auth-banner:dismissed-signature";
 
-/** Fallback backend URL when status hasn't loaded yet. */
-const DEFAULT_BACKEND_URL = "https://api.qontinui.io";
+/** Shown beside the "Retry" control while the saved backend settings are
+ *  unknown — the latest read failed, or it answered with a `settingsFault` —
+ *  clicking it re-reads them instead of signing in. */
+const SIGN_IN_TARGET_UNKNOWN =
+  "Could not read the saved backend settings. Retry reads them again before signing in.";
+
+/** The sign-in control's label while a Retry-triggered re-read is in flight. */
+const READING_LABEL = "Reading…";
 
 function readDismissedSignature(): string | null {
   try {
@@ -97,12 +116,23 @@ export function WebIntegrationAuthBanner() {
   // account" prompt for them.
   const { tier } = useRunnerTier();
 
-  const [status, setStatus] = useState<AuthBannerStatus | null>(null);
-  // Backend URL the Cognito-bound device JWT is minted against. Captured from
-  // the same `get_web_integration_status` fetch that feeds the banner; falls
-  // back to the production API host when the status hasn't loaded or carries no
-  // backendUrl (the Rust command then derives the web origin itself).
-  const [backendUrl, setBackendUrl] = useState<string>(DEFAULT_BACKEND_URL);
+  // The same `get_web_integration_status` read feeds the banner AND decides
+  // the Authorize button's sign-in target (savedBackendUrl.ts, "operator"
+  // surface). `status` is the last SUCCESSFUL read: a failed re-read keeps it,
+  // so the banner neither hides nor flashes. Authorize does not sign in while
+  // the target is unknown (the latest read failed, or it answered with a
+  // `settingsFault`): it becomes "Retry", which re-reads the status — the same
+  // rule AccountSettings applies, from the same hook. Guessing production
+  // instead would let `finalize_signed_in` write production over a saved
+  // custom backend. Before the FIRST read settles nothing has failed: the
+  // control is disabled under its normal label instead.
+  const {
+    lastStatus: status,
+    phase: signInTargetPhase,
+    decisionStatus,
+    reading: retryReading,
+    retry: retryStatusRead,
+  } = useSavedBackendStatus<AuthBannerStatus & SavedBackendStatus>();
   const [dismissedSignature, setDismissedSignature] = useState<string | null>(() =>
     readDismissedSignature(),
   );
@@ -198,45 +228,11 @@ export function WebIntegrationAuthBanner() {
     type: "button",
   });
 
-  // Subscribe-style effect: kick off the initial fetch AND register a
-  // listener for the runner's `web-integration-changed` event. setState is
-  // only called inside the async resolution / event callback, satisfying
-  // react-hooks/set-state-in-effect (which forbids synchronous setState in
-  // an effect body).
-  useEffect(() => {
-    let cancelled = false;
-
-    const fetchStatus = () => {
-      invoke<AuthBannerStatus & { backendUrl?: string }>("get_web_integration_status")
-        .then((next) => {
-          if (cancelled) return;
-          setStatus(next);
-          const url = next.backendUrl?.trim();
-          if (url) setBackendUrl(url);
-        })
-        .catch(() => {
-          // If the command isn't available (e.g. older runner build), keep
-          // the banner hidden rather than crashing — `status` stays null.
-        });
-    };
-
-    fetchStatus();
-    const unlisten = listen("web-integration-changed", fetchStatus);
-
-    return () => {
-      cancelled = true;
-      unlisten
-        .then((fn) => fn())
-        .catch(() => {
-          /* listener cleanup is best-effort */
-        });
-    };
-  }, []);
-
   // Phase 4 (unified-devices migration): fetch `device_jwt_present` on
   // mount. The refresher may flip this from false → true under us; the
   // simplest signal we own is a re-fetch on `web-integration-changed`
-  // (emitted by the pair-cli wrapper) so we piggyback the same listener
+  // (emitted by `finalize_signed_in` behind both sign-in commands, and by
+  // `save_web_integration_settings`) so we piggyback the same listener
   // shape used above. setState is only called inside the async resolution.
   useEffect(() => {
     let cancelled = false;
@@ -385,7 +381,32 @@ export function WebIntegrationAuthBanner() {
     }
   }, []);
 
+  // The sign-in target, in three states — sign-in never guesses one:
+  //  - LOADING: the first read has not settled and nothing has failed. The
+  //    control is disabled under its normal label, with no error line.
+  //  - UNKNOWN: the latest read failed, or it succeeded but answered with a
+  //    `settingsFault` (its `backendUrl` is then a placeholder, not the saved
+  //    choice). The control becomes "Retry", which re-reads the status.
+  //  - KNOWN: otherwise; `signInTargetReason` says why when it is production.
+  const signInTargetReason =
+    decisionStatus === null ? null : signInTargetExplanation(decisionStatus, "operator");
+
   const handleAuthorize = useCallback(async () => {
+    switch (signInControl(signInTargetPhase, retryReading, authorizing)) {
+      case "wait":
+      case "reading":
+        // Nothing to act on while the first read, a Retry's re-read, or a
+        // sign-in is pending.
+        return;
+      case "retry":
+        // "Retry": re-read the saved settings; a successful read restores the
+        // sign-in control, a failed one leaves it on Retry. No sign-in here.
+        setAuthorizeError(null);
+        retryStatusRead();
+        return;
+      case "sign-in":
+        break;
+    }
     setAuthorizing(true);
     setAuthorizeError(null);
     try {
@@ -394,16 +415,19 @@ export function WebIntegrationAuthBanner() {
       // device JWT) and promotes the runner to Tier 2, then emits
       // `web-integration-changed`, which refreshes the status + device-JWT
       // probe above and hides the banner.
-      await invoke<void>("cognito_sign_in", { backendUrl });
+      await invoke<void>("cognito_sign_in", {
+        backendUrl: signInBackendUrlFrom(decisionStatus, "operator"),
+      });
       // A retry's "did not recover" is answered by this sign-in.
       setRetryRefresh(null);
       window.dispatchEvent(new CustomEvent("runner-tier-changed"));
     } catch (err) {
-      setAuthorizeError(String(err));
+      // The user's own Cancel (from the pending-sign-in notice) is not a failure.
+      if (!isSignInCancelled(err)) setAuthorizeError(String(err));
     } finally {
       setAuthorizing(false);
     }
-  }, [backendUrl]);
+  }, [decisionStatus, signInTargetPhase, retryReading, authorizing, retryStatusRead]);
 
   // The operator picked `tenantId` in the switcher. Re-pin (machine.json,
   // future sessions only — running sessions keep their tenant), close the
@@ -496,8 +520,20 @@ export function WebIntegrationAuthBanner() {
   if (credentialDark?.dark) {
     const presentation = credentialDarkPresentation(credentialDark, undefined, showSwitcher);
     const busy = presentation.ctaAction === "cognito_sign_in" ? authorizing : reKicking;
+    // A sign-in CTA is disabled under its normal label while the first read
+    // is pending, reads "Reading…" while a Retry's re-read is in flight, and
+    // becomes "Retry" (re-read the saved settings) while they are unknown,
+    // saying why. Busy wins: an in-flight sign-in shows "Working…", never
+    // Retry beside it.
+    const signInCta = presentation.ctaAction === "cognito_sign_in";
+    const ctaControl = signInCta ? signInControl(signInTargetPhase, retryReading, busy) : null;
+    const ctaReading = ctaControl === "reading";
+    const ctaPaused = ctaControl === "retry";
+    const ctaDisabled = busy || ctaReading || ctaControl === "wait";
+    const ctaReason = signInCta ? signInTargetReason : null;
     const ctaError =
-      (presentation.ctaAction === "cognito_sign_in" ? authorizeError : reKickError) ??
+      (ctaPaused ? SIGN_IN_TARGET_UNKNOWN : null) ??
+      (signInCta ? authorizeError : reKickError) ??
       retryRefreshError ??
       (presentation.showSwitchTenant ? switchTenantError : null);
     return (
@@ -533,12 +569,22 @@ export function WebIntegrationAuthBanner() {
           <div style={{ fontWeight: 600 }}>{presentation.title}</div>
           <div style={{ fontSize: "0.8125rem", opacity: 0.85 }}>
             {presentation.body}
+            {ctaReason ? (
+              <>
+                <br />
+                <span id="web-integration-banner-sign-in-target-reason">{ctaReason}</span>
+              </>
+            ) : null}
             {ctaError ? (
               <>
                 <br />
                 <span style={{ color: "hsl(var(--destructive, 0 84% 60%))" }}>{ctaError}</span>
               </>
             ) : null}
+            <PendingSignInNotice
+              active={presentation.ctaAction === "cognito_sign_in" && authorizing}
+              noBrowserHint={NO_BROWSER_HINT.settings}
+            />
           </div>
           {presentation.showSwitchTenant && tenantSwitcherOpen ? (
             <div
@@ -585,7 +631,7 @@ export function WebIntegrationAuthBanner() {
             onClick={() => {
               void handleCredentialCta(presentation.ctaAction!);
             }}
-            disabled={busy}
+            disabled={ctaDisabled}
             style={{
               background: "var(--accent, #6366f1)",
               color: "#fff",
@@ -594,12 +640,18 @@ export function WebIntegrationAuthBanner() {
               padding: "4px 10px",
               fontSize: "0.8125rem",
               fontWeight: 600,
-              cursor: busy ? "wait" : "pointer",
-              opacity: busy ? 0.7 : 1,
+              cursor: ctaDisabled ? "wait" : "pointer",
+              opacity: ctaDisabled ? 0.7 : 1,
               whiteSpace: "nowrap",
             }}
           >
-            {busy ? "Working…" : presentation.ctaLabel}
+            {busy
+              ? "Working…"
+              : ctaReading
+                ? READING_LABEL
+                : ctaPaused
+                  ? "Retry"
+                  : presentation.ctaLabel}
           </button>
         ) : null}
         {presentation.showSwitchTenant ? (
@@ -716,6 +768,15 @@ export function WebIntegrationAuthBanner() {
   );
   if (!visible) return null;
 
+  // Busy wins over the unknown-target Retry, as on the credential CTA. (This
+  // banner needs a status to be visible, so LOADING is normally unreachable
+  // here; it is handled anyway so the rule does not depend on that.)
+  const authorizeControl = signInControl(signInTargetPhase, retryReading, authorizing);
+  const authorizeReading = authorizeControl === "reading";
+  const authorizePaused = authorizeControl === "retry";
+  const authorizeDisabled = authorizeControl === "wait" || authorizeReading;
+  const authorizeLine = authorizePaused ? SIGN_IN_TARGET_UNKNOWN : authorizeError;
+
   return (
     <div
       ref={rootRef}
@@ -749,19 +810,26 @@ export function WebIntegrationAuthBanner() {
         <div style={{ fontWeight: 600 }}>Connect this runner to your account</div>
         <div style={{ fontSize: "0.8125rem", opacity: 0.85 }}>
           Authorize this runner with qontinui-web to make it visible to your account.
-          {authorizeError ? (
+          {signInTargetReason ? (
             <>
               <br />
-              <span style={{ color: "hsl(var(--destructive, 0 84% 60%))" }}>{authorizeError}</span>
+              <span id="web-integration-banner-sign-in-target-reason">{signInTargetReason}</span>
             </>
           ) : null}
+          {authorizeLine ? (
+            <>
+              <br />
+              <span style={{ color: "hsl(var(--destructive, 0 84% 60%))" }}>{authorizeLine}</span>
+            </>
+          ) : null}
+          <PendingSignInNotice active={authorizing} noBrowserHint={NO_BROWSER_HINT.settings} />
         </div>
       </div>
       <button
         ref={authorizeButtonRef}
         type="button"
         onClick={handleAuthorize}
-        disabled={authorizing}
+        disabled={authorizeDisabled}
         style={{
           background: "var(--accent, #6366f1)",
           color: "#fff",
@@ -770,12 +838,18 @@ export function WebIntegrationAuthBanner() {
           padding: "4px 10px",
           fontSize: "0.8125rem",
           fontWeight: 600,
-          cursor: authorizing ? "wait" : "pointer",
-          opacity: authorizing ? 0.7 : 1,
+          cursor: authorizeDisabled ? "wait" : "pointer",
+          opacity: authorizeDisabled ? 0.7 : 1,
           whiteSpace: "nowrap",
         }}
       >
-        {authorizing ? "Opening…" : "Authorize"}
+        {authorizing
+          ? "Opening…"
+          : authorizeReading
+            ? READING_LABEL
+            : authorizePaused
+              ? "Retry"
+              : "Authorize"}
       </button>
       <button
         ref={dismissButtonRef}

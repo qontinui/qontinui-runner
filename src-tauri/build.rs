@@ -15,6 +15,15 @@ fn main() {
     // own), i.e. a binary that compiles and then panics on startup.
     guard_tokio_console_cfg();
 
+    // Refuse a build whose environment does not carry the bundled PostgreSQL
+    // pin from the repo-root `.cargo/config.toml` -- see the function.
+    guard_bundled_postgres_pin();
+
+    // `cfg(coord_egress_sibling)`: a sibling qontinui-coord checkout declares
+    // `EGRESS_DOMAINS`, so the runner's egress drift test can run (and fail)
+    // instead of being reported as an UNKNOWN-ignored test.
+    probe_coord_egress_sibling();
+
     // Pin the main-thread stack reserve HERE, not only in
     // `src-tauri/.cargo/config.toml`. Cargo reads `.cargo/config.toml` from its
     // CWD upward, so any cargo run from the repo ROOT never sees that file's
@@ -39,15 +48,28 @@ fn main() {
     // bare `cargo check`/`cargo build` doesn't panic inside
     // `tauri::generate_context!` — `tauri.conf.json` pins
     // `frontendDist: "../dist"`, and a hand-created `git worktree` has no `dist/`
-    // until `pnpm run build` runs. The supervisor's spawn path always builds the
-    // frontend first, so this guard only ever fires for local-dev ergonomics.
+    // until `pnpm run build` runs. This is for local-dev ergonomics: the
+    // non-embedding builds (`cargo check`/`clippy`/`test`) need a file there.
     //
     // Touch-if-absent ONLY: we never overwrite a real built `dist/index.html`
     // (a successful `pnpm run build` always produces one before cargo runs, and
     // the `cargo:rerun-if-changed=../dist` below re-embeds it). The placeholder
     // is explicitly marked dev-only so nobody mistakes it for a real bundle if it
     // ever ships by accident.
-    ensure_dist_placeholder();
+    //
+    // ...and "if it ever ships by accident" happened: a `custom-protocol` build
+    // COMPILES `dist/` INTO THE BINARY, so on a fresh checkout whose frontend
+    // build failed (dev-start's `-Supervisor` path, 2026-10-05 on dell-2020) the
+    // stub became the runner's whole UI while every build step reported
+    // success. So the placeholder is for the NON-embedding builds only, and an
+    // embedding build refuses outright when the frontend is absent or is the
+    // stub — see `refuse_unbuilt_embedded_frontend`.
+    println!("cargo:rerun-if-env-changed={ALLOW_PLACEHOLDER_DIST_ENV}");
+    if std::env::var_os("CARGO_FEATURE_CUSTOM_PROTOCOL").is_some() {
+        refuse_unbuilt_embedded_frontend();
+    } else {
+        ensure_dist_placeholder();
+    }
 
     // Hide `bundle.externalBin` from `tauri_build::build()`: tauri-build would
     // otherwise demand the sidecars on every cargo-only build AND copy
@@ -160,57 +182,24 @@ fn main() {
     // refactor that narrows the dist watch doesn't silently freeze the id).
     println!("cargo:rerun-if-changed=../dist/build-id.txt");
 
-    // Re-run this script when HEAD moves.
-    //   - <git-dir>/HEAD fires on branch switch / detached-head jumps.
-    //   - <common-dir>/refs/heads/ (directory) fires on any new commit to any
-    //     local branch, since refs/heads/<branch> is the file git updates when
-    //     advancing a branch ref. Without this a fresh commit on the
-    //     currently-checked-out branch would keep the old QONTINUI_GIT_SHA
-    //     embedded, defeating the purpose of this stamp.
+    // Re-run this script when HEAD moves, so a commit in THIS checkout
+    // refreshes QONTINUI_GIT_SHA and the other provenance stamps. The watched
+    // files are the exact ones git resolves for this checkout (see
+    // `git_watch_paths`): HEAD, logs/HEAD, the checked-out branch's loose ref
+    // and, in a reftable repo, reftable/tables.list.
     //
-    // The paths MUST be resolved worktree-aware: in a linked `git worktree`,
-    // `../.git` is a FILE (`gitdir: <path>`), so the former hardcoded
-    // `../.git/HEAD` / `../.git/refs/heads` watches pointed at nonexistent
-    // paths — and cargo re-runs the build script (recompiling this whole
-    // crate) on EVERY invocation when a watched path does not exist. That made
-    // each check/clippy/test in an agent worktree a full rebuild.
-    let git_entry = std::path::Path::new("../.git");
-    let git_dir = if git_entry.is_dir() {
-        Some(git_entry.to_path_buf())
-    } else {
-        // Linked worktree: `.git` is a file `gitdir: <per-worktree git dir>`.
-        std::fs::read_to_string(git_entry).ok().and_then(|s| {
-            s.strip_prefix("gitdir:").map(|p| {
-                let p = std::path::PathBuf::from(p.trim());
-                if p.is_absolute() {
-                    p
-                } else {
-                    std::path::Path::new("..").join(p)
-                }
-            })
-        })
-    };
-    if let Some(git_dir) = git_dir {
-        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
-        // refs/heads lives in the COMMON git dir; a linked worktree's git dir
-        // has a `commondir` file pointing there (usually `../..`).
-        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
-            .map(|s| {
-                let p = std::path::PathBuf::from(s.trim());
-                if p.is_absolute() {
-                    p
-                } else {
-                    git_dir.join(p)
-                }
-            })
-            .unwrap_or_else(|_| git_dir.clone());
-        println!(
-            "cargo:rerun-if-changed={}",
-            common_dir.join("refs/heads").display()
-        );
+    // Never a directory: cargo scans a `rerun-if-changed` directory
+    // recursively, so the former `<common-dir>/refs/heads` watch reran this
+    // script — and recompiled the whole crate — on every peer commit to ANY
+    // branch in the shared repo. And never a missing path: cargo reruns on
+    // EVERY build when a watched path does not exist (the linked-worktree
+    // `../.git` is a FILE, which is why the paths are resolved by git rather
+    // than spelled `.git/...`). Not a git checkout (source tarball): the list
+    // is empty and no watch is emitted — a stable fingerprint beats a
+    // nonexistent-path watch that forces a rebuild every run.
+    for path in git_watch_paths(std::path::Path::new("..")) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
-    // No git dir at all (source tarball): emit no watch — a stable fingerprint
-    // beats a nonexistent-path watch that forces a rebuild every run.
 
     // Generate the Rust `VALID_TAB_IDS` gate FROM the TypeScript `MainTabId`
     // union — one source of truth, not two hand-maintained lists (iter-2 R2).
@@ -225,6 +214,10 @@ fn main() {
     // the embedded dist's frontend-source hash) and warn when the embedded dist
     // no longer matches the frontend sources it was built from. Never fatal.
     stamp_provenance();
+
+    // Stamp the build profile (profile dir + opt-level) for `/health`
+    // `buildProfile` — the measured knobs, never the profile's name alone.
+    stamp_build_profile();
 
     tauri_build::build()
 }
@@ -472,6 +465,136 @@ fn parse_ts_page_to_tab_keys(source: &str) -> Vec<String> {
     keys
 }
 
+/// The dev-only `../dist/index.html` stub `ensure_dist_placeholder` writes.
+/// Honest and self-documenting: it marks itself a dev-only build artifact, and
+/// [`DIST_PLACEHOLDER_MARKER`] — a line of it — is how an embedding build
+/// recognises it (`refuse_unbuilt_embedded_frontend`). A real
+/// `pnpm run build` overwrites it.
+const DIST_PLACEHOLDER: &str = "<!doctype html>\n<title>qontinui-runner dev placeholder</title>\n<!-- Auto-generated by src-tauri/build.rs on a worktree with no built dist/.\n     This is a DEV-ONLY stub so `cargo check` can run before `pnpm run build`.\n     A real build (`pnpm run build`) overwrites it with the actual bundle. -->\n<p>qontinui-runner frontend not built yet — run `pnpm run build`.</p>\n";
+
+/// The marker comment that identifies [`DIST_PLACEHOLDER`]. Matched as a
+/// substring rather than comparing whole files, so a stub written by an older
+/// build.rs (same marker, different wording elsewhere) is still recognised.
+const DIST_PLACEHOLDER_MARKER: &str =
+    "Auto-generated by src-tauri/build.rs on a worktree with no built dist/.";
+
+/// The escape hatch for an embedding build that knowingly has no frontend.
+/// Exactly `1` lets a `custom-protocol` build through with an absent or
+/// placeholder `dist/` (a placeholder is still written when absent, so
+/// `generate_context!` has a file to read), with a `cargo:warning`. Its one
+/// fleet user is the supervisor's slot pre-warm, a `cargo check --features
+/// custom-protocol` that produces no exe; because this script declares
+/// `rerun-if-env-changed` on it, a later real build without it re-runs the
+/// refusal rather than reusing the pre-warm's verdict.
+///
+/// KNOWN GAP: `tauri.conf.json` declares no `devUrl`, so tauri-codegen embeds
+/// `frontendDist` in a NON-custom-protocol build too, and a bare
+/// `cargo build`/`cargo run` on a fresh tree embeds the placeholder. It is not
+/// refused here because a build script cannot tell `cargo check`/`cargo test`
+/// (which need the placeholder) from `cargo build`. Every release and
+/// supervisor-served path — dev-start, `pnpm run build:exe`, the supervisor's
+/// slot build, `tauri build` — passes `custom-protocol`. `tauri dev` does not
+/// (and `tauri.conf.json` has no `beforeDevCommand`), so it is outside this
+/// refusal like any other bare cargo build.
+const ALLOW_PLACEHOLDER_DIST_ENV: &str = "QONTINUI_ALLOW_PLACEHOLDER_DIST";
+
+/// Why an embedding build may not proceed with `../dist/index.html` as found.
+/// `None` when the file is a real bundle. Pure, so the tests can drive every
+/// arm without a filesystem.
+fn unbuilt_embedded_frontend_reason(index_html: Option<&str>) -> Option<&'static str> {
+    match index_html {
+        None => Some("../dist/index.html is ABSENT — the frontend was never built"),
+        Some(body) if body.contains(DIST_PLACEHOLDER_MARKER) => Some(
+            "../dist/index.html is the DEV-ONLY PLACEHOLDER build.rs writes for `cargo check` — the frontend was never built",
+        ),
+        Some(body) if body.trim().is_empty() => {
+            Some("../dist/index.html is EMPTY — the frontend build did not finish")
+        }
+        Some(_) => None,
+    }
+}
+
+/// What an embedding build does with `../dist/index.html` as found.
+#[derive(Debug, PartialEq, Eq)]
+enum EmbedVerdict {
+    /// A real bundle: embed it.
+    Embed,
+    /// Refuse the build, for this reason.
+    Refuse(String),
+    /// [`ALLOW_PLACEHOLDER_DIST_ENV`] is `1`: embed anyway, warning with this
+    /// reason. `write_placeholder` when no file exists, so
+    /// `generate_context!` has one to read.
+    Allow {
+        reason: String,
+        write_placeholder: bool,
+    },
+}
+
+/// Decide an embedding build from the result of reading `../dist/index.html`
+/// and the value of [`ALLOW_PLACEHOLDER_DIST_ENV`]. Pure, so the tests drive
+/// every arm — the escape hatch included — without a filesystem or env var.
+fn embedded_frontend_verdict(read: &std::io::Result<String>, allow: Option<&str>) -> EmbedVerdict {
+    let (reason, absent) = match read {
+        Ok(body) => match unbuilt_embedded_frontend_reason(Some(body)) {
+            None => return EmbedVerdict::Embed,
+            Some(reason) => (reason.to_string(), false),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            unbuilt_embedded_frontend_reason(None)
+                .unwrap_or_default()
+                .to_string(),
+            true,
+        ),
+        // Present but unreadable (permissions, not UTF-8, a directory):
+        // nothing trustworthy to embed, but say what was actually found.
+        Err(e) => (format!("../dist/index.html could not be read ({e})"), false),
+    };
+    if allow == Some("1") {
+        EmbedVerdict::Allow {
+            reason,
+            write_placeholder: absent,
+        }
+    } else {
+        EmbedVerdict::Refuse(reason)
+    }
+}
+
+/// Refuse a `custom-protocol` (frontend-embedding) build whose `../dist/` is
+/// absent or is the dev placeholder. Such a build compiles a runnable exe whose
+/// whole UI is "frontend not built yet", with every step reporting success —
+/// the shape plan 2026-10-05-supervisor-first-start-embeds-placeholder-frontend
+/// closes. Exits the build script non-zero (cargo prints the message) unless
+/// [`ALLOW_PLACEHOLDER_DIST_ENV`] is exactly `1`.
+fn refuse_unbuilt_embedded_frontend() {
+    let read = std::fs::read_to_string("../dist/index.html");
+    let allow = std::env::var(ALLOW_PLACEHOLDER_DIST_ENV).ok();
+    let reason = match embedded_frontend_verdict(&read, allow.as_deref()) {
+        EmbedVerdict::Embed => return,
+        EmbedVerdict::Allow {
+            reason,
+            write_placeholder,
+        } => {
+            println!(
+                "cargo:warning=qontinui-runner: {reason}; embedding it anyway because {ALLOW_PLACEHOLDER_DIST_ENV}=1. This binary has NO real UI."
+            );
+            if write_placeholder {
+                ensure_dist_placeholder();
+            }
+            return;
+        }
+        EmbedVerdict::Refuse(reason) => reason,
+    };
+    eprintln!(
+        "\nerror: qontinui-runner: refusing a `custom-protocol` build: {reason}.\n\
+         A custom-protocol build compiles ../dist into the binary, so this would ship a runner\n\
+         whose UI is a placeholder page. Build the frontend first:\n\
+         \x20   pnpm install --frozen-lockfile && pnpm run build:exe\n\
+         (build:exe = `pnpm run build` + this cargo build). To embed no frontend on purpose,\n\
+         set {ALLOW_PLACEHOLDER_DIST_ENV}=1.\n"
+    );
+    std::process::exit(1);
+}
+
 /// Create a minimal `../dist/index.html` placeholder **only if it is absent**,
 /// so a fresh `git worktree` (which has no built `dist/`) can `cargo check`
 /// without a manual pre-step. Never overwrites an existing file — a real
@@ -490,18 +613,13 @@ fn ensure_dist_placeholder() {
         return;
     }
 
-    // Honest, self-documenting stub: explicitly marks itself a dev-only build
-    // artifact so it can't be mistaken for the real frontend if it somehow ends
-    // up shipped. A genuine production build overwrites this before embedding.
-    const PLACEHOLDER: &str = "<!doctype html>\n<title>qontinui-runner dev placeholder</title>\n<!-- Auto-generated by src-tauri/build.rs on a worktree with no built dist/.\n     This is a DEV-ONLY stub so `cargo check` can run before `pnpm run build`.\n     A real build (`pnpm run build`) overwrites it with the actual bundle. -->\n<p>qontinui-runner frontend not built yet — run `pnpm run build`.</p>\n";
-
     if let Err(e) = std::fs::create_dir_all("../dist") {
         println!(
             "cargo:warning=qontinui-runner: failed to create ../dist for the dev placeholder: {e}"
         );
         return;
     }
-    if let Err(e) = std::fs::write(dist_index, PLACEHOLDER) {
+    if let Err(e) = std::fs::write(dist_index, DIST_PLACEHOLDER) {
         println!(
             "cargo:warning=qontinui-runner: failed to write the ../dist/index.html dev placeholder: {e}"
         );
@@ -580,18 +698,17 @@ fn hide_external_bin_from_tauri_build() {
 /// dir: remove each ZERO-LENGTH `qontinui-pr` / `qontinui_profile` copy
 /// tauri-build left there. Only a zero-length file is removed — no build
 /// produces one except that copy chain — and never content. The profile dir is
-/// derived exactly as tauri-build derives it:
-/// `OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out`.
+/// the directory tauri-build's unchecked `.parent()` ×3 reaches on cargo's
+/// layout, `OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out`; on any other
+/// shape `profile_dir_from_out_dir` answers `None` and the repair does nothing
+/// rather than guess.
 fn remove_zero_length_sidecar_copies_from_profile_dir() {
     let Ok(target) = std::env::var("TARGET") else {
         return;
     };
-    let Some(profile_dir) = std::env::var_os("OUT_DIR").and_then(|out| {
-        std::path::PathBuf::from(out)
-            .ancestors()
-            .nth(3)
-            .map(std::path::Path::to_path_buf)
-    }) else {
+    let Some(profile_dir) = std::env::var_os("OUT_DIR")
+        .and_then(|out| profile_dir_from_out_dir(std::path::Path::new(&out)))
+    else {
         return;
     };
     let exe_ext = if target.contains("windows") {
@@ -605,6 +722,67 @@ fn remove_zero_length_sidecar_copies_from_profile_dir() {
              a build placeholder, never a binary (the real one comes from building its bin)"
         );
     }
+}
+
+/// The cargo PROFILE directory a build script's `OUT_DIR` sits under — the one
+/// derivation of it in this file, shared by the sidecar repair above and the
+/// build-profile stamp below. Cargo lays a build script's output out as
+/// `<target>/<profile-dir>/build/<pkg>-<hash>/out`, or, under
+/// `--target <triple>`, `<target>/<triple>/<profile-dir>/build/<pkg>-<hash>/out`;
+/// either way the profile dir is the fourth path component up. The `out` and
+/// `build` components are CHECKED rather than assumed, so a path of any other
+/// shape answers `None` (UNKNOWN) instead of naming some unrelated ancestor.
+/// Pure.
+fn profile_dir_from_out_dir(out_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut up = out_dir.ancestors();
+    let out = up.next()?;
+    if out.file_name()? != "out" {
+        return None;
+    }
+    up.next()?.file_name()?; // <pkg>-<hash>
+    let build = up.next()?;
+    if build.file_name()? != "build" {
+        return None;
+    }
+    let profile = up.next()?;
+    profile.file_name()?;
+    Some(profile.to_path_buf())
+}
+
+/// The profile-dir NAME to stamp as `QONTINUI_BUILD_PROFILE_DIR`: `debug` for
+/// cargo's `dev` profile, otherwise the profile's own name (`release`,
+/// `release-checked`, …). The literal `unknown` when `OUT_DIR` is absent or not
+/// cargo's layout — never a guessed `debug`. Pure.
+fn build_profile_dir_stamp(out_dir: Option<&std::ffi::OsStr>) -> String {
+    out_dir
+        .and_then(|out| profile_dir_from_out_dir(std::path::Path::new(out)))
+        .and_then(|dir| dir.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| PROVENANCE_UNKNOWN.to_string())
+}
+
+/// The opt-level to stamp as `QONTINUI_BUILD_OPT_LEVEL`, from the `OPT_LEVEL`
+/// cargo sets for a build script to the profile being built (`0`..`3`, `s`,
+/// `z`). The literal `unknown` when it is absent or blank. Pure.
+fn build_opt_level_stamp(opt_level: Option<&str>) -> String {
+    opt_level
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| PROVENANCE_UNKNOWN.to_string())
+}
+
+/// Stamp the build's MEASURED profile knobs for `/health` `buildProfile` and
+/// `provenance.build` (plan
+/// `2026-10-19-primary-runner-is-a-debug-build-and-nothing-shows-it`, Phase 2):
+/// the profile directory cargo is building into and the opt-level it passes
+/// rustc. A build script re-runs per profile (each has its own `OUT_DIR`), so
+/// the stamps cannot carry one profile's values into another's binary.
+fn stamp_build_profile() {
+    let profile_dir = build_profile_dir_stamp(std::env::var_os("OUT_DIR").as_deref());
+    let opt_level = build_opt_level_stamp(std::env::var("OPT_LEVEL").ok().as_deref());
+    println!("cargo:rustc-env=QONTINUI_BUILD_PROFILE_DIR={profile_dir}");
+    println!("cargo:rustc-env=QONTINUI_BUILD_OPT_LEVEL={opt_level}");
 }
 
 /// Remove each `<dir>/<sidecar><exe_ext>` that is a ZERO-LENGTH regular file;
@@ -716,6 +894,104 @@ fn guard_tokio_console_cfg() {
          RUSTFLAGS invalidates the build cache — expect a full rebuild of \
          the dependency graph. See src-tauri/docs/tokio-console.md.\n"
     );
+}
+
+/// The repo-root `.cargo/config.toml`, which holds the bundled PostgreSQL pin.
+const ROOT_CARGO_CONFIG: &str = include_str!("../.cargo/config.toml");
+
+/// Refuse to build when `POSTGRESQL_VERSION` -- which `postgresql_embedded`'s
+/// `bundled` build script reads to choose the release it embeds -- is not the
+/// pin in the repo-root `.cargo/config.toml`.
+///
+/// Cargo applies that file's `[env]` only to runs started inside the repo. A
+/// run started elsewhere (`cargo build --manifest-path <repo>/src-tauri/Cargo.toml`)
+/// reads no file there, so the variable is unset and the crate embeds upstream's
+/// NEWEST release. On 2026-11-24 a primary runner built from outside
+/// `src-tauri/` (where the pin then lived) embedded PG 19.0.0, could not start its
+/// PG 18 cluster, and booted without a database for over a day. Both build
+/// scripts see the same cargo-provided environment, so this proves which release
+/// the crate was ASKED for. It does not prove what it embeds: the crate's build
+/// script keeps an archive already in its OUT_DIR, so a warm target dir can
+/// still embed an older choice. `embedded_pg::bootstrap` compares the embedded
+/// release with this pin at runtime, and `scripts/ci/purge-stale-bundled-postgres.mjs`
+/// drops such OUT_DIRs.
+fn guard_bundled_postgres_pin() {
+    println!("cargo:rerun-if-env-changed=POSTGRESQL_VERSION");
+    println!("cargo:rerun-if-changed=../.cargo/config.toml");
+    let env = std::env::var("POSTGRESQL_VERSION").ok();
+    match bundled_postgres_pin_verdict(pinned_postgres_version(ROOT_CARGO_CONFIG), env.as_deref()) {
+        Ok(None) => {}
+        Ok(Some(warning)) => println!("cargo:warning={warning}"),
+        Err(reason) => panic!(
+            "\n\nqontinui-runner: {reason}\n\n\
+             Start cargo inside the qontinui-runner checkout (its .cargo/config.toml \
+             sets the pin), or export the pin yourself, e.g.\n\
+             \x20   POSTGRESQL_VERSION='=18.6.0' cargo build --manifest-path ...\n\n\
+             A runner that embeds another PostgreSQL major cannot open an existing \
+             cluster's data dir.\n"
+        ),
+    }
+}
+
+/// The `"=X.Y.Z"` value of the `POSTGRESQL_VERSION = "..."` line in a cargo
+/// config, or `None` when there is no such line.
+fn pinned_postgres_version(config_toml: &str) -> Option<&str> {
+    config_toml.lines().find_map(|line| {
+        let value = line
+            .trim()
+            .strip_prefix("POSTGRESQL_VERSION")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim();
+        value.strip_prefix('"')?.split('"').next()
+    })
+}
+
+/// The major of an exact `=X.Y.Z` requirement.
+fn exact_requirement_major(req: &str) -> Option<u64> {
+    let rest = req.trim().strip_prefix('=')?.trim();
+    let mut parts = rest.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let exact = parts.count() == 2 && rest.split('.').all(|p| p.parse::<u64>().is_ok());
+    exact.then_some(major)
+}
+
+/// Pure verdict for [`guard_bundled_postgres_pin`]: `Err` refuses the build,
+/// `Ok(Some)` builds with a warning, `Ok(None)` is the pinned build.
+fn bundled_postgres_pin_verdict(
+    pinned: Option<&str>,
+    env: Option<&str>,
+) -> Result<Option<String>, String> {
+    let pinned = pinned.ok_or_else(|| {
+        "the repo-root .cargo/config.toml has no POSTGRESQL_VERSION = \"=X.Y.Z\" pin".to_string()
+    })?;
+    let pinned_major = exact_requirement_major(pinned).ok_or_else(|| {
+        format!("the repo-root .cargo/config.toml pins POSTGRESQL_VERSION = {pinned:?}, not an exact =X.Y.Z")
+    })?;
+    let env = match env.map(str::trim) {
+        None | Some("") => {
+            return Err(format!(
+                "POSTGRESQL_VERSION is not set, so postgresql_embedded would embed upstream's \
+                 newest PostgreSQL instead of the pinned {pinned}. Cargo did not read the \
+                 repo-root .cargo/config.toml (it was started outside the repo)"
+            ))
+        }
+        Some(v) => v,
+    };
+    if env == pinned {
+        return Ok(None);
+    }
+    match exact_requirement_major(env) {
+        Some(m) if m == pinned_major => Ok(Some(format!(
+            "POSTGRESQL_VERSION={env} overrides the pinned {pinned} (same major)"
+        ))),
+        Some(_) => Err(format!(
+            "POSTGRESQL_VERSION={env} is a different major than the pinned {pinned}"
+        )),
+        None => Err(format!(
+            "POSTGRESQL_VERSION={env:?} is not an exact =X.Y.Z requirement (pinned: {pinned})"
+        )),
+    }
 }
 
 /// Does the build actually carry `--cfg tokio_unstable`?
@@ -849,8 +1125,12 @@ const RUST_SRC_PATHSPECS: &[&str] = &[
 
 const PROVENANCE_UNKNOWN: &str = "unknown";
 
+/// One fold input: a repo-relative path and its git blob oid, `None` when the
+/// input is absent.
+type PathOid = (String, Option<String>);
+
 /// The fold text for `(path, oid)` entries; `None` is an absent input.
-fn fold_lines(entries: &[(String, Option<String>)]) -> String {
+fn fold_lines(entries: &[PathOid]) -> String {
     let mut rows: Vec<(String, &Option<String>)> = entries
         .iter()
         .map(|(p, o)| (p.replace('\\', "/"), o))
@@ -880,6 +1160,7 @@ fn git_output(
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -927,6 +1208,299 @@ fn finish_git(args: &[&str], out: std::process::Output) -> Result<Vec<u8>, Strin
     }
 }
 
+/// The files whose change can move `HEAD` for the checkout containing `dir`,
+/// resolved by git itself (`rev-parse --git-path`) so a primary checkout and a
+/// linked worktree both work: `HEAD` and `logs/HEAD`
+/// (per-worktree; the reflog moves on every commit, reset or checkout in THIS
+/// worktree, even when the branch ref is packed and has no loose file), the
+/// checked-out branch's loose ref (from `symbolic-ref -q HEAD`; it resolves into
+/// the COMMON dir, so a linked worktree watches the shared ref file for its own
+/// branch only), and `reftable/tables.list` in a reftable repository.
+///
+/// Never a directory and never `packed-refs`: cargo watches a directory
+/// recursively, so `refs/heads` reran the build script on every peer commit to
+/// any branch; `packed-refs` is shared by every worktree and rewritten by ref
+/// deletions, `fetch --prune` and `gc`, none of which move this checkout's
+/// `HEAD`. Only paths that EXIST are returned — cargo treats a missing
+/// `rerun-if-changed` path as "always rerun". Git failing or `dir` not being in
+/// a repository (a source tarball) yields an empty list.
+///
+/// Accepted costs and gaps:
+/// - (a) A `git gc` costs one rerun per worktree: it rewrites `logs/HEAD` and
+///   packs the loose branch ref, whose vanished path forces one rerun that
+///   re-resolves this list. Once per gc, not once per build.
+/// - (b) With `core.logAllRefUpdates=false` AND the branch packed, a commit
+///   touches none of these files, so the stamp stays stale until the next
+///   rerun for another reason. Known, accepted stale gap (the reflog is off by
+///   default only in bare repositories, which never build).
+/// - (c) In a reftable PRIMARY checkout `tables.list` is the shared table list,
+///   so there the script reruns on any ref activity in the repo — extra reruns,
+///   never a stale stamp. A linked worktree's list is per-worktree.
+/// - (d) On an UNBORN branch only `HEAD` exists, and the first commit creates
+///   `logs/HEAD` and the branch ref without rewriting `HEAD`, so the stamp
+///   reads the pre-commit value until the next rerun for another reason. The
+///   runner repo is never unborn; accepted.
+fn git_watch_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let stdout = |args: &[&str]| -> Option<String> {
+        let out = git_output(dir, args, None).ok()?;
+        let s = String::from_utf8(out).ok()?.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let mut names: Vec<String> = ["HEAD", "logs/HEAD", "reftable/tables.list"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // Detached HEAD has no symbolic ref; HEAD and logs/HEAD cover it.
+    if let Some(branch) = stdout(&["symbolic-ref", "-q", "HEAD"]) {
+        names.push(branch);
+    }
+    let mut paths = Vec::new();
+    for name in names {
+        // No `--path-format=absolute`: a git older than 2.31 echoes the unknown
+        // option to stdout and exits 0, which would silently drop every watch.
+        // `--git-path` answers relative to the directory git ran in (`dir`), or
+        // absolute (a linked worktree); `join` handles both.
+        let Some(p) = stdout(&["rev-parse", "--git-path", &name]) else {
+            continue;
+        };
+        let p = dir.join(p);
+        if p.is_file() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+/// `git_watch_paths` against hermetic fixture repositories. Placed here rather
+/// than at the end of the file to keep it hunk-disjoint from edits there.
+#[cfg(test)]
+mod git_watch_tests {
+    use super::git_watch_paths;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Run a fixture git command isolated from the developer's config and
+    /// environment: no global/system config, no injected `GIT_CONFIG_*`, no
+    /// env that relocates the repository or changes its ref format.
+    fn git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DEFAULT_REF_FORMAT")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // `GIT_CONFIG_GLOBAL` is git >= 2.32; an older git reads
+            // `$HOME/.gitconfig`, so point HOME somewhere empty as well.
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .status()
+            .expect("git runs");
+        assert!(st.success(), "git {args:?} failed in {}", dir.display());
+    }
+
+    /// `<tmp>/main`: one commit on branch `main`, with a nested `src-tauri`
+    /// dir mirroring where the build script runs.
+    fn repo(tmp: &Path) -> PathBuf {
+        let main = tmp.join("main");
+        std::fs::create_dir_all(main.join("src-tauri")).unwrap();
+        git(&main, &["init", "-q", "--template=", "-b", "main"]);
+        git(&main, &["config", "user.name", "t"]);
+        git(&main, &["config", "user.email", "t@example.invalid"]);
+        git(&main, &["config", "core.logAllRefUpdates", "true"]);
+        git(&main, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(main.join("src-tauri/f"), "x").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+        main
+    }
+
+    /// Every returned path is an existing regular file; returned canonical
+    /// and `/`-separated for suffix matching (the production paths may carry a
+    /// `..` segment from the `src-tauri/..` spelling, which cargo accepts).
+    fn names(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| {
+                assert!(p.is_file(), "{} is not an existing file", p.display());
+                std::fs::canonicalize(p)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    /// The branch-checkout layout is not the files ref backend (a git whose
+    /// default became reftable): the loose-ref assertions do not apply.
+    fn files_backend(main: &Path) -> bool {
+        main.join(".git/refs/heads/main").is_file()
+    }
+
+    fn no_dirs_no_packed_refs(n: &[String]) {
+        assert!(
+            !n.iter()
+                .any(|p| p.ends_with("/refs") || p.ends_with("/refs/heads")),
+            "a directory watch fires on every peer ref: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|p| p.ends_with("packed-refs")),
+            "packed-refs is shared and moves on peer ref deletions: {n:?}"
+        );
+    }
+
+    #[test]
+    fn branch_checkout_watches_head_reflog_and_loose_branch_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        if !files_backend(&main) {
+            return;
+        }
+        let n = names(&git_watch_paths(&main.join("src-tauri").join("..")));
+        assert!(n.iter().any(|p| p.ends_with("main/.git/HEAD")), "{n:?}");
+        assert!(
+            n.iter().any(|p| p.ends_with("main/.git/logs/HEAD")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter().any(|p| p.ends_with("main/.git/refs/heads/main")),
+            "{n:?}"
+        );
+        assert_eq!(n.len(), 3, "{n:?}");
+        no_dirs_no_packed_refs(&n);
+    }
+
+    #[test]
+    fn linked_worktree_head_is_per_worktree_and_branch_ref_is_in_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        if !files_backend(&main) {
+            return;
+        }
+        let wt = tmp.path().join("wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            wt.join(".git").is_file(),
+            "a linked worktree's .git is a file"
+        );
+        let n = names(&git_watch_paths(&wt.join("src-tauri").join("..")));
+        assert!(
+            n.iter().any(|p| p.ends_with("main/.git/worktrees/wt/HEAD")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|p| p.ends_with("main/.git/worktrees/wt/logs/HEAD")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|p| p.ends_with("main/.git/refs/heads/feature")),
+            "the branch ref resolves into the common dir: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|p| p.ends_with("refs/heads/main")),
+            "a peer branch's ref is not watched: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|p| p.ends_with("main/.git/HEAD")),
+            "the primary checkout's HEAD is not this worktree's: {n:?}"
+        );
+        no_dirs_no_packed_refs(&n);
+    }
+
+    #[test]
+    fn detached_head_watches_only_head_and_reflog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        git(&main, &["checkout", "-q", "--detach"]);
+        let n = names(&git_watch_paths(&main));
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/HEAD")), "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/logs/HEAD")), "{n:?}");
+        no_dirs_no_packed_refs(&n);
+    }
+
+    #[test]
+    fn packed_branch_ref_is_not_emitted_but_the_reflog_still_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        if !files_backend(&main) {
+            return;
+        }
+        git(&main, &["pack-refs", "--all"]);
+        assert!(!main.join(".git/refs/heads/main").exists());
+        assert!(main.join(".git/packed-refs").is_file());
+        let n = names(&git_watch_paths(&main));
+        assert!(!n.iter().any(|p| p.ends_with("refs/heads/main")), "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/HEAD")), "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/logs/HEAD")), "{n:?}");
+        assert_eq!(n.len(), 2, "{n:?}");
+        no_dirs_no_packed_refs(&n);
+    }
+
+    /// `main()` passes the RELATIVE `..`; the answer must name the same files
+    /// as an absolute spelling of the same directory.
+    #[test]
+    fn relative_dir_resolves_the_same_files_as_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        let cwd = std::env::current_dir().unwrap();
+        // Relative path from the test's cwd to the fixture: `..` up to the
+        // root, then down. Not expressible across drives (Windows) — skip.
+        let Ok(down) = main.strip_prefix(main.ancestors().last().unwrap()) else {
+            return;
+        };
+        if cwd.ancestors().last() != main.ancestors().last() {
+            return;
+        }
+        let mut rel = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel.push("..");
+        }
+        let rel = rel.join(down).join("src-tauri").join("..");
+        assert!(rel.is_relative());
+        let mut a = names(&git_watch_paths(&rel));
+        let mut b = names(&git_watch_paths(&main));
+        a.sort();
+        b.sort();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn non_repository_watches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A broken `.git` file stops git's upward discovery at the tempdir,
+        // which may sit inside a checkout on a developer box.
+        let dir = tmp.path().join("plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: /nonexistent/for-test\n").unwrap();
+        assert!(git_watch_paths(&dir).is_empty());
+    }
+}
+
 fn hash_text(root: &std::path::Path, text: &str) -> Result<String, String> {
     let out = git_output(root, &["hash-object", "--stdin"], Some(text.as_bytes()))?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
@@ -934,10 +1508,7 @@ fn hash_text(root: &std::path::Path, text: &str) -> Result<String, String> {
 
 /// One `git hash-object --stdin-paths` over the paths that exist; a missing
 /// path is `None` (the `absent` marker).
-fn hash_paths(
-    root: &std::path::Path,
-    paths: &[String],
-) -> Result<Vec<(String, Option<String>)>, String> {
+fn hash_paths(root: &std::path::Path, paths: &[String]) -> Result<Vec<PathOid>, String> {
     // A directory (e.g. an untracked symlink to one, which `ls-files` lists as a
     // file) cannot be hash-object'ed: it is `absent`, the same rule the Node
     // side applies. `is_dir` follows symlinks, like Node's `statSync`.
@@ -1085,7 +1656,7 @@ impl HalvesAgree {
 }
 
 /// `(recorded frontendSrcHash, recorded inputs)` out of `provenance.json`.
-fn parse_provenance(json: &str) -> Result<(String, Vec<(String, Option<String>)>), String> {
+fn parse_provenance(json: &str) -> Result<(String, Vec<PathOid>), String> {
     let v: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("dist/provenance.json unparseable: {e}"))?;
     let recorded = v
@@ -1111,11 +1682,7 @@ fn parse_provenance(json: &str) -> Result<(String, Vec<(String, Option<String>)>
     Ok((recorded, inputs))
 }
 
-fn check_halves(
-    root: &std::path::Path,
-    recorded: &str,
-    inputs: &[(String, Option<String>)],
-) -> HalvesAgree {
+fn check_halves(root: &std::path::Path, recorded: &str, inputs: &[PathOid]) -> HalvesAgree {
     if recorded == PROVENANCE_UNKNOWN {
         return HalvesAgree::Unknown("the frontend build could not measure its inputs".into());
     }
@@ -1358,17 +1925,61 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod bundled_postgres_pin_tests {
+    use super::*;
+
+    #[test]
+    fn the_root_config_carries_an_exact_pin() {
+        let pin = pinned_postgres_version(ROOT_CARGO_CONFIG).expect("pin line");
+        assert!(exact_requirement_major(pin).is_some(), "{pin}");
+    }
+
+    #[test]
+    fn an_unset_or_blank_pin_is_refused() {
+        for env in [None, Some(""), Some("  ")] {
+            let err = bundled_postgres_pin_verdict(Some("=18.6.0"), env).unwrap_err();
+            assert!(err.contains("not set"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_pinned_value_builds_silently() {
+        assert_eq!(
+            bundled_postgres_pin_verdict(Some("=18.6.0"), Some("=18.6.0")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_same_major_override_warns_and_a_major_change_or_float_refuses() {
+        assert!(matches!(
+            bundled_postgres_pin_verdict(Some("=18.6.0"), Some("=18.5.0")),
+            Ok(Some(_))
+        ));
+        assert!(bundled_postgres_pin_verdict(Some("=18.6.0"), Some("=19.0.0")).is_err());
+        assert!(bundled_postgres_pin_verdict(Some("=18.6.0"), Some("*")).is_err());
+        assert!(bundled_postgres_pin_verdict(Some("=18.6.0"), Some("18")).is_err());
+    }
+
+    #[test]
+    fn a_missing_or_inexact_pin_is_refused() {
+        assert!(bundled_postgres_pin_verdict(None, Some("=18.6.0")).is_err());
+        assert!(bundled_postgres_pin_verdict(Some("18.6"), Some("=18.6.0")).is_err());
+    }
+}
+
 /// The provenance fold is a byte contract shared with
 /// `scripts/frontend-provenance.mjs`; the fixture pins both sides.
 #[cfg(test)]
 mod provenance_tests {
-    use super::{fold_lines, parse_provenance, porcelain_paths};
+    use super::{fold_lines, parse_provenance, porcelain_paths, PathOid};
 
     #[test]
     fn fold_matches_the_shared_fixture() {
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../scripts/fixtures/provenance-fold.json")).unwrap();
-        let entries: Vec<(String, Option<String>)> = fx["entries"]
+        let entries: Vec<PathOid> = fx["entries"]
             .as_array()
             .unwrap()
             .iter()
@@ -1553,6 +2164,98 @@ mod sidecar_scope_tests {
     }
 }
 
+/// The build-profile stamps behind `/health` `buildProfile` (plan
+/// `2026-10-19-primary-runner-is-a-debug-build-and-nothing-shows-it`, Phase 2).
+/// Every expected value is a literal: the profile dir cargo would lay out, never
+/// a constant re-exported from the code under test.
+#[cfg(test)]
+mod build_profile_stamp_tests {
+    use super::{build_opt_level_stamp, build_profile_dir_stamp, profile_dir_from_out_dir};
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    fn stamp(out_dir: &str) -> String {
+        build_profile_dir_stamp(Some(OsStr::new(out_dir)))
+    }
+
+    /// cargo's `dev` profile builds into `debug/` — the dir, not the name.
+    #[test]
+    fn the_dev_profile_stamps_debug() {
+        assert_eq!(
+            stamp("D:/r/target-agent/debug/build/qontinui-runner-0a1b2c3d/out"),
+            "debug"
+        );
+    }
+
+    #[test]
+    fn release_and_release_checked_stamp_their_own_dir() {
+        assert_eq!(
+            stamp("/r/target/release/build/qontinui-runner-ff00/out"),
+            "release"
+        );
+        assert_eq!(
+            stamp("/r/target/release-checked/build/qontinui-runner-ff00/out"),
+            "release-checked"
+        );
+    }
+
+    /// A custom profile name passes through as cargo lays it out.
+    #[test]
+    fn a_custom_profile_stamps_its_name() {
+        assert_eq!(stamp("/r/target/perf-probe/build/pkg-1/out"), "perf-probe");
+    }
+
+    /// `--target <triple>` inserts a component ABOVE the profile dir; the
+    /// profile dir is still four components up from `out`.
+    #[test]
+    fn a_target_triple_layout_still_finds_the_profile_dir() {
+        let out = "D:/r/target/x86_64-pc-windows-msvc/release-checked/build/qontinui-runner-9/out";
+        assert_eq!(stamp(out), "release-checked");
+        assert_eq!(
+            profile_dir_from_out_dir(Path::new(out)),
+            Some(PathBuf::from(
+                "D:/r/target/x86_64-pc-windows-msvc/release-checked"
+            ))
+        );
+    }
+
+    /// The shape cargo actually hands a build script on Windows: backslashes,
+    /// optionally under a `\\?\` verbatim prefix.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_backslash_out_dir_stamps_its_profile_dir() {
+        assert_eq!(
+            stamp(r"D:\r\target-agent\debug\build\qontinui-runner-0a1b\out"),
+            "debug"
+        );
+        assert_eq!(
+            stamp(r"\\?\D:\r\target-agent\release-checked\build\qontinui-runner-0a1b\out"),
+            "release-checked"
+        );
+        assert_eq!(stamp(r"D:\r\target\debug\build\pkg-1\not-out"), "unknown");
+    }
+
+    /// Anything that is not cargo's layout is UNKNOWN — never a guessed
+    /// `debug`, and never some unrelated ancestor's name.
+    #[test]
+    fn a_malformed_out_dir_stamps_unknown() {
+        assert_eq!(stamp("/r/target/debug/build/pkg-1/not-out"), "unknown");
+        assert_eq!(stamp("/r/target/debug/elsewhere/pkg-1/out"), "unknown");
+        assert_eq!(stamp("pkg-1/out"), "unknown");
+        assert_eq!(stamp(""), "unknown");
+        assert_eq!(build_profile_dir_stamp(None), "unknown");
+    }
+
+    #[test]
+    fn the_opt_level_passes_through_or_is_unknown() {
+        assert_eq!(build_opt_level_stamp(Some("0")), "0");
+        assert_eq!(build_opt_level_stamp(Some("2")), "2");
+        assert_eq!(build_opt_level_stamp(Some("s")), "s");
+        assert_eq!(build_opt_level_stamp(Some("  ")), "unknown");
+        assert_eq!(build_opt_level_stamp(None), "unknown");
+    }
+}
+
 /// The `/STACK` reserve is stated in four places: `main` above (the backstop
 /// that holds whatever cargo's CWD), `.cargo/config.toml` (which wins when it
 /// is read), and the two `scripts/dev-tokio-console.{ps1,sh}` twins (which
@@ -1566,15 +2269,14 @@ mod stack_reserve_tests {
 
     /// Every `/STACK:<n>` value in `text`, in order.
     fn stack_values(text: &str) -> Vec<u64> {
-        text.match_indices("/STACK:")
-            .map(|(i, m)| {
-                let digits: String = text[i + m.len()..]
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
+        text.split("/STACK:")
+            .skip(1)
+            .enumerate()
+            .map(|(n, rest)| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
                 digits
                     .parse()
-                    .unwrap_or_else(|_| panic!("`/STACK:` with no number at byte {i}"))
+                    .unwrap_or_else(|_| panic!("`/STACK:` occurrence {n} has no number"))
             })
             .collect()
     }
@@ -1615,5 +2317,158 @@ mod stack_reserve_tests {
     fn stack_values_reads_every_occurrence() {
         assert_eq!(stack_values("a /STACK:1 b /STACK:22 /Brepro"), vec![1, 22]);
         assert!(stack_values("no reserve here").is_empty());
+    }
+}
+
+/// Set `cfg(coord_egress_sibling)` when a sibling `qontinui-coord` checkout —
+/// beside this repo in the workspace, or beside it in an agent worktree —
+/// declares `EGRESS_DOMAINS` in `crates/coord/src/fleet_policy.rs` (plan
+/// 2026-10-10-spec-front-end-phase-9-generic-boundary, Phase 7). Without it the
+/// runner's `egress::tests::vendored_domains_match_coord` is `#[ignore]`d with
+/// an UNKNOWN reason rather than passing vacuously.
+///
+/// Only files that exist are watched (`rerun-if-changed` on a missing path
+/// would rerun this script on every build), so a sibling that appears later is
+/// noticed on the next build-script rerun.
+fn probe_coord_egress_sibling() {
+    println!("cargo::rustc-check-cfg=cfg(coord_egress_sibling)");
+    let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
+        return;
+    };
+    let rel = std::path::Path::new("qontinui-coord/crates/coord/src/fleet_policy.rs");
+    for dir in std::path::Path::new(&manifest).ancestors().skip(2).take(3) {
+        let candidate = dir.join(rel);
+        let Ok(src) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        println!("cargo:rerun-if-changed={}", candidate.display());
+        if src.contains("const EGRESS_DOMAINS") {
+            println!("cargo:rustc-cfg=coord_egress_sibling");
+            return;
+        }
+    }
+}
+
+/// The embedding-build refusal (plan
+/// 2026-10-05-supervisor-first-start-embeds-placeholder-frontend). The fresh
+/// checkout — no `dist/` at all — and a tree where an earlier `cargo check`
+/// left the stub behind are the two cases that shipped a placeholder UI.
+#[cfg(test)]
+mod embedded_frontend_tests {
+    use super::{
+        embedded_frontend_verdict, unbuilt_embedded_frontend_reason, EmbedVerdict,
+        DIST_PLACEHOLDER, DIST_PLACEHOLDER_MARKER,
+    };
+
+    /// Fresh checkout: no `dist/index.html`. Must refuse.
+    #[test]
+    fn an_absent_frontend_is_refused() {
+        let reason = unbuilt_embedded_frontend_reason(None).expect("absent dist must refuse");
+        assert!(reason.contains("ABSENT"), "{reason}");
+    }
+
+    /// The exact bytes the placeholder writer emits must be recognised, or a
+    /// tree that ran `cargo check` first embeds the stub — the 2026-10-05 shape.
+    #[test]
+    fn the_stub_this_script_writes_is_refused() {
+        let reason = unbuilt_embedded_frontend_reason(Some(DIST_PLACEHOLDER))
+            .expect("the dev placeholder must refuse");
+        assert!(reason.contains("PLACEHOLDER"), "{reason}");
+    }
+
+    /// The stub as already written into existing trees (the 370-byte file
+    /// measured on dell-2020), spelled out literally so a change to the
+    /// constants or the marker cannot make this test agree with itself.
+    #[test]
+    fn the_stub_already_on_disk_is_refused() {
+        let older = "<!doctype html>\n<title>qontinui-runner dev placeholder</title>\n<!-- Auto-generated by src-tauri/build.rs on a worktree with no built dist/.\n     This is a DEV-ONLY stub so `cargo check` can run before `pnpm run build`.\n     A real build (`pnpm run build`) overwrites it with the actual bundle. -->\n<p>qontinui-runner frontend not built yet — run `pnpm run build`.</p>\n";
+        assert!(unbuilt_embedded_frontend_reason(Some(older)).is_some());
+        assert!(DIST_PLACEHOLDER.contains(DIST_PLACEHOLDER_MARKER));
+    }
+
+    #[test]
+    fn an_empty_index_is_refused() {
+        assert!(unbuilt_embedded_frontend_reason(Some("")).is_some());
+        assert!(unbuilt_embedded_frontend_reason(Some(" \n")).is_some());
+    }
+
+    /// A real Vite bundle passes untouched.
+    #[test]
+    fn a_built_frontend_is_embedded() {
+        let vite = "<!doctype html>\n<html lang=\"en\"><head><meta name=\"build-id\" content=\"b58a81dce-1\"><script type=\"module\" crossorigin src=\"/assets/index-AbC123.js\"></script></head><body><div id=\"root\"></div></body></html>\n";
+        assert_eq!(unbuilt_embedded_frontend_reason(Some(vite)), None);
+    }
+
+    fn not_found() -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+
+    /// The escape hatch: only exactly `1` opens it, and it writes the
+    /// placeholder only when there is no file at all.
+    #[test]
+    fn the_escape_hatch_is_exactly_one() {
+        assert_eq!(
+            embedded_frontend_verdict(&not_found(), Some("1")),
+            EmbedVerdict::Allow {
+                reason: unbuilt_embedded_frontend_reason(None).unwrap().to_string(),
+                write_placeholder: true,
+            }
+        );
+        let stub = Ok(DIST_PLACEHOLDER.to_string());
+        assert!(matches!(
+            embedded_frontend_verdict(&stub, Some("1")),
+            EmbedVerdict::Allow {
+                write_placeholder: false,
+                ..
+            }
+        ));
+        for other in [None, Some("0"), Some("true"), Some(" 1"), Some("")] {
+            assert!(
+                matches!(
+                    embedded_frontend_verdict(&stub, other),
+                    EmbedVerdict::Refuse(_)
+                ),
+                "{other:?} must not open the escape hatch"
+            );
+            assert!(matches!(
+                embedded_frontend_verdict(&not_found(), other),
+                EmbedVerdict::Refuse(_)
+            ));
+        }
+    }
+
+    /// Present but unreadable: refused, naming the read error rather than
+    /// calling the file absent, and never overwritten by the placeholder.
+    #[test]
+    fn an_unreadable_index_is_refused_with_its_error() {
+        let unreadable = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied for the test",
+        ));
+        match embedded_frontend_verdict(&unreadable, None) {
+            EmbedVerdict::Refuse(reason) => {
+                assert!(reason.contains("denied for the test"), "{reason}");
+                assert!(!reason.contains("ABSENT"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(matches!(
+            embedded_frontend_verdict(&unreadable, Some("1")),
+            EmbedVerdict::Allow {
+                write_placeholder: false,
+                ..
+            }
+        ));
+    }
+
+    /// A real bundle embeds whatever the escape hatch says.
+    #[test]
+    fn a_built_frontend_embeds_regardless_of_the_escape_hatch() {
+        let vite = Ok("<!doctype html><div id=\"root\"></div>".to_string());
+        assert_eq!(embedded_frontend_verdict(&vite, None), EmbedVerdict::Embed);
+        assert_eq!(
+            embedded_frontend_verdict(&vite, Some("1")),
+            EmbedVerdict::Embed
+        );
     }
 }

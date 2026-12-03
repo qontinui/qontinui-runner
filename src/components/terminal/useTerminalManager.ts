@@ -11,6 +11,7 @@ import {
 import { createLogger } from "@/lib/logger";
 import { spawnWithResourceGuard, type ResourceGuardSource } from "@/lib/resourceGuard";
 import { applyRemoteMark, type RemoteTabIdentity } from "./remoteTabs";
+import { holdPageMoveListener } from "./pageMoveListeners";
 import {
   EMPTY_HIDDEN_WORKER_STATE,
   beginRestore,
@@ -19,8 +20,44 @@ import {
   recordRestoreMisses,
   type HiddenWorkerState,
 } from "./hiddenWorkerReducer";
+import { getTerminalHotStore, type TerminalHotStore } from "./terminalHotStore";
+import {
+  EMPTY_PENDING_CLOSE_STATE,
+  PENDING_CLOSE_WINDOW_MS,
+  beginPendingClose,
+  excludePendingCloses,
+  expirePendingClose,
+  flushPendingCloses,
+  patchPendingTab,
+  pendingCloseMessage,
+  restorePendingTab,
+  routeClose,
+  undoPendingClose,
+  type CloseRoute,
+  type PendingCloseState,
+} from "./pendingCloseReducer";
+import { useShowToast } from "@/contexts/ToastContext";
 
 const logger = createLogger("TerminalManager");
+
+/**
+ * How a `closeTerminal` call behaves. The default is the single-target user
+ * close: the tab leaves its zone at once and its PTY is killed only after the
+ * Undo window (`pendingCloseReducer.ts`).
+ */
+export interface CloseTerminalOptions {
+  /**
+   * Kill the PTY now, with no Undo. For bulk and programmatic closes — prune,
+   * reattach, restart-in-zone, a failed AI launch's orphan, the project move —
+   * which replace or sweep tabs on the operator's behalf.
+   */
+  immediate?: boolean;
+  /**
+   * Put the tab back into the zone it held, called on Undo. Supplied by the
+   * session provider, which owns the zone layout this manager cannot see.
+   */
+  restoreZone?: () => void;
+}
 
 /**
  * The name the runner launched this terminal's session with (`--name`), if the
@@ -46,10 +83,7 @@ export function renameTabIn(tabs: TerminalTab[], id: string, title: string): Ter
  * name is immutable — and returns the SAME array when nothing changed so
  * callers do not churn renders.
  */
-export function applySpawnNames(
-  tabs: TerminalTab[],
-  names: Record<string, string>,
-): TerminalTab[] {
+export function applySpawnNames(tabs: TerminalTab[], names: Record<string, string>): TerminalTab[] {
   let changed = false;
   const next = tabs.map((t) => {
     if (t.spawnName) return t;
@@ -115,6 +149,23 @@ export interface TerminalTab {
    */
   restoreTerminalOnly?: boolean;
   /**
+   * True when the runner's focus coalescer suppressed this tab
+   * (`terminal-created` `surface: false`): one of a burst of unattended spawns.
+   * The tab lands without taking the selection or moving the flow grid
+   * (`newestSurfacedTabId`), unless it auto-fills the empty zone the operator
+   * has focused, where there is no session to take the selection from.
+   */
+  coalesced?: boolean;
+  /**
+   * True while this tab has no focus-coalescer verdict yet: the backend re-sync
+   * (`reconcileTabsWithBackend`) added it before its `terminal-created` event
+   * arrived, and only that event carries `surface`. Such a tab is held as
+   * `coalesced` meanwhile (an absent verdict is not a yes), and the event, when
+   * it lands, applies its verdict once and clears this flag
+   * (`reduceCreatedTerminal`).
+   */
+  awaitingSurfaceVerdict?: boolean;
+  /**
    * F1/F2 — the tenant this session was spawned under, as sent to
    * `terminal_create` (and therefore exactly what the Rust registry stamped
    * onto `Intent.tenant_id`). Immortal for the tab's life: switching the
@@ -128,6 +179,14 @@ export interface TerminalTab {
   claudeSessionId?: string;
   /** Claude config dir for the session (set on resume). */
   claudeConfigDir?: string;
+  /**
+   * The account's EXPLICIT config dir for the registry record only — the
+   * default home's path included — set beside {@link claudeConfigDir} (the
+   * TYPED form, `undefined` for the default home) by every resume path. Never
+   * typed. A Retry records the session under it, so a verified Retry of a
+   * default-home session still names its account.
+   */
+  claudeRecordConfigDir?: string;
   /**
    * Orchestration `task_run_id`, copied from the `TerminalSessionRecord` of a
    * Conductor worker (`dispatch_subtask` in
@@ -276,11 +335,26 @@ export function shouldIngestCreatedTerminal(
  */
 export function reduceCreatedTerminal(
   tabs: TerminalTab[],
-  info: TerminalInfo,
+  info: TerminalCreatedPayload,
   pendingBypass = false,
   pendingRemote?: RemoteTabIdentity,
 ): TerminalTab[] {
-  if (tabs.some((t) => t.id === info.id)) return tabs;
+  const idx = tabs.findIndex((t) => t.id === info.id);
+  if (idx >= 0) {
+    // A tab the re-sync added ahead of this event takes the verdict the event
+    // carries, once. Any other existing tab is a re-delivery: left untouched.
+    // A payload with no `surface` (the page-move adopt passes a bare
+    // `terminal_list` row) carries no verdict, so it settles nothing.
+    const existing = tabs[idx];
+    if (!existing.awaitingSurfaceVerdict || info.surface === undefined) return tabs;
+    const next = tabs.slice();
+    next[idx] = {
+      ...existing,
+      awaitingSurfaceVerdict: undefined,
+      coalesced: info.surface === true ? undefined : true,
+    };
+    return next;
+  }
   return [
     ...tabs,
     {
@@ -294,25 +368,56 @@ export function reduceCreatedTerminal(
       createdAt: info.createdAt,
       bypassPermissions: pendingBypass || undefined,
       remote: pendingRemote,
+      coalesced: info.surface === false || undefined,
     },
   ];
 }
 
 /**
+ * The `terminal-created` event payload: the session's `TerminalInfo` plus the
+ * runner-local `surface` hint (Rust `TerminalCreatedEvent`, flattened beside
+ * the info because `TerminalInfo` is the cross-repo wire schema). `surface` is
+ * the runner's focus-coalescer verdict: always `true` for an operator-created
+ * tab; for unattended spawns, at most one view-switching surface plus one
+ * tab-only surface per minute (plan
+ * `2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap`,
+ * D3).
+ */
+export type TerminalCreatedPayload = TerminalInfo & { surface?: boolean };
+
+/**
  * Pure helper: resolve the `activeId` to set after a `terminal-created` ingest.
  *
- * Returns `info.id` when this is a genuinely-NEW tab (`isNewTab === true`) so a
- * freshly-docked gate continuation is auto-selected the moment it lands —
- * surfacing it the same way the frontend-initiated `createTerminal` path does
- * (`setActiveId(info.id)`). Returns `null` (caller keeps the current selection)
- * when the ingest is a dedup'd re-delivery so a re-delivered event never steals
- * focus.
+ * Returns `info.id` only when this is a genuinely-NEW tab (`isNewTab === true`)
+ * AND the runner said to surface it (`info.surface === true`) — so the first
+ * continuation of a burst is auto-selected the moment it lands (the same way
+ * the frontend-initiated `createTerminal` path calls `setActiveId(info.id)`),
+ * while the rest of the burst appear as tabs without stealing the selection.
+ * Returns `null` (caller keeps the current selection) otherwise: a dedup'd
+ * re-delivery never steals focus, and an absent `surface` is not a yes.
  *
  * Exported so `useTerminalManager.test.ts` can drive the auto-select contract
  * without booting React (the listener is a thin `if (id) setActiveId(id)`).
  */
-export function nextActiveIdAfterIngest(info: TerminalInfo, isNewTab: boolean): string | null {
-  return isNewTab ? info.id : null;
+export function nextActiveIdAfterIngest(
+  info: TerminalCreatedPayload,
+  isNewTab: boolean,
+): string | null {
+  return isNewTab && info.surface === true ? info.id : null;
+}
+
+/**
+ * Pure helper: the listener's ingest decision. Records `info.id` in `ingested`
+ * and returns whether this delivery was new and which id, if any, to select. A
+ * re-delivery of the same id selects nothing, whatever its `surface` says.
+ */
+export function noteTerminalCreated(
+  ingested: Set<string>,
+  info: TerminalCreatedPayload,
+): { wasNew: boolean; selectId: string | null } {
+  const wasNew = !ingested.has(info.id);
+  ingested.add(info.id);
+  return { wasNew, selectId: nextActiveIdAfterIngest(info, wasNew) };
 }
 
 /**
@@ -489,7 +594,9 @@ export interface HiddenWorker {
  * the only source" reconciler (2026-08-20 manual-test loop, item A).
  *
  * Rules, in both directions:
- *  - ADD every backend terminal with no local tab (a missed `terminal-created`).
+ *  - ADD every backend terminal with no local tab (a missed `terminal-created`),
+ *    held `coalesced` and `awaitingSurfaceVerdict` because the missed event is
+ *    the only carrier of the focus coalescer's `surface` verdict.
  *  - DROP every local terminal tab with no backend terminal (closed out-of-band),
  *    EXCEPT plan tabs (no PTY — the backend never lists them), synthetic tabs
  *    (test fixtures, never backed by a PTY) and tabs younger than
@@ -554,6 +661,10 @@ export function reconcileTabsWithBackend(
       exitCode: info.exitCode ?? null,
       workingDir: info.workingDir || undefined,
       createdAt: info.createdAt,
+      // A missed `terminal-created` means a missed `surface` verdict: hold the
+      // tab as suppressed until the event (if it is merely late) supplies one.
+      coalesced: true,
+      awaitingSurfaceVerdict: true,
     }));
 
   if (added.length === 0 && kept.length === tabs.length) return tabs;
@@ -567,6 +678,25 @@ export type SessionIdsByTerminal = Record<
   string,
   { claudeSessionId?: string; configDir?: string | null }
 >;
+
+/**
+ * The remote identity the runner holds for `terminalId`, or `undefined` for a
+ * local tab — and for a failed read, which leaves the tab un-badged (UNKNOWN)
+ * rather than mis-badged.
+ */
+async function remoteIdentityOf(terminalId: string): Promise<RemoteTabIdentity | undefined> {
+  try {
+    const r = await invoke<CommandResponse>("terminal_remote_identities");
+    if (r.success && r.data && typeof r.data === "object") {
+      return (r.data as Record<string, RemoteTabIdentity>)[terminalId];
+    }
+  } catch (err) {
+    logger.warn(
+      `terminal_remote_identities failed; moved tab ${terminalId} stays un-badged: ${err}`,
+    );
+  }
+  return undefined;
+}
 
 /**
  * Attach `claudeSessionId` (and `claudeConfigDir`) to any tab that is
@@ -596,6 +726,26 @@ export function backfillClaudeSessionIds(
     return t;
   });
   return changed ? next : tabs;
+}
+
+/**
+ * Seed each listed terminal's total output (`TerminalInfo.totalBytesProduced`)
+ * into the page's hot store, so a zone header shows its "total output" figure
+ * from the first `terminal_list` read instead of waiting on the first
+ * activity-digest event.
+ *
+ * Every `terminal_list` reader calls this (reconnect, re-sync, and the 30 s
+ * sweep): a seed from one reader alone can be lost to the tab-roster
+ * `retainTabs` prune on mount, and the sweep re-seeds. The store keeps a
+ * monotonic max (`noteTabTotalBytes`), so a stale or lower reading is harmless
+ * and a missing / non-finite value is skipped rather than recorded.
+ */
+export function seedTotalBytesFromList(store: TerminalHotStore, terminals: readonly TerminalInfo[]): void {
+  for (const t of terminals) {
+    const total = (t as { totalBytesProduced?: unknown }).totalBytesProduced;
+    if (typeof total !== "number" || !Number.isFinite(total)) continue;
+    store.noteTabTotalBytes(t.id, total);
+  }
 }
 
 /**
@@ -802,6 +952,22 @@ export function useTerminalManager(
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
+  // Active id snapshot, so a deferred close can record whether Undo must
+  // re-select the tab.
+  const activeIdRef = useRef(activeId);
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+  /**
+   * Closes counting down to their kill (see `pendingCloseReducer.ts`). A ref,
+   * not state: nothing renders from it — the toast is the only surface — and
+   * the re-sync must read the CURRENT set, not the one its closure captured.
+   */
+  const pendingCloseStateRef = useRef<PendingCloseState>(EMPTY_PENDING_CLOSE_STATE);
+  /** One countdown per pending close, by tab id. */
+  const pendingCloseTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  /** The app's toast system; `null` outside its provider (tests). */
+  const showToast = useShowToast();
   const workerProbeRef = useRef<Map<string, WorkerProbeEntry>>(new Map());
   /**
    * Worker views the operator CLOSED on this page since it mounted. A closed
@@ -1006,7 +1172,7 @@ export function useTerminalManager(
   // (`shouldIngestCreatedTerminal`), and dedups by id (`reduceCreatedTerminal`).
   useEffect(() => {
     let unlisten: (() => void) | null = null;
-    listen<TerminalInfo>("terminal-created", (event) => {
+    listen<TerminalCreatedPayload>("terminal-created", (event) => {
       const info = event.payload;
       // Route the event to the page it belongs to. A terminal created for
       // another page is ignored here — its own page's manager will claim it.
@@ -1027,14 +1193,15 @@ export function useTerminalManager(
       // ref-backed dedup set so a re-delivered `terminal-created` is a no-op
       // here just as `reduceCreatedTerminal` dedups it in the updater — only a
       // genuinely-new tab triggers selection, so a re-delivery never steals
-      // focus. The pure decision lives in `nextActiveIdAfterIngest`, fed a
-      // synthetic prev/next pair reflecting whether this id is new.
-      const wasNew = !ingestedIds.current.has(info.id);
-      const selectId = nextActiveIdAfterIngest(info, wasNew);
+      // focus. The pure decision lives in `noteTerminalCreated`.
+      const { wasNew, selectId } = noteTerminalCreated(ingestedIds.current, info);
       setTabs((prev) => reduceCreatedTerminal(prev, info, pendingBypass, pendingRemote));
+      if (wasNew) {
+        logger.info(
+          `External terminal created: ${info.id} (${info.title}) [page ${pageId}] surface=${info.surface === true}`,
+        );
+      }
       if (selectId !== null) {
-        ingestedIds.current.add(info.id);
-        logger.info(`External terminal created: ${info.id} (${info.title}) [page ${pageId}]`);
         // Auto-select the just-appended externally-created tab so a docked gate
         // continuation is surfaced (selected) the moment it lands — matching
         // `createTerminal`'s `setActiveId(info.id)` (the frontend-initiated
@@ -1088,53 +1255,68 @@ export function useTerminalManager(
   //   - SOURCE page (holds the tab, but is no longer its page) → evict the tab
   //     (unmount) WITHOUT calling `terminal_close`: the PTY lives on and now
   //     belongs to the target page.
+  // Once registered, the listener is recorded in `pageMoveListeners`, which a
+  // mover (the page reorganize) waits on before moving a tab onto a page it has
+  // just created — a move made before this page listens is not adopted until
+  // this page's next `resyncTabs` (mount, or after a terminal exit).
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    listen<{ id: string; pageId: string }>("terminal-page-changed", (event) => {
-      const { id, pageId: targetPageId } = event.payload;
-      if (!id) return;
-      const target = targetPageId || "default";
-      if (target === pageId) {
-        // Adopt onto THIS (target) page. `reduceCreatedTerminal` dedups by id,
-        // so an idempotent re-delivery for a tab we already hold is a no-op.
-        invoke<CommandResponse>("terminal_list")
-          .then((result) => {
-            if (!result.success || !result.data) return;
-            const terminals = (result.data as { terminals: TerminalInfo[] }).terminals;
-            const info = terminals.find((t) => t.id === id);
-            if (!info) return;
-            const pendingBypass = pendingBypassMarks.current.has(id);
-            if (pendingBypass) pendingBypassMarks.current.delete(id);
-            const pendingRemote = pendingRemoteMarks.current.get(id);
-            if (pendingRemote !== undefined) pendingRemoteMarks.current.delete(id);
-            setTabs((prev) => reduceCreatedTerminal(prev, info, pendingBypass, pendingRemote));
-            ingestedIds.current.add(id);
-            setActiveId(id);
-            logger.info(`Terminal ${id} moved onto page ${pageId}`);
-          })
-          .catch((err) => {
-            logger.warn(`terminal-page-changed adopt failed for ${id}: ${err}`);
+    const registration = listen<{ id: string; pageId: string }>(
+      "terminal-page-changed",
+      (event) => {
+        const { id, pageId: targetPageId } = event.payload;
+        if (!id) return;
+        const target = targetPageId || "default";
+        if (target === pageId) {
+          // Adopt onto THIS (target) page. `reduceCreatedTerminal` dedups by id,
+          // so an idempotent re-delivery for a tab we already hold is a no-op.
+          invoke<CommandResponse>("terminal_list")
+            .then(async (result) => {
+              if (!result.success || !result.data) return;
+              const terminals = (result.data as { terminals: TerminalInfo[] }).terminals;
+              const info = terminals.find((t) => t.id === id);
+              if (!info) return;
+              // A moved tab arrives WITH its identity, not 30s later from the
+              // reconcile sweep: the durable session id from this same response
+              // (a moved AI session that reads as a plain shell is Keep AI's to
+              // close), and a remote tab's identity, which `TerminalInfo` cannot
+              // carry (an unbadged remote tab reads as a local one).
+              const sessionIds =
+                (result.data as { sessionIdsByTerminal?: SessionIdsByTerminal })
+                  .sessionIdsByTerminal ?? {};
+              const pendingBypass = pendingBypassMarks.current.has(id);
+              if (pendingBypass) pendingBypassMarks.current.delete(id);
+              let remote = pendingRemoteMarks.current.get(id);
+              if (remote !== undefined) pendingRemoteMarks.current.delete(id);
+              else remote = await remoteIdentityOf(id);
+              setTabs((prev) =>
+                backfillClaudeSessionIds(reduceCreatedTerminal(prev, info, pendingBypass, remote), {
+                  [id]: sessionIds[id],
+                }),
+              );
+              ingestedIds.current.add(id);
+              setActiveId(id);
+              logger.info(`Terminal ${id} moved onto page ${pageId}`);
+            })
+            .catch((err) => {
+              logger.warn(`terminal-page-changed adopt failed for ${id}: ${err}`);
+            });
+        } else {
+          // Evict from THIS page if we hold it — do NOT close the PTY.
+          setTabs((prev) => {
+            if (!prev.some((t) => t.id === id)) return prev;
+            const closedIndex = prev.findIndex((t) => t.id === id);
+            const next = prev.filter((t) => t.id !== id);
+            setActiveId((currentActive) => {
+              if (currentActive !== id) return currentActive;
+              return next[Math.min(closedIndex, next.length - 1)]?.id ?? null;
+            });
+            ingestedIds.current.delete(id);
+            return next;
           });
-      } else {
-        // Evict from THIS page if we hold it — do NOT close the PTY.
-        setTabs((prev) => {
-          if (!prev.some((t) => t.id === id)) return prev;
-          const closedIndex = prev.findIndex((t) => t.id === id);
-          const next = prev.filter((t) => t.id !== id);
-          setActiveId((currentActive) => {
-            if (currentActive !== id) return currentActive;
-            return next[Math.min(closedIndex, next.length - 1)]?.id ?? null;
-          });
-          ingestedIds.current.delete(id);
-          return next;
-        });
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+        }
+      },
+    );
+    return holdPageMoveListener(pageId, registration);
   }, [pageId]);
 
   /**
@@ -1185,6 +1367,7 @@ export function useTerminalManager(
       // Only reconnect to alive sessions; silently close dead ones
       const dead = pageTerminals.filter((t) => !t.isAlive);
       const alive = pageTerminals.filter((t) => t.isAlive);
+      seedTotalBytesFromList(getTerminalHotStore(pageId), alive);
 
       for (const t of dead) {
         invoke("terminal_close", { terminalId: t.id }).catch(() => {});
@@ -1270,6 +1453,13 @@ export function useTerminalManager(
     try {
       const result = await invoke<CommandResponse>("terminal_list");
       if (!result.success || !result.data) return;
+      const listed = (result.data as { terminals?: TerminalInfo[] }).terminals;
+      if (Array.isArray(listed)) {
+        seedTotalBytesFromList(
+          getTerminalHotStore(pageId),
+          listed.filter((t) => (t.pageId || "default") === pageId),
+        );
+      }
       const map =
         (result.data as { sessionIdsByTerminal?: SessionIdsByTerminal }).sessionIdsByTerminal ?? {};
       const spawnNames = spawnNamesFrom(result.data);
@@ -1284,7 +1474,7 @@ export function useTerminalManager(
       // Best-effort backfill; the reconnect + transcript-poll writers still
       // cover the common cases if this sweep transiently fails.
     }
-  }, []);
+  }, [pageId]);
 
   useEffect(() => {
     const timer = setInterval(() => void reconcileClaudeSessionIds(), 30_000);
@@ -1320,7 +1510,13 @@ export function useTerminalManager(
     }
     if (!Array.isArray(terminals)) return; // malformed — never read as "empty"
 
-    const mine = terminals.filter((t) => (t.pageId || "default") === pageId);
+    // A tab whose close is still pending has a live PTY the backend lists;
+    // re-adding it would undo the close behind the operator's back.
+    const mine = excludePendingCloses(
+      terminals.filter((t) => (t.pageId || "default") === pageId),
+      pendingCloseStateRef.current,
+    );
+    seedTotalBytesFromList(getTerminalHotStore(pageId), mine);
     // Ids the runner has announced an exit for. They defeat the create grace
     // (see `reconcileTabsWithBackend`), and anything the backend still lists
     // is pruned back out so the set cannot grow without bound.
@@ -1489,106 +1685,233 @@ export function useTerminalManager(
     return id;
   }, []);
 
-  const closeTerminal = useCallback(
-    (id: string) => {
-      // Capture the closing tab's Claude session id (read-only) so we can record
-      // an EXPLICIT durable close after the state update. We read it out of the
-      // updater's `prev` without mutating inside the updater (StrictMode double-
-      // invokes updaters in dev).
-      let closeRecord: ReturnType<typeof buildSessionCloseRecord> = null;
-      // A Conductor worker's tab is a VIEW: closing it hides the cell and
-      // nothing more. The Conductor owns the worker's lifetime, and its durable
-      // record must stay open so the next restore brings the cell back while
-      // the worker is still live. No close record, no `terminal_close` (there
-      // is no PTY to close), no re-sync. Read off the tabs snapshot rather than
-      // inside the updater, which React may run later than this handler.
-      const closingTab = tabsRef.current.find((t) => t.id === id);
-      const sessionBacked = closingTab?.sessionBacked === true;
-      if (sessionBacked) {
-        // Record the dismissal AND the chip row together, so the close is
-        // reversible (`restoreHiddenWorkers`) — see `HiddenWorker`. The worker
-        // keeps running either way.
-        applyHiddenWorkerState(
-          hideWorker(hiddenWorkerStateRef.current, {
-            tabId: id,
-            taskRunId: closingTab?.taskRunId ?? null,
-            title: closingTab?.title ?? id,
-            hiddenAtMs: Date.now(),
-          }),
-        );
-      }
-      // Update React state immediately so the UI is responsive.
-      // The Rust-side close (process kill + thread join) runs in the background.
-      setTabs((prev) => {
-        closeRecord = sessionBacked ? null : buildSessionCloseRecord(prev, id);
-        const next = prev.filter((t) => t.id !== id);
-        setActiveId((currentActive) => {
-          if (currentActive !== id) return currentActive;
-          const closedIndex = prev.findIndex((t) => t.id === id);
-          return next[Math.min(closedIndex, next.length - 1)]?.id ?? null;
-        });
-        return next;
-      });
-
-      // Record the durable session CLOSE for an explicit user close (only when
-      // the tab was running a Claude session). Fire-and-forget.
+  /**
+   * Kill a closed tab's PTY: record the durable session CLOSE (only for a tab
+   * that ran a Claude session) and send `terminal_close`. The two Tauri calls
+   * only — no React state — so the unmount flush can use it after this hook's
+   * state is gone. Resolves to the `terminal_close` answer, rejects as it does.
+   */
+  const sendKill = useCallback(
+    (id: string, closeRecord: SessionCloseArgs | null): Promise<CommandResponse> => {
       if (closeRecord) {
         invoke<CommandResponse>("terminal_session_record_close", closeRecord).catch(() => {
           // Best-effort — the live close still proceeds below.
         });
       }
+      return invoke<CommandResponse>("terminal_close", { terminalId: id });
+    },
+    [],
+  );
 
-      // Only invoke Rust close for terminal tabs (plan tabs and worker views
-      // have no PTY)
-      if (!id.startsWith("plan-") && !sessionBacked) {
-        // Whatever the last close left on screen, it does not describe THIS
-        // one. Clearing first means a stale warning can never be read as the
-        // outcome of the close the operator just performed — and a close that
-        // never answers (the `.catch` below) leaves no notice at all rather
-        // than the previous one.
-        setRemoteCloseNotice(null);
-        invoke<CommandResponse>("terminal_close", { terminalId: id })
-          .then((res) => {
-            // A REMOTE tab's close reports what it did about the relay binding
-            // (plan 2026-09-16-remote-tab-cannot-be-released-so-the-target-
-            // terminal-stays-claimed, Phase 1). Discarding it — which this
-            // handler did until now — made a failed detach look exactly like a
-            // clean one, since the tab vanishes either way.
-            //
-            // `success === false` is guarded even though today's Tauri command
-            // rejects instead: a door that ever answers a failed close WITH a
-            // report must not raise a notice about a close that did not happen.
-            if (res?.success === false) return;
-            const report = parseRemoteDetach(res?.data);
-            if (!report) return; // local tab: nothing extra happened
-            const message = res.message ?? `Remote close outcome: ${report.outcome}`;
-            if (isCleanRemoteClose(report)) {
-              // Logged, not shown: see `isCleanRemoteClose` on what this arm
-              // does and does not prove. The runner's hedge is kept verbatim.
-              logger.info(`Remote tab ${id} closed: ${message}`);
-              return;
-            }
-            logger.warn(`Remote tab ${id} closed without a confirmed detach: ${message}`);
-            setRemoteCloseNotice({ tabId: id, message, report });
-          })
-          .catch(() => {
-            // Terminal may already be gone (e.g. removed out-of-band by
-            // `DELETE /terminals/{id}`) — the re-sync below is what repairs the
-            // list either way. No notice: we have no answer to report, and an
-            // UNKNOWN must not render as a claim about the binding.
-          })
-          .finally(() => {
-            // Re-read the authoritative list AFTER the close settles. The
-            // optimistic local removal above is a UI-responsiveness shortcut, not
-            // a source of truth: without this, a close that raced an out-of-band
-            // delete (or that closed the last tab the frontend knew about) left
-            // the tab list permanently diverged from the backend and the grid
-            // rendered zero zones forever.
-            void resyncTabs();
+  /**
+   * Kill a closed tab's PTY from a live page: {@link sendKill}, then surface a
+   * remote tab's detach outcome and re-sync the tab list.
+   */
+  const killTerminal = useCallback(
+    (id: string, closeRecord: SessionCloseArgs | null) => {
+      // Whatever the last close left on screen, it does not describe THIS
+      // one. Clearing first means a stale warning can never be read as the
+      // outcome of the close the operator just performed — and a close that
+      // never answers (the `.catch` below) leaves no notice at all rather
+      // than the previous one.
+      setRemoteCloseNotice(null);
+      sendKill(id, closeRecord)
+        .then((res) => {
+          // A REMOTE tab's close reports what it did about the relay binding
+          // (plan 2026-09-16-remote-tab-cannot-be-released-so-the-target-
+          // terminal-stays-claimed, Phase 1). Discarding it made a failed
+          // detach look exactly like a clean one, since the tab vanishes
+          // either way.
+          //
+          // `success === false` is guarded even though today's Tauri command
+          // rejects instead: a door that ever answers a failed close WITH a
+          // report must not raise a notice about a close that did not happen.
+          if (res?.success === false) return;
+          const report = parseRemoteDetach(res?.data);
+          if (!report) return; // local tab: nothing extra happened
+          const message = res.message ?? `Remote close outcome: ${report.outcome}`;
+          if (isCleanRemoteClose(report)) {
+            // Logged, not shown: see `isCleanRemoteClose` on what this arm
+            // does and does not prove. The runner's hedge is kept verbatim.
+            logger.info(`Remote tab ${id} closed: ${message}`);
+            return;
+          }
+          logger.warn(`Remote tab ${id} closed without a confirmed detach: ${message}`);
+          setRemoteCloseNotice({ tabId: id, message, report });
+        })
+        .catch(() => {
+          // Terminal may already be gone (e.g. removed out-of-band by
+          // `DELETE /terminals/{id}`) — the re-sync below is what repairs the
+          // list either way. No notice: we have no answer to report, and an
+          // UNKNOWN must not render as a claim about the binding.
+        })
+        .finally(() => {
+          // Re-read the authoritative list AFTER the close settles. The
+          // optimistic local removal is a UI-responsiveness shortcut, not a
+          // source of truth: without this, a close that raced an out-of-band
+          // delete (or that closed the last tab the frontend knew about) left
+          // the tab list permanently diverged from the backend and the grid
+          // rendered zero zones forever.
+          void resyncTabs();
+        });
+    },
+    [sendKill, resyncTabs],
+  );
+
+  /** Drop `id` from the tab list, moving the selection to its neighbour. */
+  const removeTab = useCallback((id: string) => {
+    setTabs((prev) => {
+      if (!prev.some((t) => t.id === id)) return prev;
+      const next = prev.filter((t) => t.id !== id);
+      setActiveId((currentActive) => {
+        if (currentActive !== id) return currentActive;
+        const closedIndex = prev.findIndex((t) => t.id === id);
+        return next[Math.min(closedIndex, next.length - 1)]?.id ?? null;
+      });
+      return next;
+    });
+  }, []);
+
+  /** A pending close's countdown ran out (or was cut short): kill it, once. */
+  const expireClose = useCallback(
+    (id: string) => {
+      const timer = pendingCloseTimersRef.current.get(id);
+      if (timer !== undefined) clearTimeout(timer);
+      pendingCloseTimersRef.current.delete(id);
+      const { state, kill } = expirePendingClose(pendingCloseStateRef.current, id);
+      pendingCloseStateRef.current = state;
+      if (kill) killTerminal(id, buildSessionCloseRecord([kill.tab], id));
+    },
+    [killTerminal],
+  );
+
+  /**
+   * Undo a pending close: the tab goes back at its old position (and zone,
+   * through the provider's `restoreZone`), its PTY never having been touched.
+   * A no-op once the close has expired.
+   */
+  const undoClose = useCallback(
+    (id: string) => {
+      const timer = pendingCloseTimersRef.current.get(id);
+      if (timer !== undefined) clearTimeout(timer);
+      pendingCloseTimersRef.current.delete(id);
+      const { state, restored } = undoPendingClose(pendingCloseStateRef.current, id);
+      pendingCloseStateRef.current = state;
+      if (!restored) return;
+      // Synchronously, not via the post-commit effect: a close of this tab
+      // landing before that effect would otherwise find no tab, route to
+      // `kill-now`, and kill it with no close record.
+      tabsRef.current = restorePendingTab(tabsRef.current, restored);
+      setTabs((prev) => restorePendingTab(prev, restored));
+      if (restored.wasActive) setActiveId(id);
+      restored.restoreZone?.();
+      // The PTY may have died (or been closed out-of-band) during the window;
+      // the re-sync drops the restored tab again if the backend no longer has
+      // it, exactly as for any other tab.
+      void resyncTabs();
+    },
+    [resyncTabs],
+  );
+
+  // Page unmount / webview teardown with a close still counting down: fire
+  // the kills now. The operator closed those tabs; letting the page go first
+  // must not leave their PTYs running with no tab to reach them by.
+  useEffect(() => {
+    const timers = pendingCloseTimersRef.current;
+    const flush = () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      const { state, kills } = flushPendingCloses(pendingCloseStateRef.current);
+      pendingCloseStateRef.current = state;
+      for (const k of kills) {
+        sendKill(k.tab.id, buildSessionCloseRecord([k.tab], k.tab.id)).catch(() => {
+          // Best-effort: the page is going away and has nowhere to report it.
+        });
+      }
+    };
+    // `pagehide` relies on Tauri IPC still being delivered while the webview
+    // unloads. If the call is dropped the PTY simply stays alive, and the next
+    // load's reconnect brings its tab back — the safe direction: a close the
+    // operator can repeat, never a session killed that they did not close.
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [sendKill]);
+
+  const closeTerminal = useCallback(
+    (id: string, options: CloseTerminalOptions = {}): CloseRoute => {
+      // Returns the route taken, so a caller that reports the close (`/close`)
+      // can say "pending, undo 10 s" rather than claim a kill that has not
+      // happened. Every other caller ignores it.
+      // Read off the tabs snapshot rather than inside a state updater, which
+      // React may run later than this handler.
+      const closingTab = tabsRef.current.find((t) => t.id === id);
+      const route = routeClose(
+        pendingCloseStateRef.current,
+        id,
+        closingTab,
+        options.immediate === true,
+      );
+      switch (route) {
+        case "already-pending":
+          return route;
+        case "expedite-pending":
+          expireClose(id);
+          return route;
+        case "hide-worker":
+          // A Conductor worker's tab is a VIEW: closing it hides the cell and
+          // nothing more. The Conductor owns the worker's lifetime, and its
+          // durable record must stay open so the next restore brings the cell
+          // back while the worker is still live. No close record, no
+          // `terminal_close` (there is no PTY to close), no re-sync. The
+          // dismissal AND the chip row are recorded together, so the close is
+          // reversible (`restoreHiddenWorkers`) — see `HiddenWorker`.
+          applyHiddenWorkerState(
+            hideWorker(hiddenWorkerStateRef.current, {
+              tabId: id,
+              taskRunId: closingTab?.taskRunId ?? null,
+              title: closingTab?.title ?? id,
+              hiddenAtMs: Date.now(),
+            }),
+          );
+          removeTab(id);
+          return route;
+        case "remove-view":
+          // A plan tab has no PTY: removing it is the whole close.
+          removeTab(id);
+          return route;
+        case "kill-now": {
+          const closeRecord = buildSessionCloseRecord(tabsRef.current, id);
+          removeTab(id);
+          killTerminal(id, closeRecord);
+          return route;
+        }
+        case "defer": {
+          // `routeClose` only defers a tab it found, so `closingTab` is set.
+          if (!closingTab) return route;
+          pendingCloseStateRef.current = beginPendingClose(pendingCloseStateRef.current, {
+            tab: closingTab,
+            index: tabsRef.current.findIndex((t) => t.id === id),
+            wasActive: activeIdRef.current === id,
+            closedAtMs: Date.now(),
+            restoreZone: options.restoreZone,
           });
+          removeTab(id);
+          pendingCloseTimersRef.current.set(
+            id,
+            setTimeout(() => expireClose(id), PENDING_CLOSE_WINDOW_MS),
+          );
+          showToast?.(pendingCloseMessage(closingTab), "info", {
+            label: "Undo",
+            onClick: () => undoClose(id),
+          });
+          return route;
+        }
       }
     },
-    [resyncTabs, applyHiddenWorkerState],
+    [applyHiddenWorkerState, removeTab, killTerminal, expireClose, undoClose, showToast],
   );
 
   const dismissRemoteCloseNotice = useCallback(() => setRemoteCloseNotice(null), []);
@@ -1608,12 +1931,17 @@ export function useTerminalManager(
           | "workingDir"
           | "claudeSessionId"
           | "claudeConfigDir"
+          | "claudeRecordConfigDir"
           | "isReconnecting"
           | "resumeFailed"
           | "restoreTerminalOnly"
         >
       >,
     ) => {
+      // A tab whose close is pending is not in `tabs`; patch its snapshot
+      // instead, so a `claudeSessionId` pinned during the Undo window reaches
+      // the close record (and the tab Undo restores).
+      pendingCloseStateRef.current = patchPendingTab(pendingCloseStateRef.current, id, updates);
       setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...updates } : t)));
     },
     [],

@@ -32,12 +32,19 @@ fn mark_current_account_rate_limited(headers: &reqwest::header::HeaderMap) {
     let Some(dir) = super::config::get_resolved_config_dir() else {
         return;
     };
-    let secs = headers
+    let secs = retry_after_secs(headers).unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+    super::config::mark_account_rate_limited_with_duration(&dir, Duration::from_secs(secs));
+}
+
+/// A response's `Retry-After`, as whole seconds. `None` when the header is
+/// absent or is not a plain integer (the HTTP-date form is not read). Shared
+/// with the OAuth usage endpoint's cooldown (`oauth_usage`), so both read the
+/// server's hint the same way.
+pub(super) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_RETRY_AFTER_SECS);
-    super::config::mark_account_rate_limited_with_duration(&dir, Duration::from_secs(secs));
 }
 
 /// Run a prompt via Claude API (direct HTTP calls)
@@ -57,6 +64,18 @@ fn mark_current_account_rate_limited(headers: &reqwest::header::HeaderMap) {
 /// constrained generation. This avoids client-side retries entirely for supported
 /// models. Until then, the retry-with-validation-feedback path (Phase 3) handles
 /// schema compliance via the `StructuredOutputMiddleware`.
+/// The call route for this module's direct API calls: the vendor host with the
+/// keychain key, or the declared model gateway with its helper key.
+fn resolve_call() -> Result<crate::model_gateway::ModelCall, String> {
+    crate::model_gateway::ModelCall::resolve(|| match ai_keychain().get("claude_api") {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => {
+            Err("No Claude API key configured. Please set your API key in Settings.".to_string())
+        }
+        Err(e) => Err(format!("Failed to retrieve API key: {}", e)),
+    })
+}
+
 pub(super) fn run_claude_api(
     prompt: &str,
     settings: &settings::ClaudeApiSettings,
@@ -70,15 +89,11 @@ pub(super) fn run_claude_api(
         model_override.is_some()
     );
 
-    // Get API key from keychain using KeychainHelper
-    let api_key = match ai_keychain().get("claude_api") {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return AiResponse::error(
-                "No Claude API key configured. Please set your API key in Settings.".to_string(),
-            )
-        }
-        Err(e) => return AiResponse::error(format!("Failed to retrieve API key: {}", e)),
+    // Vendor host + keychain key, or the declared model gateway
+    // (`crate::model_gateway`).
+    let call = match resolve_call() {
+        Ok(c) => c,
+        Err(e) => return AiResponse::error(e),
     };
 
     // Use blocking reqwest client for synchronous HTTP request.
@@ -96,21 +111,23 @@ pub(super) fn run_claude_api(
     });
 
     retry_with_backoff("Claude API", || {
-        let response = super::anthropic_auth::apply_blocking(
-            client.post("https://api.anthropic.com/v1/messages"),
-            &api_key,
-        )
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .json(&request_body)
-        .send();
+        let response = call
+            .post_blocking(&client, crate::model_gateway::MESSAGES_PATH)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&request_body)
+            .send();
 
         match response {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     let status = resp.status();
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        mark_current_account_rate_limited(resp.headers());
+                        // A gateway 429 says nothing about a subscription
+                        // account's quota (review L5).
+                        if call.may_mark_account_rate_limited() {
+                            mark_current_account_rate_limited(resp.headers());
+                        }
                     }
                     let body = resp.text().unwrap_or_default();
                     return AiResponse::error(format!("Claude API error ({}): {}", status, body));
@@ -177,14 +194,11 @@ pub(super) fn run_claude_api_with_overrides(
         model, temperature_override, max_tokens
     );
 
-    let api_key = match ai_keychain().get("claude_api") {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return AiResponse::error(
-                "No Claude API key configured. Please set your API key in Settings.".to_string(),
-            )
-        }
-        Err(e) => return AiResponse::error(format!("Failed to retrieve API key: {}", e)),
+    // Vendor host + keychain key, or the declared model gateway
+    // (`crate::model_gateway`).
+    let call = match resolve_call() {
+        Ok(c) => c,
+        Err(e) => return AiResponse::error(e),
     };
 
     let client = match reqwest::blocking::Client::builder().build() {
@@ -203,21 +217,23 @@ pub(super) fn run_claude_api_with_overrides(
     }
 
     retry_with_backoff("Claude API (overrides)", || {
-        let response = super::anthropic_auth::apply_blocking(
-            client.post("https://api.anthropic.com/v1/messages"),
-            &api_key,
-        )
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .json(&request_body)
-        .send();
+        let response = call
+            .post_blocking(&client, crate::model_gateway::MESSAGES_PATH)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&request_body)
+            .send();
 
         match response {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     let status = resp.status();
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        mark_current_account_rate_limited(resp.headers());
+                        // A gateway 429 says nothing about a subscription
+                        // account's quota (review L5).
+                        if call.may_mark_account_rate_limited() {
+                            mark_current_account_rate_limited(resp.headers());
+                        }
                     }
                     let body = resp.text().unwrap_or_default();
                     return AiResponse::error(format!("Claude API error ({}): {}", status, body));
@@ -286,14 +302,11 @@ pub(super) fn run_claude_api_multimodal(
         prompt.content.len()
     );
 
-    let api_key = match ai_keychain().get("claude_api") {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return AiResponse::error(
-                "No Claude API key configured. Please set your API key in Settings.".to_string(),
-            )
-        }
-        Err(e) => return AiResponse::error(format!("Failed to retrieve API key: {}", e)),
+    // Vendor host + keychain key, or the declared model gateway
+    // (`crate::model_gateway`).
+    let call = match resolve_call() {
+        Ok(c) => c,
+        Err(e) => return AiResponse::error(e),
     };
 
     let client = match reqwest::blocking::Client::builder().build() {
@@ -319,21 +332,23 @@ pub(super) fn run_claude_api_multimodal(
     }
 
     retry_with_backoff("Claude API (multimodal)", || {
-        let response = super::anthropic_auth::apply_blocking(
-            client.post("https://api.anthropic.com/v1/messages"),
-            &api_key,
-        )
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .json(&request_body)
-        .send();
+        let response = call
+            .post_blocking(&client, crate::model_gateway::MESSAGES_PATH)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&request_body)
+            .send();
 
         match response {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     let status = resp.status();
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        mark_current_account_rate_limited(resp.headers());
+                        // A gateway 429 says nothing about a subscription
+                        // account's quota (review L5).
+                        if call.may_mark_account_rate_limited() {
+                            mark_current_account_rate_limited(resp.headers());
+                        }
                     }
                     let body = resp.text().unwrap_or_default();
                     return AiResponse::error(format!(
@@ -403,14 +418,11 @@ pub(super) fn run_claude_api_cached(
         prompt.user_message.len(),
     );
 
-    let api_key = match ai_keychain().get("claude_api") {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return AiResponse::error(
-                "No Claude API key configured. Please set your API key in Settings.".to_string(),
-            )
-        }
-        Err(e) => return AiResponse::error(format!("Failed to retrieve API key: {}", e)),
+    // Vendor host + keychain key, or the declared model gateway
+    // (`crate::model_gateway`).
+    let call = match resolve_call() {
+        Ok(c) => c,
+        Err(e) => return AiResponse::error(e),
     };
 
     let client = match reqwest::blocking::Client::builder().build() {
@@ -425,14 +437,12 @@ pub(super) fn run_claude_api_cached(
     let request_body = builder.build(&prompt.user_message);
 
     retry_with_backoff("Claude API (cached)", || {
-        let request = super::anthropic_auth::apply_blocking(
-            client.post("https://api.anthropic.com/v1/messages"),
-            &api_key,
-        )
-        .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", PROMPT_CACHING_BETA_HEADER)
-        .header("content-type", "application/json")
-        .json(&request_body);
+        let request = call
+            .post_blocking(&client, crate::model_gateway::MESSAGES_PATH)
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", PROMPT_CACHING_BETA_HEADER)
+            .header("content-type", "application/json")
+            .json(&request_body);
         let response = request.send();
 
         match response {
@@ -440,7 +450,11 @@ pub(super) fn run_claude_api_cached(
                 if !resp.status().is_success() {
                     let status = resp.status();
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        mark_current_account_rate_limited(resp.headers());
+                        // A gateway 429 says nothing about a subscription
+                        // account's quota (review L5).
+                        if call.may_mark_account_rate_limited() {
+                            mark_current_account_rate_limited(resp.headers());
+                        }
                     }
                     let body = resp.text().unwrap_or_default();
                     return AiResponse::error(format!(
@@ -525,14 +539,11 @@ pub(super) fn run_claude_api_with_structured_output(
         model, schema_name
     );
 
-    let api_key = match ai_keychain().get("claude_api") {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return AiResponse::error(
-                "No Claude API key configured. Please set your API key in Settings.".to_string(),
-            )
-        }
-        Err(e) => return AiResponse::error(format!("Failed to retrieve API key: {}", e)),
+    // Vendor host + keychain key, or the declared model gateway
+    // (`crate::model_gateway`).
+    let call = match resolve_call() {
+        Ok(c) => c,
+        Err(e) => return AiResponse::error(e),
     };
 
     let client = match reqwest::blocking::Client::builder().build() {
@@ -572,21 +583,23 @@ pub(super) fn run_claude_api_with_structured_output(
     }
 
     retry_with_backoff("Claude API (structured output)", || {
-        let response = super::anthropic_auth::apply_blocking(
-            client.post("https://api.anthropic.com/v1/messages"),
-            &api_key,
-        )
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .json(&request_body)
-        .send();
+        let response = call
+            .post_blocking(&client, crate::model_gateway::MESSAGES_PATH)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&request_body)
+            .send();
 
         match response {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     let status = resp.status();
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        mark_current_account_rate_limited(resp.headers());
+                        // A gateway 429 says nothing about a subscription
+                        // account's quota (review L5).
+                        if call.may_mark_account_rate_limited() {
+                            mark_current_account_rate_limited(resp.headers());
+                        }
                     }
                     let body = resp.text().unwrap_or_default();
                     return AiResponse::error(format!(

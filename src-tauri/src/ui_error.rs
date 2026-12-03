@@ -224,8 +224,8 @@ pub const UI_STALE_AFTER_MS: u64 = 30_000;
 ///
 /// Deliberately slacker than [`UI_STALE_AFTER_MS`] because this rung can
 /// trigger recovery, and a status that flaps would drive a recovery loop.
-/// Rust emits `ui-bridge-ping` unconditionally every 3s (`mcp_api.rs`
-/// startup wiring) and the frontend answers `ui-bridge-pong`, so `last_pong`
+/// Rust emits `ui-bridge-ping` unconditionally every 3s (the `ui-bridge-ping`
+/// OS thread in `ui_ping.rs`) and the frontend answers `ui-bridge-pong`, so `last_pong`
 /// advances on its own whenever the MAIN window's UI is alive (pop-out pongs
 /// do not advance it — [`ingest_window_pong`]). 90s is therefore **30
 /// consecutive missed pings** — far outside anything a GC pause or a busy
@@ -305,7 +305,13 @@ pub fn ui_dead_now(last_pong: &std::sync::atomic::AtomicU64) -> bool {
 /// separate constant: it measures a *different fact* (the loop stopped
 /// delivering) off a *different stamp*, and the two calibrations must be free
 /// to move apart without one silently dragging the other. The 3s
-/// `ui-bridge-ping` cadence makes this 30 consecutive undelivered pings.
+/// `ui-bridge-ping` cadence makes this 30 consecutive pings SENT and
+/// unanswered — [`classify_native_ui`] fires only when pings were emitted,
+/// unanswered, for this whole window (the run began after the last event pong
+/// and is at least this old) and are still being emitted
+/// ([`PING_EMIT_FRESH_MS`]). A ping that was never sent (a dead ping thread,
+/// or the old runtime-starved ping task) reads `ping_not_emitted`, not
+/// undelivered.
 pub const UI_EVENT_DEAD_AFTER_MS: u64 = UI_DEAD_AFTER_MS;
 
 /// Wall-clock ms of the last pong whose arrival PROVES the native event loop
@@ -315,9 +321,9 @@ pub const UI_EVENT_DEAD_AFTER_MS: u64 = UI_DEAD_AFTER_MS;
 ///
 /// `AppState::ui_bridge_last_pong` serves **two independent liveness facts
 /// through one slot**, and that is the defect. The frontend answers
-/// `ui-bridge-ping` over a Tauri event, but it ALSO runs an unconditional 3s
-/// HTTP pong as a safety net against a WebView2 JS→Rust IPC failure
-/// (`src/hooks/useUIBridgeEventHandler.ts`). WebView2 services `fetch` in the
+/// `ui-bridge-ping` (over HTTP first since the 2026-10-19 ui-wedge plan, the
+/// Tauri event as fallback), but it ALSO runs an unconditional 3s HTTP pong as
+/// a safety net (`src/hooks/useUIBridgeEventHandler.ts`). WebView2 services `fetch` in the
 /// browser/network process, **not** on the host's UI thread — so during a
 /// native message-loop hang with a live renderer the HTTP pong keeps landing,
 /// `ui_bridge_last_pong` stays fresh, [`ui_stale`] never fires and
@@ -327,10 +333,14 @@ pub const UI_EVENT_DEAD_AFTER_MS: u64 = UI_DEAD_AFTER_MS;
 /// This stamp advances **only** on evidence that the loop delivered something
 /// to the renderer:
 ///
-/// * the `ui-bridge-pong` Tauri event listener (round trip both ways);
-/// * `POST /ui-bridge/pong?source=event` — the ping WAS delivered, only the
-///   JS→Rust return leg fell back to HTTP (the very failure the safety net
-///   exists for, so its provenance must survive the fallback);
+/// * `POST /ui-bridge/pong?source=event` — the PRIMARY answer to a
+///   delivered ping: reaching the ping listener at all proves the loop
+///   delivered it, and the return leg goes over HTTP (served on `mcp-api-rt`)
+///   because a JS `emit` is an async Tauri command that runs on `app-rt` and
+///   never settles while `app-rt` is starved (`answerPing` in
+///   `src/hooks/ui-bridge-events/utils.ts`);
+/// * the `ui-bridge-pong` Tauri event listener — the fallback leg, used when
+///   the HTTP answer fails or does not settle in time;
 /// * `ui-bridge-response` / `POST /ui-bridge/ipc-response` — a
 ///   `ui-bridge-request` emitted through the loop reached the renderer and
 ///   was answered.
@@ -343,7 +353,14 @@ pub const UI_EVENT_DEAD_AFTER_MS: u64 = UI_DEAD_AFTER_MS;
 /// # Reading the two stamps together
 ///
 /// * native loop wedged, renderer alive → **event pong stale, any-pong
-///   fresh** → this bug (2026-08-19). Only the split can express it.
+///   fresh** → this bug (2026-08-19). Only the split can express it — and
+///   only when the runner ASKED: a stale event pong proves loop non-delivery
+///   only if pings were emitted, unanswered, for the whole
+///   [`UI_EVENT_DEAD_AFTER_MS`] window and are still being emitted (the rule
+///   in [`classify_native_ui`]). Otherwise the stamp may be stale because
+///   nobody asked, and the verdict is UNKNOWN (`ping_not_emitted`) — measured
+///   on spaceship 2026-10-18/19, when the ping task starved on `app-rt` for
+///   minutes while the loop pumped.
 /// * renderer / browser process dead (the 2026-08-01 mode) → **both stale** →
 ///   [`ui_stale`] fires exactly as it already did; provenance changes nothing.
 /// * loop healthy → both fresh.
@@ -375,7 +392,46 @@ pub fn record_event_pong() {
 /// [`record_event_pong`] with the instant passed in — the one place the
 /// forward-only rule is spelled, so no call site can forget it.
 fn record_event_pong_at(now_ms: u64) {
-    LAST_EVENT_PONG_MS.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
+    let prev = LAST_EVENT_PONG_MS.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
+    if now_ms >= prev {
+        // The stamp (fetch_max above) and this snapshot are separate writes, so
+        // racing pongs can pair the newest stamp with another pong's snapshot,
+        // in EITHER direction (a preempted older pong can store a later total
+        // after a newer pong stored its own). The error is bounded by the
+        // starvation accrued during that preemption window (normally small
+        // against the 90 s dead window, though OS descheduling on a thrashing
+        // box is not bounded by anything here), and it can shift
+        // starved-since either way.
+        // This pong is the newest: pair it with `app-rt`'s cumulative starved
+        // time, so a later reader can tell how much of the pong's age was
+        // starvation ([`app_runtime_starved_since_last_event_pong_ms`]).
+        let snapshot = qontinui_runner_lib::runtime_lag::app_runtime_starved_total_ms()
+            .map_or(0, |t| t.saturating_add(1));
+        LAST_EVENT_PONG_STARVED_TOTAL_MS.store(snapshot, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `app-rt`'s cumulative starved ms (`runtime_lag::app_runtime_starved_total_ms`)
+/// as read when the newest event pong was recorded, PLUS 1; 0 = UNKNOWN (no
+/// pong yet, or the probe could not answer then).
+static LAST_EVENT_PONG_STARVED_TOTAL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many ms `app-rt` has spent starved since the newest event pong was
+/// recorded. `None` = UNKNOWN: no snapshot beside that pong, or the probe
+/// cannot answer now. Approximate, not exact (see the stamp/snapshot race in
+/// [`record_event_pong_at`]); apart from that race it is an upper bound: an
+/// episode's start is
+/// backdated to its last tick, so a pong landing in the up-to-~5.25 s before
+/// the watcher notices that episode has the episode's pre-pong part counted
+/// here too (at most once per pong; small against the 90 s dead window).
+pub fn app_runtime_starved_since_last_event_pong_ms() -> Option<u64> {
+    let at = LAST_EVENT_PONG_STARVED_TOTAL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if at == 0 {
+        return None;
+    }
+    let now = qontinui_runner_lib::runtime_lag::app_runtime_starved_total_ms()?;
+    Some(now.saturating_sub(at - 1))
 }
 
 /// The last event-provenance pong stamp (ms since epoch), or 0 if none has
@@ -744,8 +800,35 @@ static FALSE_DEATH_SUPPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Stamp a ping emit that returned `Ok`. The ping reached the window layer, so
 /// a pong that does not come back is evidence about the UI.
 pub fn record_ping_emit_ok() {
-    PING_EMIT_OK_MS.store(now_ms_epoch(), std::sync::atomic::Ordering::Relaxed);
+    let now = now_ms_epoch();
+    PING_EMIT_OK_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    let pong = LAST_EVENT_PONG_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let first = FIRST_UNANSWERED_PING_OK_MS.load(std::sync::atomic::Ordering::Relaxed);
+    FIRST_UNANSWERED_PING_OK_MS.store(
+        next_first_unanswered(first, pong, now),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
+
+/// The start of the current unanswered run after a successful emit at `now`.
+///
+/// A new run OPENS at `now` when the previous one was answered — an event pong
+/// landed at or after its start (`first <= last_event_pong`), which includes
+/// "no run yet" (`first == 0`). Otherwise the run is still open and KEEPS its
+/// start: the runner has been asking since `first` and nobody has answered.
+fn next_first_unanswered(first: u64, last_event_pong: u64, now: u64) -> u64 {
+    if first <= last_event_pong {
+        now
+    } else {
+        first
+    }
+}
+
+/// Wall-clock ms of the first successful ping emit after the last event
+/// pong — the start of the current run of pings sent and not yet answered.
+/// 0 = none ever. Reset by the next emit once an event pong lands after it.
+static FIRST_UNANSWERED_PING_OK_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Stamp a ping emit that returned `Err`. Nothing asked the UI anything, so a
 /// missing pong is evidence about the TRANSPORT.
@@ -1077,13 +1160,25 @@ pub fn classify_ping_delivery(i: PingDeliveryInputs) -> PingDelivery {
     // lands either. Falling through to `Corroborated` there published
     // `ping_delivered` beside a null `last_ping_emit_ok_age_ms` — an
     // internally contradictory pair, and a confident default for a fact
-    // nobody established.
+    // nobody established. (The detection-side twin of this case — a stale
+    // event pong with no ping sent — is `classify_native_ui`'s `ping_asked`
+    // conjunct, which renders it `ping_not_emitted` instead of wedged; and the
+    // ping itself no longer runs on a runtime that can starve: `ui_ping.rs`.)
     //
     // This does NOT change the recovery decision: the gate suppresses only on
     // `Undeliverable` / `Starved` (see `PingDelivery::suppresses_recovery`),
     // and `Unknown` recovers exactly as `Corroborated` does.
     // It changes only what the runner SAYS.
     if i.last_emit_ok_ms == 0 {
+        return PingDelivery::Unknown;
+    }
+    // The same rule for an OLD success: an emit that last succeeded longer
+    // ago than the death window says nothing about whether the ping is being
+    // delivered now — the ping may simply have stopped (the 2026-10-19
+    // starved-runtime reading: no successful emit for 421 s, published as
+    // `ping_delivered`). UNKNOWN, which recovers exactly as `Corroborated`
+    // does; only what the runner SAYS changes.
+    if i.now_ms.saturating_sub(i.last_emit_ok_ms) > UI_DEAD_AFTER_MS {
         return PingDelivery::Unknown;
     }
     PingDelivery::Corroborated
@@ -1234,6 +1329,69 @@ pub struct NativeUiInputs {
     pub last_event_pong: u64,
     /// Age of `last_event_pong`. Meaningless when it is 0.
     pub event_pong_age_ms: u64,
+    /// Whether the runner actually ASKED: a stale event pong is evidence about
+    /// the native loop only when pings were sent and went unanswered for the
+    /// whole window — see [`classify_native_ui`]'s `ping_asked` rule.
+    pub ping: PingAsk,
+}
+
+/// The "did we ask?" half of [`NativeUiInputs`]. A struct so the four
+/// same-typed numbers cannot be transposed at a call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PingAsk {
+    /// The last `ui-bridge-ping` emit that SUCCEEDED; 0 = none ever.
+    pub last_ok: u64,
+    /// Age of `last_ok`. Meaningless when it is 0.
+    pub last_ok_age_ms: u64,
+    /// The first successful emit after the last event pong — when the current
+    /// run of unanswered pings began; 0 = none ever.
+    pub first_unanswered: u64,
+    /// Age of `first_unanswered`. Meaningless when it is 0.
+    pub first_unanswered_age_ms: u64,
+}
+
+impl PingAsk {
+    /// Nothing was ever emitted.
+    pub const NONE: PingAsk = PingAsk {
+        last_ok: 0,
+        last_ok_age_ms: 0,
+        first_unanswered: 0,
+        first_unanswered_age_ms: 0,
+    };
+}
+
+/// A successful emit this recent means the ping is still being sent. Two
+/// cadences plus slack: one missed tick is noise, a stopped thread is not.
+pub const PING_EMIT_FRESH_MS: u64 = 10_000;
+
+/// [`PingAsk`] against the live atomics and `now_ms` — the ONE place every
+/// sink fills [`NativeUiInputs::ping`] from, so `/health`, the heartbeat, the
+/// relay and the diagnostics verdict cannot disagree about whether a ping was
+/// sent.
+pub fn ping_ask_at(now_ms: u64) -> PingAsk {
+    ping_ask_from(
+        PING_EMIT_OK_MS.load(std::sync::atomic::Ordering::Relaxed),
+        now_ms,
+    )
+}
+
+/// [`ping_ask_at`] for a caller that already read `PING_EMIT_OK_MS` (the
+/// `/health` handler takes ONE snapshot of the ping atomics and publishes it
+/// beside this verdict), so the verdict and the published `lastPingEmitOk`
+/// cannot come from two different reads.
+pub fn ping_ask_from(last_ok: u64, now_ms: u64) -> PingAsk {
+    let first_unanswered = FIRST_UNANSWERED_PING_OK_MS.load(std::sync::atomic::Ordering::Relaxed);
+    PingAsk {
+        last_ok,
+        last_ok_age_ms: now_ms.saturating_sub(last_ok),
+        first_unanswered,
+        first_unanswered_age_ms: now_ms.saturating_sub(first_unanswered),
+    }
+}
+
+/// [`ping_ask_at`] against the wall clock.
+pub fn ping_ask_now() -> PingAsk {
+    ping_ask_at(now_ms_epoch())
 }
 
 /// One verdict on the native message loop, with every component preserved so
@@ -1268,9 +1426,127 @@ pub struct NativeUiLiveness {
     /// (both are non-`errored`), so this is about what the runner SAYS, not
     /// about what it does — which is exactly the point.
     pub wedged: Option<bool>,
-    /// Stable machine-readable reason. `"pumping"` and `"unknown"` are the two
-    /// non-wedged values; do not reword these, fleet consumers match on them.
+    /// Stable machine-readable reason. `"pumping"`, `"unknown"` and
+    /// `"ping_not_emitted"` are the non-wedged values; do not reword them,
+    /// fleet consumers match on them. `"ping_not_emitted"` (additive,
+    /// 2026-10-24) means the event pong is stale while the renderer is alive,
+    /// but pings were not sent and left unanswered for the whole window — the
+    /// input the `events_undelivered` reading depends on was never measured,
+    /// so the verdict is UNKNOWN, not wedged. A Win32 probe that answered
+    /// outranks it (`"pumping"`). `"app_runtime_starved"` (additive,
+    /// 2026-10-30) means the same staleness was read while the runtime-lag
+    /// probe reported `app-rt` starved — see [`apply_app_runtime_starvation`].
     pub reason: &'static str,
+}
+
+/// Correct a [`classify_native_ui`] verdict for a starved APP runtime.
+///
+/// While `app-rt` is starved (`runtime_lag::app_runtime_starved()`), an event
+/// pong that could only have arrived over the Tauri-event fallback — a JS
+/// `emit`, which is an async Tauri command served on `app-rt` — cannot land.
+/// Its staleness is then a fact about the RUNTIME, not about the native loop,
+/// so `events_undelivered` is an input that was not measured and must not fire
+/// the wedge [policy: an-unknown-input-must-not-fire-a-detector]. Plan
+/// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+/// Phase 3.
+///
+/// The same holds AFTER an episode ends: the pings sent and unanswered during
+/// it are not evidence about the loop. So only UN-starved time counts: with
+/// `starved_since_pong_ms` = how long `app-rt` was starved since the last
+/// event pong, the pong's un-starved age is `pong_age - starved_since_pong`,
+/// and the rung is withdrawn while that is under [`UI_EVENT_DEAD_AFTER_MS`]
+/// plus one ping interval ([`crate::ui_ping::UI_PING_CADENCE`]). Recurring
+/// episodes therefore delay a real wedge only by the time they actually
+/// starved, never forever — and as a hard cap NEITHER arm (starved-now or
+/// post-episode) applies once the pong is older than 3 ×
+/// [`UI_EVENT_DEAD_AFTER_MS`] ([`STARVATION_WITHDRAW_CAP_MS`]), so a hung main
+/// thread that also starves `app-rt` cannot hide the wedge forever — UNLESS a
+/// Win32 probe answered `Some(false)` (see the guard in the body, the one place
+/// that exemption is stated). No starvation since the
+/// pong (`Some(0)`), `starved_since_pong_ms` of `None` (UNKNOWN) and an
+/// unknown pong age change nothing on this arm.
+///
+/// Pure. Only the `events_undelivered` rung is withdrawn: a Win32 probe that
+/// timed out, or the caller's own unresponsive getter, measured the loop
+/// directly and still fires. When nothing else fired, `wedged` is the probe's
+/// answer, as in [`classify_native_ui`] — `Some(false)` with reason
+/// `"pumping"` when it came back, otherwise `None` with reason
+/// `"app_runtime_starved"`. A starved runtime triggers NO recovery: recreating
+/// a webview cannot fix it, and the recovery gate reads `wedged`, which this
+/// never raises. `starved` of `None` (UNKNOWN) or `Some(false)` with no
+/// recent episode changes nothing.
+pub fn apply_app_runtime_starvation(
+    mut v: NativeUiLiveness,
+    app_runtime_starved: Option<bool>,
+    starved_since_pong_ms: Option<u64>,
+) -> NativeUiLiveness {
+    if !v.events_undelivered {
+        return v;
+    }
+    // The hard cap, the ONE place it is applied to both arms: a hung native
+    // main thread can starve `app-rt` too (blocked sync window calls), and off
+    // Windows no Win32 probe would ever measure it — so starvation never hides
+    // a pong this old. The single exemption: a Win32 probe that answered
+    // `Some(false)` measured the loop pumping, and an unmeasured stale pong
+    // must not override that measurement, on either arm. Known hole: that
+    // answer is a cached atom with no freshness bound, so a stalled probe-loop
+    // thread under persistent starvation keeps reading `pumping` (the wedge
+    // watchdog reports the monitor stall separately).
+    if v.probe_wedged != Some(false) && pong_past_starvation_cap(&v) {
+        return v;
+    }
+    let starved_now = app_runtime_starved == Some(true);
+    if !starved_now && !stale_pong_is_from_a_starvation_episode(&v, starved_since_pong_ms) {
+        return v;
+    }
+    v.events_undelivered = false;
+    let measured_fire = v.probe_wedged == Some(true) || v.window_getter_unresponsive;
+    if !measured_fire {
+        v.wedged = v.probe_wedged;
+        v.reason = if v.probe_wedged == Some(false) {
+            "pumping"
+        } else {
+            "app_runtime_starved"
+        };
+    }
+    v
+}
+
+/// The hard cap on [`apply_app_runtime_starvation`], shared by its starved-now
+/// and post-episode arms: an event pong older than 3 × [`UI_EVENT_DEAD_AFTER_MS`]
+/// is not withdrawn, whatever the runtime-lag probe says, unless a Win32 probe
+/// measured the loop pumping (the exemption in that function's body).
+const STARVATION_WITHDRAW_CAP_MS: u64 = UI_EVENT_DEAD_AFTER_MS.saturating_mul(3);
+
+/// Is the verdict's event pong past [`STARVATION_WITHDRAW_CAP_MS`]? An unknown
+/// pong age is not past it.
+fn pong_past_starvation_cap(v: &NativeUiLiveness) -> bool {
+    v.event_pong_age_ms
+        .is_some_and(|age| age > STARVATION_WITHDRAW_CAP_MS)
+}
+
+/// The post-episode arm of [`apply_app_runtime_starvation`]: some starvation
+/// since the pong, and its un-starved age (`pong_age - starved_since_pong`)
+/// under dead + one ping interval. The hard cap is applied by the caller, not
+/// here, so its probe exemption covers this arm too.
+fn stale_pong_is_from_a_starvation_episode(
+    v: &NativeUiLiveness,
+    starved_since_pong_ms: Option<u64>,
+) -> bool {
+    let (Some(starved), Some(pong_age)) = (starved_since_pong_ms, v.event_pong_age_ms) else {
+        return false;
+    };
+    if starved == 0 {
+        return false;
+    }
+    let cadence = crate::ui_ping::UI_PING_CADENCE.as_millis() as u64;
+    pong_age.saturating_sub(starved) < UI_EVENT_DEAD_AFTER_MS.saturating_add(cadence)
+}
+
+/// Is `app-rt` starved right now, per the runtime-lag probe? `None` = not
+/// registered or never ticked (UNKNOWN).
+pub fn app_runtime_starved_now() -> Option<bool> {
+    qontinui_runner_lib::runtime_lag::app_runtime_starved()
 }
 
 /// Classify the native message loop. Pure — no clock, no atomics, no runtime.
@@ -1293,7 +1569,24 @@ pub fn classify_native_ui(i: NativeUiInputs) -> NativeUiLiveness {
         i.event_pong_age_ms,
         UI_EVENT_DEAD_AFTER_MS,
     );
-    let events_undelivered = renderer_alive && events_stale;
+    // "We asked and nobody answered." A stale event pong is evidence about the
+    // LOOP only when pings have been successfully emitted, unanswered, for the
+    // whole event-dead window (the run began after the last event pong and is
+    // at least that old) AND are still being emitted now. Without that rule
+    // the verdict fired whenever the PING stopped — measured on spaceship 2026-10-18/19,
+    // when the old ping task sat on a starved `app-rt` for 421–526 s while the
+    // UI pumped — which is a detector reaching its firing condition through an
+    // input it did not measure [policy: an-unknown-input-must-not-fire-a-detector].
+    // The ping now runs on its own OS thread (`ui_ping.rs`), but that thread
+    // can still die and its emits can still fail, so the rule stands on its own.
+    // One emit after a gap is not "unanswered": its answer is not due yet, so
+    // the run must have lasted the whole window.
+    let ping_asked = i.ping.last_ok > 0
+        && i.ping.last_ok_age_ms <= PING_EMIT_FRESH_MS
+        && i.ping.first_unanswered > i.last_event_pong
+        && i.ping.first_unanswered_age_ms >= UI_EVENT_DEAD_AFTER_MS;
+    let events_undelivered = renderer_alive && events_stale && ping_asked;
+    let ping_not_emitted = renderer_alive && events_stale && !ping_asked;
 
     let reason = if i.probe_wedged == Some(true) {
         "native_probe_wedged"
@@ -1302,28 +1595,28 @@ pub fn classify_native_ui(i: NativeUiInputs) -> NativeUiLiveness {
     } else if events_undelivered {
         "events_undelivered"
     } else if i.probe_wedged == Some(false) {
+        // A round trip came back: the measured answer outranks the inference
+        // that could not be made.
         "pumping"
+    } else if ping_not_emitted {
+        "ping_not_emitted"
     } else {
         "unknown"
     };
 
-    let wedged = i.probe_wedged == Some(true) || i.window_getter_unresponsive || events_undelivered;
+    let fired = i.probe_wedged == Some(true) || i.window_getter_unresponsive || events_undelivered;
 
     NativeUiLiveness {
         probe_wedged: i.probe_wedged,
         window_getter_unresponsive: i.window_getter_unresponsive,
         events_undelivered,
         event_pong_age_ms: (i.last_event_pong > 0).then_some(i.event_pong_age_ms),
-        // UNKNOWN travels as UNKNOWN. `reason == "unknown"` is precisely the
-        // case where no rung answered: the Win32 probe could not be asked, the
-        // caller's own getter did not time out, and event-pong staleness is
-        // not evidence (either the renderer is gone or it has never ponged).
-        // Publishing `false` there would be a claim nobody made.
-        wedged: if reason == "unknown" {
-            None
-        } else {
-            Some(wedged)
-        },
+        // UNKNOWN travels as UNKNOWN. When nothing fired, the only rung that
+        // can say "not wedged" is the Win32 probe, so `wedged` IS the probe's
+        // answer: `Some(false)` when it came back (`"pumping"`), `None` when
+        // it could not be asked (`"unknown"`, `"ping_not_emitted"`).
+        // Publishing `false` without the probe would be a claim nobody made.
+        wedged: if fired { Some(true) } else { i.probe_wedged },
         reason,
     }
 }
@@ -1364,14 +1657,20 @@ pub fn native_ui_liveness_now(last_pong: &std::sync::atomic::AtomicU64) -> Nativ
         .as_millis() as u64;
     let last_pong = last_pong.load(std::sync::atomic::Ordering::Relaxed);
     let last_event_pong = last_event_pong();
-    classify_native_ui(NativeUiInputs {
-        probe_wedged: native_ui_probe_verdict(),
-        window_getter_unresponsive: false,
-        last_pong,
-        pong_age_ms: now_ms.saturating_sub(last_pong),
-        last_event_pong,
-        event_pong_age_ms: now_ms.saturating_sub(last_event_pong),
-    })
+    let ping = ping_ask_at(now_ms);
+    apply_app_runtime_starvation(
+        classify_native_ui(NativeUiInputs {
+            probe_wedged: native_ui_probe_verdict(),
+            window_getter_unresponsive: false,
+            last_pong,
+            pong_age_ms: now_ms.saturating_sub(last_pong),
+            last_event_pong,
+            event_pong_age_ms: now_ms.saturating_sub(last_event_pong),
+            ping,
+        }),
+        app_runtime_starved_now(),
+        app_runtime_starved_since_last_event_pong_ms(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,9 +1751,10 @@ pub fn native_ui_liveness_now(last_pong: &std::sync::atomic::AtomicU64) -> Nativ
 ///
 /// All four sinks (`/health`, the operations heartbeat, the web-backend
 /// heartbeat relay, and the UI-Bridge diagnostics surfaces) call this so their
-/// `derived_status` stays in lockstep. Only the `/health` handler passes a
-/// probed `pg_reachable` and `pg_schema_ok`; the others pass `None`, so a
-/// reachable-but-unmigrated database degrades `/health` alone. All four DO pass a real
+/// `derived_status` stays in lockstep. All four read `pg_reachable` and
+/// `pg_schema_ok` from the same cached PG health snapshot
+/// (`database::pg::health`), so a down or unmigrated database degrades every
+/// sink, not `/health` alone. All four DO pass a real
 /// `ui_dead` — the heartbeat sinks especially, since nothing polls `/health`
 /// on an end user's machine and the heartbeats are the only path by which a
 /// dead UI is ever visible off-box. All four also pass a real
@@ -1512,6 +1812,15 @@ pub struct HealthInputs {
     /// runner whose every spawned session has no coord access, which is the
     /// defect the coord-credential posture exists to make visible.
     pub coord_credential_can_answer: Option<bool>,
+    /// The runtime-lag probe reports `app-rt` starved
+    /// (`runtime_lag::app_runtime_starved()`). `Some(true)` contributes
+    /// `degraded`, never `errored`: recreating a webview cannot fix a starved
+    /// runtime, so this signal triggers no recovery. `None` is UNKNOWN (not
+    /// registered, never ticked, or a sink that does not read it) and never
+    /// degrades. Plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3.
+    pub app_runtime_starved: Option<bool>,
 }
 
 pub fn compute_derived_status(i: &HealthInputs) -> &'static str {
@@ -1526,6 +1835,7 @@ pub fn compute_derived_status(i: &HealthInputs) -> &'static str {
         || matches!(i.pg_schema_ok, Some(false))
         || matches!(i.relay_connected, Some(false))
         || matches!(i.coord_credential_can_answer, Some(false))
+        || matches!(i.app_runtime_starved, Some(true))
     {
         "degraded"
     } else {
@@ -1592,6 +1902,255 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── app-rt starvation (plan 2026-10-19-runner-ui-wedge-signal-…, Phase 3) ──
+
+    fn fired_by_events(probe_wedged: Option<bool>) -> NativeUiLiveness {
+        NativeUiLiveness {
+            probe_wedged,
+            window_getter_unresponsive: false,
+            events_undelivered: true,
+            event_pong_age_ms: Some(UI_EVENT_DEAD_AFTER_MS + 1),
+            wedged: Some(true),
+            reason: "events_undelivered",
+        }
+    }
+
+    #[test]
+    fn a_starved_app_runtime_withdraws_the_events_undelivered_wedge() {
+        let v = apply_app_runtime_starvation(fired_by_events(None), Some(true), None);
+        assert!(!v.events_undelivered);
+        assert_eq!(v.wedged, None, "UNKNOWN, never wedged and never `false`");
+        assert_eq!(v.reason, "app_runtime_starved");
+    }
+
+    /// The 3 × dead cap binds the starved-now arm too: a hung main thread
+    /// that also starves `app-rt` must not hide the wedge forever.
+    #[test]
+    fn starvation_never_withdraws_a_pong_past_the_hard_cap() {
+        let cap = UI_EVENT_DEAD_AFTER_MS * 3;
+        let mut past = fired_by_events(None);
+        past.event_pong_age_ms = Some(cap + 1);
+        let v = apply_app_runtime_starvation(past, Some(true), None);
+        assert_eq!(v, past, "past the cap the wedge fires even while starved");
+        assert!(v.events_undelivered);
+        assert_eq!(v.wedged, Some(true));
+
+        let mut under = fired_by_events(None);
+        under.event_pong_age_ms = Some(cap);
+        let v = apply_app_runtime_starvation(under, Some(true), None);
+        assert!(
+            !v.events_undelivered,
+            "at/under the cap starvation withdraws"
+        );
+        assert_eq!(v.reason, "app_runtime_starved");
+    }
+
+    /// The cap does not override a measurement: a Win32 probe that answered
+    /// `Some(false)` keeps a stale, starved pong withdrawn past the cap.
+    #[test]
+    fn past_the_cap_a_probe_that_answered_pumping_still_withdraws() {
+        let cap = UI_EVENT_DEAD_AFTER_MS * 3;
+        let mut past = fired_by_events(Some(false));
+        past.event_pong_age_ms = Some(cap + 1);
+        let v = apply_app_runtime_starvation(past, Some(true), None);
+        assert!(!v.events_undelivered);
+        assert_eq!(v.wedged, Some(false));
+        assert_eq!(v.reason, "pumping");
+    }
+
+    /// The exemption covers the post-episode arm too: once the episode has
+    /// ended, a probe that answered `Some(false)` still keeps a recently
+    /// starved pong past the cap withdrawn.
+    #[test]
+    fn post_episode_past_the_cap_a_probe_that_answered_pumping_still_withdraws() {
+        let cap = UI_EVENT_DEAD_AFTER_MS * 3;
+        let mut past = fired_by_events(Some(false));
+        past.event_pong_age_ms = Some(cap + 1);
+        // Starved for all but 10 s of the pong's age: the un-starved age is small.
+        let v = apply_app_runtime_starvation(past, Some(false), Some(cap + 1 - 10_000));
+        assert!(!v.events_undelivered);
+        assert_eq!(v.wedged, Some(false));
+        assert_eq!(v.reason, "pumping");
+
+        // Without the measurement the cap still binds on this arm.
+        let mut unmeasured = fired_by_events(None);
+        unmeasured.event_pong_age_ms = Some(cap + 1);
+        let v = apply_app_runtime_starvation(unmeasured, Some(false), Some(cap + 1 - 10_000));
+        assert!(
+            v.events_undelivered,
+            "past the cap an unmeasured loop still fires"
+        );
+    }
+
+    /// A probe that measured the loop WEDGED past the cap keeps the rung.
+    #[test]
+    fn past_the_cap_a_probe_that_answered_wedged_keeps_the_rung() {
+        let cap = UI_EVENT_DEAD_AFTER_MS * 3;
+        let mut past = fired_by_events(Some(true));
+        past.event_pong_age_ms = Some(cap + 1);
+        let v = apply_app_runtime_starvation(past, Some(true), None);
+        assert!(v.events_undelivered);
+        assert_eq!(v.wedged, Some(true));
+    }
+
+    #[test]
+    fn under_starvation_a_probe_that_answered_still_reads_pumping() {
+        let v = apply_app_runtime_starvation(fired_by_events(Some(false)), Some(true), None);
+        assert!(!v.events_undelivered);
+        assert_eq!(v.wedged, Some(false));
+        assert_eq!(v.reason, "pumping");
+    }
+
+    #[test]
+    fn under_starvation_a_measured_wedge_still_fires() {
+        let mut probe = fired_by_events(Some(true));
+        probe.reason = "native_probe_wedged";
+        let v = apply_app_runtime_starvation(probe, Some(true), None);
+        assert_eq!(
+            v.wedged,
+            Some(true),
+            "the Win32 probe measured the loop directly"
+        );
+        assert_eq!(v.reason, "native_probe_wedged");
+        assert!(
+            !v.events_undelivered,
+            "the unmeasured rung is still withdrawn"
+        );
+
+        let mut getter = fired_by_events(None);
+        getter.window_getter_unresponsive = true;
+        getter.reason = "window_getter_unresponsive";
+        let v = apply_app_runtime_starvation(getter, Some(true), None);
+        assert_eq!(v.wedged, Some(true));
+        assert_eq!(v.reason, "window_getter_unresponsive");
+    }
+
+    #[test]
+    fn starvation_unknown_or_false_changes_nothing() {
+        for starved in [None, Some(false)] {
+            assert_eq!(
+                apply_app_runtime_starvation(fired_by_events(None), starved, None),
+                fired_by_events(None),
+                "starved={starved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_post_episode_window_withdraws_a_pong_stale_from_the_episode() {
+        let cadence = crate::ui_ping::UI_PING_CADENCE.as_millis() as u64;
+        let dead = UI_EVENT_DEAD_AFTER_MS;
+        // `fired_by_events` has a pong `dead + 1` old.
+        // Inside: 5 s of that age was starvation — un-starved age 85 s.
+        let v = apply_app_runtime_starvation(fired_by_events(None), Some(false), Some(5_000));
+        assert!(!v.events_undelivered, "inside the post-episode window");
+        assert_eq!(v.wedged, None);
+        assert_eq!(v.reason, "app_runtime_starved");
+        // Just inside the edge: un-starved age dead + cadence - 1.
+        let mut edge = fired_by_events(None);
+        edge.event_pong_age_ms = Some(dead + cadence + 9_999);
+        let v = apply_app_runtime_starvation(edge, None, Some(10_000));
+        assert!(!v.events_undelivered, "still inside the window");
+
+        // After: un-starved age reached dead + cadence — evidence again.
+        let v = apply_app_runtime_starvation(edge, Some(false), Some(9_999));
+        assert!(v.events_undelivered, "after the window the verdict stands");
+        assert_eq!(v.wedged, Some(true));
+        assert_eq!(v.reason, "events_undelivered");
+
+        // No starvation since the pong: not the episode's doing.
+        let v = apply_app_runtime_starvation(fired_by_events(None), Some(false), Some(0));
+        assert!(
+            v.events_undelivered,
+            "a pong with no starvation since stands"
+        );
+
+        // Hard cap: past 3 × dead the arm never applies, however much of the
+        // age was starvation.
+        let mut ancient = fired_by_events(None);
+        ancient.event_pong_age_ms = Some(dead * 3 + 1);
+        let v = apply_app_runtime_starvation(ancient, Some(false), Some(dead * 3));
+        assert!(v.events_undelivered, "the 3 × dead cap");
+
+        // UNKNOWN starvation since the pong, or no pong age: nothing changes.
+        assert_eq!(
+            apply_app_runtime_starvation(fired_by_events(None), Some(false), None),
+            fired_by_events(None)
+        );
+        let mut no_age = fired_by_events(None);
+        no_age.event_pong_age_ms = None;
+        assert_eq!(
+            apply_app_runtime_starvation(no_age, Some(false), Some(1_000)),
+            no_age
+        );
+    }
+
+    /// Recurring episodes must not mask a real wedge forever: only un-starved
+    /// time is discounted. A pong at t = 0, then two 30 s episodes 60 s apart
+    /// (t = 10..40 s and t = 100..130 s) with no pong since. The rung stays
+    /// withdrawn until the un-starved age reaches dead + one ping interval
+    /// (t = 153 s here), and fires from then on.
+    #[test]
+    fn recurring_episodes_delay_the_wedge_only_by_their_starved_time() {
+        let cadence = crate::ui_ping::UI_PING_CADENCE.as_millis() as u64;
+        let dead = UI_EVENT_DEAD_AFTER_MS;
+        let episodes = [(10_000u64, 40_000u64), (100_000, 130_000)];
+        let starved_by = |t: u64| -> u64 { episodes.iter().map(|&(s, e)| t.clamp(s, e) - s).sum() };
+        let total_starved = starved_by(u64::MAX / 2);
+        assert_eq!(total_starved, 60_000);
+        let fires_at = dead + cadence + total_starved;
+        // Only ages past `dead` matter: below it `events_undelivered` never
+        // fires in the first place.
+        let mut t = dead + 1;
+        while t <= 200_000 {
+            let mut v = fired_by_events(None);
+            v.event_pong_age_ms = Some(t);
+            let out = apply_app_runtime_starvation(v, None, Some(starved_by(t)));
+            if t < fires_at {
+                assert!(
+                    !out.events_undelivered,
+                    "t={t} ms: un-starved age {} < dead + cadence — withdrawn",
+                    t - starved_by(t)
+                );
+            } else {
+                assert!(
+                    out.events_undelivered,
+                    "t={t} ms: {} ms of un-starved time accumulated — the rung fires",
+                    t - starved_by(t)
+                );
+            }
+            t += 500;
+        }
+    }
+
+    #[test]
+    fn a_starved_app_runtime_degrades_and_never_errors() {
+        let starved = HealthInputs {
+            app_runtime_starved: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(compute_derived_status(&starved), "degraded");
+        for unknown in [None, Some(false)] {
+            assert_eq!(
+                compute_derived_status(&HealthInputs {
+                    app_runtime_starved: unknown,
+                    ..Default::default()
+                }),
+                "healthy",
+                "starved={unknown:?} must not degrade"
+            );
+        }
+        // A real error still outranks it.
+        assert_eq!(
+            compute_derived_status(&HealthInputs {
+                app_runtime_starved: Some(true),
+                native_ui_wedged: Some(true),
+                ..Default::default()
+            }),
+            "errored"
+        );
+    }
 
     #[tokio::test]
     async fn first_report_sets_count_and_timestamps() {
@@ -2353,6 +2912,11 @@ mod tests {
             pong_age_ms: 1_000,
             last_event_pong: SOME_PONG,
             event_pong_age_ms: 1_000,
+            // Pings still being sent, and a run of them unanswered for longer
+            // than the window began after the last event pong: the "we asked"
+            // half of the rule, so a test that stales the event pong alone
+            // still exercises `events_undelivered`.
+            ping: ASKED,
         }
     }
 
@@ -2405,6 +2969,248 @@ mod tests {
             "errored",
             "a wedged native loop must not report healthy just because the renderer pongs"
         );
+    }
+
+    // ---- 2026-10-19 ui-wedge plan, Phase 2: the verdict refuses an input it
+    // did not measure. A stale event pong is evidence about the loop only when
+    // pings were sent, unanswered, for the whole window and are still being
+    // sent. Enumerated: never emitted / last emit before the window / emits
+    // resumed after a gap (answer not due) / a run that began before the last
+    // event pong / asked for the whole window (fires) / the window boundary /
+    // the freshness boundary / probe answered / renderer gone / emit failures
+    // only.
+
+    /// `now` for the stale-event-pong fixtures.
+    const STALE_NOW: u64 = SOME_PONG + UI_EVENT_DEAD_AFTER_MS + 1;
+
+    fn ask(last_ok: u64, first_unanswered: u64, now: u64) -> PingAsk {
+        PingAsk {
+            last_ok,
+            last_ok_age_ms: now.saturating_sub(last_ok),
+            first_unanswered,
+            first_unanswered_age_ms: now.saturating_sub(first_unanswered),
+        }
+    }
+
+    /// Asked and unanswered for the whole window, still asking: fires. Built
+    /// against ONE instant, `ASKED_NOW`, so its four numbers agree.
+    const ASKED_NOW: u64 = SOME_PONG + 1 + UI_EVENT_DEAD_AFTER_MS;
+    const ASKED: PingAsk = PingAsk {
+        last_ok: ASKED_NOW - 100,
+        last_ok_age_ms: 100,
+        first_unanswered: SOME_PONG + 1,
+        first_unanswered_age_ms: ASKED_NOW - (SOME_PONG + 1),
+    };
+
+    /// Inputs for "renderer alive, event pong stale" with the ping half
+    /// supplied by the caller, at [`STALE_NOW`].
+    fn stale_event_pong(probe: Option<bool>, ping: PingAsk) -> NativeUiInputs {
+        NativeUiInputs {
+            probe_wedged: probe,
+            window_getter_unresponsive: false,
+            last_pong: STALE_NOW - 1,
+            pong_age_ms: 1,
+            last_event_pong: SOME_PONG,
+            event_pong_age_ms: UI_EVENT_DEAD_AFTER_MS + 1,
+            ping,
+        }
+    }
+
+    fn assert_not_fired(v: NativeUiLiveness, why: &str) {
+        assert!(!v.events_undelivered, "{why}");
+        assert_eq!(v.reason, "ping_not_emitted", "{why}");
+        assert_eq!(v.wedged, None, "{why}: UNKNOWN, never a claim");
+    }
+
+    #[test]
+    fn a_stale_event_pong_with_no_ping_ever_emitted_is_ping_not_emitted_not_wedged() {
+        let v = classify_native_ui(stale_event_pong(None, PingAsk::NONE));
+        assert_not_fired(v, "nobody asked");
+        assert_ne!(
+            compute_derived_status(&HealthInputs {
+                ui_dead: Some(false),
+                native_ui_wedged: v.wedged,
+                embedding_reachable: Some(true),
+                pg_reachable: Some(true),
+                ..Default::default()
+            }),
+            "errored",
+            "an unmeasured input must not drive `errored`"
+        );
+    }
+
+    #[test]
+    fn a_ping_last_emitted_before_the_window_does_not_fire() {
+        // The 2026-10-19 spaceship reading: no successful emit for 421 s.
+        let v = classify_native_ui(stale_event_pong(
+            None,
+            ask(SOME_PONG + 1, SOME_PONG + 1, STALE_NOW + 330_000),
+        ));
+        assert_not_fired(v, "the ping stopped long ago");
+    }
+
+    #[test]
+    fn emits_resumed_after_a_gap_do_not_fire_before_their_answer_is_due() {
+        // The ping thread came back 5 ms ago after a long silence.
+        let v = classify_native_ui(stale_event_pong(
+            None,
+            ask(STALE_NOW - 5, STALE_NOW - 5, STALE_NOW),
+        ));
+        assert_not_fired(v, "one emit 5 ms ago has not had time to be answered");
+        // And 89 s into the new run it still has not.
+        let v = classify_native_ui(stale_event_pong(
+            None,
+            ask(
+                STALE_NOW - 1_000,
+                STALE_NOW - (UI_EVENT_DEAD_AFTER_MS - 1_000),
+                STALE_NOW,
+            ),
+        ));
+        assert_not_fired(v, "a run shorter than the window");
+    }
+
+    #[test]
+    fn a_run_that_began_before_the_last_event_pong_does_not_fire() {
+        // The run's first emit was answered (the pong came after it).
+        for first in [SOME_PONG - 1, SOME_PONG] {
+            let v = classify_native_ui(stale_event_pong(
+                None,
+                ask(STALE_NOW - 100, first, STALE_NOW),
+            ));
+            assert_not_fired(v, "that run was answered by the last event pong");
+        }
+    }
+
+    #[test]
+    fn pings_sent_and_unanswered_for_the_whole_window_fire() {
+        let v = classify_native_ui(stale_event_pong(None, ASKED));
+        assert!(v.events_undelivered, "we asked and nobody answered");
+        assert_eq!(v.reason, "events_undelivered");
+        assert_eq!(v.wedged, Some(true));
+    }
+
+    #[test]
+    fn the_unanswered_run_boundary_is_inclusive_at_the_event_dead_window() {
+        let at = PingAsk {
+            first_unanswered_age_ms: UI_EVENT_DEAD_AFTER_MS,
+            ..ASKED
+        };
+        assert_eq!(
+            classify_native_ui(stale_event_pong(None, at)).reason,
+            "events_undelivered"
+        );
+        let short = PingAsk {
+            first_unanswered_age_ms: UI_EVENT_DEAD_AFTER_MS - 1,
+            ..ASKED
+        };
+        assert_eq!(
+            classify_native_ui(stale_event_pong(None, short)).reason,
+            "ping_not_emitted"
+        );
+    }
+
+    #[test]
+    fn the_ping_must_still_be_sent_now() {
+        let fresh = PingAsk {
+            last_ok_age_ms: PING_EMIT_FRESH_MS,
+            ..ASKED
+        };
+        assert_eq!(
+            classify_native_ui(stale_event_pong(None, fresh)).reason,
+            "events_undelivered"
+        );
+        let stopped = PingAsk {
+            last_ok_age_ms: PING_EMIT_FRESH_MS + 1,
+            ..ASKED
+        };
+        assert_not_fired(
+            classify_native_ui(stale_event_pong(None, stopped)),
+            "the ping thread stopped after a long unanswered run",
+        );
+    }
+
+    #[test]
+    fn a_probe_that_answered_outranks_ping_not_emitted() {
+        let v = classify_native_ui(stale_event_pong(Some(false), PingAsk::NONE));
+        assert_eq!(
+            v.reason, "pumping",
+            "the measured round trip wins over the unmade inference"
+        );
+        assert_eq!(v.wedged, Some(false));
+    }
+
+    #[test]
+    fn a_gone_renderer_stays_the_dead_webview_mode_whatever_the_ping_says() {
+        for ping in [PingAsk::NONE, ASKED] {
+            let v = classify_native_ui(NativeUiInputs {
+                pong_age_ms: UI_DEAD_AFTER_MS + 1,
+                last_pong: SOME_PONG,
+                ..stale_event_pong(None, ping)
+            });
+            assert!(!v.events_undelivered);
+            assert_eq!(
+                v.reason, "unknown",
+                "the renderer is gone — `ui_dead` owns this"
+            );
+            assert_eq!(v.wedged, None);
+        }
+    }
+
+    #[test]
+    fn emit_failures_only_never_fire_the_native_verdict() {
+        // Every emit failed: `PING_EMIT_OK_MS` stays 0. The delivery verdict
+        // says `Undeliverable`; the native verdict must not say wedged.
+        let delivery = classify_ping_delivery(PingDeliveryInputs {
+            last_emit_ok_ms: 0,
+            last_emit_fail_ms: STALE_NOW - 1,
+            now_ms: STALE_NOW,
+            fd: FdPressureInputs::UNMEASURED,
+        });
+        assert_eq!(delivery, PingDelivery::Undeliverable);
+        assert_not_fired(
+            classify_native_ui(stale_event_pong(None, PingAsk::NONE)),
+            "nothing was delivered to answer",
+        );
+    }
+
+    #[test]
+    fn an_emit_opens_an_unanswered_run_only_after_an_answer() {
+        // (first, last_event_pong, now) -> the run's start after an emit at `now`.
+        let cases: &[(&str, u64, u64, u64, u64)] = &[
+            ("no run yet, never answered: opens", 0, 0, 1_000, 1_000),
+            ("no run yet, answered before: opens", 0, 500, 1_000, 1_000),
+            (
+                "open run, no pong since: keeps its start",
+                400,
+                300,
+                1_000,
+                400,
+            ),
+            (
+                "open run, pong at its start: closed, a new one opens",
+                400,
+                400,
+                1_000,
+                1_000,
+            ),
+            (
+                "open run, pong after its start: closed, a new one opens",
+                400,
+                900,
+                1_000,
+                1_000,
+            ),
+        ];
+        for &(why, first, pong, now, want) in cases {
+            assert_eq!(next_first_unanswered(first, pong, now), want, "{why}");
+        }
+        // A run kept open across many emits still reports its FIRST emit, so
+        // its age grows with the whole unanswered stretch.
+        let mut first = 0;
+        for now in [10_000, 13_000, 16_000, 19_000] {
+            first = next_first_unanswered(first, 5_000, now);
+        }
+        assert_eq!(first, 10_000);
     }
 
     /// The mirror-image mode must NOT be reclassified. When the browser
@@ -2628,6 +3434,7 @@ mod tests {
             pong_age_ms: 0,
             last_event_pong: 0,
             event_pong_age_ms: 0,
+            ping: PingAsk::NONE,
         });
         assert_eq!(v.reason, "unknown", "precondition: nothing was established");
         assert_eq!(
@@ -2770,6 +3577,23 @@ mod tests {
     }
 
     #[test]
+    fn a_success_older_than_the_death_window_is_unknown_not_delivered() {
+        // 2026-10-19, spaceship: the ping task starved on `app-rt` and no
+        // emit succeeded for 421 s, yet `pingDelivery` read `ping_delivered`.
+        // An old success says nothing about delivery now.
+        assert_eq!(pd(NOW - (UI_DEAD_AFTER_MS + 1), 0), PingDelivery::Unknown);
+        assert_eq!(
+            pd(NOW - UI_DEAD_AFTER_MS, 0),
+            PingDelivery::Corroborated,
+            "boundary inclusive"
+        );
+        assert!(
+            !pd(NOW - (UI_DEAD_AFTER_MS + 1), 0).suppresses_recovery(),
+            "UNKNOWN still recovers"
+        );
+    }
+
+    #[test]
     fn no_success_ever_recorded_never_reads_as_delivered() {
         // `Corroborated` asserts the ping WAS delivered. A record with zero
         // successful emits cannot support that, however old its failures are.
@@ -2907,7 +3731,7 @@ mod tests {
         // the 2026-09-01 plan's Phase A specified.
         //
         // `classify_native_ui` computes
-        //   `events_undelivered = renderer_alive && events_stale`
+        //   `events_undelivered = renderer_alive && events_stale && ping_asked`
         // and `renderer_alive` is `last_pong > 0 && !ui_stale(.., UI_DEAD_AFTER_MS)`,
         // which is exactly `!ui_dead`. So `events_undelivered` is FALSE at
         // every instant `ui_dead` is TRUE: the two are mutually exclusive by
@@ -2933,6 +3757,10 @@ mod tests {
                     pong_age_ms,
                     last_event_pong: 1,
                     event_pong_age_ms,
+                    // Pings sent and unanswered for the whole window: the
+                    // "we asked" half holds, so only `renderer_alive` can
+                    // keep `events_undelivered` false on these rows.
+                    ping: ASKED,
                 });
                 assert!(
                     ui_stale(1, pong_age_ms, UI_DEAD_AFTER_MS),
@@ -3352,6 +4180,7 @@ mod tests {
             pong_age_ms: now - main_last,
             last_event_pong: now,
             event_pong_age_ms: 0,
+            ping: PingAsk::NONE,
         });
         assert_ne!(v.wedged, Some(true), "a pumping loop must not read wedged");
         assert!(!v.events_undelivered);

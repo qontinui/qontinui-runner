@@ -1,0 +1,198 @@
+{
+ "id": "E-CR1",
+ "cell": "mix2",
+ "title": "E-CR1 cell mix2: S reads armed exactly when work is scheduled",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CR1",
+  "note": "the mix2 cell's S reconstruction from its content-free trim (keepalive on, launch-env.txt); the session is set finished and attended so S alone decides: armed -> D13 finished_yet_armed, empty -> Close. Armed samples 2 s before the first and last fire; the end sample at the end event + the record's needed window.",
+  "files": [
+   {
+    "path": "experiments/E-CR1/mix2/transcript.trim.jsonl",
+    "sha256": "b5974f726f2bccec8324176041357f5a452b0ad9acfec047ca223e48a66f26c4"
+   },
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   },
+   {
+    "path": "experiments/E-CR1/results.json",
+    "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+   },
+   {
+    "path": "experiments/E-CR1/launch-env.txt",
+    "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 2.2921,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed",
+    "axes_absent": {
+     "selfcont": "KeepaliveInferred"
+    }
+   }
+  },
+  {
+   "now": 4.292433,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed",
+    "axes_absent": {
+     "selfcont": "KeepaliveInferred"
+    }
+   }
+  },
+  {
+   "now": 51.239333,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed",
+    "axes_absent": {
+     "selfcont": "KeepaliveInferred"
+    }
+   }
+  }
+ ],
+ "t0_ms": 1795737909640,
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -1
+   ],
+   "keepalive_flag": "true",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": 1.0,
+     "origin": "human"
+    },
+    {
+     "r": "cron_create",
+     "at": 1.038633,
+     "id": "f5168632",
+     "next": 2.318017,
+     "interval_min": 1,
+     "recurring": true,
+     "durable": false,
+     "max_age_days": 30.0
+    },
+    {
+     "r": "turn_end",
+     "at": 1.050667,
+     "loop": false
+    },
+    {
+     "r": "open",
+     "at": 1.428933,
+     "origin": "human"
+    },
+    {
+     "r": "turn_end",
+     "at": 1.450067,
+     "loop": true
+    },
+    {
+     "r": "cron_fired",
+     "at": 2.325433,
+     "id": "f5168632"
+    },
+    {
+     "r": "queue",
+     "at": 2.325467,
+     "id": "q1"
+    },
+    {
+     "r": "queue",
+     "at": 2.325633,
+     "id": "q1",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 2.325867,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 2.34245,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 3.3256,
+     "id": "f5168632"
+    },
+    {
+     "r": "queue",
+     "at": 3.325633,
+     "id": "q2"
+    },
+    {
+     "r": "queue",
+     "at": 3.32575,
+     "id": "q2",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 3.325933,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 3.341533,
+     "loop": false
+    },
+    {
+     "r": "cron_fired",
+     "at": 4.325767,
+     "id": "f5168632"
+    },
+    {
+     "r": "queue",
+     "at": 4.325783,
+     "id": "q3"
+    },
+    {
+     "r": "queue",
+     "at": 4.325967,
+     "id": "q3",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 4.32625,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 4.341167,
+     "loop": false
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "TypedTickArms"
+   ],
+   "why": "the typed tick arms a keepalive"
+  }
+ ]
+}
