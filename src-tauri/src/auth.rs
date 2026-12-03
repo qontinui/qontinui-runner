@@ -2461,6 +2461,30 @@ impl HeldDeviceTenants {
         Ok(held)
     }
 
+    /// Every tenant a READABLE route positively holds — the slot tenants, plus
+    /// the default binding when the legacy slot is its credential — beside why
+    /// [`Self::set`] could not complete, if it could not. The positive half is
+    /// [`Self::set`]'s own composition read route by route, so a tenant in it
+    /// is held (as [`Self::holds`] would answer `true`) even while another
+    /// route is unreadable. A tenant outside it is "not held" only when the
+    /// second half is `None`: AT LEAST AS STRICT as [`Self::holds`], never
+    /// looser (an unreadable legacy slot leaves every outside tenant unknown,
+    /// where `holds` would answer `false` for one the default binding cannot
+    /// be). Plan `2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to`
+    /// Phase 6: the ceiling a routed coord answer is judged against.
+    pub(crate) fn positively_held(
+        &self,
+    ) -> (std::collections::BTreeSet<Uuid>, Option<HeldTenantsUnknown>) {
+        let mut held: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        if let Ok(slots) = &self.slots {
+            held.extend(slots.iter().copied());
+        }
+        if let (BindingTenantRead::Bound(d), Ok(true)) = (self.default_binding, &self.legacy_slot) {
+            held.insert(d);
+        }
+        (held, self.set().err())
+    }
+
     /// Does this runner hold a credential for `tenant`? A positive read on
     /// either route answers `true` even when the other route is unreadable;
     /// `false` requires every route that could hold it to have been read.
@@ -4440,6 +4464,67 @@ mod bearer_selection_tests {
             ..unreadable
         };
         assert_eq!(slotted.holds(a), Ok(true));
+    }
+
+    /// `positively_held` is `set`'s composition read route by route: what a
+    /// readable route holds is held even when another route is unreadable,
+    /// and the unreadable route is named rather than read as an empty set.
+    #[test]
+    fn positively_held_keeps_each_readable_route_and_names_the_unreadable_one() {
+        let mgr = create_test_auth_manager("positively_held_routes");
+        let (a, b, c) = (tenant(0x71), tenant(0x72), tenant(0x73));
+        store_legacy_only(&mgr, &a);
+        let full = HeldDeviceTenants {
+            slots: Ok(vec![b]),
+            ..HeldDeviceTenants::read_with(&mgr, BindingTenantRead::Bound(a))
+        };
+        let (held, unread) = full.positively_held();
+        assert_eq!(held, [a, b].into_iter().collect());
+        assert_eq!(unread, None);
+        assert_eq!(
+            Ok(held),
+            full.set(),
+            "agrees with set() when every route reads"
+        );
+        assert!(!full.positively_held().0.contains(&c));
+
+        // An unreadable slot store keeps the legacy route's tenant and names
+        // the store; an unreadable legacy slot keeps the slots and names it.
+        let no_store = HeldDeviceTenants {
+            slots: Err("locked".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_store.positively_held(),
+            (
+                [a].into_iter().collect(),
+                Some(HeldTenantsUnknown::SlotStore("locked".into()))
+            )
+        );
+        let no_legacy = HeldDeviceTenants {
+            legacy_slot: Err("io".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_legacy.positively_held(),
+            (
+                [b].into_iter().collect(),
+                Some(HeldTenantsUnknown::LegacySlot("io".into()))
+            )
+        );
+        // An unknown default binding: the slots are still held, the binding
+        // is named.
+        let unknown_default = HeldDeviceTenants {
+            default_binding: BindingTenantRead::Unknown,
+            ..full
+        };
+        assert_eq!(
+            unknown_default.positively_held(),
+            (
+                [b].into_iter().collect(),
+                Some(HeldTenantsUnknown::DefaultBinding)
+            )
+        );
     }
 
     /// Re-review P2. A CLAIMLESS legacy token is served for the default binding

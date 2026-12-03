@@ -1,0 +1,104 @@
+{
+ "id": "E-LM1",
+ "cell": "t7-copies",
+ "title": "9bb2e358 (T7): the countdown armed in the .claude-gmail copy, the session migrated to .claude-lukas where the turn continued: merged by session id it is not parked",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-LM1",
+  "note": "§5.2: read alone the gmail copy still says Limit{armed} at 14:30Z; merged by session id it reads not-parked",
+  "files": [
+   {
+    "path": "experiments/E-LM1.md",
+    "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+   },
+   {
+    "path": "experiments/E-LM1/elm1_replay.py",
+    "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D16",
+    "action": "observe",
+    "axes": {
+     "parked": "None"
+    }
+   }
+  }
+ ],
+ "state": {
+  "mode": "unknown"
+ },
+ "dials": {
+  "budgets": []
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -50,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -50,
+   "finished": "false"
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    12,
+    222,
+    -9
+   ],
+   "emit": [
+    "parked"
+   ],
+   "copies": [
+    [
+     {
+      "r": "open",
+      "at": -12,
+      "origin": "human"
+     },
+     {
+      "r": "quota",
+      "at": -10,
+      "resets_at": 150,
+      "limit_type": "seven_day",
+      "account": "gmail"
+     },
+     {
+      "r": "notice",
+      "at": -9.95,
+      "resets_at": 150
+     }
+    ],
+    [
+     {
+      "r": "open",
+      "at": -8,
+      "origin": "human"
+     },
+     {
+      "r": "reply",
+      "at": -7.5
+     }
+    ]
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "KeyPOnTranscriptFile"
+   ],
+   "why": "P keyed on one transcript file: the migrated session reads parked on a countdown that no longer exists"
+  }
+ ]
+}

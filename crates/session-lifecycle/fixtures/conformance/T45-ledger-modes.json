@@ -1,0 +1,148 @@
+{
+ "id": "T45",
+ "cell": "ledger-modes",
+ "title": "T45's five cells across ledger modes: the kernel's reading of what C2 serves (each cell a step)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T45 | a finished session whose two heads were pushed, one before the ledger existed and one while it ran `shadow` (its shadow item reading `Pending`), both green in the per-head CI verdict; a second cell with one head first seen inside the live interval that has no ledger item; a third with a host-recorded push attribution does not cover (X4, round 3); a fourth after a rollback `live → shadow`: one head first seen after the rollback, one first seen in the earlier live interval whose item still reads `Pending`, both green in the per-head CI verdict (m-4, NC3-5); a fifth after go-live: a pre-live head whose checks never reported, backfilled by P9a-2 with its first-seen time (NC4-1) | the first and fourth cells: Close after g (P16b-1) in `legacy`, `shadow` and `live` alike; the second and third: `O = Unknown` → never Close; the fifth: held until L4's `Deferred{ci_never_reported}` at 24 h, then Close after g (P16b-2) | read the shadow item as authority, or require a ledger item for every head (the first cell then never closes); read an in-interval head from the CI verdict, or ignore the uncovered push (the second or third cell then closes); read a stale item after a rollback as authority (the fourth cell then never closes); drop the backfill or ignore its deferral (the fifth cell then never closes) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "h1",
+     "kind": "ci_first_verdict",
+     "state": "done"
+    },
+    {
+     "id": "h2",
+     "kind": "ci_first_verdict",
+     "state": "done"
+    }
+   ]
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D0",
+    "action": "observe"
+   },
+   "items": [],
+   "events": [
+    {
+     "ev": "owned",
+     "at": 0.5,
+     "unknown": "in_interval_head_without_item"
+    }
+   ]
+  },
+  {
+   "now": 2,
+   "expect": {
+    "rule": "D0",
+    "action": "observe"
+   },
+   "events": [
+    {
+     "ev": "owned",
+     "at": 1.5,
+     "unknown": "unattributed_push"
+    }
+   ]
+  },
+  {
+   "now": 3,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "h1",
+     "kind": "ci_first_verdict",
+     "state": "done"
+    }
+   ],
+   "events": [
+    {
+     "ev": "owned",
+     "at": 2.5
+    }
+   ]
+  },
+  {
+   "now": 4,
+   "expect": {
+    "rule": "D17",
+    "action": "observe"
+   },
+   "items": [
+    {
+     "id": "h1",
+     "kind": "ci_first_verdict",
+     "state": "pending",
+     "until": -1,
+     "hold": true
+    }
+   ]
+  },
+  {
+   "now": 1440,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "items": [
+    {
+     "id": "h1",
+     "kind": "ci_first_verdict",
+     "state": "deferred",
+     "detail": "ci_never_reported"
+    }
+   ]
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "read the shadow item as authority, or require a ledger item for every head (cell 1)",
+   "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+  },
+  {
+   "mutation": "read an in-interval head from the CI verdict, or ignore the uncovered push (cells 2, 3)",
+   "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+  },
+  {
+   "mutation": "read a stale item after a rollback as authority (cell 4)",
+   "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+  },
+  {
+   "mutation": "drop the backfill or ignore its deferral (cell 5)",
+   "lands_in": "Phase 65 (C2 reads ledger items only for heads first seen in the live interval; T45's cells)"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "ReadOwnedUnknownAsKnown"
+   ],
+   "why": "the UNKNOWN owned axis read as known: cells 2 and 3 close"
+  },
+  {
+   "mutations": [
+    "TimeCapEndsHold"
+   ],
+   "why": "a time cap ends cell 5's hold before L4's deferral"
+  }
+ ]
+}

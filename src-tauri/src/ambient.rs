@@ -177,6 +177,8 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_CENSUS_CHUNK_ROWS",
     "QONTINUI_CENSUS_CHUNK_SECS",
     "QONTINUI_CENSUS_POST_TIMEOUT_SECS",
+    // Read through `terminal::child_path::SHELL_READ_ENV`.
+    "QONTINUI_CHILD_PATH_SHELL_READ",
     // Read through `ci_node::cgroup::CGROUP_ROOT_ENV`, by `ci_node` and by the
     // slice telemetry's CPU attribution (`fleet::slice_telemetry::cpu`).
     "QONTINUI_CI_CGROUP_ROOT",
@@ -329,6 +331,7 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_WORKTREE_PRUNE_INTERVAL_SECS",
     "QONTINUI_WORKTREE_RECLAIM_ACTIVITY_WINDOW_SECS",
     "QONTINUI_WORKTREE_RECLAIM_INTERVAL_SECS",
+    "QONTINUI_WORKTREE_RECLAIM_PULL_TIMEOUT_SECS",
     "QONTINUI_WORKTREE_ROOT",
     "QONTINUI_WORLD_STATE_VERIFIER",
     "QONTINUI_WORLD_STATE_VERIFIER_ENDPOINT",
@@ -2409,11 +2412,14 @@ mod tests {
         ),
         (
             "commands/ai_settings.rs",
-            3,
-            "`default_claude_config_dir`: Claude Code's own `~/.claude` (the user's Claude login), \
-             plus the two `probe_account_usage` reads of the account identity in \
-             `~/.claude.json` (`account_hash_for`) — Claude Code's own file, reported, never \
-             runner state",
+            1,
+            "`default_claude_config_dir`: Claude Code's own `~/.claude` (the user's Claude login)",
+        ),
+        (
+            "ai_provider/usage_probe.rs",
+            2,
+            "the two `probe_account_usage` reads of the account identity in `~/.claude.json` \
+             (`account_hash_for`) — Claude Code's own file, reported, never runner state",
         ),
         (
             "claude_session/workspace_trust.rs",

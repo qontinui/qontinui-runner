@@ -101,9 +101,7 @@
 //! counts — coord pacing this runner is not coord refusing the row). The kinds
 //! that retry a 429 are `output_chunk` (any 429 whose body `error` is not
 //! `warm_quota_exceeded` or `transcript_sync_disabled` — those two are standing
-//! tenant answers and ACK-drop the chunk, except a `transcript_sync_disabled`
-//! carrying `column_missing: true`, coord's deploy-window stand-in, which is
-//! retried) and the session LIFECYCLE kinds
+//! tenant answers and ACK-drop the chunk) and the session LIFECYCLE kinds
 //! `started` / `state_change` / `closed` / `finished` ([`is_lifecycle_kind`]),
 //! whose loss would leave coord's row wrong for good;
 //! every other kind treats a 429 as coord refusing the row and ACK-drops it:
@@ -1376,65 +1374,69 @@ pub(crate) fn is_lifecycle_kind(kind: &str) -> bool {
 /// indefinitely — so both ACK-drop the chunk. Any other 429 (an edge or proxy
 /// rate limit, or a body that is not coord's JSON) stays retryable.
 ///
-/// One exception, read from the body rather than the code: coord sends the
-/// SAME `transcript_sync_disabled` code with `"column_missing": true` during
-/// the deploy window in which `coord.tenant_policies.transcript_sync_enabled`
-/// is not provisioned yet (`transcript_sync_refusal` in qontinui-coord
-/// `crates/coord/src/sessions.rs` fails closed there). That is not an admin
-/// decision and clears on its own when the migration lands, so it stays a
-/// retried `Transport` — only `column_missing` false or absent ACK-drops.
+/// coord's ingest-side egress refusal also arrives as `transcript_sync_disabled`,
+/// with `"reason": "egress_off"` (qontinui-coord `crates/coord/src/sessions.rs`
+/// `session_output_refusal`: the wire `error` stays `transcript_sync_disabled`
+/// for both streams so a parsing runner ACK-drops it).
+/// [`output_chunk_429_is_egress_off`] takes that body first, to name it; a
+/// `transcript_sync_disabled` with any other `reason`, or none (an older coord),
+/// ACK-drops here. Any other key coord sends — `column_missing` included, which
+/// coord's egress refusal always sends `false` — is not read.
 const OUTPUT_CHUNK_TERMINAL_429_REASONS: [&str; 2] =
     ["warm_quota_exceeded", "transcript_sync_disabled"];
 
 /// coord's JSON answer to a 429 on `POST /sessions/:id/output`, parsed from
-/// its `error` field (never a substring of the raw body).
+/// its `error` and `reason` fields (never a substring of the raw body).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutputChunk429 {
     /// coord's `error` code, verbatim.
     pub error: String,
-    /// `true` only when the body carries `"column_missing": true` — the
-    /// deploy-window stand-in for `transcript_sync_disabled`.
-    pub column_missing: bool,
+    /// coord's `reason`, when it sends one as a string: `egress_off` names the
+    /// tenant switch that refused (see [`output_chunk_429_is_egress_off`]).
+    pub reason: Option<String>,
 }
 
 impl OutputChunk429 {
     /// The reason this refusal ACK-drops the chunk, or `None` when it is
     /// retryable (see [`OUTPUT_CHUNK_TERMINAL_429_REASONS`]).
     fn terminal_reason(&self) -> Option<&'static str> {
-        if self.error == "transcript_sync_disabled" && self.column_missing {
-            return None;
-        }
         OUTPUT_CHUNK_TERMINAL_429_REASONS
             .iter()
             .copied()
             .find(|r| *r == self.error)
     }
 
-    /// Human-readable reason for a log line.
+    /// Human-readable reason for a log line: the `error` code, with coord's
+    /// `reason` beside it when it sent one (`transcript_sync_disabled
+    /// (egress_off)`).
     fn label(&self) -> String {
-        if self.column_missing {
-            format!("{} (coord column not provisioned yet)", self.error)
-        } else {
-            self.error.clone()
+        match &self.reason {
+            Some(reason) => format!("{} ({reason})", self.error),
+            None => self.error.clone(),
         }
     }
 }
 
-/// Parse an `output_chunk` 429 response body into coord's `error` code (and
-/// its `column_missing` flag). `None` when the body is not JSON or carries no
-/// string `error` — an intermediary's page, or a bare edge rate limit.
+/// Parse an `output_chunk` 429 response body into coord's `error` code and
+/// its `reason`. `None` when the body is not JSON or carries no string
+/// `error` — an intermediary's page, or a bare edge rate limit.
 pub(crate) fn parse_output_chunk_429(body: &str) -> Option<OutputChunk429> {
     let parsed: JsonValue = serde_json::from_str(body).ok()?;
     let error = parsed.get("error")?.as_str()?.to_string();
-    let column_missing = parsed
-        .get("column_missing")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-    Some(OutputChunk429 {
-        error,
-        column_missing,
-    })
+    let reason = parsed
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    Some(OutputChunk429 { error, reason })
 }
+
+/// coord's ingest-side egress refusal of a transcript-stream `output_chunk`,
+/// verbatim in shape (qontinui-coord `crates/coord/src/sessions.rs`
+/// `session_output_refusal`): the contract fixture the 429 tests read, here
+/// and in `output_pipe`. coord's pty-stream body differs only in `stream`,
+/// `domain` and `detail`, none of which the parser reads.
+#[cfg(test)]
+pub(crate) const COORD_EGRESS_REFUSAL_429: &str = r#"{"error":"transcript_sync_disabled","reason":"egress_off","stream":"transcript","domain":"egress_transcript_sync","column_missing":false,"resolved_scope":"tenant","default_source":null,"detail":"this tenant's egress_transcript_sync switch is off"}"#;
 
 /// Return the parsed `error` field of an `output_chunk` 429 body when it is
 /// a terminal refusal (see [`OUTPUT_CHUNK_TERMINAL_429_REASONS`]). Reads the
@@ -1445,17 +1447,21 @@ fn output_chunk_terminal_429_reason(body: &str) -> Option<&'static str> {
     parse_output_chunk_429(body)?.terminal_reason()
 }
 
-/// Whether an `output_chunk` 429 is coord's ingest-side egress refusal. Reads
-/// the parsed `error` field, never a substring: a proxy page or a
-/// `{"error":"rate_limited","detail":"…egress_off…"}` body that merely
-/// mentions the reason stays retryable rather than losing the chunk.
+/// Whether an `output_chunk` 429 is coord's ingest-side egress refusal:
+/// `transcript_sync_disabled` with `reason: "egress_off"`, the shape coord's
+/// `session_output_refusal` sends for both streams. Reads parsed fields, never
+/// a substring: a proxy page, or a `rate_limited` body whose `reason` or
+/// `detail` merely mentions egress_off, stays retryable rather than losing
+/// the chunk.
 fn output_chunk_429_is_egress_off(body: &str) -> bool {
-    parse_output_chunk_429(body).is_some_and(|p| p.error == "egress_off")
+    parse_output_chunk_429(body).is_some_and(|p| {
+        p.error == "transcript_sync_disabled" && p.reason.as_deref() == Some("egress_off")
+    })
 }
 
 /// The reason to NAME in a log line for an `output_chunk` 429: coord's parsed
-/// `error` code (annotated when it is the deploy-window `column_missing`
-/// stand-in), or a generic "rate limited" when the body carries none.
+/// `error` code (with its `reason` when coord sent one), or a generic "rate
+/// limited" when the body carries none.
 pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
     parse_output_chunk_429(body)
         .map(|p| p.label())
@@ -2908,9 +2914,8 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                     );
                     return PushOutcome::Acked;
                 }
-                // Any other 429 (proxy / edge rate limit, or the
-                // deploy-window `transcript_sync_disabled` with
-                // `column_missing: true`) is transient — keep the row and
+                // Any other 429 (a proxy or edge rate limit, or a body that
+                // is not coord's JSON) is transient — keep the row and
                 // retry, same as a 5xx.
                 return PushOutcome::Transport(format!("{status}: {detail}"));
             }
@@ -3181,19 +3186,25 @@ pub(crate) async fn drain_body(mut resp: reqwest::Response) {
 }
 
 /// A reqwest transport failure rendered with its FULL source chain
-/// ([`crate::util::error_chain::error_chain`]) and a leading `[timeout]` /
-/// `[connect]` tag, so a log line and `/health` `sessionOutbox.lastFailure`
-/// say WHICH transport fault it was instead of reqwest's generic
-/// "error sending request for url (…)".
+/// ([`crate::util::error_chain::error_chain`]) and a leading `[<kind>]` tag —
+/// `timeout` | `connect` | `dns` | `tls` | `body` | `other` — so a log line and
+/// `/health` `sessionOutbox.lastFailure` say WHICH transport fault it was
+/// instead of reqwest's generic "error sending request for url (…)".
+///
+/// The kind is the ONE runner classifier,
+/// `qontinui_runner_lib::outbound_net::failure_kind` (plan
+/// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+/// Phase 0 item 4, which absorbed the `[timeout]` / `[connect]` split that
+/// used to live here).
 pub(crate) fn transport_error(e: &reqwest::Error) -> String {
-    let chain = crate::util::error_chain::error_chain(e);
-    if e.is_timeout() {
-        format!("[timeout] {chain}")
-    } else if e.is_connect() {
-        format!("[connect] {chain}")
-    } else {
-        chain
-    }
+    tagged_transport_error(qontinui_runner_lib::outbound_net::failure_kind(e), e)
+}
+
+/// The rendering half of [`transport_error`], over any error chain, so a
+/// chain a real `reqwest::Error` cannot be built with (an OS connect timeout)
+/// is testable end to end through [`classify_push_failure`].
+fn tagged_transport_error(kind: &str, e: &(dyn std::error::Error + 'static)) -> String {
+    format!("[{kind}] {}", crate::util::error_chain::error_chain(e))
 }
 
 /// Resolve which tenant binding OWNS an outbox record's session — the slot
@@ -3809,6 +3820,14 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
         }
     }
     body
+}
+
+/// The `POST /sessions` body the drain would send for `rec` — the wire body a
+/// test asserts on, so a tenant the payload omits is seen as what the drain
+/// FILLS rather than as an absent key.
+#[cfg(test)]
+pub(crate) fn create_body_for_test(rec: &OutboxRecord) -> JsonValue {
+    rebuild_create_body(rec)
 }
 
 /// Body of the `closed` row's `PATCH /sessions/:id`: `{state:"closed"}` only.
@@ -6723,6 +6742,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outbox = build_outbox(dir.path());
         let (base, rec) = spawn_fake_coord().await;
+        // The pre-egress shape (no `reason`), which an older coord sends: it
+        // ACK-drops through the terminal-reason arm. The drain-only twin below
+        // feeds coord's current egress body instead.
         rec.lock().await.output_429_body = Some(
             json!({
                 "error": "transcript_sync_disabled",
@@ -6784,9 +6806,10 @@ mod tests {
     /// 2026-10-10-remote-create-residuals-followups, Phase 2 review): enters
     /// ONLY through `start_drain_task`, never a row-level helper, so it proves
     /// the production path end to end. coord answers every chunk 429
-    /// `transcript_sync_disabled` (an admin decision, `column_missing: false`);
-    /// the chunk must be ACK-dropped and the `closed` row queued behind it in
-    /// the same session delivered. Before the fix the chunk was a retried
+    /// `transcript_sync_disabled` with `reason: egress_off` (coord's literal
+    /// egress refusal, [`COORD_EGRESS_REFUSAL_429`]); the chunk must be
+    /// ACK-dropped and the `closed` row queued behind it in the same session
+    /// delivered. Before the fix the chunk was a retried
     /// `Transport` forever and the close never left the outbox.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transcript_sync_disabled_chunk_does_not_hold_the_close_behind_it_in_the_drain() {
@@ -6794,15 +6817,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outbox = build_outbox(dir.path());
         let (base, rec) = spawn_fake_coord().await;
-        rec.lock().await.output_429_body = Some(
-            json!({
-                "error": "transcript_sync_disabled",
-                "stream": "transcript",
-                "column_missing": false,
-                "detail": "this tenant has transcript sync turned off",
-            })
-            .to_string(),
-        );
+        rec.lock().await.output_429_body = Some(COORD_EGRESS_REFUSAL_429.to_string());
         let coord = CoordSync::new_for_test(
             outbox.clone(),
             base,
@@ -7022,11 +7037,14 @@ mod tests {
             "warm_quota_exceeded ACK-drops the chunk"
         );
 
-        // `transcript_sync_disabled` with `column_missing: false` (an admin
-        // turned it off) ACK-drops; so does one with the flag absent.
+        // A `transcript_sync_disabled` with no `reason` (an older coord)
+        // ACK-drops through the terminal arm, and so does one still carrying
+        // `column_missing`: coord now always sends it `false`, and the runner
+        // no longer reads it, so `true` is not a retryable deploy window.
         for body in [
-            json!({ "error": "transcript_sync_disabled", "column_missing": false }),
             json!({ "error": "transcript_sync_disabled" }),
+            json!({ "error": "transcript_sync_disabled", "column_missing": false }),
+            json!({ "error": "transcript_sync_disabled", "column_missing": true }),
         ] {
             rec.lock().await.output_429_body = Some(body.to_string());
             assert!(
@@ -7036,15 +7054,6 @@ mod tests {
         }
 
         for body in [
-            // coord's deploy-window stand-in: the column is not provisioned
-            // yet, so the refusal clears by itself — retried, not dropped.
-            json!({
-                "error": "transcript_sync_disabled",
-                "stream": "transcript",
-                "column_missing": true,
-                "detail": "transcript sync is treated as off (fail closed)",
-            })
-            .to_string(),
             json!({ "error": "rate_limited" }).to_string(),
             "upstream says transcript_sync_disabled and warm_quota_exceeded".to_string(),
             json!({ "detail": "transcript_sync_disabled" }).to_string(),
@@ -7061,12 +7070,15 @@ mod tests {
         }
     }
 
-    /// Coord's ingest-side egress refusal is recognised by its parsed `error`
-    /// field only: `{"error":"egress_off"}` is ACK-dropped and counted, while a
-    /// body that merely MENTIONS egress_off (in `detail`, or a proxy page)
-    /// stays retryable, so the chunk is not lost.
+    /// Coord's ingest-side egress refusal is recognised by its parsed fields
+    /// only — `error: transcript_sync_disabled` with `reason: egress_off`
+    /// ([`COORD_EGRESS_REFUSAL_429`]) is ACK-dropped and counted, while a body
+    /// that merely MENTIONS egress_off (in `detail`, or a proxy page) stays
+    /// retryable, so the chunk is not lost. `{"error":"egress_off"}` is the
+    /// runner's own local-route shape, which coord never sends on this route:
+    /// it is retried like any other unrecognised 429.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn output_chunk_egress_off_429_drops_only_on_the_parsed_error() {
+    async fn output_chunk_egress_off_429_drops_only_on_the_parsed_error_and_reason() {
         let _amb = crate::test_env::isolated_ambient();
         let dir = tempfile::tempdir().unwrap();
         let outbox = build_outbox(dir.path());
@@ -7088,6 +7100,7 @@ mod tests {
 
         for body in [
             json!({ "error": "rate_limited", "detail": "egress_off for another flow" }).to_string(),
+            json!({ "error": "rate_limited", "reason": "egress_off" }).to_string(),
             json!({ "detail": "egress_off" }).to_string(),
             "<html>proxy says egress_off</html>".to_string(),
         ] {
@@ -7104,11 +7117,24 @@ mod tests {
 
         rec.lock().await.output_429_body =
             Some(json!({ "error": "egress_off", "flow": "transcript_sync" }).to_string());
+        match push_record(&coord.inner, &chunk).await {
+            PushOutcome::Transport(msg) => assert_eq!(
+                classify_push_failure(&msg, false).0,
+                "rate_limited",
+                "the runner's local-route `error: egress_off` shape is not coord's - retried"
+            ),
+            other => panic!("`error: egress_off` must be retried, got {other:?}"),
+        }
+
+        rec.lock().await.output_429_body = Some(COORD_EGRESS_REFUSAL_429.to_string());
         let before = OUTPUT_CHUNKS_DROPPED_EGRESS_OFF.load(Ordering::Relaxed);
         assert!(
             matches!(push_record(&coord.inner, &chunk).await, PushOutcome::Acked),
-            "a parsed egress_off 429 ACK-drops the chunk"
+            "coord's egress refusal ACK-drops the chunk"
         );
+        // Secondary: the counter is process-global and the egress source-gate
+        // tests bump it concurrently, so this can only pass spuriously, never
+        // fail spuriously. The pure predicate test below is the proof.
         assert!(
             OUTPUT_CHUNKS_DROPPED_EGRESS_OFF.load(Ordering::Relaxed) > before,
             "the egress_off drop is counted"
@@ -7116,8 +7142,24 @@ mod tests {
     }
 
     #[test]
-    fn output_chunk_429_is_egress_off_reads_the_error_field() {
-        assert!(output_chunk_429_is_egress_off(r#"{"error":"egress_off"}"#));
+    fn output_chunk_429_is_egress_off_reads_the_reason_field() {
+        assert!(
+            output_chunk_429_is_egress_off(COORD_EGRESS_REFUSAL_429),
+            "coord's literal egress refusal"
+        );
+        assert!(!output_chunk_429_is_egress_off(
+            r#"{"error":"transcript_sync_disabled"}"#
+        ));
+        assert!(!output_chunk_429_is_egress_off(
+            r#"{"error":"rate_limited","reason":"egress_off"}"#
+        ));
+        assert!(!output_chunk_429_is_egress_off(
+            r#"{"error":"transcript_sync_disabled","reason":"legacy_column"}"#
+        ));
+        assert!(
+            !output_chunk_429_is_egress_off(r#"{"error":"egress_off"}"#),
+            "the runner's own local-route shape is not coord's"
+        );
         assert!(!output_chunk_429_is_egress_off(
             r#"{"error":"rate_limited","detail":"egress_off"}"#
         ));
@@ -7143,18 +7185,16 @@ mod tests {
             None
         );
         assert_eq!(
-            output_chunk_terminal_429_reason(
-                r#"{"error":"transcript_sync_disabled","column_missing":false}"#
-            ),
+            output_chunk_terminal_429_reason(COORD_EGRESS_REFUSAL_429),
             Some("transcript_sync_disabled"),
-            "column_missing false is an admin decision — terminal"
+            "coord's egress refusal is a standing answer"
         );
         assert_eq!(
             output_chunk_terminal_429_reason(
                 r#"{"error":"transcript_sync_disabled","column_missing":true}"#
             ),
-            None,
-            "column_missing true is the deploy window — retryable"
+            Some("transcript_sync_disabled"),
+            "column_missing is not read: coord no longer sends it true"
         );
         assert_eq!(output_chunk_terminal_429_reason(r#"{"error":42}"#), None);
         assert_eq!(
@@ -8855,48 +8895,46 @@ mod tests {
         );
     }
 
+    /// An OS connect timeout (`io::ErrorKind::TimedOut` in the source chain,
+    /// with `reqwest::Error::is_timeout` false) is tagged `[timeout]` — it was
+    /// `[connect]` before the one runner classifier — and so types as
+    /// `timeout`, not `network`.
+    #[test]
+    fn an_os_connect_timeout_classifies_as_timeout() {
+        #[derive(Debug)]
+        struct Wrap(&'static str, std::io::Error);
+        impl std::fmt::Display for Wrap {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Wrap {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+        let err = Wrap(
+            "client error (Connect)",
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out"),
+        );
+        let kind = qontinui_runner_lib::outbound_net::chain_kind(&err)
+            .expect("an io TimedOut in the chain is named");
+        let msg = tagged_transport_error(kind, &err);
+        assert!(msg.starts_with("[timeout] "), "{msg}");
+        assert!(
+            msg.contains("connection timed out"),
+            "chain rendered: {msg}"
+        );
+        assert_eq!(classify_push_failure(&msg, false), ("timeout", None));
+    }
+
     #[test]
     fn session_outbox_health_is_unknown_until_observed_and_camel_cased() {
-        let unobserved = render_session_outbox_health(&SessionOutboxHealth::default());
-        assert!(
-            unobserved["pending"].is_null(),
-            "no tick yet is UNKNOWN, not zero"
-        );
-        assert!(unobserved["lastFailure"].is_null());
-        for key in [
-            "heartbeatsSuperseded",
-            "heartbeatsDroppedOnFailure",
-            "heartbeatsDroppedOnFailureByKind",
-        ] {
-            assert!(
-                unobserved[key].is_null(),
-                "sessionOutbox.{key} before the first tick is UNKNOWN, not zero"
-            );
-        }
-
-        let at = Utc::now();
-        let observed = render_session_outbox_health(&SessionOutboxHealth {
-            observed_at: Some(at),
-            pending: 3,
-            oldest_unacked_at: Some(at),
-            last_ack_at: Some(at),
-            last_failure: Some(OutboxFailure {
-                kind: "server_error",
-                status: Some(503),
-                at,
-            }),
-            retrying_sessions: 1,
-            quarantined_sessions: 0,
-            heartbeats_superseded: 2,
-            heartbeats_dropped_on_failure: 3,
-            heartbeats_dropped_on_failure_by_kind: BTreeMap::from([
-                ("server_error", 2),
-                ("not_found", 1),
-            ]),
-            quarantine_rotations: 1,
-            finished_unconfirmed: 0,
-        });
-        for key in [
+        // The whole `/health` `sessionOutbox` key set, spelled out. Both
+        // renders are compared against it EXACTLY: indexing an absent key
+        // yields `Null`, so an `is_null()` check on a key the render no longer
+        // emits passes forever. A renamed, added or deleted key must red here.
+        const KEYS: [&str; 12] = [
             "pending",
             "oldestUnackedAt",
             "lastAckAt",
@@ -8909,30 +8947,112 @@ mod tests {
             "quarantineRotations",
             "finishedUnconfirmed",
             "observedAt",
-        ] {
+        ];
+        let expected_keys: std::collections::BTreeSet<String> =
+            KEYS.iter().map(|k| k.to_string()).collect();
+        let rendered_keys = |v: &JsonValue| -> std::collections::BTreeSet<String> {
+            v.as_object()
+                .expect("sessionOutbox renders as an object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        let unobserved = render_session_outbox_health(&SessionOutboxHealth::default());
+        assert_eq!(
+            rendered_keys(&unobserved),
+            expected_keys,
+            "the unobserved sessionOutbox key set"
+        );
+        for key in KEYS {
+            // The counters are gated on `observed_at` (UNKNOWN, not zero,
+            // before the first tick); the timestamps and `lastFailure` are
+            // `None` in a default snapshot. Either way the render is null.
             assert!(
-                !observed[key].is_null(),
-                "sessionOutbox.{key} must be present"
+                unobserved[key].is_null(),
+                "sessionOutbox.{key} renders null in a never-observed snapshot"
             );
         }
+
+        // Every field carries a DISTINCT value, so a render that cross-wires
+        // two fields (one counter rendered from another's source) reds.
+        let observed_at = Utc::now();
+        let oldest_unacked_at = observed_at - chrono::Duration::seconds(30);
+        let last_ack_at = observed_at - chrono::Duration::seconds(20);
+        let failed_at = observed_at - chrono::Duration::seconds(10);
+        let observed = render_session_outbox_health(&SessionOutboxHealth {
+            observed_at: Some(observed_at),
+            pending: 3,
+            oldest_unacked_at: Some(oldest_unacked_at),
+            last_ack_at: Some(last_ack_at),
+            last_failure: Some(OutboxFailure {
+                kind: "server_error",
+                status: Some(503),
+                at: failed_at,
+            }),
+            retrying_sessions: 4,
+            quarantined_sessions: 5,
+            heartbeats_superseded: 2,
+            heartbeats_dropped_on_failure: 6,
+            heartbeats_dropped_on_failure_by_kind: BTreeMap::from([
+                ("server_error", 4),
+                ("not_found", 2),
+            ]),
+            quarantine_rotations: 7,
+            finished_unconfirmed: 8,
+        });
+        assert_eq!(
+            rendered_keys(&observed),
+            expected_keys,
+            "the observed sessionOutbox key set"
+        );
         assert_eq!(observed["pending"], 3);
+        assert_eq!(observed["oldestUnackedAt"], json!(oldest_unacked_at));
+        assert_eq!(observed["lastAckAt"], json!(last_ack_at));
+        assert_eq!(observed["retryingSessions"], 4);
+        assert_eq!(observed["quarantinedSessions"], 5);
         assert_eq!(observed["heartbeatsSuperseded"], 2);
-        assert_eq!(observed["quarantineRotations"], 1);
-        assert_eq!(observed["heartbeatsDroppedOnFailure"], 3);
+        assert_eq!(observed["heartbeatsDroppedOnFailure"], 6);
         assert_eq!(
             observed["heartbeatsDroppedOnFailureByKind"],
-            json!({ "server_error": 2, "not_found": 1 })
+            json!({ "server_error": 4, "not_found": 2 })
         );
-        // Observed with nothing dropped on failure: an empty object, not null.
+        assert_eq!(observed["quarantineRotations"], 7);
+        assert_eq!(observed["finishedUnconfirmed"], 8);
+        assert_eq!(observed["observedAt"], json!(observed_at));
+        assert_eq!(
+            observed["lastFailure"],
+            json!({ "kind": "server_error", "status": 503, "at": failed_at }),
+            "lastFailure's whole object, so an added or renamed key reds too"
+        );
+
+        // Observed with nothing counted: every counter is 0 and the per-kind
+        // map is an empty object, never null; the unset timestamps and
+        // `lastFailure` stay null.
         let quiet = render_session_outbox_health(&SessionOutboxHealth {
-            observed_at: Some(at),
+            observed_at: Some(observed_at),
             ..SessionOutboxHealth::default()
         });
-        assert_eq!(quiet["heartbeatsDroppedOnFailure"], 0);
+        assert_eq!(rendered_keys(&quiet), expected_keys, "the quiet key set");
+        for key in [
+            "pending",
+            "retryingSessions",
+            "quarantinedSessions",
+            "heartbeatsSuperseded",
+            "heartbeatsDroppedOnFailure",
+            "quarantineRotations",
+            "finishedUnconfirmed",
+        ] {
+            assert_eq!(
+                quiet[key], 0,
+                "an observed sessionOutbox.{key} is 0, not null"
+            );
+        }
         assert_eq!(quiet["heartbeatsDroppedOnFailureByKind"], json!({}));
-        assert_eq!(observed["lastFailure"]["kind"], "server_error");
-        assert_eq!(observed["lastFailure"]["status"], 503);
-        assert!(observed["lastFailure"]["at"].is_string());
+        for key in ["oldestUnackedAt", "lastAckAt", "lastFailure"] {
+            assert!(quiet[key].is_null(), "an unset sessionOutbox.{key} is null");
+        }
+        assert_eq!(quiet["observedAt"], json!(observed_at));
     }
 
     /// Item 1: a confirmed registration — coord 2xx → the id is returned, the
@@ -13057,5 +13177,360 @@ mod drain_tests {
             assert!(r.is_err());
             probe.assert_all_drained().await;
         }
+    }
+}
+
+// Tests for `SessionRegistry::resume_external_decided` against a coord that
+// answers (plan
+// `2026-11-27-terminal-sessions-are-registered-under-the-machine-pin-not-their-workspace-tenant`
+// Design §3): the re-home of a row filed under another tenant, the two
+// decisions that withhold a tenant, and the 404 fallback — each asserted on
+// the WIRE create body, since an intent with no tenant omits the key and
+// `rebuild_create_body` fills a missing one from the machine pin. A module of
+// its own, with its own minimal fake coord, so it can be built — and
+// removed — whole.
+#[cfg(test)]
+mod outbox_tenant_decision_tests {
+    use super::*;
+    use crate::session::local_store::OutboxWriter;
+    use crate::session::{
+        DynTransport, ExternalTransport, Intent, NewSessionTenant, RowTenant, SessionKind,
+        SessionRegistry, SessionTransports,
+    };
+    use axum::{
+        extract::{Path as AxumPath, State as AxumState},
+        http::StatusCode as AxumStatus,
+        response::IntoResponse,
+        routing::patch,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::net::TcpListener;
+
+    /// What the fake coord answers `PATCH /sessions/{id}` (the resume probe)
+    /// with, and how many such PATCHes it received.
+    #[derive(Default)]
+    struct FakeRows {
+        /// The `tenant_id` a 2xx answer names (`None` omits it).
+        tenant: Option<Uuid>,
+        /// Answer 404: the row is gone.
+        not_found: bool,
+        patches: usize,
+    }
+
+    async fn fake_coord() -> (String, Arc<StdMutex<FakeRows>>) {
+        let rows = Arc::new(StdMutex::new(FakeRows::default()));
+        let app = Router::new()
+            .route(
+                "/sessions/{id}",
+                patch(
+                    |AxumState(rows): AxumState<Arc<StdMutex<FakeRows>>>,
+                     AxumPath(id): AxumPath<Uuid>| async move {
+                        let mut g = rows.lock().unwrap();
+                        g.patches += 1;
+                        if g.not_found {
+                            return (AxumStatus::NOT_FOUND, Json(json!({"error": "not_found"})))
+                                .into_response();
+                        }
+                        let mut answer = json!({ "id": id });
+                        if let Some(t) = g.tenant {
+                            answer["tenant_id"] = json!(t.to_string());
+                        }
+                        (AxumStatus::OK, Json(answer)).into_response()
+                    },
+                ),
+            )
+            .with_state(rows.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), rows)
+    }
+
+    fn registry_over(base: String, outbox: Arc<OutboxWriter>) -> Arc<SessionRegistry> {
+        let coord = CoordSync::new_for_test(
+            outbox,
+            base,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+        );
+        let transports = SessionTransports {
+            pty: Arc::new(ExternalTransport) as DynTransport,
+            claude_cli: Arc::new(ExternalTransport) as DynTransport,
+            workflow: Arc::new(ExternalTransport) as DynTransport,
+        };
+        let registry = SessionRegistry::new(Uuid::new_v4(), transports, coord.clone());
+        coord.attach_registry(&registry);
+        registry
+    }
+
+    fn outbox_in(dir: &std::path::Path) -> Arc<OutboxWriter> {
+        Arc::new(OutboxWriter::open(dir.join("outbox.jsonl")).unwrap())
+    }
+
+    fn shell_intent() -> Intent {
+        Intent {
+            kind: SessionKind::TerminalShell,
+            purpose: "tenant decision test".into(),
+            repo: Some("qontinui-runner".into()),
+            branch: None,
+            work_unit_slug: None,
+            plan_slug: None,
+            correlation_topic: None,
+            page_id: None,
+            declared_paths: vec![],
+            share_output: false,
+            redact_secrets: None,
+            tenant_id: None,
+        }
+    }
+
+    fn started_of(outbox: &OutboxWriter, session: Uuid) -> OutboxRecord {
+        outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session_id == session && r.event_kind == SessionEventKind::Started.as_str())
+            .expect("a started row")
+    }
+
+    /// A persisted row coord says was created under A, resumed by a pane
+    /// whose workspace decided B, is RE-HOMED — a fresh row under B replaces
+    /// it (its id is what the pane store persists next) instead of the session
+    /// staying in A across every restart. A row already in B resumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_created_under_another_tenant_is_rehomed_to_the_decided_one() {
+        let _amb = crate::test_env::isolated_ambient();
+        let created_under = Uuid::new_v4();
+        let decided = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        rows.lock().unwrap().tenant = Some(created_under);
+        let registry = registry_over(base, outbox.clone());
+
+        let persisted = Uuid::new_v4();
+        let rehomed = registry
+            .resume_external_decided(
+                persisted,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Stated(decided)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(rehomed, persisted, "a foreign-tenant row is not resumed");
+        assert!(registry.describe_by_id(persisted).is_err());
+        assert_eq!(
+            registry.tenant_scope_of(rehomed),
+            crate::auth::TenantScope::Owned(decided)
+        );
+        assert_eq!(registry.row_tenant_of(rehomed), Some(RowTenant::Authored));
+        assert!(
+            outbox
+                .pending()
+                .unwrap()
+                .iter()
+                .all(|r| r.session_id != persisted),
+            "nothing is queued for the old row: it stops heartbeating"
+        );
+        assert_eq!(
+            rebuild_create_body(&started_of(&outbox, rehomed))["tenant_id"],
+            json!(decided.to_string()),
+            "coord's create body carries the decided tenant"
+        );
+
+        // Control: a row coord says is ALREADY in the decided tenant resumes.
+        rows.lock().unwrap().tenant = Some(decided);
+        let same = Uuid::new_v4();
+        let resumed = registry
+            .resume_external_decided(
+                same,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Stated(decided)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, same);
+        assert_eq!(
+            registry.row_tenant_of(same),
+            Some(RowTenant::Observed(decided))
+        );
+    }
+
+    /// A standing `Refused` never PROBES the persisted row — the probe is a
+    /// re-activating PATCH, and the row was filed under a tenant this session
+    /// was not decided to be — and registers a fresh row whose create body
+    /// names NO tenant: never the machine pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_tenant_never_probes_the_old_row_and_its_create_names_no_tenant() {
+        let amb = crate::test_env::isolated_ambient();
+        let pin = Uuid::new_v4();
+        amb.write_active_tenant_id(pin);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        let registry = registry_over(base, outbox.clone());
+        let persisted = Uuid::new_v4();
+        let fresh = registry
+            .resume_external_decided(
+                persisted,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Refused),
+            )
+            .await
+            .unwrap();
+        assert_ne!(fresh, persisted);
+        assert_eq!(
+            rows.lock().unwrap().patches,
+            0,
+            "the persisted row must not be probed"
+        );
+        assert!(registry.describe_by_id(persisted).is_err());
+        assert_eq!(
+            registry.tenant_scope_of(fresh),
+            crate::auth::TenantScope::Unresolved,
+            "no tenant, never the pin"
+        );
+        let pending = outbox.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_kind, SessionEventKind::Started.as_str());
+        let body = rebuild_create_body(&pending[0]);
+        assert_eq!(
+            body["tenant_id"],
+            JsonValue::Null,
+            "a refused session's create names no tenant"
+        );
+        assert_ne!(
+            body["tenant_id"],
+            json!(pin.to_string()),
+            "never the machine pin"
+        );
+    }
+
+    /// A transient `Undetermined` resumes the persisted row OPTIMISTICALLY,
+    /// without the probe — the arm an unreachable coord takes — so a cold read
+    /// at boot never turns a restored pane into a duplicate row: the persisted
+    /// id is kept, a `state_change` (not a `started`) is queued, nothing is
+    /// sent to coord from here, and no tenant is stamped (never the pin).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undetermined_tenant_resumes_the_persisted_row_without_the_probe() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(Uuid::new_v4());
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        let registry = registry_over(base, outbox.clone());
+        let persisted = Uuid::new_v4();
+        let resumed = registry
+            .resume_external_decided(
+                persisted,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Undetermined),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, persisted, "the persisted id is kept");
+        assert_eq!(
+            rows.lock().unwrap().patches,
+            0,
+            "the persisted row must not be probed"
+        );
+        assert_eq!(
+            registry.tenant_scope_of(persisted),
+            crate::auth::TenantScope::Unresolved,
+            "no tenant, never the pin"
+        );
+        assert_eq!(
+            registry.row_tenant_of(persisted),
+            Some(RowTenant::Unobserved)
+        );
+        let pending = outbox.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].event_kind,
+            SessionEventKind::StateChange.as_str()
+        );
+        assert_eq!(pending[0].session_id, persisted);
+    }
+
+    /// A decided `Unstated` (the machine states no tenant) is today's answer,
+    /// not a withholding one: it carries no explicit null, so the create body
+    /// is filled from the machine pin at drain time, as before. Pinned on
+    /// purpose.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unstated_decision_keeps_the_pin_fill_on_the_wire() {
+        let amb = crate::test_env::isolated_ambient();
+        let pin = Uuid::new_v4();
+        amb.write_active_tenant_id(pin);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, _rows) = fake_coord().await;
+        let registry = registry_over(base, outbox.clone());
+        let id = registry
+            .register_external_with_lineage_decided(
+                shell_intent(),
+                None,
+                None,
+                Some(NewSessionTenant::Unstated),
+            )
+            .unwrap();
+        let started = started_of(&outbox, id);
+        assert!(
+            started.payload.get("tenant_id").is_none(),
+            "no explicit null for Unstated"
+        );
+        assert_eq!(
+            rebuild_create_body(&started)["tenant_id"],
+            json!(pin.to_string()),
+            "the create body is filled from the machine pin"
+        );
+    }
+
+    /// The 404 fallback's fresh row carries the decision, on the wire too —
+    /// not the pin. Control: an undecided 404 fallback still stamps the pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_404_fallback_carries_the_decided_tenant() {
+        let amb = crate::test_env::isolated_ambient();
+        let pin = Uuid::new_v4();
+        amb.write_active_tenant_id(pin);
+        let decided = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = outbox_in(dir.path());
+        let (base, rows) = fake_coord().await;
+        rows.lock().unwrap().not_found = true;
+        let registry = registry_over(base, outbox.clone());
+        let gone = Uuid::new_v4();
+        let fresh = registry
+            .resume_external_decided(
+                gone,
+                shell_intent(),
+                None,
+                Some(NewSessionTenant::Stated(decided)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(fresh, gone);
+        assert_eq!(
+            registry.tenant_scope_of(fresh),
+            crate::auth::TenantScope::Owned(decided)
+        );
+        assert_eq!(
+            rebuild_create_body(&started_of(&outbox, fresh))["tenant_id"],
+            json!(decided.to_string())
+        );
+        let undecided = registry
+            .resume_external(Uuid::new_v4(), shell_intent(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.tenant_scope_of(undecided),
+            crate::auth::TenantScope::Owned(pin)
+        );
     }
 }

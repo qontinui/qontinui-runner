@@ -351,8 +351,9 @@ export function TenantProvider({ children }: TenantProviderProps) {
     void refresh();
   }, [refresh]);
 
-  // A sign-in or re-pair ADDS a binding to `paired_user.json` and emits
-  // `web-integration-changed`. Without a re-read, `candidates` (and so
+  // A sign-in or re-pair ADDS a binding to `paired_user.json`, and
+  // `finalize_signed_in` (behind both sign-in commands) then emits
+  // `web-integration-changed`; a Settings save emits it too. Without a re-read, `candidates` (and so
   // `showSwitcher`) stayed as they were at mount, and the credential banner's
   // "Switch active tenant" action stayed hidden on a box that had just gained
   // a second tenant (plan 2026-09-14-credential-posture-third-residuals).

@@ -15,6 +15,10 @@ fn main() {
     // own), i.e. a binary that compiles and then panics on startup.
     guard_tokio_console_cfg();
 
+    // Refuse a build whose environment does not carry the bundled PostgreSQL
+    // pin from the repo-root `.cargo/config.toml` -- see the function.
+    guard_bundled_postgres_pin();
+
     // `cfg(coord_egress_sibling)`: a sibling qontinui-coord checkout declares
     // `EGRESS_DOMAINS`, so the runner's egress drift test can run (and fail)
     // instead of being reported as an UNKNOWN-ignored test.
@@ -178,57 +182,24 @@ fn main() {
     // refactor that narrows the dist watch doesn't silently freeze the id).
     println!("cargo:rerun-if-changed=../dist/build-id.txt");
 
-    // Re-run this script when HEAD moves.
-    //   - <git-dir>/HEAD fires on branch switch / detached-head jumps.
-    //   - <common-dir>/refs/heads/ (directory) fires on any new commit to any
-    //     local branch, since refs/heads/<branch> is the file git updates when
-    //     advancing a branch ref. Without this a fresh commit on the
-    //     currently-checked-out branch would keep the old QONTINUI_GIT_SHA
-    //     embedded, defeating the purpose of this stamp.
+    // Re-run this script when HEAD moves, so a commit in THIS checkout
+    // refreshes QONTINUI_GIT_SHA and the other provenance stamps. The watched
+    // files are the exact ones git resolves for this checkout (see
+    // `git_watch_paths`): HEAD, logs/HEAD, the checked-out branch's loose ref
+    // and, in a reftable repo, reftable/tables.list.
     //
-    // The paths MUST be resolved worktree-aware: in a linked `git worktree`,
-    // `../.git` is a FILE (`gitdir: <path>`), so the former hardcoded
-    // `../.git/HEAD` / `../.git/refs/heads` watches pointed at nonexistent
-    // paths — and cargo re-runs the build script (recompiling this whole
-    // crate) on EVERY invocation when a watched path does not exist. That made
-    // each check/clippy/test in an agent worktree a full rebuild.
-    let git_entry = std::path::Path::new("../.git");
-    let git_dir = if git_entry.is_dir() {
-        Some(git_entry.to_path_buf())
-    } else {
-        // Linked worktree: `.git` is a file `gitdir: <per-worktree git dir>`.
-        std::fs::read_to_string(git_entry).ok().and_then(|s| {
-            s.strip_prefix("gitdir:").map(|p| {
-                let p = std::path::PathBuf::from(p.trim());
-                if p.is_absolute() {
-                    p
-                } else {
-                    std::path::Path::new("..").join(p)
-                }
-            })
-        })
-    };
-    if let Some(git_dir) = git_dir {
-        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
-        // refs/heads lives in the COMMON git dir; a linked worktree's git dir
-        // has a `commondir` file pointing there (usually `../..`).
-        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
-            .map(|s| {
-                let p = std::path::PathBuf::from(s.trim());
-                if p.is_absolute() {
-                    p
-                } else {
-                    git_dir.join(p)
-                }
-            })
-            .unwrap_or_else(|_| git_dir.clone());
-        println!(
-            "cargo:rerun-if-changed={}",
-            common_dir.join("refs/heads").display()
-        );
+    // Never a directory: cargo scans a `rerun-if-changed` directory
+    // recursively, so the former `<common-dir>/refs/heads` watch reran this
+    // script — and recompiled the whole crate — on every peer commit to ANY
+    // branch in the shared repo. And never a missing path: cargo reruns on
+    // EVERY build when a watched path does not exist (the linked-worktree
+    // `../.git` is a FILE, which is why the paths are resolved by git rather
+    // than spelled `.git/...`). Not a git checkout (source tarball): the list
+    // is empty and no watch is emitted — a stable fingerprint beats a
+    // nonexistent-path watch that forces a rebuild every run.
+    for path in git_watch_paths(std::path::Path::new("..")) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
-    // No git dir at all (source tarball): emit no watch — a stable fingerprint
-    // beats a nonexistent-path watch that forces a rebuild every run.
 
     // Generate the Rust `VALID_TAB_IDS` gate FROM the TypeScript `MainTabId`
     // union — one source of truth, not two hand-maintained lists (iter-2 R2).
@@ -925,6 +896,104 @@ fn guard_tokio_console_cfg() {
     );
 }
 
+/// The repo-root `.cargo/config.toml`, which holds the bundled PostgreSQL pin.
+const ROOT_CARGO_CONFIG: &str = include_str!("../.cargo/config.toml");
+
+/// Refuse to build when `POSTGRESQL_VERSION` -- which `postgresql_embedded`'s
+/// `bundled` build script reads to choose the release it embeds -- is not the
+/// pin in the repo-root `.cargo/config.toml`.
+///
+/// Cargo applies that file's `[env]` only to runs started inside the repo. A
+/// run started elsewhere (`cargo build --manifest-path <repo>/src-tauri/Cargo.toml`)
+/// reads no file there, so the variable is unset and the crate embeds upstream's
+/// NEWEST release. On 2026-11-24 a primary runner built from outside
+/// `src-tauri/` (where the pin then lived) embedded PG 19.0.0, could not start its
+/// PG 18 cluster, and booted without a database for over a day. Both build
+/// scripts see the same cargo-provided environment, so this proves which release
+/// the crate was ASKED for. It does not prove what it embeds: the crate's build
+/// script keeps an archive already in its OUT_DIR, so a warm target dir can
+/// still embed an older choice. `embedded_pg::bootstrap` compares the embedded
+/// release with this pin at runtime, and `scripts/ci/purge-stale-bundled-postgres.mjs`
+/// drops such OUT_DIRs.
+fn guard_bundled_postgres_pin() {
+    println!("cargo:rerun-if-env-changed=POSTGRESQL_VERSION");
+    println!("cargo:rerun-if-changed=../.cargo/config.toml");
+    let env = std::env::var("POSTGRESQL_VERSION").ok();
+    match bundled_postgres_pin_verdict(pinned_postgres_version(ROOT_CARGO_CONFIG), env.as_deref()) {
+        Ok(None) => {}
+        Ok(Some(warning)) => println!("cargo:warning={warning}"),
+        Err(reason) => panic!(
+            "\n\nqontinui-runner: {reason}\n\n\
+             Start cargo inside the qontinui-runner checkout (its .cargo/config.toml \
+             sets the pin), or export the pin yourself, e.g.\n\
+             \x20   POSTGRESQL_VERSION='=18.6.0' cargo build --manifest-path ...\n\n\
+             A runner that embeds another PostgreSQL major cannot open an existing \
+             cluster's data dir.\n"
+        ),
+    }
+}
+
+/// The `"=X.Y.Z"` value of the `POSTGRESQL_VERSION = "..."` line in a cargo
+/// config, or `None` when there is no such line.
+fn pinned_postgres_version(config_toml: &str) -> Option<&str> {
+    config_toml.lines().find_map(|line| {
+        let value = line
+            .trim()
+            .strip_prefix("POSTGRESQL_VERSION")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim();
+        value.strip_prefix('"')?.split('"').next()
+    })
+}
+
+/// The major of an exact `=X.Y.Z` requirement.
+fn exact_requirement_major(req: &str) -> Option<u64> {
+    let rest = req.trim().strip_prefix('=')?.trim();
+    let mut parts = rest.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let exact = parts.count() == 2 && rest.split('.').all(|p| p.parse::<u64>().is_ok());
+    exact.then_some(major)
+}
+
+/// Pure verdict for [`guard_bundled_postgres_pin`]: `Err` refuses the build,
+/// `Ok(Some)` builds with a warning, `Ok(None)` is the pinned build.
+fn bundled_postgres_pin_verdict(
+    pinned: Option<&str>,
+    env: Option<&str>,
+) -> Result<Option<String>, String> {
+    let pinned = pinned.ok_or_else(|| {
+        "the repo-root .cargo/config.toml has no POSTGRESQL_VERSION = \"=X.Y.Z\" pin".to_string()
+    })?;
+    let pinned_major = exact_requirement_major(pinned).ok_or_else(|| {
+        format!("the repo-root .cargo/config.toml pins POSTGRESQL_VERSION = {pinned:?}, not an exact =X.Y.Z")
+    })?;
+    let env = match env.map(str::trim) {
+        None | Some("") => {
+            return Err(format!(
+                "POSTGRESQL_VERSION is not set, so postgresql_embedded would embed upstream's \
+                 newest PostgreSQL instead of the pinned {pinned}. Cargo did not read the \
+                 repo-root .cargo/config.toml (it was started outside the repo)"
+            ))
+        }
+        Some(v) => v,
+    };
+    if env == pinned {
+        return Ok(None);
+    }
+    match exact_requirement_major(env) {
+        Some(m) if m == pinned_major => Ok(Some(format!(
+            "POSTGRESQL_VERSION={env} overrides the pinned {pinned} (same major)"
+        ))),
+        Some(_) => Err(format!(
+            "POSTGRESQL_VERSION={env} is a different major than the pinned {pinned}"
+        )),
+        None => Err(format!(
+            "POSTGRESQL_VERSION={env:?} is not an exact =X.Y.Z requirement (pinned: {pinned})"
+        )),
+    }
+}
+
 /// Does the build actually carry `--cfg tokio_unstable`?
 ///
 /// Pure — a function of the two environment strings alone — so the parsing this
@@ -1091,6 +1160,7 @@ fn git_output(
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -1135,6 +1205,299 @@ fn finish_git(args: &[&str], out: std::process::Output) -> Result<Vec<u8>, Strin
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+/// The files whose change can move `HEAD` for the checkout containing `dir`,
+/// resolved by git itself (`rev-parse --git-path`) so a primary checkout and a
+/// linked worktree both work: `HEAD` and `logs/HEAD`
+/// (per-worktree; the reflog moves on every commit, reset or checkout in THIS
+/// worktree, even when the branch ref is packed and has no loose file), the
+/// checked-out branch's loose ref (from `symbolic-ref -q HEAD`; it resolves into
+/// the COMMON dir, so a linked worktree watches the shared ref file for its own
+/// branch only), and `reftable/tables.list` in a reftable repository.
+///
+/// Never a directory and never `packed-refs`: cargo watches a directory
+/// recursively, so `refs/heads` reran the build script on every peer commit to
+/// any branch; `packed-refs` is shared by every worktree and rewritten by ref
+/// deletions, `fetch --prune` and `gc`, none of which move this checkout's
+/// `HEAD`. Only paths that EXIST are returned — cargo treats a missing
+/// `rerun-if-changed` path as "always rerun". Git failing or `dir` not being in
+/// a repository (a source tarball) yields an empty list.
+///
+/// Accepted costs and gaps:
+/// - (a) A `git gc` costs one rerun per worktree: it rewrites `logs/HEAD` and
+///   packs the loose branch ref, whose vanished path forces one rerun that
+///   re-resolves this list. Once per gc, not once per build.
+/// - (b) With `core.logAllRefUpdates=false` AND the branch packed, a commit
+///   touches none of these files, so the stamp stays stale until the next
+///   rerun for another reason. Known, accepted stale gap (the reflog is off by
+///   default only in bare repositories, which never build).
+/// - (c) In a reftable PRIMARY checkout `tables.list` is the shared table list,
+///   so there the script reruns on any ref activity in the repo — extra reruns,
+///   never a stale stamp. A linked worktree's list is per-worktree.
+/// - (d) On an UNBORN branch only `HEAD` exists, and the first commit creates
+///   `logs/HEAD` and the branch ref without rewriting `HEAD`, so the stamp
+///   reads the pre-commit value until the next rerun for another reason. The
+///   runner repo is never unborn; accepted.
+fn git_watch_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let stdout = |args: &[&str]| -> Option<String> {
+        let out = git_output(dir, args, None).ok()?;
+        let s = String::from_utf8(out).ok()?.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let mut names: Vec<String> = ["HEAD", "logs/HEAD", "reftable/tables.list"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // Detached HEAD has no symbolic ref; HEAD and logs/HEAD cover it.
+    if let Some(branch) = stdout(&["symbolic-ref", "-q", "HEAD"]) {
+        names.push(branch);
+    }
+    let mut paths = Vec::new();
+    for name in names {
+        // No `--path-format=absolute`: a git older than 2.31 echoes the unknown
+        // option to stdout and exits 0, which would silently drop every watch.
+        // `--git-path` answers relative to the directory git ran in (`dir`), or
+        // absolute (a linked worktree); `join` handles both.
+        let Some(p) = stdout(&["rev-parse", "--git-path", &name]) else {
+            continue;
+        };
+        let p = dir.join(p);
+        if p.is_file() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+/// `git_watch_paths` against hermetic fixture repositories. Placed here rather
+/// than at the end of the file to keep it hunk-disjoint from edits there.
+#[cfg(test)]
+mod git_watch_tests {
+    use super::git_watch_paths;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Run a fixture git command isolated from the developer's config and
+    /// environment: no global/system config, no injected `GIT_CONFIG_*`, no
+    /// env that relocates the repository or changes its ref format.
+    fn git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DEFAULT_REF_FORMAT")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // `GIT_CONFIG_GLOBAL` is git >= 2.32; an older git reads
+            // `$HOME/.gitconfig`, so point HOME somewhere empty as well.
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .status()
+            .expect("git runs");
+        assert!(st.success(), "git {args:?} failed in {}", dir.display());
+    }
+
+    /// `<tmp>/main`: one commit on branch `main`, with a nested `src-tauri`
+    /// dir mirroring where the build script runs.
+    fn repo(tmp: &Path) -> PathBuf {
+        let main = tmp.join("main");
+        std::fs::create_dir_all(main.join("src-tauri")).unwrap();
+        git(&main, &["init", "-q", "--template=", "-b", "main"]);
+        git(&main, &["config", "user.name", "t"]);
+        git(&main, &["config", "user.email", "t@example.invalid"]);
+        git(&main, &["config", "core.logAllRefUpdates", "true"]);
+        git(&main, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(main.join("src-tauri/f"), "x").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+        main
+    }
+
+    /// Every returned path is an existing regular file; returned canonical
+    /// and `/`-separated for suffix matching (the production paths may carry a
+    /// `..` segment from the `src-tauri/..` spelling, which cargo accepts).
+    fn names(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| {
+                assert!(p.is_file(), "{} is not an existing file", p.display());
+                std::fs::canonicalize(p)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    /// The branch-checkout layout is not the files ref backend (a git whose
+    /// default became reftable): the loose-ref assertions do not apply.
+    fn files_backend(main: &Path) -> bool {
+        main.join(".git/refs/heads/main").is_file()
+    }
+
+    fn no_dirs_no_packed_refs(n: &[String]) {
+        assert!(
+            !n.iter()
+                .any(|p| p.ends_with("/refs") || p.ends_with("/refs/heads")),
+            "a directory watch fires on every peer ref: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|p| p.ends_with("packed-refs")),
+            "packed-refs is shared and moves on peer ref deletions: {n:?}"
+        );
+    }
+
+    #[test]
+    fn branch_checkout_watches_head_reflog_and_loose_branch_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        if !files_backend(&main) {
+            return;
+        }
+        let n = names(&git_watch_paths(&main.join("src-tauri").join("..")));
+        assert!(n.iter().any(|p| p.ends_with("main/.git/HEAD")), "{n:?}");
+        assert!(
+            n.iter().any(|p| p.ends_with("main/.git/logs/HEAD")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter().any(|p| p.ends_with("main/.git/refs/heads/main")),
+            "{n:?}"
+        );
+        assert_eq!(n.len(), 3, "{n:?}");
+        no_dirs_no_packed_refs(&n);
+    }
+
+    #[test]
+    fn linked_worktree_head_is_per_worktree_and_branch_ref_is_in_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        if !files_backend(&main) {
+            return;
+        }
+        let wt = tmp.path().join("wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            wt.join(".git").is_file(),
+            "a linked worktree's .git is a file"
+        );
+        let n = names(&git_watch_paths(&wt.join("src-tauri").join("..")));
+        assert!(
+            n.iter().any(|p| p.ends_with("main/.git/worktrees/wt/HEAD")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|p| p.ends_with("main/.git/worktrees/wt/logs/HEAD")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|p| p.ends_with("main/.git/refs/heads/feature")),
+            "the branch ref resolves into the common dir: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|p| p.ends_with("refs/heads/main")),
+            "a peer branch's ref is not watched: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|p| p.ends_with("main/.git/HEAD")),
+            "the primary checkout's HEAD is not this worktree's: {n:?}"
+        );
+        no_dirs_no_packed_refs(&n);
+    }
+
+    #[test]
+    fn detached_head_watches_only_head_and_reflog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        git(&main, &["checkout", "-q", "--detach"]);
+        let n = names(&git_watch_paths(&main));
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/HEAD")), "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/logs/HEAD")), "{n:?}");
+        no_dirs_no_packed_refs(&n);
+    }
+
+    #[test]
+    fn packed_branch_ref_is_not_emitted_but_the_reflog_still_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        if !files_backend(&main) {
+            return;
+        }
+        git(&main, &["pack-refs", "--all"]);
+        assert!(!main.join(".git/refs/heads/main").exists());
+        assert!(main.join(".git/packed-refs").is_file());
+        let n = names(&git_watch_paths(&main));
+        assert!(!n.iter().any(|p| p.ends_with("refs/heads/main")), "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/HEAD")), "{n:?}");
+        assert!(n.iter().any(|p| p.ends_with(".git/logs/HEAD")), "{n:?}");
+        assert_eq!(n.len(), 2, "{n:?}");
+        no_dirs_no_packed_refs(&n);
+    }
+
+    /// `main()` passes the RELATIVE `..`; the answer must name the same files
+    /// as an absolute spelling of the same directory.
+    #[test]
+    fn relative_dir_resolves_the_same_files_as_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        let cwd = std::env::current_dir().unwrap();
+        // Relative path from the test's cwd to the fixture: `..` up to the
+        // root, then down. Not expressible across drives (Windows) — skip.
+        let Ok(down) = main.strip_prefix(main.ancestors().last().unwrap()) else {
+            return;
+        };
+        if cwd.ancestors().last() != main.ancestors().last() {
+            return;
+        }
+        let mut rel = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel.push("..");
+        }
+        let rel = rel.join(down).join("src-tauri").join("..");
+        assert!(rel.is_relative());
+        let mut a = names(&git_watch_paths(&rel));
+        let mut b = names(&git_watch_paths(&main));
+        a.sort();
+        b.sort();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn non_repository_watches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A broken `.git` file stops git's upward discovery at the tempdir,
+        // which may sit inside a checkout on a developer box.
+        let dir = tmp.path().join("plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: /nonexistent/for-test\n").unwrap();
+        assert!(git_watch_paths(&dir).is_empty());
     }
 }
 
@@ -1559,6 +1922,50 @@ mod tests {
             None,
             Some("  --cfg   tokio_unstable  ")
         ));
+    }
+}
+
+#[cfg(test)]
+mod bundled_postgres_pin_tests {
+    use super::*;
+
+    #[test]
+    fn the_root_config_carries_an_exact_pin() {
+        let pin = pinned_postgres_version(ROOT_CARGO_CONFIG).expect("pin line");
+        assert!(exact_requirement_major(pin).is_some(), "{pin}");
+    }
+
+    #[test]
+    fn an_unset_or_blank_pin_is_refused() {
+        for env in [None, Some(""), Some("  ")] {
+            let err = bundled_postgres_pin_verdict(Some("=18.6.0"), env).unwrap_err();
+            assert!(err.contains("not set"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_pinned_value_builds_silently() {
+        assert_eq!(
+            bundled_postgres_pin_verdict(Some("=18.6.0"), Some("=18.6.0")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_same_major_override_warns_and_a_major_change_or_float_refuses() {
+        assert!(matches!(
+            bundled_postgres_pin_verdict(Some("=18.6.0"), Some("=18.5.0")),
+            Ok(Some(_))
+        ));
+        assert!(bundled_postgres_pin_verdict(Some("=18.6.0"), Some("=19.0.0")).is_err());
+        assert!(bundled_postgres_pin_verdict(Some("=18.6.0"), Some("*")).is_err());
+        assert!(bundled_postgres_pin_verdict(Some("=18.6.0"), Some("18")).is_err());
+    }
+
+    #[test]
+    fn a_missing_or_inexact_pin_is_refused() {
+        assert!(bundled_postgres_pin_verdict(None, Some("=18.6.0")).is_err());
+        assert!(bundled_postgres_pin_verdict(Some("18.6"), Some("=18.6.0")).is_err());
     }
 }
 
