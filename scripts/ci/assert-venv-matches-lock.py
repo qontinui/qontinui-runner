@@ -64,7 +64,9 @@ def _applies(markers, groups: set[str], env: dict[str, str] | None) -> bool:
         return True
     if isinstance(markers, str):
         return Marker(markers).evaluate(env)
-    return any(g in markers and Marker(markers[g]).evaluate(env) for g in groups)
+    # Poetry writes only groups whose marker is not "any": a group listed in
+    # `groups` but absent from the table applies unconditionally.
+    return any(g not in markers or Marker(markers[g]).evaluate(env) for g in groups)
 
 
 def check(
