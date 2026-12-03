@@ -175,7 +175,7 @@ impl FrameSourceError {
     }
 
     /// The text a SOFT-failing route (one that continues snapshot-only)
-    /// carries in its `frame_error` field: `CODE: message`, the shape a
+    /// carries as its `frame.unknown.detail`: `CODE: message`, the shape a
     /// wrapper failure already renders as, so the code survives a string.
     pub fn to_frame_error(&self) -> String {
         format!("{}: {}", self.code(), self)
@@ -1387,9 +1387,19 @@ mod tests {
             !src.contains("INTERNAL_SERVER_ERROR, Json(api_error(e))"),
             "a call site still maps every resolver error to 500"
         );
-        // Six Json-returning sites, each mapping both the resolve and the frame.
-        assert_eq!(src.matches(".map_err(|e| e.to_json_err())").count(), 12);
-        // The soft-fail site carries the code into `frame_error`.
+        // Five Json-returning sites, each mapping both the resolve and the frame.
+        assert_eq!(src.matches(".map_err(|e| e.to_json_err())").count(), 10);
+        // The model routes (extract, describe) classify both through
+        // `frame_source_failure`: a bad target keeps its typed refusal, a
+        // failed capture becomes a typed `unknown` observation.
+        assert_eq!(
+            src.matches(".map_err(|e| frame_source_failure(&e))").count(),
+            2
+        );
+        // The soft-fail frame observation (analyze, assert) and the model
+        // routes carry the code through `frame_source_unknown`, which keeps
+        // the source's `CODE: message` as the detail.
         assert_eq!(src.matches(".to_frame_error()").count(), 1);
+        assert_eq!(src.matches(".map_err(|e| frame_source_unknown(&e))").count(), 1);
     }
 }
