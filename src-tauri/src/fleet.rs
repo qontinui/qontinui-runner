@@ -9250,8 +9250,18 @@ mod tests {",
     /// per host so we only assert the function returns a `bool`. This
     /// also exercises the cache-fill path (first call) + cache-hit path
     /// (second call) without spawning twice.
+    ///
+    /// Runs inside an [`crate::test_env::IsolatedAmbient`]: an npm-installed
+    /// `claude` is a `node` image, so its `--version` child is a JS-runtime
+    /// candidate to the registry read behind `PaneLook::take_fresh`, which
+    /// sweeps that pid's inherited `CLAUDE_CONFIG_DIR`
+    /// (`session::npm_claude_fixture`). `PATH` is untouched, so the sandbox
+    /// changes which `claude` the probe finds only for a launcher that
+    /// resolves its target through `HOME` (a version-manager shim) — and this
+    /// test asserts cache stability, not the answer.
     #[test]
     fn claude_code_probe_smoke() {
+        let _ambient = crate::test_env::isolated_ambient();
         // Clear any inherited cache state from earlier tests in the
         // same process.
         if let Ok(mut g) = CLAUDE_PROBE_CACHE.lock() {
