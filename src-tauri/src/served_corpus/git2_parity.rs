@@ -39,7 +39,10 @@
 //! A fixture this machine cannot produce (no passwordless `sudo`, a git
 //! without reftable, a Windows box with no symlink or junction) FAILS when
 //! `CI` is set and prints its skip otherwise (served policy `testing`
-//! `a-green-run-must-prove-it-ran`).
+//! `a-green-run-must-prove-it-ran`). One measured exception: the
+//! owner-mismatch fixtures skip on a self-hosted CI runner
+//! (`RUNNER_ENVIRONMENT=self-hosted`) that lacks the privilege to change an
+//! owner; GitHub-hosted legs have it and still fail without it.
 //!
 //! ## Timing
 //!
@@ -1368,6 +1371,17 @@ fn fsmonitor_builtin_daemon() {
     check_both(case, dir);
 }
 
+/// Why [`ForeignOwner::take`] could not hand a directory to another
+/// principal.
+#[derive(Debug)]
+enum TakeOwnerError {
+    /// This process may not change an owner: no passwordless `sudo` (Unix) or
+    /// not elevated (Windows).
+    NoPrivilege(String),
+    /// Anything else.
+    Other(String),
+}
+
 /// A directory owned by another principal for the guard's lifetime, its
 /// owner restored on drop so the tempdir can be removed.
 struct ForeignOwner {
@@ -1379,21 +1393,28 @@ struct ForeignOwner {
 #[cfg(test)]
 impl ForeignOwner {
     #[cfg(unix)]
-    fn take(dir: &Path) -> Result<Self, String> {
+    fn take(dir: &Path) -> Result<Self, TakeOwnerError> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(dir).map_err(|e| e.to_string())?;
+        let meta = std::fs::metadata(dir).map_err(|e| TakeOwnerError::Other(e.to_string()))?;
         let restore = format!("{}:{}", meta.uid(), meta.gid());
         let out = Command::new("sudo")
             .args(["-n", "chown", "0:0"])
             .arg(dir)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("sudo: {e}"))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => TakeOwnerError::NoPrivilege(format!("sudo: {e}")),
+                _ => TakeOwnerError::Other(format!("sudo: {e}")),
+            })?;
         if !out.status.success() {
-            return Err(format!(
-                "no passwordless sudo chown: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let why = format!("no passwordless sudo chown: {stderr}");
+            // `sudo -n`'s own refusal; a chown failure under sudo is not one.
+            return Err(if stderr.starts_with("sudo:") {
+                TakeOwnerError::NoPrivilege(why)
+            } else {
+                TakeOwnerError::Other(why)
+            });
         }
         Ok(ForeignOwner {
             dir: dir.to_path_buf(),
@@ -1402,18 +1423,18 @@ impl ForeignOwner {
     }
 
     #[cfg(windows)]
-    fn take(dir: &Path) -> Result<Self, String> {
+    fn take(dir: &Path) -> Result<Self, TakeOwnerError> {
         let out = Command::new("icacls")
             .arg(dir)
             .args(["/setowner", "*S-1-5-18"])
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("icacls: {e}"))?;
+            .map_err(|e| TakeOwnerError::Other(format!("icacls: {e}")))?;
         if !out.status.success() {
-            return Err(format!(
+            return Err(TakeOwnerError::NoPrivilege(format!(
                 "icacls /setowner SYSTEM failed (not elevated?): {}",
                 String::from_utf8_lossy(&out.stdout).trim()
-            ));
+            )));
         }
         Ok(ForeignOwner {
             dir: dir.to_path_buf(),
@@ -1525,6 +1546,27 @@ fn host_trusts_every_owner(case: &str, entry: &str) {
     );
 }
 
+/// An owner-mismatch case a self-hosted CI runner cannot pose: only a
+/// privileged process can give a directory to another owner, and a
+/// self-hosted pool (`RUNNER_ENVIRONMENT=self-hosted`) is not provisioned with
+/// passwordless `sudo` or elevation. No unprivileged stand-in exists:
+/// `GIT_TEST_ASSUME_DIFFERENT_OWNER` reaches git but never libgit2, so it would
+/// not test the decline. A printed skip, under `CI` as well. GitHub-hosted
+/// legs do have the privilege, so a missing one there still fails through
+/// [`unproducible`].
+fn unprivileged_self_hosted(case: &str, why: &str) -> bool {
+    if std::env::var_os("CI").is_none()
+        || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("self-hosted")
+    {
+        return false;
+    }
+    println!(
+        "git2-parity | {case:<46} | SKIPPED (self-hosted CI runner without the privilege \
+         to change an owner; GitHub-hosted legs pose this case): {why}"
+    );
+    true
+}
+
 /// `safe.directory=*` as the runner's environment would carry it, through
 /// git's `GIT_CONFIG_COUNT` overlay (`git_posture.rs`), which libgit2 does
 /// not read.
@@ -1542,7 +1584,13 @@ fn owner_mismatch(case: &str, extra: &[(&str, &str)]) {
     let both = layouts(case, repo.path());
     let _owner = match ForeignOwner::take(repo.path()) {
         Ok(o) => o,
-        Err(why) => return unproducible(case, &why),
+        Err(TakeOwnerError::NoPrivilege(why)) => {
+            if !unprivileged_self_hosted(case, &why) {
+                unproducible(case, &why);
+            }
+            return;
+        }
+        Err(TakeOwnerError::Other(why)) => return unproducible(case, &why),
     };
     match cli_rev_parse(repo.path(), &[]) {
         Err(e) if e.contains("dubious ownership") => {}
