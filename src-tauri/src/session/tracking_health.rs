@@ -2044,7 +2044,6 @@ pub async fn run_periodic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process_capture::process_tree::claude_present_in_inclusive_subtree;
 
     fn snap_with(
         parent_map: &[(u32, &[u32])],

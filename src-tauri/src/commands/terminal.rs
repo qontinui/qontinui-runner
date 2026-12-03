@@ -2455,6 +2455,13 @@ pub async fn terminal_claude_session_list_live(
     let sessions = match &census {
         Some(census) => {
             let panes = crate::session::live_holders::pane_roots(&terminal_manager.list(), census);
+            // The walk reads liveness through a PaneLook, as every subtree
+            // read does, so an npm-installed `claude` (a `node` process the
+            // registry names) is attributed to its pane too.
+            let look = crate::terminal::graceful_exit::PaneLook::take_fresh(
+                &crate::session::live_holders::look_roots(&panes),
+            )
+            .await;
             let guard = crate::session::live_holders::ReuseGuard {
                 verified: &census.verified_terminal_pids,
                 boot_unix_millis: crate::session::tracking_health::primary_boot_unix_millis(),
@@ -2462,7 +2469,7 @@ pub async fn terminal_claude_session_list_live(
             crate::session::live_holders::with_holding_panes(
                 sessions,
                 &panes,
-                &snapshot,
+                &look,
                 std::process::id(),
                 &guard,
             )
@@ -2472,7 +2479,11 @@ pub async fn terminal_claude_session_list_live(
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(live_sessions_payload(&sessions, &unlistable, &unreadable_records)),
+        data: Some(live_sessions_payload(
+            &sessions,
+            &unlistable,
+            &unreadable_records,
+        )),
     })
 }
 
@@ -3787,6 +3798,10 @@ mod tests {
             kind: "interactive".into(),
             started_at: 1,
             updated_at: 2,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
             resume_command: None,
         };
         let rows = crate::session::live_holders::without_holding_panes(vec![row]);

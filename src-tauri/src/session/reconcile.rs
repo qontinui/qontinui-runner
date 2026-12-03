@@ -2169,7 +2169,10 @@ mod tests {
         snap.names.insert(4242, "claude.exe".into());
         snap.creation_times.insert(4241, 1_000);
         snap.creation_times.insert(4242, 1_001);
-        let anchored = anchor_live_ptys(&[pty], &snap);
+        let anchored = anchor_live_ptys(
+            &[pty],
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+        );
         assert_eq!(anchored[0].ai_pid, Some(4242));
 
         let dir = tempdir().unwrap();
