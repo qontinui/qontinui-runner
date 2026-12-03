@@ -274,7 +274,10 @@ jobs:
         run: |
           set -euo pipefail
           exe="binaries/qontinui-executor-${TARGET}"
-          if [ ! -f "${exe}" ]; then exe="${exe}.exe"; fi
+          # Prefer the .exe: Git Bash's `-f` resolves the extensionless name to
+          # it on Windows, but the Python smoke script then opens the literal
+          # extensionless path and reports "not found".
+          if [ -f "${exe}.exe" ]; then exe="${exe}.exe"; fi
           # The binary must be built for the target's architecture: a
           # mislabelled artifact passes the protocol probe on its own host.
           case "${TARGET}" in
