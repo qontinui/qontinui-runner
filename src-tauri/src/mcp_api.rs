@@ -89,12 +89,18 @@ mod serve;
 mod vcs_pr;
 
 use drain::drain_handler;
-// Test-only: heartbeat.rs tests derive `lan_reachable` through the same seam.
-#[cfg(test)]
-pub(crate) use serve::lan_reachable_for_bound_addr;
 pub use serve::start_server;
 use serve::{not_found_handler, runner_panic_handler};
 use vcs_pr::vcs_create_pull_request_handler;
+
+/// Test-only seams shared with other modules' tests: heartbeat.rs tests derive
+/// `lan_reachable` through the same seam [`start_server`] uses. A braced module
+/// rather than a gated `use`, because [`production_files`] skips a column-0
+/// `#[cfg(test)]` only by a braced `mod`/`fn` or an out-of-line `mod name;`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::serve::lan_reachable_for_bound_addr;
+}
 
 /// Every source file of the `mcp_api` module, as `(path relative to src/, text)`:
 /// this root file first, then every `*.rs` under `src/mcp_api/` (recursive),
