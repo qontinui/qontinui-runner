@@ -15,6 +15,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::build_id::HostOs;
+
 pub const DEFAULT_PORT: u16 = 9876;
 
 /// The pane buffer ring is 1 MiB; its base64 body is about 1.4 MiB. Cap well
@@ -101,7 +103,36 @@ impl Runner {
 
     fn get_json(&self, path: &str) -> Result<Value, DoorError> {
         let url = format!("{}{path}", self.base);
-        let resp = match self.agent.get(&url).call() {
+        read_json(self.agent.get(&url).call())
+    }
+
+    /// `POST <path>` with a JSON body. Used only by the actuators under
+    /// [`crate::act`], each behind its own admission.
+    pub(crate) fn post_json(&self, path: &str, body: &Value) -> Result<Value, DoorError> {
+        let url = format!("{}{path}", self.base);
+        read_json(
+            self.agent
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string()),
+        )
+    }
+
+    /// `GET /settings/device-info`: the RUNNER's own platform
+    /// (`std::env::consts::OS` as the runner was built), which is the OS every
+    /// pane, pid and path this CLI will read belongs to. Not the CLI's
+    /// compile target: a WSL Linux CLI dialling a Windows runner must not
+    /// present a `linux` cell. Unreadable or unrecognised is `Err` / `None`,
+    /// which matches no allow-list cell.
+    pub fn host_os(&self) -> Result<Option<HostOs>, DoorError> {
+        let body = self.get_json("/settings/device-info")?;
+        parse_platform(&body)
+    }
+}
+
+fn read_json(result: Result<ureq::Response, ureq::Error>) -> Result<Value, DoorError> {
+    {
+        let resp = match result {
             Ok(r) => r,
             Err(ureq::Error::Status(code, _)) => return Err(DoorError::Status(code)),
             Err(ureq::Error::Transport(t)) => return Err(DoorError::Transport(t.to_string())),
@@ -113,7 +144,9 @@ impl Runner {
             .map_err(|e| DoorError::Body(e.to_string()))?;
         serde_json::from_slice(&body).map_err(|e| DoorError::Body(e.to_string()))
     }
+}
 
+impl Runner {
     /// `GET /health`, the whole body.
     pub fn health(&self) -> Result<Value, DoorError> {
         self.get_json("/health")
@@ -129,6 +162,15 @@ impl Runner {
         check_terminal_id(terminal_id)?;
         parse_buffer(&self.get_json(&format!("/terminals/{terminal_id}/buffer"))?)
     }
+}
+
+/// The runner's platform out of a `/settings/device-info` body.
+pub fn parse_platform(body: &Value) -> Result<Option<HostOs>, DoorError> {
+    let os = envelope_data(body)?
+        .get("platform")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DoorError::Shape("data.platform is not a string".into()))?;
+    Ok(HostOs::from_os_str(os))
 }
 
 /// A terminal id goes into a URL path: allow only what the runner mints
@@ -245,6 +287,28 @@ mod tests {
             json!({"success": false, "data": {"data": ""}}),
         ] {
             assert!(parse_buffer(&body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn platform_is_read_from_the_runner_not_the_compile_target() {
+        let body = |os: &str| json!({"success": true, "data": {"platform": os, "deviceId": "x"}});
+        assert_eq!(
+            parse_platform(&body("windows")).expect("ok"),
+            Some(HostOs::Windows)
+        );
+        assert_eq!(
+            parse_platform(&body("linux")).expect("ok"),
+            Some(HostOs::Linux)
+        );
+        // an OS no cell was measured on is unrecognised, not defaulted
+        assert_eq!(parse_platform(&body("freebsd")).expect("ok"), None);
+        for bad in [
+            json!({"success": true, "data": {}}),
+            json!({"success": true, "data": {"platform": 5}}),
+            json!({"success": false, "data": {"platform": "linux"}}),
+        ] {
+            assert!(parse_platform(&bad).is_err(), "{bad}");
         }
     }
 
