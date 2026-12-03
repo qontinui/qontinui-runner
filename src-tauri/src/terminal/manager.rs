@@ -1896,8 +1896,9 @@ mod tests {
     /// The body of the `manager.rs` function whose signature starts with
     /// `signature`, sliced out of this file up to its closing brace.
     fn fn_body(signature: &str) -> String {
-        // Read at run time, not `include_str!`: the codegen premise guard
-        // refuses an `include_*!` in a file that mentions `schemars(`.
+        // Read at run time, not embedded at compile time: the codegen
+        // premise guard refuses a compile-time include macro in a file that
+        // names the schemars attribute.
         let src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/terminal/manager.rs"
