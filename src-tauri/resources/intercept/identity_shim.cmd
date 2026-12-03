@@ -105,6 +105,7 @@ set "USER_CHOSE=0"
 set "KEEP_POLICY_SHA=0"
 set "REPLACEMENT_PROMPT=0"
 set "CAPTURE_FAILED=0"
+set "SUBCOMMAND=0"
 rem The scan reads the RAW command line, not the numbered arguments: cmd splits
 rem those on = , ; as well as spaces, so an unquoted `--name a=-c` used to
 rem leave a session-looking `-c` behind. The line is captured WITHOUT parsing
@@ -179,6 +180,12 @@ if defined RAWLINE if "!RAWLINE:~0,8!"=="#(rem # " if "!RAWLINE:~-4!"=="# ) " se
 if "!CAPTURED!"=="1" set "RAW=!RAWLINE:~8,-4!"
 set "VALUE_FLAGS= --name -n --model --fallback-model --permission-mode --permission-prompt-tool --append-system-prompt --append-system-prompt-file --system-prompt --system-prompt-file --output-format --input-format --settings --setting-sources --agent --agents --effort --max-turns --max-budget-usd --json-schema --plugin-dir --autocompact --debug-file --environment --permission-prompts --plugin-url --remote-control-session-name-prefix --system-prompt-snapshot "
 set "CHOICE_FLAGS= --session-id --resume -r --continue -c --from-pr --teleport --cloud "
+rem SUBCOMMANDS is the Rust CLAUDE_SUBCOMMANDS (same one-line layout, pinned by
+rem the same test). Only the FIRST token is compared: a claude subcommand
+rem (`claude mcp list`) rejects --settings, --mcp-config and --session-id, so
+rem none may be appended (the .bash shim and the native shim do the same).
+set "SUBCOMMANDS= agents attach auth auto-mode doctor gateway import install logs mcp plugin plugins purge respawn rm setup-token stop kill ultrareview update upgrade "
+set "FIRST_TOK=0"
 set Q=^"
 set "TB=	"
 set "TOK="
@@ -216,6 +223,10 @@ for /L %%I in (0,1,!RAW_LEN!) do (
     set "HAS_TOK=1"
   )
   if "!SPLIT!!HAS_TOK!"=="11" (
+    if "!FIRST_TOK!"=="0" (
+      set "FIRST_TOK=1"
+      for %%F in (!SUBCOMMANDS!) do if "!TOK!"=="%%F" set "SUBCOMMAND=1"
+    )
     set "IS_VALUE=0"
     if "!SKIP_VALUE!"=="1" (
       set "SKIP_VALUE=0"
@@ -251,8 +262,10 @@ if "!CAPTURED!"=="0" (
 )
 rem :scan_args_done below is the slice anchor of the scan tests in
 rem src/claude_env.rs (they extract from set "USER_CHOSE=0" to it): keep it.
-endlocal & endlocal & set "USER_CHOSE=%USER_CHOSE%" & set "KEEP_POLICY_SHA=%KEEP_POLICY_SHA%" & set "REPLACEMENT_PROMPT=%REPLACEMENT_PROMPT%" & set "CAPTURE_FAILED=%CAPTURE_FAILED%"
+endlocal & endlocal & set "USER_CHOSE=%USER_CHOSE%" & set "KEEP_POLICY_SHA=%KEEP_POLICY_SHA%" & set "REPLACEMENT_PROMPT=%REPLACEMENT_PROMPT%" & set "CAPTURE_FAILED=%CAPTURE_FAILED%" & set "SUBCOMMAND=%SUBCOMMAND%"
 :scan_args_done
+rem Only claude's subcommands are listed; any other tool never takes that path.
+if /I not "%TOOL%"=="claude" set "SUBCOMMAND=0"
 
 rem ---- spawn-time policy delivery marker -------------------------------------
 rem QONTINUI_POLICY_DELIVERED_SHA says THIS claude received the policy body in
@@ -274,7 +287,7 @@ if /I "%TOOL%"=="claude" if not "%KEEP_POLICY_SHA%"=="1" (
 )
 
 rem ---- best-effort confirmation/liveness POST (never load-bearing) ----------
-if not "%USER_CHOSE%"=="1" if defined PINNED if defined QONTINUI_INSTALL_INTERCEPT_PORT (
+if not "%SUBCOMMAND%"=="1" if not "%USER_CHOSE%"=="1" if defined PINNED if defined QONTINUI_INSTALL_INTERCEPT_PORT (
   where curl >nul 2>nul
   if not errorlevel 1 (
     set "CWDJSON=%CD:\=\\%"
@@ -299,32 +312,57 @@ if defined QONTINUI_INSTALL_INTERCEPT_PORT (
     if "%USER_CHOSE%"=="1" set "BUSR=true"
     set "BCAP=false"
     if "%CAPTURE_FAILED%"=="1" set "BCAP=true"
-    curl -fsS --connect-timeout 3 --max-time 10 -X POST "http://127.0.0.1:%QONTINUI_INSTALL_INTERCEPT_PORT%/control/shim-beacon" -H "Content-Type: application/json" -d "{\"terminal_id\":\"%QONTINUI_TERMINAL_ID%\",\"tool\":\"%TOOL%\",\"event\":\"invoked\",\"detail\":\"user_session_id=!BUSR! settings=!BSET! mcp_config=!BMCP! pinned=!BPIN! capture_failed=!BCAP!\"}" >nul 2>nul
+    set "BSUB=false"
+    if "%SUBCOMMAND%"=="1" set "BSUB=true"
+    curl -fsS --connect-timeout 3 --max-time 10 -X POST "http://127.0.0.1:%QONTINUI_INSTALL_INTERCEPT_PORT%/control/shim-beacon" -H "Content-Type: application/json" -d "{\"terminal_id\":\"%QONTINUI_TERMINAL_ID%\",\"tool\":\"%TOOL%\",\"event\":\"invoked\",\"detail\":\"user_session_id=!BUSR! settings=!BSET! mcp_config=!BMCP! pinned=!BPIN! capture_failed=!BCAP! subcommand=!BSUB!\"}" >nul 2>nul
   )
 )
 
 set "QONTINUI_INSTALL_INTERCEPT_GUARD=1"
+rem A claude SUBCOMMAND (`claude mcp list`) is no session and rejects every
+rem flag below: forward argv untouched, append nothing.
+if "%SUBCOMMAND%"=="1" goto :forward_bare
 if "%USER_CHOSE%"=="1" goto :passthrough
 if not defined PINNED goto :passthrough
 
 rem ---- append the runner-pinned session id (+ claude --settings hook) -------
-if defined REAL (
-  call "%REAL%" %* %SETTINGS_ARGS% %MCPCFG_ARGS% --session-id %PINNED%
-) else (
-  call %TOOL% %* %SETTINGS_ARGS% %MCPCFG_ARGS% --session-id %PINNED%
-)
-endlocal & exit /b %ERRORLEVEL%
+rem The forwards below run the target DIRECTLY, with delayed expansion OFF and
+rem no CALL, and each is its own line (no parenthesized block, which an
+rem unquoted `)` in the arguments would end early). CALL re-scans its arguments:
+rem it ate `!` (delayed expansion was on), doubled `^` inside quotes and
+rem answered `/?` with CALL's own help instead of reaching claude. A target that
+rem is a .cmd/.bat never returns here without CALL, which is fine: nothing runs
+rem after it, and its exit code becomes this script's. A .exe returns, and the
+rem `exit /b` carries its code.
+setlocal DisableDelayedExpansion
+if not defined REAL goto :forward_pin_by_name
+"%REAL%" %* %SETTINGS_ARGS% %MCPCFG_ARGS% --session-id %PINNED%
+endlocal & endlocal & exit /b %ERRORLEVEL%
+:forward_pin_by_name
+%TOOL% %* %SETTINGS_ARGS% %MCPCFG_ARGS% --session-id %PINNED%
+endlocal & endlocal & exit /b %ERRORLEVEL%
 
 :passthrough
 rem User chose their own session (or no pin) — still deliver the claude
 rem --settings hook so a --resume/--continue confirms via SessionStart.
 set "QONTINUI_INSTALL_INTERCEPT_GUARD=1"
-if defined REAL (
-  call "%REAL%" %* %SETTINGS_ARGS% %MCPCFG_ARGS%
-) else (
-  call %TOOL% %* %SETTINGS_ARGS% %MCPCFG_ARGS%
-)
-endlocal & exit /b %ERRORLEVEL%
+setlocal DisableDelayedExpansion
+if not defined REAL goto :passthrough_by_name
+"%REAL%" %* %SETTINGS_ARGS% %MCPCFG_ARGS%
+endlocal & endlocal & exit /b %ERRORLEVEL%
+:passthrough_by_name
+%TOOL% %* %SETTINGS_ARGS% %MCPCFG_ARGS%
+endlocal & endlocal & exit /b %ERRORLEVEL%
+
+:forward_bare
+set "QONTINUI_INSTALL_INTERCEPT_GUARD=1"
+setlocal DisableDelayedExpansion
+if not defined REAL goto :forward_bare_by_name
+"%REAL%" %*
+endlocal & endlocal & exit /b %ERRORLEVEL%
+:forward_bare_by_name
+%TOOL% %*
+endlocal & endlocal & exit /b %ERRORLEVEL%
 
 rem ---- is_qontinui_shim_dir: DSKIP=1 when DENTRY is ANY qontinui shim dir ---
 rem Not only our own SHIM_DIR: a PATH inherited from another runner session

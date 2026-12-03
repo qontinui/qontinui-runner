@@ -3460,7 +3460,10 @@ impl TerminalSession {
             .skip(1)
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        // A subcommand (`claude mcp list`) is no session and the shim appends
+        // nothing to it, so it loses no pin either.
         !qontinui_runner_lib::claude_env::claude_argv_chooses_session(&args)
+            && !qontinui_runner_lib::claude_env::claude_argv_names_subcommand(&args)
     }
 
     /// True when argv's head names the claude CLI image (basename compare,
@@ -8208,8 +8211,11 @@ pub(crate) mod tests {
             vec!["--session-id-ish"],
             vec!["--", "--continue"],
             vec!["-p", "resume the work"],
+            vec!["mcp", "list"],
+            vec!["doctor"],
         ] {
-            let chose = qontinui_runner_lib::claude_env::claude_argv_chooses_session(&tokens);
+            let chose = qontinui_runner_lib::claude_env::claude_argv_chooses_session(&tokens)
+                || qontinui_runner_lib::claude_env::claude_argv_names_subcommand(&tokens);
             assert_eq!(
                 TerminalSession::pane_loses_shim_pin(&claude_argv(&tokens)),
                 !chose,
