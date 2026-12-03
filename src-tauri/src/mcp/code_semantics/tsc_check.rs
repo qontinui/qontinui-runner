@@ -643,14 +643,19 @@ Found 2 errors.";
     /// `tsc` is a `node` image, so it runs inside an
     /// [`crate::test_env::IsolatedAmbient`] (`session::npm_claude_fixture`
     /// says why). The scope and `tsc` are resolved first, under the env lock,
-    /// because the sandbox's empty `QONTINUI_ROOT` would hide the scope. Not
+    /// because the sandbox's empty `QONTINUI_ROOT` would hide the scope. The
+    /// root is read through
+    /// [`crate::workspace_paths::workspace_root_readonly`]: with the env lock
+    /// held, the settings door `default_ts_scope` uses could save the real
+    /// `settings.json` (the qontinui-runner#1769 class). Not
     /// gated on [`is_available`]: that probe runs `tsc --version` into a
     /// process-wide `Lazy`, so it would either run unsandboxed or cache
     /// `available = false` for the whole test process.
     #[tokio::test]
     async fn live_tsc_observes_a_deliberate_type_error() {
         let _env = crate::test_env::env_lock();
-        let scope = match default_ts_scope() {
+        let root = crate::workspace_paths::workspace_root_readonly();
+        let scope = match crate::mcp::code_semantics::scope::default_ts_scope_in(root.as_deref()) {
             Some(s) => s,
             None => {
                 eprintln!("skipping live tsc test: no default TS scope");

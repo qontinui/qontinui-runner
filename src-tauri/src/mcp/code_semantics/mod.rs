@@ -924,12 +924,20 @@ mod tests {
     /// resolve) and `HOME` is empty (so a version manager's `node` shim could
     /// not resolve its target). The env lock is taken FIRST, so those reads
     /// are atomic against a sibling test's ambient; `isolated_ambient` then
-    /// nests under it. The bridge is shut down — its child killed and
-    /// reaped — on every path, while the sandbox is still held.
+    /// nests under it. The workspace root comes from
+    /// [`crate::workspace_paths::workspace_root_readonly`], never the settings
+    /// door: with the env lock held, the env-write gate would let that door
+    /// save the real `settings.json` (the qontinui-runner#1769 class). The
+    /// bridge is shut down — its child killed and reaped — on every path,
+    /// while the sandbox is still held.
     #[tokio::test]
     async fn live_symbol_lookup_when_node_present() {
         let _env = crate::test_env::env_lock();
-        let avail = check_availability();
+        // Read-only: `workspace_root()` goes through the settings door, which
+        // can save `settings.json`, and the env lock held here is what lets the
+        // env-write gate allow that save.
+        let root = crate::workspace_paths::workspace_root_readonly();
+        let avail = node_bridge::check_availability_under(root.as_deref());
         let (node, script) = match avail {
             HelperAvailability::Available { node, script } => (node, script),
             HelperAvailability::Unavailable(reason) => {
@@ -948,7 +956,7 @@ mod tests {
                 }
             }
         };
-        let scope = match scope::default_ts_scope() {
+        let scope = match scope::default_ts_scope_in(root.as_deref()) {
             Some(s) => s,
             None => {
                 eprintln!("skipping live test: no default TS scope");
