@@ -413,6 +413,28 @@ mod tests {
         (&["--name", "a!b c", "-c"], true),
         (&["--name", "a&b c", "-c"], true),
         (&["--name", "a^b c", "-c"], true),
+        // cmd metacharacters that reach the .cmd shim's raw command line
+        // UNQUOTED (no space, so the harness does not quote them; its own
+        // `cmd /c` turns `^&` into `&`). Capturing that line must never run
+        // them: an echo would print, a redirect would leave a file behind.
+        (&["--name", "a^&echo", "INJECTED"], false),
+        (&["--name", "a^|echo", "PIPED"], false),
+        (&["--name", "a^>injected.txt"], false),
+        // REM's `/?` help, which a capture through REM must not trip.
+        (&["/?"], false),
+        (&[], false),
+    ];
+
+    /// Rows where the .cmd scan's verdict DIFFERS from the Rust one, pinned to
+    /// the verdict the .cmd scan gives today so drift is visible in both
+    /// directions. The .cmd walk does not model the `\"` escapes Rust's
+    /// `Command` (and the MSVCRT rule) use for a literal quote inside a value.
+    /// A row the .cmd scan starts to agree on moves to [`SCAN_CASES`].
+    #[cfg(windows)]
+    const CMD_SPLIT_RESIDUAL_CASES: &[(&[&str], bool)] = &[
+        (&["--name", "a\" -c"], true),
+        (&["--name", "q\"x y", "-c"], false),
+        (&["--name", "a\"b", " -c"], true),
     ];
 
     #[test]
@@ -425,24 +447,33 @@ mod tests {
     }
 
     /// Run `script` (one shim's scan, extracted verbatim, plus a line printing
-    /// its verdict) over every row of [`SCAN_CASES`] and compare what it prints
-    /// with the table. A failure names the exit status and stderr, so a script
-    /// that errored reads as an error, not as a bare 0-vs-1 mismatch.
+    /// its verdict) over every row of `cases` and compare what it prints with
+    /// the table. A failure names the exit status and stderr, so a script
+    /// that errored reads as an error, not as a bare 0-vs-1 mismatch. The
+    /// script runs in its own empty directory, and a row that leaves any other
+    /// file there (a redirect the scan executed) fails too.
     ///
     /// The `cmd /c` line holds more than two quotes on the empty-argument
     /// rows, so a temp dir whose path contains a space would break it (cmd
     /// strips the first and last quote); CI and default Windows temp paths
     /// have none.
-    fn assert_script_scan_matches(program: &str, pre_args: &[&str], file_name: &str, script: &str) {
+    fn assert_script_scan_matches(
+        program: &str,
+        pre_args: &[&str],
+        file_name: &str,
+        script: &str,
+        cases: &[(&[&str], bool)],
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file_name);
         std::fs::write(&path, script).unwrap();
         let mut wrong = Vec::new();
-        for (argv, want) in SCAN_CASES {
+        for (argv, want) in cases {
             let out = std::process::Command::new(program)
                 .args(pre_args)
                 .arg(&path)
                 .args(argv.iter())
+                .current_dir(dir.path())
                 .output()
                 .unwrap_or_else(|e| panic!("{program} did not start: {e}"));
             let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -453,6 +484,13 @@ mod tests {
                     out.status,
                     String::from_utf8_lossy(&out.stderr)
                 ));
+            }
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != file_name {
+                    wrong.push(format!("{argv:?}: left {:?} behind", entry.file_name()));
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         assert!(
@@ -478,7 +516,7 @@ mod tests {
             + "\ndone\n".len();
         let body = BASH.get(start..end).expect("scan slice");
         let script = format!("{body}echo \"$user_chose_session\"\n");
-        assert_script_scan_matches("bash", &[], "scan.sh", &script);
+        assert_script_scan_matches("bash", &[], "scan.sh", &script, SCAN_CASES);
     }
 
     /// The .cmd shim's scan, extracted verbatim from `set "USER_CHOSE=0"` to
@@ -509,7 +547,31 @@ mod tests {
     #[test]
     fn the_cmd_shim_scan_matches_the_shared_table() {
         let script = cmd_scan_script("!USER_CHOSE!");
-        assert_script_scan_matches("cmd.exe", &["/d", "/c"], "scan.cmd", &script);
+        assert_script_scan_matches("cmd.exe", &["/d", "/c"], "scan.cmd", &script, SCAN_CASES);
+    }
+
+    /// The .cmd scan's known divergences stay exactly as pinned: each row
+    /// gives the pinned verdict under cmd, and the Rust scan still disagrees
+    /// with it (else the row has stopped being a residual and belongs in
+    /// [`SCAN_CASES`]).
+    #[cfg(windows)]
+    #[test]
+    fn the_cmd_shim_scan_residual_is_pinned() {
+        for (argv, cmd_verdict) in CMD_SPLIT_RESIDUAL_CASES {
+            assert_ne!(
+                claude_argv_chooses_session(argv),
+                *cmd_verdict,
+                "{argv:?} is no longer a cmd-only residual; move it to SCAN_CASES"
+            );
+        }
+        let script = cmd_scan_script("!USER_CHOSE!");
+        assert_script_scan_matches(
+            "cmd.exe",
+            &["/d", "/c"],
+            "scan.cmd",
+            &script,
+            CMD_SPLIT_RESIDUAL_CASES,
+        );
     }
 
     /// The .cmd scan's policy-delivery flags: the delivered file passed to
