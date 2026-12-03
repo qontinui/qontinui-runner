@@ -38,7 +38,6 @@ timm = { version = ">=1.0.22", markers = "sys_platform != 'darwin' or platform_m
 ultralytics = { version = "^8.0", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
 easyocr = { version = "^1.7", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
 sentence-transformers = { version = "^5.6", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
-bitsandbytes = { version = "^0.45", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
 websockets = "^15.0.1"
 requests = "^2.31"
 pynput = "^1.7"
