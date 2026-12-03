@@ -1907,11 +1907,13 @@ mod tests {
         let start = src
             .find(signature)
             .unwrap_or_else(|| panic!("`{signature}` is in manager.rs"));
-        let rest = &src[start..];
+        let rest = src.get(start..).expect("`find` returns a char boundary");
         let end = rest
             .find("\n    }")
             .unwrap_or_else(|| panic!("`{signature}` has a closing brace"));
-        rest[..end].to_string()
+        rest.get(..end)
+            .expect("`find` returns a char boundary")
+            .to_string()
     }
 
     /// OSC title churn lands on the session's `activity_title` and in the

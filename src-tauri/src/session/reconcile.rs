@@ -2163,7 +2163,12 @@ mod tests {
         assert_eq!(pty.title, "Terminal 1");
         assert_eq!((pty.ai_pid, pty.ai_start_unix), (None, None));
 
-        let mut snap = ProcessSnapshot::default();
+        // A fresh read: `ProcessSnapshot::default()` is `stale` (UNKNOWN),
+        // and an unknown snapshot anchors nothing.
+        let mut snap = ProcessSnapshot {
+            stale: false,
+            ..Default::default()
+        };
         snap.parent_map.insert(4241, vec![4242]);
         snap.names.insert(4241, "pwsh.exe".into());
         snap.names.insert(4242, "claude.exe".into());
