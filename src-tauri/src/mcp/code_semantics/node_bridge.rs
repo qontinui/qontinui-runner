@@ -71,13 +71,20 @@ pub(crate) fn helper_script_relpath() -> PathBuf {
 /// `tauri.conf.json` — before that the bundle shipped no `resources/` at all,
 /// so rung 2 would have named a path present on **no** host.
 pub fn resolve_helper_script() -> Option<PathBuf> {
+    let root = crate::workspace_paths::workspace_root();
+    resolve_helper_script_under(root.as_deref())
+}
+
+/// [`resolve_helper_script`] with the workspace root (rung 3's anchor)
+/// supplied by the caller. See [`crate::bundled_resources::dev_checkout_under`].
+pub(crate) fn resolve_helper_script_under(root: Option<&Path>) -> Option<PathBuf> {
     let relative = helper_script_relpath();
     let env_override = std::env::var("QONTINUI_CODE_SEM_HELPER")
         .ok()
         .filter(|p| !p.trim().is_empty())
         .map(PathBuf::from);
     let bundled = crate::bundled_resources::resolve(&relative);
-    let dev = crate::bundled_resources::dev_checkout(&relative);
+    let dev = crate::bundled_resources::dev_checkout_under(root, &relative);
     crate::bundled_resources::first_existing([
         env_override.as_deref(),
         bundled.as_deref(),
@@ -99,7 +106,14 @@ fn resolve_node() -> Option<String> {
 /// not). This is a cheap check; an actual spawn failure is also treated as
 /// unavailable at request time.
 pub fn check_availability() -> HelperAvailability {
-    let script = match resolve_helper_script() {
+    let root = crate::workspace_paths::workspace_root();
+    check_availability_under(root.as_deref())
+}
+
+/// [`check_availability`] with the workspace root supplied by the caller. See
+/// [`crate::bundled_resources::dev_checkout_under`].
+pub(crate) fn check_availability_under(root: Option<&Path>) -> HelperAvailability {
+    let script = match resolve_helper_script_under(root) {
         Some(s) => s,
         None => {
             return HelperAvailability::Unavailable(
