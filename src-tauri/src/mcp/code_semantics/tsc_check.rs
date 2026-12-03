@@ -721,21 +721,33 @@ Found 2 errors.";
         ok != 0 && code == STILL_ACTIVE
     }
 
-    /// Terminate `pid`, which this test started and read back itself. Used only
-    /// on the failure path, so a surviving grandchild does not outlive the test.
+    /// Terminate `pid`, which this test started and read back itself, but only
+    /// while it is still a `powershell.exe` image: a pid reused by an unrelated
+    /// process is left alone. Used only on the failure path, so a surviving
+    /// grandchild does not outlive the test.
     #[cfg(windows)]
     fn terminate(pid: u32) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         };
         // SAFETY: OpenProcess has no preconditions; a null return is handled.
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        let h = unsafe {
+            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        };
         if h.is_null() {
             return;
         }
-        // SAFETY: `h` is a valid handle opened with PROCESS_TERMINATE above.
-        unsafe { TerminateProcess(h, 1) };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `h` is valid; `buf` holds `len` u16s and `len` is updated in place.
+        let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        let image = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        if ok != 0 && image.ends_with("\\powershell.exe") {
+            // SAFETY: `h` is a valid handle opened with PROCESS_TERMINATE above.
+            unsafe { TerminateProcess(h, 1) };
+        }
         // SAFETY: `h` is a valid handle from OpenProcess, closed exactly once.
         unsafe { CloseHandle(h) };
     }
