@@ -180,7 +180,7 @@ reserve key this section's claim reuses, and `/vet-imp`'s Arguments section
 forwards `--phase N` here as well as to `/vet-plan --phase N`.)*
 
 `--phase N` narrows THIS RUN to a single phase of a phase-claimable plan. It
-changes four things below and nothing else — every other step (Step 0.4's
+changes six things below and nothing else — every other step (Step 0.4's
 dependency gate, Step 0.5's IN PROGRESS stamp, Step 4/4.3-4.7's PR flow, Step 6's
 SHIPPED-stamp gate) still applies to the WHOLE plan document exactly as written,
 because a phase-scoped run is one session's contribution to a plan multiple
@@ -192,12 +192,18 @@ sessions are implementing concurrently, not a separate plan.
    `plan:<plan-stem>:phase:<n>`, `kind: "phase"`, the owner token, the
    heartbeat ledger, the conflict-resolution flow on a foreign `held`) is
    unchanged; only the loop bound narrows from "every phase" to "phase N".
-2. **The Step 0.5 / Step 0.6 withdraw of the vet→implement safety net
-   targets the PHASE-QUALIFIED gate, not the bare one.** Look up the gate row
+2. **Step 0.5's, Step 0.6's and Step 0.47's step 6's withdraws of the
+   vet→implement safety net target the PHASE-QUALIFIED gate, not the bare
+   one.** Look up the gate row
    whose `phase_name` is `vet→implement safety net (phase N)` for this specific
    N — never the bare `vet→implement safety net`, which on a phase-claimable
-   plan is `/vet-plan` §0.21's WHOLE-PLAN net (skipped entirely on a
-   phase-scoped vet per §0.21 point 3) and is not this phase's concern.
+   plan is `/vet-plan` §0.21's WHOLE-PLAN net and is not this phase's concern:
+   it dispatches the whole plan, which neither this run nor its hold gate
+   carries. `/vet-plan` §0.21 point 3 arms no net at all on a phase-scoped vet,
+   so the usual answer here is no row: say so and carry on. Step 0.45 (d) is
+   the exception and still retires the bare net: its hold stamps the whole
+   plan HELD and blocks the unit, so the whole-plan net's run would stop at
+   Step 0.45 check 1, a session spent for nothing.
 3. **Step 0.5's IN PROGRESS stamp becomes a scoped status line, not a
    whole-plan block replace** — the same splice `/vet-plan` §0.21 point 2 uses
    for a scoped VETTED line, applied to IN PROGRESS: append (never replace) a
@@ -220,6 +226,21 @@ sessions are implementing concurrently, not a separate plan.
    not answer — leave the plan's own status word to whichever session (this
    one or a later one) is implementing the last remaining phase, or to
    `/verify-plan-status`.
+5. **Step 0.47's hold gate anchors on `"repo_intake hold (phase N)"`, not the
+   bare `"repo_intake hold"`** (its step 1), and its continuation carries this
+   run's arguments, `--phase N` included. coord de-duplicates a registration
+   onto an open gate with the same work unit, `phase_name` and predicate,
+   whatever its continuation, so on one shared anchor a phase hold and a
+   whole-plan hold would collapse onto one gate that resumes only the first
+   run's work.
+6. **Step 0.5's "Retire the repo-intake holds this run supersedes" retires
+   only phase N's holds**: a bare-anchor hold whose continuation carries
+   `--phase N`, the `repo_intake hold (phase N)` hold, and `/implement-phase`'s
+   `repo_intake hold — Phase N` hold. It leaves the whole plan's hold armed,
+   because a whole-plan hold is the trigger for the other phases,
+   which this run does not carry. It runs even though this run arms no
+   implement→ship net: it follows that step, which reports
+   `NO implement→ship net (phase-scoped)`.
 
 Everything else in this skill — Step 0.4's dependency gate, the concurrent-work
 reconnaissance in Step 0.45, the plan reserve in Step 0.48 (still whole-plan;
@@ -830,22 +851,282 @@ lifted.
 New implementation work for a repo whose train cannot land what it already
 holds only deepens that repo's queue. Coord answers per repo (plan
 `2026-11-25-merge-capacity-before-new-work-fixer-priority-and-repo-intake-cap`
-Phase 4): call the coord MCP tool `coord_query_launch_budget` with
-`repo=<owner/name>` once for each repo on the plan's `**Repo(s):**` line —
-still read-only, and before the reserve below. Its answer carries a separate
-`repo_intake` object (`verdict`, `reason`, `backlog_days`, …). Branch on that
-object only; the account `verdict` beside it is the budget gate's business, not
-this step's:
+Phase 4) — still read-only, and before the reserve below.
+
+**First, the exemption arm.** A plan whose header declares
+`**Intake-exempt:** <class> — <reason>` is drain-class work and is not held by
+this cap [policy: planning-and-scope/a-repair-of-the-intake-cap-is-drain-class].
+Read the declaration with the one parser of that line:
+
+```bash
+python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py intake-exempt --plan <the plan file>
+```
+
+`INTAKE_EXEMPT class=<c> reason=<r>` (`<c>` is one of `fixer`, `steward`,
+`shepherd`, `control-repair`) → still read the intake below, but proceed on HOLD
+or UNKNOWN, recording `repo_intake: <verdict> — exempt (<c>: <r>)` in the final
+report. `INTAKE_EXEMPT none` or `INTAKE_EXEMPT invalid line=<n>` → no exemption
+(a class outside the four is read as absent). Where the script cannot run, apply
+the same rule to the header region by eye: exactly one of the four classes, in
+lowercase, then a dash and a reason. `/vet-plan` judges whether the declared class
+is honest against the plan's content; this step only reads it. Without the line,
+a `--phase N` run of a plan another session already started is not exempt — it is
+new implementation work on the same repo.
+
+**Then the intake.** For each repo on the plan's `**Repo(s):**` line, one after
+another (never in parallel — two concurrent reads of a cold intake both miss), run:
+
+```bash
+python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py decide --repo <r> \
+  --state "$HOME/.qontinui/implement-plan/intake-budget.json" --work-type implement-plan --launcher implement-plan
+```
+
+and branch on its second line, `REPO_INTAKE repo=<r> verdict=<v> … reason=<why>
+[client_unanswerable=1] reads=<n> intake_basis=<b> direct_advances=<n|unknown>`,
+ignoring the account line above it and the exit code (both are the budget gate's
+business, not this step's). The script re-reads a transient read failure itself and reports `reads=<n>`; this step
+carries no reason list of its own, so the two cannot drift.
+
+**When the script cannot answer, ask coord's MCP door instead.** That is: the line
+carries `client_unanswerable=1` (this client could not ask at all — no unexpired
+credential, no device id, coord opted out — which says nothing about coord), OR
+there is no `REPO_INTAKE` line (the script is absent, `python3` is missing, or it
+exited 2 on a usage error or an unreadable state file). Then call the coord MCP
+tool `coord_query_launch_budget` with `repo=<owner/name>`; if its `repo_intake`
+reads `verdict: UNKNOWN` with any reason other than `repo_not_authority`, call it
+ONCE more after at least 10 s (matching the script's own first wait), and apply the rows below to the last answer's `repo_intake` object
+(`verdict`, `reason`, `backlog_days`, …):
 
 | Any target repo's `repo_intake` reads | Do |
 |---|---|
-| `verdict: HOLD`, `reason: repo_backlog` | Stop before Step 0.48 — reserve nothing, stamp nothing — and report `SKIPPED: repo_backlog <repo> <days>d` (its `backlog_days`), the same skip `/vet-imp-sweep` Step 3 records, so a sweep caller backfills from another repo. |
-| `verdict: LAUNCH` everywhere | Proceed. |
-| `verdict: UNKNOWN` (any reason), no `repo_intake` in the answer (a coord that predates it), an argument refusal, or the tool not reachable | Proceed, and carry `repo_intake: UNKNOWN (<reason>)` into the final report. UNKNOWN never holds and is never read as LAUNCH. |
+| `verdict: HOLD`, `reason: repo_backlog` | Stop before Step 0.48 — reserve nothing, stamp nothing. Register the hold gate below, then report `SKIPPED: repo_backlog <repo> <days>d (gated <gate_id>)` (its `backlog_days`), the same skip `/vet-imp-sweep` Step 3 records, so a sweep caller backfills from another repo. |
+| `verdict: LAUNCH` everywhere | Proceed, and carry `repo_intake: LAUNCH (<basis>)` per repo into the final report — the line's `intake_basis=` (the MCP answer's `basis`, absent read as `unserved`): `lands_without_prs` is the landing-mode arm for a repo whose work lands by direct push, `pr_backlog` the PR-backlog arm, `unserved` a coord that predates the field, `off_contract` a value outside the known arms (or an intake object coord served off contract). It names the arm; never branch on it. |
+| `verdict: UNKNOWN` with any reason other than `repo_not_authority` — after the script's re-reads, or after the MCP fallback above also answered UNKNOWN — no `repo_intake` in the answer (a coord that predates it), an argument refusal, or neither the script nor the tool could answer | Stop before Step 0.48 — reserve nothing, stamp nothing. Register the hold gate below, then report `SKIPPED: repo_intake_unknown <repo> <reason> (gated <gate_id>)`. An answer that could not be had withholds the launch; it is never read as LAUNCH [policy: verification-and-evidence/unknown-must-not-render-as-a-default]. |
+| `verdict: UNKNOWN`, `reason: repo_not_authority` | Proceed, and carry `repo_intake: UNKNOWN (repo_not_authority)` into the final report — an answer about the request (the repo is outside the tenant's authority, so coord has no backlog figure and the cap does not apply), not a failed read. |
 
-The fixer, steward and shepherd lanes are the drain and are not subject to this
-cap; a `--phase N` run of a plan another session already started is not exempt —
-it is new implementation work on the same repo.
+An `INTAKE_EXEMPT class=…` plan replaces both Stop rows with Proceed, recording
+the exemption as above.
+
+**The hold gate — a held plan resumes when its repo drains.** A Stop row above
+is not the end of the plan; it is a wait on an observable, so it gets a coord gate
+whose predicate IS the cap (plan
+`2026-11-28-a-repo-intake-hold-has-no-resumer-and-two-launchers-skip-the-cap`
+Phase 3). `/implement-phase`'s Part 0.0 runs this same block; keep the two in sync.
+
+1. **Anchor.** Nothing is reserved yet, so the plan may have no work unit. Read
+   it by slug (`coord_work_unit_list(slug_prefix=<stem>)`, keeping only the row
+   whose `slug` equals the stem); if there is none, `coord_work_unit_upsert` with
+   the stem as `slug` and the plan's title as `title` — nothing else, so no status
+   is written — and read it back the same way. Anchor every hold gate on
+   (`work_unit_id`, `phase_name`), where `phase_name` is `"repo_intake hold"`
+   on a whole-plan run, `"repo_intake hold (phase N)"` on a `--phase N` run,
+   and whatever the caller substitutes (`/implement-phase` does) — everywhere
+   below, the step-2 query included. A `--phase N` run gets its own anchor
+   because coord de-duplicates a registration onto an open gate with the same
+   work unit, `phase_name` and predicate, whatever its continuation.
+2. **Reuse before registering.** List the anchor's gates
+   (`GET $COORD_HTTP_URL/coord/agent-gates?work_unit_id=<id>&phase_name=<that phase_name, URL-encoded>`)
+   and keep the rows reading `verdict: open`. Reuse — quote its `gate_id`,
+   register nothing for that repo — a gate whose predicate is
+   `repo_intake` for this repo, or any open `time_elapsed` gate on this anchor
+   (the anchor's `phase_name` already scopes it to this hold; a reused timer
+   covers every held repo, as in step 3); but only when
+   `coord_gate_inspect(gate_id)` shows its continuation still armed
+   (`has_continuation: true` and `will_dispatch: true`),
+   the gate not `muted` (a muted gate is never evaluated, so it never
+   clears), and the continuation re-running this command (the `skill`
+   step 3's continuation names), and, on a whole-plan
+   run, its row's `continuation_spawn.args` carry no `--phase`. A gate
+   failing those tests is another run's hold (a phase hold an older copy of
+   this command registered on the bare anchor, or another command's gate),
+   or a hold whose continuation is gone: do not reuse it, and let step 3
+   register as usual. A failing `time_elapsed` gate is simply not reused:
+   coord stamps each timer's `since` at registration, so two timers never
+   de-duplicate. A failing `repo_intake` gate for a held repo is where
+   step 3's registration for that repo lands, by coord's de-duplication;
+   step 3 says what follows.
+3. **Pre-flight, then register.** First check whether coord serves the kind:
+   `coord_check_gate_predicate` on the first held repo's predicate. Any refusal of
+   `repo_intake` means not served — the pre-flight's `valid: false` with
+   "unrecognized predicate kind", the same refusal at registration (a 400 / tool
+   error that creates no gate), or the client's own schema-enum refusal before
+   the call reaches coord. **Served:** register one gate per held repo, all on
+   that anchor — predicate `{"kind":"repo_intake","repo":"<owner/name>"}`,
+   `clearance_audience: "agent"`, no `gate_class`, and a continuation that
+   re-runs this command:
+   `{"action":"run_skill","skill":"implement-plan","args":["<this run's arguments, verbatim, its plan argument the plan's stem>"],"repos":["<owner/name of each repo the hold read>"],"hint":"<brief>"}`.
+   `repos` is there so the resumed run gets a worktree, not the workspace root:
+   with an empty `repos` the runner allocates nothing and starts the session
+   in the shared workspace root, the reason `/vet-plan` §5.4 step 5 gives its
+   net the same field. `repos` reaches only a hold registered with it: one
+   registered before this field was added, which step 2 reuses,
+   keeps the continuation it was registered with, so its resume still starts
+   in the shared workspace root, and,
+   for a `repo_intake` gate, a new registration cannot replace it, because
+   coord de-duplicates that registration onto the same row (below).
+   The plan is named by its stem (`--phase N` and any
+   other flag kept as given) because the session then starts in that
+   worktree, possibly on another device: an absolute path names one
+   device's file (for a `/pvi`-authored plan, one reclaimable worktree's),
+   while the stem resolves through the plan corpus from either.
+   LAUNCH clears the gate; HOLD keeps it open with the backlog in its reason;
+   UNKNOWN keeps it open and never clears it. coord holds a cleared continuation
+   until every same-class gate on the anchor has cleared (`dispatch_held_by`), so
+   one resume follows the last held repo to drain. That join is by work
+   identity, the continuation's skill and args: a gate step 2 reused that
+   another run registered with other args neither waits for this run's gates
+   nor holds them, so it resumes on its own repo's drain: the run it starts
+   meets the other repos' hold and stops, or, when they drain together, a
+   second session of the same work starts (under `/implement-plan` it stops
+   at Step 0.48's reserve conflict). Where a held repo's anchor already holds
+   a gate step 2 did not
+   reuse, that repo's registration de-duplicates onto it: coord arms this
+   run's continuation onto it (`continuation_adopted_dedup_hit:`) when it
+   carries none and this device registered it, drops this run's
+   continuation (`continuation_dropped_dedup_hit:`) when it cannot, and
+   answers `continuation_unconfirmed_dedup_hit:` when it cannot tell, which
+   step 5's read-back settles (one that reads back without this run's
+   continuation is a drop). On a drop, or an adoption onto a muted gate
+   (which never clears), register one `time_elapsed` gate of 86400 s on the
+   anchor with the same continuation, so the plan keeps a trigger that
+   re-runs this command: a `time_elapsed` predicate never equals the
+   blocking gate's `repo_intake` one, so it cannot de-duplicate onto it. It
+   shares this run's work identity, so this run's other gates on the anchor
+   wait for it too, and the hold then resumes once every held repo that one
+   of this run's gates watches has drained and its 24 h have passed. A muted
+   blocker, or one carrying other work, holds nothing, so the run the timer
+   starts re-reads that repo and re-holds while it stays held. Post a finding
+   (`coord_post_finding`) naming the blocking gate, so it can be cleared.
+   One such timer per run covers every held repo.
+   **Not served:**
+   register ONE `{"kind":"time_elapsed","duration_secs":86400}` on the same
+   anchor with the
+   same continuation, and report
+   `(gated <gate_id>, time_elapsed fallback: repo_intake not served)`.
+4. **The brief** is the six-line one (`_gate-registration` → "The brief — a
+   continuation with no `hint` is a fresh agent with no context"): `Plan:` the
+   stem, `Why:` "held by the repo-intake cap: <repo> read <verdict> <reason/days>;
+   re-run Step 0.47 before anything else", `Blocked:` `repo_backlog` or
+   `repo_intake_unknown`, `Tried:` "Step 0.47 only — nothing reserved or stamped".
+5. **Read it back** (`coord_gate_inspect(gate_id)`) before quoting the id
+   [policy: coordination/gate-read-back]. `open` is the expected verdict — an
+   UNKNOWN intake reads `open` too, with its reason. `cleared` at registration
+   means the repo turned LAUNCH between the two reads: the continuation was dropped
+   (`continuation_dropped_born_cleared:`), so re-run Step 0.47 now instead of
+   stopping. `misconfigured` or `failed` is not a gate
+   [policy: coordination/gate-warnings-mean-not-usable]: withdraw it and register
+   step 3's timer. If no transport registers anything, report
+   `(gate NOT registered: <why>)` and write the gate spec verbatim, per
+   `_gate-registration` [policy: gate-registration-transport-floor].
+6. **Retire the `vet→implement safety net` — the hold gate is now the plan's
+   net** (plan
+   `2026-11-30-a-repo-intake-hold-leaves-the-vet-to-implement-net-armed`).
+   `/vet-plan` §5.4 may have armed that net before this hold existed, and no
+   withdraw is reachable from here: Step 0.5 and Step 0.6 retire it only on a
+   run that proceeds, and Step 0.45 (d) only on its own hold. Left armed, it
+   clears at its 30 minutes and dispatches an `/implement-plan` that reads this
+   same hold, reuses this gate and stops — a session spent for nothing. The
+   hold gate carries the net's work, a re-run of this command, keyed on the
+   repo draining instead of on a clock: the same reason `/vet-plan` §5.4
+   step 6's hold-gate skip arms no net on a held plan, a skip that cannot
+   apply here, since it reads a hold the plan's status block cites and Step
+   0.47 stamps nothing.
+   `/implement-phase` skips this step. A caller that reaches this block through
+   a pointer keeps the net unless its hold gate re-runs `/implement-plan`: the
+   usable test below requires it.
+   - **When:** withdraw it only once every held repo has a usable hold gate —
+     step 5 read it back `open`, not `muted`, with `has_continuation: true`,
+     `will_dispatch: true` and continuation `skill: implement-plan`, or step 2
+     reused one that passes the same test. A registration answering
+     `continuation_dropped_dedup_hit:` is a reuse, judged the same way, and one
+     `time_elapsed` fallback covers every held repo. On a whole-plan run, a
+     reused or dedup-hit gate whose continuation carries `--phase` is not
+     usable: it is a `--phase N` hold registered under the bare anchor
+     (before step 1 gave phases their own, or by an older copy of this
+     command), and its resume re-runs only phase N. Read that from the row
+     step 2's list door serves, whose `continuation_spawn.args` is uncapped,
+     not from `coord_gate_inspect`'s `args_head`, which coord cuts
+     at 200 characters, a length a plan's absolute path can exceed. When only
+     `args_head` can be read: it holds the first `args` entry alone (step 3
+     writes one), and one cut short (it ends in `…`) is not usable.
+     Every retire action below, withdraw or cancel, waits on this test. If
+     any held repo has none — `(gate NOT registered: …)`, a `misconfigured`
+     or `failed` gate whose timer fallback failed too, or a gate that re-runs
+     something else — act on no row: the net is the plan's only trigger, and
+     the run it dispatches retries the registration. Report the net as it
+     stands, firing no cancel on this arm:
+     `vet net: left armed <gate_id> (no usable hold gate)` while it is open or
+     cleared with its dispatch still pending, else `vet net: already fired
+     <gate_id>` or `vet net: already withdrawn <gate_id>`.
+   - **Which rows:** read the unit's gates (`coord_gate_list {work_unit_id,
+     open_only: false}`, or the device-authed
+     `GET $COORD_HTTP_URL/coord/agent-gates?work_unit_id=<id>`), and first
+     exclude every hold gate this block registered or reused, by `gate_id`,
+     never by predicate kind: step 3's fallback is itself an armed
+     `time_elapsed` gate.
+     Exclude too any gate whose `phase_name` begins `repo_intake hold`: it is
+     another run's hold, which this run must not retire.
+     Of the rest, take every row whose `phase_name` is
+     `vet→implement safety net`, whatever its verdict — but
+     on a `--phase N` run, only the phase-qualified net,
+     `vet→implement safety net (phase N)` ("Phase-scoped runs" point 2). A
+     re-vetted unit carries several, because `/vet-plan` §5.4
+     withdraws the prior net and arms a new one, and the read returns every
+     verdict: the armed row is the net, and the others record what became
+     of earlier ones. Act on no other row. An armed `time_elapsed` row under
+     another name may be a net registered under a non-canonical
+     `phase_name`, or a different gate (a Step 6.5 deferred-phase gate, a
+     retry): report it as `vet net: unmatched <gate_id> (<phase_name>)` and
+     leave it. On a `--phase N` run the bare whole-plan net is left armed by
+     design ("Phase-scoped runs" point 2): report it as
+     `vet net: whole-plan net left armed <gate_id>` instead.
+   - **How, for each row reading `open`:** Step 0.5's "Retire the
+     vet→implement safety net" procedure — the optional pre-dispatch cancel,
+     then `coord_withdraw_gate {gate_id, reason}` or its bare device-authed
+     HTTP twin — and read the row back `withdrawn`.
+     The reason is `safety net retired: plan held by the repo-intake cap`
+     followed by ` (<repo> <verdict> <reason/days>), hold gate <gate_id>`, one
+     group per held repo, not the takeover reason: no session takes the plan
+     over; any cancel carries the same reason. Report `vet net: withdrawn
+     <gate_id>`. A read-back that does not show `withdrawn` reports
+     `vet net: left armed <gate_id> (<why>)` while `continuation_cancelled_at`
+     is null, and `vet net: cancelled <gate_id> (withdraw refused: <why>)`
+     once the cancel landed.
+   - **Not the registrant** (the net came from another device, the two agent
+     ids differ, or the net records no registrant): the procedure's Fallback,
+     the cancel alone and never the mute
+     (its Responses bullet's "then mute" is stale, finding `1696ccb1`). Read
+     the row back for `continuation_cancelled_at`, then report
+     `vet net: cancelled <gate_id> (not the registrant; it clears inert)`. A
+     read-back without it leaves the net armed: `vet net: left armed
+     <gate_id> (<why>)`.
+   - **Rows not reading `open`:** one cleared with a continuation not yet
+     consumed → fire the cancel, as the procedure's "not open" response says,
+     read `continuation_cancelled_at` back, and report
+     `vet net: cancelled <gate_id> (cleared before the withdraw)`,
+     or `already fired` when the cancel answers `409 already_consumed`. A fired
+     row (its continuation consumed) or a withdrawn one needs nothing, and is
+     reported only when no row was open or cancelled, because beside a live net
+     an older row is history. Then name the newest such row:
+     `vet net: already fired <gate_id>` (that run reads this same hold and
+     reuses this gate), or `vet net: already withdrawn <gate_id>` (a re-hold: a
+     flapping intake, a sweep re-pick, a second run inside the window).
+   - **No row** is expected when `/vet-plan` armed none (a §5.4 skip, a
+     phase-scoped vet, a run long after the vet): `vet net: none found`. A gate
+     read that failed is `vet net: UNKNOWN (<why>)`, never none found.
+
+   Step 0.47 took no plan reserve, so it arms no implement→ship net: that net
+   watches the run's own reserve, and this run holds none. Read and write
+   under the tenant the hold gate was registered in.
+
+After the steps, print each hold gate's verdict and `will_dispatch` (from step
+2's inspect or step 5's read-back) beside the `SKIPPED` line, which stays as the
+table gives it, with step 6's `vet net:` lines when it ran,
+and go straight to Step 7, whatever step 6 reported, unless step 5 sent the run
+back to re-run Step 0.47.
+
+`UNKNOWN repo_not_authority` proceeds, so it never reaches this block — and coord
+refuses a `repo_intake` gate on such a repo anyway, since it could never clear.
 
 ### Step 0.48: Reserve the PLAN in coord (before the first write)
 
@@ -1538,8 +1819,8 @@ Rules:
 - **Before any rule below: the route-around check.** Every non-terminal rule in this list consults it first. A terminal stamp (`SHIPPED`, `SUPERSEDED`, `OBSOLETE`) does not. Status-guard rule 6 forbids writing a terminal word over an owed line until its inherit or close exit has released it, and those exits are `/verify-plan-status`'s alone: this skill never runs them, and where one is the way out it holds and reports `rule-6 exit available: run /verify-plan-status <stem>`. So an owed line on a terminal stamp predates that rule or broke it: REPORT it, never act on it, and let the terminal rule below decide. It has two inputs. Input (a) non-empty makes this run a case-2c adopter; input (b) makes it one only when it holds a dead author's open PR. A closed-unmerged PR, or a dead author's tied bare branch, is recorded as `prior art:` but never by itself makes the run an adopter. This holds whatever the stamp's lifecycle word (`DRAFT`, `VETTED`, `VETTED/DRAFT … — partial …`, or an `IN PROGRESS` that the `IN PROGRESS` rule below adopts under case 2c): (a) a `History:` line in the status block that still owes route-around work — either the whole-list form `/vet-plan`, `/verify-plan-status` and this skill all write, `History: adopted from <prior sid> (case 2c, <death evidence>); work products: <owner/repo>#N[, …]; route-around owed[; prior art: <owner/repo>#N (closed) | <repo>:<branch>@<sha>[, …]]` (the stamp's own session marker records who adopted), whose products are its `work products:` list plus any `owed for` items inserted into it at their place in the segment order (Step 4.5b item 5) — open PRs only; its `prior art:` items are read, never owed — or the partial form Step 4.5b item 5 leaves, `…; route-around opened as <owner/repo>#M; owed for <owner/repo>#N[, …]`, whose products are only the `owed for` items (a `work products:` segment ahead of its `route-around opened as` head names the predecessors that transition already routed around and parked: named, never owed again), or the inherited form status-guard rule 6's inherit exit lands on a superseding plan, `History: inherited from <source stem>; owed for <owner/repo>#N[, …]` (or the same `; owed for …` and `; inherited from <source stem>` segments inserted, in Step 4.5b item 5's segment order, into a route-around line the plan already carried), whose products are its `owed for` items. On a plan carrying an inherited line, that line IS the adopting run's route-around line: this run inserts its `; owed for` and `; gates:` segments into it, each at its place in the segment order (Step 4.5b item 5), and Step 4.5b item 5's transition rewrites it, and no second route-around `History:` line is ever added beside it. A `route-around transferred to <stem>: <owner/repo>#N[, …]` token owes nothing here: those items moved to `<stem>`, which owes them now. Until that token is written (an inherit exit whose rewrite of this plan's line failed), a plan carrying `inherited from <this stem>` means the transfer is half-done: STOP, name that plan, and report `rule-6 exit available: run /verify-plan-status <this stem>`, which finishes or re-decides the transfer; never re-adopt a PR this plan's line still names while that half-done transfer stands; (b) the hits Step 0.45 check 3 sorted here — a dead author's OPEN PRs are products; closed-unmerged PRs, whoever wrote them, and a dead author's bare pushed branches are prior art (read, recorded after `prior art:`, never owed). Only open PRs can be owed, so only they get the successor, parking and close below. **First, settle what has already ended.** An owed predecessor that is now MERGED, or CLOSED after a successor carrying its content merged, is discharged by status-guard rule 6's first exit; one that is CLOSED with no merged successor is reclassified by its second exit, moved from the owed list into `prior art: <owner/repo>#N (closed)` and treated as prior art from here on. Each rewrites only the owed token and keeps the rest of the line. **Then every remaining product, from either input, gets `/vet-plan`'s case 2c conjunct 2 in full before anything else**, with "that session" read as THAT PRODUCT'S author: the ownership read, the death test with its successor void (`claude-successor.sh <sid>` for a death read on this device; across machines, "Case 2 across machines"), and the PARKED `resource:` probe (one whose `delivered_to` names only your own session id counts as PARKED). An author that now reads LIVE or UNKNOWN is a live peer: STOP and name it. **Sort every product's own state first.** A successor that is itself a product and sorts as routed around is decided before any predecessor it supersedes. A predecessor whose successor is so sorted skips **successor exists, PR half owed** and is handled only by the chained supersession at Step 4.5b. Then **a product that already has a successor is never routed around again**: when its `coord_pr_status` `superseded_by`, or a `--state all` search for a `supersedes <owner/repo>#N` title, names an open successor — whoever authored it — never open a second successor for that `#N` (the one exception is the chained supersession below), and judge the successor first. Authored by a LIVE or UNKNOWN session: STOP and name it. Authored by your own session or by a dead adopter (a dead adopter's successor is also a product in its own right, conjunct 5): the predecessor is **cite only** ONLY when its PR half is verifiably complete — it is a draft, at least one LIVE close chain for it exists (a gate with `phase_name` `case-2c-close-predecessor <owner/repo>#N` whose continuation-free `pr_merged` gate is non-terminal and watches an open or merged PR), and no open gate is anchored to it or names it other than its close gates (`coord_gate_list` `open_only`, every page, `supersession.key` matched). Otherwise sort it **successor exists, PR half owed**, and in the adoption half below (the successor already exists, so nothing waits for Step 4.5b) run Step 4.5b item 5's PR half for it against that successor, idempotently: re-run its conjunct 2, park it only if it is not already a draft, re-search and re-point its gates, and register the close gate only if no LIVE chain with that `phase_name` exists (a chain whose `pr_merged` gate went terminal counts as absent). It then counts toward item 5's transition rule; a run that opens no PR of its own publishes that transition from the adoption half, by the same rule. **A chained supersession:** when that existing successor #M is itself routed around (a dead adopter's red successor, named on the line either in its head `route-around opened as <owner/repo>#M` or, when not yet named, inserted below as `; owed for <owner/repo>#M`), the successor this run opens, #P, supersedes BOTH. This is the one exception to "never open a second successor for the same `#N`" and to **cite only**: #N is not cite only, and #P's title supersedes #N as well as #M. Step 4.5b items 3, 6 and 7 then put `supersedes` for #M and #N in #P's title, re-point #N's close chain from #M onto #P, and register a fresh close gate for #N on #P only when that chain is no longer live; Step 4.5b item 5 then records #M in the line's `; superseded successors:` segment. Every other product is sorted by `/vet-plan`'s "Case 2c — the conjuncts and the work products" (its state may have changed since whoever listed it). Conjuncts 3-5 are read for each input (b) product's author, and for input (a) for the plan as a whole. A failure STOPs as that table routes it (a pending delegated gate is named; work on disk is named with `/adopt-wip`). Then the rule below that matches the stamp writes it, keeping the owed `History:` line verbatim, in either form (single-stamp invariant item 4b), or adding the whole-list form when this run is the first to adopt and the block carries no route-around line yet (an inherited line is one, so it is never added beside that). An owed product this run found that the line does not list yet — an input (b) product, or a dead adopter's red successor — is INSERTED into the line as `; owed for <owner/repo>#M`, at its place in the segment order (Step 4.5b item 5), so the record names every owed product the run knows of; and this run carries out **"Case 2c route-around duties"**: its adoption half after the stamp lands and the nets are settled, its PR half at Step 4.5b item 5. When neither input makes the run an adopter, no case-2c work is owed and the rules below apply as written.
 - If the existing block is `Status: VETTED <date>` (and Step 0.45 check 1 did not find it HELD, and its headline carries no `IN PROGRESS` after that first token — guard rule 1; a `VETTED …, IN PROGRESS.` headline takes the `IN PROGRESS` rule below, and so does a `DRAFT` / legacy `PARTIAL` / legacy `NOT STARTED` first token whose headline carries `IN PROGRESS`), replace it with the IN PROGRESS line above and reference the vet date in the body (`Started from VETTED 2026-05-02.`). `VETTED (self) <date>` is the same state. `/vet-plan` writes it when it could not spawn its fresh-context reviewer. Keep the qualifier in the body (`Started from VETTED (self) 2026-05-02.`): dropping it turns a self-vet back into a stamp that cannot be told apart from an independent one. A lifted live-peer hold (Step 0.45's ``**HELD <date> behind <owner/repo#n>, resume gate `<id>`**`` run, every cited gate cleared) goes with the replaced block; keep its trail in `History:` (`Held <date> behind <owner/repo#n>; gate <id> cleared.`). This arm sees the run only on a direct resume. A `/vet-imp` resume re-vets first, and `/vet-plan` carries the same trail when its rewrite drops the hold.
 - **Carry the vet's independence record forward, verbatim: every line from `> Vetted-by:` through `> Independence:`, inclusive, as the last lines of the new block.** `/vet-plan` §5 writes it under the VETTED headline. `Vetted-by:` is a paragraph wrapped over several lines carrying `Plan:`, `Read:`, `Checks:` and `Served policy`, so copy the whole range, not the one line that starts `Vetted-by:`. It is what a later attestation re-send rebuilds its `independence` declaration from (`/vet-plan` §5.4, the REFUSED arm), and a replace that drops it destroys the only durable copy outside git history. Step 6 carries it again into the SHIPPED block (single-stamp invariant item 4). It carries no `Depends-On:`, `**Area:` or `**Initiative-Item:` (`/vet-plan` §5 forbids all three), so the plan adapter parses nothing new out of it.
-- If the existing block is `Status: DRAFT` or absent, add the IN PROGRESS block but warn the user in your first text turn that the plan was not vetted — give them a chance to abort and run `/vet-plan` first.
-- A partial / not-started verdict `/verify-plan-status` writes is appended to a lifecycle word, and the lifecycle word picks the arm: `Status: VETTED <date> — partial: …` / `— not started …` takes the VETTED arm above (including carrying its `> Vetted-by:` … `> Independence:` lines), and `Status: DRAFT <date> — partial: …` / `— not started …` / `— brainstorm …` takes the DRAFT arm above. In both cases also capture the verdict in the body's `History:` line (`Verified partial 2026-05-02: Phase 3 open.`).
+- If the existing block is `Status: DRAFT` or absent, add the IN PROGRESS block but warn the user in your first text turn that the plan was not vetted — give them a chance to abort and run `/vet-plan` first. One exception, to the warning only: a `Status: DRAFT <date> — partial: …` / `— not started …` stamp whose status block records a prior vet — a `History:` or `Previously:` line naming a `VETTED` stamp, or a `> Vetted-by:` line — gets no "not vetted" warning; say instead "previously vetted (<the cited line, verbatim, including any `(self)` qualifier, and its date>); re-vet optional". It never changes the stamp: `Started from` carries the `DRAFT` lead word as written (`Started from DRAFT 2026-05-02 — partial …`), and neither the stamp nor your message may say or imply the plan is VETTED — served `plan-discipline` forbids upgrading `DRAFT` to `VETTED` because its history mentions a vet. (The `<LW>` rule, `/verify-plan-status` §5, is how a vetted plan whose stamp led with a legacy `PARTIAL` came to read `DRAFT`.) A `— brainstorm` stamp keeps the warning.
+- A partial / not-started verdict `/verify-plan-status` writes is appended to a lifecycle word, and the lifecycle word picks the arm: `Status: VETTED <date> — partial: …` / `— not started …` takes the VETTED arm above (including carrying its `> Vetted-by:` … `> Independence:` lines), and `Status: DRAFT <date> — partial: …` / `— not started …` / `— brainstorm …` takes the DRAFT arm above (its previously-vetted exception included). In both cases also capture the verdict in the body's `History:` line (`Verified partial 2026-05-02: Phase 3 open.`).
 - If the existing block is a legacy `Status: PARTIAL` or `Status: NOT STARTED` (no writer emits these lead words now; older plans and other tenants' plan directories may still carry them), replace it with the IN PROGRESS block and capture the prior state in the body's `History:` line, including a lifted live-peer hold's trail as in the VETTED arm. Don't run `/vet-plan` first unless the user asks — `/verify-plan-status` doesn't supplant a vet pass, but a recent not-started verdict is also not a reason to re-vet.
 - If the existing block is already `IN PROGRESS`, do NOT simply refresh the date and append your session marker. Apply the disposition in `/vet-plan`'s "`IN PROGRESS` is CONDITIONALLY overwritable" section (keep the two in sync) — including its **unidentified default**: a stamp carrying no session marker, or one you cannot positively attribute to your own current session, is a STOP, not an overwrite. A run that positively identifies the marker as its OWN current session id (a resume, or a Step 0.5 re-run) refreshes rather than takes over. Consult `coord_work_unit_list_citations(<plan-stem>).delivery` FIRST, applying that section's **full arm table in its stated order (4, 3, 2, 1, 5, then 6)**. The capture step here is Step 0.45 check 1, and unlike `/vet-plan` the stamp is still intact at this point — so read it and run the arms inline. In particular: arm 1 — `shipped: true` ∧ `evidence_complete: true` ∧ the three phase-corroboration conjuncts `/vet-plan` §0.25 arm 1 states (`phases_remaining` the LITERAL `[]`, never `null`; that `[]` corroborated by a non-empty `phases_declared_indices` and, beside it, either `phases_complete_scope` the literal `true` (never an absent field) or every declared index covered by `phases_delivered` or by a `phases_attested` entry for which `phase_attestations` carries an entry with that `phase_index` whose `resolution` is `"resolved"`, with at least one declared index in `phases_delivered` (`/vet-plan` §0.25 arm 1); no `NO PHASE ATTRIBUTION` gap) — means the work has landed, so **STOP and route to closeout** rather than re-running phase agents against `main`. **Do not stop on `shipped` ∧ `evidence_complete` alone**: that pair is reachable on a unit with phases outstanding (plan `2026-09-18-coord-fabricates-a-phase-declaration-and-silences-its-own-gap`), and a response short of the phase conjuncts falls to arm 6 — fall through to the stamp arms; **the two UNKNOWN arms that a degraded read makes look clean are 2 and 3, and neither is an error shape** — `evidence_complete: false` is **arm 2 regardless of `shipped`** (the two derive independently — `shipped` from the landed citations and the phase-coverage gate, `evidence_complete = evidence_gaps.is_empty()` computed before the phase gaps are appended — so `shipped: true` ∧ `evidence_complete: false` is reachable, and keying arm 2 on `shipped: false` lets it fall through to the permissive arm), and a top-level `merged_degraded_reason` sitting BESIDE `delivery` is **arm 3**, evaluated ahead of every arm but 4 and **UNKNOWN whatever `delivery` says** — while it is set, every citation's `merged: false` is UNKNOWN rather than an observation. Both answer `200` with a parseable `delivery` and no `citations_error`, so neither is caught by arm 6; and **arm 6 is the DEFAULT** — any error other than `no work-unit with that slug` read under a `recon-tenant.sh` `MATCH`, or under a `MULTI` whose per-tenant answers folded `CLEAR` — every listed tenant answered a not-found body or a clean arm-5 body (Step 0.45 check 1, `/vet-plan` §0.25's per-tenant fold — otherwise that not-found is arm 6 too), any unparseable or non-2xx body, a `citations_error` / `delivery_error` key, an absent `delivery`, or the tool masked / absent / on a dead transport is **UNKNOWN, never "not delivered"**. On UNKNOWN do not treat the delivery read as evidence in either direction: run **`/coord-revive`** if the transport is dead, re-issue over the live door, and otherwise fall through to the stamp arms saying the read was inconclusive. Otherwise, an `IN PROGRESS` stamp carrying a session marker ≠ yours is a **live peer** unless you can positively verify the stamping session is dead (transcript tail shows death, and, for a death read on this device, no live successor carries its id — `/vet-plan`'s successor void rule: `claude-successor.sh <sid>` answers 1, and a 0 or 2 is a STOP) AND it falls in one of `/vet-plan`'s two death rows: **case 2, dead with zero work products** (worktrees clean and 0 ahead of `origin/main` — one that is not is a STOP naming it and `/adopt-wip`; no PRs and no branches for the plan), or **case 2c, dead and left pushed work products** (PRs or pushed branches exist, and all four of `/vet-plan`'s case 2c conjuncts hold: every OPEN PR's and bare pushed branch's owner is that session or another session whose death reads by the same test — a phase subagent is no exemption (a closed PR is prior art, whoever wrote it), and a `coord_send_message` to `resource:<a file the branch touches>` answers PARKED (a probe whose `delivered_to` names only your own session id counts as PARKED: the live holder it reached is you); no open gate with an armed continuation holds the plan, other than conjunct 3's three exceptions (the net that dispatched this run, any gate this same session registered, and any gate whose id is on the History line's `gates:` list); no `WIP` / `UNPUSHED` checkout or `refs/wip/*` leaf of that session — any hit is a STOP that names the item and `/adopt-wip`, and `scan-worktree-wip.sh` exit 3 is UNKNOWN, so a STOP; no successor owned by a LIVE or UNKNOWN session (a dead owner's successor becomes the product; your own is your own work), read from each predecessor's `coord_pr_status` `superseded_by` and a `--state all` search for a `supersedes <owner/repo>#N` title; a successor authored by your own current session id is your own work and never STOPs this conjunct). When that session's transcript is not on this box the death probe is UNKNOWN, and one of `/vet-plan`'s three positive signals ("Case 2 across machines") must stand in for the transcript-tail check — IN ADDITION to the case's other checks (for case 2: worktrees clean and 0 ahead, no PRs, no branches; for case 2c: its four conjuncts), never instead of them; without one the row is a STOP. The signals: an `ack_response` of "abandoned" read with `coord_message_status {message_id}` over the same door and tenant the message was sent over, `coord_send_message` to it answering `queued: false` + `refused_not_promptable` under the plan's tenant (ONLY when the next signal corroborates it: `waiting_human` is alive, and the refusal does not say which state it saw — its `reason` is one fixed string naming all three, so the words in it are never evidence), or coord's session row reading `finished` / `closed` (every row matching its `claudeCodeSessionId`, in every tenant; one open row means LIVE). Silence on the bus is never adoptable, and an empty `coord_orient` `session_activity` is UNKNOWN. **Case 2b, gate-delegated adoption**, is the other earned branch, and it waives the no-PRs/no-branches checks: `printenv QONTINUI_GATE_ID` (by name) names gate G, the block's LAST `Held behind gate` line is literally `Held behind gate <full gate_id> (<predicate>; anchor <work_unit_id>)` with G's full id (Step 6.5 writes it only at the owner's closeout), and a fresh `coord_gate_inspect {gate_id: G}` reads `verdict: cleared`, `continuation.consumed_by` equal to `$QONTINUI_GATE_DEVICE_ID` and to this device, and an `anchor.work_unit_id` equal to this plan's unit or the line's `anchor <work_unit_id>` (the last token before the closing `)`, parsed from the right) — any conjunct UNKNOWN is not 2b; the env var alone is a claim any shell can set. 2b → adopt, REPLACING that `Held behind gate` line (never keeping it) with `History: adopted from <prior session id> via consumed hold <G full id>`, a spelling that never satisfies 2b again. Verified-dead under case 2 → adopt and append your marker, keeping the trail. Verified-dead under **case 2c** → adopt, append `History: adopted from <prior sid> (case 2c, <death evidence>); work products: <owner/repo>#N[, …]; route-around owed[; prior art: <owner/repo>#N (closed) | <repo>:<branch>@<sha>[, …]]` (the adopting session is the stamp's own marker; with no open PR, only the `prior art:` part and no `route-around owed`) keeping the trail. When the block already carries a route-around `History:` line (whole-list, partial, finished or inherited), write no second line: insert the newly found open PRs into THAT line as `; owed for <owner/repo>#N[, …]` at their slot in the one segment order (Step 4.5b item 5; a PR the line already names in any segment is not added again), and record `adopted from <prior sid> (case 2c, <death evidence>)` in the takeover trail line (single-stamp item 4) only. Either way it keeps the trail, and the route-around check at the top of this list carries the products into **"Case 2c route-around duties"**. Neither verified → **STOP**; refreshing the date over a live peer is how PR #479 was built against work PR #468 had already merged.
 - If the existing block is `SHIPPED` / `SUPERSEDED` / `OBSOLETE`, STOP — implementing a shipped plan is almost certainly a mistake. Confirm with the user before proceeding.
@@ -1826,9 +2107,20 @@ under that `phase_name` or a non-canonical one) and any gate you are yourself
 re-registering; cancelling, muting or withdrawing a hold gate strands the plan with no
 trigger at all.
 A run that reached this step is not implementing a held plan (Step 0.45 check
-1 stopped it), so there is normally no hold gate on the unit anyway. When Step 0.45 (d)
-invokes this procedure instead, (b)'s resume gate IS on the unit: exclude it by
-`gate_id`. (`/coord/agent-gates`
+1 stopped it), so there is normally no live-peer hold gate on the unit. When Step 0.45 (d)
+or Step 0.47's step 6 invokes this procedure instead, the hold's own gates ARE on
+the unit: (b)'s resume gate, or Step 0.47's per-repo `repo_intake` gates or its
+one `time_elapsed` fallback. Exclude each by `gate_id`, never by predicate kind.
+Whoever invokes this procedure,
+never retire a gate whose `phase_name` begins `repo_intake hold`: an intake
+hold stamps and blocks nothing, so its gates stay on the unit even when a
+later run proceeds. This procedure leaves them to the section after the
+implement→ship net below,
+"Retire the repo-intake holds this run supersedes",
+which retires them by the work they carry once Step 0.5 has taken the plan
+over; Step 0.45 (d) and Step 0.47's step 6 call this procedure for a held
+plan, where that section does not run.
+(`/coord/agent-gates`
 is the **device-authed** read door — the operator `GET /coord/gates` is
 `TenantId`-only and 403s this session's device JWT. **Every write here is
 device-authed too**: the withdraw (`coord_withdraw_gate`, or the bare
@@ -2111,6 +2403,164 @@ continuing:
    a fresh net.
 
 Otherwise the rest of the run has no net at all.
+
+#### Retire the repo-intake holds this run supersedes
+
+*(Plan `2026-12-01-a-proceeding-run-leaves-earlier-repo-intake-holds-armed`
+D3.)* An intake hold stamps nothing and blocks nothing (Step 0.47), so its
+gates stay on the unit after a later run of the same plan proceeds past Step
+0.47: its repos now read `LAUNCH`, or the plan gained an `**Intake-exempt:**`
+line. Each such gate still re-runs work this run now holds: a `repo_intake`
+gate on its repo's next `LAUNCH` (at once, unless this run proceeded
+Intake-exempt), a `time_elapsed` fallback on its own 24 h clock. That is the
+case `_gate-registration` "Takeover rule" covers, for the same reason as the
+vet net above: at the IN PROGRESS stamp this run has provably taken the plan
+over. So retire the holds here too, but
+retire only the holds whose work this run carries, and leave and name the rest.
+
+**Read.** `GET $COORD_HTTP_URL/coord/agent-gates?work_unit_id=<id>`, every
+verdict, with the device JWT the procedure above uses. This list door serves
+the uncapped `continuation_spawn` and `continuation_cancel_reason`, while
+`coord_gate_list` and `coord_gate_inspect` serve only a capped `args_head`
+and no cancel reason. It answers newest first, `limit` rows at a time (100
+by default, at most 500), so page it: repeat the read with
+`&offset=<rows read so far>` until the envelope reads `truncated: false`.
+The earlier runs' holds are the oldest rows, the first to fall off a page.
+If the paging cannot finish, still act on the rows it read: each is selected
+by its own continuation, so a missing page changes no decision about them.
+Keep the rows whose `phase_name`
+begins `repo_intake hold`, and drop each that carries no continuation
+(`continuation_spawn` null): it dispatches nothing.
+
+When the list door cannot be read (no device JWT, or no answer), classify
+with `coord_gate_list {work_unit_id, open_only: false}` instead, paged until
+`truncated: false`. Its row serves `anchor.phase_name`, `verdict` and, under
+`continuation`, `armed` (drop a row reading `false`), `skill`, `args_head`,
+`consumed_at`, `consumed_outcome` and `cancelled_at`,
+but not the consuming device: a cancel's `409 already_consumed` names it
+(`consumed_by`), and so does `coord_gate_inspect`. Read `<M>` from
+`phase_name` for `repo_intake hold — Phase <M>` and
+`repo_intake hold (phase M)`. For a bare-anchor row read it from `args_head`
+by Step 0.47 step 6's rule:
+`args_head` is the first `args` entry, cut at 200 characters with a trailing
+`…`, and step 3 writes one entry, so a head that is not cut holds all of it.
+A bare-anchor row whose head is cut cannot be classified. A whole-plan run
+retires it anyway, since the table below retires both bare-anchor rows; any
+other run reports `intake hold: UNKNOWN <gate_id> (args_head cut short)` and
+leaves it.
+
+**Select by the work the continuation carries, never by predicate kind.**
+`<M>` is the hold's phase: for `repo_intake hold — Phase <M>` read it from
+`phase_name` (the leading integer after `Phase`, whatever words follow it),
+and for every other row from `--phase <M>` in `continuation_spawn.args`.
+
+| Hold gate (`phase_name`, continuation) | Whole-plan `/implement-plan` run | `/implement-plan --phase N` run | Standalone `/implement-phase` run for phase N |
+|---|---|---|---|
+| `repo_intake hold`, `implement-plan` with no `--phase` | retire | leave: a whole-plan hold is the trigger for the other phases | leave |
+| `repo_intake hold`, `implement-plan --phase M` (an older copy's phase hold) | retire | retire when M = N | retire when M = N |
+| `repo_intake hold (phase M)`, `implement-plan --phase M` | retire | retire when M = N | retire when M = N |
+| `repo_intake hold — Phase <M>`, `implement-phase` | retire | retire when M = N | retire when M = N |
+| any other `repo_intake hold…` row, or a continuation re-running another skill | leave | leave | leave |
+
+A whole-plan run carries every phase of the plan, so it carries a phase
+hold's work too. Report each row the table leaves as
+`intake hold: left <gate_id> (<phase_name>)`.
+
+**Act on each row it retires**, by the verdict the read returned.
+
+- **This run's own hold**, whatever its verdict: the row whose `gate_id` is
+  `printenv QONTINUI_GATE_ID` (read by name) and whose continuation was
+  consumed by `$QONTINUI_GATE_DEVICE_ID`, this device, as Step 0.5's case 2b
+  identifies it (over the `coord_gate_list` fallback, read that row's
+  `consumed_by` with `coord_gate_inspect`). It is the gate whose consumed
+  continuation dispatched this run, so it is this run. Act on nothing and
+  report `intake hold: this run's own <gate_id>`, never `already fired`, and
+  never count it as a duplicate. With either variable absent, no row is this
+  run's own.
+- **Open, its continuation armed** (not consumed, not cancelled):
+  `coord_withdraw_gate {gate_id, reason}`, or its bare device-authed twin
+  `POST $COORD_HTTP_URL/coord/gates/<gate_id>/withdraw` `{reason}`, with the
+  reason `intake hold retired: its work was taken over by session` followed by
+  ` <session id>`: this run's own, the id its IN PROGRESS stamp carries (a
+  standalone `/implement-phase`, which writes no stamp, names its session).
+  Read the row back `withdrawn` and report `intake hold: withdrawn <gate_id>`.
+- **No longer open** (the withdraw answers HTTP 409 with
+  `{"error": "only an open gate can be withdrawn (verdict '<v>')"}`, or the
+  MCP error *"gate is not open (verdict '<v>') — only an open gate can be
+  withdrawn"*):
+  the row stopped being open between the read and the withdraw, most often
+  because its predicate cleared on the same `LAUNCH` this run read. Branch on
+  the verdict `<v>` the refusal names. `cleared` takes the cleared-row arm
+  below: coord does not guard the cancel on the verdict, and it is the one
+  call that still reaches a cleared row's continuation. `withdrawn` needs
+  nothing: report `intake hold: already withdrawn <gate_id>`. `failed` or
+  `misconfigured` takes that arm's report below, and any other verdict the
+  unnamed-verdict report below.
+- **Not the registrant** (the withdraw answers *"only the gate's registrant
+  may withdraw it"* or *"gate has no recorded registrant …"*, both texts of
+  coord's not-the-registrant refusal, or HTTP 403): the cancel alone,
+  `coord_cancel_continuation`
+  `{gate_id, reason}` or `POST $COORD_HTTP_URL/coord/gates/<gate_id>/agent/continuation-cancel`
+  with the same reason, and never the mute: a muted gate is never evaluated
+  again, while a cancelled one still clears on its own predicate and
+  dispatches nothing [policy: coordination/gate-lifecycle-end]. Read
+  `continuation_cancelled_at` back, then report
+  `intake hold: cancelled <gate_id> (not the registrant; it clears inert)`.
+- **Cleared, its continuation not yet consumed** (held by `dispatch_held_by`,
+  or published and not claimed): the cancel, read back the same way and
+  reported as `intake hold: cancelled <gate_id> (cleared before the retire)`.
+- **Consumed** (`continuation_consumed_at` set): nothing is left to retire.
+  Report `intake hold: already fired <gate_id>`, naming the consuming device
+  (`continuation_consumed_by`) and its outcome (`continuation_consumed_outcome`).
+- **`failed` or `misconfigured`**: coord never dispatches this row's
+  continuation, since it dispatches only a `cleared` row's and its sweep
+  evaluates only `open` rows. A reopen would clone the row into a new open gate
+  carrying the same continuation, cancelled or not, so a cancel would not stop
+  that either. Report
+  `intake hold: left <gate_id> (<verdict>; it can never dispatch)`
+  and do not reopen it.
+- A withdrawn row, or one whose continuation is already cancelled, needs
+  nothing. A verdict this list does not name is left and reported
+  `intake hold: UNKNOWN <gate_id> (verdict <verdict>)`.
+
+Any cancel in this section that answers `409 already_consumed` (over MCP,
+the tool error *"continuation already consumed (by … at …, outcome …)"*) found the
+continuation already claimed: report `intake hold: already fired <gate_id>`
+with the `consumed_by` and `consumed_outcome` that answer carries, never
+`left armed`. Otherwise a read-back that shows neither `withdrawn` nor
+`continuation_cancelled_at` leaves the hold armed: report
+`intake hold: left armed <gate_id> (<why>)`.
+
+**Why each resume matters.** An `/implement-plan` resume usually stands down
+at Step 0.45, or at Step 0.48's reserve conflict. An `/implement-phase` resume
+takes no plan reserve and no phase claim, so it re-implements its phase instead of standing down,
+which is why its holds are retired too. One that already fired,
+other than this run's own hold, is the same
+phase being implemented twice, and Step 0.6's phase claim cannot see it, so
+say so beside its `already fired` line. A hold's `repo_intake` predicate
+clears on the same `LAUNCH` this run read, so an un-deferred dispatch can fire
+before this step: the section narrows that window, it does not close it.
+
+**No rows, or a failed read.** No hold row once a read reached
+`truncated: false`: `intake hold: none found`. A gate read that failed on
+both doors, or a paged read that could not finish (one line for the unread
+rest, beside the rows it did act on):
+`intake hold: UNKNOWN (<why>)`, never none found
+[policy: verification-and-evidence/silent-empty-is-unknown].
+
+**Scope.** Run it once per run, right after "Arm the implement→ship net",
+so that net covers the held work before any hold is retired. It runs whether
+or not that step armed a net: a phase-scoped run, a run with no withdraw door
+and a run whose net did not register each report `NO implement→ship net …`
+there, and every one of them still runs this section next. It is
+best-effort: it never blocks the stamp or Step 1, and a write that does not
+land is reported with its `gate_id`. Read and write
+under the tenant that owns the plan's repo
+[policy: coordination/repo-writes-go-to-the-owning-tenant]. A `--phase N` run
+retires only phase N's holds ("Phase-scoped runs" point 6), and a standalone
+`/implement-phase` that proceeds runs this section for its own phase (its Part
+0.0). Step 0.45 (d) and Step 0.47's step 6 call the procedure above for a held
+plan and never run this section: there the holds are the plan's trigger.
 
 #### Case 2c route-around duties — the adoption half here, the PR half at Step 4.5b
 
@@ -2532,7 +2982,8 @@ Handle the selection:
     with whichever of those two headers the config carries (the runner injects a
     live device JWT). A value written as `${QONTINUI_COORD_MCP_NONCE_<K>:-<nonce>}` is
     an env reference: expand it from your own environment first
-    (`mcp_expand_env_ref`, `scripts/lib/mcp-env-ref.sh`), never send it literally.
+    (`mcp_expand_env_ref_for_url <var> <door url> <value>`, `scripts/lib/mcp-env-ref.sh`,
+    handed the SAME url you send to: it reads the environment only for `127.0.0.1:$QONTINUI_RUNNER_API_PORT` and gives every other door the file's own default (never the plain `mcp_expand_env_ref`, which reads it for any destination)), never send it literally.
 
     **Static-bearer detection:** an `Authorization` header alone no longer
     proves the static-bearer shape — a proxy nonce now travels there too. The
@@ -2708,11 +3159,21 @@ doing right now. This is the read-side of Phase 1.1 + 1.3 of plan
 dashboard's `MachineCard` to poll/subscribe `GET /coord/status?tenant_id=…`.
 This step fills the rows the dashboard renders.
 
-The UPSERT is keyed on `device_id`, so each new call overwrites the
-prior row for this machine. That's the correct shape — only one task
-can be "current" per machine at a time. The 1h `prune_stale()` job on
-coord (`status.rs:171-184`) handles cleanup if a skill crashes without
-clearing.
+The UPSERT is keyed on `(device_id, tenant_id)`, so there is one row per
+machine and tenant (coord falls back to `device_id` alone only against a
+database without that composite key).
+That's the correct shape — only one task can be "current" per row at a
+time. The row's typed columns are `current_task`,
+`current_repo`, `current_branch` and `free_text`; this skill never
+writes `free_text`, so it never needs to clear it. Once coord keeps
+omitted fields (plan
+`2026-11-27-coord-status-upsert-blanks-omitted-typed-columns` Phase 4),
+a post is a per-field write, not an overwrite: a typed field it omits
+is left as stored, and only an explicit JSON `null` clears it. Until
+then an omitted field is cleared. So every post below sends the three it
+writes, as a value or as `null`, which is correct either way. If a skill
+crashes without clearing, coord clears a typed column about an hour after
+its last write.
 
 **Skip-and-warn for non-coord environments.** Mirrors Step 0.6 — if
 `device_id` is not resolvable (env `QONTINUI_MACHINE_ID` unset AND
@@ -2744,15 +3205,19 @@ a gate.
    common path, not an edge case. `--git-common-dir` resolves to the main
    checkout's `.git` from a worktree and from the canonical checkout alike,
    and `--path-format=absolute` (git >= 2.31) keeps it from returning a
-   relative `.git`. **If it prints nothing or `.`** — not a git tree — omit
-   `current_repo` rather than sending what the expression then evaluates to
-   (the parent directory's name, a wrong-but-plausible repo). (Inside a git
-   submodule it yields `modules`; no submodules exist here.)
+   relative `.git`. **If it prints nothing or `.`** — not a git tree — send
+   `"current_repo": null` rather than what the expression then evaluates to
+   (the parent directory's name, a wrong-but-plausible repo). Never omit the
+   field: once coord keeps omitted fields, an omitted one keeps the PREVIOUS
+   task's repo beside this one. (Inside a git submodule it yields `modules`;
+   no submodules exist here.)
 3. **`current_branch`.** `git symbolic-ref --short HEAD` from the same
-   worktree.
+   worktree. If it fails (a detached HEAD, or not a git tree), send
+   `"current_branch": null`, for the same reason.
 4. **`tenant_id`.** Env `QONTINUI_TENANT_ID` if set; otherwise omit
-   the field entirely (the coord column is nullable and will default
-   to NULL).
+   the field entirely (coord then uses the device's sole binding, else its legacy
+   `coord.devices.tenant_id` pointer; a `tenant_id` the device is not
+   bound to is refused 422 `tenant_not_bound`).
 5. **Coord HTTP base.** Env `COORD_HTTP_URL` first. Else
    `https://coord.qontinui.io` — same as Step 0.6.
 
@@ -2770,8 +3235,8 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
   "current_task": "implement-plan: <plan-stem>",
   "current_repo": "<repo basename>",
   "current_branch": "<branch name>",
-  "details": {"phase": "<n>/<total>"},
-  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>"
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
+  "details": {"phase": "<n>/<total>"}
 }
 EOF
 )"
@@ -2795,6 +3260,7 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
   "current_task": "implement-plan: <plan-stem>",
   "current_repo": "<repo basename>",
   "current_branch": "<branch name>",
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
   "details": {"phase": "<n>/<total>"}
 }
 EOF
@@ -2809,8 +3275,9 @@ that's the right semantic for a single-machine fan-out.
 #### Final UPSERT — clear on completion (Step 6)
 
 When Step 6 (SHIPPED stamp, in place) completes successfully, POST one
-final upsert that clears `current_task` so the dashboard tile stops
-showing this plan as in-flight:
+final upsert that clears `current_task`, `current_repo` and
+`current_branch` so the dashboard tile stops showing this plan as
+in-flight:
 
 ```bash
 curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
@@ -2819,13 +3286,32 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
 {
   "device_id": "<device_id>",
   "current_task": null,
-  "current_repo": "<repo basename>",
-  "current_branch": "<branch name>",
+  "current_repo": null,
+  "current_branch": null,
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
   "details": {"phase": null}
 }
 EOF
 )"
 ```
+
+**The three typed fields this skill writes go as `null`, not their
+values.** Re-sending `current_repo` and `current_branch` would keep a
+finished task's repo and branch on the row, where coord's `repo_pull`
+timing reads `current_repo` as a session still active on that repo. **`tenant_id` as the initial post
+sent it:** without it coord resolves the tenant itself, and on a device
+bound to more than one tenant that can be a different row from the one
+this run wrote.
+
+**The trade-off this clear makes.** It is unconditional, so if another
+session of this tenant on this device posted after this run, the clear
+nulls that session's later task too (on a database without the composite
+key, any tenant's session on the device). Not clearing would instead
+leave this run's finished task on the row for up to about an hour
+(until coord keeps omitted fields, the next post to the row clears it
+sooner). A coord-side conditional clear (null a column only while it
+still holds this run's value) would remove the trade-off; until coord
+offers one, this run clears.
 
 **`"phase": null`, not `{}` — `details` is a per-key merge.** coord merges
 `details` per top-level key: a writer owns only the keys it sends, and a key sent
@@ -2841,8 +3327,8 @@ and a post carrying it is refused 400.
 If the skill aborts before Step 6 (e.g. operator chose Abort in the
 Step 0.6 conflict-resolution flow, or a phase agent fails fatally),
 fire this clearing POST best-effort alongside the `/claims/release`
-calls in the same try/finally. If even that fails, the `prune_stale()`
-TTL will clean it up within an hour.
+calls in the same try/finally. If even that fails, coord clears a
+typed column about an hour after its last write.
 
 #### `/loop` activity-publication gap
 
@@ -3337,6 +3823,8 @@ For each phase in the approved plan, **launch an Agent** (not a Skill call). The
 1. The full phase description from the plan
 2. The relevant file paths and context the agent needs
 3. Instructions to: implement fully (no stubs/TODOs), run type checks/lints after, fix any issues found, and report what was changed
+3a. The line `/implement-plan launched you; its Step 0.47 already read the repo intake (<verdict per repo>)`, so an agent that follows `/implement-phase` skips that skill's Part 0.0 rather than re-reading the intake mid-plan
+4. Instructions to **never end a turn while a command of the agent's own is still running**. Run long commands (builds, test suites, the lint runner) in the foreground, under a `timeout` sized to the Bash tool's cap. A command that cannot finish under the cap (the full lint runner, a whole test suite) is split. Or it is run with `run_in_background` and polled within the SAME turn until its output file shows the `[exited with code N]` line. An agent that ends its turn "waiting" on its own background task or Monitor is not reliably woken when that task exits. While the task is live, the parent gets no completion notice either, so both sessions idle (dossier `subagent-waiting-on-own-background-task-never-woken`). If a phase agent still goes quiet, message it rather than wait; `/next-move` C1 step 2 says when that wait is owed work.
 
 **Coord claim pre-flight (per Step 0.6).** Immediately BEFORE launching
 the Agent for a given phase, run the Step 0.6 pre-flight for THAT phase
@@ -4244,7 +4732,11 @@ Actions, systemd or cron runs through a copy an installer wrote, declare
 `<repo-script>@<installed-abs-path>`, proved by a reach run; the contract is in
 the header of the script the `declare` call below runs), `sweep_narrowing` (a
 `count` probe, `expect_n: 0`), `convention` (an `absent_outside` probe),
-`counter` (two `metric-delta.sh` readings) or `none` (a reason). A diff that
+`counter` (two `metric-delta.sh` readings), `library` (a change to a sourced
+bash library that only roster suites call: `arming_test` is a PRE-EXISTING
+roster consumer suite, armed by file, and `enters_via` is exactly
+`scripts/run-guard-tests.sh`; prefer a consumer the PR does not change) or
+`none` (a reason). A diff that
 changes no production symbol declares `{"symbols": [], "reason": "<why>"}`,
 which renders as the typed `Coord-Arming-None:` discharge.
 
@@ -4287,7 +4779,13 @@ file (a break there stays D4). The proof lists every edit under
 `test_isolation.reverted_test_regions`; tier d and e entries carry a `tier`
 (`d_dependent_inline`, `e_restored_to_base`, `e_added_removed`). The
 `arming-record.sh` header, "TEST ISOLATION", is the contract.
-Probe classes run their probe at head and at the base.
+Probe classes run their probe at head and at the base. A
+`library` symbol runs its consumer suite through the roster runner
+(`--platform <p> --only-suites`) at head, with ONLY the library reverted, and at
+head again; a red the revert run explains only by a function or variable the
+change added reads `red_kind: reach`, or `reach_added` when the PR also wrote
+every such name into the consumer -- it proves the consumer reaches the new
+code, not that an assertion judges it (the header's PROVE, `library`).
 
 ```bash
 bash <workspace-root>/qontinui-claude-config/scripts/arming-record.sh prove --root "$WT" --base "$BASE"
@@ -5238,6 +5736,156 @@ not pretend to.
 chain **INCOMPLETE** on exit `2` — the same status it already uses for a missing
 artifact — so a contradiction left standing here is not a private failure.
 
+#### Step 4.8: Clear every PR's agent-clearable escalate hit — before any gate or closeout
+
+*(Plan `2026-11-07-implement-plan-never-clears-its-own-prs-agent-escalate-hits`
+Phase 1; served authority `finished-criteria`
+`an-agent-clearable-escalate-hit-is-owed-not-watched` and
+`an-authored-prs-review-hold-is-the-authors-to-clear`.)* A PR that changes a
+file on an escalate path carries an `escalate-path-matched` hit, and a hit whose
+disposition is `agent:` is **this session's to clear**: no lane acts on it, so a
+`pr_merged` gate registered over it waits for a land that nobody is assigned to
+produce. This step runs after Step 4.7 (Step 4.5b has opened and read back every
+PR, Step 4.5 wrote each body's `Coord-Reviewed-Head:` line, and Step 4.7 has
+corroborated it against the head coord observes) and before Step 6 or Step 6.5
+registers any gate and before Step 7's `/unattended` classifies anything. Read
+`/policy get policy finished-criteria` for the clauses; this step only applies them.
+
+For every PR this run opened (numbers from Step 4.5b's read-back):
+
+1. **Read the escalate line.** `coord_pr_status(repo, number)`; look in
+   `blockers` for the entry naming `escalate-path hits`, **even while CI is
+   pending** — the hit is listed "(pending behind `<code>`)" and is agent work,
+   not a wait. The decider is that entry's `agent:` / `operator:` dispositions,
+   never `rebase_block_disposition` (it reads `none` here, which is exactly how a
+   green, escalate-held PR gets misread as watched). No entry: nothing to do for
+   this PR. A current coord never renders the line beside a passing verdict
+   (`none`); a card that still reads "pending behind `none`" comes from a build
+   with the display defect `/babysit-prs` describes: re-evaluate once
+   (`coord_reevaluate`) and treat the hits as owed only if the fresh code is
+   `escalate-path-matched`.
+2. **Submit evidence for every `agent:` path, one call per head.** Follow
+   `/babysit-prs`'s `escalate-path-matched` recipe (the note headed "`escalate-path-matched`
+   is a hold with a named pending gate" and its `agent` bullet, items 1-6) — cite
+   it, do not copy it: its quote-grounding rules change with coord builds. Call
+   `coord_submit_escalate_evidence` (HTTP twin
+   `POST /pr-merge/repos/:repo/pulls/:number/agent/escalate-evidence`) with
+   `head_sha` = the PR's current head (the full 40-hex sha), one `hits[]` entry
+   per `agent:` path (evidence is all-or-nothing per head; take the held paths
+   from the PR's file list matched against the repo's escalate paths, not only
+   the first path coord names), each `disclosure` quoting a changed line from
+   that file's diff at this head. `review` names the head's review-arm record:
+   coord refuses `review_not_for_head` unless a review for that head is recorded
+   (`review-arm-record.sh`, Step 4.4 item 6) AND the PR **body** carries
+   `Coord-Reviewed-Head: <the full head sha>` (a PR comment does not count).
+   Confirm the card's `labels` carry `coord:reviewed-head=<head>` first, and
+   re-read once after a short wait if the webhook has not harvested it yet. The
+   credential must be holder-issued and carry the `introspect` scope —
+   `/babysit-prs`'s credential paragraph after its numbered items names the two
+   mints that are refused; read the claims before submitting. `independence` names Step 4.4's reviewer **when Step 4.4 took the
+   `spawned_code_reviewer` arm** (a fresh context given the diff and not the
+   author's reasoning: the property `independence-is-context-not-credential`
+   asks for). Where Step 4.4 took `inline_unreadable` or `inline_no_row` there is no
+   independent reviewer yet: spawn a fresh-context subagent on this head (diff
+   only, no rationale), record its round through `review-arm-record.sh` as a
+   `reviews[]` row that keeps the arm Step 4.4 took and adds
+   `"escalate_independence": {"claim": …, "verified": …, "against": …}` (the arm
+   records what the registry read found; the new key records who judged), and
+   name it. Where it took `inline_degrade` (the registry row says no spawn) or
+   `warn_proceed_skipped` (no review exists), no independence claim can be made
+   honestly and nothing licenses a spawn: never submit evidence with a
+   non-independent claim. The PR is `IMPEDED (operator_reserved)` (item 4): the
+   reserving record is the registry's `code-reviewer` row (quote `enabled`,
+   `disposition` and `source`) under served `verification-and-evidence`
+   `pre-pr-review`, which makes the user's recorded disposition govern review,
+   and the recommendation is that the operator enable the reviewer or clear the
+   hold. Retry a refusal only when coord marks it retryable (the HTTP body's
+   `retryable: true`, or the word in the MCP message) — `/babysit-prs`'s refusals paragraph (after
+   its numbered items) decides retryability by cause, and `no_quotable_lines` opens with the same
+   "could not be obtained" wording as a transient fetch failure: on a bounded
+   schedule (3 attempts, 2 minutes apart) for a retryable one. The rest are
+   never resubmitted UNCHANGED: apply the fix item 4 names and resubmit; only a
+   refusal that survives its fix is final (item 4).
+3. **Record the receipt in the review-arm artifact, through the recorder.** Write
+   a row only for an ACCEPTED submission that returned a non-empty `evidence_ref`
+   (evidence is all-or-nothing per head; a refusal returns none, and a response
+   that reports any hit path uncleared is a refusal under item 4 — neither gets
+   a row), one per submission, with `review-arm-record.sh` — the same
+   script and file Step 4.4 uses. It keys `escalate_evidence[]` on the PR, so a
+   later submission replaces the earlier row, and `review-arm-corroborate.sh`
+   rewrites only `corroboration[]` and `coverage` (and seeds `schema`), so the
+   array survives:
+
+```bash
+cat <<'PATCH' | bash <workspace-root>/qontinui-claude-config/scripts/review-arm-record.sh --root <the worktree you reviewed>
+{"plan_stem": "<plan-stem>",
+ "escalate_evidence": [{"repo": "<owner/repo>", "number": <n>, "head_sha": "<the head submitted for>",
+                        "evidence_ref": "<returned, non-empty>", "cleared": [<paths>],
+                        "not_cleared": [], "submitted_at": "<UTC ISO-8601>"}]}
+PATCH
+```
+
+   Keep the heredoc terminator at column 0 when you paste it. When no session id
+   resolves the recorder prints "artifact NOT written" and exits 0, and on any
+   non-zero exit (2: the patch is not valid JSON; 3: no usable Python or the
+   artifact cannot be written) nothing was kept either. Then there is nowhere to
+   keep the receipt, so the PR can never be shown clear in this session. Say so,
+   treat it as owed (UNKNOWN, never cleared), and expect it to end DROPPED at
+   close rather than inventing a proof. After a receipt is written, run
+   `coord_reevaluate` and read the verdict back: `block_reason_code` should no
+   longer be `escalate-path-matched`. The artifact row is still the proof for
+   the head, because the card's hit line is built from the head's changed files,
+   not from the evidence marker: while another tier masks the escalate one, the
+   line keeps listing the cleared hits "(pending behind `<that code>`)".
+4. **Classify what is left — this item is the one place that does it; `/unattended`
+   and `/vet-imp` point here.** First fix whatever the refusal says an agent can
+   fix and resubmit: an ungrounded disclosure, a review that is not for this
+   head, a `not_agent_clearable` caused by naming an `operator:` path in
+   `hits[]` (drop it and resubmit; the path is item 5's), a `head_absent` or
+   other re-groundable cause (`/babysit-prs`'s refusals paragraph and its `mirror` bullets name which causes
+   are which, and say never to ask the operator for `head_absent`). A refusal that
+   survives is classified by `/babysit-prs`'s own causes in that refusals paragraph, not by a
+   list copied here: a shared environmental condition (a retryable fetch failure that outlived
+   the schedule; `reversal_gate_not_green` only when a pristine-`main` control
+   fails the same way or the gate's runner pool is refused — otherwise it is
+   this PR's own check, which `/babysit-prs` says to fix) is `IMPEDED
+   (environment)`;
+   a cause that leaves no disclosure able to ground the hit and needs an
+   operator override is `IMPEDED (operator_reserved)` under closed-list item 2.
+   **Each IMPEDED needs the evidence `/unattended` Step 1 requires of that
+   cause** [policy: `finished-criteria`
+   `an-agent-clearable-escalate-hit-is-owed-not-watched`]: for `operator_reserved`
+   the reserving clause quoted as `<doc>@<version> <clause>`, the door-test
+   verdict (`escalation-door-test.py search`; a missing agent door is owed agent
+   work, not IMPEDED) and a `question_id` or hand-off `finding_id`; for
+   `environment`, the shared condition with its probe and a returned
+   `finding_id`, without which the row is DROPPED. Either way the `finding_id`
+   quotes the refusal verbatim and says what could not be established (do not guess which state a refusal hit; it is UNKNOWN), and leave
+   the session unfinished. Anything an agent can still do, including failing to
+   spawn the independent reviewer in item 2, is owed and DROPPED if unfixed at
+   close; it is never IMPEDED.
+5. **`operator:` hits are not agent work.** Do not submit evidence for them.
+   A PR whose uncleared hits are all `operator:` is `IMPEDED (operator_reserved)`
+   under closed-list item 2, with a recommendation and the evidence item 4 lists
+   — not WATCHED, since a gate
+   whose clearance is an operator doing the step does not count — and gets no
+   `pr_merged` gate from Step 6 or Step 6.5.
+6. **Re-run after every head change — including one the author did not make.** A
+   push invalidates the evidence, and coord's own
+   `qontinui-merge-orchestrator[bot]` back-merge does too, with no author push
+   (the card then reads `repair_cause_evidence.reason: "decision_for_other_head"`).
+   Re-run this step after every push this session makes, and when the card's
+   `coord:reviewed-head=` label does not match the new head, redo Step 4.4 items
+   3-6 and the Step 4.5 trailer edit and re-run Step 4.7 *before* submitting:
+   evidence for a head whose `review` is not for that head is refused. `/unattended` and
+   `/vet-imp` Step 5 compare the recorded `head_sha` to the card's current
+   `head_sha`; a mismatch means the PR is not clear of the hit.
+
+A PR is **clear of the hit** when its card carries no `agent:` escalate-hit entry,
+or when `escalate_evidence[]` holds a row for that PR whose `head_sha` equals the
+card's current `head_sha`, whose `evidence_ref` and `cleared` are non-empty, and
+whose `not_cleared` is empty or absent.
+
 ### Step 5: UI Bridge Improvement Plan (if manual testing was performed)
 
 If manual testing was performed in Step 2, create a plan (using EnterPlanMode) for UI Bridge improvements based on friction encountered during testing. This plan is for a future session — do not implement it now.
@@ -5246,9 +5894,11 @@ If manual testing was performed in Step 2, create a plan (using EnterPlanMode) f
 
 **Do not wait for the land.** When the PRs are pushed but not yet landed — checks
 still running, queued, or awaiting merge — this session does not poll CI or stay
-alive for them: the plan stays `IN PROGRESS`, each open PR gets a `pr_merged`
+alive for them: the plan stays `IN PROGRESS`, every open PR gets a citation on
+the work unit, and each open PR that Step 4.8 left clear of its agent escalate
+hit (and whose uncleared hits are not all `operator:`) also gets a `pr_merged`
 gate registered via `/gate` and read back (no offer needed — this is not Step
-6.5's deferred-phase case) and a citation on the work unit, and you go to Step 7
+6.5's deferred-phase case), and you go to Step 7
 (operator decision 2026-10-17; served policy `finished-criteria`). A check your
 own push already turned red for a code reason is still fixed first. The stamp
 below applies once Steps 1–5 have landed cleanly:
@@ -5461,9 +6111,10 @@ established — a clean `gh pr checks` read is not proof of the latter.
 
 4. **Clear coord activity status (per Step 0.6.5).** Fire the final
    clearing `POST /coord/status` documented in Step 0.6.5 with
-   `current_task: null` so the dashboard tile stops showing this plan
-   as in-flight. Failure is non-fatal — `prune_stale()` TTLs the row
-   within an hour.
+   `current_task`, `current_repo` and `current_branch` all `null` so the
+   dashboard tile stops showing this plan as in-flight. Failure is
+   non-fatal — coord clears a typed column about an hour after its last
+   write.
 
 4a. **Withdraw the implement→ship net (Step 0.5) — on EVERY arm, `renewed`
    included, and before item 5.** Run the release door's `retire-net` verb:
@@ -5630,6 +6281,12 @@ window must elapse, an operator must approve), OR Step 6 records a "follow-up
 plan with open items" that waits on such a condition. A deferral with no
 observable trigger (open-ended TODO) is NOT a gate — skip those.
 
+**Never register a `pr_merged` gate over a PR that is not clear of its agent
+escalate hit** (Step 4.8's definition), or whose remaining uncleared hits are all
+`operator:`: the
+gate would watch a land that nothing is assigned to produce. Clear the hit
+first; a PR that Step 4.8 left IMPEDED is reported as IMPEDED, not gated.
+
 **Prefer a work-unit dependency over a `unit_ready` gate for "phase N+1 waits on
 phase N."** A deferral that is *purely* an in-graph dependency on another
 work-unit reaching a terminal status is NOT a gate case: declare the edge to
@@ -5710,7 +6367,7 @@ time window, operator approval). (canonical spec: `_gate-registration` →
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
   `migration_at_head`, `infra_drift_clear`, `file_exists`, `sql_count`,
   `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
-  `schema_object_exists`, `alert_open`; plus — **exception cases only,
+  `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt` e.g. `run /implement-phase <stem> "Phase N"` for
   auto-resume). **HTTP fallback** when MCP is unavailable — for a plan-anchored gate
@@ -6042,7 +6699,10 @@ Once every other step is done — Steps 1–6 landed or handed to coord gated, a
 gate/attest handling is resolved for any deferred or blocked phase; or Step
 0.45 check 1 stopped on a HELD plan, which owes nothing from Steps 0.48–6.5;
 or Step 0.45 held the plan behind a live peer, whose (a)–(d) and its Step
-0.48 release (none on `renewed`) are its only writes —
+0.48 release (none on `renewed`) are its only writes;
+or Step 0.47 held the plan behind the repo-intake cap, whose work-unit upsert
+(step 1), hold gates, blocker finding (step 3) and step 6's net retirement are
+its only writes —
   invoke
 the **`/unattended`** skill as the final action of this session, before
 ending it. Not conditional on how the plan went: run it after a clean finish
@@ -6058,6 +6718,10 @@ follow-up nobody will see, a deferred item this session assumed someone would
 notice — into a durable store. That is a distinct check from Steps 1–6.5:
 those steps land and gate the plan's own work; `/unattended` audits whether
 this *session*, as a whole, survives going unread.
+
+`/unattended` also holds Step 4.8's line: a PR not clear of its agent
+escalate hit is classified per Step 4.8 items 4 and 5 (owed, DROPPED if still
+unfixed, or IMPEDED with that cause's evidence), never WATCHED.
 
 Do not fold this into Step 6 or skip it because Step 6 already stamped the
 plan SHIPPED — the stamp records the plan's outcome, not the session's. Let
@@ -6101,7 +6765,7 @@ instead of it.
     --repo <repo> --intent "<plan-stem>: <phase title>" --work-unit <plan-work-unit-uuid> [--build-required]
   ```
 
-  It POSTs the LITERAL `https://coord.qontinui.io/agents/allocate` — an ANONYMOUS route: no runner, no mint, no cached credential, no `$COORD_HTTP_URL` (unset is an absent override, not a missing door; never substitute `127.0.0.1:9876`, which has no allocate route). `device_id` is a claim it reads from `$QONTINUI_MACHINE_ID` first, then `~/.qontinui/machine.json`, then any device JWT's payload, expired or not. It materialises every `worktrees[]` row (declared siblings included) at the RELATIVE path under the workspace root on the reserved branch, and refuses a STALE allocation whose branch already exists on origin (exit 9 — re-run, **and hand the leaked row back with `--done --branch <the reserved branch> --abandon` first**, since every real call mints a `coord.agent_worktrees` row the caller has to hand back and a bare retry loop leaks one per attempt; file it against `dossier:coord-allocate-returns-a-stale-allocation`). It **never switches the primary checkout's branch, on any answer** — the narrow claim, not "never touches it": `git worktree add` necessarily writes a branch ref and `.git/worktrees/<name>/` metadata into the primary's git dir, it fetches there, and a linked `node_modules` (below) makes the primary the write target for anything the worktree later installs. Output is five line kinds, not one: `agent_id <uuid>`; `<repo> <abs path> <branch>` per worktree; `node_modules <link> -> <target>`, interleaved after a worktree that got a link (or `node_modules <abs path> (own, pnpm)` after a pnpm worktree that got its OWN store-backed install instead -- off on Windows; plan `2026-10-06-a-junctioned-node-modules-install-is-refused-by-every-harness-and-noticed-at-boot` Phase 4b); then -- only when the config is actually written -- one `sibling_store <abs path>` per SHA-keyed store entry it uses (`agent-worktrees/.siblings/<repo>@<sha>/`); and a trailing `cargo_config <path>`. What it sends (plan `2026-09-03-worktree-allocation-is-one-command-and-the-reflex-is-the-script`):
+  It POSTs the LITERAL `https://coord.qontinui.io/agents/allocate` — an ANONYMOUS route: no runner, no mint, no cached credential, no `$COORD_HTTP_URL` (unset is an absent override, not a missing door; never substitute `127.0.0.1:9876`, which has no allocate route). `device_id` is a claim it reads from `$QONTINUI_MACHINE_ID` first, then `~/.qontinui/machine.json`, then any device JWT's payload, expired or not. It materialises every `worktrees[]` row (declared siblings included) at the RELATIVE path under the workspace root on the reserved branch, and refuses a STALE allocation whose branch already exists on origin (exit 9 — re-run, **and hand the leaked row back with `--done --branch <the reserved branch> --abandon` first**, since every real call mints a `coord.agent_worktrees` row the caller has to hand back and a bare retry loop leaks one per attempt; file it against `dossier:coord-allocate-returns-a-stale-allocation`). It **never switches the primary checkout's branch, on any answer** — the narrow claim, not "never touches it": `git worktree add` necessarily writes a branch ref and `.git/worktrees/<name>/` metadata into the primary's git dir, it fetches there, and a linked `node_modules` (below) makes the primary the write target for anything the worktree later installs. Output is six line kinds, not one: `agent_id <uuid>`; `<repo> <abs path> <branch>` per worktree, followed directly by `stacked_on <repo> <pr> <sha>` when coord cut that worktree from an overlapping peer's OPEN PR head instead of main (the body sends `accepts_stacked_parent: true`; the script fetches `refs/pull/<pr>/head` and never falls back to main — an unfetchable base is exit 8 with that worktree not created; plan `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1); `node_modules <link> -> <target>`, interleaved after a worktree that got a link (or `node_modules <abs path> (own, pnpm)` after a pnpm worktree that got its OWN store-backed install instead -- off on Windows; plan `2026-10-06-a-junctioned-node-modules-install-is-refused-by-every-harness-and-noticed-at-boot` Phase 4b); then -- only when the config is actually written -- one `sibling_store <abs path>` per SHA-keyed store entry it uses (`agent-worktrees/.siblings/<repo>@<sha>/`); and a trailing `cargo_config <path>`. When coord also recorded the stack edge for a stacked worktree, its PR is ordered behind the peer's and coord's cascade re-signals it when the peer lands; coord logs when that edge write failed, and then neither holds. What it sends (plan `2026-09-03-worktree-allocation-is-one-command-and-the-reflex-is-the-script`):
 
   ```
   POST https://coord.qontinui.io/agents/allocate         // no Authorization header
@@ -6111,7 +6775,8 @@ instead of it.
     "intent":           "<plan-stem>: <phase title>",
     "work_unit_id":     "<the plan's work_unit_id UUID>",
     "agent_session_id": "<$CLAUDE_CODE_SESSION_ID, else $CLAUDE_SESSION_ID>",  // omitted unless a lowercase uuid
-    "build_required":   true                       // for a Rust/src-tauri/Cargo.toml footprint
+    "build_required":   true,                      // for a Rust/src-tauri/Cargo.toml footprint
+    "accepts_stacked_parent": true                 // the script fetches refs/pull/<n>/head for a stacked row
     // NOTE: deliberately NO "build_target" line. It is optional, coord's own default
     // is `shared`, and a copy-paste that pinned it would pin a value coord may change.
   }

@@ -1174,8 +1174,9 @@ print("Authorization" if authz else "X-Coord-Mcp-Proxy-Key")' < "$CFG" 2>/dev/nu
   [[ -n "$KEY" ]] || continue
   # Expand BEFORE the (url, key) dedup below, so an env-ref config and its
   # literal twin naming the same nonce are one door, not two. The _for_url form
-  # reads the environment only for a strictly-loopback $URL (else the default),
-  # so no environment value is sent off-box even ahead of the loopback check.
+  # reads the environment only for 127.0.0.1 on this terminal's hosting-runner
+  # port ($QONTINUI_RUNNER_API_PORT; else the default), so no environment value
+  # is sent off-box, or to another runner, even ahead of the loopback check.
   if ! mcp_expand_env_ref_for_url KEY "$URL" "$KEY" 2>"$CURLERR"; then
     note_fail "$CFG: $(head -n 1 "$CURLERR" 2>/dev/null)"
     continue

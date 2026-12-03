@@ -347,7 +347,13 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
   never `DEAD`; interrupted after one (`verdict`, or `drain` while the closeout
   spool is replayed — those rows' delivery is UNKNOWN, re-run
   `scripts/drain-closeout-spool.sh`) it prints the stderr line alone, saying the
-  VERDICT above stands, so stdout never carries two verdicts. A kill no handler
+  VERDICT above stands, so stdout never carries two verdicts. Between deciding
+  a verdict and printing it the phase is `verdict_pending`: the stderr line
+  alone again, saying a VERDICT may or may not be above, that one, if
+  printed, stands, and that no second verdict follows. An unrecognised first argument
+  runs as mode `usage` (`coord-revive: usage -> INTERRUPTED (...,
+  phase=startup; nothing was sent)`), so even a mistyped verb answers when it
+  is interrupted. A kill no handler
   can see (SIGKILL, Windows `TerminateProcess`, a harness background limit)
   still prints nothing: name `$COORD_REVIVE_TIMING_FILE` and read its last
   `phase <name> <epoch ms>` line for a post-mortem (its lines are token-keyed —
