@@ -737,8 +737,10 @@ jobs:
         with:
           repo: qontinui/qontinui-train
 
+      # Skipped when the schemas step above already checked it out (the action
+      # refuses an existing destination).
       - name: Check out sibling qontinui-schemas
-        if: steps.pybridge.outputs.moves == 'true'
+        if: steps.pybridge.outputs.moves == 'true' && steps.schemas.outputs.moved != 'true'
         uses: ./.github/actions/checkout-sibling
 
       - name: Install Poetry
@@ -747,17 +749,22 @@ jobs:
         with:
           version: 2.4.1
 
-      - name: Gate - python-bridge lock still resolves against the new pins
+      # ADVISORY on purpose: this workflow commits only the manifest and
+      # Cargo.lock, so failing here would stop the bump PR (and the ui-bridge /
+      # web bumps with it) from ever opening. The enforcing gate is the lock
+      # check in build-python-executor.yml on the bump PR itself. The relock is
+      # reverted so it can never ride into the bump commit.
+      - name: Check python-bridge lock against the new pins (advisory)
         if: steps.pybridge.outputs.moves == 'true'
         working-directory: python-bridge
         shell: bash
         run: |
-          set -euo pipefail
-          poetry lock
-          git diff --exit-code -- poetry.lock || {
-            echo "::error::python-bridge/poetry.lock is stale against the moved qontinui/multistate/qontinui-train pins. Relock with Poetry 2.4.1 against the new trees and commit it with the pin change."
-            exit 1
-          }
+          set -uo pipefail
+          poetry lock || echo "::warning::poetry lock failed against the moved pins; build-python-executor.yml will report it on the bump PR."
+          if ! git diff --quiet -- poetry.lock; then
+            echo "::warning::python-bridge/poetry.lock would change with the moved qontinui/multistate/qontinui-train pins. Relock with Poetry 2.4.1 and push it onto the bump PR."
+          fi
+          git checkout -- poetry.lock
 
       # One long-lived branch, force-rebuilt from the triggering commit every
       # run, so N days of sibling movement converge on ONE pull request rather
