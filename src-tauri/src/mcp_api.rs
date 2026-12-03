@@ -6560,6 +6560,9 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_resolve_origin",
     "coord_resolve_pr_author_session",
     "coord_resolve_session",
+    // Plan 2026-11-29-a-failed-gate-whose-pr-reopened-blocks-its-registrants-finish
+    // Phase 4: the registrant's evidence-checked soft-archive retire verb.
+    "coord_retire_gate",
     // Plan 2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished
     // Phase 3: the undo of `coord_attest_intent_carried`. It writes a
     // retraction row (the newest row per pair wins) and never deletes one.
