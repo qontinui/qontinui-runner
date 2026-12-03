@@ -354,15 +354,15 @@ mod tests {
     }
 
     fn refusing_hasher(_: &serde_json::Value) -> Result<String, CanonicalHashError> {
-        Err(CanonicalHashError::Canonicalize(
+        Err(CanonicalHashError::Serialize(
             "refused for the test".to_string(),
         ))
     }
 
     #[test]
     fn hasher_refusal_still_wraps_with_snapshot_hash_absent() {
-        // Today's canonical_hash never refuses a serde_json::Value (it holds
-        // no NaN/inf), so the refusal is injected through the hasher seam.
+        // The refusal is injected through the hasher seam, so the test does
+        // not depend on which values canonical_hash refuses.
         // The fetch must still succeed — the telemetry hash is non-fatal.
         let raw = well_formed_raw(1_700_000_000_000);
         let (_snap, fp, snapshot_id, hash) =
