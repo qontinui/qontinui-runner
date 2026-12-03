@@ -132,6 +132,59 @@ pub fn claude_argv_chooses_session<S: AsRef<str>>(args: &[S]) -> bool {
     false
 }
 
+/// Does a `claude` argv name a SUBCOMMAND (`claude mcp list`, `claude doctor`)?
+/// Then the program-level options the identity shims add (`--settings`,
+/// `--mcp-config`, `--session-id`) must not be appended: a subcommand rejects
+/// each of them as an unknown option (Claude Code 2.1.334, measured), so the
+/// command that worked without the shim would fail through it.
+///
+/// The rule is deliberately the conservative one: `argv[0]` is one of
+/// [`CLAUDE_SUBCOMMANDS`]. Only `argv[0]` is read, so an option-led session
+/// (`--name x logs`) is never taken for a subcommand. The list is Claude Code
+/// 2.1.334's: on an OLDER claude that lacks one of the newer entries (`logs`,
+/// `kill`, `rm`, `attach`, ...) a bare prompt whose first word is that entry
+/// (`claude logs for the failing build`) is read as a subcommand and starts with
+/// no pin, hook or MCP config; `mcp`, `doctor` and `update` exist in every
+/// version. The residuals, pinned in `SUBCOMMAND_CASES`: a subcommand after an
+/// option (`--verbose mcp list`) is not detected and still gets the flags
+/// appended, as it did before; and the .cmd shim, when it cannot capture argv
+/// at all, fails open to the session-chosen path and appends its settings flags.
+///
+/// Kept separate from [`claude_argv_chooses_session`], whose other readers
+/// (the pane-pin predicate, the launch-template composer) mean "the user
+/// picked a session", not "this is not a session".
+pub fn claude_argv_names_subcommand<S: AsRef<str>>(args: &[S]) -> bool {
+    args.first()
+        .is_some_and(|a| CLAUDE_SUBCOMMANDS.contains(&a.as_ref()))
+}
+
+/// The `claude` subcommands and their aliases, from `claude --help` on Claude
+/// Code 2.1.334 (`help` is not one). Case-sensitive, as the CLI is. The script
+/// shims carry the same list (`script_shims_carry_the_same_option_lists`).
+pub const CLAUDE_SUBCOMMANDS: &[&str] = &[
+    "agents",
+    "attach",
+    "auth",
+    "auto-mode",
+    "doctor",
+    "gateway",
+    "import",
+    "install",
+    "logs",
+    "mcp",
+    "plugin",
+    "plugins",
+    "purge",
+    "respawn",
+    "rm",
+    "setup-token",
+    "stop",
+    "kill",
+    "ultrareview",
+    "update",
+    "upgrade",
+];
+
 /// The exact tokens that choose a session (matched lower-cased). Every one is
 /// option-shaped; see [`claude_argv_chooses_session`] for why that matters.
 pub const CLAUDE_SESSION_CHOICE_FLAGS: &[&str] = &[
@@ -446,6 +499,66 @@ mod tests {
         (&["--name", "a\"b", " -c"], true),
     ];
 
+    /// One argv table for the SUBCOMMAND check, held to the same three scans as
+    /// [`SCAN_CASES`]. `true` = the argv names a `claude` subcommand, so no
+    /// shim may append `--settings`, `--mcp-config` or `--session-id`.
+    const SUBCOMMAND_CASES: &[(&[&str], bool)] = &[
+        (&["mcp", "list"], true),
+        (&["mcp"], true),
+        (&["doctor"], true),
+        (&["plugins", "list"], true),
+        (&["plugin", "list"], true),
+        (&["update"], true),
+        (&["upgrade"], true),
+        (&["kill", "abc"], true),
+        (&["stop", "abc"], true),
+        (&["auto-mode"], true),
+        (&["setup-token"], true),
+        (&["ultrareview"], true),
+        // `-d [filter]` takes `mcp` as its optional value (commander), so
+        // this is a session start with a debug filter, not a subcommand.
+        (&["-d", "mcp", "list"], false),
+        // Residual, pinned: a subcommand after an option is NOT detected, so
+        // the flags are still appended and the command fails as it did before.
+        (&["--model", "opus", "mcp", "list"], false),
+        (&["--verbose", "mcp"], false),
+        // `--` ends the options; what follows is a prompt.
+        (&["--", "mcp", "list"], false),
+        // Whole-token, case-sensitive match on the FIRST token only.
+        (&["mcpx"], false),
+        (&["MCP", "list"], false),
+        (&["resume"], false),
+        (&["help"], false),
+        (&["hello", "mcp"], false),
+        (&["-p", "doctor"], false),
+        (&["--name", "mcp"], false),
+        (&[""], false),
+        (&[], false),
+    ];
+
+    #[test]
+    fn the_rust_subcommand_check_matches_the_shared_table() {
+        let wrong: Vec<_> = SUBCOMMAND_CASES
+            .iter()
+            .filter(|(argv, want)| claude_argv_names_subcommand(argv) != *want)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "rows the Rust check gets wrong: {wrong:?}"
+        );
+    }
+
+    /// A subcommand is never a session choice and never a value flag, so the
+    /// two predicates cannot disagree about one token.
+    #[test]
+    fn no_subcommand_is_a_session_choice_or_a_value_flag() {
+        for s in CLAUDE_SUBCOMMANDS {
+            assert!(!CLAUDE_SESSION_CHOICE_FLAGS.contains(s), "{s}");
+            assert!(!CLAUDE_VALUE_FLAGS.contains(s), "{s}");
+            assert!(!s.starts_with('-'), "{s} is option-shaped");
+        }
+    }
+
     #[test]
     fn the_rust_scan_matches_the_shared_table() {
         let wrong: Vec<_> = SCAN_CASES
@@ -539,6 +652,26 @@ mod tests {
         assert_script_scan_matches("bash", &[], "scan.sh", &script, SCAN_CASES);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_bash_shim_subcommand_check_matches_the_shared_table() {
+        const BASH: &str = include_str!("../resources/intercept/identity_shim.bash");
+        // Its own anchor: the first-token check is a separate block from the
+        // session-choice loop, so the loop's extraction never reaches it.
+        let start = BASH
+            .find("user_ran_subcommand=0\n")
+            .expect("bash shim has the subcommand check");
+        let end = BASH
+            .get(start..)
+            .and_then(|rest| rest.find("\nesac\n"))
+            .expect("bash subcommand check closes")
+            + start
+            + "\nesac\n".len();
+        let body = BASH.get(start..end).expect("subcommand slice");
+        let script = format!("{body}echo \"$user_ran_subcommand\"\n");
+        assert_script_scan_matches("bash", &[], "sub.sh", &script, SUBCOMMAND_CASES);
+    }
+
     /// The .cmd shim's scan, extracted verbatim from `set "USER_CHOSE=0"` to
     /// the `:scan_args_done` label, as a runnable script that ends by echoing
     /// `echo_vars` (delayed-expansion spellings, e.g. `!USER_CHOSE!`).
@@ -568,6 +701,19 @@ mod tests {
     fn the_cmd_shim_scan_matches_the_shared_table() {
         let script = cmd_scan_script("!USER_CHOSE!");
         assert_script_scan_matches("cmd.exe", &["/d", "/c"], "scan.cmd", &script, SCAN_CASES);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_cmd_shim_subcommand_check_matches_the_shared_table() {
+        let script = cmd_scan_script("!SUBCOMMAND!");
+        assert_script_scan_matches(
+            "cmd.exe",
+            &["/d", "/c"],
+            "scan.cmd",
+            &script,
+            SUBCOMMAND_CASES,
+        );
     }
 
     /// The .cmd scan's known divergences stay exactly as pinned: each row
@@ -790,10 +936,165 @@ mod tests {
                 CLAUDE_SESSION_CHOICE_INLINE_PREFIXES,
                 "cmd inline choice",
             ),
+            (bash_list("agents"), CLAUDE_SUBCOMMANDS, "bash subcommand"),
+            (
+                cmd_list("SUBCOMMANDS"),
+                CLAUDE_SUBCOMMANDS,
+                "cmd subcommand",
+            ),
         ] {
             let mut got = got;
             got.sort();
             assert_eq!(got, sorted(want), "{which} list drifted from the Rust list");
         }
+    }
+}
+
+/// End-to-end forwarding through the materialized `.cmd` shim: a stub `claude.cmd`
+/// that echoes the arguments it receives stands in for the real tool, so what is
+/// asserted is the argv the real claude would see. Plan
+/// `2026-12-03-identity-shim-appends-flags-to-claude-subcommands-and-cmd-shim-mangles-forwarded-args`
+/// Phases 3 and 4: no flags appended to a subcommand, and `!`, `^` and `/?`
+/// forwarded intact (CALL ate `!`, doubled `^` inside quotes and answered `/?`).
+#[cfg(all(test, windows))]
+mod cmd_shim_forwarding {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const CMD: &str = include_str!("../resources/intercept/identity_shim.cmd");
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qontinui-cmd-forward-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Run the shim with `args` and return the stub's echoed argument line.
+    fn forwarded(
+        shim_dir: &Path,
+        real_dir: &Path,
+        args: &[&str],
+        pin: Option<&str>,
+        hook: &str,
+        mcp: &str,
+    ) -> String {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.arg("/d").arg("/c").arg(shim_dir.join("claude.cmd"));
+        cmd.args(args);
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        cmd.env("PATH", format!("{};{sys}\\System32", real_dir.display()));
+        for k in [
+            "QONTINUI_INSTALL_INTERCEPT_GUARD",
+            "QONTINUI_INSTALL_INTERCEPT_PORT",
+            "QONTINUI_PINNED_SESSION_ID",
+        ] {
+            cmd.env_remove(k);
+        }
+        cmd.env("QONTINUI_CLAUDE_HOOK_SETTINGS", hook);
+        cmd.env("QONTINUI_MCP_CONFIG", mcp);
+        cmd.env("QONTINUI_SHIM_RESOLVE_WAIT_SECS", "0");
+        if let Some(p) = pin {
+            cmd.env("QONTINUI_PINNED_SESSION_ID", p);
+        }
+        let out =
+            crate::process_helpers::output_with_timeout(cmd, std::time::Duration::from_secs(60))
+                .expect("run cmd.exe");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        stdout
+            .lines()
+            .find_map(|l| {
+                l.trim_end()
+                    .strip_prefix("ARGV[")
+                    .and_then(|l| l.strip_suffix(']'))
+            })
+            // The empty SETTINGS/MCPCFG slots leave spaces; they are not argv.
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| {
+                format!(
+                    "<no stub output> stdout={stdout:?} stderr={:?}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+    }
+
+    #[test]
+    fn the_cmd_shim_forwards_arguments_intact_and_appends_nothing_to_a_subcommand() {
+        let root = scratch("fwd");
+        let shim_dir = root.join("shim");
+        let real_dir = root.join("real");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let shim = CMD
+            .replace("@@TOOL@@", "claude")
+            .replace("@@SHIM_DIR@@", &shim_dir.display().to_string())
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        std::fs::write(shim_dir.join("claude.cmd"), shim).unwrap();
+        std::fs::write(
+            real_dir.join("claude.cmd"),
+            "@echo off\r\necho ARGV[%*]\r\n",
+        )
+        .unwrap();
+
+        // The hook settings and MCP config exist, so a subcommand that wrongly
+        // got them appended would show here (the old shim did).
+        std::fs::write(root.join("hook.json"), "{}").unwrap();
+        std::fs::write(root.join("mcp.json"), "{}").unwrap();
+
+        // (argv, pin, what the real claude must receive)
+        let cases: &[(&[&str], Option<&str>, &str)] = &[
+            // Defect 1: nothing appended to a subcommand, pinned or not.
+            (&["mcp", "list"], Some("pin-1"), "mcp list"),
+            (&["mcp", "list"], None, "mcp list"),
+            (
+                &["--resume", "abc"],
+                None,
+                "--resume abc --settings HOOK --mcp-config MCP",
+            ),
+            (&["doctor"], Some("pin-1"), "doctor"),
+            // The pin is still appended to a real session.
+            (
+                &["--name", "x"],
+                Some("pin-1"),
+                "--name x --settings HOOK --mcp-config MCP --session-id pin-1",
+            ),
+            // Defect 2: `!` survives.
+            (
+                &["--name", "a!b c", "-p", "hello!"],
+                None,
+                "--name \"a!b c\" -p hello! --settings HOOK --mcp-config MCP",
+            ),
+            // `^` inside quotes is not doubled.
+            (
+                &["-p", "a^b c"],
+                None,
+                "-p \"a^b c\" --settings HOOK --mcp-config MCP",
+            ),
+            // Defect 3: `/?` reaches claude, not CALL.
+            (&["/?"], None, "/? --settings HOOK --mcp-config MCP"),
+        ];
+        let hook = root.join("hook.json").display().to_string();
+        let mcp = root.join("mcp.json").display().to_string();
+        let mut failures = Vec::new();
+        for (args, pin, want) in cases {
+            let want = want
+                .replace("HOOK", &format!("\"{hook}\""))
+                .replace("MCP", &format!("\"{mcp}\""));
+            let got = forwarded(&shim_dir, &real_dir, args, *pin, &hook, &mcp);
+            if got != want {
+                failures.push(format!(
+                    "argv {args:?} pin {pin:?}: got {got:?}, want {want:?}"
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

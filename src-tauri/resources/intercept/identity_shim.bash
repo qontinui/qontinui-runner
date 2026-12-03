@@ -464,6 +464,22 @@ for a in "$@"; do
   esac
 done
 
+# Is the FIRST token a claude SUBCOMMAND (`claude mcp list`, `claude doctor`)?
+# A subcommand rejects --settings, --mcp-config and --session-id as unknown
+# options (Claude Code 2.1.334), so nothing may be appended and no session is
+# starting. The list is the Rust CLAUDE_SUBCOMMANDS in src/claude_env.rs, which
+# a test pins: keep it on ONE line, starting with agents|. Only the first token
+# is read, so this can never take a real session for a subcommand; an option
+# before the subcommand (`--verbose mcp list`) is not detected (a pinned
+# residual there).
+user_ran_subcommand=0
+case "${1-}" in
+  agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)
+    user_ran_subcommand=1 ;;
+esac
+# Only claude's subcommands are listed: any other tool never takes this path.
+[ "$TOOL" = "claude" ] || user_ran_subcommand=0
+
 # ---------------------------------------------------------------------------
 # Spawn-time policy delivery marker (plan
 # 2026-09-15-runner-policy-injection-off-sessionstart-hook-channel).
@@ -545,7 +561,8 @@ notify_shim_beacon() {
   [ "${#MCP_CONFIG_ARGS[@]}" -gt 0 ] && mcp_config="true"
   local pinned="false"; [ -n "$PINNED" ] && pinned="true"
   local user_chose="false"; [ "$user_chose_session" -eq 1 ] && user_chose="true"
-  local detail="user_session_id=$user_chose settings=$settings mcp_config=$mcp_config pinned=$pinned"
+  local subcommand="false"; [ "$user_ran_subcommand" -eq 1 ] && subcommand="true"
+  local detail="user_session_id=$user_chose settings=$settings mcp_config=$mcp_config pinned=$pinned subcommand=$subcommand"
   local body
   body="{\"terminal_id\":\"${QONTINUI_TERMINAL_ID:-}\",\"tool\":\"$TOOL\",\"event\":\"invoked\",\"detail\":\"$detail\"}"
   curl -fsS --connect-timeout 3 --max-time 10 \
@@ -554,6 +571,12 @@ notify_shim_beacon() {
       -d "$body" >/dev/null 2>&1 || true
 }
 notify_shim_beacon
+
+# A subcommand (`claude mcp list`) is no session: pass argv through byte-exact,
+# append nothing, send no session-open (see user_ran_subcommand above).
+if [ "$user_ran_subcommand" -eq 1 ]; then
+  exec_real "$@"
+fi
 
 # Our flags go BEFORE the first `--`. Everything after it is positional, so a
 # flag appended there would reach the provider as a prompt word and deliver

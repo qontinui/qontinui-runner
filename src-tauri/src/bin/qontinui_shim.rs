@@ -621,8 +621,23 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
         .ok()
         .filter(|s| !s.trim().is_empty());
     let user_chose = user_chose_session(args);
-    let settings = identity_settings_args(tool, env::var(CLAUDE_HOOK_SETTINGS_ENV).ok().as_deref());
-    let mut mcp_config = identity_mcp_config_args(tool, env::var(MCP_CONFIG_ENV).ok().as_deref());
+    // A claude SUBCOMMAND (`claude mcp list`) is no session and rejects
+    // `--settings`, `--mcp-config` and `--session-id` as unknown options, so
+    // nothing is composed, minted or announced for it: argv reaches the real
+    // tool byte-exact. Only `argv[0]` is read, so a real session can never be
+    // taken for one (see `claude_argv_names_subcommand`).
+    let subcommand = matches!(tool, IdentityTool::Claude)
+        && qontinui_runner_lib::claude_env::claude_argv_names_subcommand(args);
+    let settings = if subcommand {
+        Vec::new()
+    } else {
+        identity_settings_args(tool, env::var(CLAUDE_HOOK_SETTINGS_ENV).ok().as_deref())
+    };
+    let mut mcp_config = if subcommand {
+        Vec::new()
+    } else {
+        identity_mcp_config_args(tool, env::var(MCP_CONFIG_ENV).ok().as_deref())
+    };
 
     // SELF-PROVISION fallback (plan 2026-07-17 §5): env named no usable config,
     // so ask a live runner to mint one for this cwd. Fires ONLY for a session
@@ -638,7 +653,7 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
     // on drop, and dropping it early would yank a live credential file out from
     // under a `claude` that has not read it yet. `claude` reads the config once,
     // at launch, so deleting it when the child exits is both safe and tidy.
-    let minted_config: Option<tempfile::TempPath> = if mcp_config.is_empty() {
+    let minted_config: Option<tempfile::TempPath> = if mcp_config.is_empty() && !subcommand {
         self_provision_mcp_config(tool)
     } else {
         None
@@ -671,6 +686,7 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
                 !settings.is_empty(),
                 !mcp_config.is_empty(),
                 pinned.is_some(),
+                subcommand,
             ),
             &[],
             BEACON_TIMEOUT,
@@ -681,7 +697,7 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
     // Best-effort confirmation/liveness POST (never load-bearing; the runner
     // already recorded the session authoritatively at spawn). All failures —
     // absent port, connect refused, non-2xx — are ignored.
-    if !user_chose {
+    if !user_chose && !subcommand {
         if let (Some(pin), Some(port)) = (
             pinned.as_deref(),
             env::var(PORT_ENV)
@@ -712,7 +728,11 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
         );
     }
 
-    let final_args = identity_argv(args, &settings, &mcp_config, pinned.as_deref(), user_chose);
+    let final_args = if subcommand {
+        args.to_vec()
+    } else {
+        identity_argv(args, &settings, &mcp_config, pinned.as_deref(), user_chose)
+    };
     let delivered_file = std::env::var(POLICY_DELIVERED_FILE_ENV).ok();
     let env_remove: &[&str] = if keeps_policy_delivered_sha(tool, args, delivered_file.as_deref()) {
         &[]
@@ -832,16 +852,18 @@ fn shim_beacon_body(
     settings_delivered: bool,
     mcp_config_delivered: bool,
     pinned_present: bool,
+    subcommand: bool,
 ) -> String {
     let terminal_id = env::var(TERMINAL_ID_ENV).unwrap_or_default();
     format!(
-        "{{\"terminal_id\":\"{}\",\"tool\":\"{}\",\"event\":\"invoked\",\"surface\":\"exe\",\"detail\":\"user_session_id={} settings={} mcp_config={} pinned={}\"}}",
+        "{{\"terminal_id\":\"{}\",\"tool\":\"{}\",\"event\":\"invoked\",\"surface\":\"exe\",\"detail\":\"user_session_id={} settings={} mcp_config={} pinned={} subcommand={}\"}}",
         json_escape(&terminal_id),
         json_escape(provider),
         user_chose,
         settings_delivered,
         mcp_config_delivered,
-        pinned_present
+        pinned_present,
+        subcommand
     )
 }
 
@@ -2993,7 +3015,7 @@ mod tests {
 
     #[test]
     fn shim_beacon_body_reports_surface_and_decision_flags() {
-        let body = shim_beacon_body("claude", false, true, true, true);
+        let body = shim_beacon_body("claude", false, true, true, true, false);
         assert!(body.starts_with('{') && body.ends_with('}'));
         // The exe surface discriminator — the script shims omit this field, so
         // its presence is what tells the runner logs the NATIVE stub fired.
@@ -3002,16 +3024,16 @@ mod tests {
         assert!(body.contains("\"event\":\"invoked\""));
         // Detail line mirrors the .cmd/.bash beacons' key=value format.
         assert!(body.contains(
-            "\"detail\":\"user_session_id=false settings=true mcp_config=true pinned=true\""
+            "\"detail\":\"user_session_id=false settings=true mcp_config=true pinned=true subcommand=false\""
         ));
         assert!(body.contains("\"terminal_id\":"));
         assert!(!body.contains('\n'));
 
         // Flag permutations land verbatim in the detail line.
-        let body2 = shim_beacon_body("gemini", true, false, false, false);
+        let body2 = shim_beacon_body("gemini", true, false, false, false, true);
         assert!(body2.contains("\"tool\":\"gemini\""));
         assert!(body2.contains(
-            "\"detail\":\"user_session_id=true settings=false mcp_config=false pinned=false\""
+            "\"detail\":\"user_session_id=true settings=false mcp_config=false pinned=false subcommand=true\""
         ));
     }
 
