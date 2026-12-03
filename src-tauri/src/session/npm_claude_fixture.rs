@@ -251,6 +251,19 @@ impl NpmClaudeFixture {
     /// account roster's path and the default home all resolve inside the
     /// ambient's dir. Fails loudly if a later change routes discovery around
     /// `HOME` — the host's homes would then decide the fixture tests again.
+    ///
+    /// What this covers, and what it does not: the registry read sweeps two
+    /// sources (`graceful_exit::with_pid_config_dirs`). This assertion covers
+    /// the first, PROCESS-level discovery. The second is each JS-runtime pid
+    /// in the looked-at subtree's own `CLAUDE_CONFIG_DIR`, read from
+    /// `/proc/<pid>/environ`. For the fixture's own `node` that is its `cfg/`
+    /// dir, by design. For any other `node` a bin test spawns under the test
+    /// process, it is whatever that child inherited — so every such test
+    /// holds an `IsolatedAmbient` for its child's whole life (today the
+    /// wrapper tests, `wrappers::manager` `node_sandbox`): the child then
+    /// inherits no `CLAUDE_CONFIG_DIR`, and the shared env lock keeps it from
+    /// running while a fixture test is. A NEW bin test that runs a JS runtime
+    /// without that sandbox reopens this path, and nothing here can see it.
     fn assert_discovery_confined(&self) {
         let root = self._ambient.dir();
         for home in crate::terminal::transcript::find_claude_config_dirs() {
