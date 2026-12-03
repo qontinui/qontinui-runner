@@ -666,12 +666,17 @@ Found 2 errors.";
         (script, pid_file)
     }
 
-    /// Poll for the grandchild's pid while `task` runs. Panics if the task
-    /// ends first or no pid appears within the budget: the kill under test can
+    /// Poll for the grandchild's pid while `task` runs, for at most `ceiling`
+    /// (the run's own ceiling, so the two budgets cannot disagree). Panics if
+    /// the task ends first or no pid appears in time: the kill under test can
     /// only be checked once the grandchild is known to have started.
     #[cfg(windows)]
-    async fn await_grandchild_pid(pid_file: &Path, task: &tokio::task::JoinHandle<Envelope>) -> u32 {
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    async fn await_grandchild_pid(
+        pid_file: &Path,
+        task: &tokio::task::JoinHandle<Envelope>,
+        ceiling: Duration,
+    ) -> u32 {
+        let deadline = std::time::Instant::now() + ceiling;
         loop {
             if let Some(pid) = std::fs::read_to_string(pid_file)
                 .ok()
@@ -681,11 +686,12 @@ Found 2 errors.";
             }
             assert!(
                 !task.is_finished(),
-                "run_tsc_within returned before the grandchild wrote its pid"
+                "run_tsc_within reached its {ceiling:?} ceiling before the grandchild wrote \
+                 its pid: powershell took longer than that to start, so the kill was not tested"
             );
             assert!(
                 std::time::Instant::now() < deadline,
-                "the fake tsc's grandchild never wrote {}",
+                "the fake tsc's grandchild never wrote {} within {ceiling:?}",
                 pid_file.display()
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -693,6 +699,8 @@ Found 2 errors.";
     }
 
     /// Is `pid` still a running process? A pid that cannot be opened is gone.
+    /// It cannot tell a reused pid from the grandchild; within the 10 s poll
+    /// window that is a negligible false failure, not a false pass.
     #[cfg(windows)]
     fn process_alive(pid: u32) -> bool {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -708,18 +716,38 @@ Found 2 errors.";
         let mut code: u32 = 0;
         // SAFETY: `h` is the handle opened above and closed right after.
         let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        // SAFETY: `h` is a valid handle from OpenProcess, closed exactly once.
         unsafe { CloseHandle(h) };
         ok != 0 && code == STILL_ACTIVE
+    }
+
+    /// Terminate `pid`, which this test started and read back itself. Used only
+    /// on the failure path, so a surviving grandchild does not outlive the test.
+    #[cfg(windows)]
+    fn terminate(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        // SAFETY: OpenProcess has no preconditions; a null return is handled.
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if h.is_null() {
+            return;
+        }
+        // SAFETY: `h` is a valid handle opened with PROCESS_TERMINATE above.
+        unsafe { TerminateProcess(h, 1) };
+        // SAFETY: `h` is a valid handle from OpenProcess, closed exactly once.
+        unsafe { CloseHandle(h) };
     }
 
     #[cfg(windows)]
     async fn assert_gone_soon(pid: u32) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while process_alive(pid) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "grandchild pid {pid} survived the tsc run that started it"
-            );
+            if std::time::Instant::now() >= deadline {
+                terminate(pid);
+                panic!("grandchild pid {pid} survived the tsc run that started it");
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -731,10 +759,9 @@ Found 2 errors.";
         let tmp = tempfile::tempdir().unwrap();
         let (tsc, pid_file) = fake_tsc_with_grandchild(tmp.path());
         let tsconfig = tmp.path().join("tsconfig.json");
-        let task = tokio::spawn(async move {
-            run_tsc_within(&tsc, &tsconfig, Duration::from_secs(20)).await
-        });
-        let pid = await_grandchild_pid(&pid_file, &task).await;
+        let ceiling = Duration::from_secs(30);
+        let task = tokio::spawn(async move { run_tsc_within(&tsc, &tsconfig, ceiling).await });
+        let pid = await_grandchild_pid(&pid_file, &task, ceiling).await;
         let env = task.await.unwrap();
         assert!(
             env.result.to_string().contains("timed out"),
@@ -751,10 +778,9 @@ Found 2 errors.";
         let tmp = tempfile::tempdir().unwrap();
         let (tsc, pid_file) = fake_tsc_with_grandchild(tmp.path());
         let tsconfig = tmp.path().join("tsconfig.json");
-        let task = tokio::spawn(async move {
-            run_tsc_within(&tsc, &tsconfig, Duration::from_secs(600)).await
-        });
-        let pid = await_grandchild_pid(&pid_file, &task).await;
+        let ceiling = Duration::from_secs(600);
+        let task = tokio::spawn(async move { run_tsc_within(&tsc, &tsconfig, ceiling).await });
+        let pid = await_grandchild_pid(&pid_file, &task, Duration::from_secs(60)).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_gone_soon(pid).await;
@@ -777,10 +803,13 @@ Found 2 errors.";
     ///
     /// The scope is THIS checkout's own `tsconfig.json`
     /// (`CARGO_MANIFEST_DIR/..`), never the workspace root's shared primary
-    /// checkout: a peer's install there must not turn this test red, and no
-    /// settings door or `QONTINUI_ROOT` read is involved, so it neither saves
-    /// the real `settings.json` (the qontinui-runner#1769 class) nor skips
-    /// under CI's poisoned `QONTINUI_ROOT`.
+    /// checkout's: a peer's tsconfig there cannot change what is checked. The
+    /// `tsc` binary itself is whatever [`find_tsc`] reaches walking up from
+    /// that tsconfig, which in an allocated worktree can be a linked or
+    /// workspace-root install. No settings door or `QONTINUI_ROOT` read is
+    /// involved, so it neither saves the real `settings.json` (the
+    /// qontinui-runner#1769 class) nor skips under CI's poisoned
+    /// `QONTINUI_ROOT`.
     ///
     /// `tsc` is a `node` image, so it runs inside an
     /// [`crate::test_env::IsolatedAmbient`] (`session::npm_claude_fixture`
