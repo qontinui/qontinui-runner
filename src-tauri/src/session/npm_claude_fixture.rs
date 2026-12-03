@@ -265,8 +265,10 @@ impl NpmClaudeFixture {
     /// whole life, so the child inherits no `CLAUDE_CONFIG_DIR` and the
     /// shared env lock keeps it from running while a fixture test is. The
     /// sites today: `wrappers::manager` tests (`node_sandbox`),
-    /// `mcp::code_semantics` `live_symbol_lookup_when_node_present`, and
-    /// `fleet` `claude_code_probe_smoke`. A NEW bin test that runs a JS
+    /// `mcp::code_semantics` `live_symbol_lookup_when_node_present`,
+    /// `mcp::code_semantics::tsc_check`
+    /// `live_tsc_observes_a_deliberate_type_error`, and `fleet`
+    /// `claude_code_probe_smoke`. A NEW bin test that runs a JS
     /// runtime without the sandbox reopens this path, and nothing here can
     /// see it.
     fn assert_discovery_confined(&self) {

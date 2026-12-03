@@ -1772,7 +1772,8 @@ mod tests {
         match std::process::Command::new(&node).arg("--version").output() {
             Ok(out) if out.status.success() => Ok(ambient),
             Ok(out) => Err(format!(
-                "{} --version exited {} inside the sandbox (HOME is empty there; a                  version-manager shim cannot resolve)",
+                "{} --version exited {} inside the sandbox (HOME points at an empty dir \
+                 there; if this is a version-manager shim it cannot resolve its target)",
                 node.display(),
                 out.status
             )),
