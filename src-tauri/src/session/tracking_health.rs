@@ -5005,8 +5005,8 @@ mod tests {
 
     /// The same malformed table at the level that reports it: `evaluate`'s
     /// `parent_pid` for a `claude` listed under parents 90, 7, 300 and 12 is
-    /// the literal minimum, 7, over 64 fresh maps (each its own
-    /// `RandomState`), and `nested_under_claude` follows that same parent —
+    /// the literal minimum, 7, over 64 iterations, two fresh maps each (each
+    /// map its own `RandomState`), and `nested_under_claude` follows that same parent —
     /// false while 7 is a plain process, true once 7 is itself a `claude`.
     /// Pins `evaluate`'s inversion, not only the helper's: a last-wins
     /// inversion rebuilt inside `evaluate` fails here.

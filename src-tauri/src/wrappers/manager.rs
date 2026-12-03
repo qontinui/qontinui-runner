@@ -1741,13 +1741,28 @@ mod tests {
         .unwrap();
     }
 
+    /// The sandbox a test that runs a real `node` holds for the child's
+    /// whole life, or `None` when `node` is not on PATH (the probe itself is
+    /// a `node` child, so it runs inside the sandbox too).
+    ///
+    /// Why every such test holds it: a `node` in the test process's subtree
+    /// is a JS-runtime candidate to the registry read behind
+    /// `PaneLook::take_fresh`, which adds that pid's own `CLAUDE_CONFIG_DIR`
+    /// (from `/proc/<pid>/environ`) to its sweep. Unsandboxed, the child
+    /// inherits the HOST's `CLAUDE_CONFIG_DIR`, and a concurrent npm-claude
+    /// fixture test rooted at the test process would read the host's
+    /// sessions dir again (`session::npm_claude_fixture`). Holding
+    /// [`crate::test_env::IsolatedAmbient`] removes `CLAUDE_CONFIG_DIR` from
+    /// what the child inherits and serialises these tests against the
+    /// fixture's, which holds the same env lock.
     #[cfg(unix)]
-    fn node_available() -> bool {
+    fn node_sandbox() -> Option<crate::test_env::IsolatedAmbient> {
+        let ambient = crate::test_env::isolated_ambient();
         std::process::Command::new("node")
             .arg("--version")
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|o| o.status.success())
+            .then_some(ambient)
     }
 
     #[cfg(unix)]
@@ -1766,10 +1781,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_the_wrappers_grandchildren() {
-        if !node_available() {
+        let Some(_ambient) = node_sandbox() else {
             eprintln!("skipped: node is not on PATH");
             return;
-        }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("grandchild.pid");
         let body = format!(
@@ -1805,10 +1820,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_kills_a_detached_grandchild_outside_the_group() {
-        if !node_available() {
+        let Some(_ambient) = node_sandbox() else {
             eprintln!("skipped: node is not on PATH");
             return;
-        }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("detached.pid");
         let body = format!(
@@ -1848,10 +1863,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_lets_the_wrapper_shut_down_gracefully() {
-        if !node_available() {
+        let Some(_ambient) = node_sandbox() else {
             eprintln!("skipped: node is not on PATH");
             return;
-        }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("graceful");
         let body = format!(
@@ -2101,10 +2116,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dying_wrapper_fails_fast_with_its_output() {
-        if !node_available() {
+        let Some(_ambient) = node_sandbox() else {
             eprintln!("skipped: node is not on PATH");
             return;
-        }
+        };
         let tmp = tempfile::tempdir().unwrap();
         fake_wrapper(
             tmp.path(),
