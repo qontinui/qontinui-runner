@@ -430,10 +430,19 @@ mod tests {
     /// directions. The .cmd walk does not model the `\"` escapes Rust's
     /// `Command` (and the MSVCRT rule) use for a literal quote inside a value.
     /// A row the .cmd scan starts to agree on moves to [`SCAN_CASES`].
+    ///
+    /// The two directions differ in harm. A false CHOICE (cmd 1, Rust 0) only
+    /// costs the pin: the pane runs unpinned. A missed choice (cmd 0, Rust 1)
+    /// is the harmful one: the shim appends `--session-id` beside the user's
+    /// real `-c`, and Claude Code refuses the pair, so the pane fails to start.
     #[cfg(windows)]
     const CMD_SPLIT_RESIDUAL_CASES: &[(&[&str], bool)] = &[
+        // False choice (unpinned pane): the escaped quote ends cmd's quoted run.
         (&["--name", "a\" -c"], true),
+        // MISSED choice (pane fails to start): the real `-c` lands inside a
+        // quoted run cmd opened at the escaped quote.
         (&["--name", "q\"x y", "-c"], false),
+        // False choice (unpinned pane).
         (&["--name", "a\"b", " -c"], true),
     ];
 
@@ -465,6 +474,9 @@ mod tests {
         cases: &[(&[&str], bool)],
     ) {
         let dir = tempfile::tempdir().unwrap();
+        // TEMP / TMP point at a second empty dir, so a capture dir the .cmd
+        // scan leaks (or one it writes anywhere but there) fails the row.
+        let tmp = tempfile::tempdir().unwrap();
         let path = dir.path().join(file_name);
         std::fs::write(&path, script).unwrap();
         let mut wrong = Vec::new();
@@ -474,6 +486,8 @@ mod tests {
                 .arg(&path)
                 .args(argv.iter())
                 .current_dir(dir.path())
+                .env("TEMP", tmp.path())
+                .env("TMP", tmp.path())
                 .output()
                 .unwrap_or_else(|e| panic!("{program} did not start: {e}"));
             let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -491,6 +505,12 @@ mod tests {
                     wrong.push(format!("{argv:?}: left {:?} behind", entry.file_name()));
                     let _ = std::fs::remove_file(entry.path());
                 }
+            }
+            for entry in std::fs::read_dir(tmp.path()).unwrap() {
+                let entry = entry.unwrap();
+                wrong.push(format!("{argv:?}: left {:?} in TEMP", entry.file_name()));
+                let _ = std::fs::remove_dir_all(entry.path());
+                let _ = std::fs::remove_file(entry.path());
             }
         }
         assert!(
@@ -574,6 +594,67 @@ mod tests {
         );
     }
 
+    /// The .cmd capture fails OPEN (session treated as chosen, no pin,
+    /// `CAPTURE_FAILED=1`) and never writes to or removes a dir it did not
+    /// create: when every `md` loses the race to a peer (simulated by letting
+    /// `md` create the dir and then reporting failure, as a peer's earlier md
+    /// would), and when neither TEMP nor TMP is an existing dir (no parent
+    /// chain is created for them).
+    #[cfg(windows)]
+    #[test]
+    fn the_cmd_shim_capture_fails_open_without_touching_a_peers_dir() {
+        const MD: &str = "md \"%ARGV_TRY%\" 2>nul || goto :scan_argv_dir";
+        let script = cmd_scan_script("!USER_CHOSE! !CAPTURE_FAILED!");
+        assert_eq!(script.matches(MD).count(), 1, "the capture's md line");
+        let run = |script: &str, temp: &std::path::Path, tmp: &std::path::Path| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scan.cmd");
+            std::fs::write(&path, script).unwrap();
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c"])
+                .arg(&path)
+                .args(["-p", "hi"])
+                .env("TEMP", temp)
+                .env("TMP", tmp)
+                .output()
+                .expect("cmd.exe starts");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Every md "loses": the dir exists (a peer's) but md reports failure.
+        let peers = tempfile::tempdir().unwrap();
+        let raced = script.replace(
+            MD,
+            "md \"%ARGV_TRY%\" 2>nul & cmd /d /c exit 1 || goto :scan_argv_dir",
+        );
+        assert_eq!(run(&raced, peers.path(), peers.path()), "1 1");
+        let dirs: Vec<_> = std::fs::read_dir(peers.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(dirs.len(), 20, "20 attempts, each a peer's dir: {dirs:?}");
+        for d in &dirs {
+            assert!(
+                d.is_dir() && std::fs::read_dir(d).unwrap().next().is_none(),
+                "a peer's dir was written to or removed: {d:?}"
+            );
+        }
+
+        // Neither TEMP nor TMP exists: fail open, and create no parents.
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert_eq!(
+            run(&script, &missing.join("temp"), &missing.join("tmp")),
+            "1 1"
+        );
+        assert!(!missing.exists(), "md created a parent chain");
+
+        // TEMP missing, TMP usable: the capture works through TMP and cleans up.
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(run(&script, &missing, tmp.path()), "0 0");
+        assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+    }
+
     /// The .cmd scan's policy-delivery flags: the delivered file passed to
     /// `--append-system-prompt-file` in EITHER spelling keeps the marker, any
     /// other file does not, and a replacement prompt in either spelling is
@@ -597,7 +678,11 @@ mod tests {
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.cmd");
-        std::fs::write(&path, cmd_scan_script("!KEEP_POLICY_SHA! !REPLACEMENT_PROMPT!")).unwrap();
+        std::fs::write(
+            &path,
+            cmd_scan_script("!KEEP_POLICY_SHA! !REPLACEMENT_PROMPT!"),
+        )
+        .unwrap();
         let mut wrong = Vec::new();
         for (argv, want) in cases {
             let out = std::process::Command::new("cmd.exe")
@@ -690,9 +775,21 @@ mod tests {
             (bash_list("--name"), CLAUDE_VALUE_FLAGS, "bash value"),
             (cmd_list("VALUE_FLAGS"), CLAUDE_VALUE_FLAGS, "cmd value"),
             (bash_choices, CLAUDE_SESSION_CHOICE_FLAGS, "bash choice"),
-            (cmd_list("CHOICE_FLAGS"), CLAUDE_SESSION_CHOICE_FLAGS, "cmd choice"),
-            (bash_prefixes, CLAUDE_SESSION_CHOICE_INLINE_PREFIXES, "bash inline choice"),
-            (cmd_prefixes, CLAUDE_SESSION_CHOICE_INLINE_PREFIXES, "cmd inline choice"),
+            (
+                cmd_list("CHOICE_FLAGS"),
+                CLAUDE_SESSION_CHOICE_FLAGS,
+                "cmd choice",
+            ),
+            (
+                bash_prefixes,
+                CLAUDE_SESSION_CHOICE_INLINE_PREFIXES,
+                "bash inline choice",
+            ),
+            (
+                cmd_prefixes,
+                CLAUDE_SESSION_CHOICE_INLINE_PREFIXES,
+                "cmd inline choice",
+            ),
         ] {
             let mut got = got;
             got.sort();
