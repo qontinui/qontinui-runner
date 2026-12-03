@@ -106,13 +106,22 @@ set "KEEP_POLICY_SHA=0"
 set "REPLACEMENT_PROMPT=0"
 rem The scan reads the RAW command line, not the numbered arguments: cmd splits
 rem those on = , ; as well as spaces, so an unquoted `--name a=-c` used to
-rem leave a session-looking `-c` behind. The line is captured with delayed
-rem expansion OFF (so ! survives) and walked in a NESTED setlocal that only hands the 0/1 flags
-rem back, so a value never passes through another expansion. The walk splits
-rem on space and tab outside double quotes and drops the quotes, the subset of
-rem the CommandLineToArgvW rule claude's runtime applies to the same string.
-rem Residual: backslash-quote escapes (\") are not modelled, so a value holding
-rem a literal quote can split differently here than in claude.
+rem leave a session-looking `-c` behind. The line is captured WITHOUT parsing
+rem it as commands: echo is turned on and a REM line carrying the arguments is
+rem echoed into a file in a fresh temp dir (REM never runs & | < > and the
+rem echo never re-expands), then read back with delayed expansion OFF (so !
+rem survives) and walked in a NESTED setlocal that only hands the 0/1 flags
+rem back. A plain `set RAW=...` of the arguments would RUN an unquoted & | < >
+rem that reaches them (`claude --name a^&calc` typed in cmd), and the exec
+rem lines below (`call ... REAL ...`) still carry that same exposure, which
+rem predates this scan. If the capture fails (no temp dir, or an output the
+rem shape check refuses) the shim fails open: it treats the session as chosen
+rem and adds no pin. The walk splits on space and tab outside double quotes
+rem and drops the quotes, the subset of the CommandLineToArgvW rule claude's
+rem runtime applies to the same string. Residual: backslash-quote escapes are
+rem not modelled, so a value holding a literal quote can split differently
+rem here than in claude; CMD_SPLIT_RESIDUAL_CASES in src/claude_env.rs pins
+rem the known rows.
 rem The VALUE of a single-value Claude Code option is not a session choice
 rem (--name --resume, --model -c), so it is skipped, even when it is --.
 rem Optional-value and variadic options are not modelled: commander gives
@@ -125,8 +134,32 @@ rem space after = and before the quote. The inline --flag=value choices are
 rem one `!TOK:~0,N!` line each (CLAUDE_SESSION_CHOICE_INLINE_PREFIXES); the
 rem same test checks that N is the prefix's length.
 setlocal DisableDelayedExpansion
-set RAW=%*
+rem A fresh dir per run: md is atomic, so two shims never share a file.
+set "ARGV_TRIES=0"
+:scan_argv_dir
+set /a ARGV_TRIES+=1
+set "ARGV_DIR=%TEMP%\qontinui-shim-argv-%RANDOM%-%RANDOM%"
+md "%ARGV_DIR%" 2>nul || if %ARGV_TRIES% LSS 20 goto :scan_argv_dir
+set "RAWLINE="
+if not exist "%ARGV_DIR%\" goto :scan_argv_read
+rem The leading `# ` keeps a first argument of /? from being REM's own /?.
+set "prompt=#"
+(
+  @echo on
+  @for %%a in (1) do (
+    rem # %*#
+  )
+) >"%ARGV_DIR%\argv.txt"
+@echo off
+:scan_argv_read
+if exist "%ARGV_DIR%\argv.txt" for /f "usebackq delims=" %%L in ("%ARGV_DIR%\argv.txt") do set "RAWLINE=%%L"
+if exist "%ARGV_DIR%\" rd /s /q "%ARGV_DIR%" 2>nul
 setlocal EnableDelayedExpansion
+rem The echoed line is `#(rem # <arguments># ) `; anything else is a failure.
+set "CAPTURED=0"
+set "RAW="
+if defined RAWLINE if "!RAWLINE:~0,8!"=="#(rem # " if "!RAWLINE:~-4!"=="# ) " set "CAPTURED=1"
+if "!CAPTURED!"=="1" set "RAW=!RAWLINE:~8,-4!"
 set "VALUE_FLAGS= --name -n --model --fallback-model --permission-mode --permission-prompt-tool --append-system-prompt --append-system-prompt-file --system-prompt --system-prompt-file --output-format --input-format --settings --setting-sources --agent --agents --effort --max-turns --max-budget-usd --json-schema --plugin-dir --autocompact --debug-file --environment --permission-prompts --plugin-url --remote-control-session-name-prefix --system-prompt-snapshot "
 set "CHOICE_FLAGS= --session-id --resume -r --continue -c --from-pr --teleport --cloud "
 set Q=^"
@@ -194,6 +227,12 @@ for /L %%I in (0,1,!RAW_LEN!) do (
     set "HAS_TOK=0"
   )
 )
+if "!CAPTURED!"=="0" (
+  set "USER_CHOSE=1"
+  set "KEEP_POLICY_SHA=0"
+)
+rem :scan_args_done below is the slice anchor of the scan tests in
+rem src/claude_env.rs (they extract from set "USER_CHOSE=0" to it): keep it.
 endlocal & endlocal & set "USER_CHOSE=%USER_CHOSE%" & set "KEEP_POLICY_SHA=%KEEP_POLICY_SHA%" & set "REPLACEMENT_PROMPT=%REPLACEMENT_PROMPT%"
 :scan_args_done
 

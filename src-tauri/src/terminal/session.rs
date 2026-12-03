@@ -8096,8 +8096,9 @@ pub(crate) mod tests {
         ] {
             assert!(!loses(&claude_argv(&chosen)), "{chosen:?} chose a session");
         }
-        // Claude Code has no `resume` subcommand, and `-w`'s optional value is
-        // never a choice: both are prompts, so the pane loses its pin.
+        // Claude Code has no `resume` subcommand, so a bare `resume` is a
+        // prompt; in `-w resume` it is `-w`'s optional worktree name. Neither
+        // chooses a session, so the pane loses its pin.
         assert!(loses(&claude_argv(&["resume"])));
         assert!(loses(&claude_argv(&["-w", "resume"])));
         assert!(!loses(&TerminalSession::build_command_from(None)));
