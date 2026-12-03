@@ -542,7 +542,10 @@ mod tests {
             .iter()
             .filter(|(argv, want)| claude_argv_names_subcommand(argv) != *want)
             .collect();
-        assert!(wrong.is_empty(), "rows the Rust check gets wrong: {wrong:?}");
+        assert!(
+            wrong.is_empty(),
+            "rows the Rust check gets wrong: {wrong:?}"
+        );
     }
 
     /// A subcommand is never a session choice and never a value flag, so the
@@ -934,7 +937,11 @@ mod tests {
                 "cmd inline choice",
             ),
             (bash_list("agents"), CLAUDE_SUBCOMMANDS, "bash subcommand"),
-            (cmd_list("SUBCOMMANDS"), CLAUDE_SUBCOMMANDS, "cmd subcommand"),
+            (
+                cmd_list("SUBCOMMANDS"),
+                CLAUDE_SUBCOMMANDS,
+                "cmd subcommand",
+            ),
         ] {
             let mut got = got;
             got.sort();
@@ -996,11 +1003,16 @@ mod cmd_shim_forwarding {
         if let Some(p) = pin {
             cmd.env("QONTINUI_PINNED_SESSION_ID", p);
         }
-        let out = cmd.output().expect("run cmd.exe");
+        let out = crate::process_helpers::output_with_timeout(cmd, std::time::Duration::from_secs(60))
+            .expect("run cmd.exe");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         stdout
             .lines()
-            .find_map(|l| l.trim_end().strip_prefix("ARGV[").and_then(|l| l.strip_suffix(']')))
+            .find_map(|l| {
+                l.trim_end()
+                    .strip_prefix("ARGV[")
+                    .and_then(|l| l.strip_suffix(']'))
+            })
             // The empty SETTINGS/MCPCFG slots leave spaces; they are not argv.
             .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
             .unwrap_or_else(|| {
@@ -1024,7 +1036,11 @@ mod cmd_shim_forwarding {
             .replace("\r\n", "\n")
             .replace('\n', "\r\n");
         std::fs::write(shim_dir.join("claude.cmd"), shim).unwrap();
-        std::fs::write(real_dir.join("claude.cmd"), "@echo off\r\necho ARGV[%*]\r\n").unwrap();
+        std::fs::write(
+            real_dir.join("claude.cmd"),
+            "@echo off\r\necho ARGV[%*]\r\n",
+        )
+        .unwrap();
 
         // The hook settings and MCP config exist, so a subcommand that wrongly
         // got them appended would show here (the old shim did).
@@ -1036,10 +1052,18 @@ mod cmd_shim_forwarding {
             // Defect 1: nothing appended to a subcommand, pinned or not.
             (&["mcp", "list"], Some("pin-1"), "mcp list"),
             (&["mcp", "list"], None, "mcp list"),
-            (&["--resume", "abc"], None, "--resume abc --settings HOOK --mcp-config MCP"),
+            (
+                &["--resume", "abc"],
+                None,
+                "--resume abc --settings HOOK --mcp-config MCP",
+            ),
             (&["doctor"], Some("pin-1"), "doctor"),
             // The pin is still appended to a real session.
-            (&["--name", "x"], Some("pin-1"), "--name x --settings HOOK --mcp-config MCP --session-id pin-1"),
+            (
+                &["--name", "x"],
+                Some("pin-1"),
+                "--name x --settings HOOK --mcp-config MCP --session-id pin-1",
+            ),
             // Defect 2: `!` survives.
             (
                 &["--name", "a!b c", "-p", "hello!"],
@@ -1047,7 +1071,11 @@ mod cmd_shim_forwarding {
                 "--name \"a!b c\" -p hello! --settings HOOK --mcp-config MCP",
             ),
             // `^` inside quotes is not doubled.
-            (&["-p", "a^b c"], None, "-p \"a^b c\" --settings HOOK --mcp-config MCP"),
+            (
+                &["-p", "a^b c"],
+                None,
+                "-p \"a^b c\" --settings HOOK --mcp-config MCP",
+            ),
             // Defect 3: `/?` reaches claude, not CALL.
             (&["/?"], None, "/? --settings HOOK --mcp-config MCP"),
         ];
@@ -1060,7 +1088,9 @@ mod cmd_shim_forwarding {
                 .replace("MCP", &format!("\"{mcp}\""));
             let got = forwarded(&shim_dir, &real_dir, args, *pin, &hook, &mcp);
             if got != want {
-                failures.push(format!("argv {args:?} pin {pin:?}: got {got:?}, want {want:?}"));
+                failures.push(format!(
+                    "argv {args:?} pin {pin:?}: got {got:?}, want {want:?}"
+                ));
             }
         }
         let _ = std::fs::remove_dir_all(&root);
