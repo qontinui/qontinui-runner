@@ -274,14 +274,19 @@ pub(crate) const PIN_SURFACES: &[PinSurface] = &[
         timing: PinTiming::Live,
         readers: &[
             "session/mod.rs::resolve_new_session_tenant",
-            "session/mod.rs::resolve_new_session_tenant_in",
-            "session/mod.rs::resolve_new_session_tenant_settled_in",
+            "session/mod.rs::resolve_new_session_tenant_answer_in",
+            "session/mod.rs::resolve_new_session_tenant_answer_declaration_first_in",
         ],
         detail: "the tenant a NEW session is recorded under, read at its creation \
                  (also reached through claude_session/coord_register.rs, which calls this \
-                 resolver per registration; the `_in` form, for a session whose spawn \
-                 directory is known, reads the pin only after the workspace and repo tiers \
-                 named no tenant)",
+                 resolver per registration, and commands/terminal/coord_wiring.rs, which \
+                 decides a terminal's row tenant per create on a multi-bound device). The \
+                 direct readers are the machine-pin form, `_answer_in`, which, for a \
+                 session whose spawn directory is known, reads the pin only after the \
+                 workspace and repo tiers named no tenant, and the terminal path's \
+                 `_answer_declaration_first_in`, which reads it for the authority order \
+                 a present declaration decides; `_in` and `_settled_in` are \
+                 projections of `_answer_in` and read nothing themselves",
     },
     PinSurface {
         surface: "transcript_autobind_mint",
