@@ -226,13 +226,19 @@
 //!
 //! Every name is published only when its JSON form, quotes and escapes
 //! included, fits [`MAX_PUBLISHED_NAME_BYTES`], and at most
-//! [`MAX_CI_CHILDREN`] children are named. That bounds the whole
-//! `cgroup_slices` document at 5 top-level keys (the 3 watched slices,
-//! `cpu_attribution`, and `memory_attribution` (whose few counts and byte
-//! totals add under 1 KiB)), about 12 KiB and depth 4 (a scalar counting 1, as
-//! coord counts), with no NUL (a cgroup name cannot hold one), inside the caps
-//! coord gives the column (`device_resource_slice_telemetry`: 16 keys,
-//! 16 KiB, depth 8) whatever the machine's cgroups are called.
+//! [`MAX_CI_CHILDREN`] children are named. The swap breakdown (`swap`) holds
+//! the same cap on each of its at most five row paths. That bounds the whole
+//! `cgroup_slices` document at 6 top-level keys (the 3 watched slices, each
+//! with its two swap keys, `cpu_attribution`, `memory_attribution`, and
+//! `swap_attribution` with its `cgroups_unread`), 14,635 bytes as coord
+//! measures it (compact JSON) in the worst case, built by the test
+//! `the_longest_document_is_the_bound_the_module_docs_state` with every key
+//! that can appear, every number at `u64::MAX`, every name at the cap and
+//! every withheld reason listed (the longest swap breakdown alone, five rows
+//! at the cap, is about 3.1 KiB), and depth 5 (a swap row's field, a scalar
+//! counting 1, as coord counts), with no NUL (a cgroup name cannot hold one),
+//! inside the caps coord gives the column (`device_resource_slice_telemetry`:
+//! 16 keys, 16 KiB, depth 8) whatever the machine's cgroups are called.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -269,7 +275,7 @@ const MAX_CI_CHILDREN: usize = 16;
 /// Longest cgroup name or path published as a string, measured as written into
 /// the JSON ([`published_len`]): a raw name can grow up to six times when
 /// escaped, so its raw length bounds nothing.
-const MAX_PUBLISHED_NAME_BYTES: usize = 512;
+pub(super) const MAX_PUBLISHED_NAME_BYTES: usize = 512;
 /// The longest interval a CPU delta is published over: four 30 s publish
 /// periods, the age at which the plan's D2 calls a sample stale.
 pub(super) const MAX_INTERVAL_USEC: u64 = 120_000_000;
@@ -1789,5 +1795,6 @@ pub(super) fn attach(
     }
 }
 
+// `pub(super)` so the swap breakdown's tests reuse `tests::unlistable`.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

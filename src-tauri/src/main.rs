@@ -1641,6 +1641,10 @@ fn install_app_runtime() {
         .worker_threads(workers)
         .enable_all()
         .thread_name("app-rt")
+        // Names this runtime's SCHEDULER workers for the runtime-lag probe's
+        // attribution tally (tokio fires `on_thread_park` from workers only).
+        .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+        .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
         .build()
     {
         Ok(rt) => rt,
@@ -1655,12 +1659,30 @@ fn install_app_runtime() {
     };
 
     let handle = rt.handle().clone();
+    let lag_handle = rt.handle().clone();
     let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         tauri::async_runtime::set(handle);
     }))
     .is_ok();
 
     if installed {
+        // Plan 2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-
+        // is-starved-by-process-spawns, Phase 0: measure whether `app-rt` is
+        // being scheduled, from an OS thread it cannot starve. The attribution
+        // rig is built now, at boot, so a starvation capture never has to
+        // spawn its worker thread during the incident.
+        qontinui_runner_lib::runtime_lag::install_attribution(crate::paths::get_dev_logs_dir());
+        qontinui_runner_lib::runtime_lag::register_runtime(
+            qontinui_runner_lib::runtime_lag::APP_RUNTIME_NAME,
+            &lag_handle,
+            workers,
+        );
+        // Builds with the `debug-hooks` feature only (temp/test runners):
+        // `QONTINUI_DEBUG_BLOCK_APP_WORKERS_SECS=<n>` parks every `app-rt`
+        // worker once, for the Phase 0 / Phase 3 arming checks. The
+        // release-checked primary keeps debug_assertions on, so
+        // debug_assertions is not a safe gate; elsewhere this is a no-op.
+        qontinui_runner_lib::runtime_lag::debug_block_workers_from_env(&lag_handle, workers);
         // Held for the life of the process; `set` took only a Handle, so
         // DROPPING this runtime would shut down the one Tauri just published.
         // `install_app_runtime` runs exactly once, so the cell is empty here —
@@ -2034,7 +2056,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Row 2 Phase 1: publish this runner's DeviceBudget to coord.devices
-    // (role = agent, max_concurrent_agents derived from RAM via §3.2 policy).
+    // (the box's hardware and CI reservation; coord derives the agent count).
     // Best-effort — failures log a warning and the runner still boots.
     // Phase 3 (Unified Devices Registry): now POSTs to coord HTTP rather
     // than direct-PG UPSERT, with exponential-backoff retry preserving the
@@ -2130,6 +2152,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .thread_name("fleet-hb-rt")
+                .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+                .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
                 .build()
             {
                 Ok(rt) => rt,
@@ -2142,6 +2166,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
+                qontinui_runner_lib::runtime_lag::register_runtime(
+                    "fleet-hb-rt",
+                    &tokio::runtime::Handle::current(),
+                    1,
+                );
                 // Plan `2026-09-13-drained-runner-never-reaches-idle` D2: read
                 // this device's coord drain once at boot, before any restore or
                 // resume decides against the not-yet-read (Unknown) state. The
@@ -2156,6 +2185,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // The `runner_database` report rides this thread too: it must
+                // keep reporting when the box is in trouble, which is exactly
+                // when the publishers runtime is blocked.
+                fleet::database_report::spawn_database_report_publisher();
                 // Park this thread's runtime forever so the spawned
                 // interval task keeps ticking for the runner's lifetime.
                 std::future::pending::<()>().await;
@@ -2176,6 +2209,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 .worker_threads(1)
                 .enable_all()
                 .thread_name("fleet-pub-rt")
+                .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+                .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
                 .build()
             {
                 Ok(rt) => rt,
@@ -2189,6 +2224,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
+                qontinui_runner_lib::runtime_lag::register_runtime(
+                    "fleet-pub-rt",
+                    &tokio::runtime::Handle::current(),
+                    1,
+                );
                 // STARTUP-RESILIENCE (§8): the one-shot DeviceBudget publish,
                 // moved OFF the boot critical path (see the `publishers_thread_pg`
                 // comment up by the PG bootstrap). It's `await`-ed here on the
@@ -3040,8 +3080,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::checkpoints::checkpoint_list_active,
             commands::checkpoints::checkpoint_save,
             commands::checkpoints::checkpoint_status,
-            commands::checkpoints::session_create,
-            commands::checkpoints::session_update_status,
             commands::checkpoints::setting_get,
             commands::checkpoints::setting_set,
             commands::checkpoints::settings_get_all,
@@ -3701,6 +3739,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_record_open,
             commands::terminal::terminal_session_rebind_terminal,
             commands::terminal::terminal_set_title,
+            commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
@@ -6946,8 +6985,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `pick_best_account`. Its account half is served from the
                 // probe cache the startup refresh just filled.
                 tauri::async_runtime::spawn(async {
-                    let mut tick =
-                        tokio::time::interval(tokio::time::Duration::from_secs(10 * 60));
+                    let mut tick = tokio::time::interval(
+                        ai_provider::usage_probe::FLEET_USAGE_REPORT_INTERVAL,
+                    );
                     loop {
                         tick.tick().await;
                         commands::ai_settings::refresh_fleet_usage_report().await;

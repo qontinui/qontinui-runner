@@ -16,8 +16,12 @@
 //!   = 2 min via `dials.grace_override`, never below, and an unreadable
 //!   capacity never shortens it — S5). Any live shell, proven stray or not, makes
 //!   G3 `False` (a stray is still `Work`; "never Close while a stray runs").
-//! - **G7 over an empty touched set.** No tree discovered is `Unknown`: the
-//!   absence of a discovered tree is not cleanliness. `Absent` is `Unknown` too
+//! - **G7 over an empty touched set.** `True` only for
+//!   [`CustodyAxis::NothingTouched`]: discovery ran, found no tree, AND the cwd
+//!   was positively read to be inside no repository (E-CU1 C2, measured: a
+//!   root-cwd session with the root `.git` moved aside is judged by its members
+//!   alone). An empty `Known` set, and discovery that did not run, are
+//!   `Unknown`. `Absent` is `Unknown`
 //!   (T14): a missing tree is not evidence nothing lives only in it.
 //! - **G9's latch.** An unreadable latch reads TRIPPED once it has been
 //!   unreadable longer than one poll interval (closing is the destructive
@@ -31,9 +35,11 @@
 use crate::model::{
     digest_of, Action, CloseProof, Dials, Guard, GuardId, HostCaps, ItemState, WorkItemView,
 };
+use crate::mutation::{mutated, Mutation};
 use crate::state::{
-    tau, Activity, Custody, CustodyAxis, Declared, Dur, Input, Latch, Mode, OwnedAxis, PaneKind,
-    Parked, SelfConts, SessionState, Timestamp, Tri, Unk, GRACE, GRACE_MIN,
+    reads_clean, revived_read, tau, Activity, Custody, CustodyAxis, Declared, Dur, Input, Latch,
+    Mode, OwnedAxis, PaneKind, Parked, SelfConts, SessionState, Timestamp, Tri, Unk, GRACE,
+    GRACE_MIN,
 };
 
 /// The conjuncts, plus what the decision needs to know about the grace.
@@ -122,7 +128,7 @@ pub fn evaluate(
     };
     guards.push(g(
         GuardId::G2,
-        w.and(s.revived.value.clone().negate()),
+        w.and(revived_read(s).negate()),
         "W=Finished and not R",
     ));
 
@@ -144,6 +150,15 @@ pub fn evaluate(
         Activity::Unknown(u) => (unknown_of(u), "activity unknown".to_string()),
         Activity::Turn | Activity::Compacting { .. } => (Tri::False, "a turn is open".to_string()),
         Activity::Delegated { .. } => (Tri::False, "delegated work in flight".to_string()),
+        // The partners that wrongly let a shell close: DropG3 (a live non-stray
+        // shell is not counted) and CountStrayAsNoChild (a proven stray is).
+        Activity::ShellPinned { .. }
+            if (mutated(Mutation::DropG3) && !s.activity.value.pinned_by_strays())
+                || (mutated(Mutation::CountStrayAsNoChild)
+                    && s.activity.value.pinned_by_strays()) =>
+        {
+            (Tri::True, "mutated: shell not counted".to_string())
+        }
         Activity::ShellPinned { .. } => (
             Tri::False,
             "a live shell (a stray is still work)".to_string(),
@@ -167,6 +182,7 @@ pub fn evaluate(
 
     // G5: P = None.
     let g5 = match &s.parked.value {
+        _ if mutated(Mutation::DropG5) => Tri::True,
         Parked::None => Tri::True,
         Parked::Unknown(u) => unknown_of(u),
         _ => Tri::False,
@@ -175,6 +191,7 @@ pub fn evaluate(
 
     // G6: I = Clear.
     let g6 = match &s.input.value {
+        _ if mutated(Mutation::DropG6) => Tri::True,
         Input::Clear => Tri::True,
         Input::Unknown(u) => unknown_of(u),
         Input::Dialog { .. } | Input::Draft { .. } => Tri::False,
@@ -183,10 +200,22 @@ pub fn evaluate(
 
     // G7: every tree of the touched set Clean.
     let g7 = match &s.custody.value {
+        _ if mutated(Mutation::DropG7) => Tri::True,
         CustodyAxis::Unknown(u) => unknown_of(u),
+        // The one empty touched set that clears: discovery ran AND the cwd is
+        // positively inside no repository (E-CU1 C2; §4.2 item 1). A WIDENING
+        // over the first kernel, recorded for Phase 39's cross-version test.
+        CustodyAxis::NothingTouched { .. } => {
+            if mutated(Mutation::EmptyTouchedSetUnknown) {
+                Tri::unknown("custody", "mutated: an empty touched set read as UNKNOWN")
+            } else {
+                Tri::True
+            }
+        }
+        // An empty set with no such fact is not cleanliness.
         CustodyAxis::Known(trees) if trees.is_empty() => Tri::unknown(
             "custody",
-            "no touched tree discovered; absence is not cleanliness",
+            "no touched tree, and the cwd is not proven outside every repository",
         ),
         CustodyAxis::Known(trees) => {
             if trees
@@ -194,10 +223,7 @@ pub fn evaluate(
                 .any(|(_, c)| matches!(c, Custody::Dirty { .. }))
             {
                 Tri::False
-            } else if let Some((p, c)) = trees
-                .iter()
-                .find(|(_, c)| matches!(c, Custody::Unknown { .. } | Custody::Absent { .. }))
-            {
+            } else if let Some((p, c)) = trees.iter().find(|(_, c)| !reads_clean(c)) {
                 Tri::unknown("custody", format!("{p}: {c:?}"))
             } else {
                 Tri::True
@@ -208,7 +234,8 @@ pub fn evaluate(
 
     // G8: every owned item terminal for the session.
     let g8 = match &s.owned.value {
-        OwnedAxis::Unknown(u) => unknown_of(u),
+        OwnedAxis::Unknown(u) if !mutated(Mutation::ReadOwnedUnknownAsKnown) => unknown_of(u),
+        OwnedAxis::Unknown(_) => Tri::all(items.iter().map(WorkItemView::terminal_for_session)),
         OwnedAxis::Known => Tri::all(items.iter().map(|i| match &i.state {
             ItemState::Unknown(u) => Tri::Unknown(u.clone()),
             _ => i.terminal_for_session(),
