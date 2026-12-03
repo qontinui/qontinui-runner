@@ -1703,8 +1703,8 @@ mod tests {
     #[test]
     fn sdk_snapshot_hash_refusal_still_fetches_with_hash_absent() {
         // The SDK branch of fetch_fresh_snapshot: a canonical-hash refusal
-        // must cost only content_sha256 (None), never the fetch. Injected,
-        // because today's canonical_hash cannot refuse a serde_json::Value.
+        // must cost only content_sha256 (None), never the fetch. Injected, so
+        // the test does not depend on which values canonical_hash refuses.
         let envelope = json!({ "success": true, "data": { "timestamp": 1_700_000_000_000i64 } });
         let (snap, fp, snapshot_id, hash) = wrap_sdk_snapshot(
             envelope,
@@ -1714,7 +1714,7 @@ mod tests {
             None,
             |_: &serde_json::Value| {
                 Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
+                    qontinui_types::canonical_hash::CanonicalHashError::Serialize(
                         "refused for the test".to_string(),
                     ),
                 )
@@ -1767,7 +1767,7 @@ mod tests {
             None,
             |_: &serde_json::Value| {
                 Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
+                    qontinui_types::canonical_hash::CanonicalHashError::Serialize(
                         "refused for the test".to_string(),
                     ),
                 )

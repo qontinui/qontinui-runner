@@ -943,15 +943,15 @@ impl SchedulerService {
                 // Plan `2026-09-13-move-fleet-scheduling-into-qontinui` Phase 2:
                 // exec the argv in-binary on THIS async arm, so a long command
                 // never stalls the tick's serial walk of due tasks.
-                let spec = crate::scheduler_command::CommandSpec {
-                    task_name: task_name.clone(),
-                    program: program.clone(),
-                    args: args.clone(),
-                    working_directory: working_directory.clone(),
-                    timeout: crate::scheduler_command::effective_timeout(*timeout_seconds),
-                    output: *output,
-                    detach: *detach,
-                };
+                let spec = crate::scheduler_command::CommandSpec::from_fields(
+                    &task_name,
+                    program,
+                    args,
+                    working_directory.as_deref(),
+                    *timeout_seconds,
+                    *output,
+                    *detach,
+                );
                 self.clone()
                     .launch_and_await_command(
                         task_id,

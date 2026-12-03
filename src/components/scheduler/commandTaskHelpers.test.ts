@@ -100,6 +100,34 @@ describe("Command task helpers", () => {
     expect(freshTail.output).toEqual({ type: "Tail", bytes: 2048 });
   });
 
+  it("under detach, a Tail chosen before ticking detach never widens an opened Discard", () => {
+    // Opened with Discard, switched to Tail, then detach ticked: the hidden
+    // select's Tail is not stored; the opened Discard is kept.
+    const widened = buildCommandTask(stored, {
+      ...commandFormFields(stored),
+      outputMode: "Tail",
+      tailBytes: "512",
+      detach: true,
+    });
+    expect(widened.output).toEqual({ type: "Discard" });
+    // The other direction narrows, so it IS stored: opened with a Tail,
+    // switched to Discard, then detach ticked saves Discard.
+    const openedTail: CommandTask = { ...stored, output: { type: "Tail", bytes: 1024 } };
+    const narrowed = buildCommandTask(openedTail, {
+      ...commandFormFields(openedTail),
+      outputMode: "Discard",
+      detach: true,
+    });
+    expect(narrowed.output).toEqual({ type: "Discard" });
+    // And with detach unticked the select's Tail is stored as chosen.
+    const awaited = buildCommandTask(stored, {
+      ...commandFormFields(stored),
+      outputMode: "Tail",
+      tailBytes: "512",
+    });
+    expect(awaited.output).toEqual({ type: "Tail", bytes: 512 });
+  });
+
   it("refuses what the runner would refuse", () => {
     const ok = commandFormFields(stored);
     expect(commandFieldsError(ok)).toBeUndefined();

@@ -79,16 +79,40 @@ impl CommandSpec {
                 timeout_seconds,
                 output,
                 detach,
-            } => Some(Self {
-                task_name: task_name.to_string(),
-                program: program.clone(),
-                args: args.clone(),
-                working_directory: working_directory.clone(),
-                timeout: effective_timeout(*timeout_seconds),
-                output: *output,
-                detach: *detach,
-            }),
+            } => Some(Self::from_fields(
+                task_name,
+                program,
+                args,
+                working_directory.as_deref(),
+                *timeout_seconds,
+                *output,
+                *detach,
+            )),
             _ => None,
+        }
+    }
+
+    /// The one constructor every `Command` spec goes through, so the
+    /// scheduler's dispatch arm (which already holds the destructured fields)
+    /// and [`Self::from_task`] cannot drift apart field by field. Infallible:
+    /// the caller has already matched the `Command` variant.
+    pub(crate) fn from_fields(
+        task_name: &str,
+        program: &str,
+        args: &[String],
+        working_directory: Option<&str>,
+        timeout_seconds: Option<u64>,
+        output: CommandOutput,
+        detach: bool,
+    ) -> Self {
+        Self {
+            task_name: task_name.to_string(),
+            program: program.to_string(),
+            args: args.to_vec(),
+            working_directory: working_directory.map(str::to_string),
+            timeout: effective_timeout(timeout_seconds),
+            output,
+            detach,
         }
     }
 }
@@ -281,14 +305,14 @@ fn launch_awaited(
     // Names the program and the argv LENGTH only: an argument may carry
     // something the operator would not want in a log.
     info!(
-        "scheduler: Command task '{}' spawned pid={:?} program={} argc={} cwd={} timeout={}s output={}",
-        spec.task_name,
-        pid,
-        spec.program,
-        spec.args.len(),
-        workdir.display(),
-        spec.timeout.as_secs(),
-        if cap.is_some() { "tail" } else { "discard" }
+        task = %spec.task_name,
+        pid = ?pid,
+        program = %spec.program,
+        argc = spec.args.len(),
+        cwd = %workdir.display(),
+        timeout_secs = spec.timeout.as_secs(),
+        output = if cap.is_some() { "tail" } else { "discard" },
+        "scheduler: Command task spawned"
     );
 
     let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -457,12 +481,13 @@ fn launch_detached(
     let child = spawn_detached(base_command(spec, workdir), &spec.program)?;
     let pid = child.id();
     info!(
-        "scheduler: Command task '{}' launched DETACHED pid={:?} program={} argc={} cwd={} (not awaited)",
-        spec.task_name,
-        pid,
-        spec.program,
-        spec.args.len(),
-        workdir.display()
+        task = %spec.task_name,
+        pid = ?pid,
+        program = %spec.program,
+        argc = spec.args.len(),
+        cwd = %workdir.display(),
+        detached = true,
+        "scheduler: Command task launched detached (not awaited)"
     );
     // Dropped without kill_on_drop: the process lives on, and on Unix tokio's
     // orphan queue reaps it if it exits while this runner is still up.
@@ -881,7 +906,7 @@ mod tests {
             tracing::level_filters::LevelFilter::current()
         );
         assert!(
-            captured.contains("Command task 't' spawned"),
+            captured.contains("Command task spawned") && captured.contains("task=t "),
             "the launch line must reach the same capture the child's output would \
              (LevelFilter::current() = {}): {captured}",
             tracing::level_filters::LevelFilter::current()
@@ -1096,6 +1121,9 @@ mod tests {
                 return;
             }
         };
+        // Recorded the moment it exists, so the parent's `Cleanup` can kill
+        // it even if this probe dies before the combined `pids` report.
+        write_pid_file(&dir, DETACHED_PID_FILE, detached_pid);
 
         // The contrast child.
         //
@@ -1109,6 +1137,8 @@ mod tests {
             .expect("plain spawn");
         #[cfg(unix)]
         let plain_pid = plain.id();
+        #[cfg(unix)]
+        write_pid_file(&dir, PLAIN_PID_FILE, plain_pid);
         // Windows: a child ENROLLED the way the runner enrols its children —
         // assigned, after the spawn, to a kill-on-close job this process
         // owns (`ScopedKillOnCloseJob`, the shape of `assign_process_to_job`'s
@@ -1125,7 +1155,9 @@ mod tests {
             let handle = child.raw_handle().expect("a live process handle");
             // SAFETY: `child` is alive and owned here, so its handle is valid.
             unsafe { job.assign(handle as _) };
-            (child.id().expect("pid"), job, child)
+            let pid = child.id().expect("pid");
+            write_pid_file(&dir, PLAIN_PID_FILE, pid);
+            (pid, job, child)
         };
 
         // Written then renamed, so the parent never reads half a line.
@@ -1192,6 +1224,7 @@ mod tests {
         let mut cleanup = Cleanup {
             probe: Some(cmd.spawn().expect("re-exec the test binary")),
             pids: Vec::new(),
+            pid_dir: dir.path().to_path_buf(),
         };
 
         // The probe plays a runner a supervisor started: inside the
@@ -1288,11 +1321,31 @@ mod tests {
     #[cfg(windows)]
     const ALLOW_NO_BREAKAWAY_ENV: &str = "QONTINUI_TEST_ALLOW_NO_BREAKAWAY";
 
-    /// Kills the probe and every child it reported when the test ends, pass or
-    /// panic, so a failing run leaves no 120 s sleeper behind.
+    /// The per-child pid files the probe writes as it spawns each child,
+    /// before its combined `pids` report.
+    const DETACHED_PID_FILE: &str = "detached.pid";
+    const PLAIN_PID_FILE: &str = "plain.pid";
+
+    /// Writes `pid` to `dir/name` via a rename, so a reader never sees half a
+    /// number.
+    fn write_pid_file(dir: &std::path::Path, name: &str, pid: u32) {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, pid.to_string()).unwrap();
+        std::fs::rename(&tmp, dir.join(name)).unwrap();
+    }
+
+    /// Kills the probe and every child it started when the test ends, pass or
+    /// panic, so a failing run leaves no 120 s sleeper behind. The children
+    /// are learned two ways: `pids` (set once the probe's combined report is
+    /// read) and the per-child pid files in `pid_dir`, which the probe writes
+    /// right after each spawn returns, so a probe that dies or hangs between
+    /// its two spawns, or before reporting, leaves no child behind (short of
+    /// dying in the microseconds between a spawn and its pid write). `pid_dir` is
+    /// a `TempDir` declared before this guard, so it still exists here.
     struct Cleanup {
         probe: Option<std::process::Child>,
         pids: Vec<i32>,
+        pid_dir: std::path::PathBuf,
     }
 
     impl Drop for Cleanup {
@@ -1300,6 +1353,16 @@ mod tests {
             if let Some(mut probe) = self.probe.take() {
                 let _ = probe.kill();
                 let _ = probe.wait();
+            }
+            for name in [DETACHED_PID_FILE, PLAIN_PID_FILE] {
+                if let Some(pid) = std::fs::read_to_string(self.pid_dir.join(name))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    if !self.pids.contains(&pid) {
+                        self.pids.push(pid);
+                    }
+                }
             }
             for pid in self.pids.drain(..) {
                 kill_pid(pid);

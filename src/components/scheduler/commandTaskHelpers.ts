@@ -91,6 +91,14 @@ export function commandFieldsError(f: CommandFormFields): string | undefined {
  *   task's values — or the defaults — are kept. One exception: an output the
  *   select holds as `Discard` is stored as `Discard`, so a later untick of
  *   detach never turns an explicit Discard into a persisted stderr tail.
+ *
+ *   That exception is deliberately ONE-WAY. A `Tail` the select holds under
+ *   detach is NOT stored: the opened task's output wins. So a task opened
+ *   with `Discard`, switched to `Tail` and then ticked to detach still saves
+ *   `Discard`. Under detach the select is hidden, so a choice left in it from
+ *   before the tick can only ever narrow what is kept, never widen it:
+ *   persisting stderr has to be chosen with detach unticked, where the tail
+ *   bytes are visible too.
  */
 export function buildCommandTask(
   opened: CommandTask | undefined,

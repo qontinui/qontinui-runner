@@ -57,7 +57,7 @@ fn clear_cosmetic_provenance(prov: &mut Option<qontinui_types::ir::IrProvenance>
 #[derive(Debug, Error)]
 pub enum HashError {
     /// Carries the source error's full rendered message, which already
-    /// names the failure (`"canonicalize failed: ..."`), so it is displayed
+    /// names the failure (e.g. `"serialize failed: ..."`), so it is displayed
     /// verbatim rather than prefixed a second time.
     #[error("{0}")]
     Canonicalize(String),
@@ -264,11 +264,10 @@ mod tests {
     fn canonical_hash_error_maps_to_canonicalize_with_its_message_once() {
         // Pins the non-exhaustive mapping: whatever the source variant, the
         // runner error is `Canonicalize` carrying the source's rendered
-        // message, displayed once (not "canonicalize failed: canonicalize
-        // failed: ...").
-        let mapped: HashError = CanonicalHashError::Canonicalize("boom".to_string()).into();
+        // message, displayed once (not prefixed a second time).
+        let mapped: HashError = CanonicalHashError::Serialize("boom".to_string()).into();
         let HashError::Canonicalize(msg) = &mapped;
-        assert_eq!(msg, "canonicalize failed: boom");
-        assert_eq!(mapped.to_string(), "canonicalize failed: boom");
+        assert_eq!(msg, "serialize failed: boom");
+        assert_eq!(mapped.to_string(), "serialize failed: boom");
     }
 }
