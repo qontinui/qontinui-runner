@@ -131,6 +131,14 @@ jobs:
           virtualenvs-create: true
           virtualenvs-in-project: true
 
+      # snok/install-poetry on Windows puts poetry in %USERPROFILE%\.local\bin
+      # but announces it as a Git-Bash path, which the default pwsh shell of
+      # the later steps cannot resolve ("poetry: not recognized").
+      - name: Put poetry on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"$env:USERPROFILE\.local\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH'
+
       # Lock honesty. `poetry check --lock` compares only the pyproject
       # content-hash; Poetry takes a path dependency's METADATA (its own
       # dependency list, markers and sources) from the sibling checkout, so a
