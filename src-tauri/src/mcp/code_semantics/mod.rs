@@ -928,8 +928,9 @@ mod tests {
     /// [`crate::workspace_paths::workspace_root_readonly`], never the settings
     /// door: with the env lock held, the env-write gate would let that door
     /// save the real `settings.json` (the qontinui-runner#1769 class). The
-    /// bridge is shut down — its child killed and reaped — on every path,
-    /// while the sandbox is still held.
+    /// bridge is shut down — its child killed and reaped — on every
+    /// non-panicking path, while the sandbox is still held; a panic falls back
+    /// to `kill_on_drop`.
     #[tokio::test]
     async fn live_symbol_lookup_when_node_present() {
         let _env = crate::test_env::env_lock();
