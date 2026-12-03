@@ -758,6 +758,15 @@
     },
     {
       "class": "os_bound_tooling",
+      "file": "src/mcp/test_fixtures/pending_message_seam.rs",
+      "symbol": "pane_command",
+      "excerpt": "\"cmd.exe\".to_string(),",
+      "count": 1,
+      "disposition": "dev_only_surface",
+      "note": "The debug-build test seam's bare-shell pane (POST /ui-bridge/test/open-bound-terminal): cmd.exe on Windows, sh elsewhere — a cfg!(windows) branch with a non-Windows sibling, compiled only under debug_assertions / the test-fixtures feature."
+    },
+    {
+      "class": "os_bound_tooling",
       "file": "src/mcp/ui_bridge/screenshots.rs",
       "symbol": "capture_webview_contents",
       "excerpt": "cfg(windows)-only fn `capture_webview_contents` has no cfg(not(windows)) sibling in this file",

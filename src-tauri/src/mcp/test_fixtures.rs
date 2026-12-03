@@ -166,6 +166,9 @@ use uuid::Uuid;
 
 use super::types::ApiState;
 
+pub mod pending_message_seam;
+use pending_message_seam::{open_bound_terminal_handler, seed_pending_message_handler};
+
 // =============================================================================
 // Test session storage
 // =============================================================================
@@ -1275,10 +1278,15 @@ async fn clear_injected_handler() -> Json<ClearSessionsResponse> {
     // later session-info read lying about its provenance. Teardown clears it
     // with the same one call that drops the injected fakes.
     crate::commands::session_info::set_forced_identity_evidence(None);
-    emit_injected_changed(
-        "clear",
-        cleared_count + cleared_errors + cleared_transcripts,
-    );
+    // The seam panes (`/open-bound-terminal`) and the injected coord messages
+    // (`/seed-pending-message`): each pane is closed with its record.
+    let (cleared_panes, cleared_messages) = pending_message_seam::clear_all();
+    // `cleared_count` is everything this one teardown removed — the seam
+    // panes and seeded messages included (it used to report the injected
+    // sessions alone, so a seam-only teardown read `0`).
+    let cleared_count =
+        cleared_count + cleared_errors + cleared_transcripts + cleared_panes + cleared_messages;
+    emit_injected_changed("clear", cleared_count);
     Json(ClearSessionsResponse {
         success: true,
         cleared_count,
@@ -3126,6 +3134,14 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/ui-bridge/test/append-transcript-record",
             post(append_transcript_record_handler),
         )
+        .route(
+            "/ui-bridge/test/open-bound-terminal",
+            post(open_bound_terminal_handler),
+        )
+        .route(
+            "/ui-bridge/test/seed-pending-message",
+            post(seed_pending_message_handler),
+        )
 }
 
 // =============================================================================
@@ -3305,6 +3321,8 @@ mod tests {
             "/ui-bridge/test/coord-mcp/seed-agent-token",
             "/ui-bridge/test/coord-mcp/agent-token/{agent_id}",
             "/ui-bridge/test/append-transcript-record",
+            "/ui-bridge/test/open-bound-terminal",
+            "/ui-bridge/test/seed-pending-message",
         ] {
             assert!(
                 src.contains(&format!("\"{route}\"")),
@@ -4405,7 +4423,7 @@ mod tests {
     #[tokio::test]
     async fn clear_injected_roundtrip() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = clear_sessions_handler().await;
+        let _ = clear_injected_handler().await;
 
         for id in ["ci-1", "ci-2"] {
             let _ = inject_session_handler(Json(InjectSessionRequest {
@@ -4427,6 +4445,31 @@ mod tests {
         assert!(resp.success);
         assert_eq!(resp.cleared_count, 2);
         assert!(injected_test_sessions().is_empty());
+    }
+
+    /// `clear-injected` counts the seam's panes and seeded messages in
+    /// `cleared_count`: an open-bound pane plus a seeded message clear as 2.
+    #[tokio::test]
+    async fn clear_injected_counts_seam_panes_and_seeded_messages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = clear_injected_handler().await;
+
+        pending_message_seam::register_test_pane("term-seam-count", "seam-count-sid");
+        let _ = pending_message_seam::seed_pending_message_handler(Json(
+            pending_message_seam::SeedPendingMessageRequest {
+                to_session: "seam-count-sid".to_string(),
+                message_id: Some("seam-count-msg".to_string()),
+                priority: None,
+                body: None,
+            },
+        ))
+        .await
+        .expect("seed should succeed");
+
+        let resp = clear_injected_handler().await;
+        assert!(resp.success);
+        assert!(resp.cleared_count >= 2, "got {}", resp.cleared_count);
+        assert_eq!(pending_message_seam::clear_all(), (0, 0), "nothing left");
     }
 
     /// A session with a back-dated `injected_at` beyond the TTL is evicted on
