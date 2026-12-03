@@ -139,11 +139,16 @@ pub fn claude_argv_chooses_session<S: AsRef<str>>(args: &[S]) -> bool {
 /// command that worked without the shim would fail through it.
 ///
 /// The rule is deliberately the conservative one: `argv[0]` is one of
-/// [`CLAUDE_SUBCOMMANDS`]. It can never misclassify a session as a subcommand
-/// (`claude mcp …` is a subcommand in every version), so a real session never
-/// loses its pin, hook or MCP config. The residual, pinned in
-/// `SUBCOMMAND_CASES`: a subcommand after an option (`--verbose mcp list`) is
-/// not detected and still gets the flags appended, as it did before.
+/// [`CLAUDE_SUBCOMMANDS`]. Only `argv[0]` is read, so an option-led session
+/// (`--name x logs`) is never taken for a subcommand. The list is Claude Code
+/// 2.1.334's: on an OLDER claude that lacks one of the newer entries (`logs`,
+/// `kill`, `rm`, `attach`, ...) a bare prompt whose first word is that entry
+/// (`claude logs for the failing build`) is read as a subcommand and starts with
+/// no pin, hook or MCP config; `mcp`, `doctor` and `update` exist in every
+/// version. The residuals, pinned in `SUBCOMMAND_CASES`: a subcommand after an
+/// option (`--verbose mcp list`) is not detected and still gets the flags
+/// appended, as it did before; and the .cmd shim, when it cannot capture argv
+/// at all, fails open to the session-chosen path and appends its settings flags.
 ///
 /// Kept separate from [`claude_argv_chooses_session`], whose other readers
 /// (the pane-pin predicate, the launch-template composer) mean "the user
@@ -965,7 +970,14 @@ mod cmd_shim_forwarding {
     }
 
     /// Run the shim with `args` and return the stub's echoed argument line.
-    fn forwarded(shim_dir: &Path, real_dir: &Path, args: &[&str], pin: Option<&str>) -> String {
+    fn forwarded(
+        shim_dir: &Path,
+        real_dir: &Path,
+        args: &[&str],
+        pin: Option<&str>,
+        hook: &str,
+        mcp: &str,
+    ) -> String {
         let mut cmd = Command::new("cmd.exe");
         cmd.arg("/d").arg("/c").arg(shim_dir.join("claude.cmd"));
         cmd.args(args);
@@ -974,12 +986,12 @@ mod cmd_shim_forwarding {
         for k in [
             "QONTINUI_INSTALL_INTERCEPT_GUARD",
             "QONTINUI_INSTALL_INTERCEPT_PORT",
-            "QONTINUI_CLAUDE_HOOK_SETTINGS",
             "QONTINUI_PINNED_SESSION_ID",
-            "QONTINUI_MCP_CONFIG",
         ] {
             cmd.env_remove(k);
         }
+        cmd.env("QONTINUI_CLAUDE_HOOK_SETTINGS", hook);
+        cmd.env("QONTINUI_MCP_CONFIG", mcp);
         cmd.env("QONTINUI_SHIM_RESOLVE_WAIT_SECS", "0");
         if let Some(p) = pin {
             cmd.env("QONTINUI_PINNED_SESSION_ID", p);
@@ -1014,32 +1026,44 @@ mod cmd_shim_forwarding {
         std::fs::write(shim_dir.join("claude.cmd"), shim).unwrap();
         std::fs::write(real_dir.join("claude.cmd"), "@echo off\r\necho ARGV[%*]\r\n").unwrap();
 
+        // The hook settings and MCP config exist, so a subcommand that wrongly
+        // got them appended would show here (the old shim did).
+        std::fs::write(root.join("hook.json"), "{}").unwrap();
+        std::fs::write(root.join("mcp.json"), "{}").unwrap();
+
         // (argv, pin, what the real claude must receive)
         let cases: &[(&[&str], Option<&str>, &str)] = &[
             // Defect 1: nothing appended to a subcommand, pinned or not.
             (&["mcp", "list"], Some("pin-1"), "mcp list"),
             (&["mcp", "list"], None, "mcp list"),
+            (&["--resume", "abc"], None, "--resume abc --settings HOOK --mcp-config MCP"),
             (&["doctor"], Some("pin-1"), "doctor"),
             // The pin is still appended to a real session.
-            (&["--name", "x"], Some("pin-1"), "--name x --session-id pin-1"),
+            (&["--name", "x"], Some("pin-1"), "--name x --settings HOOK --mcp-config MCP --session-id pin-1"),
             // Defect 2: `!` survives.
             (
                 &["--name", "a!b c", "-p", "hello!"],
                 None,
-                "--name \"a!b c\" -p hello!",
+                "--name \"a!b c\" -p hello! --settings HOOK --mcp-config MCP",
             ),
             // `^` inside quotes is not doubled.
-            (&["-p", "a^b c"], None, "-p \"a^b c\""),
+            (&["-p", "a^b c"], None, "-p \"a^b c\" --settings HOOK --mcp-config MCP"),
             // Defect 3: `/?` reaches claude, not CALL.
-            (&["/?"], None, "/?"),
+            (&["/?"], None, "/? --settings HOOK --mcp-config MCP"),
         ];
+        let hook = root.join("hook.json").display().to_string();
+        let mcp = root.join("mcp.json").display().to_string();
+        let mut failures = Vec::new();
         for (args, pin, want) in cases {
-            assert_eq!(
-                &forwarded(&shim_dir, &real_dir, args, *pin),
-                want,
-                "argv {args:?} pin {pin:?}"
-            );
+            let want = want
+                .replace("HOOK", &format!("\"{hook}\""))
+                .replace("MCP", &format!("\"{mcp}\""));
+            let got = forwarded(&shim_dir, &real_dir, args, *pin, &hook, &mcp);
+            if got != want {
+                failures.push(format!("argv {args:?} pin {pin:?}: got {got:?}, want {want:?}"));
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

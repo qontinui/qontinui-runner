@@ -114,9 +114,9 @@ rem echoed into a file in a fresh temp dir (REM never runs & | < > and the
 rem echo never re-expands), then read back with delayed expansion OFF (so !
 rem survives) and walked in a NESTED setlocal that only hands the 0/1 flags
 rem back. A plain `set RAW=...` of the arguments would RUN an unquoted & | < >
-rem that reaches them (`claude --name a^&calc` typed in cmd), and the exec
-rem lines below (`call ... REAL ...`) still carry that same exposure, which
-rem predates this scan. If the capture fails (no usable temp dir, or an output
+rem that reaches them (`claude --name a^&calc` typed in cmd). The exec lines
+rem below run the target directly, without CALL, so the arguments are not
+rem re-scanned there. If the capture fails (no usable temp dir, or an output
 rem the shape check refuses) the shim fails open: it treats the session as
 rem chosen, adds no pin, and reports capture_failed=true in its beacon. The walk splits on space and tab outside double quotes
 rem and drops the quotes, the subset of the CommandLineToArgvW rule claude's
