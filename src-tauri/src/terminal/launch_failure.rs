@@ -267,6 +267,18 @@ impl LaunchFailureRegistry {
         lock(&self.alive).put(claude_session_id.to_string(), now_ms);
     }
 
+    /// A lifecycle record was re-keyed from `old_id` to `new_id` (the
+    /// reconcile's identity repair): carry the poll's last observed liveness
+    /// stamp across, unchanged. Nothing new is observed here, so this is not a
+    /// second liveness writer — [`Self::note_alive`] stays the KeepAlive
+    /// arm's alone; without a stamp under `old_id` this does nothing.
+    pub fn carry_alive(&self, old_id: &str, new_id: &str) {
+        let mut alive = lock(&self.alive);
+        if let Some(at) = alive.pop(old_id) {
+            alive.put(new_id.to_string(), at);
+        }
+    }
+
     /// The last [`Self::note_alive`] for `claude_session_id`, while it is no
     /// older than the TTL. An expired stamp is dropped on read.
     fn last_alive(&self, claude_session_id: &str, now_ms: i64) -> Option<i64> {
@@ -468,6 +480,19 @@ mod tests {
     use crate::session::session_lifecycle_store::{test_open_record, SessionLifecycleStore};
 
     const T0: i64 = 1_794_283_445_170; // 2026-11-10T04:04:05.170Z
+
+    /// A re-key carries the observed stamp, unchanged, to the new id — and
+    /// invents none when the old id was never seen alive.
+    #[test]
+    fn carry_alive_moves_the_observed_stamp_and_invents_none() {
+        let reg = LaunchFailureRegistry::new();
+        reg.note_alive("old-id", T0);
+        reg.carry_alive("old-id", "new-id");
+        assert_eq!(reg.last_alive("new-id", T0 + 1), Some(T0));
+        assert_eq!(reg.last_alive("old-id", T0 + 1), None);
+        reg.carry_alive("never-seen", "other-id");
+        assert_eq!(reg.last_alive("other-id", T0 + 1), None);
+    }
 
     #[test]
     fn a_failure_beacon_is_recorded_and_read_back_per_terminal() {
