@@ -9,7 +9,9 @@
 //! pids, read backwards — is computed HERE and nowhere else:
 //!
 //! - [`pane_claude_pids`] is the walk: every `claude` in the inclusive
-//!   subtrees of a pane's roots, over one process snapshot. It answers WHICH
+//!   subtrees of a pane's roots, as one [`PaneLook`] reads them (an
+//!   image-proven `claude`, or a pid Claude Code's registry names — so an
+//!   npm-installed `claude` running as `node` is attributed too). It answers WHICH
 //!   pane holds a pid, not whether a pane is live: the tracking-health census
 //!   (`session::tracking_health::evaluate`) reads liveness through its own
 //!   `PaneLook` reading, so a pid the census counts in a holder pane can be
@@ -23,7 +25,7 @@
 //!   - a pid under two panes is counted by the census in both, and attributed
 //!     here to none.
 //! - [`root_is_recycled`] is the PID-reuse guard
-//!   (`process_tree::claude_present_in_inclusive_subtree`'s first half, keyed
+//!   (`PaneLook::claude_present`'s first half, keyed
 //!   by `tracking_health::pid_reuse_reference`), usable on its own so a caller
 //!   that already walked a subtree does not walk it twice.
 //! - [`attribute_holders`] is the attribution: pure over its inputs.
@@ -47,11 +49,10 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use tracing::warn;
 
-use crate::process_capture::process_tree::{
-    claude_pids_in_inclusive_subtree, ProcessSnapshot, PID_REUSE_SKEW_MS,
-};
+use crate::process_capture::process_tree::{ProcessSnapshot, PID_REUSE_SKEW_MS};
 use crate::session::claude_session_registry::LiveClaudeSession;
 use crate::session::tracking_health::{pid_reuse_reference, HolderCensus};
+use crate::terminal::graceful_exit::PaneLook;
 use crate::terminal::types::TerminalInfo;
 
 /// One runner pane's process roots, as [`attribute_holders`] walks them.
@@ -121,8 +122,8 @@ impl ReuseGuard<'_> {
 /// root's creation time and it predates `reference_unix_millis` beyond
 /// [`PID_REUSE_SKEW_MS`] — i.e. the pid now names a process that cannot be
 /// the one the runner tracked. An unknown (absent or `<= 0`) creation time is
-/// never "recycled". Identical to the guard
-/// `process_tree::claude_present_in_inclusive_subtree` applies.
+/// never "recycled". Identical to the guard [`PaneLook::claude_present`]
+/// applies.
 pub fn root_is_recycled(
     root_pid: u32,
     snapshot: &ProcessSnapshot,
@@ -136,20 +137,26 @@ pub fn root_is_recycled(
     }
 }
 
-/// Every `claude` pid in the inclusive subtrees of `roots`, deduplicated, in
-/// first-seen order. A root of `0`, `1` or `runner_pid` itself is never walked:
-/// it would claim the whole box, or the runner's own tree.
+/// Every live `claude` pid in the inclusive subtrees of `roots` as `look`
+/// reads them, deduplicated, in first-seen order. A root of `0`, `1` or
+/// `runner_pid` itself is never walked: it would claim the whole box, or the
+/// runner's own tree. A root `look` did not read the registry for, and a pid
+/// it could not settle, attribute nothing — "pane unknown", never a wrong pane.
 pub fn pane_claude_pids(
     roots: impl IntoIterator<Item = u32>,
     runner_pid: u32,
-    snapshot: &ProcessSnapshot,
+    look: &PaneLook,
 ) -> Vec<u32> {
     let mut pids: Vec<u32> = Vec::new();
     for root in roots {
         if root <= 1 || root == runner_pid {
             continue;
         }
-        for pid in claude_pids_in_inclusive_subtree(root, snapshot) {
+        for pid in look
+            .claude_reading(root)
+            .map(|r| r.live)
+            .unwrap_or_default()
+        {
             if !pids.contains(&pid) {
                 pids.push(pid);
             }
@@ -187,15 +194,15 @@ fn admitted_roots(pane: &PaneRoots, snapshot: &ProcessSnapshot, guard: &ReuseGua
 pub fn attribute_holders(
     row_pids: &[u32],
     panes: &[PaneRoots],
-    snapshot: &ProcessSnapshot,
+    look: &PaneLook,
     runner_pid: u32,
     guard: &ReuseGuard,
 ) -> Vec<(usize, Option<HoldingPane>)> {
     // pid -> the indices of every pane whose tree contains it.
     let mut owners: HashMap<u32, Vec<usize>> = HashMap::new();
     for (pane_idx, pane) in panes.iter().enumerate() {
-        let roots = admitted_roots(pane, snapshot, guard);
-        for pid in pane_claude_pids(roots, runner_pid, snapshot) {
+        let roots = admitted_roots(pane, look.snapshot(), guard);
+        for pid in pane_claude_pids(roots, runner_pid, look) {
             let list = owners.entry(pid).or_default();
             if !list.contains(&pane_idx) {
                 list.push(pane_idx);
@@ -268,6 +275,25 @@ pub fn pane_roots(panes: &[TerminalInfo], census: &HolderCensus) -> Vec<PaneRoot
         .collect()
 }
 
+/// Every pid a [`PaneLook`] must read the registry for so that
+/// [`attribute_holders`] can walk `panes`: each pane's holder and child pids,
+/// before the reuse guard (a root the guard later refuses is simply not
+/// walked).
+pub fn look_roots(panes: &[PaneRoots]) -> Vec<u32> {
+    let mut roots: Vec<u32> = Vec::new();
+    for pane in panes {
+        for pid in [pane.holder_pid, pane.census_child_pid, pane.child_pid]
+            .into_iter()
+            .flatten()
+        {
+            if pid > 1 && !roots.contains(&pid) {
+                roots.push(pid);
+            }
+        }
+    }
+    roots
+}
+
 /// One `terminal_claude_session_list_live` row: the registry row verbatim,
 /// plus the pane that holds it. `terminalId` / `pageId` are OMITTED when the
 /// pane is unknown — absence means "held outside a runner pane, or pane
@@ -287,12 +313,12 @@ pub struct LiveSessionRow {
 pub fn with_holding_panes(
     sessions: Vec<LiveClaudeSession>,
     panes: &[PaneRoots],
-    snapshot: &ProcessSnapshot,
+    look: &PaneLook,
     runner_pid: u32,
     guard: &ReuseGuard,
 ) -> Vec<LiveSessionRow> {
     let pids: Vec<u32> = sessions.iter().map(|s| s.pid).collect();
-    let attributed = attribute_holders(&pids, panes, snapshot, runner_pid, guard);
+    let attributed = attribute_holders(&pids, panes, look, runner_pid, guard);
     sessions
         .into_iter()
         .zip(attributed)
@@ -400,7 +426,13 @@ mod tests {
     #[test]
     fn zero_rows_attribute_nothing() {
         let verified = HashSet::new();
-        let out = attribute_holders(&[], &two_panes(), &runner_box(), RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[],
+            &two_panes(),
+            &PaneLook::image_only(&runner_box()),
+            RUNNER,
+            &guard(&verified),
+        );
         assert!(out.is_empty());
     }
 
@@ -410,7 +442,7 @@ mod tests {
         let out = attribute_holders(
             &[11],
             &two_panes(),
-            &runner_box(),
+            &PaneLook::image_only(&runner_box()),
             RUNNER,
             &guard(&verified),
         );
@@ -423,7 +455,7 @@ mod tests {
         let out = attribute_holders(
             &[22, 30, 11, 21],
             &two_panes(),
-            &runner_box(),
+            &PaneLook::image_only(&runner_box()),
             RUNNER,
             &guard(&verified),
         );
@@ -444,13 +476,19 @@ mod tests {
         let out = attribute_holders(
             &[30],
             &two_panes(),
-            &runner_box(),
+            &PaneLook::image_only(&runner_box()),
             RUNNER,
             &guard(&verified),
         );
         assert_eq!(out, vec![(0, None)]);
         // No panes at all: every row is unattributed, none dropped.
-        let out = attribute_holders(&[11, 30], &[], &runner_box(), RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[11, 30],
+            &[],
+            &PaneLook::image_only(&runner_box()),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, None), (1, None)]);
     }
 
@@ -461,7 +499,13 @@ mod tests {
         let mut panes = two_panes();
         panes.push(pane("t-c", "page-3", Some(21), None));
         let verified = HashSet::new();
-        let out = attribute_holders(&[22, 11], &panes, &runner_box(), RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[22, 11],
+            &panes,
+            &PaneLook::image_only(&runner_box()),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, None), (1, held("t-a", "page-1"))]);
     }
 
@@ -479,7 +523,13 @@ mod tests {
         );
         let verified: HashSet<u32> = [41].into_iter().collect();
         let panes = vec![pane("t-h", "page-h", Some(41), Some(40))];
-        let out = attribute_holders(&[42], &panes, &s, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[42],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, held("t-h", "page-h"))]);
     }
 
@@ -499,18 +549,36 @@ mod tests {
         );
         let verified = HashSet::new();
         let panes = vec![pane("t-held", "page-h", None, Some(50))];
-        let out = attribute_holders(&[52], &panes, &s, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[52],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, held("t-held", "page-h"))]);
 
         // Without the holder root, the same pane cannot reach it: the boot
         // guard refuses the unverified pre-boot child.
         let child_only = vec![pane("t-held", "page-h", Some(51), None)];
-        let out = attribute_holders(&[52], &child_only, &s, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[52],
+            &child_only,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, None)]);
 
         // ...and a child PROVEN to be the holder's recorded child is walked.
         let proven: HashSet<u32> = [51].into_iter().collect();
-        let out = attribute_holders(&[52], &child_only, &s, RUNNER, &guard(&proven));
+        let out = attribute_holders(
+            &[52],
+            &child_only,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&proven),
+        );
         assert_eq!(out, vec![(0, held("t-held", "page-h"))]);
     }
 
@@ -525,7 +593,13 @@ mod tests {
         );
         let verified = HashSet::new();
         let panes = vec![pane("t-old", "page-1", Some(60), None)];
-        let out = attribute_holders(&[61], &panes, &s, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[61],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, None)], "a recycled pid names no pane");
 
         // Boot unknown: no unverified child can be told from a recycled one.
@@ -538,10 +612,22 @@ mod tests {
             boot_unix_millis: None,
         };
         let panes = vec![pane("t-new", "page-1", Some(70), None)];
-        let out = attribute_holders(&[71], &panes, &fresh, RUNNER, &unknown_boot);
+        let out = attribute_holders(
+            &[71],
+            &panes,
+            &PaneLook::image_only(&fresh),
+            RUNNER,
+            &unknown_boot,
+        );
         assert_eq!(out, vec![(0, None)]);
         // With the boot known, the same fresh pane is attributed.
-        let out = attribute_holders(&[71], &panes, &fresh, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[71],
+            &panes,
+            &PaneLook::image_only(&fresh),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, held("t-new", "page-1"))]);
     }
 
@@ -554,7 +640,13 @@ mod tests {
             pane("t-runner", "page-1", Some(RUNNER), None),
             pane("t-init", "page-1", Some(1), Some(0)),
         ];
-        let out = attribute_holders(&[11, 21], &panes, &runner_box(), RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[11, 21],
+            &panes,
+            &PaneLook::image_only(&runner_box()),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, None), (1, None)]);
     }
 
@@ -576,9 +668,7 @@ mod tests {
         ] {
             assert_eq!(
                 !root_is_recycled(pid, &s, reference),
-                crate::process_capture::process_tree::claude_present_in_inclusive_subtree(
-                    pid, &s, reference
-                ),
+                PaneLook::image_only(&s).claude_present(pid, reference) == Some(true),
             );
         }
     }
@@ -586,8 +676,11 @@ mod tests {
     #[test]
     fn pane_claude_pids_dedups_in_first_seen_order() {
         let s = runner_box();
-        assert_eq!(pane_claude_pids([20, 21, 10], RUNNER, &s), vec![21, 22, 11]);
-        assert!(pane_claude_pids([RUNNER, 1, 0], RUNNER, &s).is_empty());
+        assert_eq!(
+            pane_claude_pids([20, 21, 10], RUNNER, &PaneLook::image_only(&s)),
+            vec![21, 22, 11]
+        );
+        assert!(pane_claude_pids([RUNNER, 1, 0], RUNNER, &PaneLook::image_only(&s)).is_empty());
     }
 
     fn holder_pane(id: &str, holder: Option<u32>, child: Option<u32>) -> HolderPane {
@@ -703,14 +796,26 @@ mod tests {
         let exited = vec![info("t-dead", Some(60), "page-1", false)];
         let panes = pane_roots(&exited, &census);
         assert!(panes.is_empty(), "an exited pane is no root: {panes:?}");
-        let out = attribute_holders(&[61], &panes, &s, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[61],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, None)], "the outside claude names no pane");
 
         // The same pane reported ALIVE is walked — the skip is the dead
         // pane's, not the pid's.
         let running = vec![alive("t-dead", Some(60), "page-1")];
         let panes = pane_roots(&running, &census);
-        let out = attribute_holders(&[61], &panes, &s, RUNNER, &guard(&verified));
+        let out = attribute_holders(
+            &[61],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&verified),
+        );
         assert_eq!(out, vec![(0, held("t-dead", "page-1"))]);
     }
 
@@ -738,7 +843,13 @@ mod tests {
         assert_eq!(panes[0].census_child_pid, Some(71));
 
         let unverified = HashSet::new();
-        let out = attribute_holders(&[72], &panes, &s, RUNNER, &guard(&unverified));
+        let out = attribute_holders(
+            &[72],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&unverified),
+        );
         assert_eq!(
             out,
             vec![(0, None)],
@@ -750,12 +861,24 @@ mod tests {
             verified: &unverified,
             boot_unix_millis: None,
         };
-        let out = attribute_holders(&[72], &panes, &s, RUNNER, &unknown_boot);
+        let out = attribute_holders(
+            &[72],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &unknown_boot,
+        );
         assert_eq!(out, vec![(0, None)]);
 
         // A census child PROVEN to be the holder's recorded child is walked.
         let proven: HashSet<u32> = [71].into_iter().collect();
-        let out = attribute_holders(&[72], &panes, &s, RUNNER, &guard(&proven));
+        let out = attribute_holders(
+            &[72],
+            &panes,
+            &PaneLook::image_only(&s),
+            RUNNER,
+            &guard(&proven),
+        );
         assert_eq!(out, vec![(0, held("t-h", "page-h"))]);
     }
 
@@ -774,6 +897,10 @@ mod tests {
             kind: "interactive".into(),
             started_at: 1,
             updated_at: 2,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
             resume_command: Some(format!("cd 'D:/work' && cla --resume {id}")),
         }
     }
@@ -784,7 +911,7 @@ mod tests {
         let rows = with_holding_panes(
             vec![session("in-pane", 11), session("outside", 30)],
             &two_panes(),
-            &runner_box(),
+            &PaneLook::image_only(&runner_box()),
             RUNNER,
             &guard(&verified),
         );
@@ -826,7 +953,7 @@ mod tests {
         let rows = with_holding_panes(
             vec![],
             &two_panes(),
-            &runner_box(),
+            &PaneLook::image_only(&runner_box()),
             RUNNER,
             &guard(&verified),
         );
