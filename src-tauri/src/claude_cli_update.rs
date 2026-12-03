@@ -2981,6 +2981,10 @@ mod tests {
     #[tokio::test]
     async fn cli_update_config_opt_out_ignores_the_resolved_account() {
         let (_pin, amb) = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
+        // Nested under the fixture's own lock (`env_lock` is reentrant), and
+        // the name `env_write_lock_guard` credits for the `CLAUDE_CONFIG_DIR`
+        // write below.
+        let _env = crate::test_env::env_lock();
         let home_default = dirs_home_default().expect("the fixture sets HOME");
         assert!(
             home_default.starts_with(amb.dir()),
