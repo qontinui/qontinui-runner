@@ -104,6 +104,7 @@ rem ---- did the user already choose a session? then don't double-pin --------
 set "USER_CHOSE=0"
 set "KEEP_POLICY_SHA=0"
 set "REPLACEMENT_PROMPT=0"
+set "CAPTURE_FAILED=0"
 rem The scan reads the RAW command line, not the numbered arguments: cmd splits
 rem those on = , ; as well as spaces, so an unquoted `--name a=-c` used to
 rem leave a session-looking `-c` behind. The line is captured WITHOUT parsing
@@ -114,14 +115,16 @@ rem survives) and walked in a NESTED setlocal that only hands the 0/1 flags
 rem back. A plain `set RAW=...` of the arguments would RUN an unquoted & | < >
 rem that reaches them (`claude --name a^&calc` typed in cmd), and the exec
 rem lines below (`call ... REAL ...`) still carry that same exposure, which
-rem predates this scan. If the capture fails (no temp dir, or an output the
-rem shape check refuses) the shim fails open: it treats the session as chosen
-rem and adds no pin. The walk splits on space and tab outside double quotes
+rem predates this scan. If the capture fails (no usable temp dir, or an output
+rem the shape check refuses) the shim fails open: it treats the session as
+rem chosen, adds no pin, and reports capture_failed=true in its beacon. The walk splits on space and tab outside double quotes
 rem and drops the quotes, the subset of the CommandLineToArgvW rule claude's
 rem runtime applies to the same string. Residual: backslash-quote escapes are
 rem not modelled, so a value holding a literal quote can split differently
 rem here than in claude; CMD_SPLIT_RESIDUAL_CASES in src/claude_env.rs pins
-rem the known rows.
+rem the known rows. The harmful direction is a quoted value hiding a real
+rem choice (`--name "q\"x y" -c` reads no -c here): the pin then lands
+rem beside -c and claude refuses to start.
 rem The VALUE of a single-value Claude Code option is not a session choice
 rem (--name --resume, --model -c), so it is skipped, even when it is --.
 rem Optional-value and variadic options are not modelled: commander gives
@@ -134,14 +137,27 @@ rem space after = and before the quote. The inline --flag=value choices are
 rem one `!TOK:~0,N!` line each (CLAUDE_SESSION_CHOICE_INLINE_PREFIXES); the
 rem same test checks that N is the prefix's length.
 setlocal DisableDelayedExpansion
-rem A fresh dir per run: md is atomic, so two shims never share a file.
+rem The capture dir lives in an EXISTING TEMP (else TMP) dir, never at a drive
+rem root and never by md creating a parent chain. Its name mixes the time to
+rem the centisecond with two RANDOM values (seeded per second, so concurrent shims
+rem share that sequence), and md is atomic: only a dir THIS run created is
+rem written to and removed. 20 failed md's leave ARGV_DIR unset: fail open.
+set "ARGV_DIR="
+set "ARGV_BASE="
+if defined TEMP if exist "%TEMP%\" set "ARGV_BASE=%TEMP%"
+if not defined ARGV_BASE if defined TMP if exist "%TMP%\" set "ARGV_BASE=%TMP%"
+if not defined ARGV_BASE goto :scan_argv_read
+set "ARGV_STAMP=%TIME: =0%"
+set "ARGV_STAMP=%ARGV_STAMP::=%"
+set "ARGV_STAMP=%ARGV_STAMP:,=%"
+set "ARGV_STAMP=%ARGV_STAMP:.=%"
 set "ARGV_TRIES=0"
 :scan_argv_dir
 set /a ARGV_TRIES+=1
-set "ARGV_DIR=%TEMP%\qontinui-shim-argv-%RANDOM%-%RANDOM%"
-md "%ARGV_DIR%" 2>nul || if %ARGV_TRIES% LSS 20 goto :scan_argv_dir
-set "RAWLINE="
-if not exist "%ARGV_DIR%\" goto :scan_argv_read
+if %ARGV_TRIES% GTR 20 goto :scan_argv_read
+set "ARGV_TRY=%ARGV_BASE%\qontinui-shim-argv-%ARGV_STAMP%-%RANDOM%-%RANDOM%"
+md "%ARGV_TRY%" 2>nul || goto :scan_argv_dir
+set "ARGV_DIR=%ARGV_TRY%"
 rem The leading `# ` keeps a first argument of /? from being REM's own /?.
 set "prompt=#"
 (
@@ -152,8 +168,9 @@ set "prompt=#"
 ) >"%ARGV_DIR%\argv.txt"
 @echo off
 :scan_argv_read
-if exist "%ARGV_DIR%\argv.txt" for /f "usebackq delims=" %%L in ("%ARGV_DIR%\argv.txt") do set "RAWLINE=%%L"
-if exist "%ARGV_DIR%\" rd /s /q "%ARGV_DIR%" 2>nul
+set "RAWLINE="
+if defined ARGV_DIR for /f "usebackq delims=" %%L in ("%ARGV_DIR%\argv.txt") do set "RAWLINE=%%L"
+if defined ARGV_DIR rd /s /q "%ARGV_DIR%" 2>nul
 setlocal EnableDelayedExpansion
 rem The echoed line is `#(rem # <arguments># ) `; anything else is a failure.
 set "CAPTURED=0"
@@ -230,10 +247,11 @@ for /L %%I in (0,1,!RAW_LEN!) do (
 if "!CAPTURED!"=="0" (
   set "USER_CHOSE=1"
   set "KEEP_POLICY_SHA=0"
+  set "CAPTURE_FAILED=1"
 )
 rem :scan_args_done below is the slice anchor of the scan tests in
 rem src/claude_env.rs (they extract from set "USER_CHOSE=0" to it): keep it.
-endlocal & endlocal & set "USER_CHOSE=%USER_CHOSE%" & set "KEEP_POLICY_SHA=%KEEP_POLICY_SHA%" & set "REPLACEMENT_PROMPT=%REPLACEMENT_PROMPT%"
+endlocal & endlocal & set "USER_CHOSE=%USER_CHOSE%" & set "KEEP_POLICY_SHA=%KEEP_POLICY_SHA%" & set "REPLACEMENT_PROMPT=%REPLACEMENT_PROMPT%" & set "CAPTURE_FAILED=%CAPTURE_FAILED%"
 :scan_args_done
 
 rem ---- spawn-time policy delivery marker -------------------------------------
@@ -279,7 +297,9 @@ if defined QONTINUI_INSTALL_INTERCEPT_PORT (
     if defined PINNED set "BPIN=true"
     set "BUSR=false"
     if "%USER_CHOSE%"=="1" set "BUSR=true"
-    curl -fsS --connect-timeout 3 --max-time 10 -X POST "http://127.0.0.1:%QONTINUI_INSTALL_INTERCEPT_PORT%/control/shim-beacon" -H "Content-Type: application/json" -d "{\"terminal_id\":\"%QONTINUI_TERMINAL_ID%\",\"tool\":\"%TOOL%\",\"event\":\"invoked\",\"detail\":\"user_session_id=!BUSR! settings=!BSET! mcp_config=!BMCP! pinned=!BPIN!\"}" >nul 2>nul
+    set "BCAP=false"
+    if "%CAPTURE_FAILED%"=="1" set "BCAP=true"
+    curl -fsS --connect-timeout 3 --max-time 10 -X POST "http://127.0.0.1:%QONTINUI_INSTALL_INTERCEPT_PORT%/control/shim-beacon" -H "Content-Type: application/json" -d "{\"terminal_id\":\"%QONTINUI_TERMINAL_ID%\",\"tool\":\"%TOOL%\",\"event\":\"invoked\",\"detail\":\"user_session_id=!BUSR! settings=!BSET! mcp_config=!BMCP! pinned=!BPIN! capture_failed=!BCAP!\"}" >nul 2>nul
   )
 )
 

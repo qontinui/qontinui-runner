@@ -3067,7 +3067,9 @@ mod cli_session_pin_tests {
                 .find(start)
                 .unwrap_or_else(|| panic!("seam {start:?} not found"));
             let body = src.get(from..).expect("`find` returns a char boundary");
-            let rest = body.get(1..).expect("each seam starts with a one-byte ASCII char");
+            let rest = body
+                .get(1..)
+                .expect("each seam starts with a one-byte ASCII char");
             let end = ["pub fn ", "pub(crate) fn ", "fn "]
                 .iter()
                 .filter_map(|kind| rest.find(&format!("\n{indent}{kind}")))
