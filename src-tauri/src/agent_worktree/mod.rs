@@ -2438,10 +2438,10 @@ async fn post_allocate(
                 let b = if sending_id { with_id } else { body };
                 match post_allocate_once(url, b, scope, timeout).await {
                     AllocateAttempt::Answer(a) => {
-                        if sending_id && matches!(a, acquire_retry::Attempt::Transient(_)) {
+                        if sending_id && matches!(*a, acquire_retry::Attempt::Transient(_)) {
                             unanswered.store(true, Ordering::Relaxed);
                         }
-                        a
+                        *a
                     }
                     AllocateAttempt::IdRefused(msg) => {
                         // Nothing was allocated. Re-send at once without the
@@ -2460,7 +2460,7 @@ async fn post_allocate(
                             tokio::time::Instant::now(),
                         );
                         match post_allocate_once(url, body, scope, resend).await {
-                            AllocateAttempt::Answer(a) => a,
+                            AllocateAttempt::Answer(a) => *a,
                             AllocateAttempt::IdRefused(m) | AllocateAttempt::IdDuplicate(m) => {
                                 acquire_retry::Attempt::Done(Err(AllocateError::Other(m)))
                             }
@@ -2493,7 +2493,9 @@ async fn post_allocate(
 /// One allocate attempt's result, with the two `client_allocation_id`
 /// refusals [`post_allocate`] handles itself split out.
 enum AllocateAttempt {
-    Answer(acquire_retry::Attempt<CoordAllocateResponse, AllocateError>),
+    /// Boxed: the coord response is large, and the two refusal arms carry only
+    /// a message (clippy `large_enum_variant`).
+    Answer(Box<acquire_retry::Attempt<CoordAllocateResponse, AllocateError>>),
     /// Coord cannot store the id (503 `schema_migration_pending`) or refused it
     /// (400 `client_allocation_id_invalid`); nothing was allocated.
     IdRefused(String),
@@ -2557,7 +2559,9 @@ async fn post_allocate_once(
     timeout: Option<Duration>,
 ) -> AllocateAttempt {
     use acquire_retry::Attempt;
-    use AllocateAttempt::Answer;
+    fn answer(a: Attempt<CoordAllocateResponse, AllocateError>) -> AllocateAttempt {
+        AllocateAttempt::Answer(Box::new(a))
+    }
     // The client is chosen first so the `.post(` stays inside the
     // `attach_device_auth_for(` statement (the coord-auth pin test reads it
     // there).
@@ -2579,7 +2583,7 @@ async fn post_allocate_once(
             } else {
                 String::new()
             };
-            return Answer(Attempt::Transient(format!(
+            return answer(Attempt::Transient(format!(
                 "POST {url}: {timed_out}{}",
                 acquire_retry::describe_reqwest_error(&e)
             )));
@@ -2592,7 +2596,7 @@ async fn post_allocate_once(
         // failure. Any other status is already a final answer; its body is
         // only detail, as before.
         Err(e) if status.is_success() || acquire_retry::status_is_transient(status) => {
-            return Answer(Attempt::Transient(format!(
+            return answer(Attempt::Transient(format!(
                 "read /agents/allocate body ({}): {}",
                 status.as_u16(),
                 acquire_retry::describe_reqwest_error(&e)
@@ -2614,7 +2618,7 @@ async fn post_allocate_once(
             return refusal(msg);
         }
         if acquire_retry::status_is_transient(status) {
-            return Answer(Attempt::Transient(msg));
+            return answer(Attempt::Transient(msg));
         }
         // Coord's `decide_parent_sha` → RepoNotRegistered surfaces as a
         // 409 with body `{"error":"repo_not_registered","repo":<repo>}`.
@@ -2630,12 +2634,12 @@ async fn post_allocate_once(
                         .map(|s| s.to_string())
                 })
             {
-                return Answer(Attempt::Done(Err(AllocateError::RepoNotRegistered(repo))));
+                return answer(Attempt::Done(Err(AllocateError::RepoNotRegistered(repo))));
             }
         }
-        return Answer(Attempt::Done(Err(AllocateError::Other(msg))));
+        return answer(Attempt::Done(Err(AllocateError::Other(msg))));
     }
-    Answer(
+    answer(
         match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
             Ok(r) => Attempt::Done(Ok(r)),
             Err(e) => Attempt::Done(Err(AllocateError::Other(format!(
