@@ -937,7 +937,10 @@ mod tests {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let script = manifest_dir.join(node_bridge::helper_script_relpath());
         if !script.exists() {
-            eprintln!("skipping live test: no helper script at {}", script.display());
+            eprintln!(
+                "skipping live test: no helper script at {}",
+                script.display()
+            );
             return;
         }
         let tsconfig = manifest_dir

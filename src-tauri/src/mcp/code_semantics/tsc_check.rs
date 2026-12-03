@@ -734,7 +734,11 @@ Found 2 errors.";
         };
         // SAFETY: OpenProcess has no preconditions; a null return is handled.
         let h = unsafe {
-            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
         };
         if h.is_null() {
             return;
@@ -742,9 +746,16 @@ Found 2 errors.";
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         // SAFETY: `h` is valid; `buf` holds `len` u16s and `len` is updated in place.
-        let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
-        let image = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-        if ok != 0 && image.ends_with("\\powershell.exe") {
+        let ok = unsafe {
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        };
+        let is_powershell = ok != 0
+            && buf.get(..len as usize).is_some_and(|name| {
+                String::from_utf16_lossy(name)
+                    .to_ascii_lowercase()
+                    .ends_with("\\powershell.exe")
+            });
+        if is_powershell {
             // SAFETY: `h` is a valid handle opened with PROCESS_TERMINATE above.
             unsafe { TerminateProcess(h, 1) };
         }
