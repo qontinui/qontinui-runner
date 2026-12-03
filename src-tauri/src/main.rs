@@ -784,7 +784,7 @@ pub(crate) mod test_env {
     }
 }
 
-/// Marks this test binary as a test process at load time, before any test
+/// Marks this bin test binary as a test process at load time, before any test
 /// runs, so `auth::AuthManager` never reaches the developer's real OS keychain
 /// (Windows Credential Manager, macOS Keychain, Secret Service) from a unit
 /// test — whether or not the run set `QONTINUI_DISABLE_KEYCHAIN`. The test
@@ -792,7 +792,7 @@ pub(crate) mod test_env {
 /// silently re-open the keychain. Plan
 /// `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
 #[cfg(test)]
-mod keychain_test_guard {
+mod bin_keychain_test_guard {
     // While this bin compiles its own `mod auth;`, the test binary holds TWO
     // copies of the marker: this crate's and the linked lib's, which bin code
     // reaches through `qontinui_runner_lib::auth` (e.g. `credential_helper`,
