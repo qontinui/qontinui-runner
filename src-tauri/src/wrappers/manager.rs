@@ -1148,19 +1148,6 @@ fn instant_to_epoch_ms(then: Instant) -> i64 {
     now_ms - elapsed_ms
 }
 
-/// Convenience: confirm `node` is on the PATH. Used by the install
-/// pipeline at startup so we can fail fast with a useful error rather
-/// than letting every spawn explode mysteriously.
-pub fn node_available() -> bool {
-    crate::process_helpers::no_window("node")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 /// What `claim_or_retire` found for a wrapper about to be (re)spawned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExistingRecord {
