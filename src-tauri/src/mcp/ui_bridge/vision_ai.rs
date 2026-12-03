@@ -556,10 +556,16 @@ fn parse_vlm_structured(content: &str) -> Result<(String, VlmStructuredSummary),
 /// rules on the reply's shape:
 ///
 /// 1. The strict envelope parses → `Parsed`, caption from `description`.
-/// 2. The reply is not a JSON object (not JSON at all, or a bare JSON
-///    string / number / array) → `ProseOnly`, caption = the JSON string's
-///    text for a bare string, else the reply. No object, so no twin was
-///    offered.
+/// 2. The reply is not a JSON object. No object, so no twin was offered;
+///    the twin is `ProseOnly` in every arm, and the caption depends on the
+///    shape:
+///    - not JSON at all (genuine prose) → caption = the reply;
+///    - a bare JSON string → caption = that string's text;
+///    - a bare JSON `null`, boolean, number or array → caption = EMPTY. Such
+///      a reply is no caption at all, and an empty caption is what the
+///      describe handler answers as `unknown{model_reply_unparseable}` —
+///      never a measured caption reading `null` / `true` / `42`, and so never
+///      cached.
 /// 3. A JSON object with a string `description` and NO usable `structured`
 ///    key (absent, or an explicit `null`) → `ProseOnly`, caption = that
 ///    string (the model captioned and offered no twin).
@@ -580,7 +586,13 @@ fn classify_vlm_reply(raw_content: &str) -> (String, StructuredTwin) {
         Ok(serde_json::Value::String(text)) => {
             return (text.trim().to_string(), StructuredTwin::ProseOnly);
         }
-        Ok(_) | Err(_) => return (raw_caption, StructuredTwin::ProseOnly),
+        Ok(
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::Array(_),
+        ) => return (String::new(), StructuredTwin::ProseOnly),
+        Err(_) => return (raw_caption, StructuredTwin::ProseOnly),
     };
     let description = value
         .get("description")
@@ -1093,11 +1105,18 @@ mod tests {
         assert_eq!(caption, "A settings page.");
         assert_eq!(twin, StructuredTwin::ProseOnly);
 
-        for reply in ["42", "[1, 2]", "true", "null"] {
+        // JSON that is neither an object nor a string is no caption: an EMPTY
+        // one, which the describe handler answers as unparseable.
+        for reply in ["42", "[1, 2]", "true", "false", "null"] {
             let (caption, twin) = classify_vlm_reply(reply);
-            assert_eq!(caption, reply);
+            assert_eq!(caption, "", "{reply}");
             assert_eq!(twin, StructuredTwin::ProseOnly, "{reply}");
         }
+
+        // Genuine prose (not JSON) keeps its text.
+        let (caption, twin) = classify_vlm_reply("Just a sentence.");
+        assert_eq!(caption, "Just a sentence.");
+        assert_eq!(twin, StructuredTwin::ProseOnly);
 
         // A non-null twin that fails validation is still Invalid.
         let (_, twin) = classify_vlm_reply(r#"{"description":"d","structured":{}}"#);

@@ -8076,4 +8076,35 @@ mod observation_tests {
             "an invalid twin's self-reported number is not stamped"
         );
     }
+    /// A VLM reply that is bare JSON `null` / boolean / number / array is no
+    /// caption: describe answers `unknown{model_reply_unparseable}` — never a
+    /// measured caption reading its literal text — and it is not cached.
+    #[tokio::test]
+    async fn a_non_object_non_string_json_reply_is_unparseable_and_not_cached() {
+        for reply in ["null", "true", "42", "[1, 2]"] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let endpoint = stub_model(reply, hits.clone()).await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cache =
+                qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+            let key = qontinui_vision_core::sha256_of(reply.as_bytes());
+            let client = VlmClient::new(endpoint, "vlm");
+
+            let first = describe_cached(&cache, &key, &client).await;
+            assert_eq!(first["status"], "unknown", "{reply}: {first}");
+            assert_eq!(
+                first["unknown"]["code"], "model_reply_unparseable",
+                "{reply}"
+            );
+            assert!(first.get("value").is_none(), "{reply}: {first}");
+            assert_eq!(cache.stats().entries, 0, "{reply}: nothing stored");
+            let second = describe_cached(&cache, &key, &client).await;
+            assert_eq!(second["provenance"]["cache"]["hit"], false, "{reply}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                2,
+                "{reply}: the model ran again"
+            );
+        }
+    }
 }
