@@ -1003,8 +1003,9 @@ mod cmd_shim_forwarding {
         if let Some(p) = pin {
             cmd.env("QONTINUI_PINNED_SESSION_ID", p);
         }
-        let out = crate::process_helpers::output_with_timeout(cmd, std::time::Duration::from_secs(60))
-            .expect("run cmd.exe");
+        let out =
+            crate::process_helpers::output_with_timeout(cmd, std::time::Duration::from_secs(60))
+                .expect("run cmd.exe");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         stdout
             .lines()
