@@ -159,6 +159,9 @@ jobs:
       # Phase 3.
       - name: Assert the venv matches poetry.lock
         working-directory: qontinui-runner/python-bridge
+        # bash, not the windows leg's pwsh default: pwsh does not stop on a
+        # failing native command, so a failed `poetry check --lock` would hide.
+        shell: bash
         run: |
           poetry check --lock
           poetry run python ../scripts/ci/assert-venv-matches-lock.py poetry.lock
