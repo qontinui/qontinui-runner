@@ -911,6 +911,17 @@ mod tests {
     /// Availability-gated integration test: spawn the REAL Node helper and
     /// assert a resolved symbol lookup against the runner frontend project.
     /// Skips (passes) if `node` or the helper script is unavailable.
+    ///
+    /// Every `node` it runs does so inside an
+    /// [`crate::test_env::IsolatedAmbient`], held from before the first spawn
+    /// until after `shutdown`: a `node` under the test process is a JS-runtime
+    /// candidate to the registry read behind `PaneLook::take_fresh`, which
+    /// sweeps that pid's own inherited `CLAUDE_CONFIG_DIR`
+    /// (`session::npm_claude_fixture` says why that matters). The helper
+    /// script, the TS scope and `node`'s absolute path are resolved BEFORE the
+    /// sandbox: inside it `QONTINUI_ROOT` names an empty root (so neither the
+    /// script nor the scope would resolve) and `HOME` is empty (so a version
+    /// manager's `node` shim could not resolve its target).
     #[tokio::test]
     async fn live_symbol_lookup_when_node_present() {
         let avail = check_availability();
@@ -921,16 +932,17 @@ mod tests {
                 return;
             }
         };
-        // Confirm `node` actually runs; otherwise skip.
-        let probe = tokio::process::Command::new(&node)
-            .arg("--version")
-            .output()
-            .await;
-        if probe.is_err() {
-            eprintln!("skipping live test: node not runnable");
-            return;
-        }
-
+        let node = if Path::new(&node).is_absolute() {
+            node
+        } else {
+            match crate::automation_stack::which(&node) {
+                Some(p) => p.to_string_lossy().into_owned(),
+                None => {
+                    eprintln!("skipping live test: `{node}` is not on PATH");
+                    return;
+                }
+            }
+        };
         let scope = match scope::default_ts_scope() {
             Some(s) => s,
             None => {
@@ -938,6 +950,18 @@ mod tests {
                 return;
             }
         };
+
+        let _ambient = crate::test_env::isolated_ambient();
+        // Confirm `node` actually runs; otherwise skip.
+        let probe = tokio::process::Command::new(&node)
+            .arg("--version")
+            .output()
+            .await;
+        if !probe.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipping live test: {node} --version did not run successfully");
+            return;
+        }
+
         let bridge = Arc::new(NodeBridge::new(node, script, scope.project.clone()));
         if let Err(e) = bridge.ensure_init().await {
             eprintln!("skipping live test: init failed: {e}");
@@ -953,5 +977,6 @@ mod tests {
         // the response is well-formed with an `exists` boolean.
         assert!(resp.get("exists").and_then(|v| v.as_bool()).is_some());
         bridge.shutdown().await;
+        eprintln!("live test ran: symbol_lookup answered {resp}");
     }
 }

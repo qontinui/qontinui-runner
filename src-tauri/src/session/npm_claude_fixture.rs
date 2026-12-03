@@ -258,12 +258,17 @@ impl NpmClaudeFixture {
     /// in the looked-at subtree's own `CLAUDE_CONFIG_DIR`, read from
     /// `/proc/<pid>/environ`. For the fixture's own `node` that is its `cfg/`
     /// dir, by design. For any other `node` a bin test spawns under the test
-    /// process, it is whatever that child inherited — so every such test
-    /// holds an `IsolatedAmbient` for its child's whole life (today the
-    /// wrapper tests, `wrappers::manager` `node_sandbox`): the child then
-    /// inherits no `CLAUDE_CONFIG_DIR`, and the shared env lock keeps it from
-    /// running while a fixture test is. A NEW bin test that runs a JS runtime
-    /// without that sandbox reopens this path, and nothing here can see it.
+    /// process, it is whatever that child inherited. The rule that covers it:
+    /// EVERY bin test that spawns a JS runtime (anything
+    /// `process_tree::may_be_js_runtime_claude` matches: `node`, `bun`, an
+    /// npm-installed `claude`, …) holds an `IsolatedAmbient` for its child's
+    /// whole life, so the child inherits no `CLAUDE_CONFIG_DIR` and the
+    /// shared env lock keeps it from running while a fixture test is. The
+    /// sites today: `wrappers::manager` tests (`node_sandbox`),
+    /// `mcp::code_semantics` `live_symbol_lookup_when_node_present`, and
+    /// `fleet` `claude_code_probe_smoke`. A NEW bin test that runs a JS
+    /// runtime without the sandbox reopens this path, and nothing here can
+    /// see it.
     fn assert_discovery_confined(&self) {
         let root = self._ambient.dir();
         for home in crate::terminal::transcript::find_claude_config_dirs() {
