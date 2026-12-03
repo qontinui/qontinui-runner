@@ -1550,8 +1550,10 @@ mod tests {
             format!("claude --resume {OTHER} --session-id {{sessionId}}"),
             format!("claude --session-id={{sessionId}} -r {OTHER}"),
             format!("claude --session-id {{sessionId}} --resume={OTHER}"),
-            // Two flags that BOTH carry the pin: one is kept, the one of the
-            // spec's kind (`--session-id` for the session_id spec here).
+            // Two flags that BOTH carry the pin: one is kept. Here the spec's
+            // kind and the first flag are both `--session-id`, so this row
+            // cannot tell keep-the-spec's-kind from keep-the-first;
+            // `of_two_pinned_session_flags_the_specs_kind_is_kept` does.
             "claude --session-id {sessionId} --resume {sessionId}".to_string(),
         ] {
             let mut s = spec();
