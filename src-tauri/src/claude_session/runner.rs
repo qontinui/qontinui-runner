@@ -97,10 +97,10 @@ pub struct CliSessionContext {
 /// session pinned with `--session-id <id>`, or an existing one resumed with
 /// `--resume <id>`. There is no third case — every stream-json spawn
 /// ([`crate::claude_session::ClaudeSession::spawn`] and the inline runner)
-/// carries an id in argv. Not every runner `claude` does yet: the one-shot
-/// `--print` launches in `ai_provider/claude_cli.rs` and
-/// `commands/command_interpreter.rs` still start with none (a recorded
-/// follow-up of the plan below).
+/// carries an id in argv, and so does every one-shot `--print` launch
+/// (`ai_provider/claude_cli.rs`, `commands/command_interpreter.rs`, which take
+/// theirs from [`cli_session_id_args`]). Every runner-spawned `claude` process
+/// carries an id.
 ///
 /// With a [`CliSessionContext`] the caller's id is used as given. Without one,
 /// [`cli_session_pin`] mints a fresh v4 uuid ([`mint_cli_session_id`]) rather
@@ -150,6 +150,19 @@ pub(crate) fn cli_session_pin(cli_session_ctx: Option<&CliSessionContext>) -> Cl
         Some(ctx) if ctx.is_resume => CliPin::Resume(ctx.cli_session_id.clone()),
         Some(ctx) => CliPin::New(ctx.cli_session_id.clone()),
         None => CliPin::New(mint_cli_session_id()),
+    }
+}
+
+/// The `["--session-id", <fresh v4 uuid>]` pair a one-shot `claude --print`
+/// spawn adds to its argv. Minted through [`cli_session_pin`]`(None)` and
+/// rendered from the pin, so there is one minting rule for every
+/// runner-spawned `claude`.
+pub(crate) fn cli_session_id_args() -> [String; 2] {
+    match cli_session_pin(None) {
+        CliPin::New(id) => ["--session-id".to_string(), id],
+        // `cli_session_pin(None)` only ever mints a new session; the arm keeps
+        // the rendering total for a pin of either kind.
+        CliPin::Resume(id) => ["--resume".to_string(), id],
     }
 }
 
