@@ -147,9 +147,11 @@ COORD_URL="${COORD_URL:-${COORD_HTTP_URL:-https://coord.qontinui.io}}"
 #
 # Last reconciled against coord `origin/main` @ 5980f086d (2026-11-02): every
 # arm matches, including the priority / clears-red / destructive-attested
-# provenance refusals and the blast-radius-override flag. The one deliberate
-# divergence is `blocked` / `experimental`, refused here and accepted as inert
-# by coord. Cite the REF, not a local checkout, when you re-sync: the arms
+# provenance refusals. Two deliberate divergences: `blocked` / `experimental`,
+# refused here and accepted as inert by coord; and the three gate-override
+# flags (credibility-override, blast-radius-override, migrate-repair), refused
+# here ahead of qontinui-coord#4002, which makes coord honour them only from
+# GitHub and refuse them at its door. Cite the REF, not a local checkout, when you re-sync: the arms
 # below are ordered as coord orders them, because order is load-bearing (a
 # bespoke arm must precede the generic `parameterised labels need "=value"`
 # fallthrough, or it never fires).
@@ -303,32 +305,32 @@ validate_label() {
       ;;
   esac
 
-  # Flag labels (no =). Accepted because live consumers read the rows
-  # (the Tier-7 credibility gate; the Tier-8b blast-radius gate; the migrate
-  # self-blocking check).
+  # The three GATE-OVERRIDE labels — the same provenance gate as
+  # `coord:priority`, ahead of coord's own refusal (qontinui-coord#4002, coord's
+  # `GATE_OVERRIDE_LABELS`; plan
+  # 2026-11-08-coord-builds-a-fork-prs-tree-with-repository-secrets Phase 2).
+  # Each RELEASES a block, so once #4002 lands coord honours each ONLY from a
+  # GitHub-applied label (source='github', set by a holder of repo write), and
+  # its label door refuses all three. Until then coord still accepts a
+  # skill-set row; a GitHub-applied label works before and after, so this
+  # mirror refuses now:
   #
-  # All three RELEASE a block — each can make a land happen that otherwise
-  # would not — and only one of them is bounded where it is consumed:
+  # - `credibility-override` releases the Tier-7 credibility gate;
+  # - `blast-radius-override` releases the Tier-8b blast-radius block;
+  # - `migrate-repair` releases the merge scheduler's migrate hold.
   #
-  # - `credibility-override` is NOT bounded: with it on the PR, coord's
-  #   Tier 7 (`pr_merge/predicate.rs`) skips the credibility gate outright.
-  # - `blast-radius-override`, its Tier-8b twin, is NOT bounded either: Tier 8b
-  #   skips its `removes-referenced-export` block whatever the removal. It is
-  #   the per-PR escape hatch for a blast-radius false positive.
-  # - `migrate-repair` IS bounded, at the CONSUMING end rather than here — the
-  #   validator only decides whether the label may be SET, and
-  #   `merge_scheduler::migrate_self_blocking` independently refuses to honour
-  #   it unless the land is genuinely self-blocking. Setting it is cheap and
-  #   auditable; acting on it is not, and coord keeps those two decisions
-  #   separate. (Value mirrored from `MIGRATE_REPAIR_LABEL_SUFFIX`.)
-  #
-  # Setting any of the three notifies the operator (coord's gate-override
-  # notice, `GATE_OVERRIDE_LABELS`), which is the only control on an unbounded
-  # override.
-  if [[ "$rest" == "credibility-override" || "$rest" == "blast-radius-override" \
-        || "$rest" == "migrate-repair" ]]; then
-    return 0
-  fi
+  # After #4002 a skill-set row is inert, so refuse here and name the route that
+  # works. (A skill-set row written before coord refuses these is promoted to
+  # source='github' when GitHub carries the label, so a GitHub application is
+  # never shadowed by one.) Every spelling, parameterised or not, gets the one
+  # error.
+  case "$rest" in
+    credibility-override|credibility-override=*|blast-radius-override|blast-radius-override=*|migrate-repair|migrate-repair=*)
+      local gl="coord:${rest%%=*}"
+      echo "error: ${gl} must be set on the PR itself by a holder of repo write: \`gh pr edit <n> --add-label ${gl}\`, or when that fails \`gh api -X POST repos/<owner>/<repo>/issues/<n>/labels -f 'labels[]=${gl}'\`, then read it back with \`gh api repos/<owner>/<repo>/issues/<n>/labels\`. A skill-set row is refused because coord honours this label only from source='github' rows once qontinui-coord#4002 lands; a GitHub-applied label works before and after." >&2
+      return 1
+      ;;
+  esac
 
   # Parameterised labels — must have key=value
   if [[ "$rest" != *=* ]]; then
@@ -511,7 +513,7 @@ fi
 #     number and are unique to the pair they wire; `requires-tag` carries a
 #     caller-chosen pattern. Nothing pre-creates those, so `not found` is the
 #     expected first answer for a new one and the create command is the fix.
-#   * CLOSED or valueless -- the flag labels, and `merge-strategy`, whose value
+#   * CLOSED -- `merge-strategy`, whose value
 #     is one of exactly three strings (`squash|rebase|merge`). Those are
 #     repo-wide labels somebody creates once, so pointing at a repo-wide mutation
 #     for one signposts work nobody needs -- the same over-broad-advice failure
