@@ -1947,7 +1947,7 @@ mod tests {
             result_schema_version: 1,
             snapshot_id: String::new(),
             snapshot_sha256: None,
-            spec_content_hash: String::new(),
+            spec_content_hash: None,
             spec_version: "1.0".into(),
             page_id: "p".into(),
             state_results: vec![],

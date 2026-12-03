@@ -481,11 +481,13 @@ fn build_internal_fingerprint(indexed: &IndexedSnapshot) -> BridgeFingerprint {
 /// fetch-module helper to keep the canonicalization rules in one place.
 /// On serialization failure (shouldn't happen for a well-typed IR), emits
 /// a fixed sentinel hash so callers can still observe the result.
-fn hash_spec(spec: &IrPageSpec) -> String {
-    match serde_json::to_value(spec) {
-        Ok(value) => compute_content_sha256(&value).unwrap_or_else(|_| "sha256-".to_string()),
-        Err(_) => "sha256-".to_string(),
-    }
+/// The spec's canonical content hash, or `None` when it cannot be computed
+/// (the document does not serialize, or the canonical hasher refuses a
+/// number RFC 8785 cannot carry exactly). Never a placeholder digest:
+/// `SpecCheckResult.spec_content_hash` treats absence as unknown.
+fn hash_spec(spec: &IrPageSpec) -> Option<String> {
+    let value = serde_json::to_value(spec).ok()?;
+    compute_content_sha256(&value).ok()
 }
 
 fn now_iso8601() -> String {
@@ -693,7 +695,10 @@ mod tests {
         assert_eq!(result.bridge_fingerprint.element_count, 1);
 
         // spec_content_hash format.
-        assert!(result.spec_content_hash.starts_with("sha256-"));
+        assert!(result
+            .spec_content_hash
+            .as_deref()
+            .is_some_and(|h| h.starts_with("sha256-") && h.len() > "sha256-".len()));
 
         // evaluated_at format (ISO-8601 with .sssZ suffix).
         assert!(result.evaluated_at.ends_with('Z'));
