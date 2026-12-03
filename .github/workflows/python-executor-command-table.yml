@@ -25,7 +25,17 @@ name: Python executor command table
 #
 # The TESTS are hermetic (no network, no credentials); setup fetches the pip
 # packages and the pinned qontinui-schemas sibling with the job's read-only
-# token. NOT a merge gate (absent from the repo
+# token.
+#
+# A second job, `bridge-suite`, runs the WHOLE python-bridge/tests suite (plus
+# the scripts/ci lock-conformance tests) from python-bridge/poetry.lock, with the
+# path-dependency siblings (qontinui, multistate, qontinui-schemas) beside the
+# checkout as build-python-executor.yml lays them out, so a lock that stops
+# resolving or a locked dependency that breaks the suite fails here rather than
+# at release. Plan 2026-11-05-dependency-advisory-followups-after-the-pillow-13-lift,
+# Phase 4.
+#
+# Neither job holds a credential beyond the read-only token. NOT a merge gate (absent from the repo
 # ruleset's required contexts). It is inside ci-integrity.yml's scope
 # (`.github/workflows/**`) on a main-based PR, so the PR that adds or edits this
 # file needs `ci:gate-change=declared`.
@@ -36,6 +46,8 @@ on:
     paths:
       - "python-bridge/**"
       - "src-tauri/src/**"
+      - "scripts/ci/assert-venv-matches-lock.py"
+      - "scripts/ci/test_assert_venv_matches_lock.py"
       - ".github/workflows/python-executor-command-table.yml"
       - ".github/actions/checkout-sibling/**"
       - ".github/sibling-pins.conf"
@@ -44,6 +56,8 @@ on:
     paths:
       - "python-bridge/**"
       - "src-tauri/src/**"
+      - "scripts/ci/assert-venv-matches-lock.py"
+      - "scripts/ci/test_assert_venv_matches_lock.py"
       - ".github/workflows/python-executor-command-table.yml"
       - ".github/actions/checkout-sibling/**"
       - ".github/sibling-pins.conf"
@@ -136,3 +150,100 @@ jobs:
           tests/test_unified_data_collector.py
           tests/test_unified_data_collector_paths.py
           tests/services/test_trajectory_logger_wsm.py
+
+  bridge-suite:
+    name: Bridge suite from the lock
+    # ram-16g: the lock install pulls torch and its CUDA wheels, and the suite
+    # imports them (plan 2026-10-28-heavy-ci-jobs-land-only-on-runners-sized-for-them);
+    # peak unmeasured, so the class is the 16 GiB hosted VM, the one known-good bound.
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-16g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_PYTHON_EXECUTOR_COMMAND_TABLE || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-16g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    steps:
+      # LAYOUT: the runner under `path:` with the siblings beside it, because
+      # python-bridge/poetry.lock resolves them as `../../<name>`.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: qontinui-runner
+
+      - name: Check out sibling qontinui
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          repository: qontinui/qontinui
+          path: qontinui
+
+      - name: Check out sibling multistate
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          repository: qontinui/multistate
+          path: multistate
+
+      - name: Check out sibling qontinui-schemas
+        uses: ./qontinui-runner/.github/actions/checkout-sibling
+        with:
+          path: ${{ github.workspace }}/qontinui-schemas
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # evdev (linux marker) ships only an sdist, so the sync compiles it. The
+      # setup-python interpreter was built with clang and names it as CC, which
+      # the self-hosted pool does not have (#3301's first run: `No such file or
+      # directory: 'clang'`). Build with gcc, installing build-essential and
+      # xvfb only when absent.
+      - name: Ensure a C compiler and xvfb
+        run: |
+          missing=()
+          command -v gcc >/dev/null 2>&1 || missing+=(build-essential)
+          command -v xvfb-run >/dev/null 2>&1 || missing+=(xvfb)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo -n apt-get update -qq && sudo -n apt-get install -y -qq "${missing[@]}" || {
+              echo "::error::missing ${missing[*]} and cannot install here (no passwordless sudo): provision them on this runner pool"
+              exit 1
+            }
+          fi
+          echo "CC=gcc" >> "$GITHUB_ENV"
+          echo "CXX=g++" >> "$GITHUB_ENV"
+
+      # Poetry 2.4.1 writes python-bridge/poetry.lock (lock-version 2.1).
+      # pip into a per-job venv under runner.temp, not the setup-python
+      # interpreter: on a persistent self-hosted runner that interpreter
+      # outlives the job.
+      - name: Install Poetry
+        run: |
+          python -m venv "$RUNNER_TEMP/poetry-venv"
+          "$RUNNER_TEMP/poetry-venv/bin/pip" install poetry==2.4.1
+          echo "$RUNNER_TEMP/poetry-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Cache the bridge venv
+        uses: actions/cache@v4
+        with:
+          path: qontinui-runner/python-bridge/.venv
+          key: bridge-test-venv-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-py312-${{ hashFiles('qontinui-runner/python-bridge/poetry.lock') }}
+
+      - name: Install from the lock
+        working-directory: qontinui-runner/python-bridge
+        env:
+          POETRY_VIRTUALENVS_IN_PROJECT: "true"
+        run: poetry sync --no-interaction
+
+      - name: Assert the venv matches poetry.lock
+        working-directory: qontinui-runner/python-bridge
+        run: |
+          poetry check --lock
+          poetry run python ../scripts/ci/assert-venv-matches-lock.py poetry.lock
+
+      - name: Run the lock-conformance script tests
+        working-directory: qontinui-runner
+        run: python-bridge/.venv/bin/python -m pytest scripts/ci/test_assert_venv_matches_lock.py -q
+
+      # The whole suite; conftest.py imports `models`, so run from python-bridge/.
+      # xvfb: some tests import display-bound libraries. --basetemp under
+      # runner.temp: a symlinked default temp dir produced setup errors on one box.
+      - name: Run the python-bridge suite
+        working-directory: qontinui-runner/python-bridge
+        run: xvfb-run -a .venv/bin/python -m pytest tests -q --basetemp "$RUNNER_TEMP/pytest-tmp"
