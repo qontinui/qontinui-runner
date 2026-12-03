@@ -80,3 +80,11 @@ def test_main_exits_1_on_drift_and_0_on_conformance(tmp_path, monkeypatch):
 
 def test_main_exits_2_on_unreadable_lock(tmp_path):
     assert avml.main([str(tmp_path / "missing.lock")]) == 2
+
+
+def test_group_missing_from_marker_table_applies_unconditionally():
+    lock = {"package": [{"name": "dual", "version": "1.0", "groups": ["main", "ml"],
+                         "markers": {"ml": 'sys_platform == "win32"'}}]}
+    assert avml.check(lock, {}, {"main"}, LINUX) == [
+        "dual: locked 1.0 but not installed"
+    ]
