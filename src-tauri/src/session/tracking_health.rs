@@ -5003,6 +5003,69 @@ mod tests {
         }
     }
 
+    /// The same malformed table at the level that reports it: `evaluate`'s
+    /// `parent_pid` for a `claude` listed under parents 90, 7, 300 and 12 is
+    /// the literal minimum, 7, over 64 fresh maps (each its own
+    /// `RandomState`), and `nested_under_claude` follows that same parent —
+    /// false while 7 is a plain process, true once 7 is itself a `claude`.
+    /// Pins `evaluate`'s inversion, not only the helper's: a last-wins
+    /// inversion rebuilt inside `evaluate` fails here.
+    #[test]
+    fn evaluate_reports_the_minimum_parent_of_a_pid_listed_under_several() {
+        let now_s = chrono::Utc::now().timestamp();
+        let now_ms = now_s * 1000;
+        let row = |parent_is_claude: bool| -> LiveClaudeProcess {
+            let mut names = vec![(90, "bash"), (300, "bash"), (12, "bash"), (50, "claude")];
+            names.push((7, if parent_is_claude { "claude" } else { "bash" }));
+            let snap = snap_with(
+                &[
+                    (1, &[90, 7, 300, 12]),
+                    (90, &[50]),
+                    (7, &[50]),
+                    (300, &[50]),
+                    (12, &[50]),
+                ],
+                &[
+                    (90, now_s - 60),
+                    (7, now_s - 60),
+                    (300, now_s - 60),
+                    (12, now_s - 60),
+                    (50, now_s - 30),
+                ],
+                &names,
+            );
+            let report = evaluate(
+                &PaneLook::image_only(&snap),
+                1,
+                &[],
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                now_ms,
+                now_ms,
+                &crate::session::tracking_health::HolderCensus::default(),
+            );
+            let found = report
+                .classes()
+                .into_iter()
+                .flatten()
+                .find(|p| p.pid == 50)
+                .cloned();
+            found.unwrap_or_else(|| panic!("claude 50 is classified somewhere: {report:?}"))
+        };
+        for _ in 0..64 {
+            let plain = row(false);
+            assert_eq!(plain.parent_pid, Some(7), "{plain:?}");
+            assert!(!plain.nested_under_claude, "{plain:?}");
+
+            let nested = row(true);
+            assert_eq!(nested.parent_pid, Some(7), "{nested:?}");
+            assert!(nested.nested_under_claude, "{nested:?}");
+        }
+    }
+
     /// The nesting walk passes through a DECIDED intermediate: shell 51
     /// (decided by its image) between undecided `node` 50 and undecided
     /// `node` 52 does not stop 52 being nested.
@@ -5041,7 +5104,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod poll_tick_tests {
     use super::*;
-    use crate::session::npm_claude_fixture::{NpmClaudeFixture, FIXTURE_LOCK};
+    use crate::session::npm_claude_fixture::NpmClaudeFixture;
     use crate::session::session_lifecycle_store::{PollAction, WorkerPlane};
 
     /// One poll tick's decision for a confirmed record whose terminal (the
@@ -5083,7 +5146,6 @@ mod poll_tick_tests {
     /// however long the dead streak.
     #[tokio::test]
     async fn the_poll_tick_keeps_an_npm_claude_and_never_closes_an_undecided_one() {
-        let _serial = FIXTURE_LOCK.lock().await;
         // The runner's boot, for the PID-reuse guard: before the pane began.
         let reference = chrono::Utc::now().timestamp_millis() - 60_000;
         let fixture = NpmClaudeFixture::spawn_under_shell().await;
