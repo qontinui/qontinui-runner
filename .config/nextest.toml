@@ -22,10 +22,13 @@ fail-fast = false
 # No retries: a retried test's JUnit time is the sum of its attempts, which is
 # not the quantity being measured.
 retries = 0
-# Generous slow warning, and NO `terminate-after`: a slow test is the datum this
-# profile exists to record, so it is reported as SLOW and left to finish, never
-# killed. The run is bounded by the workflow's job-level timeout instead.
-slow-timeout = { period = "120s" }
+# Generous slow warning, and a `terminate-after` of 10 periods (20 min), the
+# gate's own `Run Rust tests` step bound: a test slower than that already fails
+# the gate, so killing it loses no datum. A terminated test is still recorded in
+# the JUnit (as a timeout failure, with its elapsed time); an unbounded hang
+# would instead run to the job timeout and could lose the whole report, which
+# nextest writes only when the run ends.
+slow-timeout = { period = "120s", terminate-after = 10 }
 
 [profile.timings.junit]
 # Workspace-relative to `<target-dir>/nextest/<profile>/`, i.e.

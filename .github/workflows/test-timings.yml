@@ -53,6 +53,10 @@
 #     process's startup, and `env_lock()` (an in-process mutex) serialises
 #     nothing across tests. The ranking is the useful output; an absolute
 #     time is an upper bound on the test's in-process libtest time.
+#     nextest also exports cargo-config `[env]` (POSTGRESQL_VERSION,
+#     SCCACHE_SERVER_PORT), CARGO_* and NEXTEST_* into each test process; the
+#     gate runs the binaries directly with none of these, so a test that
+#     BEHAVES differently here is an environment difference, not a timing fact.
 #
 # Frontend lint, typecheck, unit tests, fmt and clippy from the `test` job are
 # omitted: they are not part of building or running the Rust tests. The
@@ -65,7 +69,8 @@ on:
       test-threads:
         description: >-
           nextest test threads (processes running at once). 2 is the bound the
-          reverted shadow measured as safe on the hosted images; 1 gives the
+          reverted shadow ran under (windows completed at it in ~37 min;
+          ubuntu was cancelled by a step cap and never completed); 1 gives the
           least contended per-test times at roughly twice the wall time.
         required: false
         default: "2"
@@ -147,7 +152,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
 
       - name: Install dependencies (Ubuntu)
         if: matrix.platform == 'ubuntu-22.04'
@@ -200,7 +205,9 @@ jobs:
           disk-root: "D:"
 
       # RESTORE-ONLY. The same entry the `test` job restores (`shared-key:
-      # "test"`, same workspace, same OS-keyed scope), so the build starts warm,
+      # "test"`, same workspace, same OS-keyed scope), so the build starts warm
+      # when main's github-hosted leg has saved an entry (self-hosted main runs
+      # never save; the restore log says which),
       # and `save-if: false` so this run never writes an entry: a dispatch
       # run's save would compete with main's under the repo's 10 GB cap, which
       # is the eviction ci.yml's `save-if` comment records.
