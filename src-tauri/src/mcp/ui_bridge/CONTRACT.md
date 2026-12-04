@@ -624,7 +624,7 @@ there. To answer "did my panel render?":
   live frontend IPC listener, like the relay door. Response shape is
   `{value, length, totalMatches, values?}`; the older `found/tag/type/
   placeholder/disabled/readOnly` fields are gone.
-- **`find-by-text`** (`elements.rs`, `ui_bridge_find_by_text_handler`) locates elements by visible text through the SDK's `findByTextPrimitive` (relay `find_by_text`); redacted elements are dropped. Each hit is `{index, tag, text, rect, disabled, visible}`, with `tag` lowercase; the old `id` field is gone. `tag` is a bare tag NAME, which the SDK `CSS.escape`s. `"*"` or empty means any tag, and a compound selector such as `button.primary` or `[role=button]` matches nothing (find-by-text gives `count: 0`, click-by-text a 400), so use `click-by-selector` for those. Both relay doors validate `index` the same way the HTTP doors do.
+- **`find-by-text`** (`elements.rs`, `ui_bridge_find_by_text_handler`) locates elements by visible text through the SDK's `findByTextPrimitive` (relay `find_by_text`); redacted elements are dropped. Each hit is `{index, tag, text, rect, disabled, visible}`, with `tag` lowercase; the old `id` field is gone. `tag` is a bare tag NAME, which the SDK `CSS.escape`s. `"*"` or empty means any tag, and a compound selector such as `button.primary` or `[role=button]` matches nothing (find-by-text gives `count: 0`, click-by-text a 400), so use `click-by-selector` for those. On the runner-webview IPC fallback, the relay click doors validate `index` the same way the HTTP doors do. A connected SDK app that answers `/sdk/page/click-by-*` first applies its own handler's rule.
 
 ### `page/evaluate` result envelope: ONE discriminated shape, always
 `data` is always `{value, type}`, where `type` is one of
