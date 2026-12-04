@@ -221,6 +221,18 @@ for r in rows:
 print(("LIVE" if live_any else "NONE") + "\t" + json.dumps(out, separators=(",", ":")))
 PYEOF
 
+# gates_get <i> <repo> <ref> -> sets code: one GET /coord/agent-gates for the
+# anchor under the staged bearer.
+gates_get() {
+  : > "$TMP/g.$1.json"
+  code="$("$CURL" -sS -G -o "$(np "$TMP/g.$1.json")" -w '%{http_code}' --connect-timeout 10 -m "$NET_TIMEOUT" \
+            -H "@$(np "$TMP/bearer.hdr")" \
+            --data-urlencode "claim_kind=recovery_ref" \
+            --data-urlencode "resource_key=$DEVICE:$2:$3" \
+            --data-urlencode "limit=100" \
+            "$COORD_URL/coord/agent-gates" 2>"$TMP/g.$1.err")"
+}
+
 i=0
 for row in ${REFS[@]+"${REFS[@]}"}; do
   IFS=$'\x1f' read -r repo co ref sha <<<"$row"
@@ -234,13 +246,14 @@ for row in ${REFS[@]+"${REFS[@]}"}; do
   elif rcred="$(ctc_stage_for_tenant "$O_TENANT")"; tenant="$O_TENANT"; [ "${rcred#rejected}" != "$rcred" ]; then
     status=UNKNOWN; reason="no credential for $O_SLUG's tenant $O_TENANT: ${rcred#rejected}"
   else
-    : > "$TMP/g.$i.json"
-    code="$("$CURL" -sS -G -o "$(np "$TMP/g.$i.json")" -w '%{http_code}' --connect-timeout 10 -m "$NET_TIMEOUT" \
-              -H "@$(np "$TMP/bearer.hdr")" \
-              --data-urlencode "claim_kind=recovery_ref" \
-              --data-urlencode "resource_key=$DEVICE:$repo:$ref" \
-              --data-urlencode "limit=100" \
-              "$COORD_URL/coord/agent-gates" 2>"$TMP/g.$i.err")"
+    gates_get "$i" "$repo" "$ref"
+    if [ "$code" = 401 ] && [[ "$rcred" == runner* ]]; then
+      # Coord refused the local runner's token: forget it and re-stage ONCE,
+      # so the later rungs (the mint) still get their turn.
+      ctc_drop_runner_token "$tenant" "coord answered 401 to the local runner's token for tenant $tenant"
+      rcred="runner(401)→$(ctc_stage_for_tenant "$tenant")"
+      if [ "${rcred#*→rejected}" = "$rcred" ]; then gates_get "$i" "$repo" "$ref"; else code=401; fi
+    fi
     if [ "$code" != 200 ]; then
       status=UNKNOWN; reason="GET /coord/agent-gates answered HTTP ${code:-000} (tenant $tenant, credential: $rcred) $(head -1 "$TMP/g.$i.err" | cut -c1-120)"
     elif ! "$PY" "$(np "$TMP/classify.py")" "$DEVICE:$repo:$ref" "$(np "$LIB_DIR")" <"$TMP/g.$i.json" >"$TMP/c.$i.out" 2>/dev/null
