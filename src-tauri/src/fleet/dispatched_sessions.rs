@@ -40,10 +40,16 @@
 //! The census says so in its own JSON rather than in this comment, because
 //! coord reads the JSON: `"completeness": "exact"` when no live pane is in
 //! that position, else `"floor"` with `"unattributed"`, the number of live
-//! carried-over panes (a holder re-adoption with no proven origin, or a pane
-//! the boot restore resumed this boot with none) that may or may not be
-//! coord-dispatched. `total` is then a lower bound, and `total +
-//! unattributed` an upper bound on the carried-over half. When the lifecycle
+//! panes with no proven dispatched origin that MAY host a coord-dispatched
+//! session: every pane whose spawn origin is `BootResume` (a holder
+//! re-adoption, but also a fresh pane `POST /control/sessions/resume` opens,
+//! which is not carried over at all) and every pane the boot restore resumed
+//! this boot. It is a may-be count, not a carried-over count: it errs high,
+//! so `total + unattributed` stays an upper bound on the dispatched sessions
+//! the census cannot attribute. Expect `floor` as the normal state on a box
+//! that restores tabs across a restart. Neither value is exact in the strict
+//! sense either way: liveness is the pane's SHELL, so a pane whose claude
+//! exited back to its prompt is still counted and `total` can run high. When the lifecycle
 //! registry that names this boot's restored panes cannot be read, the census
 //! is `floor` with `unattributed` counting only what the terminal registry
 //! alone can name (holder re-adoptions), so it too is a lower bound.
@@ -153,8 +159,9 @@ pub(crate) struct LivePane {
     pub restored_this_boot: bool,
 }
 
-/// Whether `pane` carried over from a previous runner process with no proven
-/// origin — it may host a coord-dispatched session the census cannot name.
+/// Whether `pane` has no proven dispatched origin yet may host a
+/// coord-dispatched session: a `BootResume` pane (holder re-adoption or a
+/// resume-door spawn) or one this boot's restore resumed. Errs high.
 fn is_unattributed(pane: &LivePane) -> bool {
     let dispatched = pane.origin.and_then(dispatch_source_key).is_some();
     !dispatched && (pane.origin == Some(SpawnOrigin::BootResume) || pane.restored_this_boot)
