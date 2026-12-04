@@ -3403,8 +3403,12 @@ lives there, once; do not copy it here. That step's own skip rule covers
 subproject tools, then coord's `unknown tool` error until its build serves
 them), a `schema_migration_pending`, a `caller_session_unproven`, a
 `subproject_is_a_scheduler_bucket` (this session sits in a coord producer's
-standing `scheduled:<label>` bucket, whose note no member may write), an
-`origin_unknown`, `note_moved` (after the one retry) or a dead transport records its code and moves on to Step 5.
+standing `scheduled:<label>` bucket, whose note no member may write; coord
+refuses it 422 as well), an `origin_unknown`, a `note_moved` that survived the
+one retry `/finish-session` allows (another closer is writing the same
+subproject), or a dead transport records its code and moves on to Step 5. An
+`if_note_at: UNKNOWN` suffix (a coord predating the precondition) is reported
+beside the written line, never as a failure.
 On the bucket arm the paragraph is still owed to its work: put it in Step 2's
 durable stores (the plan's status block, or a gate with a continuation), as
 `/finish-session` Part A step 4's bucket arm says. None of them changes the
@@ -3482,7 +3486,8 @@ So, per PR this session opened:
 
 - **Pushed, not yet merged** (checks still running or queued on the last push,
   green, queued for land, BEHIND, or UNSTABLE because `main` moved — a
-  textual conflict is the owed case below, not this one)
+  textual conflict and an uncleared agent escalate hit are the owed cases
+  below, not this one)
   → **WATCHED**, once Step 1's evidence holds: a read-back `pr_merged` gate
   (register one if none exists). It never holds the session open.
 - **Red, but not a code error** → also **WATCHED**, not IMPEDED, when EVERY
@@ -3508,10 +3513,43 @@ So, per PR this session opened:
   `mergeable: false` alone decides nothing. When the branch's author session is
   gone, adopt by route-around [policy: `git-operations`
   `abandoned-pr-branch-is-adoptable-by-route-around`].
+- **Agent-clearable escalate hit not yet cleared for the current head** — the
+  PR's `coord_pr_status` `blockers` carry an `escalate-path hits` entry with an
+  `agent:` disposition (read it even when it is "pending behind `<code>`"; do
+  NOT route by `rebase_block_disposition`, which reads `none` here) → owed,
+  **not** watched: no fixer lane acts on it, so no `pr_merged` gate can fire.
+  A current coord never shows the line beside a passing verdict (`none`); an
+  entry still reading "pending behind `none`" is the older build's display
+  defect `/babysit-prs` describes: re-evaluate once (`coord_reevaluate`) and
+  treat the hits as owed only if the fresh code is `escalate-path-matched`. The
+  PR is **clear of the hit** only when the card carries no such entry, or when
+  `~/.qontinui/review-arm/<session-id>.json` holds an `escalate_evidence[]` row
+  for that PR whose `head_sha` equals the card's current `head_sha`, whose
+  `evidence_ref` and `cleared` are non-empty and whose `not_cleared` is empty or
+  absent (`/implement-plan` Step 4.8 writes
+  it). While another tier masks the escalate one, the card keeps listing a hit
+  after its evidence is accepted, so the artifact row, not the card line, is the
+  proof; a head that moved (including
+  coord's own back-merge) voids it. Owed: run `/implement-plan` Step 4.8's
+  submission now (a session that did not run `/implement-plan` follows
+  `/babysit-prs`'s `escalate-path-matched` recipe directly, reads the
+  registry's `code-reviewer` row and takes its arm per `/implement-plan`
+  Step 4.4 item 3's arm table, then takes its independence evidence per
+  `/implement-plan` Step 4.8 item 2's arm-to-independence mapping, and records the
+  receipt through the recorder call `/implement-plan` Step 4.8 item 3 shows, an
+  `escalate_evidence` patch)
+  and the PR is then classified again by these bullets. A refusal that survives
+  the fixes it names is classified by `/implement-plan` Step 4.8 item 4 — `IMPEDED
+  (environment)` or `IMPEDED (operator_reserved)`, each with that cause's evidence
+  from the Step 1 table above — and a PR whose uncleared hits are all
+  `operator:` is `IMPEDED (operator_reserved)`, not WATCHED
+  [policy: `finished-criteria` `an-agent-clearable-escalate-hit-is-owed-not-watched`].
+  With no session id the receipt cannot be kept: the PR stays owed (UNKNOWN,
+  never cleared) and ends DROPPED at close.
 
 **An owed PR is never WATCHED.** A `pr_merged` gate on it does not make it
-WATCHED: on a conflict no land can fire it, and on a code-red head it waits on
-work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
+WATCHED: on a conflict or an uncleared escalate hit no land can fire it, and on
+a code-red head it waits on work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
 holds the session open through the gate below. Step 2 cannot convert it either:
 no gate, finding, memory or plan discharges an owed PR. Only the fix or the
 rebase does, or an IMPEDED row that meets Step 1's own evidence rules.

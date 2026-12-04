@@ -427,7 +427,19 @@ cr_interrupted() {
     case "$CR_PHASE" in
       startup|probing)
         for rung in L1 L2 L3 L4 L5 L6; do
-          axis_row_status_to st "$rung" 2>/dev/null || st=UNPROBED
+          # axis_row_status_to is DEFINED far below this trap, so a startup
+          # interrupt (e.g. TMPD's `mktemp -d`) reaches it before the function
+          # exists. Calling it then is a PATH search plus a fork per rung --
+          # the non-builtin work this handler forbids -- and it was the only
+          # cascade-specific step between the stderr INTERRUPTED line and this
+          # VERDICT when main's i8/c8 case read a SIGKILL at the 10 s backstop
+          # (run 42156245884). `declare -F` is a builtin; nothing is probed in
+          # startup anyway, so the answer is UNPROBED either way.
+          if declare -F axis_row_status_to >/dev/null; then
+            axis_row_status_to st "$rung" 2>/dev/null || st=UNPROBED
+          else
+            st=UNPROBED
+          fi
           case "$st" in
             PROBED|LIVE) probed="${probed:+$probed, }$rung" ;;
             *)           notprobed="${notprobed:+$notprobed, }$rung" ;;
@@ -2987,20 +2999,71 @@ build_rpc() {
     if [ "$1" = "tools/list" ]; then
       jq -cn '{jsonrpc:"2.0",id:1,method:"tools/list",params:{}}'
     else
-      jq -cn --arg n "$2" --argjson a "$3"         'if ($a|type) != "object" then error("arguments must be a JSON object ({...}), not \($a|type)")
-         else {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$n,arguments:$a}} end'
+      # The arguments go in on STDIN (`input`), never on jq's argv: a native
+      # jq.exe inherits Windows' 32767-character command line, and a
+      # whole-body prompt-document replace (~41 KB) died there. Exactly ONE
+      # JSON value is accepted: `input` alone would take the first of several
+      # (or of a value followed by junk) and send it truncated, where
+      # `--argjson` refused. jq would also send a NaN literal as null and an
+      # Infinity one as DBL_MAX, and a non-UTF-8 byte as U+FFFD; the python arm
+      # refuses all three, so this arm refuses them too. The arms are NOT
+      # identical on every input: a leading BOM is skipped here and refused
+      # there; Git Bash's grep 3.0 lets an encoded surrogate or a code point
+      # above U+10FFFF through (glibc grep 3.11 refused both, measured under
+      # WSL 2026-12-01); empty arguments are refused here and read as {} there,
+      # but never reach either from the call verb, which substitutes {} first.
+      # `grep -axv '.*'` in a UTF-8 locale matches a line holding an invalid
+      # sequence (`.` matches only whole characters); grep ships everywhere
+      # this script runs, where iconv does not (absent from Git Bash). The
+      # check first proves itself on a known-bad byte: without a C.UTF-8
+      # locale grep falls back to bytes and would pass everything. When the
+      # probe fails the check is skipped with a note on stderr, which the call
+      # verb discards when the build succeeds -- so on such a box an invalid
+      # byte still goes out as U+FFFD; the python arm is unaffected.
+      printf '\377' | LC_ALL=C.UTF-8 grep -qaxv '.*' 2>/dev/null
+      local utf8_probe=$?
+      if [ "$utf8_probe" -eq 0 ]; then
+        printf '%s' "$3" | LC_ALL=C.UTF-8 grep -qaxv '.*' 2>/dev/null
+        case $? in
+          0) echo "arguments are not UTF-8" >&2; return 1 ;;
+          1) ;;
+          *) echo "arguments could not be checked for UTF-8 (grep failed)" >&2; return 1 ;;
+        esac
+      else
+        case $utf8_probe in
+          1) echo "coord-revive: UTF-8 check skipped on this box (no C.UTF-8 locale); jq will send any invalid byte as U+FFFD" >&2 ;;
+          *) echo "coord-revive: UTF-8 check skipped on this box (grep rc=$utf8_probe); jq will send any invalid byte as U+FFFD" >&2 ;;
+        esac
+      fi
+      printf '%s' "$3" | jq -cn --arg n "$2" '[inputs] as $all | if ($all|length) != 1 then error("arguments must be ONE JSON object, got \($all|length) values")
+         else $all[0] as $a | if ($a|type) != "object" then error("arguments must be a JSON object ({...}), not \($a|type)")
+         elif ([$a | .. | numbers | select(isnan or isinfinite)] | length) > 0 then error("arguments carry a non-finite number (NaN/Infinity), which is not JSON")
+         else {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$n,arguments:$a}} end end'
     fi
   else
-    RPC_METHOD="$1" RPC_TOOL="$2" RPC_ARGS="$3" "$JSON_READER" -c 'import json,os,sys
+    # Arguments on STDIN, as on the jq arm, rather than in an environment
+    # variable whose size limit is platform-defined. The build is captured
+    # first so build_rpc returns PYTHON's status: piped straight into `tr`, a
+    # refused non-object returned tr's 0 with an empty payload, which the call
+    # verb then staged and sent instead of answering BAD_ARGUMENTS.
+    local rpc_out
+    rpc_out="$(printf '%s' "$3" | RPC_METHOD="$1" RPC_TOOL="$2" "$JSON_READER" -c 'import json,os,sys
 m=os.environ["RPC_METHOD"]
 if m=="tools/list":
     print(json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":{}})); sys.exit(0)
-try: a=json.loads(os.environ.get("RPC_ARGS") or "{}")
+try: raw=sys.stdin.buffer.read().decode("utf-8")
+except UnicodeDecodeError as e:
+    sys.stderr.write("arguments are not UTF-8: %s\n" % e); sys.exit(1)
+try: a=json.loads(raw or "{}")
 except Exception as e:
     sys.stderr.write("arguments are not valid JSON: %s\n" % e); sys.exit(1)
 if not isinstance(a,dict):
     sys.stderr.write("arguments must be a JSON object ({...}), not %s\n" % type(a).__name__); sys.exit(1)
-print(json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":{"name":os.environ["RPC_TOOL"],"arguments":a}}))' | tr -d '\r'
+try: out=json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":{"name":os.environ["RPC_TOOL"],"arguments":a}}, allow_nan=False)
+except ValueError as e:
+    sys.stderr.write("arguments carry a non-finite number (NaN, Infinity or an overflow such as 1e1000), which is not JSON: %s\n" % e); sys.exit(1)
+print(out)')" || return 1
+    printf '%s\n' "$rpc_out" | tr -d '\r'
   fi
 }
 
@@ -3180,6 +3243,10 @@ if [ $# -gt 0 ]; then
     [ -n "$V_TOOL" ] || { echo "coord-revive: call needs a tool name" >&2; verb_usage; exit 4; }
     [ $# -le 2 ] || { echo "coord-revive: call takes ONE JSON argument - quote the object as a single argument" >&2; verb_usage; exit 4; }
     V_ARGS="${2:-}"
+    # `-` reads the object from this script's own stdin, so a body past the
+    # native command-line cap (32767 chars on Windows) need not ride argv
+    # (parity with coord-owner-call.sh --call <tool> -, #3443).
+    if [ "$V_ARGS" = "-" ]; then V_ARGS="$(cat)"; fi
     [ -n "$V_ARGS" ] || V_ARGS='{}'
     V_METHOD="tools/call"
   else
