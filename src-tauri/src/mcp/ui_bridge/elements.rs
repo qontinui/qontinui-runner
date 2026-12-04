@@ -4099,6 +4099,10 @@ pub(crate) fn text_action_ipc_payload(
 
 /// Reject an `index` that is not a non-negative integer with a 400 naming it.
 /// `null` and absent both mean "no index".
+// The Err IS the handler's response tuple, returned straight through `?`;
+// boxing it would only move the unbox into every call site (same reason as
+// `plan_library::authorize_write`).
+#[allow(clippy::result_large_err)]
 pub(crate) fn validate_index_param(
     body: &serde_json::Value,
 ) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
