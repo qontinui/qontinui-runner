@@ -951,6 +951,9 @@ pub async fn upsert_managed_task(
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(api_error(e))))?;
     }
 
+    crate::scheduler::validate_schedule(&request.schedule)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
+
     let fresh = crate::scheduler::ScheduledTask::new(
         request.name,
         request.description,
@@ -1416,6 +1419,18 @@ mod tests {
                 < create
                     .find("insert_scheduled_task")
                     .expect("create inserts")
+        );
+
+        let managed = handler_body("pub async fn upsert_managed_task(");
+        let validated = managed
+            .find("validate_schedule(&request.schedule)")
+            .expect("the managed upsert validates the schedule");
+        refuses(&managed[validated..]);
+        assert!(
+            validated
+                < managed
+                    .find(".upsert_managed_scheduled_task(")
+                    .expect("the managed upsert writes")
         );
 
         let update = handler_body("pub async fn update_scheduled_task(");
