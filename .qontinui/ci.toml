@@ -283,6 +283,13 @@ command = [
 ]
 
 [[steps]]
+# ci.yml runs "Format Rust code check" directly after Setup Rust, ahead of every
+# install and build step, so a formatting error fails in seconds. Same here.
+name = "rust-fmt"
+command = ["cargo", "fmt", "--", "--check"]
+working_dir = "src-tauri"
+
+[[steps]]
 # ci.yml "Purge cached bundled-PostgreSQL units that do not match the pin",
 # in ci.yml's position (right after its rust-cache restore, before the
 # frontend install). This lane's persistent target dir is the case it exists
@@ -316,11 +323,6 @@ command = ["pnpm", "test"]
 # as on ci.yml's windows leg (whose separate typecheck step was removed).
 name = "frontend-build"
 command = ["pnpm", "run", "build"]
-
-[[steps]]
-name = "rust-fmt"
-command = ["cargo", "fmt", "--", "--check"]
-working_dir = "src-tauri"
 
 [[steps]]
 name = "rust-clippy"

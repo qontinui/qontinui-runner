@@ -3171,7 +3171,7 @@ jobs:
 
       # No `pnpm audit` step. It ran `--audit-level=moderate || true`, so it
       # could never fail. `pnpm audit --audit-level=high` on main's lockfile
-      # exits 1 (28 high/critical advisories, 2026-12-04), so a gating audit
+      # exits 1 (high and critical advisories; re-measure with that command), so a gating audit
       # would red every PR. The step was deleted rather than kept behind
       # `|| true`, and the advisories are recorded for follow-up (plan
       # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
