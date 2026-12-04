@@ -528,7 +528,7 @@ fn recovery_route_answer(
                 error_detail: body.error_detail,
                 hint: body.hint,
                 code: body.code,
-                suggestions: body.suggestions,
+                refusal: body.refusal,
             }),
         )
     });
@@ -550,7 +550,7 @@ fn recovery_route_answer(
                 error_detail: body.error_detail,
                 hint: body.hint,
                 code: body.code,
-                suggestions: body.suggestions,
+                refusal: body.refusal,
             }),
         )
     })
