@@ -174,6 +174,12 @@ RATCHET_DIRS = ("src-tauri/src", "src-tauri/tests")
 # a test module through `#[path = "../build.rs"]`).
 RATCHET_FILES = ("src-tauri/build.rs",)
 EXCLUDED_DIR_NAMES = ("clorinde",)
+# The sanctioned DOOR `#[expect]`s per lint: the `doors` field of
+# `expect_ratchet.rs`, which leaves them out of the ceiling. The printed
+# baseline leaves them out too, so it can be copied into `baseline` as is.
+DOORS = {
+    "clippy::disallowed_methods": {"src-tauri/src/outbound_net/os_dns.rs": 1},
+}
 
 
 def indent_of(line: str) -> int:
@@ -569,12 +575,14 @@ def count_attributes(root: Path) -> tuple[int, int]:
                 continue
             paths.append(path)
     paths.extend(root / rel for rel in RATCHET_FILES if (root / rel).is_file())
+    doors = DOORS.get(LINT, {})
     for path in paths:
         n = sum(
             1
             for _, compact in attribute_starts(path.read_text(encoding="utf-8"))
             if compact.startswith(needle)
         )
+        n -= min(n, doors.get(path.relative_to(root).as_posix(), 0))
         if n:
             total += n
             files += 1
