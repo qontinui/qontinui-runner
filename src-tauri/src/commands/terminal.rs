@@ -3958,7 +3958,7 @@ pub(crate) fn adopt_restored_continuation_in(
             warn!(
                 terminal_id = %terminal_id,
                 claude_session = %claude_session_id,
-                "restored continuation: its pane is not in the terminal registry;                  the live census cannot count it"
+                "restored continuation: its pane is not in the terminal registry; the live census cannot count it"
             );
         }
     }

@@ -357,9 +357,6 @@ pub fn recorded_spawn_origin(
         .map(|_| crate::coord_drain_state::SpawnOrigin::GateContinuation)
 }
 
-/// The live panes of `entries` that `already_open` does not name, each with
-/// the identity `open_record` (terminal id → `(session id, page id, recorded
-/// origin)`) gives it. Pure, so the identity rule is tested without a sweep.
 /// What an adoption takes from a pane's open lifecycle record: the pinned
 /// claude session, the page, and the census origin the record proves
 /// ([`recorded_spawn_origin`] over its sticky `gate_id`).
@@ -374,6 +371,9 @@ pub fn adoption_record_fields(
     (record.claude_session_id, record.page_id, origin)
 }
 
+/// The live panes of `entries` that `already_open` does not name, each with
+/// the identity `open_record` (terminal id → `(session id, page id, recorded
+/// origin)`) gives it. Pure, so the identity rule is tested without a sweep.
 pub fn plan_adoptions(
     entries: &[SweepEntry],
     already_open: &[String],
