@@ -1000,6 +1000,7 @@ impl TerminalManager {
             io,
             pinned_session_id,
             origin,
+            None,
         )
     }
 
@@ -1018,6 +1019,14 @@ impl TerminalManager {
     /// webview has fit a tab). `pinned_session_id` is the harness session id
     /// the caller resolved for the pane (the holder does not carry one).
     ///
+    /// `recorded_origin` is the spawn origin the caller recovered from the
+    /// pane's durable record, if any: it is what the re-adopted session
+    /// reports as [`TerminalSession::spawn_origin`] (so a coord-dispatched
+    /// session that survived the restart stays in the live census,
+    /// [`crate::fleet::dispatched_sessions`]). `None` records the adoption's
+    /// own `BootResume`, which the census does not count. The
+    /// `terminal-created` surface is decided as a boot resume either way.
+    ///
     /// [`DaemonPaneIo::attach_existing`]: super::daemon_pane_io::DaemonPaneIo::attach_existing
     /// [`DaemonPaneIo::session_identity`]: super::daemon_pane_io::DaemonPaneIo::session_identity
     #[allow(clippy::too_many_arguments)]
@@ -1029,6 +1038,7 @@ impl TerminalManager {
         size: Option<(u16, u16)>,
         app_handle: AppHandle,
         pinned_session_id: String,
+        recorded_origin: Option<SpawnOrigin>,
     ) -> Result<TerminalInfo, AdoptError> {
         // Insert-if-absent: never over an open terminal, and never over one
         // being built (inserting under a live id would orphan that session —
@@ -1056,6 +1066,7 @@ impl TerminalManager {
             // A holder pane re-adopted at boot: coalesced like any other
             // boot-time resume, so a sweep of N panes selects at most one.
             SpawnOrigin::BootResume,
+            recorded_origin,
         )
         .map_err(|e| {
             // The session could not be built around the attached pane. DETACH
@@ -1116,7 +1127,9 @@ impl TerminalManager {
 
     /// The registry half of [`Self::create_with_io`] and
     /// [`Self::adopt_holder_pane`]: build the session around `io` under `id`,
-    /// insert it, emit `terminal-created`.
+    /// insert it, emit `terminal-created`. `origin` decides the
+    /// `terminal-created` surface; the session records `recorded_origin`
+    /// when one is given, else `origin`.
     #[allow(clippy::too_many_arguments)]
     fn insert_with_io(
         &self,
@@ -1130,6 +1143,7 @@ impl TerminalManager {
         io: Arc<dyn super::pane_io::PaneIo>,
         pinned_session_id: String,
         origin: SpawnOrigin,
+        recorded_origin: Option<SpawnOrigin>,
     ) -> Result<TerminalInfo, String> {
         let page_id = page_id.unwrap_or_else(|| "default".to_string());
 
@@ -1148,7 +1162,7 @@ impl TerminalManager {
         )?;
 
         let info = session.info();
-        session.set_spawn_origin(origin);
+        session.set_spawn_origin(recorded_origin.unwrap_or(origin));
         let session = Arc::new(session);
 
         // The terminal id is live in THIS runner now (an adopted holder pane
@@ -1590,13 +1604,23 @@ impl TerminalManager {
         }
     }
 
-    /// The spawn origin of every registered session, or `None` when the
-    /// registry lock is poisoned — the same "UNKNOWN, never empty" answer as
-    /// [`Self::count_checked`], for the same reason: an empty list would
-    /// publish a loaded device as one hosting no coord-dispatched session.
+    /// The spawn origin of every registered session whose process is still
+    /// alive, or `None` when the registry lock is poisoned — the same "UNKNOWN,
+    /// never empty" answer as [`Self::count_checked`], for the same reason: an
+    /// empty list would publish a loaded device as one hosting no
+    /// coord-dispatched session.
+    ///
+    /// A pane whose `claude` has exited stays registered until its tab closes;
+    /// it hosts nothing, so it is skipped — the same liveness rule
+    /// [`Self::live_page_of`] applies.
     pub fn spawn_origins_checked(&self) -> Option<Vec<Option<SpawnOrigin>>> {
         match self.sessions.lock() {
-            Ok(s) => Some(s.values().map(|sess| sess.spawn_origin()).collect()),
+            Ok(s) => Some(
+                s.values()
+                    .filter(|sess| sess.is_alive())
+                    .map(|sess| sess.spawn_origin())
+                    .collect(),
+            ),
             Err(e) => {
                 error!("Sessions lock poisoned: {}", e);
                 None
@@ -1831,6 +1855,44 @@ fn spawn_identity_update(
 
 #[cfg(test)]
 mod tests {
+    /// The live dispatched-session census counts only panes whose process is
+    /// alive: a coord-dispatched pane whose `claude` exited stays registered
+    /// until its tab closes, and hosts nothing.
+    #[test]
+    fn spawn_origins_skip_a_dead_pane() {
+        use crate::coord_drain_state::SpawnOrigin;
+        use std::sync::Arc;
+
+        /// Flip the fixture dead before it drops, or `Drop` runs `close()`.
+        struct DeadOnDrop(Arc<super::TerminalSession>);
+        impl Drop for DeadOnDrop {
+            fn drop(&mut self) {
+                self.0.set_alive_for_test(false);
+            }
+        }
+        let make = |alive: bool| {
+            let session = Arc::new(crate::terminal::session::tests::make_test_session(
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            ));
+            session.set_spawn_origin(SpawnOrigin::GateContinuation);
+            session.set_alive_for_test(alive);
+            session
+        };
+        let tm = super::TerminalManager::new();
+        let live = make(true);
+        let dead = make(false);
+        let _g1 = DeadOnDrop(live.clone());
+        let _g2 = DeadOnDrop(dead.clone());
+        tm.insert_for_test("t-live", live);
+        tm.insert_for_test("t-dead", dead);
+
+        assert_eq!(
+            tm.spawn_origins_checked(),
+            Some(vec![Some(SpawnOrigin::GateContinuation)]),
+            "the exited pane is not counted"
+        );
+    }
+
     /// No tenant chosen records no tenant: the stamp is never a default.
     #[test]
     fn a_spawn_with_no_chosen_tenant_stamps_none() {
