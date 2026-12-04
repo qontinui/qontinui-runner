@@ -258,9 +258,8 @@ cargo_build_jobs = 1
 #   such a test can fail HERE while passing on the clean Actions runner. A
 #   red of that shape is the ambient-state defect, not lane drift.
 #
-# - "CI-integrity guard policy" (ubuntu only in ci.yml) and "Live AI
-#   extractor smoke" (ubuntu only, continue-on-error, needs a secret): not
-#   part of `test (windows-latest)`, so a Windows shadow correctly omits them.
+# - "CI-integrity guard policy" (ubuntu only in ci.yml): not part of
+#   `test (windows-latest)`, so a Windows shadow correctly omits it.
 #
 # - Non-gate diagnostics and reporting ("Explain which Rust test phase the
 #   bound expired in", "Windows memory peak after the Rust test steps",

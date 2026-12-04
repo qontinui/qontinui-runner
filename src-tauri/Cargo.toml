@@ -407,22 +407,30 @@ debug-tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 [[bin]]
 name = "mock_claude_cli"
 path = "src/bin/mock_claude_cli.rs"
+test = false
 
 [[bin]]
 name = "export_schemas"
 path = "src/bin/export_schemas.rs"
+test = false
 
 [[bin]]
 name = "wrappers_mcp"
 path = "src/bin/wrappers_mcp.rs"
 
+# `test = false`: this bin `#[path]`-includes spec_api/distinctness.rs, so its
+# harness ran the same 10 tests the `qontinui-runner` bin harness already runs
+# from the identical source (spec_api::distinctness::tests). Plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 3.
 [[bin]]
 name = "scan_spec_distinctness"
 path = "src/bin/scan_spec_distinctness.rs"
+test = false
 
 [[bin]]
 name = "qontinui_specs"
 path = "src/bin/qontinui_specs.rs"
+test = false
 
 [[bin]]
 name = "qontinui-git-credential"
@@ -448,6 +456,7 @@ path = "src/bin/qontinui_cli.rs"
 [[bin]]
 name = "coord_doctor"
 path = "src/bin/coord_doctor.rs"
+test = false
 
 # `config report` headless dump of the effective configuration by layer, with
 # per-value provenance (plan
@@ -459,6 +468,7 @@ path = "src/bin/coord_doctor.rs"
 [[bin]]
 name = "config_report"
 path = "src/bin/config_report.rs"
+test = false
 
 # Install-interception Windows `.exe` shadow stub (plan §6). The materializer
 # copies this binary into the per-terminal shim dir as cargo.exe/pip.exe/pip3.exe

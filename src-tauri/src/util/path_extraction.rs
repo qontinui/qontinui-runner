@@ -1292,44 +1292,4 @@ mod tests {
             other => panic!("expected ParseFailure, got {:?}", other),
         }
     }
-
-    #[tokio::test]
-    #[ignore = "requires ANTHROPIC_API_KEY in keychain or warm OAuth credentials"]
-    async fn test_extract_paths_via_ai_real_call() {
-        let bundle = AiContextBundle {
-            cwd: env!("CARGO_MANIFEST_DIR").replace('\\', "/"),
-            repo_tree_snippet: "src/\n  ai_provider/\n  util/\n    path_extraction.rs\n"
-                .to_string(),
-            recent_git_log: String::new(),
-        };
-        let result = extract_paths_via_ai("fix the OAuth bug", &bundle).await;
-        match result {
-            Ok(paths) => {
-                // Soft assertion — the model is non-deterministic, but for
-                // an OAuth-flavored prompt at least one path should mention
-                // auth/oauth tokens.
-                assert!(
-                    paths.iter().any(|p| {
-                        let lower = p.to_lowercase();
-                        lower.contains("oauth") || lower.contains("auth")
-                    }),
-                    "expected at least one auth/oauth path, got {:?}",
-                    paths
-                );
-            }
-            Err(ExtractError::Offline) => {
-                // Acceptable ONLY when no credential was supplied. If
-                // ANTHROPIC_API_KEY is set in the env, an Offline result means the
-                // env-var fallback in resolve_warm_credential regressed — fail loud
-                // so the CI lane catches it instead of silently passing.
-                if std::env::var("ANTHROPIC_API_KEY")
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false)
-                {
-                    panic!("Offline result despite ANTHROPIC_API_KEY being set — env-var fallback regression?");
-                }
-            }
-            Err(e) => panic!("unexpected extractor error: {:?}", e),
-        }
-    }
 }

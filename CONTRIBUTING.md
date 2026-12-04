@@ -439,7 +439,7 @@ Workflows in `.github/workflows/` split into three tiers. The authoritative list
   - `Clippy (windows)` — the `clippy-windows` job, split out of the matrix so it runs in **parallel** with `test (windows-latest)` instead of sitting on its critical path (~12 min saved there). It is not redundant with the ubuntu clippy: this repo has substantial `#[cfg(windows)]` code that is only compiled — hence only linted — on a Windows host, `clippy-tiers.yml` is ubuntu-only and advisory, and plain `cargo test` does not evaluate `[lints.clippy]` levels. Unlike the ubuntu leg's default-target clippy (and the local pre-push gate), it runs `cargo clippy --all-targets`, so a deny-tier lint in `#[cfg(test)]` code blocks a PR here, not on the ubuntu leg (qontinui-runner#2392). If this job is not required, Windows lint coverage exists but gates nothing.
   - `Frontend unit tests (vitest)` — the standalone `frontend-tests` job: lint, the component-action effect fixture, `pnpm run build` (`tsc` + `vite build`) and vitest. It is the Linux owner of those checks; the ubuntu `test` leg runs only `vite build` (for the Tauri build's `dist/`), and the windows leg keeps its own lint, build and vitest.
   - `seam-gate` — source-level assertion that the three `#[cfg(any(debug_assertions, feature = "test-fixtures"))]` anchors guarding the `/ui-bridge/test/*` injection seam are intact.
-  - `security` — `cargo audit --file Cargo.lock` (with the documented `--ignore`s) + `pnpm audit --audit-level=moderate`. Runs in parallel with the matrix; don't ignore it just because it's a separate context.
+  - `security` — `cargo audit --file Cargo.lock` (with the documented `--ignore`s). Runs in parallel with the matrix; don't ignore it just because it's a separate context. (It ran a non-gating `pnpm audit ... || true` until 2026-12; that was removed rather than kept unable to fail.)
 - `forbid-runner-schema.yml` → `forbid-runner-schema`. Cheap, fast, no excuse for letting it go red.
 - `secret-scan.yml` → `Gitleaks Secret Detection`.
 - `schema-pg-sql-fresh.yml` → `schema-fresh`, and `clorinde-bindings-fresh.yml` → `clorinde-fresh`. Both are **always-run shim jobs** that reflect the verdict of a paths-filtered verify job, so the context reports on every PR (green as a no-op when your PR doesn't touch the watched paths) rather than going missing. `schema-fresh` confirms the checked-in `schema.pg.sql.generated` matches a fresh `alembic upgrade head + pg_dump` against the current `qontinui-web` alembic chain; if it goes red, regenerate locally via `bash src-tauri/scripts/regenerate_schema_pg_sql.sh` and commit the result.
@@ -606,7 +606,7 @@ If a rule fires unexpectedly — e.g. a `.github/workflows/*.yml` job was rename
 
 - [ ] Local build / test passed on whatever platform you're authoring on (`pnpm install && pnpm run lint && pnpm run build`, `cargo fmt -- --check`, `cargo clippy -- -D warnings`, `cargo check`, relevant `cargo test`)
 - [ ] `ci.yml` `test` matrix green on each platform leg, OR red leg has a tracked exemption per "Platform escape valve" linked in the PR description
-- [ ] `ci.yml` `security` job green (cargo-audit + pnpm audit on ubuntu-latest)
+- [ ] `ci.yml` `security` job green (cargo-audit)
 - [ ] `forbid-runner-schema.yml` green
 - [ ] `schema-pg-sql-fresh.yml` green if it ran (or didn't run because no paths matched)
 - [ ] Any new red compared against current `main` and either confirmed-not-yours-with-link or fixed
