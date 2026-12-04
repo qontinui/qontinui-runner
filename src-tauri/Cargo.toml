@@ -57,7 +57,13 @@ schemars = "1"
 jsonschema = { version = "0.45", default-features = false }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["compat"] }
+# Agent Client Protocol client (the headless ACP lane, `acp_session/`). v1 only:
+# no `unstable_*` / v2-draft feature, and NOT `process` -- its `AcpAgent`
+# spawner can only ADD env to the child, never remove it, so the runner's
+# credential scrub (`finalize_headless_child_env`) could not apply. The child is
+# spawned by the runner itself and handed over as `ByteStreams`.
+agent-client-protocol = { version = "5", default-features = false }
 uuid = { version = "1.0", features = ["v4", "v5", "v7", "serde"] }
 thiserror = "2"
 anyhow = "1.0"
@@ -361,6 +367,12 @@ custom-protocol = ["tauri/custom-protocol"]
 # `cfg(debug_assertions)`; this feature is the explicit opt-in for
 # release-mode regression / smoke harnesses.
 test-fixtures = []
+# Verification hooks that deliberately break the runner for an arming check
+# (`QONTINUI_DEBUG_STOP_UI_PING`, `QONTINUI_DEBUG_BLOCK_APP_WORKERS_SECS`).
+# Temp/test runners only, never `default`: the fleet primary is built
+# `release-checked`, which keeps `debug_assertions` ON, so `debug_assertions`
+# is not a safe gate for a hook that must not ship in the primary.
+debug-hooks = []
 # Stream E (Flywheel) — coverage-growth loop. Gates `spec_authoring`,
 # the proposals endpoints, and the supervisor cron. Off by default for
 # spec-check v1.0 ship; the user-facing `--enable-spec-authoring` alias

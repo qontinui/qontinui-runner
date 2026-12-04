@@ -28,6 +28,10 @@ mod agent_daemons;
 // exact sibling of `agent_commands`. Named `agent_skills`, never `skills`:
 // `crate::skills` is the automation-template registry.
 mod agent_skills;
+// Plan `2026-11-13-acp-client-lane-for-acp-native-clis`: the headless ACP
+// client lane (Gemini CLI / OpenCode / Codex-via-codex-acp ...). Declared in the
+// bin only -- it spawns through `agent_runtime::finalize_headless_child_env`.
+mod acp_session;
 // One process-wide pooled `reqwest::Client` for the per-agent coord
 // daemons. Replaces per-request `Client::new()` on the tick paths, which
 // reuses no connection and burned the machine's whole ephemeral port
@@ -1641,6 +1645,10 @@ fn install_app_runtime() {
         .worker_threads(workers)
         .enable_all()
         .thread_name("app-rt")
+        // Names this runtime's SCHEDULER workers for the runtime-lag probe's
+        // attribution tally (tokio fires `on_thread_park` from workers only).
+        .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+        .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
         .build()
     {
         Ok(rt) => rt,
@@ -1655,12 +1663,30 @@ fn install_app_runtime() {
     };
 
     let handle = rt.handle().clone();
+    let lag_handle = rt.handle().clone();
     let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         tauri::async_runtime::set(handle);
     }))
     .is_ok();
 
     if installed {
+        // Plan 2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-
+        // is-starved-by-process-spawns, Phase 0: measure whether `app-rt` is
+        // being scheduled, from an OS thread it cannot starve. The attribution
+        // rig is built now, at boot, so a starvation capture never has to
+        // spawn its worker thread during the incident.
+        qontinui_runner_lib::runtime_lag::install_attribution(crate::paths::get_dev_logs_dir());
+        qontinui_runner_lib::runtime_lag::register_runtime(
+            qontinui_runner_lib::runtime_lag::APP_RUNTIME_NAME,
+            &lag_handle,
+            workers,
+        );
+        // Builds with the `debug-hooks` feature only (temp/test runners):
+        // `QONTINUI_DEBUG_BLOCK_APP_WORKERS_SECS=<n>` parks every `app-rt`
+        // worker once, for the Phase 0 / Phase 3 arming checks. The
+        // release-checked primary keeps debug_assertions on, so
+        // debug_assertions is not a safe gate; elsewhere this is a no-op.
+        qontinui_runner_lib::runtime_lag::debug_block_workers_from_env(&lag_handle, workers);
         // Held for the life of the process; `set` took only a Handle, so
         // DROPPING this runtime would shut down the one Tauri just published.
         // `install_app_runtime` runs exactly once, so the cell is empty here —
@@ -2130,6 +2156,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .thread_name("fleet-hb-rt")
+                .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+                .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
                 .build()
             {
                 Ok(rt) => rt,
@@ -2142,6 +2170,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
+                qontinui_runner_lib::runtime_lag::register_runtime(
+                    "fleet-hb-rt",
+                    &tokio::runtime::Handle::current(),
+                    1,
+                );
                 // Plan `2026-09-13-drained-runner-never-reaches-idle` D2: read
                 // this device's coord drain once at boot, before any restore or
                 // resume decides against the not-yet-read (Unknown) state. The
@@ -2156,6 +2189,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // The `runner_database` report rides this thread too: it must
+                // keep reporting when the box is in trouble, which is exactly
+                // when the publishers runtime is blocked.
+                fleet::database_report::spawn_database_report_publisher();
                 // Park this thread's runtime forever so the spawned
                 // interval task keeps ticking for the runner's lifetime.
                 std::future::pending::<()>().await;
@@ -2176,6 +2213,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 .worker_threads(1)
                 .enable_all()
                 .thread_name("fleet-pub-rt")
+                .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+                .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
                 .build()
             {
                 Ok(rt) => rt,
@@ -2189,6 +2228,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
+                qontinui_runner_lib::runtime_lag::register_runtime(
+                    "fleet-pub-rt",
+                    &tokio::runtime::Handle::current(),
+                    1,
+                );
                 // STARTUP-RESILIENCE (§8): the one-shot DeviceBudget publish,
                 // moved OFF the boot critical path (see the `publishers_thread_pg`
                 // comment up by the PG bootstrap). It's `await`-ed here on the
@@ -3699,6 +3743,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_record_open,
             commands::terminal::terminal_session_rebind_terminal,
             commands::terminal::terminal_set_title,
+            commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
@@ -5034,27 +5079,15 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // was N redundant PowerShell/`/proc` scans; `pid_alive`
                         // stays the only per-record syscall. FRESH, never the
                         // memo: this poll closes a record on an ABSENT `claude`.
-                        let asked_at_ms = chrono::Utc::now().timestamp_millis();
-                        let look_roots: Vec<u32> = std::iter::once(std::process::id())
-                            .chain(live.iter().filter_map(|i| i.pid).filter(|&p| p > 0))
-                            .collect();
-                        let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&look_roots).await;
+                        let live_terminal_pids: Vec<u32> =
+                            live.iter().filter_map(|i| i.pid).collect();
+                        let crate::session::tracking_health::PollTickLook {
+                            look,
+                            snap_captured_at_ms,
+                            tick_snapshot_ok,
+                        } = crate::session::tracking_health::poll_tick_look(&live_terminal_pids)
+                            .await;
                         let snap = look.snapshot();
-                        // Stamp the epoch with when the table's read began — a
-                        // lower bound on every row's observation — not with the
-                        // time it was asked for. A table no read produced
-                        // (observed_at_ms 0) is UNKNOWN and records nothing
-                        // (`tick_snapshot_ok` below).
-                        let snap_captured_at_ms = if snap.observed_at_ms > 0 {
-                            snap.observed_at_ms.min(asked_at_ms)
-                        } else {
-                            asked_at_ms
-                        };
-                        // A totally-empty system parent_map means the snapshot
-                        // helper failed, and a `stale` one is the last good
-                        // table, not this tick's → classify Skips every
-                        // matched record.
-                        let tick_snapshot_ok = !snap.is_unknown();
 
                         // D1 identity refresh. Claude Code's per-process
                         // registry is the ONLY source for the account + name an

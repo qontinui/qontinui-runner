@@ -211,10 +211,11 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
 
   const isTier2 = tier === "qontinui_account";
 
-  // Listen for the `web-integration-changed` Tauri event that the loopback
-  // callback handler implicitly fires (via `apply_web_integration_settings`).
-  // That event signals that token receipt completed in the browser; we
-  // re-read the tier and clear the spinner.
+  // Listen for the `web-integration-changed` Tauri event. Two Rust doors emit
+  // it: `save_web_integration_settings` (a Settings save), and
+  // `finalize_signed_in`, behind both sign-in commands (`cognito_sign_in` and
+  // `cognito_sign_in_password`), once the sign-in has rewritten the saved
+  // backend and the tier. Either way we re-read the tier and clear the spinner.
   useEffect(() => {
     const unlistenPromise = listen("web-integration-changed", () => {
       void refreshTier();

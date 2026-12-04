@@ -3728,32 +3728,44 @@ impl PgDb {
             }
         }
 
-        // Fix effectiveness
+        // Fix effectiveness: counted by verdict in SQL and folded through
+        // `FixVerdictCounts`. A NULL is unjudged, never effective.
         let mut reflection_fix_effectiveness = Vec::new();
-        if let Ok(rows) = conn.query(
-            r#"SELECT fix_type, source_agent,
-                 COUNT(*) as total,
-                 SUM(CASE WHEN effectiveness IS NULL OR effectiveness = 'effective' THEN 1 ELSE 0 END) as effective,
-                 SUM(CASE WHEN effectiveness = 'ineffective' THEN 1 ELSE 0 END) as ineffective,
-                 SUM(CASE WHEN effectiveness = 'caused_regression' THEN 1 ELSE 0 END) as caused_regression
+        let fix_rows = conn
+            .query(
+                &format!(
+                    r#"SELECT fix_type, source_agent, {}
              FROM reflection_fixes
-             WHERE created_at > $1
-             GROUP BY fix_type, source_agent ORDER BY total DESC"#,
-            &[&since],
-        ).await {
-            for r in &rows {
-                let total: i64 = r.get(2);
-                let effective: i64 = r.get(3);
-                reflection_fix_effectiveness.push(crate::meta_optimizer::failure_analysis::FixEffectivenessRecord {
-                    fix_type: r.get(0),
-                    source_agent: r.get(1),
-                    total,
-                    effective,
-                    ineffective: r.get(4),
-                    caused_regression: r.get(5),
-                    effectiveness_rate: if total > 0 { 100.0 * effective as f64 / total as f64 } else { 0.0 },
-                });
-            }
+             WHERE created_at > $1::TEXT::timestamptz
+             GROUP BY fix_type, source_agent ORDER BY COUNT(*) DESC"#,
+                    crate::reflection::fix_verdicts::COUNT_COLUMNS
+                ),
+                &[&since],
+            )
+            .await
+            .map_err(|e| format!("get_failure_analysis: fix effectiveness query: {e}"))?;
+        for r in &fix_rows {
+            let counts = crate::reflection::fix_verdicts::FixVerdictCounts::from_row(r, 2)
+                .map_err(|e| format!("get_failure_analysis: fix effectiveness row: {e}"))?;
+            let fix_type: String = r
+                .try_get(0)
+                .map_err(|e| format!("get_failure_analysis: fix_type: {e}"))?;
+            let source_agent: Option<String> = r
+                .try_get(1)
+                .map_err(|e| format!("get_failure_analysis: source_agent: {e}"))?;
+            reflection_fix_effectiveness.push(
+                crate::meta_optimizer::failure_analysis::FixEffectivenessRecord {
+                    fix_type,
+                    source_agent,
+                    total: counts.total(),
+                    effective: counts.effective,
+                    ineffective: counts.ineffective,
+                    caused_regression: counts.caused_regression,
+                    inconclusive: counts.inconclusive,
+                    unjudged: counts.unjudged,
+                    effectiveness_rate: counts.effective_rate().map(|rate| rate * 100.0),
+                },
+            );
         }
 
         // Generation quality
