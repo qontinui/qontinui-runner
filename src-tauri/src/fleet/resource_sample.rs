@@ -436,8 +436,9 @@ pub(crate) struct ResourceSample {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) spawn_gate_state: Option<String>,
     /// RFC 3339: since when the gate has been in [`Self::spawn_gate_state`],
-    /// where the runner knows it (an `unknown` episode's start; when coord
-    /// served a closing role). `None` where no start is recorded.
+    /// where the runner knows it (an `unknown` episode's start). `None` where
+    /// no start is recorded — including `role_closed`, whose only timestamp
+    /// is the last time coord served the role, not when the lane closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) spawn_gate_since: Option<String>,
     /// Why the gate is not `clear`, bounded to [`SPAWN_GATE_CAUSE_MAX_CHARS`]
@@ -455,6 +456,12 @@ pub(crate) struct ResourceSample {
     /// [`crate::fleet::dispatched_sessions`] (same plan, Phase 2.3). Host lane
     /// only. `None` (omitted) when the terminal registry cannot be read:
     /// UNKNOWN, never a fabricated zero.
+    ///
+    /// A FLOOR across a runner restart: a terminal pane re-adopted from its
+    /// PTY holder is counted only when its durable record proves the origin
+    /// (a gate continuation, by its sticky `gate_id`); a re-adopted unit
+    /// continuation or condition check is not counted, and a headless session
+    /// does not survive the restart at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) live_dispatched_sessions: Option<serde_json::Value>,
     /// Per-lane breakdown of THIS runner process's in-flight tracked blocking
@@ -636,7 +643,11 @@ impl SpawnGateFields {
             } else if snap.agent_lane_closed_by_role {
                 (
                     "role_closed",
-                    snap.dispatch_role_observed_at.map(rfc),
+                    // Not `dispatch_role_observed_at`: that is when coord LAST
+                    // served the role, which moves on every read, so it would
+                    // never say when the lane closed. The runner records no
+                    // first-seen instant, so the start is unknown.
+                    None,
                     Some(format!(
                         "dispatch_role:{}",
                         snap.dispatch_role.unwrap_or("unknown")
@@ -4844,6 +4855,23 @@ mod spawn_gate_tests {
         let f = SpawnGateFields::of(&snap);
         assert_eq!(f.state, "role_closed");
         assert_eq!(f.cause.as_deref(), Some("dispatch_role:ci_node"));
+    }
+
+    #[test]
+    fn role_closed_since_does_not_advance_as_the_role_is_read_again() {
+        let mut snap = snapshot_fixture(&CoordDrainState::Clear);
+        snap.agent_lane_closed_by_role = true;
+        snap.autonomous_spawns_allowed = false;
+        snap.dispatch_role = Some("bench");
+        snap.dispatch_role_observed_at = Some(at(1_764_000_000));
+        let first = SpawnGateFields::of(&snap);
+        // Coord serves the same closing role again, a minute later.
+        snap.dispatch_role_observed_at = Some(at(1_764_000_060));
+        let second = SpawnGateFields::of(&snap);
+        assert_eq!(first.state, "role_closed");
+        assert_eq!(second.state, "role_closed");
+        assert_eq!(first.since, second.since, "a re-read does not move since");
+        assert_eq!(first.since, None);
     }
 
     #[test]
