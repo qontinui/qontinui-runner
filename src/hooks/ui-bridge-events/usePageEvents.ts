@@ -537,7 +537,12 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
         case "click_by_text": {
           try {
             const outcome = runClickByTextRequest(
-              (payload.params || {}) as { text?: string; tag?: string; exact?: boolean },
+              (payload.params || {}) as {
+                text?: string;
+                tag?: string;
+                exact?: boolean;
+                index?: unknown;
+              },
             );
             await sendResponse({ requestId, type, ...outcome, timestamp: Date.now() });
           } catch (err) {
@@ -555,7 +560,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
         case "click_by_selector": {
           try {
             const outcome = runClickBySelectorRequest(
-              (payload.params || {}) as { selector?: string; index?: number | null },
+              (payload.params || {}) as { selector?: string; index?: unknown },
             );
             await sendResponse({ requestId, type, ...outcome, timestamp: Date.now() });
           } catch (err) {
