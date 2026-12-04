@@ -568,7 +568,8 @@ const KEY_FIELD_ROSTER: readonly string[] = [
 const NON_DOM_CHORD_ROSTER: Record<string, string> = {
   "components/ui-bridge/ActionExecutorView.test.ts":
     'unit test for the inspector\'s sendKeys field — `"ctrl+a"` is a key list the ' +
-    "inspector SENDS to a remote element through the UI Bridge SDK, parsed by parseKeys(). " +
+    "inspector SENDS to a remote element through the UI Bridge SDK: parseKeys() splits the " +
+    "field into that list and the SDK's normalizeKeyDescriptors parses each combo. " +
     "No listener in this app binds it.",
   "components/terminal/CommandPalette.tsx":
     'the palette\'s own rows carry a `shortcut: "Ctrl+Shift+P"` LABEL for display. ' +
