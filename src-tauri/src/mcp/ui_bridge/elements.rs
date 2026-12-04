@@ -4494,8 +4494,7 @@ async fn ui_bridge_type_into_handler_dispatch(
     // `ApiResponse::success({"typed": false, "error": "Parse error"})` — an
     // HTTP 200 for a call that demonstrably never ran. Report the runner-side
     // failure it actually is. `parse_eval_result` is the shared form of that
-    // rule, so the four sibling routes that kept the laundering arm answer the
-    // same way.
+    // rule (`page.rs` uses it too).
     let resolved = parse_eval_result("type-into", "element-resolution result", &raw)?;
 
     if resolved.get("found").and_then(|v| v.as_bool()) != Some(true) {

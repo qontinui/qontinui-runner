@@ -27,7 +27,6 @@ function outcome<T>(
     : { success: false, error: result.error, code: result.code };
 }
 
-/** Scroll into view, then click: what the direct HTTP handler's JS twin did. */
 /**
  * The SDK `CSS.escape`s `tag` (it is a tag NAME), so the documented default
  * `"*"` would select an element literally named `*` in a real browser and
@@ -37,6 +36,7 @@ function tagName(tag: string | undefined): string | undefined {
   return tag && tag !== "*" ? tag : undefined;
 }
 
+/** Scroll into view, then click: what the direct HTTP handler's JS twin did. */
 function scrollAndClick(el: HTMLElement): void {
   el.scrollIntoView({ block: "center" });
   el.click();
@@ -55,11 +55,37 @@ export function runFindByTextRequest(params: {
   );
 }
 
+/**
+ * Same rule as the HTTP door's `validate_index_param`: absent or `null` means
+ * "no index"; anything but a non-negative integer is refused, naming it. The
+ * SDK only tests `index > 0`, so `-1` would silently click the first match.
+ */
+function invalidIndex(index: unknown): TextActionOutcome<never> | null {
+  if (index === undefined || index === null) return null;
+  if (typeof index === "number" && Number.isInteger(index) && index >= 0) return null;
+  return {
+    success: false,
+    error: `'index' must be a non-negative integer, got ${JSON.stringify(index)}`,
+    code: "INVALID_PARAMS",
+  };
+}
+
 export function runClickByTextRequest(params: {
   text?: string;
   tag?: string;
   exact?: boolean;
+  index?: unknown;
 }): TextActionOutcome<{ clicked: true; element: ClickEcho }> {
+  // The HTTP door refuses `index` here; the relay door must not quietly
+  // click a different element than the caller asked for.
+  if (params.index !== undefined && params.index !== null) {
+    return {
+      success: false,
+      error:
+        "'index' is not supported on click-by-text (the first match is clicked); use click-by-selector with 'index'",
+      code: "INVALID_PARAMS",
+    };
+  }
   return outcome(
     clickByTextPrimitive(
       params.text,
@@ -71,10 +97,16 @@ export function runClickByTextRequest(params: {
 
 export function runClickBySelectorRequest(params: {
   selector?: string;
-  index?: number | null;
+  index?: unknown;
 }): TextActionOutcome<{ clicked: true; element: ClickEcho }> {
+  const bad = invalidIndex(params.index);
+  if (bad) return bad;
   return outcome(
-    clickBySelectorPrimitive(params.selector, params.index ?? undefined, scrollAndClick),
+    clickBySelectorPrimitive(
+      params.selector,
+      (params.index as number | null | undefined) ?? undefined,
+      scrollAndClick,
+    ),
   );
 }
 

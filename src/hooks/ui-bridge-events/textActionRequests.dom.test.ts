@@ -87,6 +87,37 @@ describe("click_by_selector §4.6", () => {
   it("requires a selector", () => {
     expect(runClickBySelectorRequest({})).toMatchObject({ success: false, code: "INVALID_PARAMS" });
   });
+
+  it("refuses an index that is not a non-negative integer, clicking nothing", () => {
+    mount(`<button class="b">one</button><button class="b">two</button>`);
+    const onClick = vi.fn();
+    for (const b of Array.from(document.querySelectorAll(".b"))) {
+      b.addEventListener("click", onClick);
+    }
+    for (const bad of [-1, 1.5, "1", true]) {
+      const r = runClickBySelectorRequest({ selector: ".b", index: bad });
+      expect(r).toMatchObject({ success: false, code: "INVALID_PARAMS" });
+      if (!r.success) expect(r.error).toContain("index");
+    }
+    expect(onClick).not.toHaveBeenCalled();
+  });
+
+  it("clicks the indexed match for a valid index", () => {
+    mount(`<button class="b">one</button><button class="b">two</button>`);
+    const r = runClickBySelectorRequest({ selector: ".b", index: 1 });
+    expect(r.success && r.data.element.text).toBe("two");
+  });
+});
+
+describe("click_by_text index", () => {
+  it("refuses index, as the HTTP door does, and clicks nothing", () => {
+    mount(`<button id="a">Go now</button>`);
+    const onClick = vi.fn();
+    document.getElementById("a")!.addEventListener("click", onClick);
+    const r = runClickByTextRequest({ text: "go now", tag: "button", index: 0 });
+    expect(r).toMatchObject({ success: false, code: "INVALID_PARAMS" });
+    expect(onClick).not.toHaveBeenCalled();
+  });
 });
 
 describe("scrub helpers", () => {
