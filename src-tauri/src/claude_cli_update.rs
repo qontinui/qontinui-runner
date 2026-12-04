@@ -1405,7 +1405,7 @@ async fn post_did_not_take(last: LastInstall, ledger: std::sync::Arc<ReportLedge
     let body = finding_body(&last, &device_id);
     let (base, _source) = qontinui_runner_lib::profiles::coord_base_with_source();
     let url = format!("{}/coord/agent-findings", base.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
     {

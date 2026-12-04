@@ -1,4 +1,4 @@
-//! The runner's DNS resolver for shared `reqwest` clients: the OPERATING
+//! The runner's DNS resolver for every async `reqwest` client: the OPERATING
 //! SYSTEM's resolver (`getaddrinfo`), run on a small bounded set of dedicated
 //! threads rather than on tokio's blocking pool.
 //!
@@ -37,13 +37,29 @@
 //! [`MAX_CONCURRENT_LOOKUPS`] permits. A stuck lookup can therefore hold one
 //! permit, never a blocking-pool slot.
 //!
-//! Build clients with [`client_builder`], which installs it:
+//! # Every async client goes through here
+//!
+//! Build clients with [`client_builder`] (in place of
+//! `reqwest::Client::builder()` / `reqwest::ClientBuilder::new()`) or
+//! [`client`] (in place of `reqwest::Client::new()`), both re-exported as
+//! `qontinui_runner_lib::outbound_net::{client_builder, client}`:
 //!
 //! ```ignore
-//! let client = qontinui_runner_lib::outbound_net::os_dns::client_builder()
+//! let client = qontinui_runner_lib::outbound_net::client_builder()
 //!     .timeout(std::time::Duration::from_secs(5))
 //!     .build()?;
 //! ```
+//!
+//! Per-client settings (timeouts, proxies, TLS roots, pool sizes) chain on the
+//! returned builder exactly as they did on the raw one: the resolver is the
+//! only thing these constructors set. The call sites are migrated in stages
+//! (coord finding 1d5d6c2e); the last stage denies the raw constructors in
+//! clippy and in a source scan under `cargo test`.
+//!
+//! `reqwest::blocking::Client` is NOT covered and need not be: a blocking
+//! client drives its requests on its own dedicated thread and runtime, so its
+//! `GaiResolver` lookups take that private runtime's blocking pool, never the
+//! main runtime's.
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -54,7 +70,17 @@ use tokio::sync::Semaphore;
 /// The most `getaddrinfo` calls this process runs at once through
 /// [`OsResolver`]. A lookup over the limit waits asynchronously for a permit;
 /// it does not take a thread while it waits.
-pub const MAX_CONCURRENT_LOOKUPS: usize = 8;
+///
+/// 32, not the 8 this started at when only four shared clients used it: every
+/// async `reqwest::Client` in the runner is being moved here (module doc), and
+/// reqwest keeps no DNS cache, so each new connection is a lookup. The bound
+/// exists to cap THREADS held by hung lookups; it must not become the
+/// throughput limit. A resolver that hangs for 5 s per query (the VPN shape in
+/// the module doc) would let 8 permits clear only 1.6 lookups/s, and every
+/// request queued behind them would hit [`LOOKUP_TIMEOUT`]. 32 short-lived
+/// threads in the worst case are cheap; tokio's blocking pool, which this
+/// replaces for these lookups, allows 512.
+pub const MAX_CONCURRENT_LOOKUPS: usize = 32;
 
 /// The longest [`OsResolver`] waits for one name, permit wait included. A
 /// Windows `getaddrinfo` against an unresponsive server can block well past
@@ -83,12 +109,24 @@ pub fn os_resolver() -> Arc<OsResolver> {
     RESOLVER.get_or_init(|| Arc::new(OsResolver)).clone()
 }
 
-/// A `reqwest::ClientBuilder` that resolves through [`OsResolver`]. Prefer it
-/// to a bare `reqwest::Client::builder()` for any new client: the default
-/// `GaiResolver` takes a slot on the calling runtime's blocking pool per
+/// A `reqwest::ClientBuilder` that resolves through [`OsResolver`] — the
+/// runner's way to start an async client (module doc). reqwest's default
+/// `GaiResolver` would take a slot on the calling runtime's blocking pool per
 /// lookup.
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().dns_resolver(os_resolver())
+}
+
+/// `client_builder().build()`, for the sites that used `reqwest::Client::new()`.
+///
+/// # Panics
+///
+/// Exactly where `reqwest::Client::new()` panics: when the TLS backend cannot
+/// be initialized or the system configuration cannot be loaded.
+pub fn client() -> reqwest::Client {
+    client_builder()
+        .build()
+        .expect("reqwest client with the OS resolver (the same build reqwest::Client::new() does)")
 }
 
 /// Resolve `host` through the OS resolver on a dedicated thread, holding one
@@ -269,6 +307,63 @@ mod tests {
         );
     }
 
+    /// What every migrated call site relies on: a client from
+    /// [`client_builder`] completes a request to a NAME (so a lookup happens)
+    /// while the runtime's blocking pool is exhausted. reqwest's default
+    /// `GaiResolver` would queue the lookup behind the parked task and miss the
+    /// deadline, so a `client_builder` that stopped installing [`OsResolver`]
+    /// reds this test.
+    #[test]
+    fn a_client_builder_client_requests_while_the_blocking_pool_is_exhausted() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nX-Os-Dns-Test: this-listener\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let parked = tokio::task::spawn_blocking(move || {
+                let _ = release_rx.recv();
+            });
+            let client = client_builder()
+                .no_proxy()
+                .build()
+                .expect("client");
+            let resp = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.get(format!("http://localhost:{port}/")).send(),
+            )
+            .await
+            .expect("the lookup must not queue behind the parked blocking task")
+            .expect("request through client_builder()");
+            assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+            // `localhost` may resolve to ::1 first; the marker proves the
+            // answer came from THIS IPv4 listener, not another process's.
+            assert_eq!(
+                resp.headers()
+                    .get("x-os-dns-test")
+                    .and_then(|v| v.to_str().ok()),
+                Some("this-listener")
+            );
+            release_tx.send(()).expect("release the parked task");
+            parked.await.expect("join the parked task");
+        });
+    }
+
     /// `reqwest` accepts the resolver and drives a real request through it.
     #[tokio::test]
     async fn a_reqwest_client_resolves_through_it() {
@@ -286,9 +381,8 @@ mod tests {
                     .await;
             }
         });
-        let client = reqwest::Client::builder()
+        let client = client_builder()
             .no_proxy()
-            .dns_resolver(os_resolver())
             .timeout(Duration::from_secs(10))
             .build()
             .expect("client");
