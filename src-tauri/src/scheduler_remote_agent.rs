@@ -373,9 +373,16 @@ pub(crate) fn classify_exit(
 
 /// Launch the run. Provisioning, account pin and the spawn happen HERE; the
 /// returned `completion` future owns the child and resolves when it ends.
+///
+/// `account` is the caller's choice of config dir. `None` (a scheduled tick)
+/// picks the most-available account. `Some(dir)` (a limit relaunch whose
+/// decision named an account) skips the picker and spawns the child under
+/// exactly that dir — the spawn's account override — so the picker, whose
+/// snapshot reads a failed probe as exhausted, cannot land it elsewhere.
 pub(crate) async fn launch(
     spec: RemoteAgentSpec,
     bound_port: Option<u16>,
+    account: Option<String>,
 ) -> Result<RemoteAgentLaunch, String> {
     let workdir = resolve_workdir(spec.working_directory.as_deref())?;
     let workdir_s = workdir.to_string_lossy().to_string();
@@ -412,11 +419,14 @@ pub(crate) async fn launch(
     }
 
     // Most-available account, so the child does not spawn under a
-    // quota-exhausted default and die on its first request.
-    let _ = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
-        crate::ai_provider::pick_best_account,
-    )
-    .await;
+    // quota-exhausted default and die on its first request — unless the
+    // caller already chose one, which the spawn override below pins.
+    if account.is_none() {
+        let _ = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
+            crate::ai_provider::pick_best_account,
+        )
+        .await;
+    }
 
     let session_id = uuid::Uuid::new_v4().to_string();
     let prompt = compose_prompt(&spec.prompt, &spec.mcp_connections);
@@ -428,10 +438,16 @@ pub(crate) async fn launch(
         &crate::settings::get_claude_session_permission(),
     )?;
 
-    let (mut child, preconditions) =
-        crate::agent_runtime::spawn_claude_child(&workdir_s, &prompt, None, coord_mcp, &args, true)
-            .await
-            .map_err(|e| format!("spawn scheduled session: {e:#}"))?;
+    let (mut child, preconditions) = crate::agent_runtime::spawn_claude_child(
+        &workdir_s,
+        &prompt,
+        account.as_deref(),
+        coord_mcp,
+        &args,
+        true,
+    )
+    .await
+    .map_err(|e| format!("spawn scheduled session: {e:#}"))?;
     // The account THIS child resolved, read from its own spawn preconditions:
     // the dir a limit hit cools. Never the shared resolved dir, which a
     // sibling spawn may have repointed by the time this child exits.
@@ -635,6 +651,41 @@ mod tests {
         ] {
             assert!(!launch.contains(ungated), "launch calls {ungated} ungated");
         }
+    }
+
+    /// A limit relaunch's account is pinned: `launch` hands `Some(account)` to
+    /// `spawn_claude_child` as the spawn's account override, and runs
+    /// `pick_best_account` only when no account was chosen. Pinned on the
+    /// source, because `launch` spawns a real `claude`.
+    #[test]
+    fn launch_pins_a_chosen_account_and_skips_the_picker() {
+        let src = include_str!("scheduler_remote_agent.rs").replace("\r\n", "\n");
+        let (_, launch) = src
+            .split_once("pub(crate) async fn launch(")
+            .expect("launch");
+        let (launch, _) = launch.split_once("\n}\n").expect("end of launch");
+        let (sig, body) = launch.split_once(") -> Result<").expect("signature");
+        assert!(sig.contains("account: Option<String>,"), "{sig}");
+
+        // The picker runs only under `account.is_none()`.
+        let (_, gated) = body
+            .split_once("if account.is_none() {")
+            .expect("the picker is gated on no chosen account");
+        let (gated, after_gate) = gated.split_once("\n    }\n").expect("gate ends");
+        assert!(gated.contains("crate::ai_provider::pick_best_account"));
+        assert_eq!(
+            body.matches("pick_best_account").count(),
+            1,
+            "no ungated pick"
+        );
+
+        // The spawn receives the chosen account as its override.
+        let (_, spawn) = after_gate
+            .split_once("crate::agent_runtime::spawn_claude_child(")
+            .expect("spawn after the gate");
+        let (args, _) = spawn.split_once(".await").expect("spawn args");
+        let args: Vec<&str> = args.split(',').map(str::trim).collect();
+        assert_eq!(args.get(2), Some(&"account.as_deref()"), "{args:?}");
     }
 
     /// A3: through that gate, an operator's checkout whose `.claude/` the
