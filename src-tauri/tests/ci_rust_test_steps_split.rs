@@ -245,10 +245,19 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // 2026-10-28-one-session-lifecycle-authority, Phase 37) is a separate
     // workspace member: a bare `cargo test --no-run` from `src-tauri` builds
     // only `qontinui-runner`'s tests, so the kernel's would never run in the
-    // required job nor reach the ingest. Both packages are named.
-    for package in ["-p qontinui-runner", "-p session-lifecycle"] {
+    // required job nor reach the ingest. So is the interim host CLI built on
+    // it (same plan, Phase 40). All three packages are named, each as a whole
+    // token: `-p session-lifecycle` is a prefix of `-p session-lifecycle-cli`,
+    // so a substring test would let the kernel's name go missing unnoticed.
+    let build_tokens: Vec<&str> = build_run.split_whitespace().collect();
+    for package in [
+        "-p qontinui-runner",
+        "-p session-lifecycle",
+        "-p session-lifecycle-cli",
+    ] {
+        let name = package.trim_start_matches("-p ");
         assert!(
-            build_run.contains(package),
+            build_tokens.windows(2).any(|w| w == ["-p", name]),
             "`{BUILD}` must build `{package}`'s tests: the required job runs \
              only the binaries the build half printed, so a package it does \
              not name has no tests in CI at all"
@@ -753,17 +762,22 @@ fn no_step_after_the_build_half_invokes_cargo_again() {
 fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     const FMT: &str = "Format Rust code check";
     const CLIPPY: &str = "Clippy check";
-    const CLIPPY_LINE: &str = "cargo clippy -p session-lifecycle --all-targets -- -D warnings";
+    // The kernel and the interim host CLI built on it (plan
+    // 2026-10-28-one-session-lifecycle-authority, Phase 40): both are sibling
+    // workspace members, both are gated the same way.
+    const PACKAGES: [&str; 2] = ["session-lifecycle", "session-lifecycle-cli"];
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
 
     let fmt = command_lines(find_step(&steps, FMT), FMT);
-    assert!(
-        fmt.lines()
-            .any(|l| l.trim() == "cargo fmt -p session-lifecycle -- --check"),
-        "`{FMT}` must check the session-lifecycle crate's formatting: `cargo fmt` \
-         from src-tauri does not reach a sibling workspace member. Body was:\n{fmt}"
-    );
+    for package in PACKAGES {
+        let line = format!("cargo fmt -p {package} -- --check");
+        assert!(
+            fmt.lines().any(|l| l.trim() == line),
+            "`{FMT}` must run `{line}`: `cargo fmt` from src-tauri does not reach \
+             a sibling workspace member. Body was:\n{fmt}"
+        );
+    }
 
     let clippy = find_step(&steps, CLIPPY);
     assert_eq!(
@@ -794,11 +808,14 @@ fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     }
 
     let body = command_lines(clippy, CLIPPY);
-    assert!(
-        body.lines().any(|l| l.trim() == CLIPPY_LINE),
-        "`{CLIPPY}` in the required `test` job must run `{CLIPPY_LINE}`. Body \
-         was:\n{body}"
-    );
+    for package in PACKAGES {
+        let line = format!("cargo clippy -p {package} --all-targets -- -D warnings");
+        assert!(
+            body.lines().any(|l| l.trim() == line),
+            "`{CLIPPY}` in the required `test` job must run `{line}`. Body \
+             was:\n{body}"
+        );
+    }
 
     let elsewhere: Vec<String> = ["holder-crates", "clippy-windows"]
         .into_iter()
