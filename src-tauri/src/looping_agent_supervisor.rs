@@ -2101,7 +2101,7 @@ async fn spawn_looping_agent_terminal(
         || {
             crate::terminal::page_placement::page_loads(
                 &terminal_manager,
-                crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+                crate::terminal::page_placement::lifecycle_store(app).as_deref(),
             )
         },
     );
