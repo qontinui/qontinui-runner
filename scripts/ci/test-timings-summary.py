@@ -77,8 +77,9 @@ def locate(name: str, binary: str, repo_root: Path, cache: dict) -> str:
     prefers `tests/<target>.rs`. Returns `?` when nothing matches.
     """
     leaf = name.rsplit("::", 1)[-1]
-    # Parameterised / generated names (`foo::case_1`, `foo - bar`) keep the
-    # leading identifier only.
+    # Generated names of the `foo - bar` shape keep the leading identifier only.
+    # (A `foo::case_1` parameterised name locates by its leaf `case_1`, which
+    # finds nothing and reads `?`; no such macro crate is a dependency today.)
     m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", leaf)
     if not m:
         return "?"
