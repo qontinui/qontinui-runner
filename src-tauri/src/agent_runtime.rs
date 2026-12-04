@@ -27258,7 +27258,10 @@ mod launch_hold_tests {
         for (class, want) in [
             (DeferClass::Unknown, "deferred_load:device_drain:unknown"),
             (DeferClass::Drained, "deferred_load:device_drain:drained"),
-            (DeferClass::RoleClosed, "deferred_load:device_drain:role_closed"),
+            (
+                DeferClass::RoleClosed,
+                "deferred_load:device_drain:role_closed",
+            ),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let c = calls.clone();
@@ -27277,13 +27280,16 @@ mod launch_hold_tests {
                     reason: want.to_string()
                 }
             );
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "authorized once, never re-polled");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "authorized once, never re-polled"
+            );
             // coord re-offers it: the reason is on the re-offerable prefix and
             // carries the same class a continuation's stamp does.
-            assert!(want.starts_with(DEFERRED_LOAD_REASON_PREFIX));
             assert_eq!(
-                &want[DEFERRED_LOAD_REASON_PREFIX.len()..],
-                drain_stamp_reason(class)
+                want.strip_prefix(DEFERRED_LOAD_REASON_PREFIX),
+                Some(drain_stamp_reason(class).as_str())
             );
         }
     }
