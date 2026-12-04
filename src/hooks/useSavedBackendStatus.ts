@@ -1,8 +1,19 @@
 /**
- * The saved-backend status the two OPERATOR sign-in surfaces (the in-app
- * WebIntegrationAuthBanner and Settings → Account) decide their sign-in target
- * from — one copy of the read, the `web-integration-changed` listener, the
- * issue-order guard and Retry, which each surface used to carry on its own.
+ * The saved-backend status read, shared by two kinds of consumer:
+ *
+ *   - The two OPERATOR sign-in surfaces (the in-app WebIntegrationAuthBanner
+ *     and Settings → Account) DECIDE their sign-in target from it — one copy
+ *     of the read, the `web-integration-changed` listener, the issue-order
+ *     guard and Retry, which each surface used to carry on its own.
+ *   - The two GATE screens (LoginScreen and the setup wizard's GithubRepoPicker,
+ *     whose `SignInButton` renders the line) are DISPLAY-ONLY consumers: they
+ *     read `decisionStatus` to name a BOUNDED sign-in target
+ *     (`SignInTargetLine`), use neither `retry` nor `reading`, and call
+ *     `refresh()` when one of their sign-ins settles, or a held sign-in is
+ *     dropped without running (`useRefreshOnSettle`): `finalize_signed_in`
+ *     rewrites the saved backend URL without emitting `web-integration-changed`,
+ *     and a dropped hold's own reads found the status unbounded. Their clicks decide the target afresh
+ *     through `resolveSignInDecision("gate")`, never from this hook.
  *
  * Returned fields (two stale-status readings, named, never a mode flag):
  *   - `lastStatus` — the last SUCCESSFUL read. A failed re-read keeps it. The
@@ -13,19 +24,31 @@
  *     `settingsFault` — the decision's re-readable arms), `known` otherwise.
  *   - `decisionStatus` — the status the sign-in target is decided from:
  *     `lastStatus` when `phase === "known"`, else `null`. Account displays it;
- *     both surfaces take the target from it.
+ *     both OPERATOR surfaces take their target from it; the gate screens only
+ *     display a bounded target drawn from it.
  *   - `reading` — true from a Retry until the LATEST-ISSUED read settles,
  *     whichever trigger issued it: a `web-integration-changed` read issued
  *     after the Retry supersedes the Retry's read, and "Reading…" stays up
  *     until that later read settles.
  *   - `retry()` — re-read the status; a no-op while `loading` or `reading`.
+ *   - `refresh()` — re-read the status, UNGATED and without setting `reading`:
+ *     the read is issued even while `loading` (it supersedes a still-pending
+ *     first read under the issue-order guard). For a consumer that knows the
+ *     saved status just changed — a gate screen whose sign-in settled. A no-op
+ *     only once unmounted.
+ *   - `refreshing` — true from a `refresh()` until the LATEST-ISSUED read
+ *     settles (ok or failed): while it is true, `lastStatus` predates the
+ *     change the caller knows of, so a gate screen shows no target. A read
+ *     issued after the refresh supersedes it and clears the flag when IT
+ *     settles, so a superseded refresh never leaves it stuck; nothing sets
+ *     state after unmount.
  *
  * A status missing the runner's verdict fields is `known` here: the operator
  * surfaces name that doubt beside the effective target before the click
  * (`signInTargetExplanation`), because a re-read cannot fix build skew.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -69,6 +92,8 @@ export interface SavedBackendStatusState<T extends SavedBackendStatus> {
   decisionStatus: T | null;
   reading: boolean;
   retry: () => void;
+  refresh: () => void;
+  refreshing: boolean;
 }
 
 export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBackendStatus>({
@@ -83,7 +108,11 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
   // `reading` is exactly "a Retry was made and the latest-issued read has not
   // settled" — a superseding read keeps it set until THAT read settles.
   const [retryArmed, setRetryArmed] = useState(false);
-  // Issue order of reads (mount + each `web-integration-changed` + Retry). Reads
+  // Set by `refresh()`; cleared, like `retryArmed`, only when the
+  // latest-issued read settles.
+  const [refreshArmed, setRefreshArmed] = useState(false);
+  // Issue order of reads (mount + each `web-integration-changed` + Retry +
+  // `refresh()`). Reads
   // overlap and may settle out of order; only the latest-issued may set state.
   const issuedSeq = useRef(0);
   // The live effect run's read, so `retry()` can issue one under the same
@@ -108,11 +137,13 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
           setLastStatus(next);
           setLatestFailed(false);
           setRetryArmed(false);
+          setRefreshArmed(false);
         },
         (err: unknown) => {
           if (!isLatest()) return;
           setLatestFailed(true);
           setRetryArmed(false);
+          setRefreshArmed(false);
           onReadErrorRef.current?.(err);
         },
       );
@@ -147,11 +178,53 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
     issueRead();
   }, [phase, reading]);
 
+  const refresh = useCallback(() => {
+    const issueRead = issueReadRef.current;
+    if (!issueRead) return;
+    setRefreshArmed(true);
+    issueRead();
+  }, []);
+
   return {
     lastStatus,
     phase,
     decisionStatus: phase === "known" ? lastStatus : null,
     reading,
     retry,
+    refresh,
+    refreshing: refreshArmed,
   };
+}
+
+/**
+ * Call `refresh` on a gate screen when the status it last read may no longer
+ * hold. `busy` is the screen's sign-in-in-flight flag; `held` is whether a
+ * fallback hold exists. Two edges fire, each once:
+ *
+ *   - SETTLE — `busy` goes true → false with no hold. Why: `finalize_signed_in`
+ *     rewrites `web_integration.backend_url` to the URL it signed in against
+ *     and emits no `web-integration-changed`, so the status read before the
+ *     sign-in is stale once it settles. A withheld click also drops `busy`,
+ *     but sets the hold in the same update, so it fires nothing — no sign-in
+ *     ran.
+ *   - RELEASE — `held` goes true → false while idle before AND after (the
+ *     hold was dropped without a run, e.g. an edit of the held credentials).
+ *     Why: the click's own reads just found the status unbounded, so the
+ *     status read before the click is not to be trusted. A hold released by
+ *     STARTING a run (Retry or production) sets `busy` in the same update, so
+ *     it fires nothing here; that run fires SETTLE once it ends.
+ *
+ * Never fires on mount: the previous values start at the mount-time ones. A
+ * layout effect, so the re-read (and the hook's `refreshing`) is under way
+ * before the frame is painted.
+ */
+export function useRefreshOnSettle(busy: boolean, held: boolean, refresh: () => void): void {
+  const previous = useRef({ busy, held });
+  useLayoutEffect(() => {
+    const was = previous.current;
+    const settled = was.busy && !busy && !held;
+    const released = was.held && !held && !was.busy && !busy;
+    if (settled || released) refresh();
+    previous.current = { busy, held };
+  }, [busy, held, refresh]);
 }

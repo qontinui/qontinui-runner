@@ -232,7 +232,15 @@ fn finish_stamp_is_the_earlier_of_the_two() {
 }
 
 fn s_of(r: &[TranscriptRecord], start: u64, now: u64) -> Vec<SelfCont> {
-    match selfconts_from(r, true, live(start), &Arrivals::default(), None, t(now)) {
+    match selfconts_from(
+        r,
+        true,
+        live(start),
+        &Arrivals::default(),
+        None,
+        &Tri::True,
+        t(now),
+    ) {
         SelfConts::Known(v) => v,
         SelfConts::Unknown(u) => panic!("{u:?}"),
     }
@@ -289,9 +297,10 @@ fn a_wakeup_armed_before_a_resume_is_lost_on_the_new_instance_t34() {
 
 #[test]
 fn loop_keepalive_rule_t3_t35() {
-    // A loop turn that ended with no ScheduleWakeup infers a keepalive.
+    // A FIRED loop tick that ended with no ScheduleWakeup infers a keepalive at
+    // turn end + 1,200 s rounded UP to the minute (E-CR1 CR-1, CR-2).
     let r = [
-        open(0, TurnOrigin::Human),
+        open(0, TurnOrigin::Scheduled),
         rec(
             100,
             RecordKind::TurnEnd {
@@ -302,7 +311,34 @@ fn loop_keepalive_rule_t3_t35() {
     ];
     let s = s_of(&r, 0, 200);
     assert_eq!(s.len(), 1);
-    assert!(matches!(s[0], SelfCont::KeepaliveInferred { at, .. } if at == t(100 + 1_200_000)));
+    assert!(matches!(s[0], SelfCont::KeepaliveInferred { at, .. } if at == t(21 * 60_000)));
+    // A TYPED `/loop` tick that declines arms nothing (CR-1: the architecture's
+    // rule as first written armed one; E-CR1's `typed_tick_arms` mutation).
+    let typed = [
+        open(0, TurnOrigin::Human),
+        rec(
+            100,
+            RecordKind::TurnEnd {
+                loop_turn: true,
+                keepalive_fired: false,
+            },
+        ),
+    ];
+    assert!(s_of(&typed, 0, 200).is_empty());
+    // With the keepalive flag off the fired tick arms nothing either (the loop
+    // has ended), and with it unreadable S is UNKNOWN for the window.
+    let read = |flag: Tri, now: u64| {
+        selfconts_from(&r, true, live(0), &Arrivals::default(), None, &flag, t(now))
+    };
+    assert_eq!(read(Tri::False, 200), SelfConts::Known(vec![]));
+    assert!(matches!(
+        read(Tri::unknown("flag", "x"), 200),
+        SelfConts::Unknown(_)
+    ));
+    assert_eq!(
+        read(Tri::unknown("flag", "x"), 21 * 60_000 + 11 * 60_000),
+        SelfConts::Known(vec![])
+    );
     // A keepalive-FIRED tick that ends without ScheduleWakeup arms nothing.
     let r = [
         open(0, TurnOrigin::Scheduled),
@@ -372,8 +408,8 @@ fn loop_keepalive_rule_t3_t35() {
 }
 
 #[test]
-fn crons_expire_after_seven_days_unless_durable() {
-    let create = |durable: bool| {
+fn crons_expire_at_their_max_age_unless_durable() {
+    let create_aged = |durable: bool, max_age: Option<Dur>| {
         rec(
             0,
             RecordKind::ToolUse(ToolUse::CronCreate {
@@ -382,13 +418,21 @@ fn crons_expire_after_seven_days_unless_durable() {
                 interval: Some(Dur::mins(5)),
                 recurring: true,
                 durable,
+                max_age,
             }),
         )
     };
+    let create = |durable: bool| create_aged(durable, None);
     let day = 86_400_000;
-    assert_eq!(s_of(&[create(false)], 0, 6 * day).len(), 1);
-    assert!(s_of(&[create(false)], 0, 8 * day).is_empty());
-    assert_eq!(s_of(&[create(true)], 0, 8 * day).len(), 1);
+    // The result's `maxAgeMs` is read (E-CR1 CR-5); absent, 30 days.
+    assert_eq!(
+        s_of(&[create_aged(false, Some(Dur::days(7)))], 0, 6 * day).len(),
+        1
+    );
+    assert!(s_of(&[create_aged(false, Some(Dur::days(7)))], 0, 8 * day).is_empty());
+    assert_eq!(s_of(&[create(false)], 0, 8 * day).len(), 1);
+    assert!(s_of(&[create(false)], 0, 31 * day).is_empty());
+    assert_eq!(s_of(&[create(true)], 0, 31 * day).len(), 1);
     // CronDelete clears it.
     let r = [
         create(false),
@@ -455,7 +499,8 @@ fn pending_messages_and_in_flight_deliveries_arm_s_t26() {
         }],
         in_flight: vec!["d".into()],
     };
-    let SelfConts::Known(v) = selfconts_from(&[], true, live(0), &arr, None, t(1)) else {
+    let SelfConts::Known(v) = selfconts_from(&[], true, live(0), &arr, None, &Tri::True, t(1))
+    else {
         panic!()
     };
     assert!(v.contains(&SelfCont::PendingMessage {
@@ -468,7 +513,15 @@ fn pending_messages_and_in_flight_deliveries_arm_s_t26() {
 #[test]
 fn an_unreadable_transcript_makes_s_and_p_unknown() {
     assert!(matches!(
-        selfconts_from(&[], false, live(0), &Arrivals::default(), None, t(1)),
+        selfconts_from(
+            &[],
+            false,
+            live(0),
+            &Arrivals::default(),
+            None,
+            &Tri::True,
+            t(1)
+        ),
         SelfConts::Unknown(_)
     ));
     assert!(matches!(
@@ -533,7 +586,7 @@ fn a_limit_with_a_live_countdown_is_armed_and_without_one_withdrawn_t4_t33() {
 }
 
 #[test]
-fn a_real_turn_after_the_error_ends_parking() {
+fn a_reply_that_ran_after_the_error_ends_parking_a_delivered_prompt_does_not() {
     let r = [rec(
         100,
         RecordKind::ApiError(ApiClass::Retryable(ApiErrorKind::Overloaded)),
@@ -542,12 +595,20 @@ fn a_real_turn_after_the_error_ends_parking() {
         parked_from(&r, true, live(0), t(200)),
         Parked::ApiError { .. }
     ));
+    // E-LM1 §5.1: a delivered prompt (here a `--resume` task-notification) with
+    // no reply after it leaves the session parked.
     let r = [
         rec(
             100,
             RecordKind::ApiError(ApiClass::Auth(AuthError::AuthenticationFailed)),
         ),
-        open(150, TurnOrigin::Human),
+        open(150, TurnOrigin::TaskNotification),
     ];
+    assert!(matches!(
+        parked_from(&r, true, live(0), t(200)),
+        Parked::Auth { .. }
+    ));
+    let mut r = r.to_vec();
+    r.push(rec(160, RecordKind::Reply));
     assert_eq!(parked_from(&r, true, live(0), t(200)), Parked::None);
 }

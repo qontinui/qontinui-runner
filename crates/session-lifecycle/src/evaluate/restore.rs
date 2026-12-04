@@ -21,6 +21,7 @@
 //! - **An unreadable authority reads `agent_run`** (m4-1): the strictest
 //!   reading restores the most and applies no operator-only class.
 
+use crate::mutation::{mutated, Mutation};
 use crate::state::{Mode, Tri};
 
 /// A restart's authority, DERIVED by [`derive_authority`].
@@ -57,13 +58,20 @@ pub fn derive_authority(p: &ApprovalProof) -> Authority {
     if !p.readable {
         return Authority::AgentRun;
     }
+    if mutated(Mutation::TrustManifestLabel) {
+        if let Some(label) = p.label {
+            return label;
+        }
+    }
     match p.label {
         Some(Authority::OperatorApproved)
             if p.answered_approve_for_device_and_build && !p.consumed_by_previous_boot =>
         {
             Authority::OperatorApproved
         }
-        Some(Authority::OperatorPrepared) if p.prepared_build_matches => {
+        Some(Authority::OperatorPrepared)
+            if p.prepared_build_matches || mutated(Mutation::HonourStalePrepare) =>
+        {
             Authority::OperatorPrepared
         }
         _ => Authority::AgentRun,
@@ -140,18 +148,26 @@ impl SessionClosedRecord {
 /// `restore_class(row, authority)`; tested r3 -> r2 -> r1.
 pub fn restore_class(row: &ManifestRow, authority: Authority) -> RestoreClass {
     // Under agent_run every row is r1; r2 and r3 are operator-only (R3-E).
-    if authority == Authority::AgentRun {
+    if authority == Authority::AgentRun && !mutated(Mutation::R2R3UnderAgentRun) {
         return RestoreClass::R1;
     }
+    if authority == Authority::OperatorApproved && mutated(Mutation::RestoreAllUnderApproved) {
+        return RestoreClass::R1;
+    }
+    let cleared = row.stop_verdict == StopVerdict::Cleared
+        || (row.stop_verdict == StopVerdict::Untaken && mutated(Mutation::MissingRecheckCleared));
+    let arrival = row.arrival_after_stamp && !mutated(Mutation::SkipBootPromotion);
+    let approved = authority == Authority::OperatorApproved
+        || (authority == Authority::AgentRun && mutated(Mutation::R2R3UnderAgentRun));
     // r3: executor-run operator_approved restart, a finish whose full guard read
     // True at the stop under an armed close arm, nothing arrived since.
-    if authority == Authority::OperatorApproved
+    if approved
         && row.executor_run
         && row.finished
         && row.mode == Mode::Unattended
         && row.close_arm_armed
-        && row.stop_verdict == StopVerdict::Cleared
-        && !row.arrival_after_stamp
+        && cleared
+        && !arrival
     {
         return RestoreClass::R3;
     }
@@ -167,6 +183,14 @@ pub fn restore_class(row: &ManifestRow, authority: Authority) -> RestoreClass {
             mode_unknown: true,
             effort_held: row.effort_above_baseline,
         },
+        Mode::Unattended
+            if row.effort_above_baseline && mutated(Mutation::HoldEffortRowForClick) =>
+        {
+            RestoreClass::R2 {
+                mode_unknown: false,
+                effort_held: true,
+            }
+        }
         Mode::Unattended => RestoreClass::R1,
     }
 }

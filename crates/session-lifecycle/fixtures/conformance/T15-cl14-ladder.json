@@ -1,0 +1,73 @@
+{
+ "id": "T15",
+ "cell": "cl14-ladder",
+ "title": "the 38 coord-finished sessions of 17:4xZ replayed: the ladder's end point, a pinned literal",
+ "source": {
+  "kind": "measured",
+  "sessions": [
+   "048f3a8e",
+   "1b7c2a38",
+   "20cfe43d",
+   "26196b93",
+   "2b289558",
+   "2f4707f5",
+   "36683718",
+   "375a50a7",
+   "3762b127",
+   "460934fe",
+   "46d5fc0b",
+   "4c908130",
+   "4d0470ce",
+   "4e7f7531",
+   "5b262516",
+   "63817cc8",
+   "695a9cb0",
+   "6a224a8c",
+   "6adcab5b",
+   "6b4b3e0a",
+   "7e2cdb0d",
+   "81f45df1",
+   "88f8ceae",
+   "8f869894",
+   "b165b863",
+   "b190ba60",
+   "b42b52d8",
+   "b51d52bf",
+   "beb09bc4",
+   "bfd3c61e",
+   "cc2ff6d6",
+   "d20c0c3b",
+   "dce7cc39",
+   "df4c66e0",
+   "e4785124",
+   "e99bf451",
+   "efacfa99",
+   "f116bbce"
+  ],
+  "row": "| T15 | the 38 coord-finished sessions of 17:4xZ (CL-14), 28 root-cwd, replayed with the root repository moved aside | the verified ladder's end point: ~29 pass G1-G7 with the fixes, **≤ 26** after G2 — a ceiling, because the measured 26 excluded `isMeta` records (`cond4.py`), so peer, own-child and cron-fired revivals were not counted; P13 recomputes it under §2.1's R and pins the result as a literal; the 3 sessions whose transcripts show git mutations of primaries (`b190ba60`, `b165b863`, `e99bf451`) are judged on those primaries | judge root sessions by attribution alone; exclude `isMeta` records from R |",
+  "facts": {},
+  "files": [
+   {
+    "path": "fixtures/cl14/cond3_verdicts.json",
+    "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+   },
+   {
+    "path": "fixtures/cl14/finished39.json",
+    "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+   },
+   {
+    "path": "fixtures/cl14/sw38_sessions.json",
+    "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+   },
+   {
+    "path": "fixtures/cl14/ws38.json",
+    "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+   },
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "ignore": "decision surface lands in Phase 39: the CL-14 ladder replay with T15's ceiling recomputed under §2.1's R and pinned"
+}

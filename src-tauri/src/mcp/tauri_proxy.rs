@@ -1070,6 +1070,10 @@ mod terminal_create_coord_wiring_tests {
         let session = Arc::new(crate::terminal::session::tests::make_test_session(
             Arc::new(std::sync::Mutex::new(Vec::new())),
         ));
+        // A LIVE pane, so the arm's live create is what this exercises; dead
+        // again on every exit, or the fixture's `Drop` runs `close()`.
+        session.set_alive_for_test(true);
+        let _dead_again = scopeguard::guard(session.clone(), |s| s.set_alive_for_test(false));
         let info = session.info();
         tm.insert_for_test(&info.id, session);
 
@@ -1099,6 +1103,11 @@ mod terminal_create_coord_wiring_tests {
             .unwrap_or_else(|| panic!("coord-session must be non-null: {body}"));
         let coord = uuid::Uuid::parse_str(coord).expect("a uuid");
         assert_eq!(tm.get(&id).unwrap().coord_session_id(), Some(coord));
+        assert_eq!(
+            fx.registry.describe_by_id(coord).unwrap().state,
+            crate::session::SessionState::Active,
+            "a live create leaves an active row"
+        );
     }
 }
 
