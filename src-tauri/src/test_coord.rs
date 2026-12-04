@@ -345,7 +345,7 @@ mod tests {
         let _amb = isolate();
         let _proxies = loopback_only_proxies();
         let coord = ScriptedCoord::start(vec![("/x", vec![(200, "{}".to_string())])]).await;
-        let client = reqwest::Client::new();
+        let client = qontinui_runner_lib::outbound_net::client();
         client
             .post(format!("{}/x/1", coord.base))
             .bearer_auth("tok")

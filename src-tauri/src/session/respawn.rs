@@ -2338,7 +2338,7 @@ mod tests {
         let store = Arc::new(
             SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap(),
         );
-        let http = reqwest::Client::new();
+        let http = qontinui_runner_lib::outbound_net::client();
         let pending = PendingRespawn {
             source_session_id: Uuid::new_v4(),
             target_device_id: Uuid::new_v4(),
