@@ -878,7 +878,8 @@ jobs:
             librsvg2-dev \
             libdbus-1-dev \
             libatspi2.0-dev \
-            at-spi2-core
+            at-spi2-core \
+            zsh
 
       # Hosted ubuntu runners ship only ~14 GB free on /. This workspace's
       # Rust dep tree (atspi/zbus, image codecs, tree-sitter, sentry) plus the
@@ -1094,8 +1095,10 @@ jobs:
           cd src-tauri
           cargo fmt -- --check
           # The session-lifecycle kernel crate is a separate workspace member,
-          # which a bare `cargo fmt` from src-tauri does not reach.
+          # which a bare `cargo fmt` from src-tauri does not reach; so is the
+          # interim host CLI built on it (lifecycle plan Phase 40).
           cargo fmt -p session-lifecycle -- --check
+          cargo fmt -p session-lifecycle-cli -- --check
 
       - name: Clippy check
         # UBUNTU ONLY. Windows clippy moved to the parallel `clippy-windows`
@@ -1129,11 +1132,14 @@ jobs:
         # so it is linted here, in this REQUIRED step: all targets (a small
         # pure crate whose tests are most of it, and which compiles none of
         # src-tauri), and `-D warnings`, so its own [lints] table's warn tiers
-        # are fatal. Pinned by src-tauri/tests/ci_rust_test_steps_split.rs.
+        # are fatal. The interim host CLI `qontinui-lifecycle` (same plan,
+        # Phase 40; crates/session-lifecycle-cli) is linted the same way, for
+        # the same reasons. Pinned by src-tauri/tests/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
           cargo clippy
           cargo clippy -p session-lifecycle --all-targets -- -D warnings
+          cargo clippy -p session-lifecycle-cli --all-targets -- -D warnings
 
       # Run the suite under DELIBERATELY POISONED ambient state, on both legs.
       #
@@ -1513,8 +1519,11 @@ jobs:
           # Phase 2a) builds its tests HERE, so its binaries are among the
           # `Executable` lines the run half executes and reach the test-results
           # ingest. Its fixtures are embedded at compile time, so the run half's
-          # `src-tauri` cwd does not matter to it. Pinned by the shape test.
-          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          # `src-tauri` cwd does not matter to it. `-p session-lifecycle-cli`:
+          # the interim host CLI on that kernel (same plan, Phase 40), built
+          # here for the same reason, on both legs, so it compiles on Windows
+          # too; its fixtures are embedded the same way. Pinned by the shape test.
+          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
         shell: bash
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 1:
@@ -1650,6 +1659,13 @@ jobs:
         shell: bash
         env:
           QONTINUI_DISABLE_KEYCHAIN: "1"
+          # The hosted Ubuntu leg installs zsh (`Install dependencies (Ubuntu)`),
+          # so there the shell-integration marks test must run its zsh cases
+          # rather than skip them; a skip on that leg fails the test
+          # (`spawn_prompt.rs` `shell_integration_marks_every_typed_command`).
+          # Elsewhere (self-hosted, macOS, Windows) zsh may be absent and a skip
+          # stays a skip.
+          QONTINUI_REQUIRE_ZSH_MARKS: ${{ (matrix.platform == 'ubuntu-22.04' && runner.environment == 'github-hosted') && '1' || '' }}
         run: |
           # KEEP THIS `cd`. It looks dead — every recovered path below is
           # absolute — but it is now the ONLY thing reproducing cargo's own
@@ -3088,6 +3104,44 @@ jobs:
         # it is not done here. Re-assess immediately if the runner starts
         # signing with an ES256/ES384 key, or starts using a P-256/P-384
         # private key through elliptic-curve 0.13 anywhere.
+        #
+        # --ignore RUSTSEC-2026-0620: curve25519-dalek 4.1.3, wrong results
+        # from scalar multiplication on an attacker-chosen point in the
+        # AVX-512 backend (x86_64 only). Dated 2026-11-29; from its
+        # publication it red-ed `security` on every runner PR without any
+        # change to Cargo.lock (first: #3356).
+        #
+        # NOT UPGRADABLE FROM HERE. The fix is >= 5.1.0, a semver-MAJOR bump.
+        # curve25519-dalek enters through exactly one chain, the restate one
+        # described under RUSTSEC-2026-0387 above:
+        #
+        #   qontinui-runner (default `restate` feature) -> restate-sdk 0.10
+        #     -> restate-sdk-shared-core 0.10.0 (`request_identity`)
+        #     -> jsonwebtoken 10.4.0 (ed25519-dalek ^2.1.1)
+        #     -> ed25519-dalek 2.2.0 (curve25519-dalek ^4)
+        #     -> curve25519-dalek 4.1.3
+        #
+        # NOT COMPILED. On 4.0.0-4.1.3 the AVX-512 backend exists only in a
+        # NIGHTLY build: every AVX-512 path is
+        # `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`, and
+        # 4.1.3's build.rs emits `nightly` only when rustc's channel is
+        # Nightly. The runner builds on stable everywhere: rust-toolchain.toml
+        # pins 1.95.0, every workflow installs 1.95.0 or `@stable` (which that
+        # file then overrides), and none installs nightly (the `Clippy
+        # nightly` job is a scheduled run on 1.95.0). No config sets a dalek
+        # backend cfg or `-C target-cpu`. The serial, fiat and AVX2
+        # backends, the only ones a stable build can select, are unaffected
+        # per the advisory. It is also unreachable: the one caller is the
+        # EdDSA check in request_identity, which runs only when
+        # `.identity_key(..)` is set, and runner code never calls it.
+        #
+        # Drop this ignore when restate-sdk takes jsonwebtoken >= 12
+        # (ed25519-dalek ^3 -> curve25519-dalek ^5, which resolves 5.1.0). As
+        # of 2026-11-29 the latest, restate-sdk 0.13.0, still reaches
+        # jsonwebtoken ^10.3 via restate-sdk-shared-core =8.2.0.
+        # Re-assess immediately if the runner is ever built on a nightly
+        # toolchain, or if it starts verifying Ed25519 signatures or doing
+        # Edwards/Ristretto arithmetic on input it does not control.
         run: |
           # --locked: install cargo-audit against its OWN bundled Cargo.lock.
           # Without it, cargo resolves cargo-audit's transitive deps to latest
