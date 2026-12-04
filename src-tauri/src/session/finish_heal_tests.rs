@@ -740,10 +740,7 @@ fn a_session_with_no_finish_mark_reports_null_with_a_reason_not_false() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(SessionLifecycleStore::open(dir.path().join("lifecycle.json")).unwrap());
     store.record_open(test_open_record("no-mark"));
-    let fetch = fetch_from_body_for_test(
-        body("no-mark", json!("finished"), json!(AFTER), ROW),
-        1,
-    );
+    let fetch = fetch_from_body_for_test(body("no-mark", json!("finished"), json!(AFTER), ROW), 1);
     let rb = observe_from(&store, None, "no-mark", &fetch, Utc::now());
     let resp = session_status_json(&store.get("no-mark").unwrap(), &rb);
     assert_eq!(resp["session"]["finishSynced"], json!(null), "{resp}");
