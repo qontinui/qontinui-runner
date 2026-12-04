@@ -88,10 +88,17 @@ jobs:
 
       # screenshot_service.py imports qontinui_schemas.common, so the bridge tests
       # need the sibling. Only through the sanctioned materialiser
-      # (forbid-sibling-clone.yml); it honours .github/sibling-pins.conf and lands
-      # at $GITHUB_WORKSPACE/../qontinui-schemas.
+      # (forbid-sibling-clone.yml); it honours .github/sibling-pins.conf. It lands
+      # under the job's temp dir, NOT the default `$GITHUB_WORKSPACE/..`: on the
+      # light self-hosted lane `_work/qontinui-runner/` survives between jobs, so
+      # a previous job's sibling is already there and the action refuses to
+      # overwrite it (first run of this step, job 145354104651). The runner
+      # empties RUNNER_TEMP at every job start, and nothing here path-depends on
+      # the sibling's location: pip installs it from this path.
       - name: Check out sibling qontinui-schemas
         uses: ./.github/actions/checkout-sibling
+        with:
+          path: ${{ runner.temp }}/qontinui-schemas
 
       - uses: actions/setup-python@v5
         with:
@@ -107,7 +114,7 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/python" -m pip install pytest numpy pillow \
             "opencv-python-headless==4.13.0.92" "requests==2.34.2" "truststore==0.10.4" \
-            "fastapi==0.136.3" "uvicorn==0.38.0" "$GITHUB_WORKSPACE/../qontinui-schemas"
+            "fastapi==0.136.3" "uvicorn==0.38.0" "$RUNNER_TEMP/qontinui-schemas"
 
       - name: Run the command-table and temp-debug-log guards
         # conftest.py imports `models`, so pytest must run from python-bridge/.
