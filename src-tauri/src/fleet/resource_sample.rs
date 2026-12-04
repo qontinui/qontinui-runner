@@ -628,7 +628,11 @@ impl SpawnGateFields {
         let rfc = |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339();
         let (state, since, cause): (&'static str, Option<String>, Option<String>) =
             if snap.boot_read_pending {
-                ("unknown", snap.since.map(rfc), Some("boot_read_pending".into()))
+                (
+                    "unknown",
+                    snap.since.map(rfc),
+                    Some("boot_read_pending".into()),
+                )
             } else if snap.agent_lane_closed_by_role {
                 (
                     "role_closed",
@@ -646,9 +650,7 @@ impl SpawnGateFields {
                         ("drained", None, snap.reason.clone())
                     }
                     "clear" | "drained" if snap.autonomous_spawns_allowed => ("clear", None, None),
-                    "clear" | "drained" => {
-                        ("unknown", None, Some("dispatch_role_unknown".into()))
-                    }
+                    "clear" | "drained" => ("unknown", None, Some("dispatch_role_unknown".into())),
                     other => ("unknown", None, Some(format!("unrecognised_state:{other}"))),
                 }
             };
@@ -665,10 +667,7 @@ impl SpawnGateFields {
 
 /// `s` cut to at most `max` characters, always on a char boundary.
 pub(crate) fn bound_chars(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((cut, _)) => s[..cut].to_string(),
-        None => s.to_string(),
-    }
+    s.chars().take(max).collect()
 }
 
 /// One lane's saturation reading — a **complete** count/ceiling pair plus the
@@ -4814,7 +4813,10 @@ mod spawn_gate_tests {
         snap.deferred_count = 7;
         let f = SpawnGateFields::of(&snap);
         assert_eq!(f.state, "unknown");
-        assert_eq!(f.cause.as_deref(), Some("3 consecutive failed drain read(s)"));
+        assert_eq!(
+            f.cause.as_deref(),
+            Some("3 consecutive failed drain read(s)")
+        );
         assert_eq!(f.since.as_deref(), Some(since.to_rfc3339().as_str()));
         assert_eq!(f.deferred_autonomous_count, 7);
     }
@@ -4909,6 +4911,9 @@ mod spawn_gate_tests {
 
     #[test]
     fn the_host_lane_carries_the_gate_and_wsl_omits_all_of_it() {
+        // `collect_host_lane` resolves settings; hold the isolated ambient so
+        // that read never lands in a directory another test owns.
+        let _amb = crate::test_env::isolated_ambient();
         let wsl = parse_meminfo("MemTotal: 1024 kB\n", "Ubuntu-24.04".to_string()).expect("parses");
         assert_eq!(wsl.lane, "wsl");
         let wsl_json = serde_json::to_value(&wsl).expect("serializes");
@@ -4926,7 +4931,10 @@ mod spawn_gate_tests {
         }
 
         let host = collect_host_lane();
-        let state = host.spawn_gate_state.as_deref().expect("host lane carries the gate");
+        let state = host
+            .spawn_gate_state
+            .as_deref()
+            .expect("host lane carries the gate");
         assert!(
             ["clear", "drained", "unknown", "role_closed", "not_enrolled"].contains(&state),
             "{state} is outside the published vocabulary"

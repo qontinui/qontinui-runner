@@ -64,8 +64,7 @@ pub(crate) fn dispatch_source_key(origin: SpawnOrigin) -> Option<&'static str> {
 }
 
 /// Live headless coord-dispatched sessions, by `by_source` key.
-static HEADLESS: LazyLock<Mutex<BTreeMap<&'static str, usize>>> =
-    LazyLock::new(Default::default);
+static HEADLESS: LazyLock<Mutex<BTreeMap<&'static str, usize>>> = LazyLock::new(Default::default);
 
 /// RAII count of one live headless coord-dispatched session. Hold it across
 /// the await that lives as long as the child; dropping it un-counts the
@@ -216,9 +215,15 @@ mod tests {
         let g1 = HeadlessDispatchGuard::for_origin(SpawnOrigin::UnitContinuation)
             .expect("unit continuation is coord-dispatched");
         let g2 = HeadlessDispatchGuard::enter("unit_continuation");
-        assert_eq!(headless_counts().get("unit_continuation"), Some(&(before + 2)));
+        assert_eq!(
+            headless_counts().get("unit_continuation"),
+            Some(&(before + 2))
+        );
         drop(g1);
-        assert_eq!(headless_counts().get("unit_continuation"), Some(&(before + 1)));
+        assert_eq!(
+            headless_counts().get("unit_continuation"),
+            Some(&(before + 1))
+        );
         drop(g2);
         assert_eq!(
             headless_counts()
