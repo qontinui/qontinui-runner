@@ -33,9 +33,9 @@ const element = (type: string, actions: string[]): UIBridgeElement => ({
 
 type OnExecute = (id: string, action: string, params?: Record<string, unknown>) => Promise<unknown>;
 
-function render(el: UIBridgeElement, onExecuteAction: OnExecute) {
+function render(el: UIBridgeElement, onExecuteAction: OnExecute, disabled?: boolean) {
   act(() => {
-    root.render(createElement(ActionExecutorView, { element: el, onExecuteAction }));
+    root.render(createElement(ActionExecutorView, { element: el, onExecuteAction, disabled }));
   });
 }
 
@@ -123,10 +123,12 @@ describe("the Actions tab, rendered", () => {
     for (const notAnObject of ["{", "[1,2]", "42", "null"]) {
       typeInto(field(JSON_PLACEHOLDER), notAnObject);
       expect(button("Scroll").disabled, notAnObject).toBe(true);
+      expect(button("Drag").disabled, notAnObject).toBe(true);
     }
 
     typeInto(field(JSON_PLACEHOLDER), '{"direction":"down","amount":300}');
     expect(button("Scroll").disabled).toBe(false);
+    expect(button("Drag").disabled).toBe(false);
     await click(button("Scroll"));
 
     expect(onExecuteAction).toHaveBeenCalledWith("el-1", "scroll", {
@@ -142,5 +144,25 @@ describe("the Actions tab, rendered", () => {
     for (const absent of ["Hover Click", "Send Keys", "Scroll", "Drag"]) {
       expect(labels).not.toContain(absent);
     }
+  });
+
+  it("disables every action button and field when the panel passes disabled", async () => {
+    const onExecuteAction = vi.fn<OnExecute>().mockResolvedValue(undefined);
+    render(element("input", servedActions.autoRegisteredTextInput), onExecuteAction, true);
+
+    typeInto(field(KEYS_PLACEHOLDER), "Enter");
+    // Every action button: all buttons except the Advanced Options disclosure.
+    const actionButtons = [...container.querySelectorAll("button")].filter(
+      (b) => b.textContent?.trim() !== "Advanced Options",
+    );
+    const labels = actionButtons.map((b) => b.textContent?.trim());
+    for (const expected of ["Click", "Hover Click", "Send Keys", "Set Value", "Type", "Scroll"]) {
+      expect(labels).toContain(expected);
+    }
+    for (const b of actionButtons) expect(b.disabled, b.textContent ?? "").toBe(true);
+    for (const input of container.querySelectorAll("input")) expect(input.disabled).toBe(true);
+
+    await click(button("Hover Click"));
+    expect(onExecuteAction).not.toHaveBeenCalled();
   });
 });
