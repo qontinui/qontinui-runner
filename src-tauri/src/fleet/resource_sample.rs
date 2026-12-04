@@ -422,6 +422,41 @@ pub(crate) struct ResourceSample {
     pub(crate) thread_warn_ceiling: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) thread_critical_ceiling: Option<i32>,
+    /// This runner's own autonomous-spawn gate, as
+    /// [`crate::coord_drain_state::snapshot`] holds it: `clear` | `drained` |
+    /// `unknown` | `role_closed` | `not_enrolled` (plan
+    /// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+    /// Phase 2.1, D1 input 1). An `unknown` here is the runner pausing every
+    /// autonomous spawn because it cannot read coord's drain state — the pause
+    /// coord could not see before this field. Mapped by [`SpawnGateFields::of`];
+    /// a boot read still pending publishes `unknown`, never `clear`.
+    ///
+    /// **Host lane only**, for [`Self::launch_headroom`]'s placement reason:
+    /// it is this runner PROCESS's gate. The `wsl` lane omits all four.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) spawn_gate_state: Option<String>,
+    /// RFC 3339: since when the gate has been in [`Self::spawn_gate_state`],
+    /// where the runner knows it (an `unknown` episode's start; when coord
+    /// served a closing role). `None` where no start is recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) spawn_gate_since: Option<String>,
+    /// Why the gate is not `clear`, bounded to [`SPAWN_GATE_CAUSE_MAX_CHARS`]
+    /// characters (cut on a char boundary). `None` for `clear`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) spawn_gate_cause: Option<String>,
+    /// Distinct autonomous work items the gate has deferred since the current
+    /// pause began (`CoordDrainSnapshot::deferred_count`; a floor once its cap
+    /// is hit). `i32` for the `INTEGER` counter-group reason
+    /// [`Self::thread_count`] gives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred_autonomous_count: Option<i32>,
+    /// The live coord-dispatched sessions this runner hosts:
+    /// `{"total": n, "by_source": {"<dispatch_source>": n, ...}}` — see
+    /// [`crate::fleet::dispatched_sessions`] (same plan, Phase 2.3). Host lane
+    /// only. `None` (omitted) when the terminal registry cannot be read:
+    /// UNKNOWN, never a fabricated zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) live_dispatched_sessions: Option<serde_json::Value>,
     /// Per-lane breakdown of THIS runner process's in-flight tracked blocking
     /// bodies — [`qontinui_runner_lib::wedge_diagnostics::tracked_blocking_by_thread`],
     /// keyed by the thread that spawned each body. Bounded to
@@ -561,6 +596,79 @@ pub(crate) struct ResourceSample {
     /// `'runner' | 'supervisor' | 'ci-step'`. Distinguishes this row from the
     /// supervisor's host-lane row for the same device.
     pub(crate) source: String,
+}
+
+/// Longest [`ResourceSample::spawn_gate_cause`], in characters.
+pub(crate) const SPAWN_GATE_CAUSE_MAX_CHARS: usize = 200;
+
+/// The four spawn-gate fields of a host-lane sample, derived from one
+/// [`crate::coord_drain_state::CoordDrainSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnGateFields {
+    pub(crate) state: &'static str,
+    pub(crate) since: Option<String>,
+    pub(crate) cause: Option<String>,
+    pub(crate) deferred_autonomous_count: i32,
+}
+
+impl SpawnGateFields {
+    /// PURE: map a drain snapshot onto the published vocabulary.
+    ///
+    /// * a boot read still pending is `unknown` / `boot_read_pending` — the
+    ///   runner has not read coord yet, so it can claim nothing, least of all
+    ///   `clear`;
+    /// * a dispatch role that closes the agent lane is `role_closed`, whatever
+    ///   the drain says (the gate checks the role first);
+    /// * otherwise the drain state maps 1:1 — except that a `clear` drain
+    ///   whose gate still refuses autonomous spawns (no dispatch role served
+    ///   or persisted yet) is `unknown` / `dispatch_role_unknown`, and an
+    ///   expired `drained` the gate already allows is `clear`. The published
+    ///   state is the GATE's answer, never a reading the gate contradicts.
+    pub(crate) fn of(snap: &crate::coord_drain_state::CoordDrainSnapshot) -> Self {
+        let rfc = |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339();
+        let (state, since, cause): (&'static str, Option<String>, Option<String>) =
+            if snap.boot_read_pending {
+                ("unknown", snap.since.map(rfc), Some("boot_read_pending".into()))
+            } else if snap.agent_lane_closed_by_role {
+                (
+                    "role_closed",
+                    snap.dispatch_role_observed_at.map(rfc),
+                    Some(format!(
+                        "dispatch_role:{}",
+                        snap.dispatch_role.unwrap_or("unknown")
+                    )),
+                )
+            } else {
+                match snap.state {
+                    "not_enrolled" => ("not_enrolled", None, snap.cause.clone()),
+                    "unknown" => ("unknown", snap.since.map(rfc), snap.cause.clone()),
+                    "drained" if !snap.autonomous_spawns_allowed => {
+                        ("drained", None, snap.reason.clone())
+                    }
+                    "clear" | "drained" if snap.autonomous_spawns_allowed => ("clear", None, None),
+                    "clear" | "drained" => {
+                        ("unknown", None, Some("dispatch_role_unknown".into()))
+                    }
+                    other => ("unknown", None, Some(format!("unrecognised_state:{other}"))),
+                }
+            };
+        Self {
+            state,
+            since,
+            cause: cause
+                .filter(|c| !c.is_empty())
+                .map(|c| bound_chars(&c, SPAWN_GATE_CAUSE_MAX_CHARS)),
+            deferred_autonomous_count: i32::try_from(snap.deferred_count).unwrap_or(i32::MAX),
+        }
+    }
+}
+
+/// `s` cut to at most `max` characters, always on a char boundary.
+pub(crate) fn bound_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((cut, _)) => s[..cut].to_string(),
+        None => s.to_string(),
+    }
 }
 
 /// One lane's saturation reading — a **complete** count/ceiling pair plus the
@@ -726,6 +834,15 @@ impl ResourceSample {
         self.thread_critical_ceiling = capacity.critical.map(narrow);
     }
 
+    /// Write the spawn-gate reading onto this sample — the only way its four
+    /// fields are set.
+    fn set_spawn_gate(&mut self, gate: SpawnGateFields) {
+        self.spawn_gate_state = Some(gate.state.to_string());
+        self.spawn_gate_since = gate.since;
+        self.spawn_gate_cause = gate.cause;
+        self.deferred_autonomous_count = Some(gate.deferred_autonomous_count);
+    }
+
     fn empty(lane: Lane, lane_instance: Option<String>) -> Self {
         Self {
             lane: lane.as_str().to_string(),
@@ -771,6 +888,11 @@ impl ResourceSample {
             thread_graded: None,
             thread_warn_ceiling: None,
             thread_critical_ceiling: None,
+            spawn_gate_state: None,
+            spawn_gate_since: None,
+            spawn_gate_cause: None,
+            deferred_autonomous_count: None,
+            live_dispatched_sessions: None,
             blocking_lanes: None,
             threads_max: None,
             threads_used: None,
@@ -1398,6 +1520,16 @@ fn collect_host_lane() -> ResourceSample {
         memory.map(|m| m.commit_available),
         memory.map(|m| m.phys_available),
     )));
+
+    // This runner's own autonomous-spawn gate and the coord-dispatched sessions
+    // it hosts (plan
+    // `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+    // Phase 2). The gate is the cached drain snapshot — one mutex, no I/O — so
+    // a sample can carry `unknown` while the heartbeat that would clear it is
+    // failing, which is the case the field exists for. Host lane only, for the
+    // launch capacity's placement reason.
+    s.set_spawn_gate(SpawnGateFields::of(&crate::coord_drain_state::snapshot()));
+    s.live_dispatched_sessions = crate::fleet::dispatched_sessions::live_census();
 
     s.blocking_lanes = Some(
         tracked_blocking_by_thread()
@@ -4619,5 +4751,155 @@ MemAvailable:   15335424 kB
                 "{k} present with an empty os-health cell: {v}"
             );
         }
+    }
+}
+
+/// The spawn-gate fields (plan
+/// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+/// Phase 2.1) and the live dispatched-session census (Phase 2.3).
+#[cfg(test)]
+mod spawn_gate_tests {
+    use super::*;
+    use crate::coord_drain_state::{snapshot_fixture, CoordDrainState};
+    use chrono::TimeZone;
+
+    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc.timestamp_opt(secs, 0).single().expect("valid")
+    }
+
+    #[test]
+    fn unknown_publishes_unknown_with_its_cause_and_since() {
+        let since = at(1_764_000_000);
+        let mut snap = snapshot_fixture(&CoordDrainState::Unknown {
+            since,
+            cause: "3 consecutive failed drain read(s)".into(),
+        });
+        snap.deferred_count = 7;
+        let f = SpawnGateFields::of(&snap);
+        assert_eq!(f.state, "unknown");
+        assert_eq!(f.cause.as_deref(), Some("3 consecutive failed drain read(s)"));
+        assert_eq!(f.since.as_deref(), Some(since.to_rfc3339().as_str()));
+        assert_eq!(f.deferred_autonomous_count, 7);
+    }
+
+    #[test]
+    fn clear_publishes_clear_with_no_cause() {
+        let f = SpawnGateFields::of(&snapshot_fixture(&CoordDrainState::Clear));
+        assert_eq!(f.state, "clear");
+        assert_eq!(f.cause, None);
+        assert_eq!(f.since, None);
+        assert_eq!(f.deferred_autonomous_count, 0);
+    }
+
+    #[test]
+    fn not_enrolled_publishes_not_enrolled() {
+        let f = SpawnGateFields::of(&snapshot_fixture(&CoordDrainState::NotEnrolled {
+            why: "no coord device id",
+        }));
+        assert_eq!(f.state, "not_enrolled");
+        assert_eq!(f.cause.as_deref(), Some("no coord device id"));
+    }
+
+    #[test]
+    fn drained_publishes_drained_with_the_operator_reason() {
+        let mut snap = snapshot_fixture(&CoordDrainState::Drained {
+            until: None,
+            reason: Some("rebuild".into()),
+        });
+        // The fixture computes `autonomous_spawns_allowed` from the state.
+        assert!(!snap.autonomous_spawns_allowed);
+        let f = SpawnGateFields::of(&snap);
+        assert_eq!(f.state, "drained");
+        assert_eq!(f.cause.as_deref(), Some("rebuild"));
+        // An expired drain the gate already allows is not published as drained.
+        snap.autonomous_spawns_allowed = true;
+        assert_eq!(SpawnGateFields::of(&snap).state, "clear");
+    }
+
+    #[test]
+    fn boot_read_pending_is_unknown_never_clear() {
+        for state in [
+            CoordDrainState::Clear,
+            CoordDrainState::Unknown {
+                since: at(1_764_000_000),
+                cause: "not read yet".into(),
+            },
+        ] {
+            let mut snap = snapshot_fixture(&state);
+            snap.boot_read_pending = true;
+            let f = SpawnGateFields::of(&snap);
+            assert_eq!(f.state, "unknown");
+            assert_eq!(f.cause.as_deref(), Some("boot_read_pending"));
+        }
+    }
+
+    #[test]
+    fn a_closing_role_is_role_closed() {
+        let mut snap = snapshot_fixture(&CoordDrainState::Clear);
+        snap.agent_lane_closed_by_role = true;
+        snap.autonomous_spawns_allowed = false;
+        snap.dispatch_role = Some("ci_node");
+        let f = SpawnGateFields::of(&snap);
+        assert_eq!(f.state, "role_closed");
+        assert_eq!(f.cause.as_deref(), Some("dispatch_role:ci_node"));
+    }
+
+    #[test]
+    fn a_clear_drain_the_gate_still_refuses_is_unknown() {
+        // No dispatch role served or persisted: the gate pauses autonomous
+        // spawns while the drain itself reads clear.
+        let mut snap = snapshot_fixture(&CoordDrainState::Clear);
+        snap.autonomous_spawns_allowed = false;
+        let f = SpawnGateFields::of(&snap);
+        assert_eq!(f.state, "unknown");
+        assert_eq!(f.cause.as_deref(), Some("dispatch_role_unknown"));
+    }
+
+    #[test]
+    fn the_cause_is_bounded_on_a_char_boundary() {
+        // 'é' is two bytes: a byte cut at 200 would split one.
+        let long: String = "é".repeat(SPAWN_GATE_CAUSE_MAX_CHARS + 50);
+        let f = SpawnGateFields::of(&snapshot_fixture(&CoordDrainState::Unknown {
+            since: at(0),
+            cause: long,
+        }));
+        let cause = f.cause.expect("a cause");
+        assert_eq!(cause.chars().count(), SPAWN_GATE_CAUSE_MAX_CHARS);
+        assert!(cause.chars().all(|c| c == 'é'));
+        assert_eq!(bound_chars("short", SPAWN_GATE_CAUSE_MAX_CHARS), "short");
+        assert_eq!(bound_chars("abc", 0), "");
+    }
+
+    #[test]
+    fn the_host_lane_carries_the_gate_and_wsl_omits_all_of_it() {
+        let wsl = parse_meminfo("MemTotal: 1024 kB\n", "Ubuntu-24.04".to_string()).expect("parses");
+        assert_eq!(wsl.lane, "wsl");
+        let wsl_json = serde_json::to_value(&wsl).expect("serializes");
+        for key in [
+            "spawn_gate_state",
+            "spawn_gate_since",
+            "spawn_gate_cause",
+            "deferred_autonomous_count",
+            "live_dispatched_sessions",
+        ] {
+            assert!(
+                wsl_json.get(key).is_none(),
+                "the wsl lane must not carry {key}"
+            );
+        }
+
+        let host = collect_host_lane();
+        let state = host.spawn_gate_state.as_deref().expect("host lane carries the gate");
+        assert!(
+            ["clear", "drained", "unknown", "role_closed", "not_enrolled"].contains(&state),
+            "{state} is outside the published vocabulary"
+        );
+        assert!(host.deferred_autonomous_count.is_some());
+        // No Tauri runtime under `cargo test`: the census is UNKNOWN and the
+        // key is omitted, never `{"total": 0}`.
+        assert_eq!(host.live_dispatched_sessions, None);
+        let host_json = serde_json::to_value(&host).expect("serializes");
+        assert!(host_json.get("live_dispatched_sessions").is_none());
+        assert_eq!(host_json["spawn_gate_state"], state);
     }
 }
