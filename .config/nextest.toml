@@ -1,0 +1,36 @@
+# cargo-nextest configuration for the runner workspace.
+#
+# ⚠️ This file must live at the REPO ROOT. nextest resolves
+# `.config/nextest.toml` against the cargo WORKSPACE root, which here is the
+# repo root (`./Cargo.toml` carries `[workspace]`; `src-tauri/Cargo.toml` has
+# none). Under `src-tauri/.config/` it would be silently ignored and
+# `--profile timings` would fail "profile not found". (Learned once already:
+# the reverted `ci-pr` profile of commit 7ff875ec4.)
+#
+# Only `cargo nextest` reads this file. Plain `cargo test` (the GATING
+# `Run Rust tests` step in ci.yml, which executes the libtest binaries
+# directly) never does, and the default profile below is untouched, so local
+# `cargo nextest` runs behave exactly as before this file existed.
+
+# MEASUREMENT profile for `.github/workflows/test-timings.yml` (plan
+# 2026-12-02-runner-ci-duration, Phase 8a): per-test wall times as JUnit, on
+# a workflow_dispatch run that gates nothing and is ingested nowhere.
+[profile.timings]
+# Run the whole suite even when tests fail: a truncated report would rank only
+# the tests that happened to run before the first failure.
+fail-fast = false
+# No retries: a retried test's JUnit time is the sum of its attempts, which is
+# not the quantity being measured.
+retries = 0
+# Generous slow warning, and NO `terminate-after`: a slow test is the datum this
+# profile exists to record, so it is reported as SLOW and left to finish, never
+# killed. The run is bounded by the workflow's job-level timeout instead.
+slow-timeout = { period = "120s" }
+
+[profile.timings.junit]
+# Workspace-relative to `<target-dir>/nextest/<profile>/`, i.e.
+# `target/nextest/timings/junit.xml` at the repo root, even though the
+# workflow runs nextest from `src-tauri/`.
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true
