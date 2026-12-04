@@ -1095,7 +1095,10 @@ jobs:
       # leg's typecheck: the separate `Typecheck frontend code` step ran the
       # same `tsc` twice in one job and was removed. Ubuntu runs `vite build`
       # alone, because `frontend-tests` runs `pnpm run build` (so `tsc`) on
-      # Linux. The Tauri build below still needs the real `dist/`.
+      # Linux. The Tauri build below still needs the real `dist/`. `pnpm exec`
+      # skips package.json's `prebuild` toolchain guard on ubuntu; that is
+      # deliberate and safe: a missing vite fails `pnpm exec`, and build.rs's
+      # `refuse_unbuilt_embedded_frontend` refuses a stub `dist/`.
       - name: Build frontend
         run: ${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}
 
@@ -2724,20 +2727,16 @@ jobs:
       - name: Clippy holder crates
         run: cargo clippy -p qontinui-pty-holder --all-targets
 
-  # Gating frontend unit-test lane (vitest).
-  #
-  # The matrix `test` job above also runs `pnpm test`, but it is wedged between
-  # the heavy Rust/Tauri steps (sibling clones, swapfile, ~40-70 min cargo) and
-  # only completes after that whole leg. A frontend-logic regression therefore
-  # can't fail fast and the signal is entangled with cargo flakiness/timeouts.
-  # This standalone job runs ONLY the frontend toolchain (pnpm install + vitest)
-  # on ubuntu-latest in ~1-2 min, giving a fast independent gate. It deliberately
-  # does NOT clone sibling repos or install the Rust toolchain: the vitest suite
-  # imports @qontinui/* exclusively from npm (see vitest.config.ts — the stale
-  # sibling-repo aliases were removed) and never reads the auto-generated
-  # src/lib/spec-registry.ts (that static import is a typecheck/build concern,
-  # not a test-time one). 764 tests across 64 files all pass on main as of this
-  # job's introduction, so it is born green and is a real required check.
+  # Gating frontend lane: the Linux owner of lint, the component-action effect
+  # fixture, typecheck + vite build (`pnpm run build`) and vitest. The ubuntu
+  # `test` leg no longer runs them (it runs `vite build` alone, for the Tauri
+  # build's `dist/`); the windows leg keeps its own lint, build and vitest.
+  # Being its own job, a frontend regression fails in ~5-6 min instead of after
+  # the heavy Rust/Tauri leg, and its signal is not entangled with cargo
+  # flakiness. It deliberately does NOT clone sibling repos or install the Rust
+  # toolchain: lint, the fixture, `tsc` and `vite build` all pass with no
+  # sibling checkout beside the repo, and the vitest suite imports @qontinui/*
+  # exclusively from npm (see vitest.config.ts).
   frontend-tests:
     name: Frontend unit tests (vitest)
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);

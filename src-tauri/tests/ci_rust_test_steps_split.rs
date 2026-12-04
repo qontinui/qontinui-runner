@@ -1999,7 +1999,7 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         }
     }
     let fe_steps = job_steps(&doc, "frontend-tests");
-    let mut last = 0;
+    let mut last: Option<usize> = None;
     for (name, command) in OWNED {
         let step = find_step(&fe_steps, name);
         assert!(
@@ -2013,10 +2013,10 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         );
         let at = position(&fe_steps, name);
         assert!(
-            at > last,
+            last.map_or(true, |l| at > l),
             "`frontend-tests` must run lint, effect fixture, build, vitest in that order"
         );
-        last = at;
+        last = Some(at);
     }
 
     // 2. The shared heavy-leg steps: windows-only checks, per-leg build.

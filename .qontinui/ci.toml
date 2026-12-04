@@ -304,20 +304,17 @@ name = "frontend-lint"
 command = ["pnpm", "run", "lint"]
 
 [[steps]]
-# ci.yml "Verify component-action effect fixture" — node-only, sub-second,
-# placed before typecheck exactly as ci.yml places it.
+# ci.yml "Verify component-action effect fixture" — node-only, sub-second.
 name = "effect-fixture-check"
 command = ["pnpm", "run", "effect:fixture:check"]
-
-[[steps]]
-name = "frontend-typecheck"
-command = ["pnpm", "run", "typecheck"]
 
 [[steps]]
 name = "frontend-test"
 command = ["pnpm", "test"]
 
 [[steps]]
+# `pnpm run build` is `tsc && vite build`, so it is this lane's typecheck too,
+# as on ci.yml's windows leg (whose separate typecheck step was removed).
 name = "frontend-build"
 command = ["pnpm", "run", "build"]
 
