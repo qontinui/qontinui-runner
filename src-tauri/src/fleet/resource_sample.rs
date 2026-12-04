@@ -452,16 +452,22 @@ pub(crate) struct ResourceSample {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deferred_autonomous_count: Option<i32>,
     /// The live coord-dispatched sessions this runner hosts:
-    /// `{"total": n, "by_source": {"<dispatch_source>": n, ...}}` — see
-    /// [`crate::fleet::dispatched_sessions`] (same plan, Phase 2.3). Host lane
-    /// only. `None` (omitted) when the terminal registry cannot be read:
-    /// UNKNOWN, never a fabricated zero.
+    /// `{"total": n, "by_source": {"<dispatch_source>": n, ...},
+    /// "completeness": "exact"}`, or `"completeness": "floor"` plus
+    /// `"unattributed": m` — see [`crate::fleet::dispatched_sessions`] (same
+    /// plan, Phase 2.3). Host lane only. `None` (omitted) when the terminal
+    /// registry cannot be read: UNKNOWN, never a fabricated zero.
     ///
-    /// A FLOOR across a runner restart: a terminal pane re-adopted from its
-    /// PTY holder is counted only when its durable record proves the origin
-    /// (a gate continuation, by its sticky `gate_id`); a re-adopted unit
-    /// continuation or condition check is not counted, and a headless session
-    /// does not survive the restart at all.
+    /// `floor` is the runner-restart case, stated in the JSON so coord's
+    /// reader need not know this comment: a pane carried over from the
+    /// previous runner process is counted only when its durable record proves
+    /// a coord-dispatched origin (a gate continuation, by its sticky
+    /// `gate_id`, whether re-adopted from its PTY holder or resumed by the
+    /// boot restore). `unattributed` counts the live carried-over panes with
+    /// no such proof — a resumed or re-adopted unit continuation, condition
+    /// check or handoff among them — so `total` is a lower bound. A pane is
+    /// live while its SHELL is, so a pane whose `claude` exited to a live
+    /// prompt is still counted; that error runs high.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) live_dispatched_sessions: Option<serde_json::Value>,
     /// Per-lane breakdown of THIS runner process's in-flight tracked blocking
