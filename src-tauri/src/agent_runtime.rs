@@ -24426,6 +24426,74 @@ mod tests {
         clear_continuation_registry();
     }
 
+    /// Review r2 A2 (plan `2026-12-03-coord-admission-…` Phase 2.3): a gate
+    /// continuation the boot restore resumed lives in a pane `terminal_create`
+    /// opened as an OPERATOR tab. Adopting it must stamp that pane's census
+    /// origin as a gate continuation, or the live census of coord-dispatched
+    /// sessions misses a continuation this registry counts.
+    #[test]
+    fn a_restored_gate_continuation_is_counted_by_the_live_census() {
+        use crate::coord_drain_state::SpawnOrigin;
+        use crate::session::session_lifecycle_store::{
+            SessionLifecycleStore, TerminalSessionRecord,
+        };
+        use std::sync::Arc;
+        struct DeadOnDrop(Arc<crate::terminal::session::TerminalSession>);
+        impl Drop for DeadOnDrop {
+            fn drop(&mut self) {
+                self.0.set_alive_for_test(false);
+            }
+        }
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let csid = "restored-cont-census";
+        let rec: TerminalSessionRecord = serde_json::from_value(serde_json::json!({
+            "claudeSessionId": csid,
+            "pageId": "default",
+            "zoneIndex": 0,
+            "terminalId": "term-census-restored",
+            "openedAt": 0,
+            "lastSeenAt": 0,
+            "state": "open",
+            "gateId": uuid::Uuid::now_v7().to_string(),
+            "gateConsumingDeviceId": uuid::Uuid::now_v7().to_string(),
+            "gateBoundBootMs": 1_000,
+        }))
+        .unwrap();
+        store.record_open(rec);
+        store.mark_restore_pending(csid, true);
+
+        // The restore's pane: an operator tab with the resume typed into it.
+        let pane = Arc::new(crate::terminal::session::tests::make_test_session(
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        pane.set_spawn_origin(SpawnOrigin::OperatorTerminal);
+        pane.set_alive_for_test(true);
+        let _dead = DeadOnDrop(pane.clone());
+        let manager = crate::terminal::TerminalManager::new();
+        manager.insert_for_test("term-census-restored", pane);
+
+        assert!(crate::commands::terminal::adopt_restored_continuation_in(
+            &store,
+            csid,
+            2_000,
+            Some(&manager),
+        )
+        .is_some());
+        assert_eq!(
+            manager.spawn_origins_checked(),
+            Some(vec![(
+                "term-census-restored".to_string(),
+                Some(SpawnOrigin::GateContinuation)
+            )]),
+            "the resumed continuation's pane is counted as a gate continuation"
+        );
+        clear_continuation_registry();
+    }
+
     /// Review r1 item 1: reopening is not restoring. A prior-generation gate
     /// record re-recorded open WITHOUT this boot's restore marker (an operator
     /// resuming a long-settled continuation by hand) is not adopted and

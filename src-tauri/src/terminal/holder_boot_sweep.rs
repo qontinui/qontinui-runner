@@ -360,6 +360,20 @@ pub fn recorded_spawn_origin(
 /// The live panes of `entries` that `already_open` does not name, each with
 /// the identity `open_record` (terminal id → `(session id, page id, recorded
 /// origin)`) gives it. Pure, so the identity rule is tested without a sweep.
+/// What an adoption takes from a pane's open lifecycle record: the pinned
+/// claude session, the page, and the census origin the record proves
+/// ([`recorded_spawn_origin`] over its sticky `gate_id`).
+pub fn adoption_record_fields(
+    record: crate::session::session_lifecycle_store::TerminalSessionRecord,
+) -> (
+    String,
+    String,
+    Option<crate::coord_drain_state::SpawnOrigin>,
+) {
+    let origin = recorded_spawn_origin(record.gate_id.as_deref());
+    (record.claude_session_id, record.page_id, origin)
+}
+
 pub fn plan_adoptions(
     entries: &[SweepEntry],
     already_open: &[String],
@@ -1107,10 +1121,7 @@ fn sweep_and_adopt(
                 store
                     .as_deref()?
                     .find_open_by_terminal(terminal_id)
-                    .map(|r| {
-                        let origin = recorded_spawn_origin(r.gate_id.as_deref());
-                        (r.claude_session_id, r.page_id, origin)
-                    })
+                    .map(adoption_record_fields)
             });
             adopt_all(manager, app_handle, pane_dir, store.clone(), adoptions)
         },
@@ -1221,6 +1232,43 @@ mod tests {
         );
         assert_eq!(recorded_spawn_origin(None), None);
         assert_eq!(recorded_spawn_origin(Some("  ")), None);
+    }
+
+    /// Review r2 A3: the sweep's record-to-adoption mapping carries the origin
+    /// the record's `gate_id` proves — a gate continuation's record yields
+    /// `GateContinuation`, a gate-less record yields none — beside the pinned
+    /// session and page.
+    #[test]
+    fn the_sweep_maps_a_records_gate_id_to_its_adoption_origin() {
+        use crate::coord_drain_state::SpawnOrigin;
+        use crate::session::session_lifecycle_store::TerminalSessionRecord;
+        let record = |gate: Option<&str>| -> TerminalSessionRecord {
+            let mut v = serde_json::json!({
+                "claudeSessionId": "csid-1",
+                "pageId": "page-2",
+                "zoneIndex": 0,
+                "terminalId": "term-1",
+                "openedAt": 0,
+                "lastSeenAt": 0,
+                "state": "open",
+            });
+            if let Some(g) = gate {
+                v["gateId"] = serde_json::Value::String(g.to_string());
+            }
+            serde_json::from_value(v).expect("record fixture")
+        };
+        assert_eq!(
+            adoption_record_fields(record(Some("0193b4c2-0000-7000-8000-000000000001"))),
+            (
+                "csid-1".to_string(),
+                "page-2".to_string(),
+                Some(SpawnOrigin::GateContinuation)
+            )
+        );
+        assert_eq!(
+            adoption_record_fields(record(None)),
+            ("csid-1".to_string(), "page-2".to_string(), None)
+        );
     }
 
     /// The restore's wait: a sweep that never started is no reason to wait; a

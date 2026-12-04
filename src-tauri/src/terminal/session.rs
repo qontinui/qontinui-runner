@@ -1627,6 +1627,11 @@ pub struct TerminalSession {
     /// coord-dispatched sessions counts panes by it
     /// ([`crate::fleet::dispatched_sessions`]).
     spawn_origin: std::sync::OnceLock<crate::coord_drain_state::SpawnOrigin>,
+    /// The origin a durable record later PROVED for this pane, overriding
+    /// [`Self::spawn_origin`]'s spawn-time value — set when a boot restore
+    /// adopts a resumed gate continuation into a pane `terminal_create` opened
+    /// as an operator tab. First write wins.
+    proven_origin: std::sync::OnceLock<crate::coord_drain_state::SpawnOrigin>,
     /// Whether this terminal was handed a carrier that registers the
     /// `PermissionRequest` hook (plan
     /// `2026-10-23-runner-sessions-stop-at-permission-dialogs-so-accept-them-by-default-with-a-tenant-switch`
@@ -2697,6 +2702,7 @@ impl TerminalSession {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             spawn_origin: std::sync::OnceLock::new(),
+            proven_origin: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last,
@@ -4900,9 +4906,22 @@ impl TerminalSession {
         let _ = self.spawn_origin.set(origin);
     }
 
-    /// Why this terminal was spawned, if its creator went through the manager.
+    /// Record the origin a durable record PROVES for this pane (first write
+    /// wins). It overrides the spawn-time origin, which
+    /// [`Self::set_spawn_origin`] cannot: that one is already written at
+    /// registry insert, so a second call there is a no-op by design.
+    pub fn prove_spawn_origin(&self, origin: crate::coord_drain_state::SpawnOrigin) {
+        let _ = self.proven_origin.set(origin);
+    }
+
+    /// Why this terminal was spawned: the proven origin when one was recorded
+    /// ([`Self::prove_spawn_origin`]), else the spawn-time origin its creator
+    /// stated to the manager.
     pub fn spawn_origin(&self) -> Option<crate::coord_drain_state::SpawnOrigin> {
-        self.spawn_origin.get().copied()
+        self.proven_origin
+            .get()
+            .or_else(|| self.spawn_origin.get())
+            .copied()
     }
 
     /// Record what [`Self::spawn`] handed this terminal (first write wins).
@@ -6330,6 +6349,7 @@ pub(crate) mod tests {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             spawn_origin: std::sync::OnceLock::new(),
+            proven_origin: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last: Arc::new(Mutex::new(None)),

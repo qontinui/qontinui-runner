@@ -893,7 +893,7 @@ impl TerminalManager {
         )?;
 
         let info = session.info();
-        session.set_spawn_origin(recorded_origin.unwrap_or(origin));
+        stamp_adopted_origin(&session, origin, recorded_origin);
         let session = Arc::new(session);
 
         let mut sessions = self
@@ -1321,27 +1321,52 @@ impl TerminalManager {
         }
     }
 
-    /// The spawn origin of every registered session whose process is still
-    /// alive, or `None` when the registry lock is poisoned — the same "UNKNOWN,
-    /// never empty" answer as [`Self::count_checked`], for the same reason: an
-    /// empty list would publish a loaded device as one hosting no
-    /// coord-dispatched session.
+    /// `(terminal id, spawn origin)` of every registered session whose pane
+    /// shell is still alive, or `None` when the registry lock is poisoned — the
+    /// same "UNKNOWN, never empty" answer as [`Self::count_checked`], for the
+    /// same reason: an empty list would publish a loaded device as one hosting
+    /// no coord-dispatched session.
     ///
-    /// A pane whose `claude` has exited stays registered until its tab closes;
-    /// it hosts nothing, so it is skipped — the same liveness rule
-    /// [`Self::live_page_of`] applies.
-    pub fn spawn_origins_checked(&self) -> Option<Vec<Option<SpawnOrigin>>> {
+    /// Liveness is the pane SHELL's ([`TerminalSession::is_alive`]), the same
+    /// rule [`Self::live_page_of`] applies: a pane whose shell exited stays
+    /// registered until its tab closes and is skipped. A pane whose `claude`
+    /// exited back to a shell prompt is still alive by this rule and is still
+    /// listed — telling the two apart needs a process walk per pane, which this
+    /// read does not pay.
+    pub fn spawn_origins_checked(&self) -> Option<Vec<(String, Option<SpawnOrigin>)>> {
         match self.sessions.lock() {
             Ok(s) => Some(
-                s.values()
-                    .filter(|sess| sess.is_alive())
-                    .map(|sess| sess.spawn_origin())
+                s.iter()
+                    .filter(|(_, sess)| sess.is_alive())
+                    .map(|(id, sess)| (id.clone(), sess.spawn_origin()))
                     .collect(),
             ),
             Err(e) => {
                 error!("Sessions lock poisoned: {}", e);
                 None
             }
+        }
+    }
+
+    /// Record that a durable record PROVES `origin` for the live pane
+    /// `terminal_id` ([`TerminalSession::prove_spawn_origin`]). Returns whether
+    /// the pane was found. The boot restore's continuation adoption calls this
+    /// so a resumed gate continuation is counted by the live census although
+    /// `terminal_create` opened its pane as an operator tab.
+    pub fn prove_spawn_origin(&self, terminal_id: &str, origin: SpawnOrigin) -> bool {
+        let session = match self.sessions.lock() {
+            Ok(s) => s.get(terminal_id).cloned(),
+            Err(e) => {
+                error!("Sessions lock poisoned: {}", e);
+                None
+            }
+        };
+        match session {
+            Some(session) => {
+                session.prove_spawn_origin(origin);
+                true
+            }
+            None => false,
         }
     }
 
@@ -1494,10 +1519,25 @@ fn spawn_identity_update(
     }
 }
 
+/// Stamp an inserted session's origin: the spawn `origin` the caller states,
+/// overridden by the `recorded` origin its durable lifecycle record proves (a
+/// holder re-adoption of a gate continuation's pane,
+/// [`super::holder_boot_sweep::recorded_spawn_origin`]).
+fn stamp_adopted_origin(
+    session: &TerminalSession,
+    origin: SpawnOrigin,
+    recorded: Option<SpawnOrigin>,
+) {
+    session.set_spawn_origin(origin);
+    if let Some(recorded) = recorded {
+        session.prove_spawn_origin(recorded);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    /// The live dispatched-session census counts only panes whose process is
-    /// alive: a coord-dispatched pane whose `claude` exited stays registered
+    /// The live dispatched-session census counts only panes whose shell is
+    /// alive: a coord-dispatched pane whose shell exited stays registered
     /// until its tab closes, and hosts nothing.
     #[test]
     fn spawn_origins_skip_a_dead_pane() {
@@ -1529,8 +1569,73 @@ mod tests {
 
         assert_eq!(
             tm.spawn_origins_checked(),
-            Some(vec![Some(SpawnOrigin::GateContinuation)]),
+            Some(vec![(
+                "t-live".to_string(),
+                Some(SpawnOrigin::GateContinuation)
+            )]),
             "the exited pane is not counted"
+        );
+    }
+
+    /// A pane flipped dead before it drops, or `Drop` runs `close()` on a
+    /// PTY-less fixture.
+    struct DeadOnDrop(std::sync::Arc<super::TerminalSession>);
+    impl Drop for DeadOnDrop {
+        fn drop(&mut self) {
+            self.0.set_alive_for_test(false);
+        }
+    }
+
+    fn live_fixture() -> (std::sync::Arc<super::TerminalSession>, DeadOnDrop) {
+        let session = std::sync::Arc::new(crate::terminal::session::tests::make_test_session(
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        session.set_alive_for_test(true);
+        let guard = DeadOnDrop(session.clone());
+        (session, guard)
+    }
+
+    /// Review r2 A3: the origin an adopted pane records is the one its durable
+    /// record PROVES when there is one, and the stated spawn origin otherwise.
+    /// Dropping the override (stamping the spawn origin alone) re-adopts a
+    /// gate continuation's holder pane as an uncounted boot resume.
+    #[test]
+    fn an_adopted_pane_records_the_origin_its_record_proves() {
+        use crate::coord_drain_state::SpawnOrigin;
+        let (proven, _g1) = live_fixture();
+        super::stamp_adopted_origin(
+            &proven,
+            SpawnOrigin::BootResume,
+            Some(SpawnOrigin::GateContinuation),
+        );
+        assert_eq!(proven.spawn_origin(), Some(SpawnOrigin::GateContinuation));
+
+        let (unproven, _g2) = live_fixture();
+        super::stamp_adopted_origin(&unproven, SpawnOrigin::BootResume, None);
+        assert_eq!(unproven.spawn_origin(), Some(SpawnOrigin::BootResume));
+    }
+
+    /// Review r2 A2: a proof overrides the spawn-time origin, which a second
+    /// `set_spawn_origin` cannot (first write wins there), and only the named
+    /// live pane is touched.
+    #[test]
+    fn a_proven_origin_overrides_the_spawn_time_origin() {
+        use crate::coord_drain_state::SpawnOrigin;
+        let tm = super::TerminalManager::new();
+        let (pane, _g) = live_fixture();
+        pane.set_spawn_origin(SpawnOrigin::OperatorTerminal);
+        pane.set_spawn_origin(SpawnOrigin::GateContinuation);
+        assert_eq!(pane.spawn_origin(), Some(SpawnOrigin::OperatorTerminal));
+        tm.insert_for_test("t-restored", pane.clone());
+
+        assert!(!tm.prove_spawn_origin("t-absent", SpawnOrigin::GateContinuation));
+        assert!(tm.prove_spawn_origin("t-restored", SpawnOrigin::GateContinuation));
+        assert_eq!(
+            tm.spawn_origins_checked(),
+            Some(vec![(
+                "t-restored".to_string(),
+                Some(SpawnOrigin::GateContinuation)
+            )])
         );
     }
 
