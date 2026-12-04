@@ -505,7 +505,9 @@ pub async fn ui_bridge_control_batch_execute_handler(
             .map(Vec::as_slice)
             .unwrap_or_default(),
     );
-    let mut verdict = super::request::ActionOutcome::Succeeded;
+    // `None` until a step is actually DISPATCHED: a batch whose steps were
+    // all refused before dispatch reached no UI and records no edge.
+    let mut verdict: Option<super::request::ActionOutcome> = None;
     let result = ui_bridge_control_batch_execute_handler_dispatch(
         State(Arc::clone(&state)),
         Json(body),
@@ -516,11 +518,39 @@ pub async fn ui_bridge_control_batch_execute_handler(
     if let Some(action) = action {
         crate::journey::capture::record_control_verdict(
             &state,
-            crate::journey::capture::control_action_verdict_with(&result, verdict),
+            dispatched_batch_verdict(&result, verdict),
             action,
         );
     }
     result
+}
+
+/// Fold one DISPATCHED step's outcome into a batch's journey verdict. The
+/// first dispatched step seeds it; a step refused before dispatch must not be
+/// passed here.
+fn absorb_dispatched(
+    verdict: &mut Option<super::request::ActionOutcome>,
+    step: super::request::ActionOutcome,
+) {
+    verdict
+        .get_or_insert(super::request::ActionOutcome::Succeeded)
+        .absorb(step);
+}
+
+/// The journey verdict for a control batch: on an `Ok` envelope, the fold of
+/// its dispatched steps, and NO edge when none was dispatched; on an error
+/// envelope, [`crate::journey::capture::control_action_verdict`]'s reading.
+fn dispatched_batch_verdict<T: serde::Serialize, E: serde::Serialize>(
+    result: &Result<Json<ApiResponse<T>>, (StatusCode, Json<ApiResponse<E>>)>,
+    verdict: Option<super::request::ActionOutcome>,
+) -> Option<super::request::ActionOutcome> {
+    match (result, verdict) {
+        (Ok(_), None) => None,
+        (_, verdict) => crate::journey::capture::control_action_verdict_with(
+            result,
+            verdict.unwrap_or(super::request::ActionOutcome::Succeeded),
+        ),
+    }
 }
 
 /// POST /ui-bridge/control/batch-execute
@@ -533,7 +563,7 @@ pub async fn ui_bridge_control_batch_execute_handler(
 async fn ui_bridge_control_batch_execute_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<serde_json::Value>,
-    verdict: &mut super::request::ActionOutcome,
+    verdict: &mut Option<super::request::ActionOutcome>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let actions = match resolve_batch_steps(&request) {
         Ok(steps) => steps,
@@ -582,7 +612,11 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
                 // endpoint below read only `elementId`; the helper accepts
                 // both. See `action_wire::element_action_payload`. A step with
                 // no action name is refused and nothing is dispatched.
-                let dispatched = match super::action_wire::step_action_payload(step) {
+                let payload = super::action_wire::step_action_payload(step);
+                // A refused step dispatched nothing, so it is not folded into
+                // the journey verdict (a pre-dispatch refusal records no edge).
+                let was_dispatched = payload.is_ok();
+                let dispatched = match payload {
                     Ok(payload) => ui_bridge_request_sync(&state, "execute_action", payload).await,
                     Err(missing) => Ok(missing.response()),
                 };
@@ -599,11 +633,16 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
                         if let Some(err) = outcome.error_message() {
                             step["error"] = serde_json::Value::String(err);
                         }
-                        verdict.absorb(outcome);
+                        if was_dispatched {
+                            absorb_dispatched(verdict, outcome);
+                        }
                         step
                     }
                     Err(e) => {
-                        verdict.absorb(super::request::ActionOutcome::Failed(Some(e.clone())));
+                        absorb_dispatched(
+                            verdict,
+                            super::request::ActionOutcome::Failed(Some(e.clone())),
+                        );
                         serde_json::json!({ "index": i, "success": false, "error": e })
                     }
                 }
@@ -1526,7 +1565,9 @@ pub async fn ui_bridge_control_batch_handler(
             .map(Vec::as_slice)
             .unwrap_or_default(),
     );
-    let mut verdict = super::request::ActionOutcome::Succeeded;
+    // `None` until a step is actually DISPATCHED: a batch whose steps were
+    // all refused before dispatch reached no UI and records no edge.
+    let mut verdict: Option<super::request::ActionOutcome> = None;
     let result = ui_bridge_control_batch_handler_dispatch(
         State(Arc::clone(&state)),
         Json(body),
@@ -1537,7 +1578,7 @@ pub async fn ui_bridge_control_batch_handler(
     if let Some(action) = action {
         crate::journey::capture::record_control_verdict(
             &state,
-            crate::journey::capture::control_action_verdict_with(&result, verdict),
+            dispatched_batch_verdict(&result, verdict),
             action,
         );
     }
@@ -1555,7 +1596,7 @@ pub async fn ui_bridge_control_batch_handler(
 async fn ui_bridge_control_batch_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<serde_json::Value>,
-    verdict: &mut super::request::ActionOutcome,
+    verdict: &mut Option<super::request::ActionOutcome>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     const MAX_BATCH_SIZE: usize = 50;
 
@@ -1637,6 +1678,9 @@ async fn ui_bridge_control_batch_handler_dispatch(
         };
 
         let step_start = std::time::Instant::now();
+        // A refused step dispatched nothing: it is not folded into the
+        // journey verdict (a pre-dispatch refusal records no edge).
+        let was_dispatched = payload.is_ok();
         let res = match payload {
             Ok(payload) => ui_bridge_request_sync(&state, "execute_action", payload).await,
             Err(missing) => Ok(missing.response()),
@@ -1655,7 +1699,9 @@ async fn ui_bridge_control_batch_handler_dispatch(
             ),
         };
         let ok = outcome.succeeded();
-        verdict.absorb(outcome);
+        if was_dispatched {
+            absorb_dispatched(verdict, outcome);
+        }
 
         results.push(serde_json::json!({
             "step": i,
@@ -2426,5 +2472,43 @@ mod structured_assert_result_tests {
             json!({ "query": ".x", "assertion": "exists", "queryTyp": "text" }),
         );
         assert!(r.is_err());
+    }
+}
+
+#[cfg(test)]
+mod dispatched_batch_verdict_tests {
+    //! A control batch's journey verdict folds only the steps it DISPATCHED:
+    //! a batch whose every step was refused before dispatch reached no UI and
+    //! records no edge, rather than an `error` edge.
+    use super::*;
+    use crate::mcp::ui_bridge::request::ActionOutcome;
+
+    fn ok() -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+        Ok(Json(ApiResponse::success(serde_json::json!({}))))
+    }
+
+    #[test]
+    fn a_batch_that_dispatched_nothing_records_no_edge() {
+        assert_eq!(dispatched_batch_verdict(&ok(), None), None);
+    }
+
+    #[test]
+    fn dispatched_steps_fold_and_a_refused_one_is_not_absorbed() {
+        let mut verdict = None;
+        absorb_dispatched(&mut verdict, ActionOutcome::Succeeded);
+        assert_eq!(
+            dispatched_batch_verdict(&ok(), verdict.clone()),
+            Some(ActionOutcome::Succeeded)
+        );
+        absorb_dispatched(&mut verdict, ActionOutcome::Indeterminate);
+        assert_eq!(
+            dispatched_batch_verdict(&ok(), verdict.clone()),
+            Some(ActionOutcome::Indeterminate)
+        );
+        absorb_dispatched(&mut verdict, ActionOutcome::Failed(Some("boom".into())));
+        assert_eq!(
+            dispatched_batch_verdict(&ok(), verdict),
+            Some(ActionOutcome::Failed(Some("boom".into())))
+        );
     }
 }

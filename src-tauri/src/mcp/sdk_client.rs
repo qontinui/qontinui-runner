@@ -7318,6 +7318,30 @@ fn recovery_answer_status(body: &serde_json::Value) -> axum::http::StatusCode {
         .unwrap_or(axum::http::StatusCode::OK)
 }
 
+/// The shared refusal for a recovery attempt whose outcome is UNKNOWN (sent,
+/// no readable verdict). Stated here rather than left to the envelope
+/// middleware, which leaves a present `refusal` alone: from the 502 alone it
+/// would read `upstream_unavailable` -> `retry_later`, telling a client to
+/// re-run an attempt that may already have acted. The next action is a
+/// resnapshot, so the caller looks at the page before deciding anything.
+fn outcome_unknown_refusal(error: &str) -> serde_json::Value {
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        SDK_DISPATCH_OUTCOME_UNKNOWN,
+        StatusCode::BAD_GATEWAY,
+        Some(error),
+        Some(
+            qontinui_types::refusal::NextAction::new(
+                qontinui_types::refusal::NextActionKind::Resnapshot,
+            )
+            .with_target(
+                "the page: the recovery attempt may already have acted, so do not re-run it blind",
+            ),
+        ),
+        None,
+    );
+    serde_json::to_value(refusal).unwrap_or(serde_json::Value::Null)
+}
+
 /// What `/ui-bridge/sdk/ai/recovery/attempt` answers for one dispatch, KEEPING
 /// what the app stated (plan
 /// `2026-11-18-the-journey-ledger-never-records-an-unknown-action-verdict-as-a-success-or-a-failure`,
@@ -7402,21 +7426,25 @@ fn recovery_attempt_answer(
                 "retryable": serde_json::Value::Null,
             }),
         ),
-        DispatchStage::AfterSend => (
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({
-                "success": false,
-                "error": format!(
-                    "{SDK_DISPATCH_OUTCOME_UNKNOWN}: ai/recovery/attempt: the request was sent \
-                     to the SDK app and no readable verdict came back ({detail}); whether \
-                     the attempt acted is unknown"
-                ),
-                "code": SDK_DISPATCH_OUTCOME_UNKNOWN,
-                "failure_origin": "transport",
-                "detail": detail,
-                "retryable": serde_json::Value::Null,
-            }),
-        ),
+        DispatchStage::AfterSend => {
+            let error = format!(
+                "{SDK_DISPATCH_OUTCOME_UNKNOWN}: ai/recovery/attempt: the request was sent \
+                 to the SDK app and no readable verdict came back ({detail}); whether \
+                 the attempt acted is unknown"
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "success": false,
+                    "refusal": outcome_unknown_refusal(&error),
+                    "error": error,
+                    "code": SDK_DISPATCH_OUTCOME_UNKNOWN,
+                    "failure_origin": "transport",
+                    "detail": detail,
+                    "retryable": serde_json::Value::Null,
+                }),
+            )
+        }
     }
 }
 
@@ -11902,6 +11930,14 @@ mod recovery_attempt_twin_tests {
             let (status, body) = recovery_attempt_answer(Err(err));
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert_eq!(body["code"], json!(SDK_DISPATCH_OUTCOME_UNKNOWN));
+            // The envelope middleware would read a bare 502 as
+            // `upstream_unavailable` -> `retry_later`; an attempt that may have
+            // acted must never be answered "retry", so the twin states its own.
+            assert_eq!(body["refusal"]["next_action"]["kind"], json!("resnapshot"));
+            assert_eq!(
+                body["refusal"]["discriminator"],
+                json!(SDK_DISPATCH_OUTCOME_UNKNOWN)
+            );
             assert_eq!(
                 sdk_recovery_verdict(status.as_u16(), &body),
                 Some(ActionOutcome::Indeterminate)
