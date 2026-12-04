@@ -872,6 +872,7 @@ impl TerminalManager {
         )?;
 
         let info = session.info();
+        session.set_spawn_origin(origin);
         let session = Arc::new(session);
 
         // AFTER a successful spawn: the child is running, and a `LocalPty` has
@@ -1147,6 +1148,7 @@ impl TerminalManager {
         )?;
 
         let info = session.info();
+        session.set_spawn_origin(origin);
         let session = Arc::new(session);
 
         // The terminal id is live in THIS runner now (an adopted holder pane
@@ -1581,6 +1583,20 @@ impl TerminalManager {
     pub fn count_checked(&self) -> Option<usize> {
         match self.sessions.lock() {
             Ok(s) => Some(s.len()),
+            Err(e) => {
+                error!("Sessions lock poisoned: {}", e);
+                None
+            }
+        }
+    }
+
+    /// The spawn origin of every registered session, or `None` when the
+    /// registry lock is poisoned — the same "UNKNOWN, never empty" answer as
+    /// [`Self::count_checked`], for the same reason: an empty list would
+    /// publish a loaded device as one hosting no coord-dispatched session.
+    pub fn spawn_origins_checked(&self) -> Option<Vec<Option<SpawnOrigin>>> {
+        match self.sessions.lock() {
+            Ok(s) => Some(s.values().map(|sess| sess.spawn_origin()).collect()),
             Err(e) => {
                 error!("Sessions lock poisoned: {}", e);
                 None

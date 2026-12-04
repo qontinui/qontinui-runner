@@ -1924,6 +1924,12 @@ pub struct TerminalSession {
     /// tab's `spawnName` (shared `TerminalInfo` is schema-owned and carries no
     /// such field, so it travels beside it like `sessionIdsByTerminal`).
     spawn_name: std::sync::OnceLock<String>,
+    /// Why this terminal was spawned — the origin its creator stated to
+    /// [`super::TerminalManager`]. Set once, at registry insert; unset (a test
+    /// fixture built outside the manager) reads `None`. The live census of
+    /// coord-dispatched sessions counts panes by it
+    /// ([`crate::fleet::dispatched_sessions`]).
+    spawn_origin: std::sync::OnceLock<crate::coord_drain_state::SpawnOrigin>,
     /// Whether this terminal was handed a carrier that registers the
     /// `PermissionRequest` hook (plan
     /// `2026-10-23-runner-sessions-stop-at-permission-dialogs-so-accept-them-by-default-with-a-tenant-switch`
@@ -2944,6 +2950,7 @@ impl TerminalSession {
             coord_bound_seq: AtomicU64::new(0),
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
+            spawn_origin: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last,
@@ -5232,6 +5239,16 @@ impl TerminalSession {
         self.spawn_name.get().cloned()
     }
 
+    /// Record why this terminal was spawned (first write wins).
+    pub fn set_spawn_origin(&self, origin: crate::coord_drain_state::SpawnOrigin) {
+        let _ = self.spawn_origin.set(origin);
+    }
+
+    /// Why this terminal was spawned, if its creator went through the manager.
+    pub fn spawn_origin(&self) -> Option<crate::coord_drain_state::SpawnOrigin> {
+        self.spawn_origin.get().copied()
+    }
+
     /// Record what [`Self::spawn`] handed this terminal (first write wins).
     pub fn set_permission_request_hook(
         &self,
@@ -7030,6 +7047,7 @@ pub(crate) mod tests {
             coord_bound_seq: AtomicU64::new(0),
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
+            spawn_origin: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last: Arc::new(Mutex::new(None)),
