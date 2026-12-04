@@ -23,7 +23,9 @@ name: Python executor command table
 # its ML extras or a display. The one kept file that needs the qontinui library
 # and an X display, tests/test_event_translator_paths.py, is not run here.
 #
-# Hermetic: no network, no credentials. NOT a merge gate (absent from the repo
+# The TESTS are hermetic (no network, no credentials); setup fetches the pip
+# packages and the pinned qontinui-schemas sibling with the job's read-only
+# token. NOT a merge gate (absent from the repo
 # ruleset's required contexts). It is inside ci-integrity.yml's scope
 # (`.github/workflows/**`) on a main-based PR, so the PR that adds or edits this
 # file needs `ci:gate-change=declared`.
