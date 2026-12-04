@@ -7,10 +7,20 @@
 //! ## Two populations, one count
 //!
 //! * **Terminal-hosted** sessions outlive the code that spawned them, so they
-//!   are counted from the `TerminalManager` registry itself: every pane whose
-//!   [`crate::terminal::TerminalSession::spawn_origin`] is a coord-dispatched
-//!   origin. A pane that is gone from the registry is not counted, so this
-//!   half cannot drift from what the runner actually holds.
+//!   are counted from the `TerminalManager` registry itself: every LIVE pane
+//!   whose [`crate::terminal::TerminalSession::spawn_origin`] is a
+//!   coord-dispatched origin. A pane that is gone from the registry, or whose
+//!   process has exited, is not counted, so this half cannot drift from what
+//!   the runner actually runs.
+//!
+//! ## Across a runner restart the count is a floor
+//!
+//! A pane re-adopted from its PTY holder after a restart keeps a
+//! coord-dispatched origin only when its durable lifecycle record proves one
+//! (`terminal::holder_boot_sweep::recorded_spawn_origin`): a gate
+//! continuation, by its sticky `gate_id`. A re-adopted unit continuation or
+//! condition check records no origin there and is re-adopted as a boot resume,
+//! which is not counted. A headless session dies with the runner.
 //! * **Headless** sessions (a headless or ACP continuation, a coord
 //!   `spawn_requested` launch) live exactly as long as the future that awaits
 //!   the child, so they are counted by a [`HeadlessDispatchGuard`] held across
