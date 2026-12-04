@@ -943,11 +943,16 @@ async fn materialize_repos(
                 let canonical = canonical_paths.get(r).ok_or_else(|| {
                     AllocateError::Other(format!("no canonical path for repo '{r}'"))
                 })?;
-                let sha = super::resolve_origin_default_sha(canonical).map_err(|e| {
-                    AllocateError::Other(format!(
-                        "local origin/<default> fallback for repo '{r}': {e}"
-                    ))
-                })?;
+                // Refresh origin/<default> first (bounded, logged) so the
+                // fallback forks off origin's current head, not whatever this
+                // clone last fetched.
+                let sha = super::parent_commit::fresh_origin_default_sha(canonical)
+                    .await
+                    .map_err(|e| {
+                        AllocateError::Other(format!(
+                            "local origin/<default> fallback for repo '{r}': {e}"
+                        ))
+                    })?;
                 fallback_reqs.push(RepoRequest {
                     repo: r.clone(),
                     parent_sha: Some(sha),

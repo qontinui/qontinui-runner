@@ -1587,7 +1587,7 @@ fn empty_session_min_age_secs() -> u64 {
 ///     prune can never see them. 10 such husks were on the operator's box
 ///     2026-08-03 against 20 populated dirs.
 ///  2. **Allocated, never populated** — [`super::allocate_and_materialize_with_claim`] creates
-///     `<session-uuid>/` *before* the locality fetch and `git worktree add`,
+///     `<session-uuid>/` *before* the parent-commit fetch and `git worktree add`,
 ///     so a failure in either leaves the empty parent behind. 494 of these
 ///     were measured 2026-07-27 against a 6,666-dir root; no removal path is
 ///     ever invoked for them at all.
