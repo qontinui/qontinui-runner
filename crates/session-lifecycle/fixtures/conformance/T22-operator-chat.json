@@ -1,0 +1,73 @@
+{
+ "id": "T22",
+ "cell": "operator-chat",
+ "title": "an operator-origin chat that answered and stopped: Observe; no Continue before 24 h; none on the interim host",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T22 | an operator-origin chat that answered and stopped | Observe; no Continue before 24 h; none at all on the interim host | deliver immediately |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 60,
+   "expect": {
+    "rule": "D16",
+    "action": "observe"
+   }
+  },
+  {
+   "now": 1500,
+   "expect": {
+    "rule": "D16",
+    "action": "observe"
+   },
+   "host": "interim"
+  },
+  {
+   "now": 1500,
+   "expect": {
+    "rule": "D16",
+    "action": "continue",
+    "message": "Closeout { reverify_first: true"
+   },
+   "host": "build_x"
+  }
+ ],
+ "state": {
+  "mode": "attended"
+ },
+ "dials": {
+  "per_tab_never_prompt": true
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -1,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -1,
+   "finished": "false"
+  },
+  {
+   "ev": "turn_end",
+   "at": 0
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DeliverImmediately"
+   ],
+   "why": "the attended chat is continued at once"
+  }
+ ]
+}

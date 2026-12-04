@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 113 | 114 | 96 | 17 | 0 | 0 |
+| `os_bound_tooling` | 114 | 115 | 96 | 18 | 0 | 0 |
 
 ## `repo_layout` (66 rows)
 
@@ -245,7 +245,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (113 rows)
+## `os_bound_tooling` (114 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -276,11 +276,11 @@ _No hits._
 | `src/crash_observability.rs` | `read_exception` | `cfg(windows)-only fn 'read_exception' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/crash_observability.rs` | `run_bounded` | `cfg(windows)-only fn 'run_bounded' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/crash_observability.rs` | `top_level_filter` | `cfg(windows)-only fn 'top_level_filter' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
-| `src/embedded_pg/test_harness.rs` | `ProcessHandle::created` | `cfg(windows)-only fn 'created' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Reads the held process handle's creation time (GetProcessTimes) to tie the harness's identity proof to that handle. Windows arm of embedded_pg::test_harness::end_postmaster; Linux makes its sysinfo identity proof while holding a pidfd; other Unix falls back to pid signalling. |
+| `src/embedded_pg/test_harness.rs` | `ProcessHandle::created` | `cfg(windows)-only fn 'created' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Reads a process handle's creation time (GetProcessTimes) in raw 100 ns ticks, for two callers. end_held, the Windows arm of embedded_pg::test_harness::end_postmaster, converts it with unix_seconds_of_filetime to tie its identity proof to the held handle; Linux makes that proof while holding a pidfd, and other Unix falls back to pid signalling. process_start keeps it raw as the owner record's start, which owner_may_be_live compares raw; Linux reads /proc/<pid>/stat starttime instead, and other Unix records no start. |
 | `src/embedded_pg/test_harness.rs` | `ProcessHandle::drop` | `cfg(windows)-only fn 'drop' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Closes the held process handle. Windows arm of the test harness's held-handle teardown; Linux closes its pidfd, other Unix holds nothing. |
 | `src/embedded_pg/test_harness.rs` | `ProcessHandle::image` | `cfg(windows)-only fn 'image' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Reads the held handle's image path (QueryFullProcessImageNameW) as the second identity check. Windows arm of the test harness's end_postmaster; Linux makes its sysinfo identity proof while holding a pidfd. |
-| `src/embedded_pg/test_harness.rs` | `ProcessHandle::terminate` | `cfg(windows)-only fn 'terminate' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — TerminateProcess + WaitForSingleObject on the same held handle. Windows arm of end_postmaster; Linux sends SIGQUIT then SIGKILL through a pidfd, other Unix through the pid. |
-| `src/embedded_pg/test_harness.rs` | `unix_seconds_of_filetime` | `cfg(windows)-only fn 'unix_seconds_of_filetime' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Converts a Windows FILETIME (100 ns ticks since 1601) to Unix seconds so the owner record's start time compares with sysinfo's. Linux reads /proc/<pid>/stat starttime instead. |
+| `src/embedded_pg/test_harness.rs` | `ProcessHandle::terminate` | `cfg(windows)-only fn 'terminate' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Calls TerminateProcess on the held handle; the bounded wait for the process to go is ProcessHandle::exits_within (WaitForSingleObject) on the same handle. Windows arm of end_postmaster; Linux sends SIGQUIT then SIGKILL through a pidfd, other Unix through the pid. |
+| `src/embedded_pg/test_harness.rs` | `unix_seconds_of_filetime` | `cfg(windows)-only fn 'unix_seconds_of_filetime' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Converts the held handle's creation time (a FILETIME, 100 ns ticks since 1601) to Unix seconds, as sysinfo computes a process's start_time, so end_held, the Windows arm of end_postmaster, can tie its identity proof to that handle by comparing the two. Linux makes the proof while holding a pidfd and needs no tie; the owner record keeps raw ticks (ProcessHandle::created). |
 | `src/env_agent/collectors.rs` | `collect_harness_under` | `"dev-start.ps1",` | 1 | unreviewed |
 | `src/env_agent/collectors.rs` | `collect_harness_under` | `config_repo.join("scripts").join("dev-start.ps1"),` | 1 | unreviewed |
 | `src/env_agent/collectors.rs` | `dev_start_plain_ok` | `rest.contains("qontinui-claude-config\\scripts\\dev-start.ps1")` | 1 | unreviewed |
@@ -350,6 +350,7 @@ _No hits._
 | `src/wedge_diagnostics.rs` | `census` | `cfg(windows)-only fn 'census' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/wedge_diagnostics.rs` | `names` | `cfg(windows)-only fn 'names' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/wedge_diagnostics.rs` | `own_threads` | `cfg(windows)-only fn 'own_threads' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
+| `src/wedge_diagnostics.rs` | `rows` | `cfg(windows)-only fn 'rows' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows-only per-thread join (NtQuerySystemInformation + GetThreadDescription) behind capture_thread_rows. The public entry point has a Linux arm (/proc/self/task comm + stat) and a None arm for every other OS, so nothing outside Windows calls this fn and a non-Windows runner still gets its tally, or an honest UNKNOWN. |
 | `src/wedge_diagnostics.rs` | `thread_description` | `cfg(windows)-only fn 'thread_description' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/wedge_diagnostics.rs` | `thread_state` | `cfg(windows)-only fn 'thread_state' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Reads one thread's kernel state and wait reason for the wedge-diagnostics 'ui_thread' field; called only from the cfg(windows) arm of capture_ui_thread_state; off Windows that arm answers "unsupported_platform" instead. |
 | `src/win32_compat.rs` | `ThreadDpiContextGuard::drop` | `cfg(windows)-only fn 'drop' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |

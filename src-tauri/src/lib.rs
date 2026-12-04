@@ -185,6 +185,11 @@ pub mod util {
     // `util/mod.rs` must NOT declare it (a second declaration is a second,
     // half-blind static).
     pub mod resource_exhaustion;
+    // Key-order-independent JSON canonicalisation. `agent-client-protocol`
+    // (the ACP lane) turns serde_json's `preserve_order` on for the whole build, so a
+    // `serde_json::Map` keeps insertion order; both crates sort through this
+    // one copy (the bin re-exports it).
+    pub mod json_canon;
 }
 
 // The allocation-failure breadcrumb (plan
@@ -319,6 +324,12 @@ pub mod native_executable;
 // `2026-08-30-runner-blocking-pool-exhaustion-and-wedge-diagnostics`). In the
 // LIB crate so both crates' `spawn_blocking` sites share ONE counter.
 pub mod wedge_diagnostics;
+
+// Runtime scheduling-lag probe (plan
+// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+// Phase 0). In the LIB crate so `/health` (bin) and the heartbeats read ONE
+// registry, and so its tests run under `--lib`.
+pub mod runtime_lag;
 
 // Panic supervisor for the long-lived background loops (plan
 // `2026-09-03-coord-row-get-panic-class-closed-by-lint-and-supervisor` Phase

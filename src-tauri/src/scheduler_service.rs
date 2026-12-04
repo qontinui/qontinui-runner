@@ -251,6 +251,11 @@ pub struct SchedulerService {
     /// `2026-11-13-devops-scheduled-remote-agent-relaunches-into-an-exhausted-account`).
     /// The production probe, picker and spawn; a fake in tests.
     limit_recovery: Arc<dyn crate::scheduler_limit_relaunch::LimitRecovery>,
+    /// Test seam: when set, [`Self::write_next_run_after_limit`] returns this
+    /// instead of touching the store, so a test can drive
+    /// [`Self::finalize_limited_execution`] with a LANDED write.
+    #[cfg(test)]
+    next_run_write_stub: Option<Option<Option<DateTime<Utc>>>>,
 }
 
 /// What one settled slot did — every history row it wrote, in order, and the
@@ -278,6 +283,8 @@ impl SchedulerService {
             probe_gate: crate::scheduler_probe::ProbeGate::new(),
             pass_lock: tokio::sync::Mutex::new(()),
             limit_recovery: Arc::new(crate::scheduler_limit_relaunch::ProductionLimitRecovery),
+            #[cfg(test)]
+            next_run_write_stub: None,
         }
     }
 
@@ -292,6 +299,8 @@ impl SchedulerService {
             probe_gate: crate::scheduler_probe::ProbeGate::new(),
             pass_lock: tokio::sync::Mutex::new(()),
             limit_recovery: Arc::new(crate::scheduler_limit_relaunch::ProductionLimitRecovery),
+            #[cfg(test)]
+            next_run_write_stub: None,
         }
     }
 
@@ -1335,7 +1344,7 @@ impl SchedulerService {
             bound_port,
             catch_up,
         };
-        let launched = crate::scheduler_remote_agent::launch(spec, bound_port).await;
+        let launched = crate::scheduler_remote_agent::launch(spec, bound_port, None).await;
         self.settle_launched_child(
             "RemoteAgent",
             task_id,
@@ -1476,16 +1485,18 @@ impl SchedulerService {
     /// the probe, a banner reset or a specific banner vouches for) is NOT
     /// handed to [`Self::finalize_async_execution`]: its account is cooled
     /// until its reset, its row is closed with the limit error, and the slot
-    /// is relaunched as a NEW execution (own row, own log) under a fresh pick
-    /// — or, when no account remains, the row also says why
-    /// ([`RelaunchDecision::message`]) and `next_run` moves only to a KNOWN
-    /// reset ([`next_run_after_limit`]). A limited attempt never launches an
-    /// auto-fix session: auto-fix would spawn into the same exhausted pool.
+    /// is relaunched as a NEW execution (own row, own log) under exactly the
+    /// account [`decide`] chose, never re-picked — or, when no account
+    /// remains, the row also says why ([`RelaunchDecision::message`]) and
+    /// `next_run` moves only to a KNOWN reset ([`next_run_after_limit`]). A
+    /// limited attempt never launches an auto-fix session: auto-fix would
+    /// spawn into the same exhausted pool.
     ///
     /// A catch-all limit phrase nothing confirms is a plain failure: nothing
     /// cooled, nothing relaunched, and the row says the phrase was seen.
     ///
     /// [`RelaunchDecision::message`]: crate::scheduler_limit_relaunch::RelaunchDecision::message
+    /// [`decide`]: crate::scheduler_limit_relaunch::decide
     #[allow(clippy::too_many_arguments)]
     async fn settle_attempts(
         self: Arc<Self>,
@@ -1601,9 +1612,16 @@ impl SchedulerService {
                 }
             };
 
+            // Every attempt added one distinct account to `tried` (the limited
+            // dir on the first, the decided account before each relaunch), so
+            // the attempts bound in `decide` can never trip with one left.
+            debug_assert!(
+                tried.len() >= attempts,
+                "tried ({tried:?}) must grow by one distinct account per attempt ({attempts})"
+            );
             let roster = self.limit_recovery.roster(&probe, &tried);
             let decision = decide(&roster, &tried, attempts, &known_resets, Utc::now());
-            if decision == RelaunchDecision::Relaunch {
+            if let RelaunchDecision::Relaunch { account } = &decision {
                 // The tick's drain-gate and enabled checks ran before attempt 1,
                 // possibly long ago. A drain, a disable or a delete that landed
                 // since must still stop a NEW session, exactly as at the tick:
@@ -1628,14 +1646,27 @@ impl SchedulerService {
                 }
                 let mut spec = ctx.spec.clone();
                 spec.execution_id = next.execution_id.clone();
+                // Termination by construction: the decided account is TRIED
+                // from the moment it is spawned onto, whatever dir the child
+                // later reports. `decide` never picks a tried account, so every
+                // attempt adds one distinct account and the attempts bound
+                // cannot stop the slot while an untried account is left.
+                if !tried.iter().any(|t| t == account) {
+                    tried.push(account.clone());
+                }
                 info!(
-                    "Scheduler: {} task '{}' hit an account limit; relaunching the slot (attempt {}, tried: {:?})",
+                    "Scheduler: {} task '{}' hit an account limit; relaunching the slot on {} (attempt {}, tried: {:?})",
                     kind,
                     task_name,
+                    account,
                     attempts + 1,
                     tried
                 );
-                match self.limit_recovery.relaunch(spec, ctx.bound_port).await {
+                match self
+                    .limit_recovery
+                    .relaunch_on(spec, ctx.bound_port, account.clone())
+                    .await
+                {
                     Ok(l) => {
                         self.record_child_started(
                             kind,
@@ -1665,13 +1696,18 @@ impl SchedulerService {
                 }
             }
 
-            if let Some(suffix) = decision.message(dir) {
-                error.push_str("; ");
-                error.push_str(&suffix);
-            }
-            warn!("Scheduler: {} task '{}': {}", kind, task_name, error);
+            // The decision's suffix is rendered INSIDE the finalize, after the
+            // `next_run` write, against the override that write actually
+            // stored — never before it (the row must not claim a time
+            // `next_run` does not hold).
             let row = self
-                .finalize_limited_execution(&task_id, &execution_id, record, error, Some(&decision))
+                .finalize_limited_execution(
+                    &task_id,
+                    &execution_id,
+                    record,
+                    error,
+                    Some((&decision, dir)),
+                )
                 .await;
             settlement.rows.push(row);
             settlement.decision = Some(decision);
@@ -1710,20 +1746,35 @@ impl SchedulerService {
         }
     }
 
-    /// Close the LAST attempt of a limited slot: the row as a failure with
-    /// `error`, no auto-fix, `next_run` per [`next_run_after_limit`], and the
-    /// running slot released.
+    /// Close the LAST attempt of a limited slot: `next_run` per
+    /// [`next_run_after_limit`] FIRST, then the row as a failure with `error`
+    /// plus the decision's suffix rendered against the override that write
+    /// actually stored (so the row never names a time `next_run` does not
+    /// hold), no auto-fix, and the running slot released. `limited` is the
+    /// decision and the dir the last attempt ran under.
     async fn finalize_limited_execution(
         &self,
         task_id: &str,
         execution_id: &str,
         mut record: TaskExecutionRecord,
-        error: String,
-        decision: Option<&crate::scheduler_limit_relaunch::RelaunchDecision>,
+        mut error: String,
+        limited: Option<(&crate::scheduler_limit_relaunch::RelaunchDecision, &str)>,
     ) -> TaskExecutionRecord {
+        let decision = limited.map(|(d, _)| d);
+        let applied = self.write_next_run_after_limit(task_id, decision).await;
+        if let Some((d, dir)) = limited {
+            // `None`: no store, the task could not be read, or the write did
+            // not land, so nothing of ours is in `next_run` and the row claims
+            // no time.
+            let applied = applied.flatten();
+            if let Some(suffix) = d.message(dir, applied) {
+                error.push_str("; ");
+                error.push_str(&suffix);
+            }
+            warn!("Scheduler: task {}: {}", task_id, error);
+        }
         record.complete(false, Some(error));
         self.write_completed_row(execution_id, &record).await;
-        self.write_next_run_after_limit(task_id, decision).await;
         let mut running = self.running_tasks.write().await;
         running.retain(|id| id != task_id);
         record
@@ -1731,40 +1782,53 @@ impl SchedulerService {
 
     /// Store [`next_run_after_limit`]'s value as the task's `next_run`
     /// (conditional on the task's `modified_at`, like every other next_run
-    /// write).
+    /// write). Returns the override that value carries ([`limit_override`]:
+    /// `Some(None)` means the cron slot stands) only when the write LANDED;
+    /// `None` when there is no store, the task could not be read, or the write
+    /// did not land ([`override_if_stored`]), so the caller renders only what
+    /// it can vouch for.
     async fn write_next_run_after_limit(
         &self,
         task_id: &str,
         decision: Option<&crate::scheduler_limit_relaunch::RelaunchDecision>,
-    ) {
+    ) -> Option<Option<DateTime<Utc>>> {
+        #[cfg(test)]
+        if let Some(stubbed) = self.next_run_write_stub {
+            return stubbed;
+        }
         let pg = match self.pg() {
             Ok(pg) => pg,
             Err(e) => {
                 error!("write_next_run_after_limit: {}", e);
-                return;
+                return None;
             }
         };
         let task = match pg.get_scheduled_task(task_id).await {
             Ok(Some(t)) => t,
             Ok(None) => {
                 error!("Task not found for next_run update: {}", task_id);
-                return;
+                return None;
             }
             Err(e) => {
                 error!("Failed to load task for next_run update: {}", e);
-                return;
+                return None;
             }
         };
         let zone = self.schedule_zone().await;
-        let next = next_run_after_limit(&task, decision, Utc::now(), zone);
-        match pg
+        // One `now` for the stored value and the reported override, so the
+        // two cannot drift apart.
+        let now = Utc::now();
+        let applied = limit_override(&task, decision, now, zone);
+        let next = next_run_after_limit(&task, decision, now, zone);
+        let written = pg
             .update_task_next_run(task_id, next.as_deref(), &task.modified_at)
-            .await
-        {
+            .await;
+        match &written {
             Ok(true) => {}
             Ok(false) => debug!("next_run for task {task_id} left to a concurrent edit"),
             Err(e) => error!("Failed to update task next_run: {}", e),
         }
+        override_if_stored(&written, applied)
     }
 
     /// Poll `task_runs` until the given workflow leaves the `running` state,
@@ -2330,19 +2394,43 @@ fn next_run_after_limit(
     now: DateTime<Utc>,
     zone: ScheduleZone,
 ) -> Option<String> {
-    // A task the scheduler deliberately gives no next_run (its schedule does
-    // not evaluate) gets none here either: a known reset is no licence to
-    // schedule it.
-    // That covers both an unusable zone (`Err`) and a schedule with no
-    // future slot (`Ok(None)`: a spent `Once`, a cron that does not parse).
-    let cron = match compute_task_next_run(task, now, zone) {
-        Ok(Some(cron)) => Some(cron),
-        Ok(None) | Err(_) => return task_next_run_rfc3339(task, now, zone),
-    };
-    match decision.and_then(|d| d.next_run_override(cron)) {
+    match limit_override(task, decision, now, zone) {
         Some(at) => Some(at.to_rfc3339()),
         None => task_next_run_rfc3339(task, now, zone),
     }
+}
+
+/// The KNOWN reset that replaces `task`'s cron slot after a limit, if any
+/// ([`crate::scheduler_limit_relaunch::RelaunchDecision::next_run_override`]
+/// against the cron slot as of `now`). `None`: the cron slot stands.
+///
+/// A task the scheduler deliberately gives no next_run (its schedule does not
+/// evaluate) gets no override either: a known reset is no licence to schedule
+/// it. That covers both an unusable zone (`Err`) and a schedule with no future
+/// slot (`Ok(None)`: a spent `Once`, a cron that does not parse).
+fn limit_override(
+    task: &ScheduledTask,
+    decision: Option<&crate::scheduler_limit_relaunch::RelaunchDecision>,
+    now: DateTime<Utc>,
+    zone: ScheduleZone,
+) -> Option<DateTime<Utc>> {
+    let cron = match compute_task_next_run(task, now, zone) {
+        Ok(Some(cron)) => cron,
+        Ok(None) | Err(_) => return None,
+    };
+    decision.and_then(|d| d.next_run_override(Some(cron)))
+}
+
+/// What [`SchedulerService::write_next_run_after_limit`] may report as stored:
+/// `Some(applied)` only when `update_task_next_run` answered `Ok(true)`. A
+/// concurrent edit that kept its own value (`Ok(false)`) or a failed write
+/// (`Err`) stored nothing of ours, so the answer is `None` and the row says
+/// the next attempt is UNKNOWN.
+fn override_if_stored<E>(
+    written: &Result<bool, E>,
+    applied: Option<DateTime<Utc>>,
+) -> Option<Option<DateTime<Utc>>> {
+    matches!(written, Ok(true)).then_some(applied)
 }
 
 /// Combine the schedule's natural next-run time with a launch-failure
@@ -4854,11 +4942,17 @@ mod tests {
             .split_once("async fn settle_attempts(")
             .expect("settle_attempts");
         let (_, relaunch) = body
-            .split_once("if decision == RelaunchDecision::Relaunch {")
+            .split_once("if let RelaunchDecision::Relaunch { account } = &decision {")
             .expect("the relaunch branch");
         let (before_spawn, _) = relaunch
-            .split_once("self.limit_recovery.relaunch(")
-            .expect("the relaunch spawn");
+            .split_once(".relaunch_on(spec, ctx.bound_port, account.clone())")
+            .expect("the relaunch spawn, pinned to the decided account");
+        // Termination by construction: the decided account is tried BEFORE
+        // the spawn, not only once its child reports a dir.
+        assert!(
+            before_spawn.contains("tried.push(account.clone());"),
+            "the decided account joins `tried` before the spawn"
+        );
         let (_, held) = before_spawn
             .split_once("if let Some(hold) = self.relaunch_hold(&task_id).await {")
             .expect("relaunch_hold is consulted before the spawn");
@@ -5012,6 +5106,10 @@ mod tests {
             cool_calls: Mutex<Vec<String>>,
             cooled: Mutex<Vec<String>>,
             relaunched: Mutex<Vec<RemoteAgentSpec>>,
+            /// The account each relaunch was pinned to (`relaunch_on`).
+            pinned: Mutex<Vec<String>>,
+            /// Accounts whose usage probe FAILED (UNKNOWN, not exhausted).
+            probe_failed: Vec<&'static str>,
             queued: Mutex<VecDeque<RemoteAgentOutcome>>,
             /// `true`: a relaunch fails to START (a launch `Err`).
             fail_relaunch: bool,
@@ -5028,6 +5126,8 @@ mod tests {
                     cool_calls: Mutex::new(vec![]),
                     cooled: Mutex::new(vec![]),
                     relaunched: Mutex::new(vec![]),
+                    pinned: Mutex::new(vec![]),
+                    probe_failed: vec![],
                     queued: Mutex::new(VecDeque::new()),
                     fail_relaunch: false,
                     drain: None,
@@ -5083,7 +5183,7 @@ mod tests {
                                     .any(|c| c == d)
                                     .then(|| (weekly_reset() - Utc::now()).to_std().unwrap()),
                                 known_exhausted: probe_reset.is_some(),
-                                probe_failed: false,
+                                probe_failed: self.probe_failed.contains(d),
                                 known_reset: probe_reset,
                             }
                         })
@@ -5092,13 +5192,15 @@ mod tests {
                 }
             }
 
-            fn relaunch(
+            fn relaunch_on(
                 &self,
                 spec: RemoteAgentSpec,
                 _bound_port: Option<u16>,
+                account: String,
             ) -> futures::future::BoxFuture<'static, Result<RemoteAgentLaunch, String>>
             {
                 self.relaunched.lock().unwrap().push(spec);
+                self.pinned.lock().unwrap().push(account);
                 if self.fail_relaunch {
                     return Box::pin(async { Err("no account could be resolved".to_string()) });
                 }
@@ -5174,6 +5276,74 @@ mod tests {
             );
             assert!(s.rows[1].success);
             assert_eq!(s.decision, None, "a relaunched slot moves no next_run");
+            // The spawn receives the account `decide` chose as its override.
+            assert_eq!(*fake.pinned.lock().unwrap(), vec![BEN.to_string()]);
+        }
+
+        /// THE PHASE 2 ARMING TEST, through the production settle entry:
+        /// with one probe-FAILED account among uncooled probe-EXHAUSTED ones,
+        /// the relaunch is pinned to the failed one (UNKNOWN, so still a
+        /// target) — never re-picked by a picker whose snapshot reads a failed
+        /// probe as exhausted, and never a "bound reached" stop.
+        #[tokio::test]
+        async fn a_relaunch_is_pinned_to_the_probe_failed_account_not_an_exhausted_one() {
+            const HOTMAIL: &str = "/h/.claude-hotmail";
+            const NIKLAS: &str = "/h/.claude-niklas";
+            let reset = Utc.with_ymd_and_hms(2099, 11, 14, 20, 0, 0).unwrap();
+            let mut fake = Fake::new(vec![PAKTIS, BEN, HOTMAIL, NIKLAS]);
+            fake.probe_exhausted = vec![(BEN, reset), (HOTMAIL, reset)];
+            fake.probe_failed = vec![NIKLAS];
+            let fake = Arc::new(fake);
+            fake.queued.lock().unwrap().push_back(success());
+            let s = settle(fake.clone(), limited(PAKTIS), false).await;
+
+            assert_eq!(*fake.pinned.lock().unwrap(), vec![NIKLAS.to_string()]);
+            assert_eq!(fake.relaunched.lock().unwrap().len(), 1);
+            assert_eq!(s.rows.len(), 2);
+            let first = s.rows[0].error_message.as_deref().unwrap();
+            assert!(!first.contains("bound reached"), "{first}");
+            assert!(!first.contains("exhausted (tried"), "{first}");
+            assert!(s.rows[1].success);
+            assert_eq!(s.decision, None);
+        }
+
+        /// Termination by construction: a relaunched child that reports a
+        /// DIFFERENT dir than the account it was pinned to still uses that
+        /// account up (it joined `tried` before the spawn), so the slot walks
+        /// every account once, ends, and claims "all N exhausted" only once
+        /// no account is left untried.
+        #[tokio::test]
+        async fn a_child_reporting_another_dir_than_its_pin_terminates_with_no_account_untried() {
+            const NIKLAS: &str = "/h/.claude-niklas";
+            let fake = Arc::new(Fake::new(vec![PAKTIS, BEN, NIKLAS]));
+            // Both relaunched children report PAKTIS, not the dir they were
+            // pinned to.
+            fake.queued.lock().unwrap().push_back(limited(PAKTIS));
+            fake.queued.lock().unwrap().push_back(limited(PAKTIS));
+            let s = settle(fake.clone(), limited(PAKTIS), false).await;
+
+            assert_eq!(
+                *fake.pinned.lock().unwrap(),
+                vec![BEN.to_string(), NIKLAS.to_string()],
+                "each relaunch lands on a distinct, untried account"
+            );
+            assert_eq!(s.rows.len(), 3, "bounded: one attempt per account");
+            let last = s.rows[2].error_message.as_deref().unwrap();
+            assert!(
+                last.contains(
+                    "; all 3 accounts exhausted (tried: .claude-paktis, .claude-ben, .claude-niklas)"
+                ),
+                "{last}"
+            );
+            assert!(!last.contains("bound reached"), "{last}");
+            match s.decision.expect("the slot ended on a decision") {
+                crate::scheduler_limit_relaunch::RelaunchDecision::Exhausted { tried, .. } => {
+                    for d in [PAKTIS, BEN, NIKLAS] {
+                        assert!(tried.iter().any(|t| t == d), "{d} untried: {tried:?}");
+                    }
+                }
+                other => panic!("expected Exhausted, got {other:?}"),
+            }
         }
 
         /// A drain that landed while attempt 1 ran holds the relaunch: no new
@@ -5232,13 +5402,17 @@ mod tests {
                 "bounded: no third attempt"
             );
             assert_eq!(s.rows.len(), 2);
+            // No store in this harness (`SchedulerService::new(None)`), so
+            // nothing of ours lands in `next_run` and the row claims no time:
+            // UNKNOWN, while the decision still carries the known reset.
             let last = s.rows[1].error_message.as_deref().unwrap();
             assert!(
                 last.ends_with(
-                    "; all 2 accounts exhausted (tried: .claude-paktis, .claude-ben); next attempt at 2099-11-18T21:00:00Z"
+                    "; all 2 accounts exhausted (tried: .claude-paktis, .claude-ben); next attempt UNKNOWN"
                 ),
                 "{last}"
             );
+            assert!(!last.contains("next attempt at"), "{last}");
             let decision = s.decision.expect("the slot ended on a decision");
             assert_eq!(
                 decision.next_run_override(Some(Utc::now())),
@@ -5260,11 +5434,15 @@ mod tests {
 
             assert!(fake.relaunched.lock().unwrap().is_empty());
             assert_eq!(s.rows.len(), 1);
-            assert!(s.rows[0]
-                .error_message
-                .as_deref()
-                .unwrap()
-                .ends_with("; all 2 accounts exhausted (tried: .claude-paktis); next attempt at 2099-11-14T20:00:00Z"));
+            // No store here: the row says UNKNOWN; the time is the decision's.
+            let row = s.rows[0].error_message.as_deref().unwrap();
+            assert!(
+                row.ends_with(
+                    "; all 2 accounts exhausted (tried: .claude-paktis); next attempt UNKNOWN"
+                ),
+                "{row}"
+            );
+            assert!(!row.contains("next attempt at"), "{row}");
             assert_eq!(
                 s.decision.unwrap().next_run_override(Some(Utc::now())),
                 Some(ben_reset)
@@ -5379,11 +5557,11 @@ mod tests {
                 exhausted: vec!["/a".into()],
                 tried: vec!["/a".into()],
                 probe_failed: vec![],
+                available_untried: vec![],
                 next_attempt: NextAttempt {
                     soonest_known,
                     unknown_for,
                 },
-                bound_reached: false,
             };
             let cron_s = Some(cron.to_rfc3339());
 
@@ -5443,15 +5621,169 @@ mod tests {
                 .split_once("async fn write_next_run_after_limit(")
                 .expect("writer");
             let writer = writer.split_once("\n    }\n").expect("writer body").0;
-            assert!(writer
-                .contains("let next = next_run_after_limit(&task, decision, Utc::now(), zone);"));
+            assert!(writer.contains("let next = next_run_after_limit(&task, decision, now, zone);"));
+            assert!(writer.contains("let applied = limit_override(&task, decision, now, zone);"));
             assert!(writer
                 .contains(".update_task_next_run(task_id, next.as_deref(), &task.modified_at)"));
+            assert!(writer.contains("override_if_stored(&written, applied)"));
             let (_, fin) = src
                 .split_once("async fn finalize_limited_execution(")
                 .expect("finalize");
             let fin = fin.split_once("\n    }\n").expect("finalize body").0;
-            assert!(fin.contains("self.write_next_run_after_limit(task_id, decision).await;"));
+            // The write precedes the render, and the render precedes the row:
+            // the suffix is rendered against the override just stored and
+            // nothing else, so no path claims a time never stored.
+            let (before_write, after_write) = fin
+                .split_once(
+                    "let applied = self.write_next_run_after_limit(task_id, decision).await;",
+                )
+                .expect("finalize writes next_run");
+            assert!(
+                !before_write.contains(".message("),
+                "nothing is rendered before the write"
+            );
+            assert!(
+                !before_write.contains("record.complete("),
+                "the row is not closed before the write"
+            );
+            let (render, after_render) = after_write
+                .split_once("d.message(dir, applied)")
+                .expect("the suffix is rendered after the write");
+            assert!(render.contains("let applied = applied.flatten();"));
+            assert!(after_render.contains("record.complete(false, Some(error));"));
+
+            // And the settle loop renders no suffix of its own.
+            let (_, settle) = src
+                .split_once("async fn settle_attempts(")
+                .expect("settle_attempts");
+            let settle = settle.split_once("\n    }\n").expect("settle body").0;
+            assert!(!settle.contains(".message("), "settle renders no suffix");
+        }
+
+        /// Only a next_run write that LANDED is reported as stored. A lost
+        /// race (`Ok(false)`) or a failed write (`Err`) stores nothing of
+        /// ours, so the row must not claim "next attempt at T" for it.
+        #[test]
+        fn override_if_stored_reports_only_a_landed_write() {
+            let t = Utc.with_ymd_and_hms(2099, 11, 14, 20, 0, 0).unwrap();
+            // Ok(true): what the write carried — a time, or the cron slot.
+            assert_eq!(
+                override_if_stored::<String>(&Ok(true), Some(t)),
+                Some(Some(t))
+            );
+            assert_eq!(override_if_stored::<String>(&Ok(true), None), Some(None));
+            // Ok(false): a concurrent edit kept its own value.
+            assert_eq!(override_if_stored::<String>(&Ok(false), Some(t)), None);
+            // Err: the write failed.
+            assert_eq!(
+                override_if_stored(&Err("db down".to_string()), Some(t)),
+                None
+            );
+        }
+
+        /// What the row then says: an all-known pool whose write was lost
+        /// renders "; next attempt UNKNOWN"; a partly-known pool with no store
+        /// renders the UNKNOWN form naming the soonest known reset.
+        #[test]
+        fn a_lost_next_run_write_renders_unknown_not_a_time() {
+            use crate::scheduler_limit_relaunch::{NextAttempt, RelaunchDecision};
+            let t = Utc.with_ymd_and_hms(2099, 11, 14, 20, 0, 0).unwrap();
+            let exhausted = |unknown_for: Vec<String>| RelaunchDecision::Exhausted {
+                exhausted: vec!["/a".into()],
+                tried: vec!["/a".into()],
+                probe_failed: vec![],
+                available_untried: vec![],
+                next_attempt: NextAttempt {
+                    soonest_known: Some(t),
+                    unknown_for,
+                },
+            };
+
+            let all_known = exhausted(vec![]);
+            let lost = all_known
+                .message(
+                    "/a",
+                    override_if_stored::<String>(&Ok(false), Some(t)).flatten(),
+                )
+                .unwrap();
+            assert!(lost.ends_with("; next attempt UNKNOWN"), "{lost}");
+            let failed = all_known
+                .message(
+                    "/a",
+                    override_if_stored(&Err("db down".to_string()), Some(t)).flatten(),
+                )
+                .unwrap();
+            assert!(failed.ends_with("; next attempt UNKNOWN"), "{failed}");
+            let landed = all_known
+                .message(
+                    "/a",
+                    override_if_stored::<String>(&Ok(true), Some(t)).flatten(),
+                )
+                .unwrap();
+            assert!(
+                landed.ends_with("; next attempt at 2099-11-14T20:00:00Z"),
+                "{landed}"
+            );
+
+            // Partly known, no store (`write_next_run_after_limit` -> None).
+            let none_stored: Option<Option<DateTime<Utc>>> = None;
+            let partly = exhausted(vec!["/b".into()])
+                .message("/a", none_stored.flatten())
+                .unwrap();
+            assert!(
+                partly.ends_with(
+                    "; next attempt UNKNOWN (no known reset for: b; soonest known reset \
+                     2099-11-14T20:00:00Z)"
+                ),
+                "{partly}"
+            );
+        }
+
+        /// The landed-write path, through `finalize_limited_execution`'s own
+        /// composition: the row names the time only when the writer reports
+        /// it stored one (`Some(Some(T))`); the cron slot standing
+        /// (`Some(None)`) or no landed write (`None`) renders UNKNOWN. Fails
+        /// if the value the write returned were dropped before the render.
+        #[tokio::test]
+        async fn finalize_renders_the_next_run_the_write_landed() {
+            use crate::scheduler_limit_relaunch::{NextAttempt, RelaunchDecision};
+            let t = Utc.with_ymd_and_hms(2099, 11, 14, 20, 0, 0).unwrap();
+            let decision = RelaunchDecision::Exhausted {
+                exhausted: vec!["/a".into()],
+                tried: vec!["/a".into()],
+                probe_failed: vec![],
+                available_untried: vec![],
+                next_attempt: NextAttempt {
+                    soonest_known: Some(t),
+                    unknown_for: vec![],
+                },
+            };
+            for (stub, expected) in [
+                (Some(Some(t)), "; next attempt at 2099-11-14T20:00:00Z"),
+                (Some(None), "; next attempt UNKNOWN"),
+                (None, "; next attempt UNKNOWN"),
+            ] {
+                let mut service = SchedulerService::new(None);
+                service.next_run_write_stub = Some(stub);
+                assert!(service.try_mark_running("task-1").await);
+                let record = <TaskExecutionRecord as TaskExecutionRecordExt>::new();
+                let execution_id = record.execution_id.clone();
+                let row = service
+                    .finalize_limited_execution(
+                        "task-1",
+                        &execution_id,
+                        record,
+                        "limit hit".to_string(),
+                        Some((&decision, "/a")),
+                    )
+                    .await;
+                let error = row.error_message.as_deref().unwrap();
+                assert!(
+                    error.ends_with(&format!("1 account exhausted (tried: a){expected}")),
+                    "stub {stub:?}: {error}"
+                );
+                assert!(!service.is_task_running("task-1").await);
+            }
         }
     }
 }

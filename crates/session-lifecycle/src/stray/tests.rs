@@ -13,7 +13,7 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-fn proc_(ppid: u32, parts: &[&str]) -> StrayProc {
+pub(crate) fn proc_(ppid: u32, parts: &[&str]) -> StrayProc {
     StrayProc {
         ppid,
         argv: argv(parts),
@@ -161,7 +161,7 @@ fn task() -> String {
     format!("{TDIR}/brm8jg1o0.output")
 }
 
-fn d2_set() -> (StrayFacts, Vec<u32>) {
+pub(crate) fn d2_set() -> (StrayFacts, Vec<u32>) {
     let out =
         "/scratch/claude-1000/-s-proj/f116bbce-1e85-4828-a73f-06f0b90430b7/tasks/b1r1ys0pd.output";
     let loops: Vec<(u32, String)> = vec![
@@ -207,7 +207,10 @@ fn d2_set() -> (StrayFacts, Vec<u32>) {
     (f, pids)
 }
 
-fn strays_of(f: &StrayFacts, shells: &[u32]) -> (Vec<u32>, Vec<(u32, String)>, Vec<u32>) {
+pub(crate) fn strays_of(
+    f: &StrayFacts,
+    shells: &[u32],
+) -> (Vec<u32>, Vec<(u32, String)>, Vec<u32>) {
     let mut work = Vec::new();
     let mut strays = Vec::new();
     let mut waits = Vec::new();
