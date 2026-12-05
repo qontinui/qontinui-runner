@@ -20,7 +20,7 @@
 //! like any other. That can only withhold a finish, never allow one.
 
 use serde::Serialize;
-use session_lifecycle::{classify_session, ChildClass, Platform};
+use session_lifecycle::{classify_session, ChildClass};
 
 use crate::adapters::proc::Proc;
 
@@ -47,7 +47,7 @@ pub fn own_tasks(proc: &Proc, claude_pid: u32) -> OwnTasks {
     let first = proc.table();
     let argv = proc.argv_map(&first, claude_pid);
     let fresh = proc.table();
-    let sv = classify_session(Platform::current(), claude_pid, &first, Some(&argv), &fresh);
+    let sv = classify_session(proc.platform(), claude_pid, &first, Some(&argv), &fresh);
     let tasks: Vec<Task> = sv
         .children
         .iter()
@@ -125,6 +125,17 @@ mod tests {
         add(&root, 13, "mystery", 10, 4, &[]);
         let r = own_tasks(&Proc::at(&root), 10);
         assert_eq!((r.verdict, r.exit_code), ("unclassified", 3), "{r:?}");
+    }
+
+    #[test]
+    fn a_host_with_no_proc_at_all_is_unknown_not_none() {
+        // A non-Linux host has no /proc directory: the table is empty and
+        // the claude is unbound, so the answer is UNKNOWN, never `none`.
+        let root = tmp("own-noproc").join("absent");
+        let p = Proc::at(&root);
+        assert_eq!(p.platform(), session_lifecycle::Platform::Linux);
+        let r = own_tasks(&p, 10);
+        assert_eq!((r.verdict, r.exit_code), ("unknown", 4), "{r:?}");
     }
 
     #[test]
