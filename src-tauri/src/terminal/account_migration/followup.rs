@@ -27,8 +27,12 @@
 //!    watcher, waiting through the nudge's turn rather than standing down on
 //!    it — unless `auto_continue_after_migration` is off, or the nudge was
 //!    reported stalled, when nothing is typed (the tail is still saved and
-//!    reported; a stalled pane is not one to wait 20 minutes on). Then
+//!    reported; a stalled pane is not one to wait 20 minutes on). The wait
+//!    also ends at once on a usage-limit stop ([`CATCH_UP_WAIT`]). Then
 //!    `session-account-migration-tail` reports the tail.
+//! 5. **The rescan**: once the claim is released, the pane is made due for
+//!    the usage-limit scanner ([`run_claimed`]), so a limit the destination
+//!    hit while the claim refused its hint is acted on.
 //!
 //! ## The session stays claimed while anything may be typed
 //!
@@ -78,10 +82,17 @@ use crate::terminal::output_scan::normalize;
 use crate::terminal::session_carry::{self, tail::TailRescue, DeltaSyncOutcome, TranscriptCopy};
 
 /// The catch-up waits THROUGH turns (the nudge's, typically) for an idle
-/// prompt, so it gets a longer ceiling than the nudge's 3 minutes.
+/// prompt, so it gets a longer ceiling than the nudge's 3 minutes. It does NOT
+/// wait through a usage-limit stop (the `/rate-limit-options` menu, the
+/// limit-wait banner): the follow-up holds the session's in-flight claim, so
+/// the usage-limit hint that screen fired was refused, and 20 minutes against
+/// it would only keep the session on the exhausted account (round-20 review
+/// A1). The claim's release then makes the pane due for a rescan
+/// ([`run_claimed`]).
 const CATCH_UP_WAIT: IdleWait = IdleWait {
     deadline: std::time::Duration::from_secs(20 * 60),
     stand_down_on_busy: false,
+    stand_down_on_limit: true,
 };
 
 /// How many bottom rows of the pane the give-up log keeps.
@@ -127,24 +138,42 @@ pub(crate) fn spawn_post_migration(
         super::NUDGE_SYNC_WAIT,
         claim,
         move |gate| run(p, gate),
+        crate::terminal::usage_limit::mark_due,
     ));
 }
 
 /// The follow-up's whole future: `then` gated on the delta sync
 /// ([`super::run_after_delta_sync`]), with `claim` held from before the gate
 /// until `then` has ended. Free of the app so the hold is testable.
+///
+/// When a claim was held, `on_release` runs with the pane's terminal id AFTER
+/// the claim is dropped — production passes
+/// [`crate::terminal::usage_limit::mark_due`]. While the claim was held,
+/// `handle_usage_limit_hint` refused every hint on this session, and the grid
+/// scanner fires a frozen screen's hint only once: a limit the nudge's or the
+/// catch-up's turn hit on the DESTINATION account would otherwise never be
+/// acted on (round-20 review A1). Marking the pane due re-scans it on the next
+/// tick, and the hint it fires finds the session free. The scanner dispatches
+/// that hint itself, with no lock and no claim held here, so this cannot
+/// recurse into, or deadlock on, the claim.
 async fn run_claimed<D, DF>(
     terminal_id: String,
     sync_done: Option<tokio::sync::oneshot::Receiver<DeltaSyncOutcome>>,
     deadline: std::time::Duration,
     claim: Option<super::MigrationInFlight>,
     then: D,
+    on_release: impl FnOnce(&str),
 ) where
     D: FnOnce(SyncGate) -> DF,
     DF: std::future::Future<Output = ()>,
 {
-    let _claim = claim;
-    super::run_after_delta_sync(terminal_id, sync_done, deadline, then).await;
+    let held = claim.is_some();
+    super::run_after_delta_sync(terminal_id.clone(), sync_done, deadline, then).await;
+    // Released FIRST, so the rescan's hint is not refused by this claim.
+    drop(claim);
+    if held {
+        on_release(&terminal_id);
+    }
 }
 
 async fn run(p: PostMigration, gate: SyncGate) {

@@ -736,7 +736,10 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
     // usage probe below marks an account rate-limited and the cap charges a
     // slot. This read is the cheap early exit only; the race-free decision is
     // the claim inside [`begin_migration`], whose refusal gives the slot back
-    // ([`settle_hint_migration`]).
+    // ([`settle_hint_migration`]). A hint dropped here is not lost for the
+    // follow-up's hold: it ends its catch-up early on a limit screen and,
+    // once its claim is released, makes the pane due for a rescan
+    // ([`followup`], [`super::usage_limit::mark_due`]), which re-fires it.
     if crate::session::in_flight::is_in_flight(&record.claude_session_id) {
         info!(
             terminal_id,
@@ -1785,6 +1788,16 @@ pub(crate) struct IdleWait {
     /// prompt — for a message that must arrive regardless (the Phase 2b
     /// transcript-tail catch-up).
     pub stand_down_on_busy: bool,
+    /// `true`: a read showing the CLI's usage-limit screen — the
+    /// `/rate-limit-options` menu ([`super::limit_reset::shows_rate_limit_menu`])
+    /// or the limit-wait banner over the idle box
+    /// ([`followup::screen_shows_limit_wait`]) — ends the wait at once
+    /// ([`screen_shows_limit_stop`]). For a wait that holds the session's
+    /// in-flight claim through turns (the catch-up): the usage-limit hint is
+    /// refused while it is held and fires once for a frozen screen, so waiting
+    /// out the deadline against a limit would strand the session on an
+    /// exhausted account (round-20 review A1).
+    pub stand_down_on_limit: bool,
 }
 
 impl IdleWait {
@@ -1793,7 +1806,16 @@ impl IdleWait {
     pub(crate) const NUDGE: Self = Self {
         deadline: IDLE_WATCH_DEADLINE,
         stand_down_on_busy: true,
+        stand_down_on_limit: false,
     };
+}
+
+/// Pure: the pane shows a usage-limit stop the CLI will not leave by itself
+/// while anyone waits for an idle prompt — the `/rate-limit-options` menu, or
+/// the limit-wait banner over the idle box. [`IdleWait::stand_down_on_limit`]
+/// reads it.
+pub(crate) fn screen_shows_limit_stop(screen: &crate::terminal::graceful_exit::ScreenText) -> bool {
+    super::limit_reset::shows_rate_limit_menu(screen) || followup::screen_shows_limit_wait(screen)
 }
 
 /// What one grid read tells the watcher loop to do.
@@ -1801,17 +1823,24 @@ impl IdleWait {
 enum IdleStep {
     Submit,
     StandDown,
+    /// The pane shows a usage-limit stop and the wait stands down on one
+    /// ([`IdleWait::stand_down_on_limit`]).
+    LimitShown,
     /// Read again; carries why this read was not ready.
     Wait(String),
 }
 
 /// Pure: one rendered screen through [`probe_idle_prompt`] and the
-/// [`ReadyDebounce`], under `wait`'s busy policy.
+/// [`ReadyDebounce`], under `wait`'s busy and limit policies.
 fn idle_step(
     screen: crate::terminal::graceful_exit::ScreenText,
     debounce: &mut ReadyDebounce,
     wait: IdleWait,
 ) -> IdleStep {
+    if wait.stand_down_on_limit && screen_shows_limit_stop(&screen) {
+        debounce.reset();
+        return IdleStep::LimitShown;
+    }
     match probe_idle_prompt(&screen) {
         IdlePromptProbe::Busy if wait.stand_down_on_busy => IdleStep::StandDown,
         IdlePromptProbe::Busy => {
@@ -1829,6 +1858,11 @@ fn idle_step(
     }
 }
 
+/// The `last_refusal` of a wait that stood down on a usage-limit stop
+/// ([`IdleWatchEnd::LimitShown`]).
+pub(crate) const LIMIT_SHOWN_REFUSAL: &str =
+    "the pane shows the CLI's usage-limit menu or limit-wait";
+
 /// The idle watcher's read cadence and bound ([`IdleWait::NUDGE`]'s deadline).
 const IDLE_WATCH_POLL: std::time::Duration = std::time::Duration::from_secs(3);
 const IDLE_WATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
@@ -1844,6 +1878,9 @@ enum IdleWatchEnd {
     /// The session is already working and the wait stands down on a busy
     /// session ([`IdleWait::stand_down_on_busy`]): no prompt is needed.
     Busy,
+    /// The pane shows a usage-limit stop and the wait stands down on one
+    /// ([`IdleWait::stand_down_on_limit`]).
+    LimitShown,
     /// The idle prompt is up and settled: submit now.
     Ready,
     /// Nothing submittable by the deadline; the last refusal.
@@ -1878,6 +1915,7 @@ where
         }
         let refusal = match idle_step(reading.screen, &mut debounce, wait) {
             IdleStep::StandDown => return IdleWatchEnd::Busy,
+            IdleStep::LimitShown => return IdleWatchEnd::LimitShown,
             IdleStep::Submit => return IdleWatchEnd::Ready,
             IdleStep::Wait(why) => why,
         };
@@ -1943,6 +1981,16 @@ pub(crate) async fn prompt_when_idle(
                 label, "prompt-when-idle: session already working — no prompt needed"
             );
             IdlePromptOutcome::AlreadyBusy
+        }
+        IdleWatchEnd::LimitShown => {
+            warn!(
+                terminal_id,
+                label,
+                "prompt-when-idle: the pane shows the CLI's usage-limit menu or limit-wait — not waiting on it"
+            );
+            IdlePromptOutcome::GaveUp {
+                last_refusal: LIMIT_SHOWN_REFUSAL.to_string(),
+            }
         }
         IdleWatchEnd::Ready => {
             let Some(session) = session_now() else {
@@ -2458,6 +2506,11 @@ async fn old_pane_claude_now(app: &tauri::AppHandle, terminal_id: &str) -> Optio
 /// - Both read and DIFFERENT: a `claude` was relaunched in the pane after the
 ///   proof. Its session is not the proven one, and `proven` is already gone —
 ///   refused ([`MigrationRefusal::WriterChanged`]), nothing carried.
+///   "Different" is decided as [`crate::terminal::graceful_exit::alive_in`]
+///   decides a reuse: different pids, or the same pid with two KNOWN (`> 0`)
+///   start times that differ. The same pid with either start unknown (`0`)
+///   cannot be ruled the same process or another, so it is not a relaunch
+///   and `proven` is kept (round-20 review A2).
 /// - `proven` read, `now` not: kept. An unreadable or undecided re-read is
 ///   UNKNOWN, not "gone"; and if the process really exited, the sync finds it
 ///   gone at once, which is correct.
@@ -2469,14 +2522,24 @@ fn settle_old_writer(
     now: Option<ProcIdentity>,
 ) -> Result<Option<ProcIdentity>, MigrationRefusal> {
     match (proven, now) {
-        (Some(was), Some(now)) if was != now => Err(MigrationRefusal::WriterChanged {
-            session: session.to_string(),
-            was: was.pid,
-            now: now.pid,
-        }),
+        (Some(was), Some(now)) if writer_changed(was, now) => {
+            Err(MigrationRefusal::WriterChanged {
+                session: session.to_string(),
+                was: was.pid,
+                now: now.pid,
+            })
+        }
         (Some(was), _) => Ok(Some(was)),
         (None, now) => Ok(now),
     }
+}
+
+/// Pure: `now` is provably another process than `was` — different pids, or
+/// the same pid with both start times known (`> 0`) and different. An unknown
+/// start time never proves a relaunch ([`settle_old_writer`]).
+fn writer_changed(was: ProcIdentity, now: ProcIdentity) -> bool {
+    was.pid != now.pid
+        || (was.started_at > 0 && now.started_at > 0 && was.started_at != now.started_at)
 }
 
 /// The oldest live `claude` under `root` in `look` — an image-proven one, or a
@@ -4598,6 +4661,26 @@ mod tests {
             "no proven anchor: the one taken under the guard stands"
         );
         assert_eq!(settle_old_writer(sid, None, None), Ok(None));
+        // Round-20 A2: the same pid with an UNKNOWN start time on either side
+        // is not provably another process — `proven` is kept, never refused.
+        let start_unknown = ProcIdentity {
+            pid: 100,
+            started_at: 0,
+        };
+        assert_eq!(
+            settle_old_writer(sid, Some(proven), Some(start_unknown)),
+            Ok(Some(proven)),
+            "(P,T) proven, (P,0) re-read: kept"
+        );
+        assert_eq!(
+            settle_old_writer(sid, Some(start_unknown), Some(proven)),
+            Ok(Some(start_unknown)),
+            "(P,0) proven, (P,T) re-read: kept"
+        );
+        assert!(
+            settle_old_writer(sid, Some(start_unknown), Some(relaunched)).is_err(),
+            "an unknown start does not excuse a different pid"
+        );
     }
 
     /// A record CORRECTED to the resolved `src` between the two checks (the

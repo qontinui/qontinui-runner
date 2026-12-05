@@ -616,9 +616,12 @@ fn the_tail_event_carries_truncation_and_the_delivery_enum() {
 /// once the follow-up ends.
 ///
 /// Mutation checks: dropping the claim before `then` runs (`drop(claim)` at
-/// the top of `run_claimed`, or not handing it over in `confirm_migration`)
-/// fails the in-`then` assertions; holding it past the end fails the final
-/// one.
+/// the top of `run_claimed`) fails the in-`then` assertions; holding it past
+/// the end fails the final one. That `confirm_migration` hands the claim over
+/// at all is pinned by the source-text test
+/// `the_migration_holds_its_hand_off_and_hands_its_claim_to_the_follow_up`
+/// in `account_migration.rs` — this test starts from a claim already handed
+/// over, so it cannot see that.
 #[tokio::test]
 async fn the_follow_up_holds_the_session_until_its_catch_up_has_ended() {
     use crate::terminal::account_migration as am;
@@ -648,6 +651,7 @@ async fn the_follow_up_holds_the_session_until_its_catch_up_has_ended() {
             );
             ran_in.store(true, std::sync::atomic::Ordering::SeqCst);
         },
+        |_| {},
     )
     .await;
     assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
@@ -678,4 +682,117 @@ fn a_stalled_nudge_skips_the_catch_up() {
     ] {
         assert_eq!(catch_up_after_nudge(plan.clone(), true), plan);
     }
+}
+
+/// The `/rate-limit-options` menu the CLI opens after a limit stop.
+const RATE_LIMIT_MENU: &str =
+    include_str!("../fixtures/parked_screens/rate_limit_options_menu.txt");
+
+/// Round-20 A1, the pure half: the catch-up's wait stands down on a
+/// usage-limit stop (the menu, or the limit-wait banner over the idle box);
+/// the nudge's policy is unchanged and keeps reading the menu as not ready.
+///
+/// Mutation checks: dropping `stand_down_on_limit` from `CATCH_UP_WAIT`, or
+/// the limit check from `idle_step`, fails the first two assertions;
+/// applying it to `IdleWait::NUDGE` fails the third.
+#[test]
+fn the_catch_up_stands_down_on_a_usage_limit_stop() {
+    use crate::terminal::account_migration as am;
+    let menu = scr(&RATE_LIMIT_MENU.replacen("1. Stop", "▮1. Stop", 1));
+    assert!(crate::terminal::limit_reset::shows_rate_limit_menu(&menu));
+    let mut debounce = am::ReadyDebounce::default();
+    assert_eq!(
+        am::idle_step(menu.clone(), &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::LimitShown
+    );
+    assert_eq!(
+        am::idle_step(scr(LIMIT_WAIT), &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::LimitShown
+    );
+    assert!(matches!(
+        am::idle_step(menu, &mut debounce, am::IdleWait::NUDGE),
+        am::IdleStep::Wait(_)
+    ));
+}
+
+/// Round-20 A1, end to end over `run_claimed`: the destination account's limit
+/// menu shows while the catch-up waits. The wait ends at its first read, not
+/// after 20 minutes; the claim is released; and only THEN is the pane made due
+/// for the usage-limit scanner, whose re-fired hint the session's claim no
+/// longer refuses.
+///
+/// Mutation checks: a catch-up that waits through the menu ends `GaveUp` at
+/// the deadline (the `LimitShown` and elapsed assertions fail); calling
+/// `on_release` before dropping the claim, or not calling it, fails the
+/// in-closure / `released` assertions; calling it with no claim held fails
+/// the last one.
+#[tokio::test(start_paused = true)]
+async fn a_limit_menu_during_the_catch_up_ends_it_and_rescans_once_released() {
+    use crate::terminal::account_migration as am;
+    let sid = "test/followup/limit-menu-during-catch-up";
+    let tid = "t-followup-limit-menu";
+    let claim = am::claim_migration_slot(sid).expect("the session is free");
+    let menu = scr(&RATE_LIMIT_MENU.replacen("1. Stop", "▮1. Stop", 1));
+    let end = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let end_in = std::sync::Arc::clone(&end);
+    let released = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let released_in = std::sync::Arc::clone(&released);
+    let started = tokio::time::Instant::now();
+    run_claimed(
+        tid.to_string(),
+        None,
+        std::time::Duration::from_secs(1),
+        Some(claim),
+        move |_gate| async move {
+            // Stands in for the catch-up's `prompt_when_idle(.., CATCH_UP_WAIT)`.
+            let watched = am::watch_for_idle_prompt(
+                || {
+                    Some(crate::terminal::respawn_liveness::PaneReading {
+                        exited: None,
+                        screen: menu.clone(),
+                    })
+                },
+                am::IDLE_WATCH_POLL,
+                CATCH_UP_WAIT,
+            )
+            .await;
+            assert!(
+                crate::session::in_flight::is_in_flight(sid),
+                "held through the catch-up"
+            );
+            *end_in.lock().unwrap() = Some(watched);
+        },
+        move |terminal_id| {
+            assert!(
+                !crate::session::in_flight::is_in_flight(sid),
+                "the claim is released BEFORE the rescan, so its hint is not refused"
+            );
+            released_in.lock().unwrap().push(terminal_id.to_string());
+        },
+    )
+    .await;
+    assert_eq!(
+        end.lock().unwrap().take(),
+        Some(am::IdleWatchEnd::LimitShown)
+    );
+    assert!(
+        started.elapsed() < CATCH_UP_WAIT.deadline,
+        "the wait ended long before its 20-minute deadline ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(*released.lock().unwrap(), vec![tid.to_string()]);
+    assert!(!crate::session::in_flight::is_in_flight(sid));
+
+    // With no claim held, nothing was refused on its account: no rescan.
+    let called = std::sync::atomic::AtomicBool::new(false);
+    run_claimed(
+        tid.to_string(),
+        None,
+        std::time::Duration::from_secs(1),
+        None,
+        |_gate| async {},
+        |_| called.store(true, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await;
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
 }

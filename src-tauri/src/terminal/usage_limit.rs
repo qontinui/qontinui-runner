@@ -362,6 +362,20 @@ fn fire_or_keep_due(
     fired
 }
 
+/// Make `terminal_id` due for a scan on the scanner's next tick, whatever its
+/// grid generation reads. For a mover that held the session while a hint fired
+/// and was refused (`handle_usage_limit_hint` stands down on an in-flight
+/// session): a limit screen frozen meanwhile would otherwise never be scanned
+/// again. The account migration's follow-up calls it once its claim is
+/// released. A due match still passes the debounce ([`HINT_DEBOUNCE`]); one it
+/// suppresses stays due ([`fire_or_keep_due`]) until it fires.
+pub(crate) fn mark_due(terminal_id: &str) {
+    let mut gate = SCAN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gate) = gate.as_mut() {
+        gate.forget(terminal_id);
+    }
+}
+
 // ── Grid scanner ─────────────────────────────────────────────────────────────
 
 /// One scan pass over every live terminal: read its rendered screen, and for
@@ -1145,5 +1159,29 @@ mod tests {
             None,
             "released once; back behind the grid gate"
         );
+    }
+
+    /// Round-20 A1: `mark_due` makes a pane whose screen the scanner has
+    /// already seen (a limit menu frozen while a mover held the session, its
+    /// one hint refused) due again on an UNCHANGED grid — and only that pane.
+    ///
+    /// Mutation check: a `mark_due` that does not forget the watermark leaves
+    /// the second `should_scan` false.
+    #[test]
+    fn mark_due_rescans_an_unchanged_screen() {
+        let tid = "usage-limit-mark-due";
+        let other = "usage-limit-mark-due-other";
+        {
+            let mut guard = SCAN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let gate = guard.get_or_insert_with(super::super::scan_gate::ScanGate::new);
+            assert!(gate.should_scan(tid, 7), "first sighting");
+            assert!(gate.should_scan(other, 7), "first sighting");
+            assert!(!gate.should_scan(tid, 7), "frozen: skipped");
+        }
+        mark_due(tid);
+        let mut guard = SCAN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = guard.as_mut().expect("primed above");
+        assert!(gate.should_scan(tid, 7), "due again on the same generation");
+        assert!(!gate.should_scan(other, 7), "no other pane is touched");
     }
 }
