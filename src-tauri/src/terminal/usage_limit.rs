@@ -166,7 +166,7 @@ const LIMIT_MENU_HINT_SPAN: usize = 600;
 /// anchored by the question or a numbered second row, then the key hint within
 /// [`LIMIT_MENU_HINT_SPAN`] with no other "enter to confirm" between. Options 2
 /// and 3 are never read: their wording on this variant is unmeasured.
-fn limit_menu_stop(normalized: &str) -> Option<&'static str> {
+pub(crate) fn limit_menu_stop(normalized: &str) -> Option<&'static str> {
     for caps in LIMIT_MENU_STOP_OPTION.captures_iter(normalized) {
         let (Some(whole), Some(tail)) = (caps.get(0), caps.get(1)) else {
             continue;
@@ -363,13 +363,24 @@ fn fire_or_keep_due(
 }
 
 /// Make `terminal_id` due for a scan on the scanner's next tick, whatever its
-/// grid generation reads. For a mover that held the session while a hint fired
-/// and was refused (`handle_usage_limit_hint` stands down on an in-flight
-/// session): a limit screen frozen meanwhile would otherwise never be scanned
-/// again. The account migration's follow-up calls it once its claim is
-/// released. A due match still passes the debounce ([`HINT_DEBOUNCE`]); one it
-/// suppresses stays due ([`fire_or_keep_due`]) until it fires.
+/// grid generation reads, and clear its debounce stamp so the match that scan
+/// finds is re-sent at once. For a mover that held the session while a hint
+/// fired and was refused (`handle_usage_limit_hint` stands down on an
+/// in-flight session): a limit screen frozen meanwhile would otherwise never
+/// be scanned again, and the refused firing already stamped
+/// [`HINT_DEBOUNCE`], so even a rescan would wait up to that long (round-21
+/// review R3). The account migration's follow-up calls it once its claim is
+/// released, so the next scan re-sends the hint.
+///
+/// Locks `FIRE_STATE` then `SCAN_GATE` — the order [`scan_grids_once`]
+/// takes them in.
 pub(crate) fn mark_due(terminal_id: &str) {
+    let mut state = FIRE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = state.as_mut() {
+        if let Some(last_fired) = map.get_mut(terminal_id) {
+            *last_fired = None;
+        }
+    }
     let mut gate = SCAN_GATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(gate) = gate.as_mut() {
         gate.forget(terminal_id);
@@ -1183,5 +1194,41 @@ mod tests {
         let gate = guard.as_mut().expect("primed above");
         assert!(gate.should_scan(tid, 7), "due again on the same generation");
         assert!(!gate.should_scan(other, 7), "no other pane is touched");
+    }
+
+    /// Round-21 R3: the refused hint already stamped the pane's debounce, so a
+    /// rescan alone would find the match and suppress it for up to
+    /// [`HINT_DEBOUNCE`]. `mark_due` clears that stamp too — for that pane
+    /// only — so the next scan re-sends the hint.
+    ///
+    /// Mutation check: a `mark_due` that forgets only the scan-gate watermark
+    /// leaves the stamp, and the first `should_fire` returns `None`.
+    #[test]
+    fn mark_due_clears_the_debounce_so_the_rescan_fires() {
+        let tid = "usage-limit-mark-due-debounce";
+        let other = "usage-limit-mark-due-debounce-other";
+        let now = Instant::now();
+        {
+            let mut state = FIRE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = state.get_or_insert_with(HashMap::new);
+            // Both just fired (the refused hint's firing stamped them).
+            map.insert(tid.to_string(), Some(now));
+            map.insert(other.to_string(), Some(now));
+        }
+        mark_due(tid);
+        let mut state = FIRE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = state.as_mut().expect("primed above");
+        let stamp = map.get_mut(tid).expect("the pane's entry is kept");
+        assert_eq!(
+            should_fire(Some("limit reached"), stamp, now, HINT_DEBOUNCE),
+            Some("limit reached"),
+            "the post-mark_due match fires at once, inside the debounce window"
+        );
+        let other_stamp = map.get_mut(other).expect("primed above");
+        assert_eq!(
+            should_fire(Some("limit reached"), other_stamp, now, HINT_DEBOUNCE),
+            None,
+            "no other pane's debounce is touched"
+        );
     }
 }

@@ -398,11 +398,31 @@ fn same_cwd(a: &str, b: &str) -> bool {
 }
 
 /// Every `projects/<dir>/<session_id>.jsonl` under `config_dir`.
+///
+/// A `projects/` that cannot be listed yields no copies, as an absent one
+/// does — but a failure other than "not found" is logged as what it is rather
+/// than read silently as absence (the re-bind gate's contract,
+/// `session::reconcile::rebind_transcript_exists`; round-21 review R6). An
+/// absent `projects/` is an account that never ran a session: normal, so not
+/// logged.
 fn transcript_copies_in(config_dir: &Path, session_id: &str) -> Vec<PathBuf> {
     let file = format!("{session_id}.jsonl");
-    fs::read_dir(config_dir.join("projects"))
-        .into_iter()
-        .flatten()
+    let projects = config_dir.join("projects");
+    let entries = match fs::read_dir(&projects) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                debug!(
+                    session_id,
+                    path = %projects.display(),
+                    error = %e,
+                    "transcript lookup: listing projects/ failed — no copy read from it"
+                );
+            }
+            return Vec::new();
+        }
+    };
+    entries
         .flatten()
         .map(|entry| entry.path().join(&file))
         .filter(|path| path.is_file())
