@@ -1475,6 +1475,88 @@ mod tests {
         );
     }
 
+    /// Round-20 A3: `claude` started in a SUBDIRECTORY of the pane's cwd
+    /// (`cd sub && claude`) writes its transcript under the subdirectory's
+    /// project dir. The production probe (`rebind_transcript_exists`) finds
+    /// it by session id across the account's project dirs, so the re-bind
+    /// happens instead of deferring forever.
+    ///
+    /// Mutation check: probing only the PTY cwd's project dir
+    /// (`session_transcript_path` in `rebind_transcript_exists`) defers the
+    /// re-bind and fails the `Bind` assertion.
+    #[test]
+    fn a_rebind_finds_the_transcript_of_a_claude_started_in_a_subdirectory() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let account = tempdir().unwrap();
+        let cfg = account.path().to_str().unwrap().to_string();
+        store.record_open(confirmed("before-clear", "term-sub"));
+        let live = vec![pty_anchored("term-sub", 100, 1_000, "C:/repo")];
+        let snapshot = snap(&[100]);
+        let index = Rows(
+            [(100, vec![meta_row("after-clear", &cfg, Some(FT))])]
+                .into_iter()
+                .collect(),
+        );
+        let probe = super::super::rebind_transcript_exists;
+
+        // No transcript anywhere yet: deferred.
+        assert!(rebind_confirmed_from_registry(
+            &store,
+            &live,
+            &index,
+            &snapshot,
+            &none(),
+            &no_argv(),
+            probe
+        )
+        .is_empty());
+
+        // The transcript exists only under the subdirectory's project dir.
+        let transcript = crate::terminal::transcript::session_transcript_path(
+            account.path(),
+            "C:/repo/sub",
+            "after-clear",
+        );
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        assert!(
+            !crate::terminal::transcript::session_transcript_path(
+                account.path(),
+                "C:/repo",
+                "after-clear"
+            )
+            .exists(),
+            "not under the PTY cwd's project dir"
+        );
+
+        assert_eq!(
+            rebind_confirmed_from_registry(
+                &store,
+                &live,
+                &index,
+                &snapshot,
+                &none(),
+                &no_argv(),
+                probe
+            ),
+            vec![ReconcileAction::Bind {
+                terminal_id: "term-sub".into(),
+                session_id: "after-clear".into(),
+                config_dir: cfg.clone(),
+                origin: BindOrigin::Authoritative,
+                confirmed: true,
+            }]
+        );
+        assert_eq!(
+            store
+                .find_open_by_terminal("term-sub")
+                .unwrap()
+                .claude_session_id,
+            "after-clear"
+        );
+    }
+
     /// Round-13 S3: a planned re-bind is re-checked when applied — after the
     /// await — and skipped when the pane became one side of a hand-off, or
     /// its record moved on, in the meantime. Unchanged, it is applied.

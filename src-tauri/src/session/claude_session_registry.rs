@@ -2057,17 +2057,30 @@ mod tests {
         );
     }
 
-    /// A8: one validity rule. The registry reader and the provider-row reader
-    /// give ONE answer for one row against one snapshot — including the
+    /// A8: one validity RULE. Given the SAME clocks for a pid — the snapshot's
+    /// FILETIME, creation second and `/proc` start ticks, handed to the
+    /// provider reader through `PidClock::from_snapshot` — the registry
+    /// reader and the provider-row reader apply one rule
+    /// ([`proc_start_validity`]) and give one answer per row: including the
     /// `linux:` start-ticks rows the registry reader used to read UNKNOWN
     /// while the provider reader validated them, and the `win32:` rows the
     /// provider reader used to accept within a whole second.
+    ///
+    /// What this does NOT pin: that the two readers are FED the same clocks.
+    /// In production the provider reader (`claude_activity::read_provider_rows`)
+    /// builds its `PidClock` from the anchor's snapshot times plus a fresh
+    /// `/proc/<pid>/stat` read and `btime`/`CLK_TCK`, while the registry
+    /// reader reads the tick's snapshot only, so on Linux the two can still
+    /// disagree when the snapshot and the fresh `/proc` read differ (a pid the
+    /// snapshot holds no start ticks for). Feeding the production clock here
+    /// would read this machine's real `/proc` for fixture pids, so the test
+    /// pins the shared rule only (round-20 review A4).
     ///
     /// Mutation checks: restoring the registry reader's old `linux:` arm
     /// (`UnsupportedPidDomain`) fails the two `linux` cases; restoring the
     /// provider reader's 1 s FILETIME slack fails `win32 1 s off`.
     #[test]
-    fn the_registry_and_provider_readers_agree_on_every_row() {
+    fn the_registry_and_provider_readers_apply_one_rule_to_the_same_clocks() {
         use super::super::claude_activity::{
             provider_row_validity, PidClock, ProviderRowValidity, ValidityMode,
         };

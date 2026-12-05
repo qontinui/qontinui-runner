@@ -2872,8 +2872,10 @@ pub(crate) fn plan_session_migration(
         )?,
     };
     if crate::terminal::account_migration::target_is_current_account(&dst, &src) {
-        // An auto-pick excludes `src` by string, so it can name the same
-        // account spelled differently; it recorded a handoff, withdrawn here.
+        // An auto-pick excludes `src` as a path (`pick_migration_target`), so
+        // this arm is reached by an explicit target; an auto-pick here would
+        // be a picker defect, and its recorded handoff is withdrawn all the
+        // same.
         if !explicit_target {
             crate::ai_provider::unrecord_handoff(&dst);
         }

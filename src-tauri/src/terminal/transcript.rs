@@ -481,8 +481,14 @@ fn existing_session_transcript(config_dir: &Path, project_path: &str, session_id
 /// The transcript of `session_id` held by `config_dir` ITSELF: the exact
 /// encoded path, else the newest copy under another `projects/<dir>/` of the
 /// same config dir. For a per-account view (one listed session = one copy),
-/// where reading another account's copy would mislabel it.
-fn session_transcript_in(config_dir: &Path, project_path: &str, session_id: &str) -> PathBuf {
+/// where reading another account's copy would mislabel it — and for the
+/// binder's confirmed-record re-bind, whose PTY cwd is not the session's when
+/// `claude` was started in a subdirectory (`cd sub && claude`).
+pub(crate) fn session_transcript_in(
+    config_dir: &Path,
+    project_path: &str,
+    session_id: &str,
+) -> PathBuf {
     let path = session_transcript_path(config_dir, project_path, session_id);
     if path.is_file() {
         return path;
