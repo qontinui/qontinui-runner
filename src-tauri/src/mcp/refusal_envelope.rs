@@ -47,6 +47,9 @@ pub fn refusal_code_for_ui_bridge(code: UiBridgeErrorCode) -> RefusalCode {
         | C::FrontendUnresponsive
         | C::FrontendNotReady
         | C::EventLoopUnresponsive => RefusalCode::ServiceUnavailable,
+        // A wait the page gave up on (the root-width lock): served 503 by
+        // `request::status_for_inner_failure`, and its next action is a retry.
+        C::ActionTimeout => RefusalCode::ServiceUnavailable,
         // No main webview at all: not a transient outage (its next action is
         // `none_terminal`), so not `ServiceUnavailable`'s "right now".
         C::WindowNotFound => RefusalCode::InternalError,
@@ -56,6 +59,10 @@ pub fn refusal_code_for_ui_bridge(code: UiBridgeErrorCode) -> RefusalCode {
         C::ElementNotVisible
         | C::ElementNotEnabled
         | C::ElementStale
+        // Registered, but no live DOM node behind it: the stale-handle case.
+        | C::NoDomReference
+        // A well-formed request refused because the page is mid-mutation (409).
+        | C::ActionRejected
         | C::ActionFailed
         | C::AssertionFailed
         | C::TerminalNoMountedView => RefusalCode::Conflict,
@@ -208,6 +215,9 @@ mod tests {
         "ELEMENT_NOT_VISIBLE",
         "ELEMENT_NOT_ENABLED",
         "ELEMENT_STALE",
+        "NO_DOM_REFERENCE",
+        "ACTION_TIMEOUT",
+        "ACTION_REJECTED",
         "ACTION_FAILED",
         "ACTION_NOT_SUPPORTED",
         "ASSERTION_FAILED",
