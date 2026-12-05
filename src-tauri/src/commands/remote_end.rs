@@ -280,7 +280,8 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndDoor {
     /// The operator twin `operator_remote_session_end` — the only door that
-    /// takes the user-session path, and the only one allowed to `force`.
+    /// takes the user-session path. `HttpProxy` refuses `force`;
+    /// `WebviewCommand` still forwards it over the device socket.
     OperatorSingle,
     /// The plain `remote_session_end` Tauri command (the webview; bulk close).
     WebviewCommand,
