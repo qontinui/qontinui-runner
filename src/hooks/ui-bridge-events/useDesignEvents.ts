@@ -11,6 +11,7 @@ import {
   elementStylesOf,
   evaluateRegisteredQuality,
   inferRegisteredStyleGuide,
+  listContexts,
   qualityFailureCode,
   responsiveSnapshotsOf,
   styleInferenceFailureCode,
@@ -48,8 +49,12 @@ function paramsOf(payload: UIBridgeRequestPayload): Record<string, unknown> {
  * `{success:false, error, code}` with the runtime's own failure code, which
  * `wrap_ipc_result` maps onto a typed HTTP error (`TYPED_FRONTEND_CODES`).
  *
- * `design_get_state_styles` and `design_evaluate_contexts` stay inline: the
- * SDK has no shared request function for either.
+ * `design_get_state_styles` stays inline around `captureStateVariations`: the
+ * SDK has no shared request function for it. Unlike the routes above, it reads
+ * `elementId` and `states` from the payload's TOP LEVEL, where its Rust handler
+ * merges the HTTP body (`mcp/ui_bridge/design.rs`). `design_evaluate_contexts`
+ * answers `listContexts()`, the answer the SDK itself serves on both of its
+ * transports: the context names `design_evaluate` accepts.
  */
 export function useDesignEvents(
   context: Pick<UIBridgeEventContext, "bridgeRef" | "sendResponse" | "loadedStyleGuideRef">,
@@ -160,8 +165,10 @@ export function useDesignEvents(
             return true;
           }
 
+          // The Rust handler merges the body beside `elementId`, so a caller's
+          // `states` arrives at the top level; `params.states` stays accepted.
           const states =
-            (payload.params?.states as InteractionStateName[] | undefined) ?? undefined;
+            payload.states ?? (payload.params?.states as InteractionStateName[] | undefined);
           const stateVariations = await captureStateVariations(stateDomEl, states);
 
           await sendResponse({
@@ -280,34 +287,10 @@ export function useDesignEvents(
             return { saved: true, elementCount: baseline.elements.length };
           }, quality("SAVE_BASELINE_ERROR"));
 
-        case "design_evaluate_contexts": {
-          // Return current design evaluation contexts (viewport, theme, etc.)
-          await sendResponse({
-            requestId,
-            type,
-            success: true,
-            data: {
-              contexts: {
-                viewport: {
-                  width: window.innerWidth,
-                  height: window.innerHeight,
-                  devicePixelRatio: window.devicePixelRatio,
-                },
-                theme: {
-                  prefersDark: window.matchMedia("(prefers-color-scheme: dark)").matches,
-                  prefersReducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)")
-                    .matches,
-                },
-                url: window.location.href,
-                title: document.title,
-                styleGuideLoaded: loadedStyleGuideRef.current !== null,
-              },
-              timestamp: Date.now(),
-            },
-            timestamp: Date.now(),
-          });
-          return true;
-        }
+        case "design_evaluate_contexts":
+          // The SDK's own answer on both of its transports: the built-in
+          // context names `design_evaluate` accepts, with their descriptions.
+          return answer(() => listContexts(), quality("QUALITY_EVALUATION_ERROR"));
 
         case "design_evaluate_diff": {
           const baseline = qualityBaselineRef.current;
