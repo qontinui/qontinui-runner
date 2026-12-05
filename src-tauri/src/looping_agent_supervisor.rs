@@ -575,6 +575,15 @@ pub(crate) fn start(app: &tauri::AppHandle) {
         );
     }
     app.manage(registry);
+    if instance_may_hold_fleet_slots() {
+        info!("looping_agent_supervisor: this instance races for fleet looping-agent slots");
+    } else {
+        info!(
+            "looping_agent_supervisor: this is not the primary runner instance — fleet-role \
+             looping agents (merge-shepherd) will NOT race for a fleet slot here; set {}=1 to opt in",
+            desired_state::ALLOW_SECONDARY_ENV
+        );
+    }
 
     let (tx, rx) = tokio::sync::watch::channel(false);
     let _ = SHUTDOWN_TX.set(tx);
@@ -588,6 +597,19 @@ pub(crate) fn start(app: &tauri::AppHandle) {
         crate::mcp::task_supervisor::spawn_supervised("looping-agent-supervisor", rx, run_loop);
     });
     info!("looping_agent_supervisor: started");
+}
+
+/// May this runner instance hold a fleet looping-agent slot? The primary
+/// (fail-closed [`crate::instance::owns_shared_root_state`]) or an explicit
+/// [`desired_state::ALLOW_SECONDARY_ENV`]`=1` opt-in. Both inputs are fixed at
+/// process spawn.
+fn instance_may_hold_fleet_slots() -> bool {
+    desired_state::instance_may_hold_fleet_slots(
+        crate::instance::owns_shared_root_state(),
+        std::env::var(desired_state::ALLOW_SECONDARY_ENV)
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// The supervisor loop body: boot-settle delay, then tick forever. Runs under
@@ -873,6 +895,14 @@ async fn supervise_one(
         rec.def.desired_state == DesiredState::Running,
         coord_rule,
     );
+    // A non-primary instance (supervisor temp runner, named/nameless
+    // secondary) never races for a FLEET slot unless opted in — plan
+    // `2026-12-05-a-temp-runner-wins-the-fleet-merge-shepherd-slot`. This is
+    // the one deliberate exception to "never zero `effective`" below: it is
+    // constant for the process's lifetime, so it can never release a slot
+    // whose tab is alive.
+    let effective =
+        desired_state::gate_instance(effective, role.is_some(), instance_may_hold_fleet_slots());
     log_posture_transition(&rec.def.id, &effective);
 
     // Agent-registry spawn authorization (plan
@@ -883,7 +913,10 @@ async fn supervise_one(
     // user.
     //
     // Resolved here, applied in TWO precise places below — deliberately NOT by
-    // zeroing `effective`:
+    // zeroing `effective` (the `InstanceIneligible` gate above is the one
+    // exception: it is fixed for the whole process, so the hazard below — a
+    // decision that changes mid-life releasing a live tab's slot — cannot
+    // arise from it):
     //   * Zeroing the posture would send `reconcile_slot_lease` down its
     //     "clean stop" branch, RELEASING the fleet slot lease of an agent whose
     //     tab is still alive. Another runner on a stale-but-valid registry
