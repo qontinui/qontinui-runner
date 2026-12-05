@@ -10,8 +10,8 @@ name: bot-owned-paths selftest
 # runs the PR's own scripts/ci and reads no labels, so a label cannot change its
 # result. The trade-off: a label-triggered run also re-checked out a fresh merge
 # ref, so the suite no longer re-tests against a moved main on label churn; it
-# refreshes on code events, `edited` and `reopened`, and on every merge-candidate
-# push, which is where coord validates. Narrowing it with a job-level `if:` would publish a `skipped` check run
+# refreshes on code events, `edited` and `reopened`, and on every push to main
+# and the merge-candidate refs (where coord validates). Narrowing it with a job-level `if:` would publish a `skipped` check run
 # that coord counts as passing, flipping a red suite green (ci.yml states that
 # trap). A workflow that never triggers on a label publishes no row at all, so the
 # conclusion from the last code event stands.
@@ -20,13 +20,17 @@ name: bot-owned-paths selftest
 # kept because a base re-target changes the merge ref this suite checks out.
 # Closed PRs are skipped, as in bot-owned-paths.yml.
 #
-# PATHS. Both triggers carry a `paths:` filter: the script, its fixture suite and
-# this file, which is exactly the suite's reads (sparse-checkout of scripts/ci;
-# the suite builds its fixtures under a temp dir) and the ci-targets `observes`
-# for `bot-owned-paths-selftest`. The workflow's own file is listed so an edit to
-# it re-runs it (src-tauri/tests/workflow_paths_self_inclusion.rs). This check is
-# not required, so a path-skipped run publishes no row and the last conclusion
-# stands, as for gen-events-hook-suites.yml.
+# PATHS. `pull_request` carries a `paths:` filter: the script, its fixture suite
+# and this file, which is exactly the suite's reads (sparse-checkout of
+# scripts/ci; the suite builds its fixtures under a temp dir) and the ci-targets
+# `observes` for `bot-owned-paths-selftest`. The workflow's own file is listed so
+# an edit to it re-runs it (src-tauri/tests/workflow_paths_self_inclusion.rs).
+# This check is not required, so a path-skipped PR run publishes no row.
+# `push` is deliberately NOT filtered: coord scores main from every workflow's
+# last push run, and on a self-hosted lane a host-caused red (a wedged runner, a
+# full disk) would otherwise stand until one of these three rarely-edited files
+# changed, freezing main-red for that whole time. An unfiltered push run is a
+# sparse checkout plus bash, so it costs almost nothing.
 #
 # LANE. Light self-hosted lane, ram-2g: a sparse checkout and bash, with no sudo,
 # no toolchain and no process or socket side effects (the criteria of plan
@@ -50,10 +54,6 @@ on:
       - 'merge-candidate/**'
       - 'merge-candidate-spec/**'
       - 'merge-candidate-batch/**'
-    paths:
-      - "scripts/ci/bot-owned-paths.sh"
-      - "scripts/ci/bot-owned-paths-test.sh"
-      - ".github/workflows/bot-owned-paths-selftest.yml"
 
 permissions:
   contents: read
