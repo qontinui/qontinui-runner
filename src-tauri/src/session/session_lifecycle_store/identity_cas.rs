@@ -55,6 +55,24 @@ pub enum RekeyOutcome {
     Unavailable,
 }
 
+/// What [`SessionLifecycleStore::open_successor_if_unchanged`] did.
+#[derive(Debug, Clone)]
+pub enum SuccessorOutcome {
+    /// The successor was opened and, in the same persisted write, the
+    /// predecessor closed (`superseded-terminal-reuse`); carries the successor
+    /// as written.
+    Opened(Box<TerminalSessionRecord>),
+    /// The successor's id already keys an OPEN record (on any terminal):
+    /// refused rather than pull that record onto this pane.
+    Occupied,
+    /// The predecessor is no longer the ONE open, confirmed record on the
+    /// successor's terminal (or the call was malformed: an unconfirmed
+    /// successor, a blank terminal, equal ids): nothing was written.
+    Stale,
+    /// The store's lock was poisoned: nothing was written.
+    Unavailable,
+}
+
 impl SessionLifecycleStore {
     /// [`Self::update_identity`], applied ONLY when the record is still open on
     /// `expected_terminal_id` with exactly `expected_config_dir`.
@@ -110,7 +128,19 @@ impl SessionLifecycleStore {
     /// Re-key the record of `old_id` to `new_id` — the id the pane's own
     /// provider row proves its claude runs — ONLY while the record is still
     /// open on `expected_terminal_id` with exactly `expected_config_dir` (the
-    /// same expectation as [`Self::update_identity_if_unchanged`]).
+    /// same expectation as [`Self::update_identity_if_unchanged`]) and still
+    /// UNCONFIRMED.
+    ///
+    /// Unconfirmed only, because a re-key MOVES the record: everything it
+    /// carries (`finished_at`, `handle`, `task_run_id`, the gate binding, the
+    /// restore stamps) becomes the new id's, and `old_id` stops existing. That
+    /// is right for a spawn pin that never ran (an account shortcut typed into
+    /// the pane started claude under another id): the pane's work simply has
+    /// another id. A CONFIRMED record's id did run, so the pane's new id is a
+    /// SUCCESSOR conversation (an in-pane `/clear` or `/resume`), owned by
+    /// [`Self::open_successor_if_unchanged`], which opens a fresh record and
+    /// closes the old one instead. Checked here under the lock too, so a record
+    /// confirmed after the caller's snapshot is never moved.
     ///
     /// In the same persisted write it stamps the evidence grade the provider
     /// row is (`origin = observed`, `confirmed_at = confirmed_at_ms`) and
@@ -133,6 +163,7 @@ impl SessionLifecycleStore {
             new_id,
             |rec| {
                 rec.state == "open"
+                    && rec.confirmed_at.is_none()
                     && rec.terminal_id == expected_terminal_id
                     && rec.config_dir.as_deref() == expected_config_dir
             },
@@ -142,6 +173,74 @@ impl SessionLifecycleStore {
                 rec.confirmed_at = Some(confirmed_at_ms);
             },
         )
+    }
+
+    /// Open `successor` — a fresh record for the session a CONFIRMED record's
+    /// pane now runs ([`TerminalSessionRecord::bound_to_pane`]: every
+    /// session-scoped field unset) — ONLY while `predecessor_id` is still the
+    /// ONE open, confirmed record on the successor's terminal, and no OPEN
+    /// record is keyed by the successor's id. The check and the open happen
+    /// under one lock, so no write can land between them.
+    ///
+    /// The open is exactly [`Self::record_open`]'s. `successor` must carry
+    /// `confirmed_at`: that is what makes the open close the predecessor as
+    /// `superseded-terminal-reuse` in the same persisted write. The
+    /// predecessor is CLOSED, not re-keyed: its id ran, so its record — its
+    /// finish, its coord handle, its gate binding — stays its own, and the
+    /// successor starts with none of them (the reason
+    /// [`Self::rekey_identity_if_unchanged`] refuses a confirmed record).
+    ///
+    /// The guards are the re-key's, adapted: the single-record guard (two open
+    /// records on one pane leave which one it ran ambiguous), the occupied
+    /// guard (a successor id that keys an open record elsewhere is that pane's,
+    /// and opening it here would pull the record across panes; a CLOSED record
+    /// under the id is re-opened, as a `/resume` of it), and the compare-and-set
+    /// on the predecessor.
+    pub fn open_successor_if_unchanged(
+        &self,
+        predecessor_id: &str,
+        successor: TerminalSessionRecord,
+    ) -> SuccessorOutcome {
+        let terminal_id = successor.terminal_id.clone();
+        if terminal_id.trim().is_empty()
+            || successor.confirmed_at.is_none()
+            || successor.claude_session_id == predecessor_id
+        {
+            return SuccessorOutcome::Stale;
+        }
+        let now = Utc::now().timestamp_millis();
+        let (merged, superseded) = {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on open_successor_if_unchanged");
+                    return SuccessorOutcome::Unavailable;
+                }
+            };
+            let mut on_terminal = m
+                .values()
+                .filter(|r| r.state == "open" && r.terminal_id == terminal_id);
+            let unchanged = match (on_terminal.next(), on_terminal.next()) {
+                (Some(only), None) => {
+                    only.claude_session_id == predecessor_id && only.confirmed_at.is_some()
+                }
+                _ => false,
+            };
+            if !unchanged {
+                return SuccessorOutcome::Stale;
+            }
+            if m.get(&successor.claude_session_id)
+                .is_some_and(|r| r.state == "open")
+            {
+                return SuccessorOutcome::Occupied;
+            }
+            let (merged, superseded) = Self::open_locked(&mut m, successor, now);
+            self.persist(m, &open_deltas(&merged, &superseded));
+            (merged, superseded)
+        };
+        let written = merged.clone();
+        self.finish_open(merged, superseded);
+        SuccessorOutcome::Opened(Box::new(written))
     }
 }
 

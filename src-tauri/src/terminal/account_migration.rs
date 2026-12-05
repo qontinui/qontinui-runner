@@ -76,13 +76,18 @@
 //! operator click is its own confirmation.
 //!
 //! The in-flight guard covers the migration itself — carry, trust, respawn,
-//! the liveness proof and its retries or rollback, close — and NOT the
-//! detached step-4b delta sync
-//! ([`crate::terminal::session_carry::spawn_delta_sync_after_exit`]), which
-//! outlives it by up to its writer-exit wait plus the copy. That is
-//! deliberate: a fast second hop is legitimate (the target account can run
-//! dry too), and holding the guard through the sync would refuse it. Nor does
-//! the sync need it for safety: it writes only a destination file still
+//! the liveness proof and its retries or rollback, close — and, when
+//! `auto_continue_after_migration` is on, the detached follow-up that types
+//! the continue nudge and the transcript catch-up ([`followup`]), to which a
+//! proven migration hands it: anything typing into the resumed pane meanwhile
+//! would put a second prompt in it. It does NOT cover the detached step-4b
+//! delta sync ([`crate::terminal::session_carry::spawn_delta_sync_after_exit`])
+//! as such: the follow-up waits for the sync only up to `NUDGE_SYNC_WAIT`,
+//! and with auto-continue off nothing holds the guard past the close. A fast
+//! second hop is legitimate (the target account can run dry too); it waits
+//! for the follow-up, whose catch-up is skipped after a stalled nudge so that
+//! wait stays short. Nor does the sync need the guard for safety: it writes
+//! only a destination file still
 //! exactly as its own carry left it, so it backs off anything the resumed
 //! pane has touched. (A second hop's carry never writes the first sync's
 //! destination — it reads it as its own source.)
@@ -529,6 +534,12 @@ pub(crate) enum MigrationRefusal {
     Unknown { session: String },
     /// The session's lifecycle record is closed: there is no pane to migrate.
     Closed { session: String },
+    /// The pane's `claude` is not the one the identity proof saw: re-read
+    /// under the guard, its anchor names another process (`was` → `now`,
+    /// pids) — a `claude` relaunched in the pane between the proof and the
+    /// guard. Its session is unproven, and the delta sync would wait on a pid
+    /// that is already gone ([`settle_old_writer`]).
+    WriterChanged { session: String, was: u32, now: u32 },
 }
 
 impl std::fmt::Display for MigrationRefusal {
@@ -550,6 +561,11 @@ impl std::fmt::Display for MigrationRefusal {
                     "session {session} is closed — there is no pane to migrate"
                 )
             }
+            Self::WriterChanged { session, was, now } => write!(
+                f,
+                "session {session}'s pane runs another claude (pid {was} → {now}) than the one \
+                 its identity was proven for — not migrated; retry to re-resolve it"
+            ),
         }
     }
 }
@@ -592,14 +608,17 @@ fn claim_migration_slot(claude_session_id: &str) -> Result<MigrationInFlight, Mi
 /// ([`MigrationRefusal::AlreadyMoved`]) — a migration that finished while this
 /// one waited to be scheduled has already moved it.
 ///
-/// "The account the caller started from" is the caller's own snapshot of the
-/// record (`caller_record.config_dir`), NOT `src`: `src` is resolved from the
-/// provider's live registry ([`resolve_migration_subject`]), and may spell the
-/// same account differently from the record or name the account the process
-/// really runs under while the record is stale — neither is a move. Both sides
-/// are compared as paths ([`same_config_dir`]). An unpinned snapshot (no
-/// `config_dir`) has never been migrated — a migration always pins its
-/// destination — so for it the caller's resolution of `src` stands.
+/// "The account the caller started from" is EITHER the caller's own snapshot
+/// of the record (`caller_record.config_dir`) OR `src`: `src` is resolved from
+/// the provider's live registry ([`resolve_migration_subject`]), and may spell
+/// the same account differently from the record or name the account the
+/// process really runs under while the record is stale — neither is a move;
+/// and a record corrected to `src` between the two checks (the binder's
+/// identity repair) is not one either. Only a record naming a THIRD account —
+/// one a concurrent migration moved it to — is. All sides are compared as
+/// paths ([`same_config_dir`]). An unpinned snapshot (no `config_dir`) has
+/// never been migrated — a migration always pins its destination — so for it
+/// `src` alone stands.
 ///
 /// The returned guard must be held until the migration has finished.
 pub(crate) fn begin_migration(
@@ -616,9 +635,9 @@ pub(crate) fn begin_migration(
 /// as read NOW): it must still exist ([`MigrationRefusal::Unknown`]), be open
 /// ([`MigrationRefusal::Closed`]), and run under the account the caller
 /// started from in the caller's terminal ([`MigrationRefusal::AlreadyMoved`]).
-/// "Started from" is the caller's snapshot (`caller_record.config_dir`),
-/// compared as a path ([`same_config_dir`]); an unpinned snapshot (no
-/// `config_dir`) stands for `src_config_dir`. See [`begin_migration`].
+/// "Started from" is the caller's snapshot (`caller_record.config_dir`) or
+/// `src_config_dir`, either one accepted, compared as paths
+/// ([`same_config_dir`]). See [`begin_migration`].
 ///
 /// Run twice per migration, both times under the session's in-flight guard:
 /// by [`begin_migration`] as it takes the guard, and by [`prepare_migration`]
@@ -643,12 +662,19 @@ fn still_migratable(
             session: sid.clone(),
         });
     }
-    let started_from = caller_record
-        .config_dir
-        .as_deref()
-        .unwrap_or(src_config_dir);
+    // Either spelling of "where the caller started" is not a move: the
+    // caller's snapshot of the record, or the resolved `src`. The latter
+    // matters when the record is corrected to the provider's account between
+    // the two checks (`session::reconcile::identity_repair` writing the
+    // resolved `src` into a record that named another account): that is the
+    // session's own account, not a migration that finished meanwhile, and
+    // refusing it would refuse AFTER the carry ran.
+    let started_from = caller_record.config_dir.as_deref();
     match current.config_dir.as_deref() {
-        Some(dir) if !same_config_dir(dir, started_from) => {
+        Some(dir)
+            if !same_config_dir(dir, src_config_dir)
+                && !started_from.is_some_and(|from| same_config_dir(dir, from)) =>
+        {
             return Err(MigrationRefusal::AlreadyMoved {
                 to: dir.to_string(),
             })
@@ -704,8 +730,9 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
 
     // Another mover holds this session (a migration proving its new pane
     // alive — whose `--resume` repaint can re-render the old limit banner —
-    // the resume door, the respawn receiver, or a reset-continue typing into
-    // the pane). Stand down before the
+    // the resume door, the respawn receiver, a reset-continue typing into
+    // the pane, or a migration's follow-up still typing its continue nudge or
+    // transcript catch-up — [`followup`]). Stand down before the
     // usage probe below marks an account rate-limited and the cap charges a
     // slot. This read is the cheap early exit only; the race-free decision is
     // the claim inside [`begin_migration`], whose refusal gives the slot back
@@ -714,7 +741,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
         info!(
             terminal_id,
             session = %record.claude_session_id,
-            "usage-limit hint on a session another mover (a respawn or a reset-continue) holds — ignoring"
+            "usage-limit hint on a session another mover (a respawn, a reset-continue or a migration follow-up) holds — ignoring"
         );
         return;
     }
@@ -1367,7 +1394,7 @@ fn settle_hint_migration(
             info!(
                 session = %claude_session_id,
                 %refusal,
-                "usage-limit migration not started — the session is already migrating, has moved, or is closed; nothing to report"
+                "usage-limit migration not started — the session is already migrating, has moved, is closed, or its pane's claude changed since the identity proof; nothing to report"
             );
             unrecord_handoff();
             refund_migration_cap(claude_session_id, cap_stamp, CapRefund::NeverStarted);
@@ -2298,12 +2325,17 @@ fn resume_command_with_evidence(
 /// the proof releases it at once, and the lifted continuation registration is
 /// re-pinned onto the old terminal ([`super::respawn_liveness::OwedSettle`]).
 ///
-/// The guard does NOT cover the detached step-4b delta sync that
-/// [`confirm_migration`] starts and returns without awaiting: it is released
-/// while that sync may still be waiting for the old writer to exit. A fast
-/// second hop is legitimate (the target can run dry too), and the sync needs
-/// no guard for safety — it only writes a destination still exactly as its
-/// carry left it. It does not make a fast second hop converge: its late writes
+/// With `auto_continue_after_migration` on, a proven migration hands the
+/// guard to its detached follow-up ([`followup`]), which holds it until its
+/// continue nudge and transcript catch-up have ended — a reset-continue or a
+/// second hop typing into the pane meanwhile would put two prompts in it. So
+/// there a second hop waits for the follow-up; a nudge reported stalled skips
+/// the catch-up's long wait, which keeps that short for a destination that
+/// ran dry too. With it off, the guard is released when [`confirm_migration`]
+/// returns, while the detached step-4b delta sync may still be waiting for
+/// the old writer to exit. The sync needs no guard for safety — it only
+/// writes a destination still exactly as its carry left it. It does not make
+/// a fast second hop converge: its late writes
 /// reach the next account only if they land before that hop's carry or sync
 /// walks its source, and otherwise stay on the intermediate account until a
 /// later migration or respawn picks them up. See the module doc.
@@ -2316,8 +2348,8 @@ pub(crate) async fn migrate_session_off_runtime(
     // The old pane's `claude`, identified BEFORE anything is closed: the
     // detached delta sync waits for exactly this process to leave the table.
     // Taken by [`resolve_migration_subject`] from the same look that
-    // resolved the identity, because a look is async and
-    // `prepare_migration` is not.
+    // resolved the identity, and re-taken under the in-flight guard
+    // ([`settle_old_writer`]).
     old_writer: Option<ProcIdentity>,
 ) -> Result<MigrationOutcome, MigrateError> {
     use tauri::Manager;
@@ -2335,10 +2367,17 @@ pub(crate) async fn migrate_session_off_runtime(
                     store.get(&record.claude_session_id)
                 })
             },
-            // Nothing async left to prepare: `old_writer` was taken with the
-            // identity ([`resolve_migration_subject`]), before this guard.
-            || std::future::ready(old_writer),
-            move |old_writer| {
+            // Re-take the old pane's `claude` anchor UNDER the guard (as main
+            // did before the identity proof moved its first read earlier): a
+            // `claude` relaunched in the pane between the identity look and
+            // the guard would otherwise leave the delta sync keyed to a pid
+            // that is already gone. [`settle_old_writer`] refuses a changed
+            // anchor before anything is carried.
+            || old_pane_claude_now(app, &record.terminal_id),
+            move |now_writer| {
+                let old_writer =
+                    settle_old_writer(&record_owned.claude_session_id, old_writer, now_writer)
+                        .map_err(MigrateError::Refused)?;
                 prepare_migration(&app_owned, &record_owned, &src, &dst)
                     .map(|prepared| (prepared, old_writer))
             },
@@ -2397,6 +2436,49 @@ where
     .map_err(MigrateError::from)
 }
 
+/// The old pane's `claude` anchor ([`pane_claude_anchor`]) as a FRESH look
+/// reads it now — the re-read [`migrate_session_off_runtime`] takes under the
+/// in-flight guard. `None` when the pane, its root pid or its anchor cannot be
+/// resolved.
+async fn old_pane_claude_now(app: &tauri::AppHandle, terminal_id: &str) -> Option<ProcIdentity> {
+    use tauri::Manager;
+    let manager = app
+        .try_state::<std::sync::Arc<crate::terminal::TerminalManager>>()?
+        .inner()
+        .clone();
+    let root = manager.get(terminal_id)?.pane_root_pid()?;
+    let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
+    pane_claude_anchor(&look, root)
+}
+
+/// Pure: the writer anchor the migration keys its delta sync to, from the one
+/// the identity proof took (`proven`) and the one re-read under the in-flight
+/// guard (`now`).
+///
+/// - Both read and DIFFERENT: a `claude` was relaunched in the pane after the
+///   proof. Its session is not the proven one, and `proven` is already gone —
+///   refused ([`MigrationRefusal::WriterChanged`]), nothing carried.
+/// - `proven` read, `now` not: kept. An unreadable or undecided re-read is
+///   UNKNOWN, not "gone"; and if the process really exited, the sync finds it
+///   gone at once, which is correct.
+/// - `proven` not read: `now` stands (whatever it is) — the anchor taken under
+///   the guard, exactly as main took it.
+fn settle_old_writer(
+    session: &str,
+    proven: Option<ProcIdentity>,
+    now: Option<ProcIdentity>,
+) -> Result<Option<ProcIdentity>, MigrationRefusal> {
+    match (proven, now) {
+        (Some(was), Some(now)) if was != now => Err(MigrationRefusal::WriterChanged {
+            session: session.to_string(),
+            was: was.pid,
+            now: now.pid,
+        }),
+        (Some(was), _) => Ok(Some(was)),
+        (None, now) => Ok(now),
+    }
+}
+
 /// The oldest live `claude` under `root` in `look` — an image-proven one, or a
 /// pid Claude Code's session registry names whatever its image, so an
 /// npm-installed `claude` (`node … cli.js`) is the old writer too. `None` for
@@ -2404,7 +2486,9 @@ where
 /// the registry could not settle may be the older `claude`): an unresolved
 /// anchor names no writer, so the post-exit top-up migrates nothing from it.
 /// The migration takes it with the identity
-/// ([`crate::terminal::migration_identity::resolve_migration_identity`]).
+/// ([`crate::terminal::migration_identity::resolve_migration_identity`]) and
+/// again under its in-flight guard ([`old_pane_claude_now`],
+/// [`settle_old_writer`]).
 pub(crate) fn pane_claude_anchor(
     look: &crate::terminal::graceful_exit::PaneLook,
     root: u32,
@@ -3079,9 +3163,21 @@ async fn confirm_migration(
     // `Respawn` for the automatic usage-limit path, which is coalesced.
     origin: crate::coord_drain_state::SpawnOrigin,
 ) -> Result<MigrationOutcome, MigrateError> {
-    // Held until this returns: the liveness proof below is the window the
-    // in-flight registry exists to protect.
-    let _in_flight = in_flight;
+    // Held until this returns — the liveness proof below is the window the
+    // in-flight registry exists to protect — or, when the follow-up will type
+    // into the resumed pane, handed to it at step 5 with no gap, so a
+    // reset-continue or a second migration cannot type into or retire the
+    // pane while its nudge and catch-up wait ([`followup`]).
+    let mut in_flight = Some(in_flight);
+    // Also held until this returns: the duplicate-host detector and the
+    // binder's hand-off exclusion must treat the old pane running beside the
+    // resumed one as this migration's hand-off for as long as the respawn
+    // holds its closes — the whole liveness proof, up to
+    // `RESUME_LIVENESS_DEADLINE` × `MAX_RESPAWN_ATTEMPTS` plus the CLI hold,
+    // not a fixed window it can outlast. Its drop (any return, a cancelled
+    // future) starts the short tail in which a closed pane's `claude` is
+    // still exiting ([`crate::terminal::migration_handoff::hold_handoff`]).
+    let _handoff_hold = crate::terminal::migration_handoff::hold_handoff(&record.claude_session_id);
     let PreparedMigration {
         working_dir,
         terminal_manager,
@@ -3286,11 +3382,12 @@ async fn confirm_migration(
     );
     // The proven arm has just superseded and closed the old pane
     // ([`super::respawn_liveness::confirm_respawn`]), but its `claude` may
-    // still be exiting: restart the duplicate-host detector's hand-off window
-    // from now, so the old process winding down beside the resumed pane is not
-    // read as a fork (plan
+    // still be exiting: note the proven pane, so the old process winding down
+    // beside the resumed pane is not read as a fork (plan
     // `2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions`
-    // Phase 5). Each spawn was noted already ([`MigrationSpawnSpec::spawn_with`]).
+    // Phase 5). The hand-off hold taken at the top of this function still
+    // covers it, and its drop when this returns starts the tail. Each spawn
+    // was noted already ([`MigrationSpawnSpec::spawn_with`]).
     crate::terminal::migration_handoff::note_migration_respawn(
         &new_terminal_id,
         &record.claude_session_id,
@@ -3320,6 +3417,13 @@ async fn confirm_migration(
     let auto_continue = crate::settings::get_ai_settings()
         .claude_cli
         .auto_continue_after_migration;
+    // With auto-continue off the follow-up types nothing, so it needs no claim
+    // and the session is released when this returns, as before.
+    let followup_claim = if auto_continue {
+        in_flight.take()
+    } else {
+        None
+    };
     followup::spawn_post_migration(
         followup::PostMigration {
             src_config_dir: src_config_dir.to_string(),
@@ -3330,6 +3434,7 @@ async fn confirm_migration(
             auto_continue,
         },
         sync_done,
+        followup_claim,
     );
 
     let outcome = MigrationOutcome {
@@ -4130,6 +4235,40 @@ mod tests {
             .expect("a char boundary")
     }
 
+    /// A1 + A3 wiring no unit test reaches: `confirm_migration` takes the
+    /// hand-off hold before the respawn, and hands its in-flight claim to the
+    /// follow-up (when auto-continue is on) rather than dropping it.
+    ///
+    /// Mutation checks: removing the hold, taking it after
+    /// `confirm_respawn`, or passing `None` as the follow-up's claim fails it.
+    #[test]
+    fn the_migration_holds_its_hand_off_and_hands_its_claim_to_the_follow_up() {
+        let body = source_between("\nasync fn confirm_migration(", "\nfn outcome_result(");
+        let hold = body
+            .find("migration_handoff::hold_handoff(&record.claude_session_id)")
+            .expect("the hand-off hold");
+        let respawn = body
+            .find("respawn_liveness::confirm_respawn(")
+            .expect("the respawn");
+        assert!(hold < respawn, "held before the first spawn");
+        assert!(
+            body.contains("let _handoff_hold ="),
+            "bound, not dropped at once"
+        );
+        assert!(
+            body.contains("in_flight.take()"),
+            "the claim is handed over"
+        );
+        let spawn = body
+            .split_once("followup::spawn_post_migration(")
+            .expect("the follow-up")
+            .1;
+        assert!(
+            spawn.contains("followup_claim,"),
+            "the follow-up receives the claim"
+        );
+    }
+
     /// A reset-continue holds the session in the ONE in-flight registry: it
     /// does not start while another mover holds the session, and while it
     /// holds it no mover (a migration, the resume door) can start.
@@ -4379,7 +4518,9 @@ mod tests {
 
     /// The "already moved" check compares the re-read record with the
     /// caller's own snapshot, as paths — never with the registry-derived
-    /// `src` for a pinned record. The same account spelled differently (by
+    /// `src` ALONE for a pinned record (either one matching is no move; see
+    /// `a_record_corrected_to_the_resolved_source_is_not_a_move`). The same
+    /// account spelled differently (by
     /// the store or by the registry), and a registry that names the account
     /// the process really runs under while the record is stale, are not
     /// moves.
@@ -4403,6 +4544,89 @@ mod tests {
         assert!(
             begin_migration(&seen, "/claude/.claude-niklas", || Some(seen.clone())).is_ok(),
             "the record is unchanged since the caller read it; src is the registry's account"
+        );
+    }
+
+    /// A5 — the writer anchor re-read under the guard. A `claude` relaunched
+    /// in the pane after the identity proof (a different pid, or the same pid
+    /// with another start time) refuses; an unreadable re-read keeps the
+    /// proven anchor; with no proven anchor the re-read stands.
+    ///
+    /// Mutation checks: returning `proven` unconditionally fails the first
+    /// two assertions (the pre-fix behaviour: the sync keyed to a dead pid);
+    /// returning `now` unconditionally fails the third; comparing pids alone
+    /// fails the second.
+    #[test]
+    fn a_claude_relaunched_after_the_identity_proof_refuses_the_migration() {
+        let sid = "test/account_migration/writer-changed";
+        let proven = ProcIdentity {
+            pid: 100,
+            started_at: 1_000,
+        };
+        let relaunched = ProcIdentity {
+            pid: 200,
+            started_at: 2_000,
+        };
+        assert_eq!(
+            settle_old_writer(sid, Some(proven), Some(relaunched)),
+            Err(MigrationRefusal::WriterChanged {
+                session: sid.to_string(),
+                was: 100,
+                now: 200,
+            })
+        );
+        let pid_reused = ProcIdentity {
+            pid: 100,
+            started_at: 3_000,
+        };
+        assert!(
+            settle_old_writer(sid, Some(proven), Some(pid_reused)).is_err(),
+            "the same pid with another start time is another process"
+        );
+        assert_eq!(
+            settle_old_writer(sid, Some(proven), None),
+            Ok(Some(proven)),
+            "an unreadable re-read is UNKNOWN, not gone"
+        );
+        assert_eq!(
+            settle_old_writer(sid, Some(proven), Some(proven)),
+            Ok(Some(proven))
+        );
+        assert_eq!(
+            settle_old_writer(sid, None, Some(relaunched)),
+            Ok(Some(relaunched)),
+            "no proven anchor: the one taken under the guard stands"
+        );
+        assert_eq!(settle_old_writer(sid, None, None), Ok(None));
+    }
+
+    /// A record CORRECTED to the resolved `src` between the two checks (the
+    /// binder's identity repair writing the provider's account into a record
+    /// that named another) is not a move: the second check, which runs after
+    /// the carry, must not refuse it. A record naming a third account still
+    /// is one.
+    ///
+    /// Mutation check: dropping the `src` arm of the comparison (comparing
+    /// against the caller's snapshot alone, as af9cbab2b did) fails the first
+    /// assertion; dropping the snapshot arm fails
+    /// `the_same_account_spelled_differently_is_not_a_move`.
+    #[test]
+    fn a_record_corrected_to_the_resolved_source_is_not_a_move() {
+        let sid = "test/account_migration/corrected-to-src";
+        let seen = session_record(sid, "t-1", Some("/claude/.claude-lukas"));
+        let corrected = session_record(sid, "t-1", Some("/claude/./.claude-niklas"));
+        assert_eq!(
+            still_migratable(&seen, "/claude/.claude-niklas", Some(corrected.clone())),
+            Ok(()),
+            "the record now names the account the pane provably runs under"
+        );
+        let elsewhere = session_record(sid, "t-1", Some("/claude/.claude-tiohorst"));
+        assert_eq!(
+            still_migratable(&seen, "/claude/.claude-niklas", Some(elsewhere)),
+            Err(MigrationRefusal::AlreadyMoved {
+                to: "/claude/.claude-tiohorst".to_string()
+            }),
+            "neither the snapshot's account nor src: a real move"
         );
     }
 

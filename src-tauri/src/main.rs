@@ -5672,9 +5672,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // different session (in-pane /clear, or a rung-3
                         // mis-bind) — plan 2026-10-21-account-migration-…
                         // Phase 4. Its binds reach the tab like the bind pass's.
-                        // It runs before the identity repair below; a record it
-                        // re-binds is past `pre_evidence`, so the repair leaves
-                        // it for the next tick.
+                        // It is the ONE owner of a confirmed record whose pane
+                        // runs another id: it opens a fresh record once the new
+                        // id's transcript exists, and the identity repair below
+                        // re-keys only UNCONFIRMED records (a confirmed one in
+                        // `pre_evidence` is skipped, and the store refuses one
+                        // confirmed since), so the two never act on one record.
                         let titles_outcome = session::reconcile::refresh_titles_pass(
                             &poll_lifecycle_store,
                             &live_ptys,
@@ -5686,8 +5689,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                         // Identity repair (plan 2026-11-16-boot-reconcile-
                         // reverts-…, D2): write each open record's config_dir
-                        // from its own pane's valid provider row, and re-key a
-                        // record whose pane's row names another session (plan
+                        // from its own pane's valid provider row, and re-key an
+                        // UNCONFIRMED record whose pane's row names another
+                        // session (plan
                         // 2026-11-27-coord-message-to-cross-account-pane-…). Outside the
                         // `needs_reconcile` guard for the title pass's reason —
                         // a CONFIRMED row is exactly the one the bind pass leaves

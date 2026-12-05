@@ -257,6 +257,20 @@ impl RawRecord {
         };
         (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then_some(text)
     }
+
+    /// `procStart` as written — a string or a number, trimmed, any shape —
+    /// for the ONE validity rule
+    /// ([`crate::session::claude_session_registry::proc_start_validity`]),
+    /// which decides itself what a non-numeric value means (a `ps -o lstart`
+    /// time under a `win32:` domain, malformed anywhere else).
+    fn proc_start_text(&self) -> Option<String> {
+        let text = match self.proc_start.as_ref()? {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 /// Classify from the runner's pane observation. `None` means "not decisive —
@@ -722,11 +736,18 @@ fn read_one(
 }
 
 // ---------------------------------------------------------------------------
-// Provider-row validity — the ONE rule for "does this `<pid>.json` describe the
-// process that holds `pid` now?" (plan
+// Provider-row validity — "does this `<pid>.json` describe the process that
+// holds `pid` now?" (plan
 // `2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row`,
 // D5 (iii)). The coord re-key reads it STRICT; `restart_readiness` keeps the
 // lenient classification above.
+//
+// The per-row clock comparison is NOT decided here: it is
+// `claude_session_registry::proc_start_validity`, the same rule the registry
+// reader's `registry_row_validity` applies, so the provider rows of a tick
+// (the coord re-key, the identity repair) and the registry rows (rung 2½, the
+// confirmed re-bind, the migration check, the duplicate-host detector) cannot
+// disagree about one row (2026-12 review A8).
 // ---------------------------------------------------------------------------
 
 /// What the provider's registry says about one anchor pid.
@@ -753,12 +774,18 @@ pub enum ValidityMode {
     Strict,
 }
 
-/// The live process's own clocks, from one snapshot / `/proc` read.
+/// The live process's own clocks, from one snapshot / `/proc` read — the
+/// input of
+/// [`proc_start_validity`](crate::session::claude_session_registry::proc_start_validity).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PidClock {
     /// Creation time as epoch SECONDS (`ProcessSnapshot::creation_times`);
     /// `None` when unknown (the snapshot stores `0` for that).
     pub creation_secs: Option<i64>,
+    /// The kernel's exact creation FILETIME (`ProcessSnapshot::creation_filetimes`,
+    /// Windows); `None` when the snapshot carries none for the pid. A `win32:`
+    /// row is compared against this and nothing coarser.
+    pub creation_filetime: Option<u64>,
     /// Fresh `/proc/<pid>/stat` field 22 (Linux).
     pub proc_start_ticks: Option<String>,
     /// `/proc/stat` `btime` and `CLK_TCK` (Linux).
@@ -766,40 +793,60 @@ pub struct PidClock {
     pub clk_tck: Option<i64>,
 }
 
-const FILETIME_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
-/// Seconds of slack between a FILETIME `procStart` and the snapshot's
-/// second-granular creation time.
-const FILETIME_SLACK_SECS: i64 = 1;
+impl PidClock {
+    /// The clocks `snapshot` carries for `pid`: its exact FILETIME (Windows),
+    /// its creation second, and its `/proc` start ticks (Linux). Pure — no
+    /// `/proc` read and no `btime`, so a Linux pid the snapshot holds no start
+    /// ticks for is UNKNOWN rather than judged by the `btime` formula.
+    pub fn from_snapshot(
+        pid: u32,
+        snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+    ) -> Self {
+        Self {
+            creation_secs: snapshot
+                .creation_times
+                .get(&pid)
+                .copied()
+                .filter(|&s| s > 0),
+            creation_filetime: snapshot
+                .creation_filetimes
+                .get(&pid)
+                .copied()
+                .filter(|&ft| ft > 0),
+            proc_start_ticks: snapshot.start_ticks.get(&pid).map(u64::to_string),
+            btime: None,
+            clk_tck: None,
+        }
+    }
+}
 
 /// Does `raw` describe the process holding `pid` NOW, by its `pidDomain`?
 /// `Some(false)` is a positive mismatch; `None` is "this domain's check cannot
-/// be made" (unknown domain, malformed or absent `procStart`, no clock).
+/// be made" (unknown domain, malformed or absent `procStart`, no clock). The
+/// ONE clock rule,
+/// [`proc_start_validity`](crate::session::claude_session_registry::proc_start_validity), decides.
 fn domain_check(raw: &RawRecord, clock: &PidClock) -> Option<bool> {
-    let domain = raw.pid_domain.as_deref()?;
-    let proc_start = raw.proc_start()?;
-    let value: u64 = proc_start.parse().ok()?;
-    if domain.starts_with("win32:") {
-        let creation = clock.creation_secs?;
-        let secs = i64::try_from(value / 10_000_000).ok()? - FILETIME_UNIX_EPOCH_SECS;
-        return Some((secs - creation).abs() <= FILETIME_SLACK_SECS);
+    use crate::session::claude_session_registry::{proc_start_validity, RowValidity};
+    match proc_start_validity(
+        raw.proc_start_text().as_deref(),
+        raw.pid_domain.as_deref(),
+        clock,
+    ) {
+        RowValidity::Valid => Some(true),
+        RowValidity::Stale(_) => Some(false),
+        RowValidity::Unknown(_) => None,
     }
-    if domain.starts_with("linux:") {
-        // The fresh `/proc/<pid>/stat` read is decisive whenever it is
-        // available; the btime formula is only the fallback for a failed read.
-        if let Some(actual) = clock.proc_start_ticks.as_deref() {
-            // A garbled `/proc` token says nothing: Unknown, never a mismatch.
-            return actual.trim().parse::<u64>().ok().map(|a| a == value);
-        }
-        let (btime, tck, creation) = (clock.btime?, clock.clk_tck?, clock.creation_secs?);
-        if tck <= 0 {
-            return None;
-        }
-        // An out-of-range `procStart` or overflowing arithmetic is Unknown, not
-        // a decisive mismatch.
-        let secs = btime.checked_add(i64::try_from(value).ok()? / tck)?;
-        return Some(secs == creation);
-    }
-    None
+}
+
+/// One claude anchor whose provider rows [`read_provider_rows`] judges: the
+/// pid and the creation times the tick's process snapshot holds for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderAnchor {
+    pub pid: u32,
+    /// Creation time in epoch seconds; `None` when unknown.
+    pub creation_secs: Option<i64>,
+    /// The kernel's exact creation FILETIME (Windows); `None` when unknown.
+    pub creation_filetime: Option<u64>,
 }
 
 /// Judge the provider rows found for anchor `pid`. `files` is every
@@ -889,17 +936,18 @@ fn linux_clock_constants() -> (Option<i64>, Option<i64>) {
     }
 }
 
-/// STRICT [`provider_row_validity`] for each `(anchor pid, creation secs)`,
-/// reading `<dir>/sessions/<pid>.json` in EVERY config dir. Blocking file I/O —
-/// call it off the async executor.
+/// STRICT [`provider_row_validity`] for each anchor, reading
+/// `<dir>/sessions/<pid>.json` in EVERY config dir. Blocking file I/O — call it
+/// off the async executor.
 pub fn read_provider_rows(
     config_dirs: &[PathBuf],
-    anchors: &[(u32, Option<i64>)],
+    anchors: &[ProviderAnchor],
 ) -> HashMap<u32, ProviderRowValidity> {
     let (btime, clk_tck) = linux_clock_constants();
     anchors
         .iter()
-        .map(|&(pid, creation)| {
+        .map(|anchor| {
+            let pid = anchor.pid;
             let files: Vec<(PathBuf, String)> = config_dirs
                 .iter()
                 .filter_map(|dir| {
@@ -909,7 +957,8 @@ pub fn read_provider_rows(
                 })
                 .collect();
             let clock = PidClock {
-                creation_secs: creation.filter(|&s| s > 0),
+                creation_secs: anchor.creation_secs.filter(|&s| s > 0),
+                creation_filetime: anchor.creation_filetime.filter(|&ft| ft > 0),
                 proc_start_ticks: proc_start_ticks(pid),
                 btime,
                 clk_tck,
@@ -1692,6 +1741,7 @@ mod tests {
     fn win_clock() -> PidClock {
         PidClock {
             creation_secs: Some(CREATED),
+            creation_filetime: Some(filetime(CREATED)),
             ..PidClock::default()
         }
     }
@@ -1700,6 +1750,7 @@ mod tests {
     fn linux_clock(ticks: u64) -> PidClock {
         PidClock {
             creation_secs: Some(1_000_000 + (ticks / 100) as i64),
+            creation_filetime: None,
             proc_start_ticks: Some(ticks.to_string()),
             btime: Some(1_000_000),
             clk_tck: Some(100),
@@ -1722,14 +1773,43 @@ mod tests {
             ValidityMode::Strict,
         );
         assert_eq!(ok, valid(ID_A, "a"));
-        // Within the 1 s slack.
+        // Compared to the exact FILETIME (the one rule, A8): within the
+        // sub-microsecond tolerance is the same process ...
+        let near_body = format!(
+            r#"{{"pid":31524,"sessionId":"{ID_A}","procStart":"{}","pidDomain":"win32:x"}}"#,
+            filetime(CREATED) + 5
+        );
         let near = provider_row_validity(
+            31524,
+            &[(dir("a"), near_body)],
+            &win_clock(),
+            ValidityMode::Strict,
+        );
+        assert_eq!(near, valid(ID_A, "a"));
+        // ... and a whole second off is not (it used to pass a 1 s slack
+        // against the second-granular creation time).
+        let second_off = provider_row_validity(
             31524,
             &[(dir("a"), win_row(31524, ID_A, CREATED + 1))],
             &win_clock(),
             ValidityMode::Strict,
         );
-        assert_eq!(near, valid(ID_A, "a"));
+        assert_eq!(second_off, ProviderRowValidity::Stale);
+        // A clock with the creation second but no FILETIME cannot check a
+        // win32 row: UNKNOWN, not a match by the second.
+        let no_filetime = PidClock {
+            creation_filetime: None,
+            ..win_clock()
+        };
+        assert_eq!(
+            provider_row_validity(
+                31524,
+                &[(dir("a"), win_row(31524, ID_A, CREATED))],
+                &no_filetime,
+                ValidityMode::Strict,
+            ),
+            ProviderRowValidity::Unknown
+        );
         // The earlier holder of the pid started an hour before.
         let twin = provider_row_validity(
             31524,

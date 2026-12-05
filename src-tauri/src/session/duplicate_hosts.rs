@@ -21,10 +21,13 @@
 //! `claude_session_registry`) each make the verdict UNKNOWN when nothing was
 //! found. A pair of VALID holders is reported whatever else is unknown.
 //!
-//! The migration's own hand-off (old pane still alive for ~12 s after the
-//! resumed pane starts) is excluded: a group with a holder on a terminal the
-//! store has marked superseded, or on a terminal / session the migration
-//! respawned within 60 s ([`crate::terminal::migration_handoff`]).
+//! The migration's own hand-off (old pane still alive while the resumed pane
+//! is proven — up to `respawn_liveness::RESUME_LIVENESS_DEADLINE` per attempt
+//! over `MAX_RESPAWN_ATTEMPTS` attempts, minutes rather than seconds) is
+//! excluded: a group with a holder on a terminal the store has marked
+//! superseded, or on a terminal / session whose migration hand-off is still
+//! held open or ended within `HANDOFF_WINDOW_MS`
+//! ([`crate::terminal::migration_handoff`]).
 //!
 //! It NEVER closes, signals or modifies either process
 //! [policy: exercising-a-live-surface-is-state-neutral case 2]: one `warn!`
@@ -84,10 +87,10 @@ pub enum DuplicateVerdict {
 /// hand-off (2026-10-23 review fix 1).
 #[derive(Debug, Clone, Default)]
 pub struct HandoffExclusions {
-    /// Terminals marked by `store.mark_terminal_superseded` or respawned by
-    /// `migrate_session` within the hand-off window.
+    /// Terminals marked by `store.mark_terminal_superseded`, or respawned by
+    /// a migration whose hand-off is held or within its tail window.
     pub terminals: HashSet<String>,
-    /// Sessions `migrate_session` respawned within the hand-off window.
+    /// Sessions whose migration hand-off is held or within its tail window.
     pub sessions: HashSet<String>,
 }
 
