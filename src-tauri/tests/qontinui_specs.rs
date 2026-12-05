@@ -18,6 +18,9 @@
 //! - `coverage_counts_specced_pages_when_cached_specs_can_answer` — once a
 //!   `project.cached_specs` with `page_id` exists, `pages_specced` is the
 //!   real distinct-page count.
+//! - `coverage_reports_a_ratio_when_both_sides_answer_and_says_why_when_none_observed`
+//!   — with per-page observation rows, `coverage_pct` is the real ratio, and
+//!   with none in the window it is null with `coverage_pct_reason`.
 
 use std::process::Command;
 
@@ -136,20 +139,11 @@ fn coverage_without_app_filter_reports_why_the_canonical_schema_cannot_answer() 
 fn coverage_counts_specced_pages_when_cached_specs_can_answer() {
     let bin = binary_path();
     let db = qontinui_runner_lib::embedded_pg::test_harness::fresh_database_blocking();
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    rt.block_on(async {
-        let (client, conn) = tokio_postgres::connect(db.url(), tokio_postgres::NoTls)
-            .await
-            .expect("connect to the test database");
-        tokio::spawn(conn);
-        client
-            .batch_execute(
-                "CREATE TABLE project.cached_specs (page_id text NOT NULL); \
-                 INSERT INTO project.cached_specs VALUES ('/a'), ('/a'), ('/b');",
-            )
-            .await
-            .expect("seed project.cached_specs");
-    });
+    exec_sql(
+        &db,
+        "CREATE TABLE project.cached_specs (page_id text NOT NULL); \
+         INSERT INTO project.cached_specs VALUES ('/a'), ('/a'), ('/b');",
+    );
 
     let section = aggregate_coverage(&bin, &db);
     assert_eq!(section["pages_specced"], 2, "distinct page_ids: {section}");
@@ -158,4 +152,67 @@ fn coverage_counts_specced_pages_when_cached_specs_can_answer() {
     // ratio to report.
     assert_eq!(section["pages_observed"], "unavailable", "{section}");
     assert!(section["coverage_pct"].is_null(), "{section}");
+    assert!(
+        section.get("coverage_pct_reason").is_none(),
+        "the unavailable side's own reason explains the null: {section}"
+    );
+}
+
+/// Run `sql` against `db` on a throwaway runtime.
+fn exec_sql(db: &qontinui_runner_lib::embedded_pg::test_harness::TestDatabase, sql: &str) {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let (client, conn) = tokio_postgres::connect(db.url(), tokio_postgres::NoTls)
+            .await
+            .expect("connect to the test database");
+        tokio::spawn(conn);
+        client.batch_execute(sql).await.expect("run the seed SQL");
+    });
+}
+
+#[test]
+fn coverage_reports_a_ratio_when_both_sides_answer_and_says_why_when_none_observed() {
+    let bin = binary_path();
+    let db = qontinui_runner_lib::embedded_pg::test_harness::fresh_database_blocking();
+    // Give the observed side the per-page shape the query reads.
+    exec_sql(
+        &db,
+        "ALTER TABLE project.state_discovery_artifacts \
+             ADD COLUMN pathname text, ADD COLUMN captured_at timestamptz; \
+         CREATE TABLE project.cached_specs (page_id text NOT NULL); \
+         INSERT INTO project.cached_specs VALUES ('/a'), ('/b');",
+    );
+
+    let empty = aggregate_coverage(&bin, &db);
+    assert_eq!(empty["pages_specced"], 2, "{empty}");
+    assert_eq!(empty["pages_observed"], 0, "{empty}");
+    assert!(empty["coverage_pct"].is_null(), "{empty}");
+    assert_eq!(
+        empty["coverage_pct_reason"], "no pages observed in window",
+        "{empty}"
+    );
+    assert!(empty.get("pages_observed_reason").is_none(), "{empty}");
+
+    // Four observed pages, two of them specced; one observation is outside
+    // the 90-day window and does not count.
+    exec_sql(
+        &db,
+        "INSERT INTO project.state_discovery_artifacts \
+             (id, window_days, artifact, pathname, captured_at) VALUES \
+           (gen_random_uuid(), 7, '{}', '/a', now()), \
+           (gen_random_uuid(), 7, '{}', '/b', now()), \
+           (gen_random_uuid(), 7, '{}', '/c', now()), \
+           (gen_random_uuid(), 7, '{}', '/c', now()), \
+           (gen_random_uuid(), 7, '{}', '/d', now()), \
+           (gen_random_uuid(), 7, '{}', '/old', now() - interval '200 days');",
+    );
+    let full = aggregate_coverage(&bin, &db);
+    assert_eq!(full["pages_observed"], 4, "{full}");
+    assert_eq!(full["coverage_pct"], 50.0, "2 specced / 4 observed: {full}");
+    assert!(full.get("coverage_pct_reason").is_none(), "{full}");
+    assert_eq!(
+        full["backlog"],
+        serde_json::json!(["/c", "/d"]),
+        "observed but unspecced, most-observed first: {full}"
+    );
 }

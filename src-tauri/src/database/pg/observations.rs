@@ -1291,37 +1291,42 @@ mod tests {
     #[tokio::test]
     async fn supersede_closes_the_old_row_and_temporal_search_ranks_the_current_first() {
         let db = PgDb::new_for_test().await;
-        let old = db
+        let started = Utc::now() - chrono::Duration::minutes(1);
+        let older = db
             .save_observation(&observation(
-                "Old layout",
-                "architecture of the old layout",
+                "Older layout",
+                "architecture of the older layout",
                 None,
             ))
             .await
             .unwrap();
-        let new = db
+        let newer = db
             .save_observation(&observation(
-                "New layout",
-                "architecture of the new layout",
+                "Newer layout",
+                "architecture of the newer layout",
                 None,
             ))
             .await
             .unwrap();
-        db.save_observation(&observation("Unrelated", "nothing to see", None))
+        let unrelated = db
+            .save_observation(&observation("Unrelated", "nothing to see", None))
             .await
             .unwrap();
 
         assert!(
-            !db.supersede_observation(old + new + 1_000, new)
+            !db.supersede_observation(older + newer + unrelated + 1_000, older)
                 .await
                 .unwrap(),
             "superseding an unknown observation reports not-found"
         );
-        assert!(db.supersede_observation(old, new).await.unwrap());
+        // Supersede the NEWER row with the older one, so that recency
+        // (`valid_from DESC`) and currency (`valid_until IS NULL` first)
+        // disagree: only the currency arm can put `older` first.
+        assert!(db.supersede_observation(newer, older).await.unwrap());
 
-        let closed = db.get_observation(old).await.unwrap().expect("row");
+        let closed = db.get_observation(newer).await.unwrap().expect("row");
         assert!(closed.valid_until.is_some(), "superseded row is closed");
-        assert_eq!(closed.superseded_by, Some(new));
+        assert_eq!(closed.superseded_by, Some(older));
 
         let ids = |rows: Vec<crate::database::types::ObservationSearchResult>| {
             rows.into_iter().map(|r| r.id).collect::<Vec<_>>()
@@ -1332,18 +1337,22 @@ mod tests {
             .unwrap();
         assert_eq!(
             ids(hits),
-            vec![new, old],
-            "current before superseded; FTS filters"
+            vec![older, newer],
+            "the current row ranks before the newer superseded one; FTS filters"
         );
 
         let later = Utc::now() + chrono::Duration::minutes(1);
-        let as_of = db
+        let as_of = ids(db
             .search_observations_temporal(None, None, None, Some(later), 50)
             .await
-            .unwrap();
+            .unwrap());
         assert!(
-            !ids(as_of).contains(&old),
-            "a row closed before as_of is not valid at as_of"
+            as_of.contains(&older) && as_of.contains(&unrelated),
+            "rows still valid at as_of are returned: {as_of:?}"
+        );
+        assert!(
+            !as_of.contains(&newer),
+            "a row closed before as_of is not valid at as_of: {as_of:?}"
         );
 
         let past = Utc::now() - chrono::Duration::days(1);
@@ -1355,6 +1364,15 @@ mod tests {
             ranged.is_empty(),
             "nothing became valid a day ago: {ranged:?}"
         );
+
+        let mut window = ids(db
+            .search_observations_temporal(None, Some(started), Some(later), None, 50)
+            .await
+            .unwrap());
+        window.sort();
+        let mut all = vec![older, newer, unrelated];
+        all.sort();
+        assert_eq!(window, all, "a window around the inserts holds every row");
     }
 
     #[tokio::test]
