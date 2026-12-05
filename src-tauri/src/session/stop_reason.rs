@@ -1536,17 +1536,17 @@ mod tests {
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
-                "CLOSE_REASON_SUPERSEDED",
-            ),
-            (
-                "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
+                "SessionLifecycleStore::repair_terminal_id_collisions",
                 "CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE",
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::repair_terminal_id_collisions",
+                "record_open_into_map",
+                "CLOSE_REASON_SUPERSEDED",
+            ),
+            (
+                "session/session_lifecycle_store.rs",
+                "record_open_into_map",
                 "CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE",
             ),
             (
