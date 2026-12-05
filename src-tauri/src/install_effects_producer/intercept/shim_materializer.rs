@@ -2889,6 +2889,35 @@ mod resolve_wait_tests {
 /// trailing-separator PATH spelling recursed until cmd's stack limit. Each
 /// case types `call <tool> <args>` into a driver batch file, the way a prompt
 /// would, against a fake real tool that records its argv to a file.
+#[cfg(test)]
+mod bash_mirror_tests {
+    use super::*;
+
+    /// The body of the bash function `name` in `script`: the lines between
+    /// its opening line and its closing `}` at the start of a line.
+    fn bash_fn<'a>(script: &'a str, name: &str) -> &'a str {
+        let open = format!("\n{name}() {{\n");
+        let (_, rest) = script
+            .split_once(open.as_str())
+            .unwrap_or_else(|| panic!("no {name}() in the script"));
+        let (body, _) = rest.split_once("\n}\n").expect("unterminated function");
+        body
+    }
+
+    /// The install shim and the identity shim each carry a copy of the PATH
+    /// skip helpers; a fix to one copy must reach the other (round-6 review).
+    #[test]
+    fn the_bash_shims_share_one_dir_skip() {
+        for name in ["is_own_dir", "is_shim_dir"] {
+            assert_eq!(
+                bash_fn(SHIM_BASH, name),
+                bash_fn(IDENTITY_SHIM_BASH, name),
+                "{name}() differs between shim.bash and identity_shim.bash"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod cmd_shim_tests {
     use super::*;

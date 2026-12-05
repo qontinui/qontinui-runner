@@ -144,7 +144,7 @@ resolve_real_waiting() {
   if found="$(resolve_real)"; then printf '%s' "$found"; return 0; fi
   local wait_secs; wait_secs="$(resolve_wait_secs)"
   [ "$wait_secs" -gt 0 ] || return 1
-  printf 'qontinui shim: %s not found on PATH (excluding runner shim dirs, this one being %s); waiting up to %ss for it to reappear (a package-manager reinstall briefly removes it)\n' \
+  printf 'qontinui shim: %s not found on PATH (excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being %s); waiting up to %ss for it to reappear (a package-manager reinstall briefly removes it)\n' \
     "$TOOL" "$SHIM_DIR" "$wait_secs" >&2
   local deadline=$((SECONDS + wait_secs))
   while [ "$SECONDS" -lt "$deadline" ]; do
@@ -157,7 +157,7 @@ resolve_real_waiting() {
 # The last-resort fall-through is about to dispatch by NAME — say plainly what
 # was searched, so a `not found` that follows is diagnosable from the pane.
 report_unresolved() {
-  printf 'qontinui shim: the real %s was not found on PATH after waiting %ss; falling back to PATH dispatch. PATH searched (excluding runner shim dirs, this one being %s): %s\n' \
+  printf 'qontinui shim: the real %s was not found on PATH after waiting %ss; falling back to PATH dispatch. PATH searched (excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being %s): %s\n' \
     "$TOOL" "$(resolve_wait_secs)" "$SHIM_DIR" "$PATH" >&2
 }
 

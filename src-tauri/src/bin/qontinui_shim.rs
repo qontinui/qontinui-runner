@@ -350,7 +350,10 @@ const NON_SESSION_FLAGS: &[&str] = &["--version", "-v", "--help", "-h"];
 /// Not handled: an option whose VALUE is exactly `-v`/`-h`
 /// (`--system-prompt -v`) reads as the flag. Claude Code takes `-v` there as
 /// the option's value and starts a session, so such a session goes UNPINNED
-/// (no `--session-id`, no session-open record). Rare enough to accept.
+/// (no `--session-id`, no session-open record). Rare enough to accept. The
+/// `.cmd` mirror also splits arguments on `=`, `,` and `;`, so
+/// `--model=-v`, `fix,-h` and `-p;-h` (each one argument, a session) go
+/// unpinned there only.
 ///
 /// SOURCE OF TRUTH for the mirrored checks in `identity_shim.bash` and
 /// `identity_shim.cmd`.
@@ -1296,7 +1299,7 @@ fn scan_path_in(name: &str, own_dirs: &[PathBuf], path_var: &OsStr, want: Want) 
             continue;
         }
         if own.contains(&normalize_dir(&dir)) || is_runner_shim_dir(&dir) {
-            continue; // skip our own dir(s) and every runner shim dir — never recurse
+            continue; // skip our own dir(s) and every per-PTY runner shim dir — never recurse
         }
         // Windows real tools: cargo/pip = .exe; npm-family = .cmd. Prefer .exe.
         for cand_name in candidate_names(name) {
@@ -2072,7 +2075,10 @@ mod tests {
             .collect();
         let cmd_subs: BTreeSet<&str> = CMD
             .lines()
-            .find_map(|l| l.strip_prefix("for %%S in ("))
+            .find_map(|l| {
+                l.trim_start()
+                    .strip_prefix("if \"!NS_FIRST!\"==\"1\" for %%S in (")
+            })
             .and_then(|r| r.split_once(')'))
             .expect("cmd subcommand for-list")
             .0
@@ -2081,7 +2087,8 @@ mod tests {
         let cmd_flags: BTreeSet<&str> = CMD
             .lines()
             .filter_map(|l| {
-                l.strip_prefix("if \"!NS_ARG!\"==\"")?
+                l.trim()
+                    .strip_prefix("if \"!NS_TOK!\"==\"")?
                     .strip_suffix("\" set \"NON_SESSION=1\"")
             })
             .collect();
@@ -2089,7 +2096,10 @@ mod tests {
         // at `--` ahead of the flag arm on bash, as in the Rust predicate.
         let cmd_sub_line = CMD
             .lines()
-            .find(|l| l.starts_with("for %%S in ("))
+            .find(|l| {
+                l.trim_start()
+                    .starts_with("if \"!NS_FIRST!\"==\"1\" for %%S in (")
+            })
             .expect("cmd subcommand for-list");
         assert!(
             !cmd_sub_line.contains("/I"),
@@ -2106,7 +2116,8 @@ mod tests {
             "bash scan must stop at --"
         );
         assert!(
-            CMD.contains("if \"!NS_ARG!\"==\"--\" goto :eof"),
+            CMD.contains("if \"!NS_TOK!\"==\"--\" set \"NS_DD=1\"")
+                && CMD.contains("if \"!NS_DD!\"==\"0\" ("),
             "cmd scan must stop at --"
         );
 
