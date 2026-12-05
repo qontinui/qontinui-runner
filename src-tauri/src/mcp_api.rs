@@ -6472,6 +6472,17 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_list_dossiers",
     "coord_list_prompt_documents",
     "coord_list_worktrees",
+    // Plan 2026-12-02-machine-ci-quiesce-agent-runnable-and-census-backed
+    // Phase 2b: the maintenance-window twins and the host link, on coord's
+    // device floor beside the drain tools they compose. The window's `ci`
+    // lever (GitHub routing labels) is gated INSIDE coord on a verified
+    // notification finding (decision_record/fleet-drain-ci-lever-agent-authority);
+    // coord, not this list, is the gate.
+    "coord_machine_link_ci_host",
+    "coord_maintenance_window_close",
+    "coord_maintenance_window_open",
+    "coord_maintenance_window_status",
+    "coord_maintenance_window_update",
     // Plan 2026-09-17-findings-carry-a-triage-stamp-and-the-steward-reads-since-last-run
     // Phase 2: the triage-stamp door. coord's `agent_tool_access::DEVICE_DEFAULT_TOOLS`
     // is the grant authority; this list only forwards.
@@ -19440,6 +19451,34 @@ mod coord_mcp_body_gate_tests {
                 }))
                 .is_ok(),
                 "{tool} must be callable through the proxy"
+            );
+        }
+    }
+
+    /// Plan `2026-12-02-machine-ci-quiesce-agent-runnable-and-census-backed`
+    /// Phase 2b: the maintenance-window twins and the host link are forwarded
+    /// (coord gates the `ci` lever on a verified notification), so a
+    /// runner-hosted agent can quiesce a machine's GitHub intake in one call.
+    /// Pinned by name, read by the trunk-policy parser too.
+    #[test]
+    fn maintenance_window_tools_are_forwarded() {
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("mcp_api.rs parses");
+        for tool in [
+            "coord_maintenance_window_open",
+            "coord_maintenance_window_update",
+            "coord_maintenance_window_close",
+            "coord_maintenance_window_status",
+            "coord_machine_link_ci_host",
+        ] {
+            assert!(coord_mcp_tool_is_allowed(tool), "{tool} must be forwarded");
+            assert!(
+                !coord_mcp_withholding_is_deliberate(tool),
+                "{tool} must not also read as a deliberate withholding"
+            );
+            assert!(
+                parsed.allows(tool) && !parsed.deliberately_excludes(tool),
+                "the trunk-policy parser must read {tool} as allowed"
             );
         }
     }
