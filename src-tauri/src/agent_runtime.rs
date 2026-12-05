@@ -2359,51 +2359,74 @@ fn teardown_in(
     crate::agent_daemons::stop_for_agent_in(daemons, agent_id);
 }
 
-/// How a coord launch came out of the drain hold.
+/// How a coord launch came out of the drain gate.
 #[derive(Debug, PartialEq, Eq)]
 enum LaunchHold {
     /// The authorization allows the spawn.
     Admitted(crate::agent_authorization::SpawnDecision),
     /// The registry refused it (a standing decision, not a drain deferral).
     Refused(crate::agent_authorization::SpawnDecision),
-    /// Coord stopped the agent while it was held.
+    /// The device drain deferred it: the launch is HANDED BACK to coord with
+    /// this `spawn-failed` reason ([`launch_drain_deferral_reason`]) and never
+    /// started here.
+    HandBack { reason: String },
+    /// Coord stopped the agent before it was authorized.
     Stopped,
 }
 
-/// Authorize a coord launch, HOLDING while the device drain defers it: wait
-/// for `wait_allowed` (or `stop`), then authorize again. A drain deferral is
-/// never returned — only an allow, a registry refusal, or a stop.
-async fn hold_launch_for_drain<A, AF, W, WF>(
-    mut authorize: A,
-    mut wait_allowed: W,
+/// The `spawn-failed` reason a drain-deferred coord launch hands back:
+/// `deferred_load:device_drain:<drained|unknown|role_closed>`.
+///
+/// Two existing wire values composed, no new prefix (plan
+/// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+/// D2 / Phase 2.2): [`DEFERRED_LOAD_REASON_PREFIX`] is what makes coord's
+/// `spawn-failed` handler treat the report as RE-OFFERABLE (abandon the
+/// allocation, retire the dispatch dedup marker) rather than latch it as a
+/// failure, exactly as the `credential_door` hand-back already uses it; and
+/// [`drain_stamp_reason`] is the class a gate continuation's
+/// `continuation-deferred` stamp carries for the same deferral, so one grouping
+/// key reads both. A bare `device_drain:<class>` on `spawn-failed` would latch
+/// the work as failed.
+fn launch_drain_deferral_reason(class: crate::coord_drain_state::DeferClass) -> String {
+    format!("{DEFERRED_LOAD_REASON_PREFIX}{}", drain_stamp_reason(class))
+}
+
+/// Authorize a coord launch against the device drain ONCE. A drain deferral is
+/// handed back to coord ([`LaunchHold::HandBack`]) instead of held.
+///
+/// It used to HOLD: wait for the drain to lift, then re-authorize (plan
+/// `2026-09-13-drained-runner-never-reaches-idle`). A held launch keeps coord's
+/// allocation row counted in flight on a device that is not running it — and
+/// the runner pauses on its own whenever it cannot read coord's drain state, a
+/// pause coord could not see — so a paused box held seats coord could have
+/// placed elsewhere (plan
+/// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+/// D2). Handing it back frees the row and lets coord re-offer the work.
+async fn hold_launch_for_drain<A, AF>(
+    authorize: A,
     stop: &tokio_util::sync::CancellationToken,
 ) -> LaunchHold
 where
-    A: FnMut() -> AF,
+    A: FnOnce() -> AF,
     AF: std::future::Future<Output = crate::agent_authorization::SpawnDecision>,
-    W: FnMut() -> WF,
-    WF: std::future::Future<Output = ()>,
 {
-    loop {
-        if stop.is_cancelled() {
-            return LaunchHold::Stopped;
-        }
-        let authz = authorize().await;
-        if !authz.is_deferred_by_drain() {
-            return if authz.allows_spawn() {
-                LaunchHold::Admitted(authz)
-            } else {
-                LaunchHold::Refused(authz)
-            };
-        }
+    if stop.is_cancelled() {
+        return LaunchHold::Stopped;
+    }
+    let authz = authorize().await;
+    if let Some(class) = authz.drain_class() {
         info!(
-            "agent_runtime: coord launch held — {}",
+            "agent_runtime: coord launch handed back — {}",
             authz.reason().unwrap_or("deferred by the device drain")
         );
-        tokio::select! {
-            _ = stop.cancelled() => return LaunchHold::Stopped,
-            _ = wait_allowed() => {}
-        }
+        return LaunchHold::HandBack {
+            reason: launch_drain_deferral_reason(class),
+        };
+    }
+    if authz.allows_spawn() {
+        LaunchHold::Admitted(authz)
+    } else {
+        LaunchHold::Refused(authz)
     }
 }
 
@@ -2463,12 +2486,16 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         //
         // Coord-dispatched, so autonomous (plan
         // `2026-09-13-drained-runner-never-reaches-idle` D3). Coord's own seam
-        // already withholds `spawn_requested` from a drained device; this is
-        // defence in depth for a frame published just before the drain landed.
-        // A drain deferral is HELD, not reported as a failure: the launch waits
-        // (stoppable by coord's stop request) and is re-authorized the moment
-        // autonomous spawns may run. The boot read comes first so a launch
-        // delivered at boot is not judged against the not-yet-read state.
+        // already withholds `spawn_requested` from a device IT holds drained;
+        // the runner's own pause (drain state unreadable, dispatch role
+        // unknown) is invisible to coord. A drain deferral is therefore HANDED
+        // BACK, not held: reported on `spawn-failed` with the re-offerable
+        // `deferred_load:device_drain:<class>` reason, so coord frees the
+        // allocation and re-offers the work rather than counting it in flight
+        // on a box that is not running it (plan
+        // `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+        // Phase 2.2). The boot read comes first so a launch delivered at boot
+        // is not judged against the not-yet-read state.
         crate::coord_drain_state::await_boot_read(Duration::from_secs(15)).await;
         let hold = hold_launch_for_drain(
             || {
@@ -2481,20 +2508,24 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
                     ),
                 )
             },
-            || {
-                crate::coord_drain_state::wait_until_allowed(
-                    crate::coord_drain_state::SpawnOrigin::CoordDispatch,
-                )
-            },
             &stop,
         )
         .await;
         let authz = match hold {
             LaunchHold::Admitted(authz) | LaunchHold::Refused(authz) => authz,
+            LaunchHold::HandBack { reason } => {
+                info!(
+                    "agent_runtime: coord spawn-request agent_id={agent_id} deferred by the \
+                     device drain, NOT launched — handed back as {reason}"
+                );
+                drop(stop_registration);
+                report_launch_deferral(agent_id, &reason).await;
+                return;
+            }
             LaunchHold::Stopped => {
                 info!(
-                    "agent_runtime: coord spawn-request agent_id={agent_id} was stopped while \
-                     held by the device drain — nothing was launched"
+                    "agent_runtime: coord spawn-request agent_id={agent_id} was stopped before \
+                     it was authorized — nothing was launched"
                 );
                 // The guard owns the entry: dropping it removes the registration
                 // exactly once, and only while the entry still carries THIS
@@ -2582,6 +2613,12 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         // nonce, a live agent token and daemons, and a panic inside it must not
         // leak them. See [`AgentRunTeardown`].
         let teardown = AgentRunTeardown::global(agent_id);
+        // Counted in the live coord-dispatched census for exactly as long as
+        // the headless child runs. A launch payload carries no coord
+        // `dispatch_source`, so it counts under `unknown`.
+        let _census = crate::fleet::dispatched_sessions::HeadlessDispatchGuard::enter(
+            crate::fleet::dispatched_sessions::UNKNOWN_SOURCE,
+        );
         if let Err(e) = run_agent_subprocess(payload, stop).await {
             error!("agent_runtime: run_agent_subprocess failed: {e:#}");
         }
@@ -8572,6 +8609,12 @@ async fn run_gate_continuation_inner(
                     acp_continuation::acp_launch_env(agent, gate_identity).await,
                 ),
             };
+            // Counted in the live coord-dispatched census for as long as the
+            // headless child runs (both arms await it to the end). A terminal
+            // continuation is counted from the terminal registry instead.
+            let _census = crate::fleet::dispatched_sessions::HeadlessDispatchGuard::for_origin(
+                continuation_spawn_origin(&payload),
+            );
             let res = match harness {
                 // Known lag, accepted: the headless fn returns only after the
                 // child EXITS, so on this presentation the `spawned` outcome —
@@ -25082,6 +25125,74 @@ mod tests {
         clear_continuation_registry();
     }
 
+    /// Review r2 A2 (plan `2026-12-03-coord-admission-…` Phase 2.3): a gate
+    /// continuation the boot restore resumed lives in a pane `terminal_create`
+    /// opened as an OPERATOR tab. Adopting it must stamp that pane's census
+    /// origin as a gate continuation, or the live census of coord-dispatched
+    /// sessions misses a continuation this registry counts.
+    #[test]
+    fn a_restored_gate_continuation_is_counted_by_the_live_census() {
+        use crate::coord_drain_state::SpawnOrigin;
+        use crate::session::session_lifecycle_store::{
+            SessionLifecycleStore, TerminalSessionRecord,
+        };
+        use std::sync::Arc;
+        struct DeadOnDrop(Arc<crate::terminal::session::TerminalSession>);
+        impl Drop for DeadOnDrop {
+            fn drop(&mut self) {
+                self.0.set_alive_for_test(false);
+            }
+        }
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let csid = "restored-cont-census";
+        let rec: TerminalSessionRecord = serde_json::from_value(serde_json::json!({
+            "claudeSessionId": csid,
+            "pageId": "default",
+            "zoneIndex": 0,
+            "terminalId": "term-census-restored",
+            "openedAt": 0,
+            "lastSeenAt": 0,
+            "state": "open",
+            "gateId": uuid::Uuid::now_v7().to_string(),
+            "gateConsumingDeviceId": uuid::Uuid::now_v7().to_string(),
+            "gateBoundBootMs": 1_000,
+        }))
+        .unwrap();
+        store.record_open(rec);
+        store.mark_restore_pending(csid, true);
+
+        // The restore's pane: an operator tab with the resume typed into it.
+        let pane = Arc::new(crate::terminal::session::tests::make_test_session(
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        pane.set_spawn_origin(SpawnOrigin::OperatorTerminal);
+        pane.set_alive_for_test(true);
+        let _dead = DeadOnDrop(pane.clone());
+        let manager = crate::terminal::TerminalManager::new();
+        manager.insert_for_test("term-census-restored", pane);
+
+        assert!(crate::commands::terminal::adopt_restored_continuation_in(
+            &store,
+            csid,
+            2_000,
+            Some(&manager),
+        )
+        .is_some());
+        assert_eq!(
+            manager.spawn_origins_checked(),
+            Some(vec![(
+                "term-census-restored".to_string(),
+                Some(SpawnOrigin::GateContinuation)
+            )]),
+            "the resumed continuation's pane is counted as a gate continuation"
+        );
+        clear_continuation_registry();
+    }
+
     /// Review r1 item 1: reopening is not restoring. A prior-generation gate
     /// record re-recorded open WITHOUT this boot's restore marker (an operator
     /// resuming a long-settled continuation by hand) is not adopted and
@@ -26005,9 +26116,11 @@ mod drain_claim_tests {
     }
 }
 
-/// Plan `2026-09-13-drained-runner-never-reaches-idle`, review round 1: a coord
-/// launch deferred by the drain is held and released, never reported failed,
-/// and a replayed delivery cannot start a second copy.
+/// A coord launch deferred by the drain is handed back to coord once, with the
+/// re-offerable `deferred_load:device_drain:<class>` reason, and never held
+/// (plan
+/// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+/// Phase 2.2).
 #[cfg(test)]
 mod launch_hold_tests {
     use super::*;
@@ -26016,57 +26129,67 @@ mod launch_hold_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    fn deferred() -> Authz {
+    fn deferred(class: DeferClass) -> Authz {
         Authz::DeferredByDrain {
-            reason: "coord has drained this device".into(),
-            class: DeferClass::Drained,
+            reason: "coord drain state unknown".into(),
+            class,
         }
     }
 
     #[tokio::test]
-    async fn a_deferred_launch_is_held_then_released_and_admitted() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let waits = Arc::new(AtomicUsize::new(0));
-        let stop = tokio_util::sync::CancellationToken::new();
-        let (c, w) = (calls.clone(), waits.clone());
-        let out = hold_launch_for_drain(
-            move || {
-                let n = c.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if n < 2 {
-                        deferred()
-                    } else {
-                        Authz::Allow
-                    }
+    async fn a_drain_deferred_launch_is_handed_back_exactly_once() {
+        for (class, want) in [
+            (DeferClass::Unknown, "deferred_load:device_drain:unknown"),
+            (DeferClass::Drained, "deferred_load:device_drain:drained"),
+            (
+                DeferClass::RoleClosed,
+                "deferred_load:device_drain:role_closed",
+            ),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let stop = tokio_util::sync::CancellationToken::new();
+            let out = hold_launch_for_drain(
+                move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    async move { deferred(class) }
+                },
+                &stop,
+            )
+            .await;
+            assert_eq!(
+                out,
+                LaunchHold::HandBack {
+                    reason: want.to_string()
                 }
-            },
-            move || {
-                w.fetch_add(1, Ordering::SeqCst);
-                async {}
-            },
-            &stop,
-        )
-        .await;
-        assert_eq!(out, LaunchHold::Admitted(Authz::Allow));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            3,
-            "re-authorized after each release"
-        );
-        assert_eq!(waits.load(Ordering::SeqCst), 2, "held once per deferral");
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "authorized once, never re-polled"
+            );
+            // coord re-offers it: the reason is on the re-offerable prefix and
+            // carries the same class a continuation's stamp does.
+            assert_eq!(
+                want.strip_prefix(DEFERRED_LOAD_REASON_PREFIX),
+                Some(drain_stamp_reason(class).as_str())
+            );
+        }
     }
 
     #[tokio::test]
-    async fn a_held_launch_is_stopped_by_the_stop_token_without_admitting() {
+    async fn an_allowed_launch_is_admitted() {
         let stop = tokio_util::sync::CancellationToken::new();
-        let stopper = stop.clone();
+        let out = hold_launch_for_drain(|| async { Authz::Allow }, &stop).await;
+        assert_eq!(out, LaunchHold::Admitted(Authz::Allow));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_launch_is_not_authorized() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
         let out = hold_launch_for_drain(
-            || async { deferred() },
-            move || {
-                // The drain never lifts; coord's stop request arrives instead.
-                stopper.cancel();
-                std::future::pending::<()>()
-            },
+            || async { panic!("a stopped launch must not be authorized") },
             &stop,
         )
         .await;
@@ -26074,21 +26197,13 @@ mod launch_hold_tests {
     }
 
     #[tokio::test]
-    async fn a_registry_refusal_is_not_held() {
+    async fn a_registry_refusal_is_refused_not_handed_back() {
         let stop = tokio_util::sync::CancellationToken::new();
         let refusal = Authz::Deny {
             reason: "disabled".into(),
         };
         let r = refusal.clone();
-        let out = hold_launch_for_drain(
-            move || {
-                let r = r.clone();
-                async move { r }
-            },
-            || async { panic!("a refusal must not wait for the drain") },
-            &stop,
-        )
-        .await;
+        let out = hold_launch_for_drain(move || async move { r }, &stop).await;
         assert_eq!(out, LaunchHold::Refused(refusal));
     }
 }

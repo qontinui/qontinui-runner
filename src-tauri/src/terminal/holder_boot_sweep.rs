@@ -331,17 +331,59 @@ pub struct Adoption {
     /// The registry's session id for the pane; `""` when it has no open
     /// record.
     pub pinned_session_id: String,
+    /// The pane's spawn origin as its durable record proves it
+    /// ([`recorded_spawn_origin`]); `None` when the record proves none.
+    pub recorded_origin: Option<crate::coord_drain_state::SpawnOrigin>,
     /// The holder that answered the census — the one a failed adoption ends.
     pub holder_pid: u32,
 }
 
+/// The spawn origin a pane's durable lifecycle record PROVES, for the live
+/// census of coord-dispatched sessions
+/// ([`crate::fleet::dispatched_sessions`]).
+///
+/// The record carries no origin field; its sticky `gate_id` (written only for a
+/// gate continuation's pane, plan 2026-10-03 D1) is the one durable proof of
+/// one. Every other pane — a unit continuation, a condition check, an operator
+/// tab — answers `None` and is re-adopted as a boot resume, which the census
+/// does not count.
+///
+/// Takes the record's `gate_id`.
+pub fn recorded_spawn_origin(
+    gate_id: Option<&str>,
+) -> Option<crate::coord_drain_state::SpawnOrigin> {
+    gate_id
+        .filter(|g| !g.trim().is_empty())
+        .map(|_| crate::coord_drain_state::SpawnOrigin::GateContinuation)
+}
+
+/// What an adoption takes from a pane's open lifecycle record: the pinned
+/// claude session, the page, and the census origin the record proves
+/// ([`recorded_spawn_origin`] over its sticky `gate_id`).
+pub fn adoption_record_fields(
+    record: crate::session::session_lifecycle_store::TerminalSessionRecord,
+) -> (
+    String,
+    String,
+    Option<crate::coord_drain_state::SpawnOrigin>,
+) {
+    let origin = recorded_spawn_origin(record.gate_id.as_deref());
+    (record.claude_session_id, record.page_id, origin)
+}
+
 /// The live panes of `entries` that `already_open` does not name, each with
-/// the identity `open_record` (terminal id → `(session id, page id)`) gives
-/// it. Pure, so the identity rule is tested without a sweep.
+/// the identity `open_record` (terminal id → `(session id, page id, recorded
+/// origin)`) gives it. Pure, so the identity rule is tested without a sweep.
 pub fn plan_adoptions(
     entries: &[SweepEntry],
     already_open: &[String],
-    open_record: impl Fn(&str) -> Option<(String, String)>,
+    open_record: impl Fn(
+        &str,
+    ) -> Option<(
+        String,
+        String,
+        Option<crate::coord_drain_state::SpawnOrigin>,
+    )>,
 ) -> Vec<Adoption> {
     entries
         .iter()
@@ -350,14 +392,15 @@ pub fn plan_adoptions(
             let SweepOutcome::Live { hello_ack, .. } = &e.outcome else {
                 return None;
             };
-            let (pinned_session_id, page_id) = match open_record(&e.pane_id) {
-                Some((session, page)) => (session, Some(page)),
-                None => (String::new(), None),
+            let (pinned_session_id, page_id, recorded_origin) = match open_record(&e.pane_id) {
+                Some((session, page, origin)) => (session, Some(page), origin),
+                None => (String::new(), None, None),
             };
             Some(Adoption {
                 pane_id: e.pane_id.clone(),
                 page_id,
                 pinned_session_id,
+                recorded_origin,
                 holder_pid: hello_ack.holder_pid,
             })
         })
@@ -741,6 +784,7 @@ fn adopt_once(
             None,
             app_handle.clone(),
             adoption.pinned_session_id.clone(),
+            adoption.recorded_origin,
         )
         .map(|_| ());
     if let Err(AdoptError::Attach(e)) = &result {
@@ -1077,7 +1121,7 @@ fn sweep_and_adopt(
                 store
                     .as_deref()?
                     .find_open_by_terminal(terminal_id)
-                    .map(|r| (r.claude_session_id, r.page_id))
+                    .map(adoption_record_fields)
             });
             adopt_all(manager, app_handle, pane_dir, store.clone(), adoptions)
         },
@@ -1146,7 +1190,13 @@ mod tests {
             },
         ];
         let plans = plan_adoptions(&entries, &["t-open-already".to_string()], |id| {
-            (id == "t-known").then(|| ("sess-1".to_string(), "page-2".to_string()))
+            (id == "t-known").then(|| {
+                (
+                    "sess-1".to_string(),
+                    "page-2".to_string(),
+                    Some(crate::coord_drain_state::SpawnOrigin::GateContinuation),
+                )
+            })
         });
         assert_eq!(
             plans,
@@ -1155,17 +1205,69 @@ mod tests {
                     pane_id: "t-known".into(),
                     page_id: Some("page-2".into()),
                     pinned_session_id: "sess-1".into(),
+                    recorded_origin: Some(crate::coord_drain_state::SpawnOrigin::GateContinuation),
                     holder_pid: 10,
                 },
                 Adoption {
                     pane_id: "t-unrecorded".into(),
                     page_id: None,
                     pinned_session_id: String::new(),
+                    recorded_origin: None,
                     holder_pid: 10,
                 },
             ],
             "only live panes not already open are adopted; unknown, incompatible and open ones \
              are not"
+        );
+    }
+
+    /// A re-adopted pane keeps the census origin its durable record proves:
+    /// a gate id proves a gate continuation; nothing else proves an origin.
+    #[test]
+    fn a_recorded_gate_id_proves_a_gate_continuation_and_nothing_else_does() {
+        use crate::coord_drain_state::SpawnOrigin;
+        assert_eq!(
+            recorded_spawn_origin(Some("0193b4c2-0000-7000-8000-000000000001")),
+            Some(SpawnOrigin::GateContinuation)
+        );
+        assert_eq!(recorded_spawn_origin(None), None);
+        assert_eq!(recorded_spawn_origin(Some("  ")), None);
+    }
+
+    /// Review r2 A3: the sweep's record-to-adoption mapping carries the origin
+    /// the record's `gate_id` proves — a gate continuation's record yields
+    /// `GateContinuation`, a gate-less record yields none — beside the pinned
+    /// session and page.
+    #[test]
+    fn the_sweep_maps_a_records_gate_id_to_its_adoption_origin() {
+        use crate::coord_drain_state::SpawnOrigin;
+        use crate::session::session_lifecycle_store::TerminalSessionRecord;
+        let record = |gate: Option<&str>| -> TerminalSessionRecord {
+            let mut v = serde_json::json!({
+                "claudeSessionId": "csid-1",
+                "pageId": "page-2",
+                "zoneIndex": 0,
+                "terminalId": "term-1",
+                "openedAt": 0,
+                "lastSeenAt": 0,
+                "state": "open",
+            });
+            if let Some(g) = gate {
+                v["gateId"] = serde_json::Value::String(g.to_string());
+            }
+            serde_json::from_value(v).expect("record fixture")
+        };
+        assert_eq!(
+            adoption_record_fields(record(Some("0193b4c2-0000-7000-8000-000000000001"))),
+            (
+                "csid-1".to_string(),
+                "page-2".to_string(),
+                Some(SpawnOrigin::GateContinuation)
+            )
+        );
+        assert_eq!(
+            adoption_record_fields(record(None)),
+            ("csid-1".to_string(), "page-2".to_string(), None)
         );
     }
 
@@ -1507,6 +1609,7 @@ mod tests {
             pane_id: "t-pane".into(),
             page_id: Some("page-2".into()),
             pinned_session_id: "sess-1".into(),
+            recorded_origin: None,
             holder_pid: 10,
         };
         // Review round 7, N2: the page comes from the registry read at
