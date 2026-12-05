@@ -205,7 +205,7 @@
 #
 # Usage:  session-census.sh [--json] [--quiet] [--self-pid PID[,PID...]]
 #                           [--active-minutes N] [--cpu-sample-seconds N]
-#                           [--cpu-floor-pct N]
+#                           [--cpu-floor-pct N] [--deadline-s SECS]
 #   --json       one JSON object on stdout (the contract machine-quiesce-check.sh
 #                reads): {as_of, host, os, source, self:{resolved, starts, pids,
 #                agent_pids}, total, runner_spawned, external, restart_kills,
@@ -235,7 +235,9 @@
 #                of not_a_service]}, ide_checks_ignored:{count, pids,
 #                processes:[{pid, ppid, name, age_s, launched_by, ancestry}]},
 #                service_table:{status (ok | unreadable |
-#                not_applicable), count, error}}. `total`/`external`/`runner_spawned` EXCLUDE
+#                not_applicable), count, error}, complete (true | false),
+#                cut (null, or "<step>: <n> of <m> processes" -- see
+#                --deadline-s)}. `total`/`external`/`runner_spawned` EXCLUDE
 #                self; `builds` excludes self and IDE checks; `self.pids` is the walked chain up to the nearest agent
 #                plus every descendant of that agent.
 #   --quiet      print nothing; the exit code is the answer.
@@ -244,6 +246,24 @@
 #   --cpu-sample-seconds N  the one shared CPU window (5; 0 = no sample, so a
 #                           busy/shell session with no recent message is `unknown`)
 #   --cpu-floor-pct N       CPU above N% of one core over the window is working (10)
+#   --deadline-s SECS       bound THIS run to SECS seconds of real clock from its
+#                           own start (env SESSION_CENSUS_DEADLINE_S; the flag
+#                           wins). The grammar machine-quiesce-check.sh's run
+#                           deadline reads: 1-9 digits, an optional fraction, at
+#                           least 1 ms; anything else is exit 2. The census then
+#                           checks the deadline between processes in the
+#                           attribution pass, before each session-record and
+#                           transcript read, and before the CPU window -- which it
+#                           never waits out past the deadline. On expiry it stops
+#                           reading and emits the rows it already has, with
+#                           `complete: false` and `cut` naming the step
+#                           (`attribution`, `activity` or `cpu window`) and how
+#                           far it got; an agent row it did not read reads
+#                           `unknown`. Exit is then 1 when those rows already hold
+#                           a runner-hosted session (a live session found is a
+#                           fact), else 3 -- never 0. Every run that was not cut
+#                           says `complete: true`. Plan
+#                           2026-11-21-quiesce-check-whole-run-bound, D4.
 #
 # Fixture inputs (tests; no live system needed):
 #   SESSION_CENSUS_OS        linux | macos | windows   (default: uname)
@@ -261,10 +281,32 @@
 #         1 = runner-hosted agent sessions are live (a restart kills them)
 #         2 = the census itself could not run
 #         3 = none confirmed, but a runner-descended `node` has an unreadable
-#             command line and may be one -- UNKNOWN, never 0
+#             command line and may be one -- UNKNOWN, never 0; or (with a
+#             deadline) the run was cut before it confirmed one
 set -u
 
+# The run's start on the REAL clock in ms (never SESSION_CENSUS_NOW, which
+# fixtures pin), the anchor --deadline-s counts from: bash 5's EPOCHREALTIME,
+# else GNU date's %N, else whole seconds (stock macOS bash 3.2).
+_qsc_ms() {
+  local t="${EPOCHREALTIME:-}"
+  if [ -n "$t" ]; then t="${t/[.,]/}"; _MS=$(( 10#$t / 1000 )); return 0; fi
+  t="$(date +%s%N 2>/dev/null)"
+  case "$t" in ''|*[!0-9]*) _MS=$(( $(date +%s) * 1000 )) ;; *) _MS=$(( t / 1000000 )) ;; esac
+}
+_qsc_ms; QSC_START_MS="$_MS"
+# _qsc_dec_ms <value> sets _DMS: the deadline grammar machine-quiesce-check.sh's
+# _qmqc_dec_ms reads, so both scripts accept exactly the same values.
+_qsc_dec_ms() {
+  _DMS=""
+  [[ ${1:-} =~ ^([0-9]{1,9})(\.([0-9]+))?$ ]] || return 1
+  local f="${BASH_REMATCH[3]}000"
+  _DMS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${f:0:3} ))
+  [ "$_DMS" -ge 1 ]
+}
+
 JSON=0; QUIET=0; SELF_PID_ARG=""
+DEADLINE_ARG="${SESSION_CENSUS_DEADLINE_S:-}"; DEADLINE_SRC=SESSION_CENSUS_DEADLINE_S
 ACTIVE_MINUTES=30; CPU_SAMPLE_S=5; CPU_FLOOR_PCT=10
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -273,6 +315,9 @@ while [ $# -gt 0 ]; do
     --self-pid)
       shift; [ $# -gt 0 ] || { echo "session-census: --self-pid needs a pid" >&2; exit 2; }
       SELF_PID_ARG="$1" ;;
+    --deadline-s)
+      shift; [ $# -gt 0 ] || { echo "session-census: --deadline-s needs a number of seconds" >&2; exit 2; }
+      DEADLINE_ARG="$1"; DEADLINE_SRC=--deadline-s ;;
     --active-minutes|--cpu-sample-seconds|--cpu-floor-pct)
       _f="$1"; shift
       case "${1:-}" in ''|*[!0-9]*) echo "session-census: $_f needs a non-negative integer" >&2; exit 2 ;; esac
@@ -286,6 +331,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# The deadline as an absolute real-clock instant (epoch ms), or empty: unbounded.
+QSC_DEADLINE_AT_MS=""
+if [ -n "$DEADLINE_ARG" ]; then
+  _qsc_dec_ms "$DEADLINE_ARG" || { echo "session-census: $DEADLINE_SRC needs seconds (1-9 digits, an optional fraction, at least 0.001), got '$DEADLINE_ARG'" >&2; exit 2; }
+  QSC_DEADLINE_AT_MS=$(( QSC_START_MS + _DMS ))
+fi
 
 # A Windows `python3` is usually the Microsoft Store stub, which exits non-zero
 # without running anything -- so every candidate is RUN, not just located.
@@ -928,6 +979,28 @@ ACTIVE_MINUTES = int(os.environ.get("QSC_ACTIVE_MINUTES") or 30)
 CPU_SAMPLE_S = int(os.environ.get("QSC_CPU_SAMPLE_S") or 0)
 CPU_FLOOR_PCT = int(os.environ.get("QSC_CPU_FLOOR_PCT") or 10)
 CPU_FLOOR_S = CPU_SAMPLE_S * CPU_FLOOR_PCT / 100.0
+# --deadline-s as an absolute real-clock instant (time.time(), never `now`,
+# which fixtures pin), or None: unbounded. CUT names the first step the
+# deadline stopped, "<step>: <n> of <m> processes"; None means complete.
+_dl = os.environ.get("QSC_DEADLINE_AT_MS") or ""
+DEADLINE = int(_dl) / 1000.0 if _dl.isdigit() else None
+CUT = None
+
+
+def deadline_left():
+    """Seconds of real clock left before --deadline-s (inf when unbounded)."""
+    return float("inf") if DEADLINE is None else DEADLINE - time.time()
+
+
+def unread_row(r, ev, rsid=None):
+    """An agent row the deadline stopped before its record or transcript read:
+    `unknown`, never idle, and still carrying whatever session id it has."""
+    r["activity"] = "unknown"
+    ev["reason"] = "not read: the census deadline was reached (%s)" % CUT
+    for src, v in (("record", rsid), ("scratchpad_fd", r["_fd_sid"]), ("argv", r["_argv_sid"])):
+        if v:
+            r["session_id"], ev["session_id_source"] = v, src
+            break
 REGISTRY_STATUS = os.environ.get("QSC_REGISTRY_STATUS") or "ok"
 REGISTRY_DIRS = [d for d in (os.environ.get("QSC_REGISTRY_DIRS") or "").splitlines() if d.strip()]
 CANDIDATE_STATUSES = {"busy", "shell"}
@@ -1238,10 +1311,14 @@ def build_attribution(p, anc):
 
 
 rows = []
-for p in sorted(procs.values(), key=lambda x: x["pid"]):
+# The deadline is checked BETWEEN processes, around the row builder: each row
+# reads /proc (environ, cwd, fd targets) and a cut keeps every row already built.
+_attrib = [p for p in sorted(procs.values(), key=lambda x: x["pid"]) if p["kind"] is not None]
+for _i, p in enumerate(_attrib):
+    if deadline_left() <= 0:
+        CUT = "attribution: %d of %d processes" % (_i, len(_attrib))
+        break
     kind = p["kind"]
-    if kind is None:
-        continue
     anc = ancestors(p)
     env =linux_env(p["pid"]) if os_name == "linux" and kind in AGENTS else {}
     in_self_tree = p["pid"] in self_pids
@@ -1317,6 +1394,8 @@ activity_status = "ok" if os_name == "linux" else "not_observable_on_this_os"
 t0_stat = proc_stat_table(proc_root) if os_name == "linux" else None
 t0_clock = time.time()
 pending = []
+_readers = [r for r in rows if r["kind"] == "claude" and os_name == "linux"]
+_k = 0  # readers reached so far, for the cut's "<n> of <m>"
 for r in rows:
     if r["kind"] not in AGENTS:
         continue
@@ -1331,6 +1410,12 @@ for r in rows:
         r["activity"] = "unknown"
         ev["reason"] = ("the activity axis is Linux-only: the record's pid binding and the CPU arm read /proc, "
                         "which %s does not have" % os_name)
+        continue
+    _k += 1
+    if CUT is None and deadline_left() <= 0:
+        CUT = "activity: %d of %d processes" % (_k - 1, len(_readers))
+    if CUT is not None:
+        unread_row(r, ev)
         continue
     start = t0_stat.get(r["pid"], (None, None, None))[2] if t0_stat else None
     rec, _path, why = find_record(r["pid"], r["_acct"], start, r["_created"])
@@ -1348,6 +1433,10 @@ for r in rows:
         msg_age, msg_observed, sub_age = None, False, None
         if rsid:
             tp = transcript_path(os.path.dirname(os.path.dirname(_path)), rec.get("cwd"), rsid)
+            if tp and deadline_left() <= 0:
+                CUT = "activity: %d of %d processes" % (_k - 1, len(_readers))
+                unread_row(r, ev, rsid)
+                continue
             if tp:
                 ts, complete = last_message_epoch(tp)
                 # A session waiting on its own background subagents talks in
@@ -1360,6 +1449,9 @@ for r in rows:
                 except OSError:
                     subs = []
                 for sf in subs:
+                    if deadline_left() <= 0:
+                        CUT = "activity: %d of %d processes" % (_k - 1, len(_readers))
+                        break
                     try:
                         if os.stat(sf).st_mtime < now - ACTIVE_MINUTES * 60:
                             continue
@@ -1370,6 +1462,9 @@ for r in rows:
                         ts = sts
                     if sts is not None and (sub_age is None or now - sts < sub_age):
                         sub_age = max(0, int(now - sts))
+                if CUT is not None:
+                    unread_row(r, ev, rsid)
+                    continue
                 if ts is not None:
                     msg_age, msg_observed = max(0, int(now - ts)), True
                 elif complete:
@@ -1396,15 +1491,24 @@ for r in rows:
 # idle/waiting for the cross-check (a background build under an idle session).
 need_cpu = any(r["_rec"] is not None for r in pending)
 t1_stat = None
-if pending and t0_stat is not None and CPU_SAMPLE_S > 0 and need_cpu:
+# Under --deadline-s the window is never waited out past the deadline: a window
+# that does not fit is not taken at all (a shortened one would understate CPU
+# against a floor sized for the full window), so every row it would have
+# decided keeps cpu_delta null -- `unknown` where the CPU arm was needed.
+if pending and t0_stat is not None and CPU_SAMPLE_S > 0 and need_cpu and CUT is None:
     after = os.environ.get("SESSION_CENSUS_PROC_AFTER")
     if after:
         t1_stat = proc_stat_table(after)
     else:
         rest = CPU_SAMPLE_S - (time.time() - t0_clock)
-        if rest > 0:
-            time.sleep(rest)
-        t1_stat = proc_stat_table(proc_root)
+        _left = deadline_left()
+        if max(rest, 0) >= _left:
+            CUT = "cpu window: 0 of %d processes (the %d s window did not fit in the %.1f s left)" % (
+                len(pending), CPU_SAMPLE_S, max(_left, 0.0))
+        else:
+            if rest > 0:
+                time.sleep(rest)
+            t1_stat = proc_stat_table(proc_root)
 for r in pending:
     ev = r["activity_evidence"]
     cpu = None
@@ -1578,15 +1682,22 @@ doc = {
     "service_table": ({"status": "ok", "count": svc_count, "error": None} if svc_by_pid is not None else
                       {"status": "unreadable", "count": None, "error": svc_error} if os_name == "windows" else
                       {"status": "not_applicable", "count": None, "error": None}),
+    # False only when --deadline-s stopped the run; `cut` then says where.
+    "complete": CUT is None,
+    "cut": CUT,
 }
 unreadable_runner = any(u["runner_descended"] for u in unreadable)
-rc = 1 if runner_n else (3 if unreadable_runner else 0)
+# A cut run is never 0: the rows it read may hold a runner-hosted session (a
+# fact, so 1), and the rows it did not read may too (so 3, never "none").
+rc = 1 if runner_n else (3 if unreadable_runner or CUT is not None else 0)
 
 if mode == "json":
     print(json.dumps(doc))
 elif mode == "text":
     print("SESSION CENSUS  %s  host=%s  os=%s" % (doc["as_of"], doc["host"], os_name))
     print("  source: %s (NOT the runner -- see this script's header)" % source)
+    if CUT is not None:
+        print("  CUT by --deadline-s: %s -- the rows below are the ones read before it" % CUT)
     print("  self: %s" % (", ".join("%d" % x for x in sorted(self_agent_pids)) or
                           ("resolved, no agent on the chain" if self_pids else "UNRESOLVED -- no start pid was found in the table")))
     print()
@@ -1628,6 +1739,8 @@ elif mode == "text":
         print("\n  Win32_Service table UNREADABLE (%s): no session-0 node can be proven a service" % svc_error)
     if runner_n:
         verdict = "a runner restart would kill %d live session(s). Check them first." % runner_n
+    elif CUT is not None:
+        verdict = "UNKNOWN -- no runner-hosted session in the rows read, but the run was cut (%s)." % CUT
     elif unreadable_runner:
         verdict = "UNKNOWN -- no confirmed runner-hosted session, but a runner-descended node could not be read."
     else:
@@ -1637,7 +1750,7 @@ sys.exit(rc)
 PYEOF
 
 QSC_REGISTRY_DIRS="$REGISTRY_DIRS" QSC_REGISTRY_STATUS="$REGISTRY_STATUS" \
-QSC_ACTIVE_MINUTES="$ACTIVE_MINUTES" QSC_CPU_SAMPLE_S="$CPU_SAMPLE_S" QSC_CPU_FLOOR_PCT="$CPU_FLOOR_PCT" \
+QSC_DEADLINE_AT_MS="$QSC_DEADLINE_AT_MS" QSC_ACTIVE_MINUTES="$ACTIVE_MINUTES" QSC_CPU_SAMPLE_S="$CPU_SAMPLE_S" QSC_CPU_FLOOR_PCT="$CPU_FLOOR_PCT" \
 "$PY" "$(native "$WORK/census.py")" "$OS" "$(native "$RAW")" "$SELF_STARTS" \
   "${SESSION_CENSUS_PROC:-/proc}" "$MODE" "$SOURCE"
 exit $?
