@@ -482,9 +482,19 @@ pub async fn ui_bridge_capabilities_handler() -> Json<ApiResponse<serde_json::Va
             },
             "design": {
                 "description": "Design inspection, styles, audit, responsive, evaluation",
-                "endpoints": ["design/element/{id}/styles", "design/snapshot", "design/audit", "design/responsive",
+                // The relative entries resolve under both `/ui-bridge/` and
+                // `/ui-bridge/control/`. The rest are mounted under one prefix
+                // only, so they are listed by full path rather than read against
+                // the other: style inference and token drift under
+                // `/ui-bridge/design/` (`design.rs`), and the guide's clear,
+                // which is `DELETE design/style-guide` under `/ui-bridge/` and
+                // `POST design/style-guide/clear` under `/ui-bridge/control/`.
+                "endpoints": ["design/element/{id}/styles", "design/element/{id}/state-styles",
+                    "design/snapshot", "design/audit", "design/responsive",
+                    "design/style-guide", "design/style-guide/load",
                     "design/evaluate", "design/evaluate/baseline", "design/evaluate/contexts", "design/evaluate/diff",
-                    "design/style-guide/infer", "design/tokens/drift"]
+                    "/ui-bridge/design/style-guide/infer", "/ui-bridge/design/tokens/drift",
+                    "/ui-bridge/control/design/style-guide/clear"]
             },
             "network": {
                 "description": "Network request monitoring",
