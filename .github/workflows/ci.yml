@@ -1038,13 +1038,18 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # Lint, the effect fixture and vitest run on the WINDOWS leg only. On
+      # Linux they are owned by the required `frontend-tests` job (`Frontend
+      # unit tests (vitest)`), which has no `needs`, `if` or `paths`, so it
+      # runs on every event this job does, on the same pinned node 20 / pnpm
+      # 10.33.2 / frozen lockfile. Running them here too ran each twice on
+      # Linux. Windows keeps them until a paired-lane certificate says the two
+      # OSes agree (plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+      # Phase 2 and D3).
       - name: Lint frontend code
+        if: matrix.platform == 'windows-latest'
         run: pnpm run lint
 
-      # Typecheck before the bundler runs. Fails fast on consumer-side
-      # camelCase / deny_unknown_fields drift from qontinui-schemas before
-      # paying for `vite build`. Closes Item 4 of the
-      # schemas-camelcase-cascade-2026-04-18 plan.
       # Component-action `effect` boundary fixture (plan
       # 2026-09-04-effect-calculus-joins-the-component-action-registry, Phase 1).
       # Re-derives the /control/components body by running the REAL
@@ -1053,6 +1058,7 @@ jobs:
       # -- the fixture the Rust test `component_effect_fixture` reads. Node-only
       # and sub-second, so it runs before the expensive steps.
       - name: Verify component-action effect fixture
+        if: matrix.platform == 'windows-latest'
         run: pnpm run effect:fixture:check
 
       # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
@@ -1070,25 +1076,31 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
         shell: bash
 
-      - name: Typecheck frontend code
-        run: pnpm run typecheck
-
       # Frontend unit tests (vitest). Until 2026-06-03 nothing in CI ran the
       # vitest suite, so frontend-logic regressions (e.g. the
       # ui-bridge-auto@0.1.6 regression-generator field drift that broke
       # generateRegressionSuite for every IR, or the specs.compile guard
       # silently walking an empty directory) merged green and rotted on main.
-      # Runs after typecheck (cheap fail-fast first) and before the vite
-      # build / cargo steps.
+      # Windows only; see the note above `Lint frontend code`.
       - name: Run frontend unit tests
+        if: matrix.platform == 'windows-latest'
         run: pnpm test
 
       # Build the frontend before any cargo step. tauri::generate_context!()
       # in src-tauri/src/lib.rs reads tauri.conf.json at compile time and
       # panics if frontendDist (../dist) is missing — which broke `Clippy
       # check`, `Run Rust tests`, and `Build Tauri app` on every platform.
+      #
+      # Windows runs `pnpm run build` (= `tsc && vite build`), which is that
+      # leg's typecheck: the separate `Typecheck frontend code` step ran the
+      # same `tsc` twice in one job and was removed. Ubuntu runs `vite build`
+      # alone, because `frontend-tests` runs `pnpm run build` (so `tsc`) on
+      # Linux. The Tauri build below still needs the real `dist/`. `pnpm exec`
+      # skips package.json's `prebuild` toolchain guard on ubuntu; that is
+      # deliberate and safe: a missing vite fails `pnpm exec`, and build.rs's
+      # `refuse_unbuilt_embedded_frontend` refuses a stub `dist/`.
       - name: Build frontend
-        run: pnpm run build
+        run: ${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}
 
       - name: Format Rust code check
         run: |
@@ -2715,20 +2727,16 @@ jobs:
       - name: Clippy holder crates
         run: cargo clippy -p qontinui-pty-holder --all-targets
 
-  # Gating frontend unit-test lane (vitest).
-  #
-  # The matrix `test` job above also runs `pnpm test`, but it is wedged between
-  # the heavy Rust/Tauri steps (sibling clones, swapfile, ~40-70 min cargo) and
-  # only completes after that whole leg. A frontend-logic regression therefore
-  # can't fail fast and the signal is entangled with cargo flakiness/timeouts.
-  # This standalone job runs ONLY the frontend toolchain (pnpm install + vitest)
-  # on ubuntu-latest in ~1-2 min, giving a fast independent gate. It deliberately
-  # does NOT clone sibling repos or install the Rust toolchain: the vitest suite
-  # imports @qontinui/* exclusively from npm (see vitest.config.ts — the stale
-  # sibling-repo aliases were removed) and never reads the auto-generated
-  # src/lib/spec-registry.ts (that static import is a typecheck/build concern,
-  # not a test-time one). 764 tests across 64 files all pass on main as of this
-  # job's introduction, so it is born green and is a real required check.
+  # Gating frontend lane: the Linux owner of lint, the component-action effect
+  # fixture, typecheck + vite build (`pnpm run build`) and vitest. The ubuntu
+  # `test` leg no longer runs them (it runs `vite build` alone, for the Tauri
+  # build's `dist/`); the windows leg keeps its own lint, build and vitest.
+  # Being its own job, a frontend regression fails in ~5-6 min instead of after
+  # the heavy Rust/Tauri leg, and its signal is not entangled with cargo
+  # flakiness. It deliberately does NOT clone sibling repos or install the Rust
+  # toolchain: lint, the fixture, `tsc` and `vite build` all pass with no
+  # sibling checkout beside the repo, and the vitest suite imports @qontinui/*
+  # exclusively from npm (see vitest.config.ts).
   frontend-tests:
     name: Frontend unit tests (vitest)
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
@@ -2767,6 +2775,23 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      # This job OWNS the Linux frontend checks: lint, the component-action
+      # effect fixture, the typecheck (`pnpm run build` = `tsc && vite build`)
+      # and vitest. The ubuntu `test` leg no longer runs them (it runs
+      # `vite build` alone for the Tauri build's `dist/`); the windows leg
+      # keeps its own copies. Keep this job free of `needs`, `if` and
+      # `paths`: that is what makes it run on every event the ubuntu leg runs
+      # on, and so what lets the ubuntu leg drop them.
+      # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`.
+      - name: Lint frontend code
+        run: pnpm run lint
+
+      - name: Verify component-action effect fixture
+        run: pnpm run effect:fixture:check
+
+      - name: Build frontend
+        run: pnpm run build
 
       - name: Run frontend unit tests
         run: pnpm test
@@ -3148,6 +3173,44 @@ jobs:
         # it is not done here. Re-assess immediately if the runner starts
         # signing with an ES256/ES384 key, or starts using a P-256/P-384
         # private key through elliptic-curve 0.13 anywhere.
+        #
+        # --ignore RUSTSEC-2026-0620: curve25519-dalek 4.1.3, wrong results
+        # from scalar multiplication on an attacker-chosen point in the
+        # AVX-512 backend (x86_64 only). Dated 2026-11-29; from its
+        # publication it red-ed `security` on every runner PR without any
+        # change to Cargo.lock (first: #3356).
+        #
+        # NOT UPGRADABLE FROM HERE. The fix is >= 5.1.0, a semver-MAJOR bump.
+        # curve25519-dalek enters through exactly one chain, the restate one
+        # described under RUSTSEC-2026-0387 above:
+        #
+        #   qontinui-runner (default `restate` feature) -> restate-sdk 0.10
+        #     -> restate-sdk-shared-core 0.10.0 (`request_identity`)
+        #     -> jsonwebtoken 10.4.0 (ed25519-dalek ^2.1.1)
+        #     -> ed25519-dalek 2.2.0 (curve25519-dalek ^4)
+        #     -> curve25519-dalek 4.1.3
+        #
+        # NOT COMPILED. On 4.0.0-4.1.3 the AVX-512 backend exists only in a
+        # NIGHTLY build: every AVX-512 path is
+        # `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`, and
+        # 4.1.3's build.rs emits `nightly` only when rustc's channel is
+        # Nightly. The runner builds on stable everywhere: rust-toolchain.toml
+        # pins 1.95.0, every workflow installs 1.95.0 or `@stable` (which that
+        # file then overrides), and none installs nightly (the `Clippy
+        # nightly` job is a scheduled run on 1.95.0). No config sets a dalek
+        # backend cfg or `-C target-cpu`. The serial, fiat and AVX2
+        # backends, the only ones a stable build can select, are unaffected
+        # per the advisory. It is also unreachable: the one caller is the
+        # EdDSA check in request_identity, which runs only when
+        # `.identity_key(..)` is set, and runner code never calls it.
+        #
+        # Drop this ignore when restate-sdk takes jsonwebtoken >= 12
+        # (ed25519-dalek ^3 -> curve25519-dalek ^5, which resolves 5.1.0). As
+        # of 2026-11-29 the latest, restate-sdk 0.13.0, still reaches
+        # jsonwebtoken ^10.3 via restate-sdk-shared-core =8.2.0.
+        # Re-assess immediately if the runner is ever built on a nightly
+        # toolchain, or if it starts verifying Ed25519 signatures or doing
+        # Edwards/Ristretto arithmetic on input it does not control.
         run: |
           # --locked: install cargo-audit against its OWN bundled Cargo.lock.
           # Without it, cargo resolves cargo-audit's transitive deps to latest

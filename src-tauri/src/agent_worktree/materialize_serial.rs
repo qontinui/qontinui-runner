@@ -348,6 +348,7 @@ mod tests {
                 origin: Some("requested".to_string()),
                 sibling_store_sha: None,
                 parent_sha_provenance: super::super::ParentShaProvenance::default(),
+                stacked_on: None,
             },
             canonical: src.path().to_path_buf(),
             target: target.clone(),
