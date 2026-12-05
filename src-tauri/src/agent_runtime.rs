@@ -30,8 +30,9 @@
 //! 4. Append each line to a per-agent log file AND POST to
 //!    `/agents/:agent_id/log` (Phase 5 endpoint).
 //! 5. Heartbeat the claim every 30s via `/claims/heartbeat`.
-//! 6. On subprocess exit, POST `spawn-failed` (non-zero) or
-//!    `spawn-complete` (clean exit). Restart up to 3× on crash.
+//! 6. `spawn-complete` once the child has started; on subprocess exit, POST
+//!    `spawn-failed` (non-zero, stopped, blocked) or `spawn-exited` (clean
+//!    exit, see [`terminal_report`]). Restart up to 3× on crash.
 //!
 //! ## Identity
 //!
@@ -11743,6 +11744,10 @@ async fn run_agent_subprocess(
     // briefing gates its memory clause on. Assigned on every path through the
     // block, so no seeded default can mask a branch that forgets to set it.
     let coord_mcp;
+    // The refreshing per-agent token slot, kept past the block so the
+    // clean-exit report can present the agent's OWN credential (see
+    // [`exit_report_credential`]).
+    let agent_token_slot;
     {
         let slot = std::sync::Arc::new(tokio::sync::RwLock::new(crate::agent_token::TokenSlot {
             token: credential.token.clone(),
@@ -11755,6 +11760,7 @@ async fn run_agent_subprocess(
             ..Default::default()
         }));
         crate::coord_mcp::register_agent_token(payload.agent_id, slot.clone());
+        agent_token_slot = slot.clone();
         // This `match` already discriminates the two per-session outcomes the
         // briefing needs, so it settles `coord_mcp` too rather than leaving the
         // spawn below to re-derive it (plan
@@ -11857,6 +11863,9 @@ async fn run_agent_subprocess(
     // hand its added trees to the remover: a child that ran, even one that
     // exited at once, may have written in them.
     let mut child_ever_started = false;
+    // Set by both operator-stop breaks; [`terminal_report`] reads it so a stop
+    // keeps its `spawn-failed` report whatever the last attempt's exit code was.
+    let mut stop_requested = false;
 
     // Select the most-available account once before the (re)spawn loop. On a
     // mid-run rate-limit the inference path rotates via
@@ -11888,6 +11897,7 @@ async fn run_agent_subprocess(
             } else {
                 "stopped by operator before (re)spawn".to_string()
             });
+            stop_requested = true;
             // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             break;
         }
@@ -12025,6 +12035,7 @@ async fn run_agent_subprocess(
                         } else {
                             "stopped by operator (events.agent.stop_requested)".to_string()
                         });
+                        stop_requested = true;
                         // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
                         break;
                     }
@@ -12091,10 +12102,28 @@ async fn run_agent_subprocess(
 
     hb_task.abort();
 
-    if final_exit_code == Some(0) {
-        // Clean exit was already reported via spawn-complete; nothing
-        // more to send. The runner can release the claim explicitly via
-        // a follow-up POST if desired.
+    if let Some(body) = clean_exit_report(
+        final_exit_code,
+        stop_requested,
+        final_phase,
+        restarts,
+        primary_push_ref.as_deref(),
+    ) {
+        // A clean exit is REPORTED, not left silent: `spawn-complete` only
+        // said the child started, so without this coord cannot tell a fixer
+        // that finished from one that is still running (plan
+        // `2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer`
+        // Phase 4). The token read is a local RwLock, and the POST itself is
+        // spawned, so the report never delays or fails this loop.
+        let credential = {
+            let slot = agent_token_slot.read().await;
+            exit_report_credential(
+                &slot.token,
+                slot.is_rejected(),
+                slot.ttl_secs(chrono::Utc::now().timestamp()) <= 0,
+            )
+        };
+        tokio::spawn(report_spawn_exited(payload.agent_id, body, credential));
         // door-scan: keep(post-child) a child ran and exited cleanly
         return Ok(());
     }
@@ -13932,9 +13961,6 @@ fn terminal_report(
 ///
 /// The whole decide-and-build step of the clean-exit arm, kept pure so the call
 /// site is covered: the loop only spawns what this returns.
-// Not yet called outside tests: the subprocess loop's clean-exit arm wires it in
-// (the stacked follow-up PR that supersedes qontinui/qontinui-runner#2335).
-#[cfg_attr(not(test), allow(dead_code))]
 fn clean_exit_report(
     final_exit_code: Option<i64>,
     stop_requested: bool,
@@ -13999,9 +14025,6 @@ impl std::fmt::Debug for ExitReportCredential {
 /// `expired` comes from the slot's bookkeeping `exp`, which in a release build
 /// is the JWT's own; a debug-build compression of it only moves the choice to
 /// the device token, never to a dead bearer.
-// Not yet called outside tests: the subprocess loop's clean-exit arm wires it in
-// (the stacked follow-up PR that supersedes qontinui/qontinui-runner#2335).
-#[cfg_attr(not(test), allow(dead_code))]
 fn exit_report_credential(
     agent_token: &str,
     rejected: bool,
@@ -14093,9 +14116,6 @@ fn spawn_exited_request(
 /// the route is logged once at info and dropped; a `404` after this process
 /// has had a report delivered means coord does not know the agent, and is
 /// logged at warn.
-// Not yet called outside tests: the subprocess loop's clean-exit arm wires it in
-// (the stacked follow-up PR that supersedes qontinui/qontinui-runner#2335).
-#[cfg_attr(not(test), allow(dead_code))]
 async fn report_spawn_exited(
     agent_id: uuid::Uuid,
     body: SpawnExitedBody,
