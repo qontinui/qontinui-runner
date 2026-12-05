@@ -566,6 +566,11 @@ const KEY_FIELD_ROSTER: readonly string[] = [
  * BINDING rather than a label is a one-line diff a reviewer cannot miss.
  */
 const NON_DOM_CHORD_ROSTER: Record<string, string> = {
+  "components/ui-bridge/ActionExecutorView.test.ts":
+    'unit test for the inspector\'s sendKeys field — `"ctrl+a"` is a key list the ' +
+    "inspector SENDS to a remote element through the UI Bridge SDK: parseKeys() splits the " +
+    "field into that list and the SDK's normalizeKeyDescriptors parses each combo. " +
+    "No listener in this app binds it.",
   "components/terminal/CommandPalette.tsx":
     'the palette\'s own rows carry a `shortcut: "Ctrl+Shift+P"` LABEL for display. ' +
     "The binding itself lives in useKeyboardShortcuts.ts and goes through the table.",
