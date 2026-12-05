@@ -84,7 +84,7 @@ for %%X in (cmd exe bat) do (
 )
 if defined REAL goto :resolved
 if !RESOLVE_TRIES! GEQ !RESOLVE_WAIT! goto :unresolved
-if "!RESOLVE_TRIES!"=="0" >&2 echo qontinui shim: !TOOL! not found on PATH ^(excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being !SHIM_DIR!^); waiting up to !RESOLVE_WAIT!s for it to reappear ^(a package-manager reinstall briefly removes it^)
+if "!RESOLVE_TRIES!"=="0" >&2 echo qontinui shim: !TOOL! not found on PATH ^(excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being !SHIM_DIR!^); waiting up to !RESOLVE_WAIT!s for it to reappear ^(a package-manager reinstall briefly removes it^)
 set /a RESOLVE_TRIES+=1
 ping -n 2 127.0.0.1 >nul 2>nul
 goto :resolve_real
@@ -92,7 +92,7 @@ goto :resolve_real
 rem Whatever answers the bare-name dispatch below may be this very shim (cmd
 rem searches the shim dir again); it must not wait a second time.
 set "QONTINUI_SHIM_RESOLVE_WAIT_SECS=0"
->&2 echo qontinui shim: the real !TOOL! was not found on PATH after waiting !RESOLVE_WAIT!s; falling back to PATH dispatch. PATH searched ^(excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being !SHIM_DIR!^): !PATH!
+>&2 echo qontinui shim: the real !TOOL! was not found on PATH after waiting !RESOLVE_WAIT!s; falling back to PATH dispatch. PATH searched ^(excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being !SHIM_DIR!^): !PATH!
 rem Already nested (guard set) and still unresolved: a by-name dispatch could
 rem only re-enter a shim of ours. Command-not-found instead of recursing.
 if "%QONTINUI_INSTALL_INTERCEPT_GUARD%"=="1" (

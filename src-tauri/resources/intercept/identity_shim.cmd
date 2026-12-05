@@ -67,7 +67,7 @@ for %%X in (cmd exe bat) do (
 )
 if defined REAL goto :resolved
 if !RESOLVE_TRIES! GEQ !RESOLVE_WAIT! goto :unresolved
-if "!RESOLVE_TRIES!"=="0" >&2 echo qontinui shim: !TOOL! not found on PATH ^(excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being !SHIM_DIR!^); waiting up to !RESOLVE_WAIT!s for it to reappear ^(a package-manager reinstall briefly removes it^)
+if "!RESOLVE_TRIES!"=="0" >&2 echo qontinui shim: !TOOL! not found on PATH ^(excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being !SHIM_DIR!^); waiting up to !RESOLVE_WAIT!s for it to reappear ^(a package-manager reinstall briefly removes it^)
 set /a RESOLVE_TRIES+=1
 ping -n 2 127.0.0.1 >nul 2>nul
 goto :resolve_real
@@ -75,7 +75,7 @@ goto :resolve_real
 rem Whatever answers the bare-name dispatch below may be this very shim (cmd
 rem searches the shim dir again); it must not wait a second time.
 set "QONTINUI_SHIM_RESOLVE_WAIT_SECS=0"
->&2 echo qontinui shim: the real !TOOL! was not found on PATH after waiting !RESOLVE_WAIT!s; falling back to PATH dispatch. PATH searched ^(excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being !SHIM_DIR!^): !PATH!
+>&2 echo qontinui shim: the real !TOOL! was not found on PATH after waiting !RESOLVE_WAIT!s; falling back to PATH dispatch. PATH searched ^(excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being !SHIM_DIR!^): !PATH!
 rem Already nested (guard set) and still unresolved: a by-name dispatch could
 rem only re-enter a shim of ours. Command-not-found instead of recursing.
 if "%QONTINUI_INSTALL_INTERCEPT_GUARD%"=="1" (
@@ -110,11 +110,15 @@ if /I "%TOOL%"=="claude" if defined QONTINUI_MCP_CONFIG (
 
 rem ---- did the user already choose a session? then don't double-pin --------
 rem The ONE parse of the argument list. It also reads a non-session invocation
-rem (NS_*, below), so no other line expands %* or a bare %1: an operator the
-rem caller caret-escaped without quoting (`claude a^&echo X`) reaches %* with
-rem its caret gone, and a second expansion would be a second place for it to
-rem run (round-5 and round-6 reviews). A FOR variable is substituted after
-rem the line is parsed, so its text is never read as an operator.
+rem (NS_*, below), so nothing between it and the dispatch expands %* or a bare
+rem %1: an operator the caller caret-escaped without quoting
+rem (`claude a^&echo X`) reaches %* with its caret gone, and a second
+rem expansion would be a second place for it to run (round-5 and round-6
+rem reviews). The dispatch's own %* (under CALL, at the end) is safe only
+rem because this FOR aborts the batch first on such an operator. A FOR
+rem variable is substituted after the line is parsed, so its text is never
+rem read as an operator; the IN set `(%*)` itself is not, which is why the
+rem body must stay free of parentheses (next comment).
 set "USER_CHOSE=0"
 set "KEEP_POLICY_SHA=0"
 set "PREV_APF=0"
@@ -122,19 +126,23 @@ set "REPLACEMENT_PROMPT=0"
 set "NON_SESSION=0"
 set "NS_FIRST=1"
 set "NS_DD=0"
+set "NS_FIRST_TOK="
+rem The loop body below must stay free of parentheses: an argument list with
+rem an ODD number of quotes leaves this IN set open, cmd then closes it at the
+rem first unquoted `)` in the body, and the scan silently never runs (so a
+rem `--resume` went unseen and a second --session-id was appended; round-7
+rem review A1). With no `)` in the body the batch aborts instead, as before.
 for %%A in (%*) do (
   set "TOK=%%~A"
   set "NS_TOK=%%A"
   if defined NS_TOK set "NS_TOK=!NS_TOK:"=!"
-  if "!NS_FIRST!"=="1" for %%S in (mcp doctor update upgrade install setup-token plugin plugins auth auto-mode agents logs rm stop kill purge import project) do if "!NS_TOK!"=="%%S" set "NON_SESSION=1"
+  if "!NS_FIRST!"=="1" set "NS_FIRST_TOK=!NS_TOK!"
   set "NS_FIRST=0"
   if "!NS_TOK!"=="--" set "NS_DD=1"
-  if "!NS_DD!"=="0" (
-    if "!NS_TOK!"=="--version" set "NON_SESSION=1"
-    if "!NS_TOK!"=="-v" set "NON_SESSION=1"
-    if "!NS_TOK!"=="--help" set "NON_SESSION=1"
-    if "!NS_TOK!"=="-h" set "NON_SESSION=1"
-  )
+  if "!NS_DD!"=="0" if "!NS_TOK!"=="--version" set "NON_SESSION=1"
+  if "!NS_DD!"=="0" if "!NS_TOK!"=="-v" set "NON_SESSION=1"
+  if "!NS_DD!"=="0" if "!NS_TOK!"=="--help" set "NON_SESSION=1"
+  if "!NS_DD!"=="0" if "!NS_TOK!"=="-h" set "NON_SESSION=1"
   if /I "!TOK!"=="--session-id" set "USER_CHOSE=1"
   if /I "!TOK!"=="--resume" set "USER_CHOSE=1"
   if /I "!TOK!"=="-r" set "USER_CHOSE=1"
@@ -148,6 +156,8 @@ for %%A in (%*) do (
   if /I "!TOK!"=="--system-prompt-file" set "REPLACEMENT_PROMPT=1"
 )
 
+for %%S in (mcp doctor update upgrade install setup-token plugin plugins auth auto-mode agents logs rm stop kill purge import project) do if "!NS_FIRST_TOK!"=="%%S" set "NON_SESSION=1"
+
 rem ---- non-session invocation: the same pure passthrough --------------------
 rem claude --version / --help / a management subcommand (claude mcp list) is
 rem NOT a session, so it gets no --settings / --mcp-config / --session-id and
@@ -158,8 +168,12 @@ rem the version/help flags, its quotes stripped as the CRT argv parser reads
 rem `"--ver"sion`. Mirrors `non_session_invocation` in
 rem src/bin/qontinui_shim.rs, the SOURCE OF TRUTH for both lists; keep the
 rem three surfaces in step. Exact case: Claude Code's own lookup is exact, so
-rem `claude Update the README` is a PROMPT. Known divergence: FOR also splits
-rem on `=`, `,` and `;`, so `--model=-v`, `fix,-h` and `-p;-h` match here only.
+rem `claude Update the README` is a PROMPT. Known divergences, all from reading
+rem the arguments through FOR (a bare %1 would be a second expansion, above):
+rem FOR splits on `=`, `,` and `;` (`--model=-v`, `fix,-h`, `-p;-h`,
+rem `mcp=x`), drops a `*`/`?` token that matches no file (`"why?" mcp`), and
+rem delayed expansion strips `!` (`"update!"`); each passes through unpinned
+rem here only. Accepted: a miss costs one unpinned session, never an injection.
 if /I "%TOOL%"=="claude" if "%NON_SESSION%"=="1" (
   set "SETTINGS_ARGS="
   set "MCPCFG_ARGS="
@@ -220,6 +234,11 @@ if "%USER_CHOSE%"=="1" goto :passthrough
 if not defined PINNED goto :passthrough
 
 rem ---- append the runner-pinned session id (+ claude --settings hook) -------
+rem Delayed expansion OFF for the dispatch: under it a `!` in an argument is
+rem stripped, or pairs with a later `!` and swallows the text between, so
+rem `claude "fix it!"` lost its `!` and fused with the appended args (round-7
+rem review A3). Everything below is %-expanded.
+setlocal DisableDelayedExpansion
 if defined REAL (
   call "%REAL%" %* %SETTINGS_ARGS% %MCPCFG_ARGS% --session-id %PINNED%
 ) else (
@@ -231,6 +250,7 @@ endlocal & exit /b %ERRORLEVEL%
 rem User chose their own session (or no pin) — still deliver the claude
 rem --settings hook so a --resume/--continue confirms via SessionStart.
 set "QONTINUI_INSTALL_INTERCEPT_GUARD=1"
+setlocal DisableDelayedExpansion
 if defined REAL (
   call "%REAL%" %* %SETTINGS_ARGS% %MCPCFG_ARGS%
 ) else (

@@ -2883,12 +2883,6 @@ mod resolve_wait_tests {
     }
 }
 
-/// The rendered `.cmd` shims run under a real `cmd.exe`. A drift test on the
-/// template text cannot catch a parse hazard: `set "NS_RAW=%1"` read like a
-/// safe compare and still ran the text after the `&` in `claude "a&b"`, and a
-/// trailing-separator PATH spelling recursed until cmd's stack limit. Each
-/// case types `call <tool> <args>` into a driver batch file, the way a prompt
-/// would, against a fake real tool that records its argv to a file.
 #[cfg(test)]
 mod bash_mirror_tests {
     use super::*;
@@ -2918,6 +2912,13 @@ mod bash_mirror_tests {
     }
 }
 
+/// The rendered `.cmd` shims run under a real `cmd.exe`. A drift test on the
+/// template text cannot catch a parse hazard: `set "NS_RAW=%1"` read like a
+/// safe compare and still ran the text after the `&` in `claude "a&b"`, and a
+/// trailing-separator PATH spelling recursed until cmd's stack limit. Each
+/// case types `call <tool> <args>` (or, for the caret cases, the bare command)
+/// into a driver batch file, the way a prompt would, against a fake real tool
+/// that records its argv to a file.
 #[cfg(all(test, windows))]
 mod cmd_shim_tests {
     use super::*;
@@ -3034,6 +3035,12 @@ mod cmd_shim_tests {
             ("C:\\\"Program Files\"\\x", true),
             ("C:\\\"a&echo INJECTED\"\\x", true),
             ("\"a<b\"", true),
+            // A subcommand word anywhere but FIRST is prompt text (round-7 A2).
+            ("fix the mcp server", true),
+            ("-p mcp", true),
+            // `!` survives to the real tool (round-7 A3).
+            ("\"fix it!\"", true),
+            ("\"fix it!\" --help", false),
         ];
         for &(argline, session) in cases {
             let out = run(&rig, "claude", argline, &path);
@@ -3049,6 +3056,9 @@ mod cmd_shim_tests {
                 "{argline}: the shim wrote into the cwd: {created:?}"
             );
             assert_eq!(ran.contains("--session-id"), session, "{argline}: {ran}");
+            if argline.contains('!') {
+                assert!(ran.contains("fix it!"), "{argline}: `!` lost: {ran}");
+            }
             if !session {
                 assert!(
                     ran.contains("SHA=[]"),
@@ -3077,6 +3087,18 @@ mod cmd_shim_tests {
                 created.is_empty(),
                 "{argline}: the shim wrote into the cwd: {created:?}"
             );
+        }
+        // An ODD number of quotes leaves the scan's IN set open (round-7 A1).
+        // The batch may abort; what it must never do is skip the scan and pin
+        // a session the user chose, or pin a non-session invocation.
+        for argline in ["--resume abc \"x", "-c \"x", "--version \"x"] {
+            let out = run(&rig, "claude", argline, &path);
+            if let Ok(ran) = std::fs::read_to_string(&rig.marker) {
+                assert!(
+                    !ran.contains("--session-id"),
+                    "{argline}: pinned past an odd quote: {ran} {out}"
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&rig.root);
     }

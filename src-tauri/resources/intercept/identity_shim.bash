@@ -159,7 +159,7 @@ resolve_real_waiting() {
   if found="$(resolve_real)"; then printf '%s' "$found"; return 0; fi
   local wait_secs; wait_secs="$(resolve_wait_secs)"
   [ "$wait_secs" -gt 0 ] || return 1
-  printf 'qontinui shim: %s not found on PATH (excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being %s); waiting up to %ss for it to reappear (a package-manager reinstall briefly removes it, or leaves the npm placeholder stub in its place)\n' \
+  printf 'qontinui shim: %s not found on PATH (excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being %s); waiting up to %ss for it to reappear (a package-manager reinstall briefly removes it, or leaves the npm placeholder stub in its place)\n' \
     "$TOOL" "$SHIM_DIR" "$wait_secs" >&2
   local deadline=$((SECONDS + wait_secs))
   while [ "$SECONDS" -lt "$deadline" ]; do
@@ -176,11 +176,11 @@ resolve_real_waiting() {
 report_unresolved() {
   local stub
   if stub="$(scan_path placeholder)"; then
-    printf 'qontinui shim: the real %s was not found on PATH after waiting %ss; only the npm placeholder stub is there (%s), which the reinstall has not replaced. Falling back to PATH dispatch, which runs the stub. PATH searched (excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being %s): %s\n' \
+    printf 'qontinui shim: the real %s was not found on PATH after waiting %ss; only the npm placeholder stub is there (%s), which the reinstall has not replaced. Falling back to PATH dispatch, which runs the stub. PATH searched (excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being %s): %s\n' \
       "$TOOL" "$(resolve_wait_secs)" "$stub" "$SHIM_DIR" "$PATH" >&2
     return 0
   fi
-  printf 'qontinui shim: the real %s was not found on PATH after waiting %ss; falling back to PATH dispatch. PATH searched (excluding the per-PTY qontinui-identity-*/qontinui-shim-* dirs, this one being %s): %s\n' \
+  printf 'qontinui shim: the real %s was not found on PATH after waiting %ss; falling back to PATH dispatch. PATH searched (excluding the runner's qontinui-identity-* and qontinui-shim-* dirs, this one being %s): %s\n' \
     "$TOOL" "$(resolve_wait_secs)" "$SHIM_DIR" "$PATH" >&2
 }
 

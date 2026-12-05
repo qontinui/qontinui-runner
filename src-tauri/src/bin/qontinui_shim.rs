@@ -296,20 +296,27 @@ pub fn user_chose_session(args: &[String]) -> bool {
 }
 
 /// Claude Code subcommands that manage the install/config and never open a
-/// conversation, checked against `claude --help` (2.1.311, 2026-10-27).
-/// `project` is hidden from `--help` (`claude project purge`) but registered.
-/// Deliberately absent: `resume` (not a 2.1.311 subcommand at all;
+/// conversation, checked against the installed bundle (2.1.334, 2026-12-05):
+/// every word is a registered command or alias. `project` is hidden but
+/// registered (2.1.334 prints that `claude project purge` is now
+/// `claude purge`; both are listed).
+/// Deliberately absent: `resume` (not a subcommand at all;
 /// [`user_chose_session`] still reads the bare word as a session choice,
 /// which predates this list), and
 /// `attach` / `respawn` / `ultrareview` / `gateway` / `remote-control` (`rc`),
 /// which open or run a session or a long-lived process. `config` and
-/// `migrate-installer` are no longer top-level subcommands there — `claude
-/// config` is a PROMPT — so they are out.
+/// `migrate-installer` are not top-level subcommands — `claude config` is a
+/// PROMPT — so they are out.
 ///
 /// Which way each miss fails: a subcommand a later Claude Code adds and this
-/// list lacks is PINNED (the old behaviour: harmless extra flags plus one
-/// spurious session-open); a word wrongly listed here would leave a real
-/// conversation UNPINNED. So add only words the CLI registers as commands.
+/// list lacks is PINNED, as every subcommand was before this list. Claude
+/// Code parses options positionally, so the appended `--settings` /
+/// `--mcp-config` / `--session-id` then reach that subcommand's own parser,
+/// which most likely refuses them as unknown options (2.1.334 has hidden
+/// commands this list lacks: `workspace-trust`, `edit-hook`, `worktree-hook`,
+/// `sandbox`, `import-conversations`). A word wrongly listed here would leave
+/// a real conversation UNPINNED. So add only words the CLI registers as
+/// commands.
 const NON_SESSION_SUBCOMMANDS: &[&str] = &[
     "mcp",
     "doctor",
@@ -351,9 +358,10 @@ const NON_SESSION_FLAGS: &[&str] = &["--version", "-v", "--help", "-h"];
 /// (`--system-prompt -v`) reads as the flag. Claude Code takes `-v` there as
 /// the option's value and starts a session, so such a session goes UNPINNED
 /// (no `--session-id`, no session-open record). Rare enough to accept. The
-/// `.cmd` mirror also splits arguments on `=`, `,` and `;`, so
-/// `--model=-v`, `fix,-h` and `-p;-h` (each one argument, a session) go
-/// unpinned there only.
+/// `.cmd` mirror reads the arguments through FOR, which splits on `=`, `,`
+/// and `;` (`--model=-v`, `fix,-h`, `-p;-h`, `mcp=x`), drops a `*`/`?` token
+/// that matches no file (`"why?" mcp`), and loses `!` to delayed expansion
+/// (`"update!"`); each such session goes unpinned there only.
 ///
 /// SOURCE OF TRUTH for the mirrored checks in `identity_shim.bash` and
 /// `identity_shim.cmd`.
@@ -1203,14 +1211,15 @@ fn unresolved_message(
         Some(stub) => format!(
             "qontinui-shim: the real {name} was not found on PATH after waiting {}s; only the npm \
              placeholder stub is there ({}), which the reinstall has not replaced. Falling back \
-             to PATH dispatch. PATH searched (excluding {excluded}): \
-             {searched}",
+             to PATH dispatch. PATH searched (excluding {excluded}, and every \
+             qontinui-identity-*/qontinui-shim-* dir): {searched}",
             wait.as_secs(),
             stub.display()
         ),
         None => format!(
             "qontinui-shim: the real {name} was not found on PATH after waiting {}s; falling back \
-             to PATH dispatch. PATH searched (excluding {excluded}): {searched}",
+             to PATH dispatch. PATH searched (excluding {excluded}, and every \
+             qontinui-identity-*/qontinui-shim-* dir): {searched}",
             wait.as_secs()
         ),
     }
@@ -1272,7 +1281,8 @@ enum Want {
     Placeholder,
 }
 
-/// Name prefixes of the runner's per-PTY shim dirs. They mirror
+/// Name prefixes of the runner's shim dirs (`qontinui-identity-*` per runner
+/// build, shared by its terminals; `qontinui-shim-*` per terminal). They mirror
 /// `IDENTITY_DIR_PREFIX` and `SHIM_DIR_PREFIX` in the runner's
 /// `shim_materializer`, which is in the runner bin rather than the lib, so the
 /// test `runner_shim_dir_prefixes_match_the_materializer` pins the copy.
@@ -1299,7 +1309,7 @@ fn scan_path_in(name: &str, own_dirs: &[PathBuf], path_var: &OsStr, want: Want) 
             continue;
         }
         if own.contains(&normalize_dir(&dir)) || is_runner_shim_dir(&dir) {
-            continue; // skip our own dir(s) and every per-PTY runner shim dir — never recurse
+            continue; // skip our own dir(s) and every runner shim dir — never recurse
         }
         // Windows real tools: cargo/pip = .exe; npm-family = .cmd. Prefer .exe.
         for cand_name in candidate_names(name) {
@@ -1820,6 +1830,47 @@ mod tests {
                 "shim_materializer no longer declares {decl}"
             );
         }
+        // The scripts' own name skips carry the same prefixes (round-7 A9):
+        // the `.cmd` as a substring compare whose length must be the
+        // prefix's, the `.bash` as a case pattern.
+        const CMDS: [(&str, &str); 2] = [
+            (
+                "identity_shim.cmd",
+                include_str!("../../resources/intercept/identity_shim.cmd"),
+            ),
+            (
+                "shim.cmd",
+                include_str!("../../resources/intercept/shim.cmd"),
+            ),
+        ];
+        for (name, text) in CMDS {
+            for prefix in RUNNER_SHIM_DIR_PREFIXES {
+                let skip = format!(
+                    "if defined DBASE if /I \"!DBASE:~0,{}!\"==\"{prefix}\" set \"DSKIP=1\"",
+                    prefix.len()
+                );
+                assert!(text.contains(&skip), "{name} lacks `{skip}`");
+            }
+        }
+        const BASHES: [(&str, &str); 2] = [
+            (
+                "identity_shim.bash",
+                include_str!("../../resources/intercept/identity_shim.bash"),
+            ),
+            (
+                "shim.bash",
+                include_str!("../../resources/intercept/shim.bash"),
+            ),
+        ];
+        let pattern = RUNNER_SHIM_DIR_PREFIXES
+            .iter()
+            .map(|p| format!("{p}*"))
+            .collect::<Vec<_>>()
+            .join("|");
+        for (name, text) in BASHES {
+            let arm = format!("case \"$base\" in {pattern})");
+            assert!(text.contains(&arm), "{name} lacks `{arm}`");
+        }
     }
 
     /// The 2026-10-21 shape: mid-reinstall, `claude` is present but is npm's
@@ -2073,38 +2124,69 @@ mod tests {
             .expect("bash flag case arm")
             .split('|')
             .collect();
-        let cmd_subs: BTreeSet<&str> = CMD
+        // The subcommand compare runs AFTER the scan, on the first token the
+        // scan kept (the scan body must hold no parentheses — below).
+        let cmd_sub_line = CMD
             .lines()
-            .find_map(|l| {
-                l.trim_start()
-                    .strip_prefix("if \"!NS_FIRST!\"==\"1\" for %%S in (")
+            .find(|l| {
+                l.starts_with("for %%S in (")
+                    && l.contains("if \"!NS_FIRST_TOK!\"==\"%%S\" set \"NON_SESSION=1\"")
             })
+            .expect("cmd subcommand for-list");
+        let cmd_subs: BTreeSet<&str> = cmd_sub_line
+            .strip_prefix("for %%S in (")
             .and_then(|r| r.split_once(')'))
             .expect("cmd subcommand for-list")
             .0
             .split_whitespace()
             .collect();
+        // Every flag line carries the `--` guard: one without it would match
+        // a prompt's `-h` after `--`.
+        let flag_guard = "if \"!NS_DD!\"==\"0\" if \"!NS_TOK!\"==\"";
         let cmd_flags: BTreeSet<&str> = CMD
             .lines()
             .filter_map(|l| {
                 l.trim()
-                    .strip_prefix("if \"!NS_TOK!\"==\"")?
+                    .strip_prefix(flag_guard)?
                     .strip_suffix("\" set \"NON_SESSION=1\"")
             })
             .collect();
+        let any_flag_lines = CMD
+            .lines()
+            .filter(|l| l.contains("\"!NS_TOK!\"==\"-") && l.contains("NON_SESSION=1"))
+            .count();
+        assert_eq!(
+            any_flag_lines,
+            cmd_flags.len(),
+            "every cmd flag line is behind the NS_DD guard"
+        );
         // Exact case on cmd (no `/I` on the subcommand compare) and the stop
         // at `--` ahead of the flag arm on bash, as in the Rust predicate.
-        let cmd_sub_line = CMD
-            .lines()
-            .find(|l| {
-                l.trim_start()
-                    .starts_with("if \"!NS_FIRST!\"==\"1\" for %%S in (")
-            })
-            .expect("cmd subcommand for-list");
         assert!(
             !cmd_sub_line.contains("/I"),
             "cmd subcommand compare must be exact case"
         );
+        // First token only: kept on the first pass, and never again.
+        assert!(
+            CMD.contains("if \"!NS_FIRST!\"==\"1\" set \"NS_FIRST_TOK=!NS_TOK!\"")
+                && CMD.contains("  set \"NS_FIRST=0\""),
+            "cmd keeps the FIRST token only"
+        );
+        // Round-7 A1: a `)` in the scan body closes an IN set an odd-quote
+        // argument list left open, and the scan silently never runs.
+        let body: Vec<&str> = CMD
+            .lines()
+            .skip_while(|l| *l != "for %%A in (%*) do (")
+            .skip(1)
+            .take_while(|l| *l != ")")
+            .collect();
+        assert!(!body.is_empty(), "cmd scan loop found");
+        for l in &body {
+            assert!(
+                !l.contains('(') && !l.contains(')'),
+                "cmd scan body must hold no parentheses: {l}"
+            );
+        }
         let bash_lines: Vec<&str> = BASH.lines().map(str::trim).collect();
         let flag_arm = bash_lines
             .iter()
@@ -2116,8 +2198,7 @@ mod tests {
             "bash scan must stop at --"
         );
         assert!(
-            CMD.contains("if \"!NS_TOK!\"==\"--\" set \"NS_DD=1\"")
-                && CMD.contains("if \"!NS_DD!\"==\"0\" ("),
+            CMD.contains("if \"!NS_TOK!\"==\"--\" set \"NS_DD=1\""),
             "cmd scan must stop at --"
         );
 
