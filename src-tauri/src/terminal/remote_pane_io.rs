@@ -1370,8 +1370,15 @@ impl Write for FrameWriter {
                 }
             };
         }
-        send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf, writer.as_deref())
-            .map_err(std::io::Error::other)?;
+        send_input_frame(
+            &mut g,
+            &self.sink,
+            &jti,
+            &self.terminal_id,
+            buf,
+            writer.as_deref(),
+        )
+        .map_err(std::io::Error::other)?;
         Ok(buf.len())
     }
 
