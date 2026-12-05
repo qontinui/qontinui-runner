@@ -2743,6 +2743,89 @@ mod resolve_wait_tests {
         );
     }
 
+    /// A non-session invocation (`--version`, `--help`, a management
+    /// subcommand FIRST) reaches the real tool untouched: no `--settings`, no
+    /// `--mcp-config`, no `--session-id`. A flag that is an option's VALUE, a
+    /// subcommand word anywhere but first, and a flag after `--` are sessions,
+    /// and are pinned. Mirrors `non_session_invocation` in the exe shim.
+    #[test]
+    fn identity_shim_passes_non_session_invocations_through_untouched() {
+        for argv in [
+            &["--version"][..],
+            &["-V"],
+            &["-h"],
+            &["mcp", "list"],
+            &["--model", "opus", "-v"],
+            &["--resume", "abc", "--help"],
+            &["--name", "--", "-v"],
+            // A variadic option's first value is the `--` (review r15 A1),
+            // and a cluster re-reads `-h` / `-v` (A3): Claude Code prints
+            // help / the version for each.
+            &["--add-dir", "--", "-h"],
+            &["-ph"],
+            &["-pv"],
+        ] {
+            assert_eq!(
+                identity_argv_seen_by_real_tool(argv, true),
+                argv,
+                "{argv:?}"
+            );
+        }
+        for argv in [
+            &["--model", "-v"][..],
+            &["--model", "-V"],
+            &["-p", "mcp"],
+            &["MCP", "list"],
+            // `agents` dispatches background sessions: pinned (review A3).
+            &["agents"],
+            // A required-value option's value is never the flag (review A4).
+            &["--prefill", "-h"],
+            &["--prefill-b64", "-h"],
+            &["--deep-link-cwd-b64", "-v"],
+            // A variadic option takes its FIRST value whatever it looks like
+            // (review r15 A1): a beta, directory or file named `-h` / `-v`,
+            // and `--add-dir -c` chooses no session.
+            &["--betas", "-h"],
+            &["--add-dir", "-v", "hi"],
+            &["--file", "-h"],
+            &["--add-dir", "-c"],
+            // Commands with a conversation-starting subcommand (review r14
+            // A1, A5), and a bare `resume`, a prompt (A3): pinned.
+            &["import", "codex"],
+            &["plugin", "eval", "init"],
+            &["plugins"],
+            &["resume"],
+        ] {
+            let mut want: Vec<&str> = argv.to_vec();
+            want.extend([
+                "--settings",
+                "S",
+                "--mcp-config",
+                "M",
+                "--session-id",
+                "pin-1",
+            ]);
+            assert_eq!(
+                identity_argv_seen_by_real_tool(argv, true),
+                want,
+                "{argv:?}"
+            );
+        }
+        assert_eq!(
+            identity_argv_seen_by_real_tool(&["--", "--help"], true),
+            [
+                "--settings",
+                "S",
+                "--mcp-config",
+                "M",
+                "--session-id",
+                "pin-1",
+                "--",
+                "--help"
+            ]
+        );
+    }
+
     /// A SETTLED hit never waits and adds nothing to stderr (TRANSPARENT). The
     /// fake `stat` reports the freshly written fake `claude` as long settled;
     /// `identity_shim_settle_tests` covers the changing arms.
@@ -3178,6 +3261,1030 @@ mod cmd_resolve_tests {
                 }
             }
         }
+    }
+}
+
+/// Both bash templates PARSE, on every OS the suite runs on (Git Bash on
+/// Windows). The text tests compare the templates and pass on a script bash
+/// cannot read: an apostrophe inside a single-quoted printf format once made
+/// every shimmed `claude`/`npm` exit 2, which only the cfg(unix) tests could
+/// see.
+#[cfg(test)]
+mod bash_parse_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::Duration;
+
+    const BUDGET: Duration = Duration::from_secs(30);
+
+    /// A bash for `bash -n`: Git Bash on Windows, `/bin/bash` elsewhere, else
+    /// whatever `bash` runs. `None` only when no bash is installed at all.
+    fn find_bash() -> Option<PathBuf> {
+        let fixed: &[&str] = if cfg!(windows) {
+            &[
+                "C:/Program Files/Git/bin/bash.exe",
+                "C:/Program Files/Git/usr/bin/bash.exe",
+            ]
+        } else {
+            &["/bin/bash"]
+        };
+        if let Some(p) = fixed.iter().map(PathBuf::from).find(|p| p.exists()) {
+            return Some(p);
+        }
+        let mut probe = Command::new("bash");
+        probe.args(["-c", "exit 0"]);
+        crate::process_helpers::output_with_timeout(probe, BUDGET)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| PathBuf::from("bash"))
+    }
+
+    /// Mutation check: an apostrophe put inside any single-quoted printf
+    /// format of either template (`runner's`) fails this with bash's syntax
+    /// error.
+    #[test]
+    fn the_bash_templates_parse() {
+        let Some(bash) = find_bash() else {
+            // A CI runner without bash would otherwise turn this green while
+            // checking nothing.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no bash on this CI runner: the bash templates were not parsed"
+            );
+            eprintln!("SKIP: no bash on this machine");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("shim.bash", SHIM_BASH),
+            ("identity_shim.bash", IDENTITY_SHIM_BASH),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut cmd = Command::new(&bash);
+            cmd.arg("-n").arg(&path);
+            let out = crate::process_helpers::output_with_timeout(cmd, BUDGET)
+                .unwrap_or_else(|e| panic!("bash -n {name} did not return: {e}"));
+            assert!(
+                out.status.success(),
+                "{name} does not parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+/// The rendered `.cmd` shims, run under a real `cmd.exe` for what a drift test
+/// on the template text cannot see: whether prompt text ever runs as a
+/// command, whether a non-session invocation is PINNED as on main (the `.cmd`
+/// fallback classifies none; the exe and bash shims do), whether
+/// the dispatch reads `!` and `)` as main (83475abb6) does, and whether a gated
+/// install is refused.
+/// Each case types `call <tool> <args>` (or, for the caret cases, the bare
+/// command) into a driver batch file, the way a prompt would, against a fake
+/// real tool that records the policy marker it inherited and its raw argument
+/// text, counts its runs, and exits 7. The raw text is split as the Microsoft
+/// C runtime splits a command line ([`crt_argv`]), which is the argv the real
+/// `claude`/`npm` (node, a CRT program) receives.
+#[cfg(all(test, windows))]
+mod cmd_shim_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const BUDGET: Duration = Duration::from_secs(60);
+    const PIN: &str = "00000000-0000-0000-0000-000000000000";
+
+    struct Rig {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        real: PathBuf,
+        cwd: PathBuf,
+        marker: PathBuf,
+        runs: PathBuf,
+    }
+
+    /// What one run of the fake real tool recorded.
+    struct Recorded {
+        /// The whole marker file, for failure messages.
+        text: String,
+        /// The `QONTINUI_POLICY_DELIVERED_SHA` it inherited, as `SHA=[...]`.
+        sha: String,
+        /// Its raw argument text (`%*`), as the shim's dispatch passed it.
+        raw: String,
+        /// That text split as the C runtime splits it.
+        argv: Vec<String>,
+    }
+
+    /// A scratch tree holding a fake real `<tool>.cmd` and a working dir.
+    fn rig(tool: &str) -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (real, cwd) = (root.join(REAL_DIR_NAME), root.join("cwd"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let marker = root.join("ran.txt");
+        let runs = root.join("runs.txt");
+        let (m, r) = (marker.display(), runs.display());
+        std::fs::write(
+            real.join(format!("{tool}.cmd")),
+            format!(
+                "@echo off\r\n>\"{m}\" echo SHA=[%QONTINUI_POLICY_DELIVERED_SHA%]\r\n\
+                 >>\"{m}\" echo ARGS=%*\r\n>>\"{r}\" echo RUN\r\nexit /b 7\r\n"
+            ),
+        )
+        .unwrap();
+        Rig {
+            _tmp: tmp,
+            root,
+            real,
+            cwd,
+            marker,
+            runs,
+        }
+    }
+
+    /// Split a Windows command-line tail as the Microsoft C runtime (UCRT)
+    /// builds argv: blanks separate arguments outside quotes; a `"` toggles
+    /// quoting, and `""` inside quotes is one literal `"`; 2n backslashes
+    /// before a `"` are n backslashes and the quote still toggles, 2n+1 are n
+    /// backslashes and a literal `"`; backslashes elsewhere are literal.
+    /// Checked against Python's own `sys.argv` (a UCRT program) on every
+    /// command line these tests record, plus `a""b`, `"a""b"`, `"a"""b"`,
+    /// `"" x`, `a\\"b c"`, `"a b\\" c`, `x"y z"w`, `"abc`, `\\\"x`.
+    fn crt_argv(tail: &str) -> Vec<String> {
+        let chars: Vec<char> = tail.chars().collect();
+        let (mut args, mut cur) = (Vec::new(), String::new());
+        let (mut in_arg, mut quoted, mut i) = (false, false, 0);
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                let mut n = 0;
+                while i < chars.len() && chars[i] == '\\' {
+                    n += 1;
+                    i += 1;
+                }
+                in_arg = true;
+                if chars.get(i) == Some(&'"') {
+                    cur.push_str(&"\\".repeat(n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                } else {
+                    cur.push_str(&"\\".repeat(n));
+                }
+                continue;
+            }
+            if c == '"' {
+                in_arg = true;
+                if quoted && chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                } else {
+                    quoted = !quoted;
+                    i += 1;
+                }
+                continue;
+            }
+            if (c == ' ' || c == '\t') && !quoted {
+                if in_arg {
+                    args.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+            } else {
+                cur.push(c);
+                in_arg = true;
+            }
+            i += 1;
+        }
+        if in_arg {
+            args.push(cur);
+        }
+        args
+    }
+
+    #[test]
+    fn crt_argv_splits_as_the_c_runtime() {
+        let cases: &[(&str, &[&str])] = &[
+            (r#" a "b c" d"#, &["a", "b c", "d"]),
+            (r#"a""b"#, &["ab"]),
+            (r#""a""b""#, &["a\"b"]),
+            (r#""" x"#, &["", "x"]),
+            (r#"a\\"b c""#, &["a\\b c"]),
+            (r#""a b\\" c"#, &["a b\\", "c"]),
+            (r#"\\\"x"#, &["\\\"x"]),
+            (
+                r#"C:\"Program Files"\x   --session-id p"#,
+                &["C:\"Program", "Files\\x   --session-id p"],
+            ),
+            (r#"a\b "c\d""#, &["a\\b", "c\\d"]),
+        ];
+        for &(tail, want) in cases {
+            assert_eq!(crt_argv(tail), want, "{tail}");
+        }
+    }
+
+    /// The fake tool's record of its last run, or `None` if it never ran.
+    fn recorded(rig: &Rig) -> Option<Recorded> {
+        let text = std::fs::read_to_string(&rig.marker).ok()?;
+        let line = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (sha, raw) = (format!("SHA={}", line("SHA=")), line("ARGS="));
+        let argv = crt_argv(&raw);
+        Some(Recorded {
+            text,
+            sha,
+            raw,
+            argv,
+        })
+    }
+
+    /// How many times the fake real tool ran since the last `run_line`.
+    fn run_count(rig: &Rig) -> usize {
+        std::fs::read_to_string(&rig.runs)
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// Run the driver line `line` with `path` as PATH (plus system32) and no
+    /// inherited QONTINUI_* variable but a pin, a policy marker and a zero
+    /// resolve wait, plus `extra`, so nothing reaches a live runner (no test
+    /// here sets QONTINUI_INSTALL_INTERCEPT_PORT). An inherited `TOOL` or
+    /// `REAL` is removed too: the gate test sets `TOOL` on purpose. Returns
+    /// stdout+stderr; the caller reads the marker for what ran.
+    fn run_line_env(rig: &Rig, line: &str, path: &[String], extra: &[(&str, &str)]) -> String {
+        run_line_full(rig, line, path, extra).0
+    }
+
+    /// [`run_line_env`], plus the exit code of the `cmd` that ran the driver.
+    /// A driver line that names the shim WITHOUT `call` hands control to it
+    /// for good, so the driver's `RC=` line never runs and this code is the
+    /// shim's own exit code.
+    fn run_line_full(
+        rig: &Rig,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+    ) -> (String, Option<i32>) {
+        let _ = std::fs::remove_file(&rig.marker);
+        let _ = std::fs::remove_file(&rig.runs);
+        for e in std::fs::read_dir(&rig.cwd).unwrap() {
+            let _ = std::fs::remove_file(e.unwrap().path());
+        }
+        let driver = rig.root.join("driver.bat");
+        std::fs::write(
+            &driver,
+            format!("@echo off\r\n{line}\r\necho RC=%ERRORLEVEL%\r\n"),
+        )
+        .unwrap();
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/d", "/c"])
+            .arg(&driver)
+            .current_dir(&rig.cwd)
+            .stdin(Stdio::null());
+        for (k, _) in std::env::vars() {
+            let upper = k.to_ascii_uppercase();
+            if upper.starts_with("QONTINUI_") || upper == "TOOL" || upper == "REAL" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("PATH", format!("{};{sysroot}\\system32", path.join(";")))
+            .env("QONTINUI_PINNED_SESSION_ID", PIN)
+            .env("QONTINUI_POLICY_DELIVERED_SHA", "inheritedsha")
+            .env("QONTINUI_SHIM_RESOLVE_WAIT_SECS", "0");
+        for (k, v) in extra {
+            assert_ne!(
+                *k, "QONTINUI_INSTALL_INTERCEPT_PORT",
+                "never reach a runner"
+            );
+            cmd.env(k, v);
+        }
+        let out = crate::process_helpers::output_with_timeout(cmd, BUDGET)
+            .unwrap_or_else(|e| panic!("{line}: the shim did not return: {e}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (text, out.status.code())
+    }
+
+    fn run_line(rig: &Rig, line: &str, path: &[String]) -> String {
+        run_line_env(rig, line, path, &[])
+    }
+
+    fn shim_dir(rig: &Rig, name: &str, body: &str, tool: &str) -> PathBuf {
+        let dir = rig.root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{tool}.cmd")), body).unwrap();
+        dir
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    /// No line of the output STARTS with the injected command's output (a
+    /// quote-flipped `echo INJECTED"\x` prints `INJECTED"\x"`, not a bare
+    /// `INJECTED`), and nothing was written into the cwd (the `type
+    /// nul>INJECTED` payloads create a file there if they run).
+    fn assert_nothing_ran(rig: &Rig, argline: &str, out: &str) {
+        assert!(
+            !out.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+            "{argline}: prompt text ran as a command: {out}"
+        );
+        let created: Vec<_> = std::fs::read_dir(&rig.cwd).unwrap().collect();
+        assert!(
+            created.is_empty(),
+            "{argline}: the shim wrote into the cwd: {created:?}"
+        );
+    }
+
+    /// What the real tool must have received.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Expect {
+        /// A session: `--session-id <pin>` as two argv entries of their own.
+        Pinned,
+        /// The user chose a session (`--resume abc`): the :passthrough
+        /// dispatch, no `--session-id` in the raw text at all.
+        UserChose,
+        /// The shim appended `--session-id <pin>` (it is in the raw text),
+        /// but an unbalanced quote in the user's own argument makes the C
+        /// runtime fold it into the LAST argv entry, so Claude Code reads it
+        /// as prompt text and the session is NOT pinned. Measured, not
+        /// desired: the shim cannot rebalance the caller's quotes, and the
+        /// argument was already malformed for the real tool. Every such row
+        /// has a backslash before a quote (`C:\"...`), which the CRT reads
+        /// as a literal quote where cmd reads a quote.
+        Swallowed,
+    }
+
+    fn has_pin(argv: &[String]) -> bool {
+        argv.windows(2)
+            .any(|w| w[0] == "--session-id" && w[1] == PIN)
+    }
+
+    /// The `.cmd` fallback classifies NO invocation as non-session: every
+    /// `--version` / `--help` / management-subcommand run is pinned, as on
+    /// main (83475abb6). A cmd-side classifier unpinned the prompts `fix,-h`,
+    /// `x=--version`, `--name a=-h`, `install, then run the tests` (cmd splits
+    /// on `,;=`), and its second dispatch route ran an operator group after a
+    /// scan-ending token (review A1/A2). Mutations each case catches: adding
+    /// any flag or subcommand match back unpins the `--version` / `fix,-h` /
+    /// `mcp list` rows; going back to `set "TOK=%~1"` runs the text after the
+    /// `&` of `C:\"a&echo INJECTED"\x` (prints `INJECTED"\x"`) and of
+    /// `C:\"a&type nul>INJECTED&rem "\x` (creates the file), both measured.
+    ///
+    /// The dispatch is main's (83475abb6): delayed expansion on, so a `!`
+    /// eats text from what the real tool receives. In this rig, which sets
+    /// no hook settings, `"fix it!"` reaches it as `fix it`; measured with
+    /// hook settings set, everything from the `!` to the `C:` of the
+    /// appended `--settings` path is lost, so the prompt gets the rest of the
+    /// hook path glued on and `--settings` is lost (unquoted, `--mcp-config`
+    /// and `--session-id` too), the same on main. And `%*` sits inside
+    /// parenthesised blocks, so an unquoted `)`
+    /// aborts the batch (exit 255, nothing run) unless an operator group
+    /// follows it (see the caret test's known-residual row). Review round 12
+    /// measured the release that kept `!` and dispatched past a `)`: it
+    /// handed the tool arguments the scan never read and ran operators after a
+    /// scan-ending `!`, so both are KNOWN LIMITATIONS again, as on main.
+    #[test]
+    fn identity_cmd_pins_non_session_invocations_and_never_runs_prompt_text() {
+        use Expect::*;
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let cases: &[(&str, Expect)] = &[
+            // No non-session classifier here: the info flags are pinned, as
+            // on main (the exe and bash shims pass them through).
+            ("--version", Pinned),
+            ("-v", Pinned),
+            ("-V", Pinned),
+            ("--help", Pinned),
+            ("-h", Pinned),
+            ("\"\" --version", Pinned),
+            ("--model opus -v", Pinned),
+            ("--name -- -v", Pinned),
+            ("--add-dir a -v", Pinned),
+            // A session choice wins, as on main: the :passthrough dispatch.
+            ("--resume abc --help", UserChose),
+            ("-- --help", Pinned),
+            ("-p hi", Pinned),
+            // A management subcommand is pinned too, as on main.
+            ("mcp list", Pinned),
+            ("project purge", Pinned),
+            ("agents", Pinned),
+            // cmd splits on `,;=`, so a cmd classifier read these prompts as
+            // `install` / `stop` / `-h` / `--version` and unpinned them.
+            ("install, then run the tests", Pinned),
+            ("stop; summarize the logs", Pinned),
+            ("fix,-h", Pinned),
+            ("x=--version", Pinned),
+            ("--name a=-h", Pinned),
+            ("-p;-h", Pinned),
+            // A required-value option's value (review A4).
+            ("--prefill -h", Pinned),
+            ("--prefill -c", Pinned),
+            ("--prefill-b64 -h", Pinned),
+            ("--deep-link-cwd-b64 -c", Pinned),
+            // Quotes (review r14 A2): one leading and one trailing quote are
+            // stripped, as main's `%~1` did; a token still holding a quote is
+            // a plain word. CRT reads `"""--continue"` as the prompt
+            // `"--continue`, and `"""--model" -c` as a prompt then -c.
+            ("\"\"\"--continue\"", Pinned),
+            ("resume\"\"\"\"", Pinned),
+            ("hi \"\"\"-c\"", Pinned),
+            ("\"\"\"--model\" -c", UserChose),
+            ("--model \"\"\"-c\"", Pinned),
+            ("\"--resume\" abc", UserChose),
+            ("\"--continue\"", UserChose),
+            ("\"\" -c", UserChose),
+            // A bare `resume` is a prompt (review r14 A3): Claude Code 2.1.334
+            // has no `resume` command, so every spelling of it is pinned.
+            ("resume", Pinned),
+            ("\"\"resume", Pinned),
+            ("r\"\"esume", Pinned),
+            ("resume\"\"", Pinned),
+            // Pinned here as everywhere: `import` becomes an `/import`
+            // conversation, `plugin eval` runs conversation children.
+            ("import codex", Pinned),
+            ("plugin eval init", Pinned),
+            ("fix the mcp server", Pinned),
+            ("-p mcp", Pinned),
+            ("--model mcp", Pinned),
+            // Exact case, as Claude Code's own lookup.
+            ("MCP list", Pinned),
+            ("Update the README", Pinned),
+            ("--VERSION", Pinned),
+            // An option's VALUE is never the flag.
+            ("--model -v", Pinned),
+            ("--model -V", Pinned),
+            ("--name -h hi", Pinned),
+            ("\"fix the -h flag\"", Pinned),
+            ("\"write a > out.txt\"", Pinned),
+            ("\"fix a&echo INJECTED\" more", Pinned),
+            ("\"fix a&type nul>INJECTED\" more", Pinned),
+            ("\"mcp & echo INJECTED\"", Pinned),
+            ("C:\\\"Program Files\"\\x", Swallowed),
+            ("C:\\\"a&echo INJECTED\"\\x", Swallowed),
+            ("C:\\\"a&type nul>INJECTED&rem \"\\x", Swallowed),
+            ("\"a<b\"", Pinned),
+            // Known limitation, as on main: delayed expansion strips the `!`.
+            ("\"fix it!\"", Pinned),
+            ("\"fix it!\" --help", Pinned),
+            // A quoted `)` is text.
+            ("\"fix the bug (see issue 12)\"", Pinned),
+            ("\"--version a)\"", Pinned),
+        ];
+        for &(argline, expect) in cases {
+            let out = run_line(&rig, &format!("call claude {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real claude never ran: {out}"));
+            assert_nothing_ran(&rig, argline, &out);
+            assert_eq!(run_count(&rig), 1, "{argline}: ran more than once: {out}");
+            assert!(out.contains("RC=7"), "{argline}: exit code lost: {out}");
+            let ran = &rec.text;
+            match expect {
+                Pinned => assert!(has_pin(&rec.argv), "{argline}: not pinned: {:?}", rec.argv),
+                UserChose => {
+                    assert!(!rec.raw.contains("--session-id"), "{argline}: {ran}");
+                }
+                Swallowed => {
+                    assert!(
+                        rec.raw.contains(&format!("--session-id {PIN}")),
+                        "{argline}: the shim did not append the pin: {ran}"
+                    );
+                    assert!(
+                        !rec.argv.iter().any(|a| a == "--session-id"),
+                        "{argline}: now pinned as its own argv entry; update the row: {:?}",
+                        rec.argv
+                    );
+                }
+            }
+            if argline.contains('!') {
+                assert!(
+                    rec.argv.iter().any(|a| a == "fix it"),
+                    "{argline}: `!` no longer stripped (a dispatch with delayed \
+                     expansion off hands the tool text the scan never read): {:?}",
+                    rec.argv
+                );
+            }
+        }
+        // The exact argv of the quoted parenthesis row and the split prompts.
+        for (argline, want) in [
+            (
+                "\"fix the bug (see issue 12)\"",
+                &["fix the bug (see issue 12)", "--session-id", PIN][..],
+            ),
+            (
+                "install, then run the tests",
+                &[
+                    "install,",
+                    "then",
+                    "run",
+                    "the",
+                    "tests",
+                    "--session-id",
+                    PIN,
+                ],
+            ),
+        ] {
+            let out = run_line(&rig, &format!("call claude {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real claude never ran: {out}"));
+            assert_eq!(rec.argv, want, "{argline}: {out}");
+        }
+        // Known limitation, as on main: an unquoted `)` closes the dispatch's
+        // block early. The pinned block then meets the `--session-id` written
+        // after it and aborts: exit 255, nothing run (no operator group
+        // follows the `)` in these rows; see the caret test for one that does).
+        for argline in [
+            "fix the bug (see issue 12)",
+            "\"fix it!\" (see 12)",
+            "--version a)",
+            "-h fix the bug (see issue 12)",
+            "mcp add srv -- python -c print(1)",
+        ] {
+            let (out, code) = run_line_full(&rig, &format!("call claude {argline}"), &path, &[]);
+            assert_eq!(code, Some(255), "{argline}: {out}");
+            assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // Known limitation, as on main: the :passthrough block (a session the
+        // user chose) has nothing after `%*`, so the early `)` closes it
+        // cleanly, the real tool runs with the text before it, and the `else`
+        // arm's `call %TOOL% %*` then runs as a line of its own, re-entering
+        // the shim by name until cmd's nesting limit (main: ~333 runs, exit
+        // 255). Measured, not desired; the row shows a fix.
+        let (out, code) = run_line_full(&rig, "call claude --resume abc x)", &path, &[]);
+        assert_eq!(code, Some(255), "--resume abc x): {out}");
+        assert!(run_count(&rig) > 1, "--resume abc x): now runs once: {out}");
+        assert_nothing_ran(&rig, "--resume abc x)", &out);
+        // Caret-escaped and unquoted: the driver's own parse consumes the
+        // caret (no CALL to double it), so %* carries a bare operator, the
+        // shape a CreateProcess of the .cmd gives. The batch aborts at the
+        // scan's `[%1]` test, as on main; it must never run or redirect.
+        for argline in [
+            "hi a^&echo INJECTED",
+            "a^&echo INJECTED",
+            "a^&type nul^>INJECTED",
+            "a^>out.txt",
+            "a^|echo INJECTED",
+            "\"a\"^&echo INJECTED",
+            "--version a^&echo INJECTED",
+        ] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // An ODD number of quotes: the batch aborts at the scan's `[%1]` test
+        // (`The syntax of the command is incorrect.`, exit 255, measured on
+        // main and here). If it ever runs the tool instead, it must not skip
+        // the scan and pin beside a session the user chose.
+        for (argline, chose) in [
+            ("--resume abc \"x", true),
+            ("-c \"x", true),
+            ("--version \"x", false),
+        ] {
+            let (out, code) = run_line_full(&rig, &format!("call claude {argline}"), &path, &[]);
+            match recorded(&rig) {
+                Some(rec) => {
+                    if chose {
+                        assert!(
+                            !rec.raw.contains("--session-id"),
+                            "{argline}: pinned past an odd quote: {} {out}",
+                            rec.text
+                        );
+                    }
+                }
+                None => {
+                    assert_eq!(code, Some(255), "{argline}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+                    assert_nothing_ran(&rig, argline, &out);
+                }
+            }
+        }
+    }
+
+    /// Carets, `!` and `/?` typed at a prompt: the driver names the shim
+    /// without `call`, so %* carries what a CreateProcess of the .cmd gives.
+    /// - `-c^^`, `--resume^^ abc`: the read ends in ` %ARGS_END%`, so the
+    ///   trailing caret escapes that blank and `-c` is read; a plain `set
+    ///   TOK=%1` joined the next line onto TOK and pinned beside the user's
+    ///   choice (main pins them too, through `set "TOK=%~1"`);
+    /// - the injection inputs of review rounds 10 and 11 (a caret-ended quote
+    ///   pair, `/? ^& ...`, the `"%~1"==""` look-ahead's `-c !"=="" ...!`, a
+    ///   partly-quoted `C:\"a&...`) create nothing and print nothing;
+    /// - review round 12: the inputs a dispatch with delayed expansion off or
+    ///   with goto-chosen bare lines handled differently from main. Each now
+    ///   has main's measured outcome: `!` pairs are stripped from what is
+    ///   dispatched exactly as the scan read them (`! --resume abc !` reaches
+    ///   the tool as nothing but the pin, the choice swallowed with the
+    ///   pair), and an unescaped `)` after a scan-ending `!` aborts the batch with
+    ///   nothing run, info flags included (they take the pinned dispatch);
+    /// - review A1: an operator GROUP after a scan-ending `!` / `^^` / `!x!`
+    ///   behind an info flag aborts too (a second, non-session dispatch route
+    ///   ran it); with an escaped `)` before the group, the pinned block
+    ///   runs it, on main and here (a known residual row below);
+    /// - KNOWN LIMITATION, as on main (83475abb6): the `[%1]` end test reads
+    ///   `[]` for a lone caret and for a token of `!` only, so the scan stops
+    ///   there and the run is pinned beside a later choice. Each such row is
+    ///   pinned on main too; it asserts the pin so a fix shows up here;
+    /// - KNOWN RESIDUAL, as on main: an unquoted caret-escaped quote puts
+    ///   cmd's parse out of step with how it split the arguments, so the end
+    ///   test and the read (main's `set "TOK=%~1"` alike) run the text after
+    ///   it (`hi ^^"=="" type nul>X&rem "` creates X on main and here). The
+    ///   row asserts the measured outcome so a fix shows up here.
+    #[test]
+    fn identity_cmd_reads_caret_and_bang_arguments_without_running_them() {
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        // (argline, pinned): the real tool runs once and nothing else runs.
+        for (argline, pinned) in [
+            ("-c^^", false),
+            ("--resume^^ abc", false),
+            ("^^ hi", true),
+            // Known limitation, as on main: the scan stops at the lone caret
+            // or the `!`-only token.
+            ("^^ --resume abc", true),
+            ("^^ ^^ -c", true),
+            ("^^ mcp list", true),
+            ("^^^^ mcp list", true),
+            ("! --resume abc", true),
+            // Round 11 A1: the quoted `%~1` look-ahead ran this text.
+            (r#"-c !"=="" type nul>INJECTED&rem "!"#, false),
+            (r#"-c !"=="" echo INJECTED&rem "!"#, false),
+            (r#"!"=="" type nul>INJECTED&rem "! hi"#, true),
+            // Round 10: the caret-ended quote pair (main created the file).
+            (r#"x"=="x" echo y&type nul>INJECTED&rem "^^"#, true),
+            // `set "TOK=%~1"` ran the text after the `&` (main created it).
+            (r#"C:\"a&type nul>INJECTED&rem "\x"#, false),
+            // Round 12 A2: as on main, the `!` pairs take the choice with them.
+            ("! --resume abc !", true),
+            ("fix it !! --continue !!", true),
+            ("--name=! --resume --name=! abc", true),
+            // A caret-ended argument after a scan-ending `!`: an info flag is
+            // pinned, as on main.
+            ("--version ! a^^", true),
+        ] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real claude never ran: {out}"));
+            assert_nothing_ran(&rig, argline, &out);
+            assert_eq!(run_count(&rig), 1, "{argline}: ran more than once: {out}");
+            assert_eq!(
+                has_pin(&rec.argv),
+                pinned,
+                "{argline}: pin changed; update the row: {}",
+                rec.text
+            );
+        }
+        // Round 12 A2, the exact argv main gives: the text between two `!`
+        // is gone, the user's choice with it, in the scan and the dispatch.
+        for (argline, want) in [
+            ("! --resume abc !", &["--session-id", PIN][..]),
+            (
+                "fix it !! --continue !!",
+                &["fix", "it", "--session-id", PIN],
+            ),
+            (
+                "--name=! --resume --name=! abc",
+                &["--name=", "abc", "--session-id", PIN],
+            ),
+            (r#"-c !"=="" echo INJECTED&rem "!"#, &["-c"]),
+            ("--version ! a^^", &["--version", "a", "--session-id", PIN]),
+        ] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{argline}: never ran: {out}"));
+            assert_eq!(rec.argv, want, "{argline}: {}", rec.text);
+        }
+        // Round 12 A3: an operator after a scan-ending `!` and a later
+        // unquoted `)`. Main aborts each (exit 255, nothing run), behind an
+        // info flag (`--version`, `--help`) as well, and with no real tool on
+        // PATH (the by-name arm) as well.
+        // Review A1: an operator GROUP after a scan-ending `!`, `^^` or `!x!`
+        // behind an info flag. The removed non-session dispatch RAN the first
+        // one (`claude --version ! a^&(echo PWNED` echoed PWNED); main's
+        // pinned block aborts every one, measured against main's template
+        // and this one with and without a real tool on PATH.
+        let bare = [s(&a)];
+        for argline in [
+            "fix it !! ^& echo INJECTED (twice)",
+            "! a^|ver^>INJECTED )",
+            "--version ! a^|ver^>INJECTED )",
+            "! a^|ver^>INJECTED ) -c",
+            "--help ! a^&ver^>INJECTED )",
+            "--version ! a) else (echo INJECTED",
+            "--version ! a^&(echo INJECTED",
+            "-h ^^ a^&(type nul^>INJECTED",
+            "--help !x! a^&(echo INJECTED)",
+            "--version ! a ^&^& (type nul^>INJECTED)",
+        ] {
+            for p in [&path[..], &bare[..]] {
+                let (out, code) = run_line_full(&rig, &format!("claude {argline}"), p, &[]);
+                assert_eq!(code, Some(255), "{argline}: {out}");
+                assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+        }
+        // Known residual, as on main (measured on both templates): an
+        // ESCAPED `)` before the group closes the pinned block's `if` arm
+        // early, so the group parses as a command of its own and runs, with
+        // the written `--session-id` as its text. Measured, not desired; the
+        // row shows a fix.
+        let argline = "fix ! a^) ^& (echo INJECTED";
+        let out = run_line(&rig, &format!("claude {argline}"), &path);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+            "{argline}: no longer runs the group; move the row to the aborting rows: {out}"
+        );
+        assert_eq!(run_count(&rig), 1, "{argline}: {out}");
+        // `/? ^& ...` aborts before anything runs; `/?` reaches CALL, which
+        // prints its own help and exits 0, as on main.
+        let out = run_line(&rig, "claude /? ^& type nul^>INJECTED ^& rem", &path);
+        assert_nothing_ran(&rig, "/? ^& ...", &out);
+        assert_eq!(run_count(&rig), 0, "/? ^& ...: {out}");
+        let (out, code) = run_line_full(&rig, "claude /?", &path, &[]);
+        assert_eq!(code, Some(0), "claude /?: {out}");
+        assert_nothing_ran(&rig, "/?", &out);
+        // Known residual, as on main (round 11 A2): measured, not desired.
+        for argline in [
+            r#"hi ^^"=="" type nul>INJECTED&rem ""#,
+            r#"^^"=="" type nul>INJECTED&rem " hi"#,
+        ] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            let created: Vec<_> = std::fs::read_dir(&rig.cwd).unwrap().collect();
+            assert_eq!(
+                created.len(),
+                1,
+                "{argline}: no longer runs the text after a caret-escaped quote; \
+                 move the row to the rows above: {out}"
+            );
+            assert_eq!(run_count(&rig), 1, "{argline}: {out}");
+        }
+    }
+
+    fn npm_shim(rig: &Rig, body: impl FnOnce(String) -> String) -> [String; 2] {
+        let dir = rig.root.join("qontinui-shim-a");
+        let a = shim_dir(
+            rig,
+            "qontinui-shim-a",
+            &body(render(SHIM_CMD, ShimTool::Npm, &dir)),
+            "npm",
+        );
+        [s(&a), s(&rig.real)]
+    }
+
+    /// The install shim runs the real tool exactly once with its exit code,
+    /// through main's (83475abb6) dispatch: delayed expansion on, so `!` is
+    /// stripped from what npm receives exactly as the classify walk read it
+    /// (KNOWN LIMITATION, as on main: `"x!y!z"` reaches npm as `xz`). Review
+    /// round 12 measured a dispatch with delayed expansion off: the walk read
+    /// `npm --message=! install --message=! left-pad` as the verb `left-pad`
+    /// and npm then received the install ungated (mutation caught there, in
+    /// the gate test). Main's classify walk stays: `%*` inside its `for`
+    /// set's parentheses aborts the batch on an unquoted `)` before anything
+    /// runs (`run build)` exits 255 with 0 runs, as on main), and on a bare
+    /// operator that reached %*.
+    #[test]
+    fn install_cmd_runs_once_with_the_exit_code() {
+        let rig = rig("npm");
+        let path = npm_shim(&rig, |b| b);
+        for (argline, want) in [
+            ("run \"x!y!z\"", &["run", "xz"][..]),
+            ("install \"left-pad!\"", &["install", "left-pad"]),
+            ("run *.js", &["run", "*.js"]),
+        ] {
+            let out = run_line(&rig, &format!("call npm {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real npm never ran: {out}"));
+            assert_eq!(rec.argv, want, "{argline}: {}", rec.text);
+            assert_eq!(run_count(&rig), 1, "{argline}: ran more than once: {out}");
+            assert!(out.contains("RC=7"), "{argline}: exit code lost: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // Known limitation, as on main: these abort the batch (exit 255) at
+        // the classify `for` set; nothing runs, not even the real tool.
+        for argline in [
+            "run build)",
+            "install a)",
+            "run \"x!\" y)",
+            "run a^^",
+            "install a^^",
+        ] {
+            let (out, code) = run_line_full(&rig, &format!("npm {argline}"), &path, &[]);
+            assert_eq!(code, Some(255), "{argline}: {out}");
+            assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        for argline in ["install a^&type nul^>INJECTED", "run x a^&echo INJECTED"] {
+            let out = run_line(&rig, &format!("npm {argline}"), &path);
+            assert_nothing_ran(&rig, argline, &out);
+            assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+        }
+    }
+
+    /// Injection inputs of review rounds 10 and 11, typed at a prompt (no
+    /// `call`). Main (83475abb6) created the file of the caret-ended quote
+    /// rows: `if /I "%VERB%"=="%%V"` parsed the verb's quoted text as
+    /// commands. The verb is compared as `!VERB!` now (mutation: back to
+    /// `%VERB%`, and `--save x"=="x" ...^^ left-pad` creates its file).
+    #[test]
+    fn install_cmd_never_runs_argument_text() {
+        let rig = rig("npm");
+        let path = npm_shim(&rig, |b| b);
+        for argline in [
+            r#"x"=="x" echo y&type nul>INJECTED&rem "^^"#,
+            r#"x"=="x" echo y&type nul>INJECTED&rem "^^^^"#,
+            r#""-&type nul>INJECTED&rem " x"=="x" echo "^^"#,
+            r#"--save x"=="x" echo y&type nul>INJECTED&rem "^^ left-pad"#,
+            r#"C:\"a&type nul>INJECTED"\x install"#,
+            r#"!"=="" type nul>INJECTED&rem "! install left-pad"#,
+            r#"install x ^^"=="" type nul>INJECTED&rem ""#,
+            "/? ^& type nul^>INJECTED ^& rem",
+        ] {
+            let out = run_line(&rig, &format!("npm {argline}"), &path);
+            assert_nothing_ran(&rig, argline, &out);
+            assert!(run_count(&rig) <= 1, "{argline}: {out}");
+        }
+        // As on main: a caret-ended verb runs npm once with its exit code,
+        // and `/?` reaches CALL, which prints its own help and exits 0.
+        let (out, code) = run_line_full(&rig, "npm install^^ left-pad", &path, &[]);
+        let rec = recorded(&rig)
+            .unwrap_or_else(|| panic!("install^^ left-pad: the real npm never ran: {out}"));
+        assert_eq!(rec.argv, ["install", "left-pad"], "{}", rec.text);
+        assert_eq!(run_count(&rig), 1, "install^^ left-pad: {out}");
+        assert_eq!(code, Some(7), "install^^ left-pad: exit code lost: {out}");
+        let (out, code) = run_line_full(&rig, "npm /?", &path, &[]);
+        assert_eq!(code, Some(0), "npm /?: {out}");
+        assert_nothing_ran(&rig, "/?", &out);
+    }
+
+    /// A gated install is REFUSED: exit 1 and the real tool never runs, even
+    /// with `TOOL=npm` in the caller's environment. The block line used to be
+    /// `endlocal ^& exit /b 1`; the caret made `& exit /b 1` arguments to
+    /// endlocal, so the shim fell through to the dispatch with REAL and TOOL
+    /// dropped by that endlocal, and `call %TOOL% %*` ran the blocked install
+    /// through the caller's own TOOL (measured on main: 1 run, exit 7). The
+    /// verdict is forced by setting MODE/GATE in the rendered copy right
+    /// before the decision, so no runner and no QONTINUI_INSTALL_INTERCEPT_PORT
+    /// is involved; the override row is the control that the harness sees a
+    /// run. Mutation caught: restoring the caret (exit code 0, or a run).
+    #[test]
+    fn install_cmd_gate_block_never_runs_the_install() {
+        const ANCHOR: &str = "rem ---- GATE DECISION (Phase 3)";
+        let code_lines = |t: &'static str| {
+            t.lines()
+                .map(str::trim)
+                .filter(|l| !l.starts_with("rem "))
+                .collect::<Vec<_>>()
+        };
+        for t in [SHIM_CMD, IDENTITY_SHIM_CMD] {
+            assert!(
+                !code_lines(t).iter().any(|l| l.contains("endlocal ^&")),
+                "a caret makes `& exit` an argument of endlocal"
+            );
+        }
+        let lines = code_lines(SHIM_CMD);
+        let decision = lines
+            .iter()
+            .position(|l| l.starts_with("if /I \"%MODE%\"==\"gate\""))
+            .expect("shim.cmd gate decision");
+        assert_eq!(
+            lines[decision..].iter().find(|l| l.starts_with("endlocal")),
+            Some(&"endlocal & exit /b 1"),
+            "the block exits 1 with a bare `&`"
+        );
+
+        let rig = rig("npm");
+        let path = npm_shim(&rig, |body| {
+            assert_eq!(body.matches(ANCHOR).count(), 1, "gate anchor moved");
+            body.replace(
+                ANCHOR,
+                &format!("set \"MODE=gate\"\r\nset \"GATE=escalate\"\r\n{ANCHOR}"),
+            )
+        });
+        let envs: [&[(&str, &str)]; 2] = [&[], &[("TOOL", "npm")]];
+        for tool_env in envs {
+            let argline = "install left-pad";
+            let out = run_line_env(&rig, &format!("call npm {argline}"), &path, tool_env);
+            assert!(
+                out.contains("predicted RISKY and was blocked"),
+                "{argline} {tool_env:?}: the block path was not reached: {out}"
+            );
+            assert_eq!(
+                run_count(&rig),
+                0,
+                "{argline} {tool_env:?}: the blocked install ran: {out}"
+            );
+            assert!(out.contains("RC=1"), "{argline} {tool_env:?}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+            // As on main: an unquoted `)` aborts the batch at the classify
+            // `for` set, before the gate; nothing runs.
+            for argline in ["install left-pad)", "i \"a!b\" x)"] {
+                let out = run_line_env(&rig, &format!("call npm {argline}"), &path, tool_env);
+                assert_eq!(run_count(&rig), 0, "{argline} {tool_env:?}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+        }
+        // Typed at a prompt (no `call`), so the exit code is the shim's own.
+        // Review round 11 A3: a `!`-only token before the verb ended the
+        // previous SHIFT walk and ran the install ungated; main's `for` walk
+        // reads past it. Round 10: carets around the verb. The quoted verbs
+        // reach npm as `install`: main aborted on the first two (its
+        // `%VERB%` compare) and ran `i"nstall"` ungated.
+        for argline in [
+            "install left-pad",
+            "install^^ left-pad",
+            "i^^ left-pad",
+            "^^ install left-pad",
+            "^^ ^^ install left-pad",
+            "--x=! install left-pad",
+            "! install left-pad",
+            "!! install left-pad",
+            "!x! install left-pad",
+            "\"in\"stall left-pad",
+            "\"\"install left-pad",
+            "i\"nstall\" left-pad",
+            "\"install\" left-pad",
+        ] {
+            let (out, code) = run_line_full(&rig, &format!("npm {argline}"), &path, &[]);
+            assert!(
+                out.contains("predicted RISKY and was blocked"),
+                "{argline}: the block path was not reached: {out}"
+            );
+            assert_eq!(
+                run_count(&rig),
+                0,
+                "{argline}: the blocked install ran: {out}"
+            );
+            assert_eq!(code, Some(1), "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // Known limitation, as on main: a token of carets only is read as
+        // the verb, and npm, which never receives it, installs ungated.
+        let (out, _) = run_line_full(&rig, "npm ^^^^ install left-pad", &path, &[]);
+        assert_eq!(
+            run_count(&rig),
+            1,
+            "^^^^ install: now gated; move the row above: {out}"
+        );
+        // Review round 12 A1: `!` pairs around the verb. The walk reads them
+        // with delayed expansion, so the text between two `!` (the verb
+        // itself) is gone and `left-pad` is the verb: not an install. The
+        // dispatch MUST read them the same way, so npm receives no install
+        // either, as on main (a dispatch with delayed expansion off handed npm
+        // the whole `--message=! install --message=! left-pad` ungated).
+        for (argline, want) in [
+            (
+                "--message=! install --message=! left-pad",
+                &["--message=", "left-pad"][..],
+            ),
+            ("-! install --save! left-pad", &["-", "left-pad"]),
+            ("--foo! i --bar! left-pad", &["--foo", "left-pad"]),
+        ] {
+            for line in [format!("npm {argline}"), format!("call npm {argline}")] {
+                let out = run_line(&rig, &line, &path);
+                let rec = recorded(&rig)
+                    .unwrap_or_else(|| panic!("{line}: the real npm never ran: {out}"));
+                assert_eq!(
+                    rec.argv, want,
+                    "{line}: npm received an install: {}",
+                    rec.text
+                );
+                assert_eq!(run_count(&rig), 1, "{line}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+        }
+        // Control: the override runs the real tool once, through the same
+        // forced verdict.
+        let out = run_line_env(
+            &rig,
+            "call npm install left-pad",
+            &path,
+            &[("TOOL", "npm"), ("QONTINUI_INSTALL_OVERRIDE", "1")],
+        );
+        assert_eq!(run_count(&rig), 1, "override: {out}");
+        assert!(out.contains("RC=7"), "override: {out}");
     }
 }
 

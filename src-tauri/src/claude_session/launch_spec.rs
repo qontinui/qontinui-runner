@@ -591,9 +591,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                     }
                 }
                 // Every other session choice — `--continue` / `-c` ("the most
-                // recent conversation in this cwd") and a bare `resume`
-                // token, i.e. the rest of the one token set
-                // `claude_env::claude_argv_chooses_session` — cannot stand
+                // recent conversation in this cwd"), i.e. the rest of the one
+                // token set `claude_env::claude_argv_chooses_session` (a bare
+                // `resume` is not in it: Claude Code 2.1.334 has no such
+                // command, so it is a prompt) — cannot stand
                 // beside the spec's `--session-id` / `--resume`: Claude Code
                 // refuses the pair ("--session-id with --continue or --resume
                 // also needs --fork-session", measured on 2.1.330), and were it
@@ -602,7 +603,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                 // `2026-11-21-a-live-claude-session-loses-its-sessions-pid-json-record`,
                 // Phase 2). So whenever the spec names a session it is dropped,
                 // including when the template positions that id itself through
-                // `{sessionId}`.
+                // `{sessionId}`. A short-option cluster carrying `-c` / `-r`
+                // (`-pc`, `-rabc`) chooses one too, and is dropped WHOLE: its
+                // other letters (`-p`) go with it. A template's bare `resume`
+                // is kept and becomes the pinned session's opening prompt.
                 n if pin.is_some()
                     && qontinui_runner_lib::claude_env::claude_argv_chooses_session(&[n]) =>
                 {
@@ -1453,12 +1457,54 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--continue"), "{argv:?}");
     }
 
-    /// The drop covers every spelling of a session choice in flag (or leading
-    /// subcommand) position, not only exact names: `-r <id>`, `--resume=<id>`,
-    /// `--session-id=<id>` and a leading `resume` subcommand in a template never
-    /// ride beside the spec's own id. (A bare `resume` that `parse_units` folds
-    /// in as the VALUE of a preceding flag is judged as that flag's value, not
-    /// as a session choice; that shape is not covered here.)
+    /// A template's bare `resume` is no session choice (Claude Code 2.1.334
+    /// has no `resume` command), so beside a spec-owned session id it is
+    /// kept, and Claude Code reads it as the OPENING PROMPT of the pinned
+    /// session: it rides after the spec's `--session-id`, is the value of no
+    /// option, and the argv chooses no session but the spec's.
+    #[test]
+    fn spec_owned_session_keeps_a_template_bare_resume_as_the_prompt() {
+        const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
+        let mut new_session = spec();
+        new_session.session_id = Some(ID.to_string());
+        let argv = render_argv(&new_session, &tmpl("claude resume --verbose"), "claude");
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "resume").count(),
+            1,
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "--session-id").count(),
+            1,
+            "{argv:?}"
+        );
+        assert_eq!(value_after(&argv, "--session-id"), Some(ID));
+        let sid = argv.iter().position(|a| a == "--session-id").unwrap();
+        let resume = argv.iter().position(|a| a == "resume").unwrap();
+        assert!(sid + 1 < resume, "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--verbose"), "{argv:?}");
+        // Claude Code reads it as a positional (the prompt), not as an
+        // option's value and not as a session choice.
+        let body = argv.get(1..).unwrap_or(&[]);
+        assert!(
+            qontinui_runner_lib::claude_env::claude_argv_scanned_tokens(body)
+                .iter()
+                .any(|t| t == "resume"),
+            "{argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "--continue" || a == "-c" || a == "-r" || a == "--resume"),
+            "{argv:?}"
+        );
+    }
+
+    /// The drop covers every spelling of a session choice in flag position,
+    /// not only exact names: `-r <id>`, `--resume=<id>` and `--session-id=<id>`
+    /// in a template never ride beside the spec's own id. (A bare `resume` is
+    /// no session choice at all: Claude Code 2.1.334 has no `resume` command,
+    /// so it is a prompt and is not dropped.)
     #[test]
     fn spec_owned_session_drops_every_spelling_of_a_template_session_choice() {
         const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
@@ -1468,7 +1514,6 @@ mod tests {
             "claude --resume=52e88829-c137-421d-893a-b45feac50a00 --verbose",
             "claude --session-id=52e88829-c137-421d-893a-b45feac50a00 --verbose",
             "claude --SESSION-ID=52e88829-c137-421d-893a-b45feac50a00 --verbose",
-            "claude resume --verbose",
         ] {
             let mut new_session = spec();
             new_session.session_id = Some(ID.to_string());
@@ -1486,7 +1531,6 @@ mod tests {
             assert!(
                 !argv.iter().any(|a| a.contains(OTHER)
                     || a == "-r"
-                    || a == "resume"
                     || a.to_ascii_lowercase().starts_with("--session-id=")
                     || a.starts_with("--resume")),
                 "{template}: {argv:?}"

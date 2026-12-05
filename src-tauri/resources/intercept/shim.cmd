@@ -96,6 +96,36 @@ rem ---- recursion guard -----------------------------------------------------
 if "%QONTINUI_INSTALL_INTERCEPT_GUARD%"=="1" goto :passthrough
 
 rem ---- classify: first non-flag token is the verb --------------------------
+rem KNOWN LIMITATIONS of this walk and of the dispatch below (kept as in the
+rem previous release on purpose; each one fails closed or matches it):
+rem   * %%* sits inside the for set's parentheses, so an unquoted `)` in an
+rem     argument (`npm run build)`) closes the set early and cmd aborts the
+rem     whole batch with `) was unexpected`: nothing runs, the exit code is 255.
+rem     A caret-escaped command separator that reached %%* bare aborts it
+rem     the same way.
+rem   * a for set treats a token holding * or ? as a file pattern and drops it
+rem     when no file matches; that changes only which token is read as the
+rem     verb, never what is dispatched.
+rem   * delayed expansion strips `!` from TOK and, because the dispatch below
+rem     runs under the same delayed expansion, from the dispatched arguments
+rem     too (`npm run "build!"` reaches npm as `"build"`). The walk and the
+rem     dispatch must read the same text: a dispatch with delayed expansion
+rem     OFF was measured (review round 12) to classify
+rem     `npm --message=! install --message=! left-pad` by the verb `left-pad`
+rem     and then hand npm an install the gate never saw.
+rem   * the recursion guard skips this walk, so on a nested call an unquoted
+rem     `)` reaches the :passthrough block, closes it early, and its `else`
+rem     arm's `call %%TOOL%% %%*` then runs as a line of its own: npm runs
+rem     with the arguments before the `)` and the shim re-enters itself by
+rem     name until cmd's nesting limit (about 333 runs, exit 255).
+rem Every rewrite of this walk tried so far failed a differential test
+rem against this one: a look-ahead on a quoted %%~1 ran argument text as
+rem commands, and a SHIFT walk over a bare %%1 let an install run UNGATED
+rem (measured: no argument text ran, but the gate never saw the install). So
+rem do not rewrite it without a differential test against this one. VERB is compared through delayed expansion only (!VERB!), which never
+rem parses a value as command text: a percent-expanded VERB inside the for
+rem body below ran the text of an argument such as x"=="x" echo y ... as
+rem commands.
 set "VERB="
 for %%A in (%*) do (
   if not defined VERB (
@@ -105,9 +135,14 @@ for %%A in (%*) do (
   )
 )
 
+rem The verb is compared without its quotes, as the real tool's argv reads it
+rem (`"in"stall` and `""install` reach npm as install). The percent-expanded
+rem compare this replaced aborted the batch on such a verb, so a delayed one
+rem that kept the quotes would have let those run ungated.
+if defined VERB set "VERB=!VERB:"=!"
 set "IS_INSTALL=0"
 for %%V in (%INSTALL_VERBS%) do (
-  if /I "%VERB%"=="%%V" set "IS_INSTALL=1"
+  if /I "!VERB!"=="%%V" set "IS_INSTALL=1"
 )
 
 if "%IS_INSTALL%"=="0" goto :passthrough
@@ -165,12 +200,17 @@ rem BLOCK iff MODE==gate AND GATE==escalate AND OVERRIDE!=1 AND NOT a never-gate
 rem tool. (The .cmd variant declares empty packages, so lockfile-only is implied
 rem for the coarse path; the bash shim owns the precise per-package gate.) A
 rem block prints a simplified blocked message to STDERR + exit 1, no real tool.
+rem The exit line is `endlocal & exit /b 1` with a BARE `&`: written
+rem `endlocal ^& exit /b 1`, the caret made `& exit /b 1` mere arguments to
+rem endlocal, which ignores them, so the shim fell through to the dispatch and
+rem ran the blocked install. The classification walk above has already
+rem aborted the batch on any argument list whose operators would act here.
 if /I "%MODE%"=="gate" if "%GATE%"=="escalate" if not "%OVERRIDE%"=="1" if not "%NEVER_GATE%"=="1" (
   >&2 echo Warning: qontinui: this install is predicted RISKY and was blocked.
   >&2 echo   risks: see runner log ^(predicted escalation^)
   >&2 echo   To override ^(record an audited +overridden install^), re-run with:
   >&2 echo       set QONTINUI_INSTALL_OVERRIDE=1 ^&^& %TOOL% %*
-  endlocal ^& exit /b 1
+  endlocal & exit /b 1
 )
 
 set "QONTINUI_INSTALL_INTERCEPT_GUARD=1"

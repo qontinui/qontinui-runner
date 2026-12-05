@@ -73,12 +73,13 @@ pub fn inherited_markers_detail(markers: &[&str]) -> String {
 
 /// Did a `claude` argv (everything after the program) already choose a
 /// session? Then nothing may add a second one. Exact token match,
-/// case-insensitive: `--session-id`, `--resume`, `-r`, a bare `resume` (kept
-/// though Claude Code 2.1.332 has no `resume` subcommand, so it is really a
-/// prompt; plan-library follow-up edge
-/// `23d2295f-98d4-4eaa-a999-ab2927ae0e4f`),
-/// `--continue`, `-c`, plus the `--session-id=…` / `--resume=…`
-/// inline forms. A merely-prefixed token (`--session-id-ish`) does NOT match,
+/// case-insensitive: `--session-id`, `--resume`, `-r`, `--continue`, `-c`,
+/// plus the `--session-id=…` / `--resume=…` inline forms, and a `-c` / `-r`
+/// read out of a short-option cluster (`-pc`, `-rabc`, `-pr x`; see
+/// [`claude_argv_scanned_tokens`]). A bare `resume` is
+/// NOT one: Claude Code 2.1.334 neither registers a `resume` command nor
+/// dispatches the word before parsing, so `claude resume` is a prompt and is
+/// pinned (plan-library edge `23d2295f-98d4-4eaa-a999-ab2927ae0e4f`). A merely-prefixed token (`--session-id-ish`) does NOT match,
 /// and neither does anything after a `--`, which is positional. Nor does the
 /// VALUE of a Claude Code option that takes one ([`CLAUDE_VALUE_FLAGS`],
 /// [`CLAUDE_VARIADIC_FLAGS`]): in `--name resume` or `--model -c` the token
@@ -97,44 +98,134 @@ pub fn inherited_markers_detail(markers: &[&str]) -> String {
 /// copies of the list — a recorded follow-up, plan-library edge
 /// `2ce2a5a6-da43-4585-a372-d533fb50b7e7`.
 pub fn claude_argv_chooses_session<S: AsRef<str>>(args: &[S]) -> bool {
-    let mut tokens = args.iter().map(AsRef::as_ref).peekable();
-    while let Some(a) = tokens.next() {
-        // `--` ends the options, so nothing after it is a session choice. A
-        // `--` that is an option's VALUE (`--name -- -c`) never reaches here:
-        // it is consumed below, as commander consumes it, and the scan goes on.
-        if a == "--" {
-            return false;
-        }
+    claude_argv_scanned_tokens(args).into_iter().any(|a| {
         let t = a.to_ascii_lowercase();
-        if matches!(
+        matches!(
             t.as_str(),
-            "--session-id" | "--resume" | "-r" | "resume" | "--continue" | "-c"
+            "--session-id" | "--resume" | "-r" | "--continue" | "-c"
         ) || t.starts_with("--session-id=")
             || t.starts_with("--resume=")
-        {
-            return true;
+    })
+}
+
+/// The tokens of a `claude` argv that Claude Code reads as options or
+/// commands, in order: every token before the first `--` that is not itself
+/// the VALUE of an option in [`CLAUDE_VALUE_FLAGS`] / [`CLAUDE_VARIADIC_FLAGS`]
+/// (commander's rules, below), with each short-option cluster expanded into
+/// the options commander reads from it (`-pc` is `-p`, `-c`). Tokens are
+/// returned as written (case kept). [`claude_argv_chooses_session`] reads a
+/// session choice from these, and the identity shim's `non_session_invocation`
+/// (`bin/qontinui_shim.rs`) reads `--version` / `--help` from them, so
+/// `--model -v` is a model named `-v`, not the version flag, on both.
+///
+/// The walk is the 2.1.334 bundle's own `parseOptions`:
+/// `if(b.required){if(h++===e.length)…}else if(b.optional&&_n(e,h))h++;
+/// while(b.variadic&&_n(e,h))h++`, where `_n` is "a next token exists and is
+/// not option-looking" and option-looking is `kn(v)`:
+/// `v.length>1&&v[0]==="-"`. So a REQUIRED option takes its FIRST value
+/// unconditionally, even `-h`, `--` or `-c`, and a variadic one then goes on
+/// taking tokens while they are not option-looking. A token commander does not
+/// find whole that starts with ONE dash is a short-option cluster
+/// (`k=this.#o.get(v.slice(0,2))`): a boolean letter is read as its option and
+/// commander re-reads `-<rest>` as the next token, while the first letter
+/// that takes a value (required or optional) takes the rest of the cluster as
+/// that value. A re-read `-<rest>` is a whole token again: `-pn` reads `-n`,
+/// which takes the next token; `-p-` re-reads `--`, the terminator. A cluster
+/// whose first letter is not a root short option stays one token (commander
+/// files it as unknown; Claude Code refuses it, or prints help for a re-read
+/// `-h`).
+pub fn claude_argv_scanned_tokens<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut scanned = Vec::new();
+    let mut tokens = args.iter().map(AsRef::as_ref).peekable();
+    // The rest of a short-option cluster, re-read as a token of its own.
+    let mut pending: Option<String> = None;
+    loop {
+        let a = match pending.take() {
+            Some(rest) => rest,
+            None => match tokens.next() {
+                Some(t) => t.to_string(),
+                None => break,
+            },
+        };
+        // `--` ends the options, so nothing after it is scanned. A `--` that
+        // is an option's VALUE (`--name -- -c`, `--add-dir -- -c`) never
+        // reaches here: it is consumed below, as commander consumes it, and
+        // the scan goes on.
+        if a == "--" {
+            break;
         }
-        // An option's value is never a session choice. Inline `--flag=value`
+        // An option's value is never itself an option. Inline `--flag=value`
         // carries its value in the same token, so only the bare spelling
         // consumes what follows.
-        if CLAUDE_VALUE_FLAGS.contains(&a) {
+        if CLAUDE_VALUE_FLAGS.contains(&a.as_str()) {
+            scanned.push(a);
             tokens.next();
-        } else if CLAUDE_VARIADIC_FLAGS.contains(&a) {
-            // Variadic options take every following token up to the next
-            // option, i.e. one longer than `-` that starts with it
-            // (commander's option test `arg.length > 1 && arg[0] === '-'`,
-            // which the Claude Code 2.1.332 binary carries), so a
-            // `resume` or a lone `-` in that run is a value. A `--` is an
-            // option by that test, so it ends the run and is then read as the
-            // terminator.
+        } else if CLAUDE_VARIADIC_FLAGS.contains(&a.as_str()) {
+            scanned.push(a);
+            // A variadic option is a required one first: its FIRST value is
+            // taken unconditionally (`--betas -h` is a beta named `-h`,
+            // `--add-dir -- -h` a directory named `--`). It then takes every
+            // following token that is not option-looking (longer than `-`
+            // and starting with it), so a `resume` or a lone `-` in that run
+            // is a value. A `--` is option-looking, so it ends the run and is
+            // then read as the terminator.
+            tokens.next();
             while tokens
                 .next_if(|v| !(v.len() > 1 && v.starts_with('-')))
                 .is_some()
             {}
+        } else if let Some((short, rest)) = short_option_cluster(&a) {
+            scanned.push(short.to_string());
+            if CLAUDE_SHORT_FLAGS.contains(&short) {
+                // A boolean letter: commander re-reads the rest as a token.
+                pending = Some(format!("-{rest}"));
+            }
+            // A value-taking letter: the rest of the cluster is its value.
+        } else {
+            scanned.push(a);
         }
     }
-    false
+    scanned
 }
+
+/// A short-option cluster (`-pc`, `-rabc`): one dash, at least two letters,
+/// and a first letter that is a root short option. Returns that option's
+/// spelling and the rest of the cluster after its letter. `-d2e` (the
+/// boolean `--debug-to-stderr`) is the one multi-letter short option, which
+/// commander finds whole; it reads here as `-d` with the value `2e`, which is
+/// neither a session choice nor an info flag, so no verdict changes.
+fn short_option_cluster(a: &str) -> Option<(&'static str, &str)> {
+    let letters = a.strip_prefix('-')?;
+    if letters.starts_with('-') || letters.len() < 2 {
+        return None;
+    }
+    let short = CLAUDE_SHORT_FLAGS
+        .iter()
+        .chain(CLAUDE_SHORT_VALUE_OPTIONS)
+        .copied()
+        .find(|s| letters.as_bytes().first() == s.as_bytes().get(1))?;
+    // The matched first byte is ASCII, so index 1 is a char boundary.
+    Some((short, letters.get(1..)?))
+}
+
+/// The root command's BOOLEAN short options, read from the 2.1.334 bundle's
+/// root option chain (2026-12-06): `-c, --continue`, `-p, --print` and
+/// `-v, --version` (registered through `.version(…, "-v, --version", …)`).
+/// In a cluster each is read as itself and the rest is re-read. `-h, --help`
+/// is NOT one: it is the command's `helpFlag`, kept outside the option map,
+/// so commander files a re-read `-h` (`-ph`) as unknown and Claude Code then
+/// prints help (`g.some((T)=>T===A.short||T===A.long)`); the walk keeps that
+/// `-h` as a token, which the identity shim reads as the help flag.
+/// `identity_shim.bash` carries the same letters (a test pins them).
+pub const CLAUDE_SHORT_FLAGS: &[&str] = &["-c", "-p", "-v"];
+
+/// The root command's short options that TAKE a value, from the same chain:
+/// `-n, --name <name>` (required), and `-d, --debug [filter]`,
+/// `-r, --resume [value]`, `-w, --worktree [name]` (optional). In a cluster
+/// the first of them takes the rest of the cluster as its value (`-rabc` is
+/// `--resume abc`); a re-read lone one is a whole token again (`-pn x` reads
+/// `-n x`).
+pub const CLAUDE_SHORT_VALUE_OPTIONS: &[&str] = &["-d", "-n", "-r", "-w"];
 
 /// Claude Code options that take exactly ONE value, which is consumed even
 /// when it starts with `-`, `--` included (commander's rule for a required
@@ -142,8 +233,13 @@ pub fn claude_argv_chooses_session<S: AsRef<str>>(args: &[S]) -> bool {
 /// identity_shim.bash` / `.cmd`) carry the same two lists; a test pins them.
 /// Case-sensitive, as the CLI is. A flag missing from this list only costs
 /// the old behaviour for its value (it is scanned as a token, so a value
-/// spelled like a session choice leaves the pane unpinned), so the list errs
-/// toward the options a runner or an operator template actually sends.
+/// spelled like a session choice leaves the pane unpinned, and one spelled
+/// `-h` / `-v` reads as an info call that the identity shim passes through
+/// unpinned), so the list carries every required-value (`<value>`) root
+/// option of the installed bundle (2.1.334, read from its root option chain
+/// 2026-12-06), hidden ones included, EXCEPT `--session-id <uuid>`: that
+/// option is the session choice itself, so the scan reads it as a choice
+/// instead of skipping it as a valued option.
 /// Options with an OPTIONAL value (`-d/--debug [filter]`, `-w/--worktree
 /// [name]`, …), which take the next token only when it is not an option, are
 /// not modelled yet and get that old behaviour (follow-up edge
@@ -177,10 +273,64 @@ pub const CLAUDE_VALUE_FLAGS: &[&str] = &[
     "--plugin-url",
     "--remote-control-session-name-prefix",
     "--system-prompt-snapshot",
+    // Every other REQUIRED single-value (`--flag <value>`) option of the
+    // root command, read from the 2.1.334 bundle's option chain (2026-12-06),
+    // hidden ones included. A missing one lets its value be read as a flag:
+    // `--prefill -h` would otherwise read as the help flag and unpin.
+    "--prefill",
+    "--prefill-b64",
+    "--deep-link-cwd-b64",
+    "--thinking",
+    "--thinking-display",
+    "--max-thinking-tokens",
+    "--task-budget",
+    "--advisor",
+    "--agent-name",
+    "--agent-id",
+    "--agent-color",
+    "--agent-type",
+    "--team-name",
+    "--teammate-mode",
+    "--parent-session-id",
+    "--lead-verify-key",
+    "--append-subagent-system-prompt",
+    "--append-subagent-system-prompt-file",
+    "--plan-mode-instructions",
+    "--inherit-permission-mode",
+    "--launch-model-request",
+    "--watch-artifact",
+    "--watch-artifact-no-autoreact",
+    "--deep-link-repo",
+    "--deep-link-last-fetch",
+    "--resume-session-at",
+    "--resume-drops-turn",
+    "--rewind-files",
+    "--fast-mode",
+    "--workload",
+    "--client-data-url",
+    "--managed-settings",
+    "--project-config-root",
+    "--plugin-dir-no-mcp",
+    "--proactivity",
+    "--messaging-socket-path",
+    "--sdk-url",
+    "--runner-declares",
+    "--session-began-as-copy",
+    "--initialize-fields",
+    "--instruction-dirs",
+    "--forward-home-settings",
+    "--attach-serve",
+    "--pool",
+    "--correlation-id",
+    "--metadata",
+    "--ref",
+    "--on-branch",
 ];
 
-/// Claude Code options that take one or more values: everything up to the
-/// next token longer than `-` that starts with `-` (a lone `-` is a value).
+/// Claude Code options that take one or more values: the FIRST token after
+/// the option unconditionally (whatever it looks like, `--` and `-h`
+/// included), then every following token up to the next one longer than `-`
+/// that starts with `-` (a lone `-` is a value).
 pub const CLAUDE_VARIADIC_FLAGS: &[&str] = &[
     "--add-dir",
     "--allowedTools",
@@ -191,6 +341,9 @@ pub const CLAUDE_VARIADIC_FLAGS: &[&str] = &[
     "--tools",
     "--betas",
     "--file",
+    // `<servers...>` in the 2.1.334 bundle: variadic, not single-value.
+    "--channels",
+    "--dangerously-load-development-channels",
 ];
 
 #[cfg(test)]
@@ -258,12 +411,11 @@ mod tests {
             &["--session-id", "x"][..],
             &["--resume"],
             &["-r", "x"],
-            &["resume"],
             &["--continue"],
             &["-c"],
             &["--Session-Id=x"],
             &["--resume=x"],
-            &["--verbose", "resume"],
+            &["--verbose", "-c"],
             &["--model", "opus", "-c"],
             &["--add-dir", "a", "b", "--continue"],
             &["--name", "--", "-c"],
@@ -290,11 +442,64 @@ mod tests {
             &["--add-dir", "a", "--", "-c"],
             &["--plugin-dir", "p", "--verbose"],
             &["--add-dir", "a", "-", "resume"],
+            // A bare `resume` is a prompt, not a session choice (review A3).
+            &["resume"],
+            &["--verbose", "resume"],
         ] {
             assert!(
                 !claude_argv_chooses_session(argv),
                 "{argv:?} chooses no session"
             );
+        }
+    }
+
+    /// The scanned tokens are the option/command tokens only: no value of a
+    /// valued option, nothing after a `--` that is not itself a value. The
+    /// identity shim reads `--version` / `--help` from exactly these.
+    #[test]
+    fn scanned_tokens_skip_option_values_and_stop_at_the_terminator() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&["--version"], &["--version"]),
+            (&["--model", "-v"], &["--model"]),
+            (&["--model", "opus", "-v"], &["--model", "-v"]),
+            (&["--name", "--", "-v"], &["--name", "-v"]),
+            (
+                &["--add-dir", "a", "b", "-h", "x"],
+                &["--add-dir", "-h", "x"],
+            ),
+            (&["--add-dir", "a", "-", "mcp"], &["--add-dir"]),
+            (&["-p", "--", "-v"], &["-p"]),
+            (&["--model=-v"], &["--model=-v"]),
+            (&["--prefill", "-h"], &["--prefill"]),
+            (&["--prefill-b64", "-h"], &["--prefill-b64"]),
+            (&["--deep-link-cwd-b64", "-v"], &["--deep-link-cwd-b64"]),
+            (&["--channels", "a", "b", "-h"], &["--channels", "-h"]),
+            // A variadic option's FIRST value is taken whatever it looks like
+            // (review r15 A1).
+            (&["--betas", "-h"], &["--betas"]),
+            (&["--add-dir", "-v", "hi"], &["--add-dir"]),
+            (&["--file", "-h"], &["--file"]),
+            (&["--add-dir", "-c"], &["--add-dir"]),
+            (&["--add-dir", "--", "-h"], &["--add-dir", "-h"]),
+            (&["--add-dir", "--", "a", "-c"], &["--add-dir", "-c"]),
+            // Short-option clusters, as commander expands them (review r15 A3).
+            (&["-pc", "resume"], &["-p", "-c", "resume"]),
+            (&["-cp"], &["-c", "-p"]),
+            (&["-rabc", "resume"], &["-r", "resume"]),
+            (&["-pr", "abc"], &["-p", "-r", "abc"]),
+            (&["-pnx", "-c"], &["-p", "-n", "-c"]),
+            (&["-pn", "-c"], &["-p", "-n"]),
+            (&["-nc"], &["-n"]),
+            (&["-dc"], &["-d"]),
+            (&["-ph"], &["-p", "-h"]),
+            (&["-pv"], &["-p", "-v"]),
+            (&["-hp"], &["-hp"]),
+            (&["-p-", "-c"], &["-p"]),
+            (&["-p-x"], &["-p", "--x"]),
+        ];
+        for (argv, want) in cases {
+            assert_eq!(claude_argv_scanned_tokens(argv), *want, "{argv:?}");
         }
     }
 
@@ -305,10 +510,13 @@ mod tests {
         (&["--session-id", "x"], true),
         (&["--resume"], true),
         (&["-r", "x"], true),
-        (&["resume"], true),
         (&["--continue"], true),
         (&["-c"], true),
-        (&["--verbose", "resume"], true),
+        // A bare `resume` is a PROMPT (review A3): 2.1.334 has no such
+        // command, so it is pinned.
+        (&["resume"], false),
+        (&["--verbose", "resume"], false),
+        (&["resume", "-c"], true),
         (&["--model", "opus", "-c"], true),
         (&["--add-dir", "a", "b", "--continue"], true),
         (&["--name", "--", "-c"], true),
@@ -331,29 +539,90 @@ mod tests {
         (&["--environment", "-r", "--continue"], true),
         (&["--name", "Why?", "-c"], true),
         (&["--name", "x*", "-c"], true),
+        // Options added from the 2.1.334 bundle (review A4): their value is
+        // never a session choice.
+        (&["--prefill", "-c"], false),
+        (&["--agent-name", "resume"], false),
+        (&["--prefill", "x", "-c"], true),
+        (&["--channels", "a", "resume"], false),
+        (&["--channels", "a", "--continue"], true),
+        (&["--prefill-b64", "-c"], false),
+        (&["--deep-link-cwd-b64", "-r"], false),
+        (&["--prefill-b64", "x", "-c"], true),
+        // An EMPTY inline value is a value: the `-c` after it is a choice
+        // (cmd splits the `=` off and must still read it so).
+        (&["--add-dir=", "-c"], true),
+        (&["--add-dir", "--", "resume"], false),
+        // Short-option clusters (review r15 A3): commander reads `-pc` as
+        // `-p -c`, and the first value-taking letter takes the rest of the
+        // cluster (`-rabc` is `--resume abc`), else the next token.
+        (&["-pc", "resume"], true),
+        (&["-cp", "resume"], true),
+        (&["resume", "-pc"], true),
+        (&["-pr", "abc", "resume"], true),
+        (&["-rabc", "resume"], true),
+        (&["-pc"], true),
+        (&["-nc"], false),
+        (&["-dc"], false),
+        (&["-wc"], false),
+        (&["-pn", "-c"], false),
+        (&["-pnx", "-c"], true),
+        (&["-p-", "-c"], false),
+        (&["-xc"], false),
+        (&["-PC"], false),
+    ];
+
+    /// A variadic option takes its FIRST value whatever it looks like
+    /// (commander; review r15 A1), then continues while tokens are not
+    /// option-looking. The Rust and bash scans follow that; the .cmd scan
+    /// deliberately does not (see `CMD_VARIADIC_FIRST_VALUE_CASES`).
+    const VARIADIC_FIRST_VALUE_CASES: &[(&[&str], bool)] = &[
+        (&["--add-dir", "-c"], false),
+        (&["--betas", "-r", "x"], false),
+        (&["--add-dir", "--", "-c"], true),
+    ];
+
+    /// The same argvs as the .cmd scan reads them: it keeps the previous
+    /// release's variadic handling (a variadic run ends at the first
+    /// option-looking token, the first value included), because cmd splits
+    /// `--add-dir= -c` into `--add-dir -c`, and taking the first value
+    /// unconditionally there would pin a `--continue` that Claude Code then
+    /// refuses. The cost is the previous release's: the first two leave a new
+    /// session unpinned, the third pins a `--continue`.
+    #[cfg(windows)]
+    const CMD_VARIADIC_FIRST_VALUE_CASES: &[(&[&str], bool)] = &[
+        (&["--add-dir", "-c"], true),
+        (&["--betas", "-r", "x"], true),
+        (&["--add-dir", "--", "-c"], false),
     ];
 
     #[test]
     fn the_rust_scan_matches_the_shared_table() {
-        for (argv, want) in SCAN_CASES {
+        for (argv, want) in SCAN_CASES.iter().chain(VARIADIC_FIRST_VALUE_CASES) {
             assert_eq!(claude_argv_chooses_session(argv), *want, "{argv:?}");
         }
     }
 
     /// Run `script` (one shim's scan, extracted verbatim, plus a line printing
-    /// its verdict) over every row of [`SCAN_CASES`] and compare what it prints
-    /// with the table. A failure names the exit status and stderr, so a script
+    /// its verdict) over every row of `cases` and compare what it prints with
+    /// the table. A failure names the exit status and stderr, so a script
     /// that errored reads as an error, not as a bare 0-vs-1 mismatch.
     ///
     /// The `cmd /c` line holds more than two quotes on the empty-argument
     /// rows, so a temp dir whose path contains a space would break it (cmd
     /// strips the first and last quote); CI and default Windows temp paths
     /// have none.
-    fn assert_script_scan_matches(program: &str, pre_args: &[&str], file_name: &str, script: &str) {
+    fn assert_script_scan_matches(
+        program: &str,
+        pre_args: &[&str],
+        file_name: &str,
+        script: &str,
+        cases: &[&[(&[&str], bool)]],
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file_name);
         std::fs::write(&path, script).unwrap();
-        for (argv, want) in SCAN_CASES {
+        for (argv, want) in cases.iter().copied().flatten() {
             let out = std::process::Command::new(program)
                 .args(pre_args)
                 .arg(&path)
@@ -387,7 +656,13 @@ mod tests {
             + "\ndone\n".len();
         let body = BASH.get(start..end).expect("scan slice");
         let script = format!("{body}echo \"$user_chose_session\"\n");
-        assert_script_scan_matches("bash", &[], "scan.sh", &script);
+        assert_script_scan_matches(
+            "bash",
+            &[],
+            "scan.sh",
+            &script,
+            &[SCAN_CASES, VARIADIC_FIRST_VALUE_CASES],
+        );
     }
 
     #[cfg(windows)]
@@ -408,11 +683,19 @@ mod tests {
             + start
             + LABEL.len();
         let body = CMD.get(start..end).expect("scan slice");
+        // ARGS_END is cleared at the top of the shim, outside this slice; the
+        // scan's bare read ends in ` %ARGS_END%` and must expand to nothing.
         let script = format!(
-            "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{}\r\necho !USER_CHOSE!\r\n",
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"ARGS_END=\"\r\n{}\r\necho !USER_CHOSE!\r\n",
             body.replace("\r\n", "\n").replace('\n', "\r\n")
         );
-        assert_script_scan_matches("cmd.exe", &["/d", "/c"], "scan.cmd", &script);
+        assert_script_scan_matches(
+            "cmd.exe",
+            &["/d", "/c"],
+            "scan.cmd",
+            &script,
+            &[SCAN_CASES, CMD_VARIADIC_FIRST_VALUE_CASES],
+        );
     }
 
     /// The script shims carry their own copies of the two option lists. Every
@@ -467,6 +750,72 @@ mod tests {
             let mut got = got;
             got.sort();
             assert_eq!(&got, want, "{which} list drifted from the Rust list");
+        }
+    }
+
+    /// The script shims carry their own copies of the short-option letters
+    /// the cluster walk reads (review r15 A3): bash in its two cluster `case`
+    /// arms, cmd as the letters that continue its cluster walk.
+    #[test]
+    fn script_shims_carry_the_same_short_option_letters() {
+        const BASH: &str = include_str!("../resources/intercept/identity_shim.bash");
+        const CMD: &str = include_str!("../resources/intercept/identity_shim.cmd");
+        let letters = |list: &[&str]| -> String {
+            list.iter()
+                .map(|s| s.strip_prefix('-').expect("a short option"))
+                .collect()
+        };
+        for list in [CLAUDE_SHORT_FLAGS, CLAUDE_SHORT_VALUE_OPTIONS] {
+            assert!(
+                list.iter().all(|s| s.len() == 2),
+                "{list:?}: one letter each"
+            );
+        }
+        // bash: a boolean letter re-reads the rest, a value letter takes it.
+        for want in [
+            format!("-[{}]?*) pending=", letters(CLAUDE_SHORT_FLAGS)),
+            format!("-[{}]?*) a=", letters(CLAUDE_SHORT_VALUE_OPTIONS)),
+        ] {
+            assert!(
+                BASH.lines().any(|l| l.trim_start().starts_with(&want)),
+                "identity_shim.bash lacks the cluster arm `{want}`"
+            );
+        }
+        // cmd: exactly the boolean letters continue the cluster walk.
+        let mut cont: Vec<String> = CMD
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("if \"!CL!\"==\"")?
+                    .strip_suffix("\" set \"CL_DONE=0\"")
+                    .map(str::to_string)
+            })
+            .collect();
+        cont.sort();
+        let mut want: Vec<String> = letters(CLAUDE_SHORT_FLAGS)
+            .chars()
+            .map(String::from)
+            .collect();
+        want.sort();
+        assert_eq!(cont, want, "identity_shim.cmd boolean cluster letters");
+        // `r` is the value letter that chooses a session, and `n` the one
+        // whose value is REQUIRED (it alone is in CLAUDE_VALUE_FLAGS), so a
+        // last `n` takes the next token.
+        assert!(CLAUDE_SHORT_VALUE_OPTIONS.contains(&"-r"));
+        let required: Vec<&str> = CLAUDE_SHORT_VALUE_OPTIONS
+            .iter()
+            .copied()
+            .filter(|s| CLAUDE_VALUE_FLAGS.contains(s))
+            .collect();
+        assert_eq!(required, ["-n"]);
+        for line in [
+            "if \"!CL!\"==\"r\" set \"USER_CHOSE=1\"",
+            "if \"!CL_REST!\"==\"n\" set \"SKIP_VALUES=1\"",
+        ] {
+            assert!(
+                CMD.lines().any(|l| l.trim() == line),
+                "identity_shim.cmd lacks `{line}`"
+            );
         }
     }
 }

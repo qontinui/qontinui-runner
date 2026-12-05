@@ -23,8 +23,9 @@
 #     the user sees byte-identical output + exit code.
 #   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 already set -> pure
 #     passthrough (a nested invocation, e.g. a subagent, must not re-pin).
-#   * DON'T DOUBLE-PIN: if the user already passed --session-id/--resume (or the
-#     resume subcommand), do NOT append our id — their explicit choice wins.
+#   * DON'T DOUBLE-PIN: if the user already passed --session-id/--resume/
+#     --continue, do NOT append our id — their explicit choice wins. (A bare
+#     `resume` is a prompt: Claude Code has no `resume` subcommand.)
 #   * BOUNDED RESOLVE WAIT: a real tool that is momentarily ABSENT, or is
 #     npm's placeholder stub (mid-reinstall), or resolved but changed under
 #     ~3 s ago (whole seconds; see the SETTLE check -- an install still
@@ -286,9 +287,13 @@ resolve_real_waiting() {
 # Only a TOP-LEVEL invocation posts. A nested `claude` (a subagent's, under an
 # INHERITED guard) must never mark its parent's pane, which may be running
 # fine. SHIM_NESTED is captured once, below, before anything here can run.
+# Nor does a non-session invocation (`claude --version`, SHIM_NON_SESSION, set
+# where it is detected): it launches no session, so it must not close the
+# pane's session row `launch-failed`, as the exe's passthrough does not.
 # ---------------------------------------------------------------------------
 notify_launch_failure() {
   [ "${SHIM_NESTED:-}" = "1" ] && return 0
+  [ "${SHIM_NON_SESSION:-}" = "1" ] && return 0
   local port="${QONTINUI_INSTALL_INTERCEPT_PORT:-}"
   [ -z "$port" ] && return 0
   command -v curl >/dev/null 2>&1 || return 0
@@ -342,6 +347,12 @@ report_unresolved() {
 # function it calls, so inside exec_with_retry the guard reads 1 even for a
 # top-level invocation. Both launch-failure call sites gate on this instead.
 SHIM_NESTED="${QONTINUI_INSTALL_INTERCEPT_GUARD:-}"
+# Set to 1 only where a non-session invocation is detected, below. Cleared
+# here, before anything can reach notify_launch_failure (report_unresolved and
+# exec_with_retry, both through exec_real below, the guard passthrough's
+# included), so a value exported by the caller cannot silence a real launch
+# failure.
+SHIM_NON_SESSION=
 
 REAL="$(resolve_real_waiting || true)"
 
@@ -441,30 +452,94 @@ fi
 
 # Does the user's argv already choose a session? Then don't double-pin.
 # The VALUE of a Claude Code option is not a session choice (`--name resume`,
-# `--model -c`), so it is skipped. A single-value option consumes its next
-# token even when that is `--`; a variadic one consumes up to the next token
-# that is an option, i.e. longer than `-` and starting with it (commander's
-# rules; a lone `-` is a value). The two lists below are the Rust
+# `--model -c`), so it is skipped, by commander's rules as the 2.1.334 bundle
+# carries them: an option that takes a value takes its FIRST value
+# unconditionally, even `--`, `-h` or `-c`; a variadic one then goes on taking
+# tokens while they are not option-looking (longer than `-` and starting with
+# it; a lone `-` is a value). The two long lists below are the Rust
 # CLAUDE_VALUE_FLAGS / CLAUDE_VARIADIC_FLAGS in src/claude_env.rs, and a test
 # there pins them together: keep each list on ONE line, starting with --name|
 # and --add-dir| respectively.
+# A short-option cluster is read as commander reads it (`-pc` is `-p -c`): a
+# boolean letter (`-[cpv]`, CLAUDE_SHORT_FLAGS) is that option, and the rest
+# of the cluster is re-read as a token of its own (`-pn x` re-reads `-n`,
+# which takes `x`; `-p-` re-reads `--`, the terminator); the first letter that
+# takes a value (`-[dnrw]`, CLAUDE_SHORT_VALUE_OPTIONS) takes the rest of the
+# cluster as that value (`-rabc` is `--resume abc`). The same test pins both
+# letter sets. Any other single-dash token is one token, as before.
+# The same walk reads a NON-SESSION invocation: --version / -v / -V / --help / -h
+# as a token that is neither an option value nor after a bare `--`, exact
+# case (`-ph` re-reads `-h`: Claude Code prints help). A session choice
+# therefore no longer ends the walk (`--resume x --help` is an info call).
+# Mirrors `non_session_invocation` in src/bin/qontinui_shim.rs, which reads
+# the same walk (`claude_env::claude_argv_scanned_tokens`).
 user_chose_session=0
-skip_values=0   # 1 = consume exactly one value; 2 = consume a variadic run
-for a in "$@"; do
-  if [ "$skip_values" = 1 ]; then skip_values=0; continue; fi
-  if [ "$skip_values" = 2 ]; then
-    case "$a" in -?*) skip_values=0 ;; *) continue ;; esac
+non_session=0
+skip_values=0   # 1 = consume one value; 2 = a variadic run; 3 = a variadic's first value
+scan_i=0
+pending=""      # the rest of a short-option cluster, re-read as a token
+while :; do
+  if [ -n "$pending" ]; then
+    a="$pending"; pending=""
+  else
+    [ "$scan_i" -lt "$#" ] || break
+    scan_i=$((scan_i + 1))
+    a="${!scan_i}"
+    if [ "$skip_values" = 1 ]; then skip_values=0; continue; fi
+    if [ "$skip_values" = 3 ]; then skip_values=2; continue; fi
+    if [ "$skip_values" = 2 ]; then
+      case "$a" in -?*) skip_values=0 ;; *) continue ;; esac
+    fi
   fi
+  inline_value=0
+  case "$a" in
+    --*|-?) ;;
+    -[cpv]?*) pending="-${a:2}"; a="${a:0:2}" ;;
+    -[dnrw]?*) a="${a:0:2}"; inline_value=1 ;;
+  esac
   case "$a" in
     --) break ;;
-    --session-id|--session-id=*|--resume|--resume=*|-r|resume|--continue|-c)
-      user_chose_session=1; break ;;
-    --name|-n|--model|--fallback-model|--permission-mode|--permission-prompt-tool|--append-system-prompt|--append-system-prompt-file|--system-prompt|--system-prompt-file|--output-format|--input-format|--settings|--setting-sources|--agent|--agents|--effort|--max-turns|--max-budget-usd|--json-schema|--plugin-dir|--autocompact|--debug-file|--environment|--permission-prompts|--plugin-url|--remote-control-session-name-prefix|--system-prompt-snapshot)
+    --session-id|--session-id=*|--resume|--resume=*|-r|--continue|-c)
+      user_chose_session=1 ;;
+    --version|-v|-V|--help|-h) non_session=1 ;;
+    --name|-n|--model|--fallback-model|--permission-mode|--permission-prompt-tool|--append-system-prompt|--append-system-prompt-file|--system-prompt|--system-prompt-file|--output-format|--input-format|--settings|--setting-sources|--agent|--agents|--effort|--max-turns|--max-budget-usd|--json-schema|--plugin-dir|--autocompact|--debug-file|--environment|--permission-prompts|--plugin-url|--remote-control-session-name-prefix|--system-prompt-snapshot|--prefill|--prefill-b64|--deep-link-cwd-b64|--thinking|--thinking-display|--max-thinking-tokens|--task-budget|--advisor|--agent-name|--agent-id|--agent-color|--agent-type|--team-name|--teammate-mode|--parent-session-id|--lead-verify-key|--append-subagent-system-prompt|--append-subagent-system-prompt-file|--plan-mode-instructions|--inherit-permission-mode|--launch-model-request|--watch-artifact|--watch-artifact-no-autoreact|--deep-link-repo|--deep-link-last-fetch|--resume-session-at|--resume-drops-turn|--rewind-files|--fast-mode|--workload|--client-data-url|--managed-settings|--project-config-root|--plugin-dir-no-mcp|--proactivity|--messaging-socket-path|--sdk-url|--runner-declares|--session-began-as-copy|--initialize-fields|--instruction-dirs|--forward-home-settings|--attach-serve|--pool|--correlation-id|--metadata|--ref|--on-branch)
       skip_values=1 ;;
-    --add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--mcp-config|--tools|--betas|--file)
-      skip_values=2 ;;
+    --add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--mcp-config|--tools|--betas|--file|--channels|--dangerously-load-development-channels)
+      skip_values=3 ;;
   esac
+  # A value carried inside the cluster is already consumed.
+  if [ "$inline_value" = 1 ]; then skip_values=0; fi
 done
+
+# Non-session invocation (claude --version / --help / a management subcommand
+# such as `claude mcp list`): the same pure passthrough as the recursion guard,
+# so an info call gets no --settings / --mcp-config / --session-id, sends no
+# session-open and no beacon, and reports no launch failure (no session is
+# being launched; see notify_launch_failure). Exact case: Claude Code's own
+# command lookup is exact, so `claude Update the README` is a PROMPT. The
+# subcommand counts only as the FIRST argument; the version/help flags were
+# read in the walk above. Mirrors `non_session_invocation` in
+# src/bin/qontinui_shim.rs, the SOURCE OF TRUTH for both lists; a test there
+# pins these two lines to it. Only commands that open no conversation at all
+# are listed, with ONE exception kept on purpose: `mcp serve` runs Claude Code
+# as an MCP server whose Agent tool runs subagent conversations in-process.
+# It passes through bare because bare is the only form that works: on main
+# the appended --settings / --mcp-config / --session-id reached its own
+# parser, which refused them as unknown options, so it never started. Its
+# subagent runs are UNPINNED. Deliberately absent, so pinned like a session launch: `agents`
+# (dispatches background sessions and takes --settings / --mcp-config for
+# them), `import` (becomes an interactive `/import` conversation) and
+# `plugin` / `plugins` (`plugin eval` runs conversation children).
+case "${1:-}" in
+  mcp|doctor|update|upgrade|install|setup-token|auth|auto-mode|logs|rm|stop|kill|purge|project) non_session=1 ;;
+esac
+if [ "$TOOL" = "claude" ] && [ "$non_session" = "1" ]; then
+  # Never told it holds the policy body: an info call runs no SessionStart
+  # hook, and a session misread as one gets the full body (the safe way).
+  unset QONTINUI_POLICY_DELIVERED_SHA QONTINUI_POLICY_DELIVERED_FILE
+  SHIM_NON_SESSION=1
+  exec_real "$@"
+fi
 
 # ---------------------------------------------------------------------------
 # Spawn-time policy delivery marker (plan
@@ -533,7 +608,8 @@ notify_session_open() {
       -d "$body" >/dev/null 2>&1 || true
 }
 
-# Fire-and-forget DIAGNOSTIC beacon on EVERY real shim invocation (even the
+# Fire-and-forget DIAGNOSTIC beacon on every shim invocation that reaches here
+# (not a nested one or a non-session info call, both exec'd above; even the
 # don't-double-pin passthrough that sends no session-open). Log-only on the
 # runner side — makes "did the shim run for this terminal, and will it deliver
 # --session-id/--settings?" observable in the logs. Never blocks the exec.

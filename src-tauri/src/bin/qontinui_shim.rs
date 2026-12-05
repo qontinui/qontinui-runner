@@ -257,8 +257,10 @@ pub fn detect_tool(argv0: Option<&str>) -> Option<ShimTool> {
 // IDENTITY mode (claude / gemini) — the always-on session-restore straddle.
 // Kept LOCAL to this bin (not `intercept_core::classify::ShimTool`): install
 // classification is a separate concern. Mirrors
-// `resources/intercept/identity_shim.cmd` semantics exactly, with the same
-// fail-open invariants as the install straddle.
+// `resources/intercept/identity_shim.cmd` semantics, except that this exe
+// passes non-session invocations through unpinned and the `.cmd` fallback
+// pins them (see `non_session_invocation`), with the same fail-open
+// invariants as the install straddle.
 // ===========================================================================
 
 /// The identity provider this exe impersonates (from `argv[0]`).
@@ -300,6 +302,137 @@ pub fn detect_identity_tool(argv0: Option<&str>) -> Option<IdentityTool> {
 /// `2ce2a5a6-da43-4585-a372-d533fb50b7e7`).
 pub fn user_chose_session(args: &[String]) -> bool {
     qontinui_runner_lib::claude_env::claude_argv_chooses_session(args)
+}
+
+/// Claude Code subcommands that manage the install/config and open no
+/// conversation AT ALL — not in this process, not in a child it starts, not
+/// in a session it dispatches — checked against the installed bundle
+/// (2.1.334, 2026-12-05/06), subcommand tree included. `auto-mode critique`
+/// makes one model request and prints its answer: no conversation, so
+/// `auto-mode` stays.
+/// ONE EXCEPTION, kept on purpose: `mcp serve` runs Claude Code as an MCP
+/// server, and a client calling its Agent tool runs subagent conversations
+/// in that process. It is passed through bare anyway, because bare is the
+/// only form of it that works: on main the appended `--settings` /
+/// `--mcp-config` / `--session-id` reached `mcp serve`'s own parser, which
+/// refused them as unknown options, so it never started. Its subagent runs
+/// are UNPINNED (no session id, no hook settings, no coord-mcp config).
+/// Deliberately EXCLUDED although 2.1.334 registers them, because some
+/// subcommand of theirs starts a conversation, so they are pinned like a
+/// session launch:
+///   * `agents` dispatches background sessions and takes `--settings` /
+///     `--mcp-config` for them;
+///   * `import` (`claude import [codex|gemini|cursor]`) is rewritten
+///     in-process into an interactive `/import` conversation ("Starts an
+///     interactive session and runs /import.");
+///   * `plugin` (alias `plugins`): `claude plugin eval` and its `init` run
+///     conversation children.
+/// Every word but four is a registered command or alias; `project` is hidden
+/// but registered (2.1.334 prints that `claude project purge` is now
+/// `claude purge`; both are listed). The four are `logs`, `rm`, `stop` and
+/// `kill`: background-session commands that are NOT registered with the
+/// option parser, but that the CLI dispatches before it parses anything.
+/// At argv[0] (the FIRST token, the only position this list is read at)
+/// they always dispatch, so they are listed. Behind root options the CLI
+/// dispatches them only when an 8-hex session id follows the word
+/// (`claude <root options> logs 1a2b3c4d`); this list does not read that
+/// position, so such a run stays pinned (the miss direction described
+/// below).
+/// Also absent: `resume` (neither a registered command nor an argv[0]
+/// dispatch in 2.1.334, so `claude resume` is a PROMPT and is pinned), and
+/// `attach` / `respawn` / `ultrareview` / `gateway` / `remote-control` (`rc`),
+/// which open or run a session or a long-lived process. `config` and
+/// `migrate-installer` are not top-level subcommands — `claude config` is a
+/// PROMPT — so they are out.
+///
+/// Which way each miss fails: a subcommand a later Claude Code adds and this
+/// list lacks is PINNED, as every subcommand was before this list. Claude
+/// Code parses options positionally, so the appended `--settings` /
+/// `--mcp-config` / `--session-id` then reach that subcommand's own parser,
+/// which most likely refuses them as unknown options (2.1.334 has hidden
+/// commands this list lacks: `workspace-trust`, `edit-hook`, `worktree-hook`,
+/// `sandbox`, `import-conversations`). A word wrongly listed here would leave
+/// a real conversation UNPINNED. So add only words the CLI registers as
+/// commands, or dispatches at argv[0] before parsing as it does the four
+/// background-session words above.
+const NON_SESSION_SUBCOMMANDS: &[&str] = &[
+    "mcp",
+    "doctor",
+    "update",
+    "upgrade",
+    "install",
+    "setup-token",
+    // NOT "plugin" / "plugins": `plugin eval` runs conversation children.
+    "auth",
+    "auto-mode",
+    // NOT "agents": it dispatches background sessions (see above).
+    "logs",
+    "rm",
+    "stop",
+    "kill",
+    "purge",
+    // NOT "import": it becomes an interactive `/import` conversation.
+    "project",
+];
+
+/// Exact flags that make an invocation non-session wherever Claude Code reads
+/// them as a flag: before `--`, and not as an option's value. Mirrored in
+/// `identity_shim.bash` (NOT in `identity_shim.cmd`; see below).
+const NON_SESSION_FLAGS: &[&str] = &["--version", "-v", "-V", "--help", "-h"];
+
+/// Is this a NON-SESSION invocation (`claude --version`, `claude mcp list`)?
+/// Then the identity shim must be a pure passthrough, exactly like the
+/// recursion guard: no `--settings`, no `--mcp-config`, no `--session-id`, no
+/// session-open POST, no beacon, no self-provision, no launch-failure report
+/// (no session is being launched). Without this an info call had session
+/// flags appended and was recorded as a session-open for the pinned id.
+///
+/// Narrow on purpose, so a real session is never mistaken for one: a token
+/// EXACTLY `--version`/`-v`/`-V`/`--help`/`-h` among the tokens Claude Code reads
+/// as options (`claude_env::claude_argv_scanned_tokens`: before any `--`, after which
+/// every token is prompt text, and never the VALUE of a modelled option, so
+/// `--model -v` / `--name -h` are sessions and are pinned), OR a FIRST token
+/// in [`NON_SESSION_SUBCOMMANDS`]. EXACT CASE throughout, because Claude
+/// Code's own lookup is exact: `claude Update the README` is a conversation.
+/// `-p`/`--print` is a session. A prompt that merely contains `-h` is one
+/// argv entry and does not match. A short-option cluster is expanded as
+/// commander expands it, so `-ph` is `-p -h`, the help flag, as Claude Code
+/// reads it (it prints help). Commander's rule for an option's value: a
+/// REQUIRED option (variadic ones included) takes its FIRST value
+/// unconditionally, whatever it looks like (`-v`, `--`, `-c`), and a
+/// variadic one then goes on taking tokens while they are not option-looking
+/// (longer than `-` and starting with it). So the case that can unpin a real
+/// session is a required-value option that `CLAUDE_VALUE_FLAGS` /
+/// `CLAUDE_VARIADIC_FLAGS` do not model, followed by exactly `-v`/`-V`/`-h`
+/// (or `--version`/`--help`): commander consumes that token as the option's
+/// value, but this scan reads it as the flag, so the session goes UNPINNED.
+/// An option with an OPTIONAL value (`--debug [filter]`) is not that case:
+/// commander gives it the next token only when that is not option-looking,
+/// so `--debug -v` is the version flag here and there.
+///
+/// The `.cmd` fallback (used only when this exe could not be placed) mirrors
+/// NEITHER half and pins every run, as the release before this function did.
+/// cmd splits an argument on `=`, `,` and `;` as well as blanks, so a
+/// cmd-side classifier read the prompts `claude install, then run the tests`,
+/// `claude fix,-h`, `claude x=--version` or `claude --name a=-h` as
+/// non-session and left those sessions unpinned. And a token that ends the
+/// cmd scan (`!`, a lone caret, `!x!`) hid the rest of the list, so a second
+/// dispatch route for non-session runs RAN a caret-escaped operator group
+/// written after it (`claude --version ! a^&(echo X` from a batch file) on a
+/// line the pinned dispatch aborts on. Failing toward pinned is the safe
+/// direction for a fail-open fallback; this exe classifies from the CRT argv,
+/// which has neither hazard.
+///
+/// SOURCE OF TRUTH for the mirrored checks in `identity_shim.bash` (both
+/// lists); `non_session_lists_match_the_bash_mirror_and_not_the_cmd` pins them
+/// to these and pins the `.cmd`'s ABSENCE of any such classifier.
+pub fn non_session_invocation(args: &[String]) -> bool {
+    let flag = qontinui_runner_lib::claude_env::claude_argv_scanned_tokens(args)
+        .into_iter()
+        .any(|a| NON_SESSION_FLAGS.contains(&a.as_str()));
+    flag || args
+        .first()
+        .is_some_and(|first| NON_SESSION_SUBCOMMANDS.contains(&first.as_str()))
 }
 
 /// The claude SessionStart-hook `--settings` args: tool==claude AND the env
@@ -600,8 +733,10 @@ pub fn identity_argv(
 }
 
 /// The identity straddle, fail-open at every step. Returns the exit code to
-/// propagate. Mirrors `identity_shim.cmd`:
-/// resolve real → guard passthrough → settings/user-chose scan → best-effort
+/// propagate. Mirrors `identity_shim.cmd`, plus a step the `.cmd` fallback
+/// deliberately lacks (it pins every run; see [`non_session_invocation`]):
+/// resolve real → guard passthrough → non-session passthrough
+/// ([`non_session_invocation`], exe and bash only) → settings/user-chose scan → best-effort
 /// confirmation POST → exec real with the composed argv. A give-up — nothing
 /// launchable resolved, or the resolved tool would not start — is reported to
 /// the runner as a launch failure, as the bash shim does (see
@@ -615,6 +750,23 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
     // its parent's pane, which may be running fine.
     if env::var(GUARD_ENV).ok().as_deref() == Some("1") {
         return exec_real(&real, tool.program(), args);
+    }
+
+    // Non-session invocation (`claude --version`, `claude mcp list`): the same
+    // pure passthrough. Claude only — the subcommand list is Claude Code's.
+    // No beacon, no session-open, no self-provision, and no launch-failure
+    // report either: no session is being launched, so a missing claude here
+    // must not close the pane's session row `launch-failed`. It also drops the
+    // inherited policy-delivered marker: an info call runs no SessionStart
+    // hook, and a session misread as one then gets the full body from the hook
+    // (the safe direction).
+    if tool == IdentityTool::Claude && non_session_invocation(args) {
+        return exec_real_child_env(
+            &real,
+            tool.program(),
+            args,
+            &[POLICY_DELIVERED_SHA_ENV, POLICY_DELIVERED_FILE_ENV],
+        );
     }
 
     let pinned = env::var(PINNED_SESSION_ENV)
@@ -650,8 +802,9 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
         env::set_var(MCP_CONFIG_ENV, export);
     }
 
-    // Fire-and-forget DIAGNOSTIC beacon on EVERY (non-nested) invocation —
-    // INCLUDING the don't-double-pin passthrough that sends no session-open —
+    // Fire-and-forget DIAGNOSTIC beacon on every invocation that reaches here
+    // (not a nested one, and not a non-session info call, which returned
+    // above) — INCLUDING the don't-double-pin passthrough that sends no session-open —
     // mirroring the `.bash`/`.cmd` shim beacons, with `"surface":"exe"` so the
     // runner logs reveal WHICH shim surface actually ran (post-#696 this exe is
     // the primary Windows surface; the `.cmd` is fail-open fallback only).
@@ -2419,8 +2572,6 @@ mod tests {
             "--Resume",
             "-r",
             "-R",
-            "resume",
-            "RESUME",
             "--continue",
             "-c",
             "-C",
@@ -2440,6 +2591,11 @@ mod tests {
         assert!(!user_chose_session(&strs(&["-cc"])));
         assert!(!user_chose_session(&strs(&["--print", "resume the work"])));
         assert!(!user_chose_session(&strs(&[])));
+        // A bare `resume` is a PROMPT: 2.1.334 registers no `resume` command
+        // and dispatches none at argv[0] (review A3), so it is pinned.
+        assert!(!user_chose_session(&strs(&["resume"])));
+        assert!(!user_chose_session(&strs(&["RESUME"])));
+        assert!(!user_chose_session(&strs(&["-p", "hi", "resume"])));
         // A VALUE that merely contains a token string is a separate argv entry
         // in native-args land and DOES match only if it IS the token.
         assert!(!user_chose_session(&strs(&[
@@ -2474,6 +2630,409 @@ mod tests {
                 Some("pin-123"),
                 "{out:?}"
             );
+        }
+    }
+
+    #[test]
+    fn non_session_invocation_version_help_and_management_subcommands() {
+        // Version/help flags, any option position before `--`.
+        for tok in NON_SESSION_FLAGS {
+            assert!(non_session_invocation(&strs(&[tok])), "{tok}");
+            assert!(
+                non_session_invocation(&strs(&["--model", "opus", tok])),
+                "{tok} after a valued option"
+            );
+            assert!(
+                non_session_invocation(&strs(&["--resume", "abc", tok])),
+                "{tok} after a session choice"
+            );
+            // A `--` that is an option's VALUE does not end the options, and a
+            // variadic run ends at the next option, as commander reads them.
+            assert!(
+                non_session_invocation(&strs(&["--name", "--", tok])),
+                "{tok} after `--name --`"
+            );
+            assert!(
+                non_session_invocation(&strs(&["--add-dir", "a", "b", tok])),
+                "{tok} ending a variadic run"
+            );
+        }
+        // A short-option cluster is expanded as commander expands it: `-ph`
+        // is `-p -h`, and Claude Code prints help (review r15 A3).
+        assert!(non_session_invocation(&strs(&["-ph"])));
+        assert!(non_session_invocation(&strs(&["-pv"])));
+        assert!(non_session_invocation(&strs(&["-pc", "--help"])));
+        // A variadic option takes ONE value whatever it looks like, so a
+        // `--` there is a value and the flag after it is read (review r15
+        // A1): `--add-dir -- -h` prints help in 2.1.334.
+        assert!(non_session_invocation(&strs(&["--add-dir", "--", "-h"])));
+        // A management subcommand as the FIRST token.
+        assert!(non_session_invocation(&strs(&["mcp", "list"])));
+        assert!(non_session_invocation(&strs(&["project", "purge"])));
+        for sub in NON_SESSION_SUBCOMMANDS {
+            assert!(non_session_invocation(&strs(&[sub])), "{sub}");
+        }
+    }
+
+    #[test]
+    fn non_session_invocation_never_matches_a_real_session() {
+        // `-p`/`--print` is a session: keep pinning.
+        assert!(!non_session_invocation(&strs(&["-p", "hi"])));
+        assert!(!non_session_invocation(&strs(&["--print", "mcp"])));
+        assert!(!non_session_invocation(&strs(&["--model", "opus"])));
+        // A prompt that merely CONTAINS a flag is one argv entry.
+        assert!(!non_session_invocation(&strs(&["fix the -h flag"])));
+        // A bare `claude` is the canonical session launch.
+        assert!(!non_session_invocation(&strs(&[])));
+        // A subcommand word only counts in the FIRST position.
+        assert!(!non_session_invocation(&strs(&["-p", "mcp"])));
+        assert!(!non_session_invocation(&strs(&[
+            "fix", "the", "mcp", "server"
+        ])));
+        // Removed/not-a-subcommand words are prompts (`resume` included: it
+        // is no command in 2.1.334).
+        assert!(!non_session_invocation(&strs(&["config"])));
+        assert!(!non_session_invocation(&strs(&["resume"])));
+        assert!(!non_session_invocation(&strs(&["attach", "abc"])));
+        // `agents` dispatches background sessions and takes --settings /
+        // --mcp-config for them: pinned like a session launch.
+        assert!(!non_session_invocation(&strs(&["agents"])));
+        assert!(!non_session_invocation(&strs(&["agents", "list"])));
+        // Registered commands with a subcommand that starts a conversation
+        // are pinned too (review A1, A5): `import` becomes an interactive
+        // `/import` conversation, `plugin eval` runs conversation children.
+        assert!(!non_session_invocation(&strs(&["import"])));
+        assert!(!non_session_invocation(&strs(&["import", "codex"])));
+        assert!(!non_session_invocation(&strs(&["plugin", "eval", "init"])));
+        assert!(!non_session_invocation(&strs(&["plugin", "list"])));
+        assert!(!non_session_invocation(&strs(&["plugins"])));
+        for gone in ["import", "plugin", "plugins", "agents"] {
+            assert!(
+                !NON_SESSION_SUBCOMMANDS.contains(&gone),
+                "{gone} starts a conversation"
+            );
+        }
+        // Lookalikes are not exact tokens.
+        assert!(!non_session_invocation(&strs(&["--versions"])));
+        assert!(!non_session_invocation(&strs(&["-vv"])));
+        // EXACT case, as Claude Code's own lookup: these are prompts.
+        assert!(!non_session_invocation(&strs(&["Update", "the", "README"])));
+        assert!(!non_session_invocation(&strs(&["MCP", "list"])));
+        assert!(!non_session_invocation(&strs(&["--VERSION"])));
+        // After `--` everything is prompt text.
+        assert!(!non_session_invocation(&strs(&["--", "--help"])));
+        assert!(!non_session_invocation(&strs(&["-p", "--", "-v"])));
+        // An option's VALUE is never the flag (main's value model): a model or
+        // a session name spelled `-v` / `-h` is a session, and is pinned.
+        assert!(!non_session_invocation(&strs(&["--model", "-v"])));
+        assert!(!non_session_invocation(&strs(&["--model", "-V"])));
+        assert!(!non_session_invocation(&strs(&["--name", "-h", "hi"])));
+        assert!(!non_session_invocation(&strs(&["--model=-v"])));
+        // A variadic option's FIRST value is taken whatever it looks like
+        // (review r15 A1): a beta, a directory or a file named `-h` / `-v`.
+        assert!(!non_session_invocation(&strs(&["--betas", "-h"])));
+        assert!(!non_session_invocation(&strs(&["--add-dir", "-v", "hi"])));
+        assert!(!non_session_invocation(&strs(&["--file", "-h"])));
+        assert!(!non_session_invocation(&strs(&[
+            "--allowedTools",
+            "--help"
+        ])));
+        // A cluster's value letter takes the rest, and `-n` the next token:
+        // `-rh` resumes a session named `h`, `-pn -h` names one `-h`.
+        assert!(!non_session_invocation(&strs(&["-rh"])));
+        assert!(!non_session_invocation(&strs(&["-pn", "-h"])));
+        // Required-value options read from the 2.1.334 bundle (review A4):
+        // `--prefill -h` prefills the text `-h`, a session.
+        assert!(!non_session_invocation(&strs(&["--prefill", "-h"])));
+        assert!(!non_session_invocation(&strs(&["--thinking", "-v"])));
+        assert!(!non_session_invocation(&strs(&["--team-name", "--help"])));
+        assert!(!non_session_invocation(&strs(&["--prefill-b64", "-h"])));
+        assert!(!non_session_invocation(&strs(&[
+            "--deep-link-cwd-b64",
+            "-v"
+        ])));
+        // A subcommand word as an option value is not the first token either.
+        assert!(!non_session_invocation(&strs(&["--model", "mcp"])));
+        assert!(!non_session_invocation(&strs(&[
+            "--add-dir",
+            "a",
+            "b",
+            "mcp"
+        ])));
+    }
+
+    /// The bash identity shim carries its own copies of both lists and of
+    /// where they are read; this pins them to the Rust source of truth so a
+    /// word added here cannot be missed there, and the shape of each read to
+    /// the rules `non_session_invocation` follows. The cmd fallback carries
+    /// NO classifier, and this pins that too.
+    #[test]
+    fn non_session_lists_match_the_bash_mirror_and_not_the_cmd() {
+        use std::collections::BTreeSet;
+        const BASH: &str = include_str!("../../resources/intercept/identity_shim.bash");
+        const CMD: &str = include_str!("../../resources/intercept/identity_shim.cmd");
+        const ARM: &str = ") non_session=1 ;;";
+        let subs: BTreeSet<&str> = NON_SESSION_SUBCOMMANDS.iter().copied().collect();
+        let flags: BTreeSet<&str> = NON_SESSION_FLAGS.iter().copied().collect();
+
+        // ---- bash ----
+        let bash_lines: Vec<&'static str> = BASH.lines().map(str::trim).collect();
+        /// The `case` arm starting `first` and ending [`ARM`]: its line and
+        /// its `|`-separated words.
+        fn arm_list(lines: &[&'static str], first: &str) -> (usize, BTreeSet<&'static str>) {
+            let at = lines
+                .iter()
+                .position(|l| l.starts_with(first) && l.ends_with(ARM))
+                .unwrap_or_else(|| panic!("bash has no `{first}...{ARM}` arm"));
+            let list = lines[at]
+                .strip_suffix(ARM)
+                .unwrap_or_default()
+                .split('|')
+                .collect();
+            (at, list)
+        }
+        let (_, bash_subs) = arm_list(&bash_lines, "mcp|");
+        let (flag_at, bash_flags) = arm_list(&bash_lines, "--version|");
+        // The flag arm sits in the value-skipping walk (between its opening
+        // `user_chose_session=0` and its `done`), after the `--` stop, so a
+        // value or a prompt after `--` is never read as the flag.
+        let walk_open = bash_lines
+            .iter()
+            .position(|l| *l == "user_chose_session=0")
+            .expect("bash session walk");
+        let walk_done = walk_open
+            + bash_lines[walk_open..]
+                .iter()
+                .position(|l| *l == "done")
+                .expect("bash walk closes");
+        let stop = walk_open
+            + bash_lines[walk_open..]
+                .iter()
+                .position(|l| *l == "--) break ;;")
+                .expect("bash walk stops at --");
+        assert!(
+            stop < flag_at && flag_at < walk_done,
+            "bash flag arm must be in the walk, after its `--) break ;;`"
+        );
+        // A session choice no longer ends the walk, or `--resume x --help`
+        // would miss the flag the exe reads.
+        assert!(
+            !bash_lines[walk_open..walk_done]
+                .iter()
+                .any(|l| l.contains("user_chose_session=1") && l.contains("break")),
+            "bash walk must not break on a session choice"
+        );
+
+        assert_eq!(bash_subs, subs, "identity_shim.bash subcommands");
+        assert_eq!(bash_flags, flags, "identity_shim.bash flags");
+
+        // ---- cmd ----
+        // The cmd fallback mirrors NEITHER half and pins every run, as the
+        // release before this classifier did. cmd splits an argument on `=`,
+        // `,` and `;`, so a cmd-side classifier unpinned the sessions
+        // `claude install, then run the tests`, `claude fix,-h`,
+        // `claude x=--version` and `claude --name a=-h`; and a second
+        // dispatch route for non-session runs RAN an operator group written
+        // after a scan-ending `!` / `^^` / `!x!` (`claude --version ! a^&(echo
+        // X`) where the pinned block aborts. No classifier state, no route,
+        // no second dispatch may come back.
+        for gone in [
+            "NON_SESSION",
+            ":non_session",
+            "NS_FIRST_TOK",
+            "NS_SEEN",
+            "for %%S in (",
+        ] {
+            let hits: Vec<&str> = CMD
+                .lines()
+                .filter(|l| !is_cmd_comment(l))
+                .filter(|l| l.contains(gone))
+                .collect();
+            assert!(
+                hits.is_empty(),
+                "identity_shim.cmd must carry no non-session classifier (`{gone}`): {hits:?}"
+            );
+        }
+        for flag in &flags {
+            let hits: Vec<&str> = CMD
+                .lines()
+                .filter(|l| !is_cmd_comment(l))
+                .filter(|l| l.contains(&format!("\"{flag}\"")))
+                .collect();
+            assert!(
+                hits.is_empty(),
+                "identity_shim.cmd must not match the flag `{flag}`: {hits:?}"
+            );
+        }
+        for sub in &subs {
+            assert!(
+                !CMD.lines()
+                    .filter(|l| !is_cmd_comment(l))
+                    .any(|l| l.contains(&format!("\"{sub}\""))),
+                "identity_shim.cmd must not match the subcommand `{sub}`"
+            );
+        }
+        // Only the two `if defined REAL` dispatches (pinned, :passthrough)
+        // call the tool: no bare `(call ... %* )` block may come back.
+        assert!(
+            !CMD.lines()
+                .filter(|l| !is_cmd_comment(l))
+                .any(|l| l.trim_start().starts_with("(call")),
+            "identity_shim.cmd: no bare-block dispatch"
+        );
+    }
+
+    /// The text cmd still expands once `%%` pairs (a literal `%`) are taken
+    /// out: what is left of `%` in it is a live expansion.
+    fn cmd_live_text(line: &str) -> String {
+        line.replace("%%", "")
+    }
+
+    fn is_cmd_comment(line: &str) -> bool {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("rem"))
+    }
+
+    /// The `.cmd` templates expand argument text in as few places as they can,
+    /// and never in a way that parses it as commands. Review rounds 9 to 11
+    /// measured every rule here (the runtime rows in `shim_materializer`'s
+    /// `cmd_shim_tests` run the same inputs):
+    /// - no comment holds a live `%`: cmd percent-expands a `rem` line, so
+    ///   `rem %* inside ...` with `/?` first put REM into help mode and the
+    ///   rest of the line parsed as commands (`npm /? ^& type nul^>X ^& rem`
+    ///   created X; `npm /?` and `claude /?` exited 255);
+    /// - the identity scan reads `%1` in exactly two places: the `[%1]` end
+    ///   test (as in the release before) and, directly behind it, the bare
+    ///   read `set TOK=%1 %ARGS_END%`, whose blank a trailing caret escapes
+    ///   instead of the line break (a plain `set TOK=%1` joined the next line
+    ///   onto TOK, so `claude -c^^` was pinned);
+    /// - no `%~1` anywhere: `set "TOK=%~1"` flipped the caller's quote state
+    ///   and RAN the text after the `&` of `C:\"a&echo X"\x`, and a
+    ///   `"%~1"==""` look-ahead ran `claude -c !"=="" echo X&rem "!`;
+    /// - the install shim walks `%*` with main's `for` set, and reads no `%1`:
+    ///   each SHIFT walk tried in its place opened a new injection;
+    /// - argument text is never `%`-expanded through a variable (`"%VERB%"`
+    ///   ran the quoted text of `npm x"=="x" echo y&type nul>X&rem "^^^^`).
+    #[test]
+    fn the_cmd_scans_expand_argument_text_only_where_it_cannot_run() {
+        const IDENTITY: &str = include_str!("../../resources/intercept/identity_shim.cmd");
+        const INSTALL: &str = include_str!("../../resources/intercept/shim.cmd");
+        for (name, body) in [("identity_shim.cmd", IDENTITY), ("shim.cmd", INSTALL)] {
+            let lines: Vec<&str> = body.lines().map(str::trim_end).collect();
+            let live_comments: Vec<&&str> = lines
+                .iter()
+                .filter(|l| is_cmd_comment(l) && cmd_live_text(l).contains('%'))
+                .collect();
+            assert!(
+                live_comments.is_empty(),
+                "{name}: a comment cmd percent-expands (write %% for %): {live_comments:?}"
+            );
+            let live: Vec<String> = lines.iter().map(|l| cmd_live_text(l)).collect();
+            // `%~1`, `%~f2`, `%~*` and any other modifier spelling of an
+            // argument: each flips the caller's quote state.
+            let tilde_arg = regex::Regex::new(r"(?i)%~[a-z]*[0-9*]").unwrap();
+            let bad: Vec<&String> = live.iter().filter(|l| tilde_arg.is_match(l)).collect();
+            assert!(
+                bad.is_empty(),
+                "{name}: a %~ argument expansion flips the caller's quote state: {bad:?}"
+            );
+            // `%TOK%` and every substring/replace form (`%TOK:~0,-1%`,
+            // `%VERB:"=%`) parse argument text as commands.
+            let pct_arg = regex::Regex::new(r"(?i)%(TOK|VERB|NS_FIRST_TOK)[%:]").unwrap();
+            let bad: Vec<&String> = live.iter().filter(|l| pct_arg.is_match(l)).collect();
+            assert!(
+                bad.is_empty(),
+                "{name}: argument text %-expanded through a variable parses as commands; \
+                 use delayed expansion: {bad:?}"
+            );
+        }
+
+        let lines: Vec<&str> = IDENTITY.lines().map(str::trim_end).collect();
+        let at = |want: &str| {
+            lines
+                .iter()
+                .position(|l| *l == want)
+                .unwrap_or_else(|| panic!("identity_shim.cmd: no line `{want}`"))
+        };
+        let test_at = at("if [%1]==[] goto :scan_args_done");
+        // Then ONE leading and ONE trailing quote are stripped (main's `%~1`
+        // stripped no more), and a token still holding a quote becomes a
+        // plain word: stripping every quote read the CRT prompt `"--continue`
+        // (`"""--continue"`) as --continue (review r14 A2).
+        assert_eq!(
+            lines[test_at + 1..test_at + 11],
+            [
+                "set TOK=%1 %ARGS_END%",
+                "set \"TOK=!TOK:~0,-1!\"",
+                "if defined TOK set \"C1=!TOK:~0,1!\"",
+                "if defined TOK set \"C1=!C1:\"=!\"",
+                "if defined TOK if not defined C1 set \"TOK=!TOK:~1!\"",
+                "if defined TOK set \"C1=!TOK:~-1!\"",
+                "if defined TOK set \"C1=!C1:\"=!\"",
+                "if defined TOK if not defined C1 set \"TOK=!TOK:~0,-1!\"",
+                "if defined TOK set \"TNQ=!TOK:\"=!\"",
+                "if defined TOK if not \"!TNQ!\"==\"!TOK!\" set \"TOK=quoted\"",
+            ],
+            "identity_shim.cmd: the bare read sits directly behind the end test, \
+             ends in a blank it then drops, and strips one quote at each end"
+        );
+        assert!(
+            !lines.contains(&"if defined TOK set \"TOK=!TOK:\"=!\""),
+            "identity_shim.cmd: stripping EVERY quote reads a quoted prompt as an option"
+        );
+        assert!(
+            test_at > at("set \"ARGS_END=\""),
+            "identity_shim.cmd: ARGS_END cleared first"
+        );
+        let live: Vec<String> = lines.iter().map(|l| cmd_live_text(l)).collect();
+        assert_eq!(
+            live.iter().filter(|l| l.contains("%1")).count(),
+            2,
+            "identity_shim.cmd: no other expansion of %1"
+        );
+
+        let lines: Vec<&str> = INSTALL.lines().map(str::trim_end).collect();
+        assert!(
+            lines.contains(&"for %%A in (%*) do ("),
+            "shim.cmd: the classify walk is the for set"
+        );
+        assert!(
+            !lines.iter().any(|l| cmd_live_text(l).contains("%1")),
+            "shim.cmd: no SHIFT walk over %1"
+        );
+
+        // The dispatch is the previous release's in both templates: delayed
+        // expansion ON (the scan's reading of `!` is what is dispatched) and
+        // every `call ... %*` inside a parenthesised `if defined REAL` block.
+        // Review round 12 measured both alternatives: a DisableDelayedExpansion
+        // dispatch handed `npm --message=! install --message=! left-pad` to
+        // npm ungated after classifying it by `left-pad`, and bare goto-chosen
+        // dispatch lines RAN `claude fix it !! ^& echo X (twice)`, a spelling
+        // the block aborts on (its `)` closes the block early). The block
+        // aborts only that spelling: `claude fix it !! ^& echo X twice`, with
+        // no parenthesis, runs the echo on main and here alike.
+        for (name, body) in [("identity_shim.cmd", IDENTITY), ("shim.cmd", INSTALL)] {
+            let code: Vec<&str> = body
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !is_cmd_comment(l))
+                .collect();
+            assert!(
+                !code.iter().any(|l| l.contains("DisableDelayedExpansion")),
+                "{name}: the dispatch keeps delayed expansion on"
+            );
+            let calls: Vec<&&str> = code
+                .iter()
+                .filter(|l| l.trim_start().starts_with("call ") && l.contains("%*"))
+                .collect();
+            assert!(!calls.is_empty(), "{name}: no dispatch line found");
+            for l in calls {
+                assert!(
+                    l.starts_with("  call "),
+                    "{name}: a dispatch line outside its parenthesised block: {l}"
+                );
+            }
         }
     }
 
@@ -2954,8 +3513,8 @@ mod tests {
             ])
         );
         // ...and a session-looking prompt after `--` is not the user's choice.
-        assert!(!user_chose_session(&strs(&["--", "resume"])));
-        assert!(user_chose_session(&strs(&["resume", "--", "the prompt"])));
+        assert!(!user_chose_session(&strs(&["--", "-c"])));
+        assert!(user_chose_session(&strs(&["-c", "--", "the prompt"])));
 
         // User chose ⇒ no pin appended, settings + mcp-config still delivered.
         assert_eq!(
@@ -3170,7 +3729,7 @@ mod tests {
             env::var("PATH").unwrap_or_default()
         );
         let status = Command::new(shim_dir.join("claude.exe"))
-            .args(["--append-system-prompt", multiline, "--version"])
+            .args(["--append-system-prompt", multiline, "hi"])
             .env("PATH", &path)
             .env("QONTINUI_E2E_ARGS_OUT", &args_out)
             .env("QONTINUI_PINNED_SESSION_ID", "e2e-pin-1")
@@ -3189,7 +3748,7 @@ mod tests {
             vec![
                 "--append-system-prompt",
                 multiline,
-                "--version",
+                "hi",
                 "--session-id",
                 "e2e-pin-1",
             ],

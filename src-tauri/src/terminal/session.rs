@@ -8068,6 +8068,9 @@ pub(crate) mod tests {
         ]))));
         // A session flag after `--` is positional; it chooses nothing.
         assert!(loses(&claude_argv(&["--", "--continue"])));
+        // A bare `resume` is a prompt word: Claude Code registers no `resume`
+        // command, so it chooses nothing either.
+        assert!(loses(&claude_argv(&["resume"])));
 
         // A claude named by a path never goes through the PATH shim, so a
         // missing shim changes nothing for it (route (d), not (c)).
@@ -8092,7 +8095,6 @@ pub(crate) mod tests {
             vec!["-r", "52e88829-c137-421d-893a-b45feac50a00"],
             vec!["--continue"],
             vec!["-c"],
-            vec!["resume"],
         ] {
             assert!(!loses(&claude_argv(&chosen)), "{chosen:?} chose a session");
         }
