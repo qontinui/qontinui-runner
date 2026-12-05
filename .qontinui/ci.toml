@@ -214,14 +214,15 @@ cargo_build_jobs = 1
 #   flips the schemas sibling to `pin = "pin-file"`.
 #
 # - "Build Tauri app (development)" (`pnpm run tauri build --debug
-#   --no-bundle`): NOT mirrored for the first shadow soak. Its
-#   beforeBuildCommand also runs `bundle:profile-sidecar`, i.e. a full
-#   `cargo build --release` of the graph (scripts/bundle-profile-sidecar.mjs),
-#   on top of the debug build — and this lane compiles at CARGO_BUILD_JOBS=1.
-#   Unmeasured on a CI node, it is a likely timeout (false red) and the
-#   largest wall-clock and memory cost on a host that also serves interactive
-#   sessions. Add it once a soak has measured the rest of the lane's
-#   wall-clock on a real node.
+#   --no-bundle --config src-tauri/tauri.ci.conf.json`): NOT mirrored for the
+#   first shadow soak. The Actions step skips tauri.conf.json's
+#   beforeBuildCommand (the CI config empties it), so the release sidecar
+#   build no longer rides along; what remains is a second debug compile and
+#   link of the runner bin, and this lane compiles at CARGO_BUILD_JOBS=1.
+#   Unmeasured on a CI node, it is a likely timeout (false red) and a large
+#   wall-clock and memory cost on a host that also serves interactive
+#   sessions. Add it, with the same `--config`, once a soak has measured the
+#   rest of the lane's wall-clock on a real node.
 #
 # - Hosted-infra setup ("Configure pagefile (Windows)", the Node 20 /
 #   pnpm / Rust toolchain setup actions, the Rust cache): not mirrored — a CI
