@@ -263,7 +263,7 @@ fn fake_claude_body(marker: &Path) -> String {
     format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", marker.display())
 }
 
-/// Run `claude --version` through the identity shim under `scenario`.
+/// Run `claude hi` (a session launch) through the identity shim under `scenario`.
 fn run(scenario: &Scenario) -> Run {
     let real_sleep = system_tool("sleep").expect("a system `sleep`");
     let _serial = exe_guard();
@@ -347,7 +347,9 @@ fn run(scenario: &Scenario) -> Run {
         bin.display(),
         real_dir.display()
     );
-    let mut cmd = identity_shim_cmd(&shim_dir, &["--version"], &path, scenario.wait);
+    // A session launch: `--version` is a non-session passthrough, which posts
+    // no `invoked` beacon for `assert_invoked_only` to read.
+    let mut cmd = identity_shim_cmd(&shim_dir, &["hi"], &path, scenario.wait);
     cmd.env("QONTINUI_INSTALL_INTERCEPT_PORT", "1");
     if let Some(epoch) = clock {
         let bash_env = root.join("bash_env");
@@ -692,7 +694,7 @@ fn with_the_real_stat_an_old_symlink_to_a_fresh_target_waits() {
         real_dir.display()
     );
     let out = crate::process_helpers::output_with_timeout(
-        identity_shim_cmd(&shim_dir, &["--version"], &path, "10"),
+        identity_shim_cmd(&shim_dir, &["hi"], &path, "10"),
         BUDGET,
     )
     .unwrap();

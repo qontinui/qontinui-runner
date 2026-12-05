@@ -564,7 +564,8 @@ mod tests {
         let native =
             f("status=127 waited=0 error=PermissionDenied settings=true user_session_id=false");
         assert!(native.settings && !native.user_chose_session);
-        // The .cmd shim's extra `capture_failed=` token is skipped too.
+        // An extra token (an older .cmd shim sent `capture_failed=`) is
+        // skipped too.
         let cmd = f(
             "user_session_id=true settings=true mcp_config=false pinned=true capture_failed=true",
         );
