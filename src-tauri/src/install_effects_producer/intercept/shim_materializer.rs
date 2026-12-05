@@ -1699,6 +1699,1545 @@ fn newest_mtime(dir: &Path, dir_meta: Option<&std::fs::Metadata>) -> Option<std:
 mod tests {
     use super::*;
 
+    /// Review 28 A3: the two templates check a read in the same code pages:
+    /// the single-byte list and ranges, and 65001 (review 28 A1), and hold
+    /// the WRITE code page to the same list (review 29 A2). Extracted from
+    /// each template's own lines, so an edit to one alone fails here.
+    #[test]
+    fn cmd_shim_code_page_allow_lists_agree() {
+        fn list(body: &str, var: &str) -> (Vec<u32>, Vec<(u32, u32)>, usize) {
+            let (mut singles, mut ranges, mut utf8) = (Vec::new(), Vec::new(), 0);
+            let each = format!(") do if \"%{var}%\"==\"%%P\" set ");
+            let ge = format!("if %{var}% GEQ ");
+            let u8_line = format!("if \"%{var}%\"==\"65001\" ");
+            for line in body.lines() {
+                if let Some(rest) = line.strip_prefix("for %%P in (") {
+                    if let Some(end) = rest.find(&each) {
+                        singles.extend(
+                            rest[..end]
+                                .split_whitespace()
+                                .map(|n| n.parse::<u32>().unwrap()),
+                        );
+                    }
+                }
+                if let Some(rest) = line.strip_prefix(&ge) {
+                    let w: Vec<&str> = rest.split_whitespace().collect();
+                    assert_eq!(w.get(3), Some(&"LEQ"), "{line}");
+                    ranges.push((w[0].parse().unwrap(), w[4].parse().unwrap()));
+                }
+                if line.starts_with(&u8_line) {
+                    utf8 += 1;
+                }
+            }
+            singles.sort_unstable();
+            ranges.sort_unstable();
+            (singles, ranges, utf8)
+        }
+        let shim = list(SHIM_CMD, "CLS_RN");
+        let identity = list(IDENTITY_SHIM_CMD, "CP_AN");
+        // The write code page is held to the same list (review 29 A2).
+        assert_eq!(list(SHIM_CMD, "CLS_WN"), shim, "shim.cmd's write list");
+        assert_eq!(
+            list(IDENTITY_SHIM_CMD, "CP_WN"),
+            shim,
+            "identity's write list"
+        );
+        assert_eq!(
+            shim.1,
+            [(850, 866), (1250, 1258), (28591, 28606)],
+            "{shim:?}"
+        );
+        assert_eq!(shim.2, 1, "the 65001 read: {shim:?}");
+        assert_eq!(shim, identity);
+        for cp in [437, 708, 720, 20866, 21866] {
+            assert!(shim.0.contains(&cp), "{cp}: {shim:?}");
+        }
+    }
+
+    /// Review 29 A1: cmd's IF `==` compares linguistically, so U+FEFF, U+FE0F,
+    /// U+00AD and some 2500 other characters are equal to `""` there, U+204D
+    /// to a quote, U+205F to a space. No line that runs compares a substring
+    /// of argument text with `""`, and no character of it (`!C!`) is
+    /// compared with `==` at all: emptiness is `if defined`, a character's
+    /// class an ordinal substitution (`!C:x=!`).
+    ///
+    /// Review 30 A3, widened by reviews 31 to 34: every IF that compares
+    /// (`==`, EQU, NEQ, LSS, LEQ, GTR, GEQ) is found and parsed, and an
+    /// operand that may hold argument text must be on one of the lists
+    /// below: each EXACT line is followed by the substitution that makes it
+    /// exact and the test of what it left, and each LINGUISTIC one only
+    /// over-gates when it matches falsely (the install path, no pin, or a
+    /// dropped policy sha). It fails closed for the forms it models (review
+    /// 34, 35): an IF or FOR it cannot parse fails, argument text is the
+    /// default, and text a child cmd would parse fails, see [`analyse_cmd`].
+    /// It is a static model of cmd, not cmd: what it does not model is listed
+    /// in the commit message.
+    #[test]
+    fn cmd_shims_never_compare_argument_text_linguistically_with_empty() {
+        for (name, body) in [
+            ("shim.cmd", SHIM_CMD),
+            ("identity_shim.cmd", IDENTITY_SHIM_CMD),
+        ] {
+            for line in body.lines() {
+                let live = line.trim_start();
+                if live.to_ascii_lowercase().starts_with("rem") {
+                    continue;
+                }
+                let squeezed: String = live.chars().filter(|c| *c != ' ').collect();
+                assert!(
+                    !(squeezed.contains(":~") && squeezed.contains("!\"==\"\"")),
+                    "{name}: a substring compared with \"\": {line}"
+                );
+                assert!(
+                    !squeezed.contains("!C!==") && !squeezed.contains("!C!\"=="),
+                    "{name}: a character of the arguments compared with ==: {line}"
+                );
+            }
+            let failures = comparison_guard_failures(body);
+            assert!(failures.is_empty(), "{name}:\n{}", failures.join("\n"));
+        }
+        let all: Vec<&str> = SHIM_CMD
+            .lines()
+            .chain(IDENTITY_SHIM_CMD.lines())
+            .map(str::trim)
+            .collect();
+        for want in EXACT.iter().map(|(l, _, _)| l).chain(LINGUISTIC) {
+            assert!(
+                all.contains(want),
+                "an allow-list line no template holds: {want}"
+            );
+        }
+        // Review 32 A4: at EVERY occurrence, the exact line is followed by
+        // the substitution on the operand and literal it compared, and that
+        // by the test that nothing was left.
+        for (want, sub, test) in EXACT {
+            for at in (0..all.len()).filter(|&i| all[i] == *want) {
+                assert_eq!(
+                    all.get(at + 1).copied(),
+                    Some(*sub),
+                    "an exact line not followed by its substitution: {want}"
+                );
+                assert!(
+                    all.get(at + 2).is_some_and(|l| l.starts_with(test)),
+                    "an exact line's substitution not followed by its test: {want} / {:?}",
+                    all.get(at + 2)
+                );
+            }
+        }
+        assert!(
+            LINGUISTIC.iter().all(|l| l.contains("if /I ")),
+            "a linguistic line that is not IF /I"
+        );
+    }
+
+    /// One character of a logical line: the character, whether it is inside
+    /// double quotes, and whether a caret escaped it (the caret is dropped).
+    type Lexed = Vec<(char, bool, bool)>;
+
+    /// The blanks cmd splits an IF on, outside quotes and unescaped: blank,
+    /// tab, `,`, `;`, VT and FF (review 34). `=` splits only before the first
+    /// operand.
+    const CMD_DELIMS: &[char] = &[' ', '\t', ',', ';', '\u{b}', '\u{c}'];
+
+    /// The characters that end a word when looking for a command keyword.
+    /// `/` is one: cmd reads `set/p`, `for/f` and `if/I` as the keyword and
+    /// its switch (review 35 A5).
+    const KEYWORD_BREAKS: &[char] = &['=', '&', '|', '(', ')', '<', '>', '@', '/'];
+
+    /// The variables the templates read but never set, none of which holds
+    /// argument text. Every other variable is argument text unless every
+    /// assignment the templates make to it is clean ([`analyse_cmd`]).
+    /// - `PATH`, `TEMP`, `TMP`: the process environment (the PATH walk, the
+    ///   capture directory), never the arguments.
+    /// - `RANDOM`, `TIME`: cmd's dynamic values (or variables of those names
+    ///   in the environment), in the names of the capture and pre-call dirs.
+    /// - `QONTINUI_PINNED_SESSION_ID`, `QONTINUI_CLAUDE_HOOK_SETTINGS`,
+    ///   `QONTINUI_MCP_CONFIG`: set by the runner at spawn (the pin, a uuid;
+    ///   the hook and MCP config paths), read once into `PINNED` and the
+    ///   dispatch prefix.
+    /// - `QONTINUI_INSTALL_INTERCEPT_MODE`, `QONTINUI_INSTALL_OVERRIDE`: set
+    ///   by the runner or the user's own environment, read once into
+    ///   `MODE` / `OVERRIDE`.
+    const CLEAN_ENV: &[&str] = &[
+        "RANDOM",
+        "TIME",
+        "QONTINUI_PINNED_SESSION_ID",
+        "QONTINUI_CLAUDE_HOOK_SETTINGS",
+        "QONTINUI_MCP_CONFIG",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "QONTINUI_INSTALL_INTERCEPT_MODE",
+        "QONTINUI_INSTALL_OVERRIDE",
+    ];
+
+    /// The commands a `FOR /F` may read the output of and still hold no
+    /// argument text (as cmd reads the set, carets removed): `chcp` prints
+    /// the code page, a number in a fixed sentence.
+    const CLEAN_COMMANDS: &[&str] = &[r"'%SystemRoot%\System32\chcp.com 2>nul'"];
+
+    /// The modifier letters of `%~…`/`%%~…` (`$name:` is handled apart).
+    const CMD_MODIFIERS: &str = "fdpnxsatzFDPNXSATZ";
+
+    /// A comment or label line, which runs nothing.
+    fn is_rem_line(line: &str) -> bool {
+        let t = line.trim_start_matches([' ', '\t', '@']);
+        if t.starts_with(':') {
+            return true;
+        }
+        let low = t.to_ascii_lowercase();
+        low.starts_with("rem") && t[3..].chars().next().is_none_or(|c| " \t,;=/(".contains(c))
+    }
+
+    /// The template as cmd reads it: physical lines joined where a caret
+    /// outside quotes ends one (the next line's first character is then
+    /// escaped), each lexed into [`Lexed`] with its carets removed. A
+    /// comment line is `None`, and is never joined.
+    fn logical_lines(body: &str) -> Vec<(usize, Option<Lexed>, String)> {
+        let phys: Vec<&str> = body.lines().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < phys.len() {
+            let start = i;
+            if is_rem_line(phys[i]) {
+                out.push((start, None, phys[i].to_string()));
+                i += 1;
+                continue;
+            }
+            let mut chars: Lexed = Vec::new();
+            let mut raw = vec![phys[i]];
+            let mut quoted = false;
+            let mut escape = false;
+            loop {
+                let text: Vec<char> = phys[i].chars().collect();
+                let mut cont = false;
+                for (j, &c) in text.iter().enumerate() {
+                    if escape {
+                        chars.push((c, quoted, true));
+                        escape = false;
+                    } else if !quoted && c == '^' {
+                        if j + 1 == text.len() {
+                            cont = true;
+                        } else {
+                            escape = true;
+                        }
+                    } else {
+                        chars.push((c, quoted, false));
+                        if c == '"' {
+                            quoted = !quoted;
+                        }
+                    }
+                }
+                if cont && i + 1 < phys.len() {
+                    i += 1;
+                    raw.push(phys[i]);
+                    escape = true;
+                    continue;
+                }
+                break;
+            }
+            out.push((start, Some(chars), raw.join("\n")));
+            i += 1;
+        }
+        out
+    }
+
+    fn plain(chars: &[(char, bool, bool)]) -> String {
+        chars.iter().map(|(c, _, _)| c).collect()
+    }
+
+    /// An unquoted, unescaped character in `CMD_DELIMS` or `extra`.
+    fn splits(ch: (char, bool, bool), extra: &[char]) -> bool {
+        let (c, q, e) = ch;
+        !q && !e && c != '"' && (CMD_DELIMS.contains(&c) || extra.contains(&c))
+    }
+
+    /// The `(start, end)` ranges of the words of `chars`.
+    fn word_ranges(chars: &[(char, bool, bool)], extra: &[char]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut cur = None;
+        for (i, &ch) in chars.iter().enumerate() {
+            if splits(ch, extra) {
+                if let Some(b) = cur.take() {
+                    out.push((b, i));
+                }
+            } else if cur.is_none() {
+                cur = Some(i);
+            }
+        }
+        if let Some(b) = cur {
+            out.push((b, chars.len()));
+        }
+        out
+    }
+
+    /// The index just past every unquoted word equal to `kw`, any case and
+    /// wherever it stands (an `if` after `&`, `(`, `do` or another IF's
+    /// condition included): reading more words as keywords only fails more.
+    fn keyword_ends(chars: &[(char, bool, bool)], kw: &str) -> Vec<usize> {
+        word_ranges(chars, KEYWORD_BREAKS)
+            .into_iter()
+            .filter(|&(b, e)| {
+                plain(&chars[b..e]).eq_ignore_ascii_case(kw) && chars[b..e].iter().all(|c| !c.1)
+            })
+            .map(|(_, e)| e)
+            .collect()
+    }
+
+    /// Whether the word starting at `b` is text an ECHO prints, in the same
+    /// command (an `echo set X=1` assigns nothing). The command starts after
+    /// the nearest unquoted `&`, `|`, `(` or `)`, or `else` or `do` word
+    /// (review 35 A2: `(echo) else set X=…` and `in (echo) do set X=…` are
+    /// SETs), and after the conditions of the IFs that open it; `echo` must
+    /// be its first word (review 36 A3: in `if %M%==echo set X=…` the
+    /// `echo` is an operand, and the SET runs).
+    fn echoed(chars: &[(char, bool, bool)], b: usize) -> bool {
+        let live = |i: usize, set: &str| {
+            chars
+                .get(i)
+                .is_some_and(|&(c, q, e)| !q && !e && set.contains(c))
+        };
+        let mut k = b;
+        while k > 0 {
+            // The `&` of a handle redirection (`>&2`) ends no command.
+            if live(k - 1, "|()") || (live(k - 1, "&") && !(k > 1 && live(k - 2, "<>"))) {
+                break;
+            }
+            k -= 1;
+        }
+        // A redirection is no word of the command: its target (`nul` in
+        // `>nul`, `2` in `>&2`) and a handle written before it (`2>nul`).
+        let words: Vec<(usize, usize)> = word_ranges(&chars[k..b], KEYWORD_BREAKS)
+            .into_iter()
+            .filter(|&(wb, we)| {
+                let (wb, we) = (k + wb, k + we);
+                let target = wb > 0
+                    && (live(wb - 1, "<>") || (live(wb - 1, "&") && wb > 1 && live(wb - 2, "<>")));
+                let handle = we - wb == 1 && chars[wb].0.is_ascii_digit() && live(we, "<>");
+                !(target || handle)
+            })
+            .collect();
+        let word = |i: usize| {
+            words
+                .get(i)
+                .map(|&(wb, we)| plain(&chars[k + wb..k + we]).to_ascii_lowercase())
+        };
+        let mut at = (0..words.len())
+            .rposition(|i| matches!(word(i).as_deref(), Some("else" | "do")))
+            .map_or(0, |i| i + 1);
+        // Past each IF's condition: `/I` (read as `I`, `/` splits) and
+        // `not` in any order, then `defined`/`exist`/`errorlevel`/
+        // `cmdextversion` and one operand, or two operands with an EQU..GEQ
+        // between them (`==` splits, as `=` does).
+        while word(at).as_deref() == Some("if") {
+            at += 1;
+            while matches!(word(at).as_deref(), Some("i" | "not")) {
+                at += 1;
+            }
+            if matches!(
+                word(at).as_deref(),
+                Some("defined" | "exist" | "errorlevel" | "cmdextversion")
+            ) {
+                at += 2;
+            } else {
+                at += 1;
+                if matches!(
+                    word(at).as_deref(),
+                    Some("equ" | "neq" | "lss" | "leq" | "gtr" | "geq")
+                ) {
+                    at += 1;
+                }
+                at += 1;
+            }
+        }
+        word(at).as_deref() == Some("echo")
+    }
+
+    /// What follows an IF keyword.
+    #[derive(Debug, PartialEq)]
+    enum IfCondition {
+        /// A comparison: the operator and its two operands as written.
+        Compare(&'static str, String, String),
+        /// `defined`, `exist`, `errorlevel` or `cmdextversion`.
+        Other,
+    }
+
+    /// The condition of the IF whose keyword ends at `at`, or `None` when it
+    /// cannot be parsed (which fails the guard). `/I` and `not` may come in
+    /// any order; `=` splits before the first operand only; an `==` glued to
+    /// either operand or standing apart, or EQU..GEQ standing apart, is the
+    /// operator.
+    fn parse_if(chars: &[(char, bool, bool)], at: usize) -> Option<IfCondition> {
+        const OPS: [&str; 6] = ["EQU", "NEQ", "LSS", "LEQ", "GTR", "GEQ"];
+        let n = chars.len();
+        let skip = |mut i: usize, eq: bool| {
+            let extra: &[char] = if eq { &['='] } else { &[] };
+            while i < n && splits(chars[i], extra) {
+                i += 1;
+            }
+            i
+        };
+        let word = |i: usize, eq: bool| {
+            let extra: &[char] = if eq { &['='] } else { &[] };
+            let mut j = i;
+            while j < n && !splits(chars[j], extra) {
+                j += 1;
+            }
+            j
+        };
+        let mut i = at;
+        loop {
+            i = skip(i, true);
+            if i >= n {
+                return None;
+            }
+            let w = plain(&chars[i..word(i, true)]).to_ascii_lowercase();
+            if w == "/i" || w == "not" {
+                i = word(i, true);
+                continue;
+            }
+            if ["defined", "exist", "errorlevel", "cmdextversion"].contains(&w.as_str()) {
+                return Some(IfCondition::Other);
+            }
+            break;
+        }
+        let next_word = |from: usize| {
+            let b = skip(from, false);
+            (b < n).then(|| (b, word(b, false)))
+        };
+        let j = word(i, false);
+        let first = &chars[i..j];
+        let eq_at = (0..first.len().saturating_sub(1)).find(|&k| {
+            first[k].0 == '=' && first[k + 1].0 == '=' && !first[k].1 && !first[k + 1].1
+        });
+        if let Some(k) = eq_at {
+            let mut right = plain(&first[k + 2..]);
+            if right.is_empty() {
+                let (b, e) = next_word(j)?;
+                right = plain(&chars[b..e]);
+            }
+            return Some(IfCondition::Compare("==", plain(&first[..k]), right));
+        }
+        let (ob, oe) = next_word(j)?;
+        let op = &chars[ob..oe];
+        if op.len() >= 2 && op[..2].iter().all(|&(c, q, _)| c == '=' && !q) {
+            let mut right = plain(&op[2..]);
+            if right.is_empty() {
+                let (b, e) = next_word(oe)?;
+                right = plain(&chars[b..e]);
+            }
+            return Some(IfCondition::Compare("==", plain(first), right));
+        }
+        let op = plain(op).to_ascii_uppercase();
+        let op = OPS.into_iter().find(|o| *o == op)?;
+        let (b, e) = next_word(oe)?;
+        Some(IfCondition::Compare(op, plain(first), plain(&chars[b..e])))
+    }
+
+    /// At `text[i]`, just past a `%%`: the FOR letters cmd may read there
+    /// (`%%L`, `%%~L`, `%%~dpL`, `%%~$PATH:L`). Each modifier letter is a
+    /// candidate too, since a FOR variable of that name would be read.
+    fn for_var_candidates(text: &[char], i: usize) -> Vec<char> {
+        match text.get(i) {
+            None => return Vec::new(),
+            Some('~') => {}
+            Some(&c) => return vec![c],
+        }
+        let mut j = i + 1;
+        let mut out = Vec::new();
+        while let Some(&c) = text.get(j) {
+            if c == '$' {
+                match text[j..].iter().position(|&x| x == ':') {
+                    Some(k) => j += k + 1,
+                    None => break,
+                }
+            } else if CMD_MODIFIERS.contains(c) {
+                out.push(c);
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(&c) = text.get(j) {
+            out.push(c);
+        }
+        out
+    }
+
+    /// What a template proves clean: variable names (upper case), FOR
+    /// letters, and every FOR letter a template defines.
+    struct Clean {
+        vars: std::collections::BTreeSet<String>,
+        fors: std::collections::BTreeSet<char>,
+        defined: std::collections::BTreeSet<char>,
+    }
+
+    /// The expansions in `text` (carets removed) that may carry argument
+    /// text: a positional argument (`%1`..`%9`, `%~…1`, `%*`; `%0` is the
+    /// script), a FOR variable or a variable (`%v%`, `%v:…%`, `!v!`,
+    /// `!v:…!`) that is not proven clean, and any name built from another
+    /// expansion (`!%%V!`). Runs of `%` are read in pairs (`%%%1` is a `%`
+    /// then `%1`), and the text is read again with each `%%` halved, as a
+    /// CALL expands it.
+    fn tainted(text: &str, clean: &Clean) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = tainted_once(&chars, clean);
+        if text.contains("%%") {
+            let halved: Vec<char> = text.replace("%%", "%").chars().collect();
+            out.extend(tainted_once(&halved, clean));
+        }
+        out
+    }
+
+    fn tainted_once(t: &[char], clean: &Clean) -> Vec<String> {
+        let mut out = Vec::new();
+        let n = t.len();
+        let mut i = 0;
+        while i < n {
+            if t[i] != '%' {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < n && t[j] == '%' {
+                j += 1;
+            }
+            let run = j - i;
+            if run >= 2 {
+                let cands = for_var_candidates(t, j);
+                for (x, v) in cands.iter().enumerate() {
+                    let last = x + 1 == cands.len();
+                    if !clean.fors.contains(v) && (last || clean.defined.contains(v)) {
+                        out.push(format!("%%{v}"));
+                    }
+                }
+            }
+            i = j;
+            if run % 2 == 0 {
+                continue;
+            }
+            // The odd `%` opens an expansion at t[j].
+            match t.get(j) {
+                Some('*') => {
+                    out.push("%*".to_string());
+                    i = j + 1;
+                }
+                Some('~') => {
+                    let mut m = j + 1;
+                    while m < n && (t[m].is_ascii_alphabetic() || t[m] == '$' || t[m] == ':') {
+                        m += 1;
+                    }
+                    // Not followed by a digit, it is no argument: cmd
+                    // refuses the line.
+                    if let Some(d) = t.get(m).filter(|d| d.is_ascii_digit()) {
+                        if *d != '0' {
+                            out.push(format!("%~{d}"));
+                        }
+                        i = m + 1;
+                    } else {
+                        i = j + 1;
+                    }
+                }
+                Some(d) if d.is_ascii_digit() => {
+                    if *d != '0' {
+                        out.push(format!("%{d}"));
+                    }
+                    i = j + 1;
+                }
+                Some(_) => {
+                    if let Some(close) = t[j..].iter().position(|&c| c == '%') {
+                        let inner: String = t[j..j + close].iter().collect();
+                        let name = inner.split(':').next().unwrap_or_default();
+                        if !clean.vars.contains(&name.to_ascii_uppercase()) {
+                            out.push(format!("%{name}%"));
+                        }
+                        i = j + close + 1;
+                    }
+                }
+                None => {}
+            }
+        }
+        // Delayed expansion, `!` paired left to right.
+        let mut i = 0;
+        while let Some(a) = t[i..].iter().position(|&c| c == '!').map(|a| a + i) {
+            let Some(b) = t[a + 1..].iter().position(|&c| c == '!').map(|b| b + a + 1) else {
+                break;
+            };
+            let inner: String = t[a + 1..b].iter().collect();
+            let name = inner.split(':').next().unwrap_or_default();
+            if name.contains('%') || !clean.vars.contains(&name.to_ascii_uppercase()) {
+                out.push(format!("!{name}!"));
+            }
+            i = b + 1;
+        }
+        out
+    }
+
+    /// Where a FOR's values come from.
+    #[derive(Debug, PartialEq)]
+    enum ForSource {
+        /// Its set, read as text (expansions in it decide).
+        Text,
+        /// A file (`FOR /F` over a file, `usebackq` or not), a wildcard, or
+        /// a header the guard cannot parse: argument text.
+        Opaque,
+        /// The output of the command named.
+        Command,
+    }
+
+    /// A FOR header: every letter it defines (`tokens=` defines the letters
+    /// after its own), where its values come from, and its set.
+    struct ForHeader {
+        letters: Vec<char>,
+        source: ForSource,
+        set: String,
+    }
+
+    /// The FOR whose keyword ends at `at`. Any blanks may stand between its
+    /// words; its set must open and close on the (joined) line. `None` when
+    /// it cannot be parsed: then every letter after a `%%` in the rest of
+    /// the line is taken as defined from argument text.
+    fn parse_for(chars: &[(char, bool, bool)], at: usize) -> Option<ForHeader> {
+        let n = chars.len();
+        let skip = |mut i: usize| {
+            while i < n && splits(chars[i], &['=']) {
+                i += 1;
+            }
+            i
+        };
+        let word = |i: usize| {
+            let mut j = i;
+            while j < n && !splits(chars[j], &['=']) {
+                j += 1;
+            }
+            j
+        };
+        let (mut f, mut l) = (false, false);
+        let mut opts = String::new();
+        let mut i = skip(at);
+        let mut j = word(i);
+        loop {
+            let w = plain(&chars[i..j]).to_ascii_lowercase();
+            if !["/f", "/r", "/d", "/l"].contains(&w.as_str()) {
+                break;
+            }
+            f |= w == "/f";
+            l |= w == "/l";
+            i = skip(j);
+            j = word(i);
+            if w == "/f" || w == "/r" {
+                let next = plain(&chars[i..j]);
+                if !next.is_empty() && !next.starts_with('%') && !next.starts_with('/') {
+                    if w == "/f" {
+                        opts = next;
+                    }
+                    i = skip(j);
+                    j = word(i);
+                }
+            }
+        }
+        let var_word: Vec<char> = plain(&chars[i..j]).chars().collect();
+        if var_word.len() != 3 || var_word[..2] != ['%', '%'] {
+            return None;
+        }
+        let var = var_word[2];
+        i = skip(j);
+        j = word(i);
+        let w = plain(&chars[i..j]).to_ascii_lowercase();
+        if w == "in" {
+            i = skip(j);
+        } else if w.starts_with("in(") {
+            i += 2;
+        } else {
+            return None;
+        }
+        if i >= n || chars[i].0 != '(' || chars[i].1 {
+            return None;
+        }
+        let close = (i + 1..n).find(|&k| chars[k].0 == ')' && !chars[k].1 && !chars[k].2)?;
+        let set_chars = &chars[i + 1..close];
+        let set = plain(set_chars).trim_matches(CMD_DELIMS).to_string();
+        let mut letters = vec![var];
+        let source = if f {
+            let low = opts.to_ascii_lowercase();
+            if let Some(at) = low.find("tokens=") {
+                let spec: String = low[at + 7..]
+                    .chars()
+                    .take_while(|c| *c != ' ' && *c != '"')
+                    .collect();
+                let count = token_count(&spec).unwrap_or(52);
+                for t in 1..count.max(1) {
+                    letters.extend(char::from_u32(var as u32 + t as u32));
+                }
+            }
+            let usebackq = low.contains("usebackq");
+            match (usebackq, set.chars().next()) {
+                (true, Some('\'')) | (false, Some('"')) => ForSource::Text,
+                (false, Some('\'')) | (true, Some('`')) => ForSource::Command,
+                _ => ForSource::Opaque,
+            }
+        } else if !l
+            && set_chars
+                .iter()
+                .any(|&(c, q, _)| !q && (c == '*' || c == '?'))
+        {
+            ForSource::Opaque
+        } else {
+            ForSource::Text
+        };
+        Some(ForHeader {
+            letters,
+            source,
+            set,
+        })
+    }
+
+    /// How many variables a `tokens=` spec defines (`1,2` and `1*` two,
+    /// `1-3` three), or `None` when it cannot be read.
+    fn token_count(spec: &str) -> Option<usize> {
+        let mut count = 0;
+        for part in spec.split(',') {
+            let part = part.trim();
+            let star = part.ends_with('*');
+            let part = part.trim_end_matches('*');
+            if let Some((a, b)) = part.split_once('-') {
+                let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
+                count += (b + 1).saturating_sub(a);
+            } else if !part.is_empty() {
+                part.parse::<usize>().ok()?;
+                count += 1;
+            }
+            count += usize::from(star);
+        }
+        Some(count)
+    }
+
+    /// A SET a template makes: the name (upper case) and the value, `None`
+    /// for `set /p` (whatever is typed). `set /a` targets hold a number.
+    struct Assignment {
+        name: String,
+        value: Option<String>,
+        line: usize,
+    }
+
+    /// The SET commands on a logical line (an ECHO's text excepted).
+    fn assignments(chars: &[(char, bool, bool)], line: usize) -> Vec<Assignment> {
+        let mut out = Vec::new();
+        for at in keyword_ends(chars, "set") {
+            if echoed(chars, at - 3) {
+                continue;
+            }
+            let mut i = at;
+            while i < chars.len() && splits(chars[i], &[]) {
+                i += 1;
+            }
+            let rest = &chars[i..];
+            let end = rest
+                .iter()
+                .position(|&(c, q, e)| !q && !e && "&|)".contains(c))
+                .unwrap_or(rest.len());
+            let p = plain(&rest[..end]);
+            let low = p.to_ascii_lowercase();
+            if low.starts_with("/a") {
+                out.extend(
+                    arithmetic_targets(&p[2..])
+                        .into_iter()
+                        .map(|name| Assignment {
+                            name,
+                            value: Some(String::new()),
+                            line,
+                        }),
+                );
+                continue;
+            }
+            if low.starts_with("/p") {
+                let name = p[2..].trim_start().trim_start_matches('"');
+                let name = name.split('=').next().unwrap_or_default();
+                out.push(Assignment {
+                    name: name.trim().to_ascii_uppercase(),
+                    value: None,
+                    line,
+                });
+                continue;
+            }
+            let mut s = p.trim_start();
+            if let Some(q) = s.strip_prefix('"') {
+                s = q.rfind('"').map_or(q, |last| &q[..last]);
+            }
+            if let Some((name, value)) = s.split_once('=') {
+                out.push(Assignment {
+                    name: name.trim().to_ascii_uppercase(),
+                    value: Some(value.to_string()),
+                    line,
+                });
+            }
+        }
+        out
+    }
+
+    /// The variables a `set /a` expression assigns (`X=…`, `X+=…`, `X<<=…`).
+    fn arithmetic_targets(expr: &str) -> Vec<String> {
+        let c: Vec<char> = expr.chars().collect();
+        let ident = |x: char| x.is_ascii_alphanumeric() || "_.$#@".contains(x);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            if !(c[i].is_ascii_alphabetic() || c[i] == '_') || (i > 0 && ident(c[i - 1])) {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < c.len() && ident(c[j]) {
+                j += 1;
+            }
+            let name: String = c[i..j].iter().collect();
+            let mut k = j;
+            while k < c.len() && c[k].is_whitespace() {
+                k += 1;
+            }
+            let rest: String = c[k..].iter().collect();
+            let op_len = ["<<=", ">>="]
+                .iter()
+                .find(|o| rest.starts_with(*o))
+                .map(|o| o.len())
+                .or_else(|| {
+                    let mut it = rest.chars();
+                    match (it.next(), it.next()) {
+                        (Some('='), next) if next != Some('=') => Some(1),
+                        (Some(o), Some('=')) if "-+*/%&|^".contains(o) => Some(2),
+                        _ => None,
+                    }
+                });
+            if op_len.is_some() {
+                out.push(name.to_ascii_uppercase());
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// A comparison with argument text in an operand: its line number, its
+    /// text, its operator and the expansions that tainted it.
+    type TaintedComparison = (usize, String, &'static str, Vec<String>);
+
+    /// Whether a line starts a `cmd` (review 35 A5): a `cmd`, `cmd.exe` or
+    /// `…\cmd.exe` word followed by a switch (`/c`, `/k`, `/d`) or after a
+    /// pipe, or any `%ComSpec%` / `!ComSpec!`, outside an ECHO's text. The
+    /// child parses its command text afresh, out of the guard's sight.
+    fn starts_cmd(chars: &[(char, bool, bool)]) -> bool {
+        let text = plain(chars).to_ascii_lowercase();
+        if text.contains("%comspec") || text.contains("!comspec") {
+            return true;
+        }
+        word_ranges(chars, KEYWORD_BREAKS)
+            .into_iter()
+            .any(|(b, e)| {
+                let w = plain(&chars[b..e]).replace('"', "").to_ascii_lowercase();
+                let is_cmd = w == "cmd"
+                    || w == "cmd.exe"
+                    || w.ends_with("\\cmd.exe")
+                    || w.ends_with("\\cmd")
+                    || w.ends_with("/cmd.exe");
+                if !is_cmd || echoed(chars, b) {
+                    return false;
+                }
+                let next = chars[e..].iter().find(|&&ch| !splits(ch, &[]));
+                let prev = chars[..b].iter().rev().find(|&&ch| !splits(ch, &[]));
+                next.is_some_and(|&(c, q, _)| c == '/' && !q)
+                    || prev.is_some_and(|&(c, q, e)| c == '|' && !q && !e)
+            })
+    }
+
+    /// The label lines that can run (review 35 A4): one inside a
+    /// parenthesized block (there a label line after another label line is
+    /// a command), and one holding an unquoted `&` or `|`. The block depth
+    /// counts the unquoted, unescaped parentheses of the lines that run.
+    fn label_problems(lines: &[(usize, Option<Lexed>, String)]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut depth = 0_i64;
+        for (at, chars, raw) in lines {
+            match chars {
+                Some(chars) => {
+                    for &(c, q, e) in chars {
+                        if !q && !e && c == '(' {
+                            depth += 1;
+                        } else if !q && !e && c == ')' {
+                            depth = (depth - 1).max(0);
+                        }
+                    }
+                }
+                None if raw.trim_start_matches([' ', '\t', '@']).starts_with(':') => {
+                    if depth > 0 {
+                        out.push(format!("line {}: a label inside a block: {raw}", at + 1));
+                    }
+                    let mut quoted = false;
+                    let mut escape = false;
+                    for c in raw.chars() {
+                        if escape {
+                            escape = false;
+                        } else if c == '^' && !quoted {
+                            escape = true;
+                        } else if c == '"' {
+                            quoted = !quoted;
+                        } else if !quoted && (c == '&' || c == '|') {
+                            out.push(format!("line {}: a label holding {c}: {raw}", at + 1));
+                            break;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The variables whose value holds an operator (`^ & | < > ( )`) outside
+    /// quotes, or an unpaired quote, directly or through a `%NAME%` or
+    /// `!NAME!` of another such variable (review 35 A3, 36 A4), and every
+    /// variable whose value is argument text, or read by `set /p` (review 36
+    /// A4): the user can type an operator. cmd expands `%NAME%` before it
+    /// splits a line, so expanding one changes how the line is read.
+    fn operator_vars(sets: &[Assignment], clean: &Clean) -> std::collections::BTreeSet<String> {
+        let bears = |value: &str| {
+            let mut quoted = false;
+            for c in value.chars() {
+                if c == '"' {
+                    quoted = !quoted;
+                } else if !quoted && "^&|<>()".contains(c) {
+                    return true;
+                }
+            }
+            quoted
+        };
+        let mut out: std::collections::BTreeSet<String> = sets
+            .iter()
+            .filter(|s| {
+                s.value
+                    .as_deref()
+                    .is_none_or(|v| bears(v) || !tainted(v, clean).is_empty())
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        loop {
+            let before = out.len();
+            for s in sets {
+                let Some(v) = &s.value else { continue };
+                let chars: Vec<char> = v.chars().collect();
+                if percent_names(&chars)
+                    .iter()
+                    .chain(&bang_names(v))
+                    .any(|n| out.contains(n))
+                {
+                    out.insert(s.name.clone());
+                }
+            }
+            if out.len() == before {
+                return out;
+            }
+        }
+    }
+
+    /// The names (upper case) a value expands as `!NAME!` or `!NAME:…!`.
+    fn bang_names(v: &str) -> Vec<String> {
+        v.split('!')
+            .skip(1)
+            .step_by(2)
+            .map(|inner| inner.split(':').next().unwrap_or_default())
+            .filter(|n| !n.is_empty())
+            .map(str::to_ascii_uppercase)
+            .collect()
+    }
+
+    /// Whether `chars` holds a pipe: an unquoted, unescaped `|` that is not
+    /// half of a `||`.
+    fn has_pipe(chars: &[(char, bool, bool)]) -> bool {
+        let bar = |i: usize| chars.get(i).is_some_and(|&(c, q, e)| c == '|' && !q && !e);
+        (0..chars.len()).any(|i| bar(i) && !bar(i + 1) && !(i > 0 && bar(i - 1)))
+    }
+
+    /// The names (upper case) a line expands as `%NAME%` or `%NAME:…%` in
+    /// cmd's first pass: runs of `%` read in pairs, as [`tainted_once`] reads
+    /// them.
+    fn percent_names(t: &[char]) -> Vec<String> {
+        let mut out = Vec::new();
+        let n = t.len();
+        let mut i = 0;
+        while i < n {
+            if t[i] != '%' {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < n && t[j] == '%' {
+                j += 1;
+            }
+            let run = j - i;
+            i = j;
+            if run % 2 == 0 {
+                continue;
+            }
+            match t.get(j) {
+                Some(c) if c.is_ascii_digit() || *c == '*' || *c == '~' => i = j + 1,
+                Some(_) => {
+                    if let Some(close) = t[j..].iter().position(|&c| c == '%') {
+                        let inner: String = t[j..j + close].iter().collect();
+                        let name = inner.split(':').next().unwrap_or_default();
+                        out.push(name.to_ascii_uppercase());
+                        i = j + close + 1;
+                    }
+                }
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// What the guard reads in a template: each comparison with argument
+    /// text in an operand (its line, its text and what tainted it), and the
+    /// lines it fails outright.
+    ///
+    /// Argument text is the DEFAULT (review 34). A variable is clean only
+    /// when it is in [`CLEAN_ENV`], or the template sets it and no SET to it
+    /// (`set /p` included) takes a value with argument text in it; a FOR
+    /// letter only when every FOR that defines it reads a clean set (not a
+    /// file, a wildcard or a command outside [`CLEAN_COMMANDS`]). Both are
+    /// computed together until nothing changes, so a copy of argument text
+    /// under a new name (`set "MYV=!TOK!"`) is argument text too. It fails:
+    /// a line that runs holding a character outside printable ASCII and tab
+    /// (no unlisted delimiter can hide there), an IF it cannot parse, and a
+    /// SET to a name built from an expansion whose value is argument text.
+    /// Review 35 adds: a FOR it cannot parse, a `FOR /F` over a command
+    /// outside [`CLEAN_COMMANDS`] (its IFs run in a child cmd the guard does
+    /// not read), a `cmd` it starts ([`starts_cmd`]), a label line inside a
+    /// parenthesized block or holding an unquoted `&` or `|` (both can run;
+    /// [`label_problems`]), and a `%NAME%` expansion of a variable whose
+    /// value holds an operator or an unpaired quote, which cmd expands
+    /// before it splits the line ([`operator_vars`]). Review 36 adds: that
+    /// variable may hold argument text, or take its operator through a
+    /// `!NAME!`, and a pipe line with argument text on either side fails
+    /// (each side is a child cmd); the one FOR /F command a template runs is
+    /// on [`CLEAN_COMMANDS`].
+    ///
+    /// It is a model of cmd, so it fails closed for the forms it models
+    /// only; the residue is in the commit message.
+    fn analyse_cmd(body: &str) -> (Vec<TaintedComparison>, Vec<String>) {
+        let lines = logical_lines(body);
+        let mut problems = label_problems(&lines);
+        let mut fors: Vec<ForHeader> = Vec::new();
+        let mut sets: Vec<Assignment> = Vec::new();
+        for (at, chars, raw) in &lines {
+            let Some(chars) = chars else { continue };
+            if starts_cmd(chars) {
+                problems.push(format!("line {}: starts a cmd: {raw}", at + 1));
+            }
+            if let Some(c) = raw
+                .chars()
+                .find(|c| !(c.is_ascii_graphic() || *c == ' ' || *c == '\t' || *c == '\n'))
+            {
+                problems.push(format!(
+                    "line {}: {c:?} outside printable ASCII: {raw}",
+                    at + 1
+                ));
+            }
+            for end in keyword_ends(chars, "for") {
+                let header = parse_for(chars, end);
+                match &header {
+                    // A `for` word in an ECHO's text is no FOR.
+                    None if echoed(chars, end - 3) => {}
+                    None => problems.push(format!(
+                        "line {}: a FOR the guard cannot parse: {raw}",
+                        at + 1
+                    )),
+                    Some(f)
+                        if f.source == ForSource::Command
+                            && !CLEAN_COMMANDS.contains(&f.set.as_str()) =>
+                    {
+                        problems.push(format!(
+                            "line {}: a FOR /F over a command not on CLEAN_COMMANDS ({:?}): {raw}",
+                            at + 1,
+                            f.set
+                        ))
+                    }
+                    Some(_) => {}
+                }
+                fors.push(header.unwrap_or_else(|| {
+                    let rest: Vec<char> = plain(&chars[end..]).chars().collect();
+                    let mut letters = Vec::new();
+                    for k in 0..rest.len().saturating_sub(1) {
+                        if rest[k] == '%' && rest[k + 1] == '%' {
+                            letters.extend(for_var_candidates(&rest, k + 2));
+                        }
+                    }
+                    ForHeader {
+                        letters,
+                        source: ForSource::Opaque,
+                        set: String::new(),
+                    }
+                }));
+            }
+            sets.extend(assignments(chars, at + 1));
+        }
+        let defined: std::collections::BTreeSet<char> =
+            fors.iter().flat_map(|f| f.letters.clone()).collect();
+        let computed = |name: &str| name.contains('%') || name.contains('!');
+        let mut clean = Clean {
+            vars: CLEAN_ENV
+                .iter()
+                .map(|v| v.to_string())
+                .chain(sets.iter().map(|s| s.name.clone()).filter(|n| !computed(n)))
+                .collect(),
+            fors: defined.clone(),
+            defined,
+        };
+        loop {
+            let mut changed = false;
+            for f in &fors {
+                let dirty = match f.source {
+                    ForSource::Opaque => true,
+                    ForSource::Command => !CLEAN_COMMANDS.contains(&f.set.as_str()),
+                    ForSource::Text => !tainted(&f.set, &clean).is_empty(),
+                };
+                if dirty {
+                    for v in &f.letters {
+                        changed |= clean.fors.remove(v);
+                    }
+                }
+            }
+            for s in &sets {
+                if clean.vars.contains(&s.name)
+                    && s.value
+                        .as_ref()
+                        .is_none_or(|v| !tainted(v, &clean).is_empty())
+                {
+                    clean.vars.remove(&s.name);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let operators = operator_vars(&sets, &clean);
+        for (at, chars, raw) in &lines {
+            let Some(chars) = chars else { continue };
+            let raw_chars: Vec<char> = raw.chars().collect();
+            for name in percent_names(&raw_chars) {
+                if operators.contains(&name) {
+                    problems.push(format!(
+                        "line {}: %{name}% expands an operator or a quote before cmd splits the line",
+                        at + 1
+                    ));
+                }
+            }
+            // Each side of a pipe runs in a child cmd, which parses the text
+            // it is handed again (review 36 A2: `echo !PRERESP! | findstr`).
+            if has_pipe(chars) {
+                let why = tainted(&plain(chars), &clean);
+                if !why.is_empty() {
+                    problems.push(format!(
+                        "line {}: a pipe beside argument text ({}): {raw}",
+                        at + 1,
+                        why.join(", ")
+                    ));
+                }
+            }
+        }
+        for s in &sets {
+            if computed(&s.name)
+                && s.value
+                    .as_ref()
+                    .is_none_or(|v| !tainted(v, &clean).is_empty())
+            {
+                problems.push(format!(
+                    "line {}: a SET to a computed name ({}) from argument text",
+                    s.line, s.name
+                ));
+            }
+        }
+        let mut found = Vec::new();
+        for (at, chars, raw) in &lines {
+            let Some(chars) = chars else { continue };
+            for end in keyword_ends(chars, "if") {
+                match parse_if(chars, end) {
+                    None => problems.push(format!(
+                        "line {}: an IF the guard cannot parse: {raw}",
+                        at + 1
+                    )),
+                    Some(IfCondition::Other) => {}
+                    Some(IfCondition::Compare(op, left, right)) => {
+                        let mut why = tainted(&left, &clean);
+                        why.extend(tainted(&right, &clean));
+                        if !why.is_empty() {
+                            found.push((at + 1, plain(chars).trim().to_string(), op, why));
+                        }
+                    }
+                }
+            }
+        }
+        (found, problems)
+    }
+
+    /// Every way `body` fails the comparison guard: the lines
+    /// [`analyse_cmd`] fails, and each comparison on argument text whose
+    /// line is on neither list.
+    fn comparison_guard_failures(body: &str) -> Vec<String> {
+        let (found, mut problems) = analyse_cmd(body);
+        for (line, text, op, why) in found {
+            if !(EXACT.iter().any(|(l, _, _)| *l == text) || LINGUISTIC.contains(&text.as_str())) {
+                problems.push(format!(
+                    "line {line}: {op} on argument text ({}), not on the allow-list: {text}",
+                    why.join(", ")
+                ));
+            }
+        }
+        problems
+    }
+
+    /// Every spelling the guard must fail, appended to each template (where
+    /// TOK, the capture and the FOR letters are argument text), and the
+    /// negative controls it must pass. The probes of reviews 30 to 34 are
+    /// here, each measured to run as a comparison in cmd or to be refused
+    /// by it.
+    #[test]
+    fn the_comparison_guard_reads_every_operand_form() {
+        const MUST_FAIL: &[&str] = &[
+            // reviews 30-32
+            "if !TOK!==x set A=1",
+            "if [!TOK:~0,2!]==[--] set A=1",
+            r#"if "!TX!" EQU "x" set A=1"#,
+            "if !QL_S:~3,1! NEQ 0 set A=1",
+            "if !LEN_REST! GTR 3 set A=1",
+            r#"if "!TZ!"=="" set A=1"#,
+            "if 3 geq !TV! set A=1",
+            r#"if "!TOK!" == "x" set A=1"#,
+            r#"if "!TOK!" =="x" set A=1"#,
+            r#"if "!TOK! x"=="y" set A=1"#,
+            "if [!TOK!] == [x] set A=1",
+            r#"if "x" == "!TOK!" set A=1"#,
+            // review 33
+            r#"if "!TOK!" , == , "x" set A=1"#,
+            r#"if "!TOK!";EQU;"x" set A=1"#,
+            r#"if "!TOK!" , EQU , "x" set A=1"#,
+            r#"set Q=^"&if "!TOK!"=="x" set A=1"#,
+            r#"echo ^"& if "!TOK!"=="x" set A=1"#,
+            r#"if ;"!TOK!";==;"x"; set A=1"#,
+            r#"if /I="!TOK!"=="x" set A=1"#,
+            r#"if not="!TOK!"=="x" set A=1"#,
+            r#"if "x"==="!TOK!" set A=1"#,
+            r#"if "!tok!"=="x" set A=1"#,
+            r#"if /I "!Tok:~0,2!"=="--" set A=1"#,
+            r#"if "%TOK%"=="x" set A=1"#,
+            r#"if "%tok:~0,2%"=="--" set A=1"#,
+            r#"if "%~1"=="x" set A=1"#,
+            r#"if "%*"=="x" set A=1"#,
+            r#"if "%%L"=="x" set A=1"#,
+            r#"if "%%~L"=="x" set A=1"#,
+            // review 34: continuation, escaped operators, VT/FF
+            "if \"!TOK!\"^\r\n==\"x\" echo HIT",
+            r#"if "!TOK!" E^QU "x" echo HIT"#,
+            r#"if "!TOK!"^=="x" echo HIT"#,
+            r#"if "!TOK!"=^="x" echo HIT"#,
+            "if \"!TOK!\"\u{b}==\u{b}\"x\" echo HIT",
+            "if \"!TOK!\"\u{b}EQU\u{b}\"x\" echo HIT",
+            "if \"!TOK!\"\u{c}EQU\u{c}\"x\" echo HIT",
+            "if \"!TOK!\"==^\r\n\"x\" echo HIT",
+            "if \"!TOK!\" ^\r\n == \"x\" echo HIT",
+            "if \"!TOK!\" ^\r\n EQU \"x\" echo HIT",
+            "if ^\r\n \"!TOK!\"==\"x\" echo HIT",
+            "if \"y\" == ^\r\n \"!TOK!\" echo HIT",
+            "if x == ^\r\n!TOK! echo HIT",
+            "if x EQU ^\r\n!TOK! echo HIT",
+            // review 34: operands
+            r#"if "%%%1"=="%%x" echo HIT"#,
+            r#"for %%V in (TOK) do if "!%%V!"=="x" echo HIT"#,
+            r#"for /f "tokens=1,2" %%A in ("a !TOK!") do if "%%B"=="x" echo HIT"#,
+            r#"for /f "tokens=1*" %%P in ("!TOK!") do if "%%Q"=="x" echo HIT"#,
+            r#"for /f "tokens=1-3" %%P in ("!TOK!") do if "%%R"=="x" echo HIT"#,
+            r#"for /f "delims=" %%Q in (%~dp0pf.txt) do if "%%Q"=="x" echo HIT"#,
+            "set \"MYV=!TOK!\"\r\nif \"!MYV!\"==\"x\" echo HIT",
+            r#"for %%Q in  ("!TOK!") do if "%%~Q"=="x" echo HIT"#,
+            "for %%Q in (\r\n\"!TOK!\"\r\n) do if \"%%~Q\"==\"x\" echo HIT",
+            r#"if "!TOK!"EQU"x" echo HIT"#,
+            "if \"!TOK!\"\t==\t\"x\" echo HIT",
+            r#"if "!TOK!",==,"x" echo HIT"#,
+            r#"if /I not "!TOK!"=="y" echo HIT"#,
+            r#"if not /I "!TOK!"=="X" echo HIT"#,
+            r#"call if "%%TOK%%"=="x" echo HIT"#,
+            r#"for %%L in ("!TOK!") do for /f "tokens=*" %%M in ("%%~L") do if "%%M"=="x" echo HIT"#,
+            r#"for %%Q in ("!TOK!") do if "%%~Qy"=="xy" echo HIT"#,
+            "for %%Q\tin (\"!TOK!\") do if \"%%~Q\"==\"x\" echo HIT",
+            r#"if "!TOK!"=EQU="x" echo HIT"#,
+            r#"if "!TOK!"=EQU "x" echo HIT"#,
+            r#"if "!TOK!" EQU="x" echo HIT"#,
+            r#"if "!TOK!"= EQU "x" echo HIT"#,
+            r#"if ="!TOK!" EQU "x" echo HIT"#,
+            r#"if "!TOK!"=="x"= echo HIT"#,
+            // further spellings of the same classes
+            "call set \"MYV=%%TOK%%\"\r\nif \"!MYV!\"==\"x\" set A=1",
+            "set /p MYV=<nul\r\nif \"!MYV!\"==\"x\" set A=1",
+            r#"if "!NEVER_SET_ANYWHERE!"=="x" set A=1"#,
+            r#"for %%Z in (*) do if "%%Z"=="x" set A=1"#,
+            r#"for /f %%Z in ('dir /b') do if "%%Z"=="x" set A=1"#,
+            r#"for /f "usebackq" %%Z in (`echo x`) do if "%%Z"=="x" set A=1"#,
+            r#"for /f "usebackq" %%Z in ("f.txt") do if "%%Z"=="x" set A=1"#,
+            r#"set "%%~1=!TOK!""#,
+            r#"i^f "!TOK!"=="x" set A=1"#,
+            r#"(if "!TOK!"=="x" set A=1)"#,
+            r#"set A=1&&if "!TOK!"=="x" set A=2"#,
+            r#"set A=1||if "!TOK!"=="x" set A=2"#,
+            r#"IF "!TOK!"=="x" set A=1"#,
+            r#"if "!T^OK!"=="x" set A=1"#,
+            r#"for %%P in ("!TOK!") do if "%%P"=="x" set A=1"#,
+            "set \"CP_OK=!TOK!\"\r\nif \"!CP_OK!\"==\"x\" set A=1",
+            r#"if "!TOK!"=="x""#,
+            r#"if "!TOK!""#,
+            "if",
+            "if \"!TOK!\"\u{a0}==\u{a0}\"x\" set A=1",
+            // review 35 A2: a SET after `(echo) else` or `in (echo) do`
+            "set \"MYV=1\"\r\nif \"a\"==\"b\" (echo) else set \"MYV=!TOK!\"\r\nif \"!MYV!\"==\"x\" set A=1",
+            "set \"MYV=1\"\r\nfor %%E in (echo) do set \"MYV=!TOK!\"\r\nif \"!MYV!\"==\"x\" set A=1",
+            "set \"MYV=1\"\r\nif \"a\"==\"b\" (echo x) else (set \"MYV=!TOK!\")\r\nif \"!MYV!\"==\"x\" set A=1",
+            // review 35 A3: a variable expanded before the line is split
+            "set \"OP_AMP=&\"\r\necho x%OP_AMP%if \"!TOK!\"==\"x\" set A=1",
+            "set Q=^\"\r\necho %Q%& if \"!TOK!\"==\"x\" set A=1",
+            "set \"OPV=a^&b\"\r\nset \"MORE=%OPV%\"\r\necho %MORE:~1%",
+            // review 35 A4: a label line that runs
+            "(\r\n:a\r\n:b & if \"!TOK!\"==\"x\" set A=1\r\n)",
+            "(\r\n::a\r\n::b & if \"!TOK!\"==\"x\" set A=1\r\n)",
+            "(\r\n:a\r\n:b\r\n)",
+            r#":c | if "!TOK!"=="x" set A=1"#,
+            // review 35 A5: a glued `set/p`, a FOR /F command and a child cmd
+            "set \"MYV=1\"\r\nset/p MYV=<nul\r\nif \"!MYV!\"==\"x\" set A=1",
+            r#"for /f %%A in ('if "!TOK!"^=^="x" echo HIT') do set A=1"#,
+            "for /f \"usebackq\" %%A in (`if 1==1 echo x`) do set A=1",
+            r#"cmd /d /c "if "!TOK!"=="x" echo HIT""#,
+            r#"cmd/c if "!TOK!"=="x" echo HIT"#,
+            r#"%ComSpec% /c if "!TOK!"=="x" echo HIT"#,
+            r#"echo if "!TOK!"=="x" echo HIT | cmd"#,
+            r#"C:\Windows\System32\cmd.exe /c if "!TOK!"=="x" echo HIT"#,
+            "for %%A in (a b",
+            // review 36 A3: `echo` as an IF operand is no ECHO
+            "set \"M=echo\"\r\nset \"Y=0\"\r\nif !M!==echo set \"Y=!TOK!\"\r\nif \"!Y!\"==\"x\" set A=1",
+            "set \"Y=0\"\r\nif %MODE%==echo set \"Y=!TOK!\"\r\nif \"!Y!\"==\"x\" set A=1",
+            "set \"M=echo\"\r\nset \"Y=0\"\r\nif /I not !M! EQU echo set \"Y=!TOK!\"\r\nif \"!Y!\"==\"x\" set A=1",
+            // review 36 A4: an operator through `!NAME!`, or argument text
+            "set \"OPV=a^&b\"\r\nset \"MORE=!OPV!\"\r\necho %MORE%",
+            "set \"MORE=!TOK!\"\r\necho %MORE%",
+            "set /p MORE=<nul\r\necho %MORE%",
+            // review 36 A2: argument text beside a pipe, or in a FOR /F command
+            "echo !TOK! | findstr x >nul",
+            "echo x | findstr \"!TOK!\" >nul",
+            "echo x|findstr %TOK%",
+            r#"for /f "usebackq delims=" %%R in (`curl -d "!TOK!" x`) do set "R=%%R""#,
+            r#"for /f %%R in ('echo !TOK! ^| findstr x') do set "R=%%R""#,
+        ];
+        for (name, body) in [
+            ("shim.cmd", SHIM_CMD),
+            ("identity_shim.cmd", IDENTITY_SHIM_CMD),
+        ] {
+            for line in MUST_FAIL {
+                let probe = format!("{body}\r\n{line}\r\n");
+                assert!(
+                    !comparison_guard_failures(&probe).is_empty(),
+                    "{name}: the guard passed {line:?}"
+                );
+            }
+        }
+        // Negative controls: clean operands, conditions that compare
+        // nothing, and an ECHO's text.
+        for (name, body, controls) in [
+            (
+                "shim.cmd",
+                SHIM_CMD,
+                &[
+                    r#"if "%CLS_WCP%%CLS_RCP%"=="6500165001" set "X=0""#,
+                    "set /a \"MYN=TOK\"\r\nif !MYN! GTR 0 set A=1",
+                ][..],
+            ),
+            (
+                "identity_shim.cmd",
+                IDENTITY_SHIM_CMD,
+                &[
+                    r#"if "%CP_WN%%CP_AN%"=="6500165001" set "X=0""#,
+                    r#"if "!CAPTURED!"=="1" set "RAW=!RAWOPS:~7,-15!""#,
+                    r#"if !DISP_LEN! GTR 7800 set "A=1""#,
+                    "set /a MYN+=1, MYM-=-2\r\nif !MYN! GTR !MYM! set A=1",
+                ][..],
+            ),
+        ] {
+            for line in controls.iter().chain(&[
+                r#"if "%%P"=="437" set X=1"#,
+                r#"for /f "delims==" %%A in ("a!TOK!b") do set "TV=%%A""#,
+                r#"if defined TOK set "A=1""#,
+                r#"if not defined TZ set "A=1""#,
+                r#"if exist "!TOK!" set "A=1""#,
+                "set \"MYV=1\"\r\nif \"!MYV!\"==\"1\" set A=1",
+                r#"for %%P in (1 2) do if "%%P"=="1" set "A=1""#,
+                "echo set CP_OK=!TOK! ^& done",
+                "echo run cmd /c to see",
+                ":label_at_top",
+                "for %%X in (cmd exe bat) do set \"A=%%X\"",
+                "set \"PLAIN=abc\"\r\necho %PLAIN%",
+                "echo x | findstr x >nul",
+                "ver >nul || set \"B=!TOK!\"",
+                r#"findstr /C:"x" <"!TOK!" >nul"#,
+                "if a==b echo set \"A=!TOK!\"",
+                "set \"OK2=abc\"\r\nset \"MORE2=!OK2!\"\r\necho %MORE2%",
+            ]) {
+                let probe = format!("{body}\r\n{line}\r\n");
+                let failures = comparison_guard_failures(&probe);
+                assert!(failures.is_empty(), "{name}: {line:?} failed: {failures:?}");
+            }
+        }
+        // The parse itself.
+        let lexed = |s: &str| logical_lines(s).remove(0).1.unwrap();
+        let cond = |s: &str| {
+            let l = lexed(s);
+            parse_if(&l, keyword_ends(&l, "if")[0])
+        };
+        assert_eq!(
+            cond(r#"if /I not "a"=="b" x"#),
+            Some(IfCondition::Compare("==", r#""a""#.into(), r#""b""#.into()))
+        );
+        assert_eq!(
+            cond("if 3 geq !TV! x"),
+            Some(IfCondition::Compare("GEQ", "3".into(), "!TV!".into()))
+        );
+        assert_eq!(cond("if not defined TZ x"), Some(IfCondition::Other));
+        assert_eq!(cond(r#"if "a"EQU"b" x"#), None);
+        assert_eq!(
+            for_var_candidates(&"~dpL".chars().collect::<Vec<_>>(), 0),
+            ['d', 'p', 'L']
+        );
+        assert_eq!(
+            for_var_candidates(&"~$PATH:E".chars().collect::<Vec<_>>(), 0),
+            ['E']
+        );
+        assert_eq!(
+            for_var_candidates(&"~Qy".chars().collect::<Vec<_>>(), 0),
+            ['Q']
+        );
+        assert_eq!(token_count("1,2"), Some(2));
+        assert_eq!(token_count("1*"), Some(2));
+        assert_eq!(token_count("2-4,6"), Some(4));
+        assert_eq!(token_count("x"), None);
+        assert_eq!(arithmetic_targets(r#""DISP_LEN-=-OPS_LEN""#), ["DISP_LEN"]);
+        assert_eq!(arithmetic_targets("A=B==C, D<<=1"), ["A", "D"]);
+        assert_eq!(
+            percent_names(&"%%A %X% %%Y%% %%%Z:~1% %1 %*".chars().collect::<Vec<_>>()),
+            ["X", "Z"]
+        );
+        let echo_at = |s: &str| {
+            let l = lexed(s);
+            let at = keyword_ends(&l, "set")[0] - 3;
+            echoed(&l, at)
+        };
+        assert!(echo_at("echo set X=1"));
+        assert!(echo_at("if a==b (echo set X=1)"));
+        assert!(!echo_at("if a==b (echo) else set X=1"));
+        assert!(!echo_at("for %%E in (echo) do set X=1"));
+        assert!(echo_at("for %%E in (x) do echo set X=1"));
+        // Review 36 A3: an IF's operand is not its command.
+        assert!(!echo_at("if %M%==echo set X=1"));
+        assert!(!echo_at("if a EQU echo set X=1"));
+        assert!(!echo_at("if /I not \"echo\"==\"echo\" set X=1"));
+        assert!(!echo_at("if defined echo set X=1"));
+        assert!(echo_at("if a==b echo set X=1"));
+        assert!(echo_at("if /I not a==b if exist f echo set X=1"));
+        assert!(echo_at("if a EQU b echo set X=1"));
+        assert!(echo_at(">&2 echo set X=1"));
+        assert!(echo_at("if a==b >&2 echo set X=1"));
+        assert!(echo_at("2>nul echo set X=1"));
+        assert!(!echo_at(">nul echo x & set X=1"));
+        assert!(has_pipe(&lexed("echo a | b")));
+        assert!(!has_pipe(&lexed("a || b")));
+        assert!(!has_pipe(&lexed("echo \"a|b\" ^| c")));
+        assert_eq!(bang_names("x!A!y!B:~1!z"), ["A", "B"]);
+    }
+
+    /// Comparisons on argument text made exact by the substitution on the
+    /// next line: a case-sensitive IF == (or IF /I ==, for a path) AND an
+    /// ordinal substitution that leaves nothing (review 30 A1, 31 A1). Each
+    /// is (the comparison, the substitution of the same operand by the same
+    /// literal, the start of the line that tests what it left).
+    const EXACT: &[(&str, &str, &str)] = &[
+        (
+            r#"for %%F in (!VALUE_FLAGS!) do if "!TOK!"=="%%F" ("#,
+            r#"set "TZ=!TOK:%%F=!""#,
+            "if not defined TZ ",
+        ),
+        (
+            r#"for %%F in (!VARIADIC_FLAGS!) do if "!TOK!"=="%%F" ("#,
+            r#"set "TZ=!TOK:%%F=!""#,
+            "if not defined TZ ",
+        ),
+        (
+            r#"if "!TOK!"=="--append-system-prompt-file" ("#,
+            r#"set "TZ=!TOK:--append-system-prompt-file=!""#,
+            "if not defined TZ ",
+        ),
+        (
+            r#"if "!TY!"=="--append-system-prompt-file" ("#,
+            r#"set "TZ=!TY:--append-system-prompt-file=!""#,
+            "if not defined TZ ",
+        ),
+        (
+            r#"for %%F in (!VALUE_FLAGS!) do if "!TLONG!"=="%%F" ("#,
+            r#"set "TZ=!TLONG:%%F=!""#,
+            "if not defined TZ ",
+        ),
+        (
+            r#"for %%F in (!VARIADIC_FLAGS!) do if "!TLONG!"=="%%F" ("#,
+            r#"set "TZ=!TLONG:%%F=!""#,
+            "if not defined TZ ",
+        ),
+        (
+            r#"if defined TP if defined QONTINUI_POLICY_DELIVERED_FILE if /I "!TP!"=="!QONTINUI_POLICY_DELIVERED_FILE!" ("#,
+            r#"for %%T in ("!QONTINUI_POLICY_DELIVERED_FILE!") do set "TZ=!TP:%%~T=!""#,
+            "if not defined TZ ",
+        ),
+    ];
+
+    /// Comparisons on argument text left linguistic (IF /I ==): a word that
+    /// only looks like one of these takes the install path, gets no pin, or
+    /// drops the policy sha, as the real word would; a byte-exact word
+    /// always matches (review 29 A1, 30 A3).
+    const LINGUISTIC: &[&str] = &[
+        r#"for %%F in (!CHOICE_FLAGS!) do if /I "!TOK!"=="%%F" set "USER_CHOSE=1""#,
+        r#"for %%F in (!CHOICE_FLAGS!) do if /I "!WD!"=="%%F" set "USER_CHOSE=1""#,
+        r#"for %%V in (%INSTALL_VERBS%) do if /I "!TOK!"=="%%V" set "INS=1""#,
+        r#"if /I "!TOK!"=="--system-prompt" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TOK!"=="--system-prompt-file" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TOK:~0,10!"=="--from-pr=" set "USER_CHOSE=1""#,
+        r#"if /I "!TOK:~0,11!"=="--teleport=" set "USER_CHOSE=1""#,
+        r#"if /I "!TOK:~0,13!"=="--session-id=" set "USER_CHOSE=1""#,
+        r#"if /I "!TOK:~0,16!"=="--system-prompt=" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TOK:~0,21!"=="--system-prompt-file=" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TOK:~0,8!"=="--cloud=" set "USER_CHOSE=1""#,
+        r#"if /I "!TOK:~0,9!"=="--remote=" set "USER_CHOSE=1""#,
+        r#"if /I "!TOK:~0,9!"=="--resume=" set "USER_CHOSE=1""#,
+        r#"if /I "!WD:~0,10!"=="--from-pr=" set "USER_CHOSE=1""#,
+        r#"if /I "!WD:~0,11!"=="--teleport=" set "USER_CHOSE=1""#,
+        r#"if /I "!WD:~0,13!"=="--session-id=" set "USER_CHOSE=1""#,
+        r#"if /I "!WD:~0,8!"=="--cloud=" set "USER_CHOSE=1""#,
+        r#"if /I "!WD:~0,9!"=="--remote=" set "USER_CHOSE=1""#,
+        r#"if /I "!WD:~0,9!"=="--resume=" set "USER_CHOSE=1""#,
+        r#"if defined WD for %%V in (%INSTALL_VERBS%) do if /I "!WD!"=="%%V" set "INS=1""#,
+        // A cluster's dash re-read as a long option (review 38 A1, A2): the
+        // same comparisons a whole token gets, and the same direction.
+        r#"for %%F in (!CHOICE_FLAGS!) do if /I "!TLONG!"=="%%F" set "USER_CHOSE=1""#,
+        r#"if /I "!TLONG!"=="--system-prompt" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TLONG!"=="--system-prompt-file" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TLONG:~0,10!"=="--from-pr=" set "USER_CHOSE=1""#,
+        r#"if /I "!TLONG:~0,11!"=="--teleport=" set "USER_CHOSE=1""#,
+        r#"if /I "!TLONG:~0,13!"=="--session-id=" set "USER_CHOSE=1""#,
+        r#"if /I "!TLONG:~0,16!"=="--system-prompt=" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TLONG:~0,21!"=="--system-prompt-file=" set "REPLACEMENT_PROMPT=1""#,
+        r#"if /I "!TLONG:~0,8!"=="--cloud=" set "USER_CHOSE=1""#,
+        r#"if /I "!TLONG:~0,9!"=="--remote=" set "USER_CHOSE=1""#,
+        r#"if /I "!TLONG:~0,9!"=="--resume=" set "USER_CHOSE=1""#,
+    ];
+
     #[test]
     fn enable_flag_truthiness() {
         for v in ["1", "true", "TRUE", "Yes", "on", " on "] {
@@ -2743,6 +4282,90 @@ mod resolve_wait_tests {
         );
     }
 
+    /// A non-session invocation (`--version`, `--help`, a management
+    /// subcommand FIRST) reaches the real tool untouched: no `--settings`, no
+    /// `--mcp-config`, no `--session-id`. A flag that is an option's VALUE, a
+    /// subcommand word anywhere but first, and a flag after `--` are sessions,
+    /// and are pinned. Mirrors `non_session_invocation` in the exe shim.
+    #[test]
+    fn identity_shim_passes_non_session_invocations_through_untouched() {
+        for argv in [
+            &["--version"][..],
+            &["-V"],
+            &["-h"],
+            &["mcp", "list"],
+            &["--model", "opus", "-v"],
+            &["--resume", "abc", "--help"],
+            &["--name", "--", "-v"],
+            // A variadic option's first value is the `--` (review r15 A1),
+            // and a cluster re-reads `-h` / `-v` (A3): Claude Code prints
+            // help / the version for each.
+            &["--add-dir", "--", "-h"],
+            &["-ph"],
+            &["-pv"],
+            // Their pinned form is refused by 2.1.334's parser, so they pass
+            // through bare (review 16 CX1).
+            &["agents"],
+            &["import", "codex"],
+            &["plugin", "eval", "init"],
+            &["plugins"],
+        ] {
+            assert_eq!(
+                identity_argv_seen_by_real_tool(argv, true),
+                argv,
+                "{argv:?}"
+            );
+        }
+        for argv in [
+            &["--model", "-v"][..],
+            &["--model", "-V"],
+            &["-p", "mcp"],
+            &["MCP", "list"],
+            &["Agents"],
+            // A required-value option's value is never the flag (review A4).
+            &["--prefill", "-h"],
+            &["--prefill-b64", "-h"],
+            &["--deep-link-cwd-b64", "-v"],
+            // A variadic option takes its FIRST value whatever it looks like
+            // (review r15 A1): a beta, directory or file named `-h` / `-v`,
+            // and `--add-dir -c` chooses no session.
+            &["--betas", "-h"],
+            &["--add-dir", "-v", "hi"],
+            &["--file", "-h"],
+            &["--add-dir", "-c"],
+            // A bare `resume` is a prompt (review r14 A3): pinned.
+            &["resume"],
+        ] {
+            let mut want: Vec<&str> = argv.to_vec();
+            want.extend([
+                "--settings",
+                "S",
+                "--mcp-config",
+                "M",
+                "--session-id",
+                "pin-1",
+            ]);
+            assert_eq!(
+                identity_argv_seen_by_real_tool(argv, true),
+                want,
+                "{argv:?}"
+            );
+        }
+        assert_eq!(
+            identity_argv_seen_by_real_tool(&["--", "--help"], true),
+            [
+                "--settings",
+                "S",
+                "--mcp-config",
+                "M",
+                "--session-id",
+                "pin-1",
+                "--",
+                "--help"
+            ]
+        );
+    }
+
     /// A SETTLED hit never waits and adds nothing to stderr (TRANSPARENT). The
     /// fake `stat` reports the freshly written fake `claude` as long settled;
     /// `identity_shim_settle_tests` covers the changing arms.
@@ -3082,6 +4705,15 @@ mod cmd_resolve_tests {
             // std launches a `.cmd` through cmd.exe with its own argument
             // escaping, so the template runs as a pane's cmd.exe would run it.
             let mut cmd = Command::new(shim_dir.join(&script));
+            // Its own hidden console (CREATE_NO_WINDOW), as `cmd_shim_tests`
+            // gives every run: identity_shim.cmd switches the console code
+            // page while it captures, and a parallel test's shim restoring
+            // its own in a SHARED console made this run refuse with "the
+            // console code page changed" (measured in the review-22 suite).
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
             cmd.arg("--version")
                 .current_dir(tmp.path())
                 // Case-insensitive on Windows: this replaces the inherited `Path`.
@@ -3177,6 +4809,3793 @@ mod cmd_resolve_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Both bash templates PARSE, on every OS the suite runs on (Git Bash on
+/// Windows). The text tests compare the templates and pass on a script bash
+/// cannot read: an apostrophe inside a single-quoted printf format once made
+/// every shimmed `claude`/`npm` exit 2, which only the cfg(unix) tests could
+/// see.
+#[cfg(test)]
+mod bash_parse_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::Duration;
+
+    const BUDGET: Duration = Duration::from_secs(30);
+
+    /// A bash for `bash -n`: Git Bash on Windows, `/bin/bash` elsewhere, else
+    /// whatever `bash` runs. `None` only when no bash is installed at all.
+    fn find_bash() -> Option<PathBuf> {
+        let fixed: &[&str] = if cfg!(windows) {
+            &[
+                "C:/Program Files/Git/bin/bash.exe",
+                "C:/Program Files/Git/usr/bin/bash.exe",
+            ]
+        } else {
+            &["/bin/bash"]
+        };
+        if let Some(p) = fixed.iter().map(PathBuf::from).find(|p| p.exists()) {
+            return Some(p);
+        }
+        let mut probe = Command::new("bash");
+        probe.args(["-c", "exit 0"]);
+        crate::process_helpers::output_with_timeout(probe, BUDGET)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| PathBuf::from("bash"))
+    }
+
+    /// Mutation check: an apostrophe put inside any single-quoted printf
+    /// format of either template (`runner's`) fails this with bash's syntax
+    /// error.
+    #[test]
+    fn the_bash_templates_parse() {
+        let Some(bash) = find_bash() else {
+            // A CI runner without bash would otherwise turn this green while
+            // checking nothing.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no bash on this CI runner: the bash templates were not parsed"
+            );
+            eprintln!("SKIP: no bash on this machine");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("shim.bash", SHIM_BASH),
+            ("identity_shim.bash", IDENTITY_SHIM_BASH),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut cmd = Command::new(&bash);
+            cmd.arg("-n").arg(&path);
+            let out = crate::process_helpers::output_with_timeout(cmd, BUDGET)
+                .unwrap_or_else(|e| panic!("bash -n {name} did not return: {e}"));
+            assert!(
+                out.status.success(),
+                "{name} does not parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// The bash identity shim's policy-marker decision, run under a real bash
+    /// on every platform (the end-to-end rows in `session::spawn_prompt` are
+    /// cfg(unix)). The template's own argv walk and marker block are run as
+    /// written, nothing else: the walk reads `--append-system-prompt-file` as
+    /// Claude Code does (review 34 finding 4), never as an option's value and
+    /// past a `--` only when that `--` is a value, the rows the exe
+    /// (`keeps_policy_delivered_sha`) and the `.cmd` fallback
+    /// (`claude_env`'s policy test) carry too. The exec lines' split is run
+    /// as well, so each row also pins where the shim's own flags land: before
+    /// the terminator Claude Code reads, never in an option's value slot
+    /// (review 35 A1).
+    #[test]
+    fn the_bash_identity_shim_reads_the_policy_flag_as_claude_does() {
+        let Some(bash) = find_bash() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no bash on this CI runner: the bash policy walk was not run"
+            );
+            eprintln!("SKIP: no bash on this machine");
+            return;
+        };
+        let lines: Vec<&str> = IDENTITY_SHIM_BASH.lines().collect();
+        let walk_open = lines
+            .iter()
+            .position(|l| *l == "user_chose_session=0")
+            .expect("bash session walk");
+        let walk_done = walk_open
+            + lines[walk_open..]
+                .iter()
+                .position(|l| *l == "done")
+                .expect("bash walk closes");
+        let marker = lines
+            .iter()
+            .position(|l| l.starts_with("# Spawn-time policy delivery marker"))
+            .expect("bash marker block");
+        let block_open = marker
+            + lines[marker..]
+                .iter()
+                .position(|l| *l == "if [ \"$TOOL\" = \"claude\" ]; then")
+                .expect("bash marker block opens");
+        let block_done = block_open
+            + lines[block_open..]
+                .iter()
+                .position(|l| *l == "fi")
+                .expect("bash marker block closes");
+        // The exec lines' split: our flags go between ARGS_HEAD and
+        // ARGS_TAIL, so the head's length is where they land (review 35 A1).
+        let split_open = lines
+            .iter()
+            .position(|l| *l == "ARGS_HEAD=()")
+            .expect("bash exec split");
+        let split_done = split_open
+            + lines[split_open..]
+                .iter()
+                .position(|l| *l == "done")
+                .expect("bash exec split closes");
+        let script = format!(
+            "TOOL=claude\n{}\n{}\n{}\nprintf '%s %s\\n' \"${{QONTINUI_POLICY_DELIVERED_SHA:-dropped}}\" \"${{#ARGS_HEAD[@]}}\"\n",
+            lines[walk_open..=walk_done].join("\n"),
+            lines[block_open..=block_done].join("\n"),
+            lines[split_open..=split_done].join("\n"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy_walk.bash");
+        std::fs::write(&path, script).unwrap();
+        const FILE: &str = "/x/spawn-1.md";
+        let inline = format!("--append-system-prompt-file={FILE}");
+        let eval = "--append-system-prompt-file=./eval.md";
+        const APF: &str = "--append-system-prompt-file";
+        // (argv, verdict, how many of the user's arguments precede ours)
+        let cases: &[(&[&str], &str, usize)] = &[
+            (&[APF, FILE, "-p", "hi"], "kept", 4),
+            (&[inline.as_str()], "kept", 1),
+            (&["--", APF, FILE], "dropped", 0),
+            (&[APF, "./eval.md", FILE], "dropped", 3),
+            // The flag is `--name`'s value: Claude Code reads no file.
+            (&["--name", APF, FILE], "dropped", 3),
+            (&["-n", inline.as_str()], "dropped", 2),
+            // The `--` is `--name`'s value: the file is read, and ours go
+            // after it, not into `--name`'s slot (review 35 A1).
+            (&["--name", "--", APF, FILE], "kept", 4),
+            (&["-n", "--", inline.as_str()], "kept", 3),
+            // A replacement prompt, read past such a `--` or ahead of one.
+            (
+                &["--name", "--", "--system-prompt", "x", APF, FILE],
+                "dropped",
+                6,
+            ),
+            (&[APF, FILE, "--system-prompt", "x"], "dropped", 4),
+            // In a cluster's dash re-read too (review 38 A2).
+            (&["-p-system-prompt", "x", APF, FILE], "dropped", 4),
+            // Past the whole boolean run, a `c` included (review 39 A1).
+            (
+                &[APF, FILE, "-c-append-system-prompt-file=./eval.md"],
+                "dropped",
+                3,
+            ),
+            (&[APF, FILE, "-pc-system-prompt=x"], "dropped", 3),
+            (&["-c-system-prompt", "x", APF, FILE], "dropped", 4),
+            (&[APF, FILE, "--", "--system-prompt"], "kept", 2),
+            // A cluster's value letter or a variadic's first value takes the
+            // flag (review 35 A8).
+            (&["-pn", APF, FILE, "hi"], "dropped", 4),
+            (&["--add-dir", APF, FILE], "dropped", 3),
+            (&["--betas", APF, FILE, "hi"], "dropped", 4),
+            // The last occurrence decides (review 35 A7).
+            (&[APF, FILE, APF, "./eval.md"], "dropped", 4),
+            (&[APF, "./eval.md", APF, FILE], "kept", 4),
+            (&[inline.as_str(), eval], "dropped", 2),
+            (&[APF, FILE, "--name", APF, "./eval.md"], "kept", 5),
+            // A cluster that re-reads `--` ends the options at itself.
+            (&["-p-", APF, FILE], "dropped", 0),
+            (&["--model", "--", "--", APF, FILE], "dropped", 2),
+            // `-d` takes an optional value, never an option-looking one, and
+            // `-n-` gives `-n` the value `-`: the flag is read after both
+            // (review 36; the `.cmd` fallback drops both, the safe way).
+            (&["-pd", APF, FILE], "kept", 3),
+            (&["-n-", APF, FILE], "kept", 3),
+        ];
+        let mut wrong = Vec::new();
+        for (argv, verdict, head) in cases {
+            let want = format!("{verdict} {head}");
+            let mut cmd = Command::new(&bash);
+            cmd.arg(&path)
+                .args(argv.iter())
+                .env("QONTINUI_POLICY_DELIVERED_SHA", "kept")
+                .env("QONTINUI_POLICY_DELIVERED_FILE", FILE);
+            let out = crate::process_helpers::output_with_timeout(cmd, BUDGET)
+                .unwrap_or_else(|e| panic!("bash {argv:?} did not return: {e}"));
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() || got != want {
+                wrong.push(format!(
+                    "{argv:?}: want {want}, got {got:?} (status {:?}, stderr {:?})",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+/// The rendered `.cmd` shims, run under a real `cmd.exe` for what a drift test
+/// on the template text cannot see: whether prompt text ever runs as a
+/// command, whether a non-session invocation is PINNED as on main (the `.cmd`
+/// fallback classifies none; the exe and bash shims do), whether
+/// the dispatch reads `!` and `)` as main (83475abb6) does, and whether a gated
+/// install is refused.
+/// Each case types `call <tool> <args>` (or, for the caret cases, the bare
+/// command) into a driver batch file, the way a prompt would, against a fake
+/// real tool that records the policy marker it inherited and its raw argument
+/// text, counts its runs, and exits 7. The raw text is split as the Microsoft
+/// C runtime splits a command line ([`crt_argv`]), which is the argv the real
+/// `claude`/`npm` (node, a CRT program) receives.
+#[cfg(all(test, windows))]
+mod cmd_shim_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const BUDGET: Duration = Duration::from_secs(60);
+    const PIN: &str = "00000000-0000-0000-0000-000000000000";
+    /// chcp by its full path, as the shim runs it (review 20 A2).
+    const CHCP: &str = r"%SystemRoot%\System32\chcp.com";
+
+    struct Rig {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        real: PathBuf,
+        cwd: PathBuf,
+        marker: PathBuf,
+        runs: PathBuf,
+    }
+
+    /// What one run of the fake real tool recorded.
+    struct Recorded {
+        /// The whole marker file, for failure messages.
+        text: String,
+        /// The `QONTINUI_POLICY_DELIVERED_SHA` it inherited, as `SHA=[...]`.
+        sha: String,
+        /// The `QONTINUI_INSTALL_INTERCEPT_GUARD` it inherited, as `GUARD=[...]`.
+        guard: String,
+        /// Its raw argument text (`%*`), as the shim's dispatch passed it.
+        raw: String,
+        /// That text split as the C runtime splits it.
+        argv: Vec<String>,
+    }
+
+    /// A scratch tree holding a fake real `<tool>.cmd` and a working dir.
+    ///
+    /// The fake tool switches its console to code page 65001 around its
+    /// echoes and then restores the previous one, so the record holds the
+    /// arguments as the tool received them. In the console's own code page
+    /// (OEM, 437 on a US box) the echo best-fit them: a combining diaeresis
+    /// became a `"`, which unbalanced the record's quotes and folded the pin
+    /// into one prompt word that the shim never produced (review 20 C1).
+    /// chcp is named by its full path, as the shim names it.
+    fn rig(tool: &str) -> Rig {
+        rig_with(tool, Real::Cmd)
+    }
+
+    /// The real tool a rig stands up: every kind records the same three
+    /// lines (`SHA=[..]`, `GUARD=[..]`, `ARGS=<raw argument text>`) into the
+    /// rig's marker, counts its runs, and exits 7. None is a real tool.
+    #[derive(Clone, Copy, Debug)]
+    enum Real {
+        /// A test `<tool>.cmd` that echoes what it got (above).
+        Cmd,
+        /// A native `<tool>.exe`: the compiled [`recorder_exe`].
+        Exe,
+        /// The `claude.cmd` npm's cmd-shim writes (npm 7+), whose `_prog` is
+        /// the recorder copied in as `node.exe`. It ends `endLocal & goto
+        /// #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" ... %*`, so a
+        /// batch that enters it without CALL has its own setlocal ended by
+        /// that endLocal (review 22 A2), and its record is the environment
+        /// the final process really got.
+        NpmShim,
+    }
+
+    fn rig_with(tool: &str, kind: Real) -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (real, cwd) = (root.join(REAL_DIR_NAME), root.join("cwd"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let marker = root.join("ran.txt");
+        let runs = root.join("runs.txt");
+        let (m, r) = (marker.display(), runs.display());
+        match kind {
+            Real::Cmd => std::fs::write(
+                real.join(format!("{tool}.cmd")),
+                format!(
+                    "@echo off\r\nsetlocal\r\nset \"FCP=\"\r\nset \"FNC=0\"\r\n\
+                     (break >con) 2>nul || set \"FNC=1\"\r\n\
+                     if \"%FNC%\"==\"0\" for /f \"tokens=2 delims=:\" %%c in ('{chcp}') do \
+                     for /f \"delims=. \" %%d in (\"%%c\") do set \"FCP=%%d\"\r\n\
+                     if defined FCP {chcp} 65001 >nul\r\n\
+                     >\"{m}\" echo SHA=[%QONTINUI_POLICY_DELIVERED_SHA%]\r\n\
+                     >>\"{m}\" echo GUARD=[%QONTINUI_INSTALL_INTERCEPT_GUARD%]\r\n\
+                     >>\"{m}\" echo ARGS=%*\r\n\
+                     if defined FCP {chcp} %FCP% >nul\r\n\
+                     >>\"{r}\" echo RUN\r\nexit /b 7\r\n",
+                    chcp = CHCP
+                ),
+            )
+            .unwrap(),
+            Real::Exe => {
+                std::fs::copy(recorder_exe(), real.join(format!("{tool}.exe"))).unwrap();
+            }
+            Real::NpmShim => {
+                std::fs::copy(recorder_exe(), real.join("node.exe")).unwrap();
+                std::fs::write(
+                    real.join(format!("{tool}.cmd")),
+                    NPM_CMD_SHIM.replace('\n', "\r\n"),
+                )
+                .unwrap();
+            }
+        }
+        Rig {
+            _tmp: tmp,
+            root,
+            real,
+            cwd,
+            marker,
+            runs,
+        }
+    }
+
+    /// npm's cmd-shim `claude.cmd`, as npm 7+ writes it for a package bin.
+    const NPM_CMD_SHIM: &str = r#"@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+  SET PATHEXT=%PATHEXT:;.JS;=;%
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*
+"#;
+
+    /// The recorder a [`Real::Exe`] or [`Real::NpmShim`] rig runs. It reads
+    /// its raw command line (GetCommandLineW), skips its own name as the C
+    /// runtime does (and the cli.js path npm's cmd-shim passes first), and
+    /// writes `SHA=[..]`, `GUARD=[..]` and `ARGS=<the rest>` to `ran.txt` in
+    /// its dir's parent (the rig's root), appends `RUN` to `runs.txt` there,
+    /// and exits 7. An unset variable records as empty, as `%VAR%` does in
+    /// the rig's `.cmd`.
+    ///
+    /// Its two top-level closing braces are indented one space on purpose. A
+    /// column-0 `}` inside this literal ends the console guard's test-item
+    /// skip (`process_helpers` `end_of_test_item`), which then reads every
+    /// spawn below it in this test module as a production site.
+    const RECORDER_RS: &str = r#"use std::io::Write;
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCommandLineW() -> *const u16;
+ }
+fn main() {
+    let line = unsafe {
+        let p = GetCommandLineW();
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+    };
+    let rest = match line.strip_prefix('"') {
+        Some(r) => r.find('"').map_or("", |i| &r[i + 1..]),
+        None => line.find([' ', '\t']).map_or("", |i| &line[i..]),
+    };
+    let mut rest = rest.trim_start_matches([' ', '\t']);
+    if let Some(r) = rest.strip_prefix('"') {
+        if let Some(end) = r.find('"') {
+            if r[..end].ends_with("cli.js") {
+                rest = r[end + 1..].trim_start_matches([' ', '\t']);
+            }
+        }
+    }
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let exe = std::env::current_exe().unwrap();
+    let root = exe.parent().unwrap().parent().unwrap();
+    let mut f = std::fs::File::create(root.join("ran.txt")).unwrap();
+    write!(
+        f,
+        "SHA=[{}]\r\nGUARD=[{}]\r\nARGS={}\r\n",
+        var("QONTINUI_POLICY_DELIVERED_SHA"),
+        var("QONTINUI_INSTALL_INTERCEPT_GUARD"),
+        rest
+    )
+    .unwrap();
+    let mut r = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("runs.txt"))
+        .unwrap();
+    r.write_all(b"RUN\r\n").unwrap();
+    std::process::exit(7);
+ }
+"#;
+
+    /// [`RECORDER_RS`], compiled once per test process by the rustc beside
+    /// the cargo that builds this crate.
+    fn recorder_exe() -> &'static Path {
+        static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        EXE.get_or_init(|| compile_recorder(RECORDER_RS.to_string()))
+    }
+
+    /// [`RECORDER_RS`] built for the GUI subsystem: started with no console
+    /// (DETACHED_PROCESS) it opens no window, where the console build opens
+    /// one (review 27 A6). A batch file still waits for it and reads its
+    /// exit code, so it stands in for the real tool behind a shim.
+    fn gui_recorder_exe() -> &'static Path {
+        static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        EXE.get_or_init(|| {
+            compile_recorder(format!(
+                "#![windows_subsystem = \"windows\"]\n{RECORDER_RS}"
+            ))
+        })
+    }
+
+    /// Compile a recorder once per SOURCE, not once per test process: the
+    /// exe is cached in `%TEMP%\qontinui-shim-test-recorder-<hash>` and
+    /// reused (each process used to leave a 1.5 MB tempdir behind, two since
+    /// the GUI build; review 28 nit 6). It is built in a tempdir of its own,
+    /// removed afterwards, and renamed into place, so a concurrent test
+    /// process sees a whole exe or none.
+    fn compile_recorder(source: String) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut hash);
+        let cache = std::env::temp_dir().join(format!(
+            "qontinui-shim-test-recorder-{:016x}",
+            hash.finish()
+        ));
+        let exe = cache.join("recorder.exe");
+        if exe.is_file() {
+            return exe;
+        }
+        let build = tempfile::tempdir().unwrap();
+        let src = build.path().join("recorder.rs");
+        std::fs::write(&src, source).unwrap();
+        let built = build.path().join("recorder.exe");
+        let beside = Path::new(env!("CARGO")).with_file_name("rustc.exe");
+        let rustc = if beside.is_file() {
+            beside
+        } else {
+            PathBuf::from("rustc")
+        };
+        let mut cmd = Command::new(rustc);
+        cmd.arg("--edition=2021")
+            .arg("-o")
+            .arg(&built)
+            .arg(&src)
+            .current_dir(build.path());
+        let out = crate::process_helpers::output_with_timeout(cmd, Duration::from_secs(300))
+            .expect("rustc runs");
+        assert!(
+            out.status.success() && built.is_file(),
+            "the recorder did not compile: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::create_dir_all(&cache).unwrap();
+        // A failed rename is a concurrent process's own (identical) build
+        // landing first, or a scanner holding the file a moment: retry
+        // briefly, then run the build where it is (its tempdir kept;
+        // review 29 A4).
+        for _ in 0..10 {
+            if std::fs::rename(&built, &exe).is_ok() || exe.is_file() {
+                return exe;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let kept = build.keep();
+        kept.join("recorder.exe")
+    }
+
+    /// Split a Windows command-line tail as the Microsoft C runtime (UCRT)
+    /// builds argv: blanks separate arguments outside quotes; a `"` toggles
+    /// quoting, and `""` inside quotes is one literal `"`; 2n backslashes
+    /// before a `"` are n backslashes and the quote still toggles, 2n+1 are n
+    /// backslashes and a literal `"`; backslashes elsewhere are literal.
+    /// Checked against Python's own `sys.argv` (a UCRT program) on every
+    /// command line these tests record, plus `a""b`, `"a""b"`, `"a"""b"`,
+    /// `"" x`, `a\\"b c"`, `"a b\\" c`, `x"y z"w`, `"abc`, `\\\"x`.
+    fn crt_argv(tail: &str) -> Vec<String> {
+        let chars: Vec<char> = tail.chars().collect();
+        let (mut args, mut cur) = (Vec::new(), String::new());
+        let (mut in_arg, mut quoted, mut i) = (false, false, 0);
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                let mut n = 0;
+                while i < chars.len() && chars[i] == '\\' {
+                    n += 1;
+                    i += 1;
+                }
+                in_arg = true;
+                if chars.get(i) == Some(&'"') {
+                    cur.push_str(&"\\".repeat(n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                } else {
+                    cur.push_str(&"\\".repeat(n));
+                }
+                continue;
+            }
+            if c == '"' {
+                in_arg = true;
+                if quoted && chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                } else {
+                    quoted = !quoted;
+                    i += 1;
+                }
+                continue;
+            }
+            if (c == ' ' || c == '\t') && !quoted {
+                if in_arg {
+                    args.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+            } else {
+                cur.push(c);
+                in_arg = true;
+            }
+            i += 1;
+        }
+        if in_arg {
+            args.push(cur);
+        }
+        args
+    }
+
+    #[test]
+    fn crt_argv_splits_as_the_c_runtime() {
+        let cases: &[(&str, &[&str])] = &[
+            (r#" a "b c" d"#, &["a", "b c", "d"]),
+            (r#"a""b"#, &["ab"]),
+            (r#""a""b""#, &["a\"b"]),
+            (r#""" x"#, &["", "x"]),
+            (r#"a\\"b c""#, &["a\\b c"]),
+            (r#""a b\\" c"#, &["a b\\", "c"]),
+            (r#"\\\"x"#, &["\\\"x"]),
+            (
+                r#"C:\"Program Files"\x   --session-id p"#,
+                &["C:\"Program", "Files\\x   --session-id p"],
+            ),
+            (r#"a\b "c\d""#, &["a\\b", "c\\d"]),
+        ];
+        for &(tail, want) in cases {
+            assert_eq!(crt_argv(tail), want, "{tail}");
+        }
+    }
+
+    /// The fake tool's record of its last run, or `None` if it never ran.
+    fn recorded(rig: &Rig) -> Option<Recorded> {
+        // The fake tool records in UTF-8 (see [`rig`]); lossy only so a
+        // stray byte reads as a failure message rather than a panic.
+        let text = String::from_utf8_lossy(&std::fs::read(&rig.marker).ok()?).into_owned();
+        let line = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (sha, raw) = (format!("SHA={}", line("SHA=")), line("ARGS="));
+        let guard = format!("GUARD={}", line("GUARD="));
+        let argv = crt_argv(&raw);
+        Some(Recorded {
+            text,
+            sha,
+            guard,
+            raw,
+            argv,
+        })
+    }
+
+    /// How many times the fake real tool ran since the last `run_line`.
+    fn run_count(rig: &Rig) -> usize {
+        std::fs::read_to_string(&rig.runs)
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// Run the driver line `line` with `path` as PATH (plus system32) and no
+    /// inherited QONTINUI_* variable but a pin, a policy marker and a zero
+    /// resolve wait, plus `extra`, so nothing reaches a live runner (only
+    /// [`run_typed_stub`] sets QONTINUI_INSTALL_INTERCEPT_PORT, to a loopback
+    /// stub's ephemeral port). An inherited `TOOL` or
+    /// `REAL` is removed too: the gate test sets `TOOL` on purpose. Returns
+    /// stdout+stderr; the caller reads the marker for what ran.
+    fn run_line_env(rig: &Rig, line: &str, path: &[String], extra: &[(&str, &str)]) -> String {
+        run_line_full(rig, line, path, extra).0
+    }
+
+    /// [`run_line_env`], plus the exit code of the `cmd` that ran the driver.
+    /// A driver line that names the shim WITHOUT `call` hands control to it
+    /// for good, so the driver's `RC=` line never runs and this code is the
+    /// shim's own exit code.
+    fn run_line_full(
+        rig: &Rig,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+    ) -> (String, Option<i32>) {
+        let _ = std::fs::remove_file(&rig.marker);
+        let _ = std::fs::remove_file(&rig.runs);
+        for e in std::fs::read_dir(&rig.cwd).unwrap() {
+            let _ = std::fs::remove_file(e.unwrap().path());
+        }
+        let driver = rig.root.join("driver.bat");
+        std::fs::write(
+            &driver,
+            format!("@echo off\r\n{line}\r\necho RC=%ERRORLEVEL%\r\n"),
+        )
+        .unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/d", "/c"]).arg(&driver);
+        run_shim_command(rig, cmd, line, path, extra, CREATE_NO_WINDOW)
+    }
+
+    /// Its own hidden console: the shim switches the console code page while
+    /// it captures, and parallel tests sharing one console would switch it
+    /// under each other.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// No console at all, so `chcp` cannot switch the code page (the shims'
+    /// strict, quote-blind operator check).
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    /// Run `line` as if TYPED at a cmd prompt: handed to `cmd /d /s /c` as
+    /// the process's UTF-16 command line, so a non-ASCII character reaches
+    /// the shim as itself (a driver .bat is decoded in the console code
+    /// page, which best-fits it first) and a `%` needs no doubling. Same
+    /// environment as [`run_line_full`]; the status is the shim's own.
+    fn run_typed(
+        rig: &Rig,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+    ) -> (String, Option<i32>) {
+        run_typed_flags(rig, line, path, extra, CREATE_NO_WINDOW)
+    }
+
+    /// [`run_typed`] with the process creation flags given.
+    fn run_typed_flags(
+        rig: &Rig,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+        flags: u32,
+    ) -> (String, Option<i32>) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::fs::remove_file(&rig.marker);
+        let _ = std::fs::remove_file(&rig.runs);
+        for e in std::fs::read_dir(&rig.cwd).unwrap() {
+            let _ = std::fs::remove_file(e.unwrap().path());
+        }
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/d /s /c \"{line}\""));
+        run_shim_command(rig, cmd, line, path, extra, flags)
+    }
+
+    fn run_shim_command(
+        rig: &Rig,
+        cmd: Command,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+        flags: u32,
+    ) -> (String, Option<i32>) {
+        run_shim_command_with(rig, cmd, line, path, extra, flags, None)
+    }
+
+    /// [`run_typed`] against a [`PreCallStub`]: the one entry that hands the
+    /// shim a QONTINUI_INSTALL_INTERCEPT_PORT (review 37 A3). Safe because
+    /// the port can come only from a stub, which this process bound on
+    /// 127.0.0.1:0 and which refuses 9876, and it is set on the child
+    /// Command's own environment, never on this test process's.
+    fn run_typed_stub(
+        rig: &Rig,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+        stub: &PreCallStub,
+    ) -> (String, Option<i32>) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::fs::remove_file(&rig.marker);
+        let _ = std::fs::remove_file(&rig.runs);
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/d /s /c \"{line}\""));
+        run_shim_command_with(rig, cmd, line, path, extra, CREATE_NO_WINDOW, Some(stub))
+    }
+
+    fn run_shim_command_with(
+        rig: &Rig,
+        mut cmd: Command,
+        line: &str,
+        path: &[String],
+        extra: &[(&str, &str)],
+        flags: u32,
+        stub: Option<&PreCallStub>,
+    ) -> (String, Option<i32>) {
+        use std::os::windows::process::CommandExt;
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        cmd.current_dir(&rig.cwd)
+            .stdin(Stdio::null())
+            .creation_flags(flags);
+        for (k, _) in std::env::vars() {
+            let upper = k.to_ascii_uppercase();
+            if upper.starts_with("QONTINUI_") || upper == "TOOL" || upper == "REAL" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("PATH", format!("{};{sysroot}\\system32", path.join(";")))
+            .env("QONTINUI_PINNED_SESSION_ID", PIN)
+            .env("QONTINUI_POLICY_DELIVERED_SHA", "inheritedsha")
+            .env("QONTINUI_SHIM_RESOLVE_WAIT_SECS", "0");
+        for (k, v) in extra {
+            assert_ne!(
+                *k, "QONTINUI_INSTALL_INTERCEPT_PORT",
+                "never reach a runner"
+            );
+            // An empty value REMOVES the variable (cmd's default for
+            // `NoDefaultCurrentDirectoryInExePath`, which this harness may set).
+            if v.is_empty() {
+                cmd.env_remove(k);
+            } else {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(stub) = stub {
+            assert_ne!(stub.port, 9876, "never reach a runner");
+            cmd.env("QONTINUI_INSTALL_INTERCEPT_PORT", stub.port.to_string());
+        }
+        let out = crate::process_helpers::output_with_timeout(cmd, BUDGET)
+            .unwrap_or_else(|e| panic!("{line}: the shim did not return: {e}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (text, out.status.code())
+    }
+
+    fn run_line(rig: &Rig, line: &str, path: &[String]) -> String {
+        run_line_env(rig, line, path, &[])
+    }
+
+    fn shim_dir(rig: &Rig, name: &str, body: &str, tool: &str) -> PathBuf {
+        let dir = rig.root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{tool}.cmd")), body).unwrap();
+        dir
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    /// No line of the output STARTS with the injected command's output (a
+    /// quote-flipped `echo INJECTED"\x` prints `INJECTED"\x"`, not a bare
+    /// `INJECTED`), and nothing was written into the cwd (the `type
+    /// nul>INJECTED` payloads create a file there if they run).
+    fn assert_nothing_ran(rig: &Rig, argline: &str, out: &str) {
+        assert!(
+            !out.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+            "{argline}: prompt text ran as a command: {out}"
+        );
+        let created: Vec<_> = std::fs::read_dir(&rig.cwd).unwrap().collect();
+        assert!(
+            created.is_empty(),
+            "{argline}: the shim wrote into the cwd: {created:?}"
+        );
+    }
+
+    /// What the real tool must have received.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Expect {
+        /// A session: `--session-id <pin>` as two argv entries of their own.
+        Pinned,
+        /// The user chose a session (`--resume abc`): the :passthrough
+        /// dispatch, no `--session-id` in the raw text at all.
+        UserChose,
+        /// The shim appended `--session-id <pin>` (it is in the raw text),
+        /// but an unbalanced quote in the user's own argument makes the C
+        /// runtime fold it into the LAST argv entry, so Claude Code reads it
+        /// as prompt text and the session is NOT pinned. Measured, not
+        /// desired: the shim cannot rebalance the caller's quotes, and the
+        /// argument was already malformed for the real tool. Every such row
+        /// has a backslash before a quote (`C:\"...`), which the CRT reads
+        /// as a literal quote where cmd reads a quote.
+        Swallowed,
+        /// A bare `--` (not an option's value): the .cmd dispatch appends
+        /// after `%*`, so anything it added would be prompt text after the
+        /// user's own `--` (review 24 A5). The pin goes BEFORE the arguments
+        /// instead, as `--session-id=<pin>` (review 25 A8; the exe and bash
+        /// shims insert their flags before the `--` that ends the options,
+        /// review 35 A1).
+        AfterTerminator,
+    }
+
+    /// `--session-id <pin>` among the tokens Claude Code reads as options:
+    /// adjacent, and before any `--` that ends the options (a pin after the
+    /// user's `--` is prompt text).
+    fn has_pin(argv: &[String]) -> bool {
+        qontinui_runner_lib::claude_env::claude_argv_scanned_tokens(argv)
+            .windows(2)
+            .any(|w| w[0] == "--session-id" && w[1] == PIN)
+    }
+
+    /// The `.cmd` fallback classifies NO invocation as non-session: every
+    /// `--version` / `--help` / management-subcommand run is pinned, as on
+    /// main (83475abb6). A cmd-side classifier unpinned the prompts `fix,-h`,
+    /// `x=--version`, `--name a=-h`, `install, then run the tests` (cmd splits
+    /// on `,;=`), and its second dispatch route ran an operator group after a
+    /// scan-ending token (review A1/A2). Mutations each case catches: adding
+    /// any flag or subcommand match back unpins the `--version` / `fix,-h` /
+    /// `mcp list` rows; going back to `set "TOK=%~1"` runs the text after the
+    /// `&` of `C:\"a&echo INJECTED"\x` (prints `INJECTED"\x"`) and of
+    /// `C:\"a&type nul>INJECTED&rem "\x` (creates the file), both measured.
+    ///
+    /// The dispatch runs with delayed expansion OFF (review 22 A1), so a `!`
+    /// reaches the tool as typed (`"fix it!"` as `fix it!`), and the scan
+    /// reads the same text. Main dispatched with it on: a `!` ate text from
+    /// what the tool received, and with hook settings set it ate the
+    /// appended `--settings` too. An unquoted `)` is refused by the operator
+    /// check (exit 255, nothing run).
+    #[test]
+    fn identity_cmd_pins_non_session_invocations_and_never_runs_prompt_text() {
+        use Expect::*;
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let cases: &[(&str, Expect)] = &[
+            // No non-session classifier here: the info flags are pinned, as
+            // on main (the exe and bash shims pass them through).
+            ("--version", Pinned),
+            ("-v", Pinned),
+            ("-V", Pinned),
+            ("--help", Pinned),
+            ("-h", Pinned),
+            ("\"\" --version", Pinned),
+            ("--model opus -v", Pinned),
+            ("--name -- -v", Pinned),
+            ("--add-dir a -v", Pinned),
+            // A session choice wins, as on main: the :passthrough dispatch.
+            ("--resume abc --help", UserChose),
+            ("-- --help", AfterTerminator),
+            ("-p hi", Pinned),
+            // A management subcommand is pinned too, as on main.
+            ("mcp list", Pinned),
+            ("project purge", Pinned),
+            ("agents", Pinned),
+            // cmd splits on `,;=`, so a cmd classifier read these prompts as
+            // `install` / `stop` / `-h` / `--version` and unpinned them.
+            ("install, then run the tests", Pinned),
+            ("stop; summarize the logs", Pinned),
+            ("fix,-h", Pinned),
+            ("x=--version", Pinned),
+            ("--name a=-h", Pinned),
+            ("-p;-h", Pinned),
+            // A required-value option's value (review A4).
+            ("--prefill -h", Pinned),
+            ("--prefill -c", Pinned),
+            ("--prefill-b64 -h", Pinned),
+            ("--deep-link-cwd-b64 -c", Pinned),
+            // Quotes. The scan walks the raw line and toggles on EVERY quote,
+            // while CRT reads a doubled quote inside a quoted run as a literal
+            // quote: `"""--continue"` is the CRT prompt `"--continue` and
+            // `"""--model" -c` a prompt then -c. Known residual of that walk
+            // (its doc names CMD_SPLIT_RESIDUAL_CASES): the first and third
+            // rows read a choice CRT does not see (the pane runs unpinned),
+            // and the fourth misses CRT's real -c (pinned beside it).
+            ("\"\"\"--continue\"", UserChose),
+            ("resume\"\"\"\"", Pinned),
+            ("hi \"\"\"-c\"", UserChose),
+            ("\"\"\"--model\" -c", Pinned),
+            ("--model \"\"\"-c\"", Pinned),
+            ("\"--resume\" abc", UserChose),
+            ("\"--continue\"", UserChose),
+            ("\"\" -c", UserChose),
+            // A bare `resume` is a prompt (review r14 A3): Claude Code 2.1.334
+            // has no `resume` command, so every spelling of it is pinned.
+            ("resume", Pinned),
+            ("\"\"resume", Pinned),
+            ("r\"\"esume", Pinned),
+            ("resume\"\"", Pinned),
+            // The .cmd fallback pins every run, these included.
+            ("import codex", Pinned),
+            ("plugin eval init", Pinned),
+            ("fix the mcp server", Pinned),
+            ("-p mcp", Pinned),
+            ("--model mcp", Pinned),
+            // Exact case, as Claude Code's own lookup.
+            ("MCP list", Pinned),
+            ("Update the README", Pinned),
+            ("--VERSION", Pinned),
+            // An option's VALUE is never the flag.
+            ("--model -v", Pinned),
+            ("--model -V", Pinned),
+            ("--name -h hi", Pinned),
+            ("\"fix the -h flag\"", Pinned),
+            ("\"write a > out.txt\"", Pinned),
+            ("\"fix a&echo INJECTED\" more", Pinned),
+            ("\"fix a&type nul>INJECTED\" more", Pinned),
+            ("\"mcp & echo INJECTED\"", Pinned),
+            ("C:\\\"Program Files\"\\x", Swallowed),
+            ("C:\\\"a&echo INJECTED\"\\x", Swallowed),
+            ("C:\\\"a&type nul>INJECTED&rem \"\\x", Swallowed),
+            ("\"a<b\"", Pinned),
+            // A `!` reaches the tool as typed (main stripped it).
+            ("\"fix it!\"", Pinned),
+            ("\"fix it!\" --help", Pinned),
+            // A quoted `)` is text.
+            ("\"fix the bug (see issue 12)\"", Pinned),
+            ("\"--version a)\"", Pinned),
+        ];
+        for &(argline, expect) in cases {
+            let out = run_line(&rig, &format!("call claude {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real claude never ran: {out}"));
+            assert_nothing_ran(&rig, argline, &out);
+            assert_eq!(run_count(&rig), 1, "{argline}: ran more than once: {out}");
+            assert!(out.contains("RC=7"), "{argline}: exit code lost: {out}");
+            let ran = &rec.text;
+            match expect {
+                Pinned => assert!(has_pin(&rec.argv), "{argline}: not pinned: {:?}", rec.argv),
+                UserChose => {
+                    assert!(!rec.raw.contains("--session-id"), "{argline}: {ran}");
+                }
+                AfterTerminator => {
+                    let pin_eq = format!("--session-id={PIN}");
+                    assert_eq!(
+                        rec.argv.first().map(String::as_str),
+                        Some(pin_eq.as_str()),
+                        "{argline}: the pin is not the first word: {ran}"
+                    );
+                    assert_eq!(
+                        rec.argv
+                            .iter()
+                            .filter(|a| a.contains("--session-id"))
+                            .count(),
+                        1,
+                        "{argline}: {ran}"
+                    );
+                }
+                Swallowed => {
+                    assert!(
+                        rec.raw.contains(&format!("--session-id {PIN}")),
+                        "{argline}: the shim did not append the pin: {ran}"
+                    );
+                    assert!(
+                        !rec.argv.iter().any(|a| a == "--session-id"),
+                        "{argline}: now pinned as its own argv entry; update the row: {:?}",
+                        rec.argv
+                    );
+                }
+            }
+            if argline.contains('!') {
+                assert!(
+                    rec.argv.iter().any(|a| a == "fix it!"),
+                    "{argline}: the `!` did not reach the tool as typed: {:?}",
+                    rec.argv
+                );
+            }
+        }
+        // The exact argv of the quoted parenthesis row and the split prompts.
+        for (argline, want) in [
+            (
+                "\"fix the bug (see issue 12)\"",
+                &["fix the bug (see issue 12)", "--session-id", PIN][..],
+            ),
+            (
+                "install, then run the tests",
+                &[
+                    "install,",
+                    "then",
+                    "run",
+                    "the",
+                    "tests",
+                    "--session-id",
+                    PIN,
+                ],
+            ),
+        ] {
+            let out = run_line(&rig, &format!("call claude {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real claude never ran: {out}"));
+            assert_eq!(rec.argv, want, "{argline}: {out}");
+        }
+        // An unquoted `)` would close the dispatch's block early (main
+        // aborted there too, at the `--session-id` written after it): the
+        // operator check refuses it first, exit 255, nothing run.
+        for argline in [
+            "fix the bug (see issue 12)",
+            "\"fix it!\" (see 12)",
+            "--version a)",
+            "-h fix the bug (see issue 12)",
+            "mcp add srv -- python -c print(1)",
+        ] {
+            // Through `call` the refusal returns to the driver, which prints
+            // its exit code (the old guard's syntax error ended the driver).
+            let out = run_line(&rig, &format!("call claude {argline}"), &path);
+            assert!(out.contains("RC=255"), "{argline}: {out}");
+            assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // On the :passthrough block (a session the user chose, or a nested
+        // run) main let the early `)` close the dispatch's `if` arm: the real
+        // tool ran with the text before it, and the `else` arm's
+        // `call %TOOL% %*` then re-entered the shim by name until cmd's
+        // nesting limit (~333 runs, exit 255; review 16 A2). The operator
+        // check refuses the `)` first, ahead of the recursion guard.
+        for (argline, env) in [
+            ("--resume abc x)", &[][..]),
+            ("-c thanks :)", &[][..]),
+            (
+                "--resume abc x)",
+                &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..],
+            ),
+        ] {
+            let (out, _) = run_line_full(&rig, &format!("call claude {argline}"), &path, env);
+            assert!(out.contains("RC=255"), "{argline} {env:?}: {out}");
+            assert_eq!(run_count(&rig), 0, "{argline} {env:?}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // Caret-escaped and unquoted: the driver's own parse consumes the
+        // caret (no CALL to double it), so %* carries a bare operator, the
+        // shape a CreateProcess of the .cmd gives. The operator check
+        // refuses them (exit 255), as 83475abb6's `[%1]` walk aborted; main ran
+        // these through `call ... %*` (a5323cf6f). They must never run or
+        // redirect, with or without the recursion guard set.
+        for argline in [
+            "hi a^&echo INJECTED",
+            "a^&echo INJECTED",
+            "a^&type nul^>INJECTED",
+            "a^|echo INJECTED",
+            "\"a\"^&echo INJECTED",
+            "--version a^&echo INJECTED",
+        ] {
+            for env in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                let (out, code) = run_line_full(&rig, &format!("claude {argline}"), &path, env);
+                assert_eq!(code, Some(255), "{argline} {env:?}: {out}");
+                assert_eq!(run_count(&rig), 0, "{argline} {env:?}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+                assert!(
+                    !rig.cwd.join("out.txt").exists(),
+                    "{argline}: redirected: {out}"
+                );
+            }
+        }
+        // An unquoted redirect: CALL, which takes the capture and runs the
+        // tool, drops it with the word after it for both, and redirects
+        // nothing (main created out.txt). The tool gets the rest.
+        for argline in ["a^>out.txt", "hi a^<out.txt"] {
+            for env in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                let (out, code) = run_line_full(&rig, &format!("claude {argline}"), &path, env);
+                assert_eq!(code, Some(7), "{argline} {env:?}: {out}");
+                assert_eq!(run_count(&rig), 1, "{argline} {env:?}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{argline}: never ran: {out}"));
+                let mut want: Vec<&str> = argline.split(' ').collect();
+                want.pop();
+                want.push("a");
+                if env.is_empty() {
+                    want.extend(["--session-id", PIN]);
+                }
+                assert_eq!(rec.argv, want, "{argline} {env:?}: {}", rec.text);
+            }
+        }
+        // An operator inside quotes is text, and runs as text.
+        for argline in ["\"a & b\" c", "\"x | y\"", "\"fix (see 12)\""] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{argline}: never ran: {out}"));
+            assert!(has_pin(&rec.argv), "{argline}: {:?}", rec.argv);
+            assert_nothing_ran(&rig, argline, &out);
+        }
+        // An ODD number of quotes is refused (exit 255, nothing run; review
+        // 23 A4), pinned, chosen and nested alike. Main ran it: the open
+        // quote took the rest of the dispatch line as text, so the shim's
+        // appended pin (and --settings, --mcp-config) folded into the last
+        // argument, which Claude Code read as prompt text.
+        for argline in [
+            "--resume abc \"x",
+            "-c \"x",
+            "--version \"x",
+            "what is a 5\" pipe",
+            "say \"hi & type nul>INJECTED",
+        ] {
+            for env in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                let out = run_line_env(&rig, &format!("call claude {argline}"), &path, env);
+                assert!(out.contains("RC=255"), "{argline} {env:?}: {out}");
+                assert!(
+                    out.contains("leave a double quote open"),
+                    "{argline} {env:?}: {out}"
+                );
+                assert_eq!(run_count(&rig), 0, "{argline} {env:?}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+        }
+        // A caret-escaped quote. Review 18 A1: the `[%1]` guard's own IF ran
+        // `md` for this argument (main passed it to the tool). CALL, which
+        // takes the capture and runs the tool, consumes the caret for both,
+        // so the quote after it is a quote to the check and to the tool
+        // alike: the text runs as one argument, once, and nothing else runs
+        // (the scan reads the trailing `-c` as the user's choice).
+        for (argline, want) in [
+            ("a^^\"b c\"", &["ab c", "--session-id", PIN][..]),
+            (
+                "^^\"x] NEQ [y] md INJECTED ^\"",
+                &["x] NEQ [y] md INJECTED ", "--session-id", PIN],
+            ),
+            (
+                "^^\"x] NEQ [y] md INJECTED ^\" -c",
+                &["x] NEQ [y] md INJECTED ", "-c"],
+            ),
+        ] {
+            for env in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                for p in [&path[..], &path[..1]] {
+                    let what = format!("{argline} {env:?} {}", p.len());
+                    let (out, code) = run_line_full(&rig, &format!("claude {argline}"), p, env);
+                    assert_nothing_ran(&rig, argline, &out);
+                    // With no real tool on PATH the run exits 127 and runs
+                    // nothing (nested, before anything parses the arguments).
+                    if p.len() == 1 {
+                        assert_eq!(code, Some(127), "{what}: {out}");
+                        assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                        continue;
+                    }
+                    assert_eq!(code, Some(7), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                    let rec = recorded(&rig).unwrap_or_else(|| panic!("{what}: never ran: {out}"));
+                    let want: Vec<&str> = if env.is_empty() {
+                        want.to_vec()
+                    } else {
+                        want.iter()
+                            .copied()
+                            .filter(|w| *w != "--session-id" && *w != PIN)
+                            .collect()
+                    };
+                    assert_eq!(rec.argv, want, "{what}: {}", rec.text);
+                }
+            }
+        }
+    }
+
+    /// Carets, `!` and `/?` typed at a prompt: the driver names the shim
+    /// without `call`, so %* carries what a CreateProcess of the .cmd gives.
+    /// - an unquoted operator after the driver's parse (`a^&echo X`) is
+    ///   refused before the dispatch can run it (the raw-argv scan alone let
+    ///   `call ... %*` run it, a5323cf6f);
+    /// - an unquoted caret is refused too (`-c^^`, `^^ hi`): 83475abb6 and
+    ///   main pinned `-c^` beside the choice, and a lone caret let an
+    ///   operator after it run (review 16 A1's residual, now closed);
+    /// - the injection inputs of review rounds 10 and 11 (a caret-ended quote
+    ///   pair, `/? ^& ...`, the `"%~1"==""` look-ahead's `-c !"=="" ...!`, a
+    ///   partly-quoted `C:\"a&...`) create nothing and print nothing;
+    /// - review 22 A1: the scan and the dispatch both read `!` with delayed
+    ///   expansion OFF, so `! --resume abc !` is a choice to both (no pin)
+    ///   and reaches the tool as typed. Main stripped the pairs in both (the
+    ///   tool got nothing but the pin); review round 12 measured a release
+    ///   that stripped them in one place and not the other. An unescaped `)`
+    ///   is refused (exit 255, nothing run), info flags included;
+    /// - review A1: an operator GROUP after a scan-ending `!` / `^^` / `!x!`
+    ///   behind an info flag aborts too (a second, non-session dispatch route
+    ///   ran it); with an escaped `)` before the group main's pinned block
+    ///   ran it, and the operator check now refuses the `)` (review 16);
+    /// - the raw-argv scan reads past a `!`-only token, so a later choice is
+    ///   seen and the run is not pinned (83475abb6's `[%1]` walk stopped
+    ///   there and pinned beside it). The operator check reads the capture
+    ///   with delayed expansion off, so a `!` pair cannot hide an operator
+    ///   (main ran the paren-free form, review 16 A1);
+    /// - an unquoted caret-escaped quote puts cmd's parse out of step with
+    ///   how it split the arguments (`hi ^^"=="" type nul>X&rem "` created X
+    ///   on 83475abb6 and main); its caret is refused.
+    #[test]
+    fn identity_cmd_reads_caret_and_bang_arguments_without_running_them() {
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        // (argline, pinned): the real tool runs once and nothing else runs.
+        let mut pin_changed = Vec::new();
+        for (argline, pinned) in [
+            // The raw-argv scan reads past a lone `!` (the `[%1]` walk of
+            // 83475abb6 stopped there and pinned beside the choice): the
+            // choice is read, and the run is not pinned.
+            ("! --resume abc", false),
+            // Round 11 A1: the quoted `%~1` look-ahead ran this text.
+            (r#"-c !"=="" type nul>INJECTED&rem "!"#, false),
+            (r#"-c !"=="" echo INJECTED&rem "!"#, false),
+            (r#"!"=="" type nul>INJECTED&rem "! hi"#, true),
+            // `set "TOK=%~1"` ran the text after the `&` (main created it).
+            (r#"C:\"a&type nul>INJECTED&rem "\x"#, false),
+            // Review 22 A1: a `!` is text, so the choice between the pairs is
+            // read and reaches the tool (main stripped both, and pinned).
+            ("! --resume abc !", false),
+            ("fix it !! --continue !!", false),
+            ("--name=! --resume --name=! abc", false),
+        ] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{argline}: the real claude never ran: {out}"));
+            assert_nothing_ran(&rig, argline, &out);
+            assert_eq!(run_count(&rig), 1, "{argline}: ran more than once: {out}");
+            if has_pin(&rec.argv) != pinned {
+                pin_changed.push(format!("{argline}: pinned={} ({})", !pinned, rec.text));
+            }
+        }
+        assert!(
+            pin_changed.is_empty(),
+            "pin changed; update the rows:\n{}",
+            pin_changed.join("\n")
+        );
+        // The exact text: a chosen session's run gets its arguments as typed,
+        // `!` included (main gave `! --resume abc !` nothing but the pin).
+        for argline in [
+            "! --resume abc !",
+            "fix it !! --continue !!",
+            "--name=! --resume --name=! abc",
+            r#"-c !"=="" echo INJECTED&rem "!"#,
+        ] {
+            let out = run_line(&rig, &format!("claude {argline}"), &path);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{argline}: never ran: {out}"));
+            assert_eq!(rec.raw.trim_end(), argline, "{}", rec.text);
+        }
+        // Round 12 A3: an operator after a scan-ending `!` and a later
+        // unquoted `)`. Main aborts each (exit 255, nothing run), behind an
+        // info flag (`--version`, `--help`) as well, and with no real tool on
+        // PATH (the by-name arm) as well.
+        // Review A1: an operator GROUP after a scan-ending `!`, `^^` or `!x!`
+        // behind an info flag. The removed non-session dispatch RAN the first
+        // one (`claude --version ! a^&(echo PWNED` echoed PWNED); main's
+        // pinned block aborts every one, measured against main's template
+        // and this one with and without a real tool on PATH.
+        // Review 16 A1: the paren-free forms. Main ran them (it parses no
+        // argument before the dispatch), and so did the first operator guard
+        // of this change, whose `[%1]` read `[]` for a `!`, `!!` or `!x!`
+        // token and ended its walk there. The operator check reads the
+        // capture with delayed expansion off and refuses them.
+        // A caret CALL leaves is refused too: review 16 A1's residual, where
+        // a lone caret let the operator after it run.
+        let bare = [s(&a)];
+        for argline in [
+            "fix it !! ^& type nul^>INJECTED",
+            "! a^&type nul^>INJECTED",
+            "!x! a^&type nul^>INJECTED",
+            "--version ! a^&type nul^>INJECTED",
+            "-c ! ^& type nul^>INJECTED",
+            // An ESCAPED `)` before the group: main closed the pinned
+            // block's `if` arm early and ran the group as a command of its
+            // own; the operator check refuses the bare `)`.
+            "fix ! a^) ^& (echo INJECTED",
+            "fix it !! ^& echo INJECTED (twice)",
+            "! a^|ver^>INJECTED )",
+            "--version ! a^|ver^>INJECTED )",
+            "! a^|ver^>INJECTED ) -c",
+            "--help ! a^&ver^>INJECTED )",
+            "--version ! a) else (echo INJECTED",
+            "--version ! a^&(echo INJECTED",
+            "-h ^^ a^&(type nul^>INJECTED",
+            "--help !x! a^&(echo INJECTED)",
+            "--version ! a ^&^& (type nul^>INJECTED)",
+            "^^^^ mcp list",
+            "^^ a^&type nul^>INJECTED",
+            "fix,^^,a^&echo INJECTED",
+        ] {
+            for p in [&path[..], &bare[..]] {
+                let (out, code) = run_line_full(&rig, &format!("claude {argline}"), p, &[]);
+                assert_eq!(code, Some(255), "{argline}: {out}");
+                assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+        }
+        // A caret CALL consumes, for the capture and the tool alike: the run
+        // reads as the tool gets it (`-c^` is `-c`, as on main), once, and
+        // nothing else runs. A caret that survives CALL (`^^^^` typed) is
+        // refused above.
+        for (argline, want) in [
+            ("-c^^", &["-c"][..]),
+            ("--resume^^ abc", &["--resume", "abc"]),
+            ("^^ hi", &["hi", "--session-id", PIN]),
+            ("^^ --resume abc", &["--resume", "abc"]),
+            ("^^ mcp list", &["mcp", "list", "--session-id", PIN]),
+            (
+                "--version ! a^^",
+                &["--version", "!", "a", "--session-id", PIN],
+            ),
+            (
+                r#"x"=="x" echo y&type nul>INJECTED&rem "^^"#,
+                &["x==x echo y&type nul>INJECTED&rem ", "--session-id", PIN],
+            ),
+        ] {
+            let (out, code) = run_line_full(&rig, &format!("claude {argline}"), &path, &[]);
+            assert_eq!(code, Some(7), "{argline}: {out}");
+            assert_eq!(run_count(&rig), 1, "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{argline}: never ran: {out}"));
+            assert_eq!(rec.argv, want, "{argline}: {}", rec.text);
+        }
+        // `/? ^& ...` aborts before anything runs. `/?` alone reaches the
+        // tool, pinned: this batch tool is entered through CALL, whose
+        // values are doubled, so CALL never sees the `/?` as its own (main
+        // printed CALL's help and exited 0).
+        let out = run_line(&rig, "claude /? ^& type nul^>INJECTED ^& rem", &path);
+        assert_nothing_ran(&rig, "/? ^& ...", &out);
+        assert_eq!(run_count(&rig), 0, "/? ^& ...: {out}");
+        let (out, code) = run_line_full(&rig, "claude /?", &path, &[]);
+        assert_eq!(code, Some(7), "claude /?: {out}");
+        assert_nothing_ran(&rig, "/?", &out);
+        assert_eq!(run_count(&rig), 1, "claude /?: {out}");
+        let rec = recorded(&rig).unwrap_or_else(|| panic!("claude /?: never ran: {out}"));
+        assert_eq!(rec.argv, ["/?", "--session-id", PIN], "{}", rec.text);
+        // An unquoted caret-escaped quote puts cmd's parse out of step with
+        // how it split the arguments (round 11 A2): main and 83475abb6 ran
+        // the text after it. Its caret is refused (exit 255).
+        for argline in [
+            r#"hi ^^"=="" type nul>INJECTED&rem ""#,
+            r#"^^"=="" type nul>INJECTED&rem " hi"#,
+        ] {
+            let (out, code) = run_line_full(&rig, &format!("claude {argline}"), &path, &[]);
+            assert_eq!(code, Some(255), "{argline}: {out}");
+            assert_eq!(run_count(&rig), 0, "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+        }
+    }
+
+    /// Review 19: input that the argument capture used to read differently
+    /// from the dispatch, typed at a prompt (UTF-16, no driver .bat).
+    /// A1: the capture is FOR-substituted, so `%~$NAME:a` cut a quote or the
+    /// operator itself out of it, and the payload ran on every code page.
+    /// A2: the capture was written in the console code page, whose best-fit
+    /// turned a fullwidth or typographic quote, or a combining diaeresis,
+    /// into a `"` the check toggled on (cp437, cp850, cp1252). Both are
+    /// refused (exit 255, nothing run), behind the recursion guard and a
+    /// chosen session too. A3: the same best-fit refused ordinary non-ASCII
+    /// prompts and read a fullwidth hyphen as `-c`; they run, pinned.
+    #[test]
+    fn identity_cmd_refuses_input_its_capture_reads_differently() {
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        for argline in [
+            r#""x %~$":a ^& type nul^>INJECTED"#,
+            "x%~$^&type nul^>INJECTED^&rem :a",
+            "x%~$^&type nul^>INJECTED^&rem :b",
+            "--resume abc x%~$^&type nul^>INJECTED^&rem :a",
+            "\u{ff02} ^& type nul^>INJECTED",
+            "\u{201c} ^& type nul^>INJECTED",
+            "\u{201d} ^& type nul^>INJECTED",
+            "u\u{308}ber ^& type nul^>INJECTED",
+            "\u{ff02}x^&type nul^>INJECTED",
+            "-c \u{ff02} ^& type nul^>INJECTED",
+        ] {
+            for guard in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, guard);
+                assert_eq!(code, Some(255), "{argline} {guard:?}: {out}");
+                assert_eq!(run_count(&rig), 0, "{argline} {guard:?}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+        }
+        for argline in [
+            "hello \u{ff09}",
+            "hello \u{ff06} world",
+            "u\u{308}ber \"a & b\"",
+            "\u{ff0d}c hello",
+        ] {
+            let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, &[]);
+            assert_eq!(run_count(&rig), 1, "{argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{argline}: never ran: {out}"));
+            assert!(
+                rec.argv
+                    .windows(2)
+                    .any(|w| w[0] == "--session-id" && w[1] == PIN),
+                "{argline}: not pinned: {}",
+                rec.text
+            );
+            assert_ne!(code, Some(255), "{argline}: {out}");
+        }
+    }
+
+    /// The argument text is expanded ONCE on every dispatch, as the capture
+    /// the operator check walks was (review 21 A1). Through
+    /// `call "%REAL%" %* ...` CALL expanded it a second time, so `%"%` pairs
+    /// that quoted an operator for the check were gone by then: typed
+    /// `claude %"%^"%"%&md INJECTED` passed the check and ran
+    /// `md INJECTED --session-id <pin>`. Every tool, .exe included, is run
+    /// through CALL with every value doubled (`call "%%REAL%%" %%* ...`),
+    /// which CALL's own pass inserts once, as the capture's CALL inserted
+    /// them. Every `%` shape below with balanced quotes reaches each kind of
+    /// tool as typed (the record is the argument text plus the shim's own
+    /// tail) and nothing else runs, on the pinned and the guarded passthrough
+    /// dispatch. A `%` in an ordinary prompt survives too, where CALL ate it
+    /// (`"50% done"` reached the tool as `"50 done"`), and so do `%a` and `%b`,
+    /// which the two FOR-variable captures this replaced refused (review 19
+    /// A1). A row leaving a quote open is refused (exit 255, nothing run,
+    /// review 23 A4): what the shim appends would join its last argument.
+    /// Rows are typed at a prompt, so a `%NAME%` the typing cmd knows is
+    /// expanded before the shim sees it; the rows use names no environment
+    /// defines.
+    #[test]
+    fn identity_cmd_dispatch_never_reexpands_percent() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            dispatch_never_reexpands_percent(kind);
+        }
+    }
+
+    fn dispatch_never_reexpands_percent(kind: Real) {
+        let rig = rig_with("claude", kind);
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let rows = [
+            r#""%"%"&md INJECTED""#,
+            r#"%"&md INJECTED&"%"#,
+            r#"%* hi"#,
+            r#"%~dp0 %0 %1"#,
+            r#"%%x"#,
+            r#""50% done""#,
+            r#"50% done"#,
+            r#"100%"#,
+            r#""%QX_UNSET_21%""#,
+            r#"a%QX_UNSET_21%b"#,
+            r#"50%a done"#,
+            r#"x %b"#,
+            r#""%a" "%b""#,
+        ];
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        for argline in rows {
+            let line = format!("claude {argline}");
+            // Pinned: the argument text, then `   --session-id <pin>`.
+            let (out, code) = run_typed(&rig, &line, &path, &[]);
+            assert_eq!(code, Some(7), "{kind:?} {argline}: {out}");
+            assert_eq!(run_count(&rig), 1, "{kind:?} {argline}: {out}");
+            assert_nothing_ran(&rig, argline, &out);
+            let rec =
+                recorded(&rig).unwrap_or_else(|| panic!("{kind:?} {argline}: never ran: {out}"));
+            assert_eq!(
+                rec.raw.trim_end(),
+                format!("{argline}   --session-id {PIN}"),
+                "{kind:?} {argline}: {}",
+                rec.text
+            );
+            assert!(has_pin(&rec.argv), "{kind:?} {argline}: {}", rec.text);
+            // The recursion guard's passthrough: the same text, no pin.
+            let (out, code) = run_typed(&rig, &line, &path, &guard);
+            assert_eq!(code, Some(7), "{kind:?} {argline} (guard): {out}");
+            assert_eq!(run_count(&rig), 1, "{kind:?} {argline} (guard): {out}");
+            assert_nothing_ran(&rig, argline, &out);
+            let rec = recorded(&rig)
+                .unwrap_or_else(|| panic!("{kind:?} {argline} (guard): never ran: {out}"));
+            assert_eq!(
+                rec.raw.trim_end(),
+                argline,
+                "{kind:?} {argline} (guard): {}",
+                rec.text
+            );
+        }
+        // An odd number of quotes: the `&` the check sees quoted would be
+        // quoted for the tool too, but the pin would join the last argument.
+        // Refused before the recursion guard, so nested runs too.
+        for argline in [
+            r#"%"%^"%"%&md INJECTED"#,
+            r#"%"%^"%"%&md INJECTED --resume abc"#,
+            r#"%"% & md INJECTED"#,
+            r#"%"%"%"%&md INJECTED"#,
+            r#"%%"%%^"%%"%%&md INJECTED"#,
+            r#"%~"%^"%"%&md INJECTED"#,
+            r#"%~$PATH:"%^"%"%&md INJECTED"#,
+            r#"%QX_UNSET_21%"^"%"%&md INJECTED"#,
+        ] {
+            for env in [&[][..], &guard[..]] {
+                let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, env);
+                assert_eq!(code, Some(255), "{kind:?} {argline} {env:?}: {out}");
+                assert_eq!(run_count(&rig), 0, "{kind:?} {argline} {env:?}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+                assert!(
+                    out.contains("leave a double quote open"),
+                    "{kind:?} {argline} {env:?}: the refusal names its reason: {out}"
+                );
+            }
+        }
+        // Ordinary `%` prompts keep their argv exactly.
+        for (argline, want) in [
+            (r#""50% done""#, &["50% done"][..]),
+            ("100%", &["100%"]),
+            ("50% done", &["50%", "done"]),
+            ("50%a done", &["50%a", "done"]),
+        ] {
+            let (out, _) = run_typed(&rig, &format!("claude {argline}"), &path, &[]);
+            let rec =
+                recorded(&rig).unwrap_or_else(|| panic!("{kind:?} {argline}: never ran: {out}"));
+            let mut full: Vec<&str> = want.to_vec();
+            full.extend(["--session-id", PIN]);
+            assert_eq!(rec.argv, full, "{kind:?} {argline}: {}", rec.text);
+        }
+    }
+
+    /// Review 22 A1: the dispatch ran with delayed expansion ON, which
+    /// deletes a `!...!` pair AFTER cmd has parsed the line. A pair holding an
+    /// odd number of quotes then unquoted an operator the check had seen
+    /// quoted, and a batch tool re-parsed it and ran it:
+    /// `claude !"! &md INJECTED` and
+    /// `claude "Nice work!" thanks! "&md INJECTED&rem "` created INJECTED
+    /// through npm's cmd-shim and the rig's `.cmd`. The dispatch runs with
+    /// delayed expansion off: every quote-balanced row reaches every kind of
+    /// tool once, as typed, and nothing else runs, pinned and nested alike.
+    /// A row leaving a quote open (`!"! &md INJECTED`) is refused (exit 255,
+    /// nothing run, review 23 A4): the pin the shim appends joined its last
+    /// argument, as one prompt word.
+    #[test]
+    fn identity_cmd_bang_pairs_never_unquote_an_operator() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            let rig = rig_with("claude", kind);
+            let dir = rig.root.join("qontinui-identity-a");
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            for argline in [
+                r#""Nice work!" thanks! "&md INJECTED&rem ""#,
+                r#""R&D update!" great! "&& md INJECTED""#,
+                r#"!x! "!y! &md INJECTED" !z!"#,
+            ] {
+                for (guard, tail) in [
+                    (&[][..], format!("   --session-id {PIN}")),
+                    (
+                        &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..],
+                        String::new(),
+                    ),
+                ] {
+                    let line = format!("claude {argline}");
+                    let (out, code) = run_typed(&rig, &line, &path, guard);
+                    assert_nothing_ran(&rig, argline, &out);
+                    assert_eq!(code, Some(7), "{kind:?} {argline} {guard:?}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{kind:?} {argline} {guard:?}: {out}");
+                    let rec = recorded(&rig)
+                        .unwrap_or_else(|| panic!("{kind:?} {argline}: never ran: {out}"));
+                    assert_eq!(
+                        rec.raw.trim_end(),
+                        format!("{argline}{tail}"),
+                        "{kind:?} {argline} {guard:?}: {}",
+                        rec.text
+                    );
+                }
+            }
+            for argline in [
+                r#"!"! &md INJECTED"#,
+                r#"!"! |md INJECTED"#,
+                r#"!"! >INJECTED"#,
+                r#"!x"! &md INJECTED !y!"#,
+            ] {
+                for guard in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                    let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, guard);
+                    assert_nothing_ran(&rig, argline, &out);
+                    assert_eq!(code, Some(255), "{kind:?} {argline} {guard:?}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{kind:?} {argline} {guard:?}: {out}");
+                    assert!(
+                        out.contains("leave a double quote open"),
+                        "{kind:?} {argline} {guard:?}: {out}"
+                    );
+                }
+            }
+            // The quote-balanced row is pinned, and keeps its `!`.
+            let argline = r#""Nice work!" thanks! "&md INJECTED&rem ""#;
+            let (out, _) = run_typed(&rig, &format!("claude {argline}"), &path, &[]);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?}: never ran: {out}"));
+            assert_eq!(
+                rec.argv,
+                [
+                    "Nice work!",
+                    "thanks!",
+                    "&md INJECTED&rem ",
+                    "--session-id",
+                    PIN
+                ],
+                "{kind:?}: {}",
+                rec.text
+            );
+        }
+    }
+
+    /// Review 23 A3: a calling batch's FOR variable. A FOR variable is
+    /// substituted wherever a FOR body of the running batch is parsed, and
+    /// the shim runs inside the caller's loop: the old captures were FOR
+    /// bodies, so with a CSV row of `"` and `%c &md INJECTED`, `claude -p
+    /// !P!` was captured as `-p " &md INJECTED` (the `&` quoted, so passed)
+    /// while the plain .exe dispatch line ran md. The capture and every
+    /// dispatch are now CALLs in no FOR body, and read `%c` alike: the `&` is
+    /// unquoted to both, so the run is refused (exit 255) and nothing runs. An
+    /// operator-free row reaches the tool with its `%c` as typed, pinned.
+    #[test]
+    fn identity_cmd_reads_a_callers_for_variable_as_the_dispatch_does() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            let rig = rig_with("claude", kind);
+            let dir = rig.root.join("qontinui-identity-a");
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            let csv = rig.root.join("data.csv");
+            let driver = format!(
+                "setlocal EnableDelayedExpansion\r\n\
+                 for /f \"usebackq tokens=1,2 delims=,\" %%c in (\"{}\") do (\r\n\
+                 set \"P=%%d\"\r\n\
+                 claude -p !P!\r\n\
+                 )",
+                csv.display()
+            );
+            for guard in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                std::fs::write(&csv, "\",%c &md INJECTED\r\n").unwrap();
+                let (out, code) = run_line_full(&rig, &driver, &path, guard);
+                assert_nothing_ran(&rig, "csv %c &md", &out);
+                assert_eq!(code, Some(255), "{kind:?} {guard:?}: {out}");
+                assert_eq!(run_count(&rig), 0, "{kind:?} {guard:?}: {out}");
+
+                std::fs::write(&csv, "\",%c done\r\n").unwrap();
+                let (out, code) = run_line_full(&rig, &driver, &path, guard);
+                assert_nothing_ran(&rig, "csv %c done", &out);
+                assert_eq!(code, Some(7), "{kind:?} {guard:?}: {out}");
+                assert_eq!(run_count(&rig), 1, "{kind:?} {guard:?}: {out}");
+                let rec = recorded(&rig)
+                    .unwrap_or_else(|| panic!("{kind:?} {guard:?}: never ran: {out}"));
+                let mut want = vec!["-p", "%c", "done"];
+                if guard.is_empty() {
+                    want.extend(["--session-id", PIN]);
+                }
+                assert_eq!(rec.argv, want, "{kind:?} {guard:?}: {}", rec.text);
+            }
+        }
+    }
+
+    /// Review 24 A5-A8 and review 25 A7/A8 on the identity fallback. A bare
+    /// `--` ends Claude Code's options, and this shim appends after ALL the
+    /// arguments, so `--settings`, `--mcp-config` and the pin reached Claude
+    /// Code as prompt text; the exe stub and the bash twin insert theirs
+    /// before the first `--`. A run with a bare `--` (not an option's value)
+    /// gets them BEFORE its arguments, each as one `--flag=value` word
+    /// (commander gives such an option that value alone), and pinned unless
+    /// it chose a session; nested, it passes through bare. With no console
+    /// the code page cannot be held at UTF-8 and a quoted operator is
+    /// refused with its own reason ("Quote it." was wrong there); a run whose
+    /// dispatch line would pass 7800 characters, the tool's and the config
+    /// paths included, is refused with its reason; a caller's `ERRORLEVEL`
+    /// variable does not shadow the tool's exit code.
+    #[test]
+    fn identity_cmd_puts_its_flags_before_a_bare_double_dash() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            let rig = rig_with("claude", kind);
+            let dir = rig.root.join("qontinui-identity-a");
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            let settings = rig.root.join("hooks").join("settings.json");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{}").unwrap();
+            let st = s(&settings);
+            let mcp = rig.root.join("R&D x").join("mcp.json");
+            std::fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+            std::fs::write(&mcp, "{}").unwrap();
+            let mc = s(&mcp);
+            let env = [
+                ("QONTINUI_CLAUDE_HOOK_SETTINGS", st.as_str()),
+                ("QONTINUI_MCP_CONFIG", mc.as_str()),
+            ];
+            let set_eq = format!("--settings={st}");
+            let mcp_eq = format!("--mcp-config={mc}");
+            let pin_eq = format!("--session-id={PIN}");
+            let pre = [set_eq.as_str(), mcp_eq.as_str(), pin_eq.as_str()];
+            for (argline, pinned, tail) in [
+                ("-- hi", true, &["--", "hi"][..]),
+                (
+                    "-p hi -- --resume x",
+                    true,
+                    &["-p", "hi", "--", "--resume", "x"],
+                ),
+                (
+                    "--resume abc -- hi",
+                    false,
+                    &["--resume", "abc", "--", "hi"],
+                ),
+                ("\"--\" hi", true, &["--", "hi"]),
+                // A cluster of boolean letters re-reading `--` ends the
+                // options too (review 35 A1), and with a `c` in it it is the
+                // user's choice: no pin (review 36 A7).
+                ("-p- hi", true, &["-p-", "hi"]),
+                ("-c- hi", false, &["-c-", "hi"]),
+            ] {
+                let what = format!("{kind:?} {argline}");
+                let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, &env);
+                assert_nothing_ran(&rig, &what, &out);
+                assert_eq!(code, Some(7), "{what}: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{what}: never ran: {out}"));
+                let mut want: Vec<&str> = pre[..if pinned { 3 } else { 2 }].to_vec();
+                want.extend(tail);
+                assert_eq!(rec.argv, want, "{what}: {}", rec.text);
+                // Nested: the arguments alone.
+                let mut guarded = env.to_vec();
+                guarded.push(("QONTINUI_INSTALL_INTERCEPT_GUARD", "1"));
+                let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, &guarded);
+                assert_eq!(code, Some(7), "{what} nested: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{what}: never ran: {out}"));
+                assert_eq!(rec.argv, tail, "{what} nested: {}", rec.text);
+            }
+            // `--` as an option's value is no terminator: still pinned.
+            let (out, code) = run_typed(&rig, "claude --name -- hi", &path, &env);
+            assert_eq!(code, Some(7), "{kind:?} --name --: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} --name --: {out}"));
+            assert_eq!(
+                rec.argv,
+                [
+                    "--name",
+                    "--",
+                    "hi",
+                    "--settings",
+                    st.as_str(),
+                    "--mcp-config",
+                    mc.as_str(),
+                    "--session-id",
+                    PIN
+                ],
+                "{kind:?}: {}",
+                rec.text
+            );
+            // A value letter takes the dash (`-n-` is `--name -`), so
+            // nothing ends: appended, after any --settings of the user's own
+            // (review 36).
+            let (out, code) = run_typed(&rig, "claude -n- hi", &path, &env);
+            assert_eq!(code, Some(7), "{kind:?} -n-: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} -n-: {out}"));
+            assert_eq!(
+                rec.argv,
+                [
+                    "-n-",
+                    "hi",
+                    "--settings",
+                    st.as_str(),
+                    "--mcp-config",
+                    mc.as_str(),
+                    "--session-id",
+                    PIN
+                ],
+                "{kind:?}: {}",
+                rec.text
+            );
+            // A7: past 7800 characters, refused with the reason.
+            for (n, refused) in [(7500, false), (7810, true)] {
+                let line = format!("claude -p {}", "A".repeat(n));
+                let (out, code) = run_typed(&rig, &line, &path, &[]);
+                if refused {
+                    assert_eq!(code, Some(255), "{kind:?} {n}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{kind:?} {n}: {out}");
+                    assert!(
+                        out.contains("longer than 7800 characters"),
+                        "{kind:?}: {out}"
+                    );
+                } else {
+                    assert_eq!(code, Some(7), "{kind:?} {n}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{kind:?} {n}: {out}");
+                }
+            }
+            // A8: a caller's ERRORLEVEL variable, pinned and passed through.
+            for argline in ["-p hi", "--resume abc"] {
+                let (out, code) = run_typed(
+                    &rig,
+                    &format!("claude {argline}"),
+                    &path,
+                    &[("ERRORLEVEL", "0")],
+                );
+                assert_eq!(code, Some(7), "{kind:?} {argline} ERRORLEVEL=0: {out}");
+                assert_eq!(run_count(&rig), 1, "{kind:?} {argline}: {out}");
+            }
+            // A6: no console, so no UTF-8 capture: a quoted operator is
+            // refused with its own reason; an ordinary run is pinned.
+            let (out, code) = run_typed_flags(&rig, "claude \"a&b\"", &path, &[], DETACHED_PROCESS);
+            assert_eq!(code, Some(255), "{kind:?} detached: {out}");
+            assert_eq!(run_count(&rig), 0, "{kind:?} detached: {out}");
+            assert!(
+                out.contains("could not be held at UTF-8"),
+                "{kind:?}: {out}"
+            );
+            assert!(!out.contains("Quote it."), "{kind:?}: {out}");
+            let (out, code) = run_typed_flags(&rig, "claude -p hi", &path, &[], DETACHED_PROCESS);
+            assert_eq!(code, Some(7), "{kind:?} detached -p hi: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} detached: {out}"));
+            assert_eq!(
+                rec.argv,
+                ["-p", "hi", "--session-id", PIN],
+                "{kind:?}: {}",
+                rec.text
+            );
+            // Review 30 A2: with no console the capture is best-fitted, so
+            // a dash or quote lookalike may make a word read as a value
+            // flag, a bare `--` or a quote: any word that is a choice flag
+            // still means the user chose (no pin).
+            for args in [
+                "\u{2212}-effort -c",
+                "\u{2010}-name -c",
+                "\u{ff0d}\u{ff0d}\u{ff4e}\u{ff41}\u{ff4d}\u{ff45} -c",
+                "\u{ff02} -c \u{ff02}",
+                "\u{ff0d}\u{ff0d} -c",
+                "\u{ff0d}\u{ff0d}resume=abc",
+            ] {
+                let (out, code) = run_typed_flags(
+                    &rig,
+                    &format!("claude {args}"),
+                    &path,
+                    &[],
+                    DETACHED_PROCESS,
+                );
+                assert_eq!(code, Some(7), "{kind:?} detached {args:?}: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} {args:?}: {out}"));
+                assert!(
+                    !has_pin(&rec.argv),
+                    "{kind:?} detached {args:?}: {}",
+                    rec.text
+                );
+            }
+        }
+        // Review 36 A6: a tool other than claude splits at the first literal
+        // `--`, an option's value included, as the exe and bash shims do;
+        // the cmd dispatch cannot split %* there, so it passes such a run
+        // through unpinned. With no literal `--`, a cluster ending in a dash
+        // is claude's grammar, not this tool's: pinned, appended.
+        let rig = rig_with("gemini", Real::Exe);
+        let dir = rig.root.join("qontinui-identity-g");
+        let g = shim_dir(
+            &rig,
+            "qontinui-identity-g",
+            &render_identity(IDENTITY_SHIM_CMD, "gemini", &dir),
+            "gemini",
+        );
+        let path = [s(&g), s(&rig.real)];
+        for (argline, want) in [
+            ("--name -- hi", &["--name", "--", "hi"][..]),
+            ("-p- hi", &["-p-", "hi", "--session-id", PIN]),
+        ] {
+            let (out, code) = run_typed(&rig, &format!("gemini {argline}"), &path, &[]);
+            assert_nothing_ran(&rig, argline, &out);
+            assert_eq!(code, Some(7), "gemini {argline}: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("gemini {argline}: {out}"));
+            assert_eq!(rec.argv, want, "gemini {argline}: {}", rec.text);
+        }
+    }
+
+    /// Review 23 A5: the hook-settings and coord-mcp paths are quoted on the
+    /// dispatch. `set "SETTINGS_ARGS=--settings "<path>""` left the path
+    /// OUTSIDE quotes, so a dir named `R&D x` ran `D x` and one named `John
+    /// (Work)` closed the block that set it. Each such dir now reaches the
+    /// tool as one argument after its flag, pinned and on the user's own
+    /// session choice (`--resume abc`, no pin), and nothing else runs.
+    #[test]
+    fn identity_cmd_quotes_the_hook_and_mcp_paths() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            let rig = rig_with("claude", kind);
+            let dir = rig.root.join("qontinui-identity-a");
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            for (settings_dir, mcp_dir) in [
+                ("R&D x", "John (Work)"),
+                ("John (Work)", "R&D x"),
+                ("a b", "a b"),
+            ] {
+                let settings = rig.root.join(settings_dir).join("settings.json");
+                let mcp = rig.root.join(mcp_dir).join("mcp.json");
+                for f in [&settings, &mcp] {
+                    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                    std::fs::write(f, "{}").unwrap();
+                }
+                let (st, mc) = (s(&settings), s(&mcp));
+                let env = [
+                    ("QONTINUI_CLAUDE_HOOK_SETTINGS", st.as_str()),
+                    ("QONTINUI_MCP_CONFIG", mc.as_str()),
+                ];
+                for (argline, tail) in [
+                    ("-p hi", &["--session-id", PIN][..]),
+                    ("--resume abc hi", &[]),
+                ] {
+                    let what = format!("{kind:?} {settings_dir} {mcp_dir} {argline}");
+                    let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, &env);
+                    assert_nothing_ran(&rig, &what, &out);
+                    assert!(!out.contains("is not recognized"), "{what}: {out}");
+                    assert_eq!(code, Some(7), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                    let rec = recorded(&rig).unwrap_or_else(|| panic!("{what}: never ran: {out}"));
+                    let mut want: Vec<&str> = argline.split(' ').collect();
+                    want.extend(["--settings", st.as_str(), "--mcp-config", mc.as_str()]);
+                    want.extend(tail);
+                    assert_eq!(rec.argv, want, "{what}: {}", rec.text);
+                }
+            }
+        }
+    }
+
+    /// Review 22 A2: the tool must run in the environment the shim prepared:
+    /// the recursion guard SET and the policy marker CLEARED (a hand-started
+    /// claude got no policy file). A batch tool entered without CALL loses
+    /// both when it ends the shim's setlocal, and npm's cmd-shim does
+    /// (`endLocal & goto #_undefined_# ...`): the final process ran with the
+    /// guard unset and the caller's marker back. Every kind of tool, pinned
+    /// and chosen-session runs: guard 1, marker empty, exit 7. A nested run
+    /// (guard already set) keeps the marker it inherited. The caller's own
+    /// environment is untouched afterwards (the driver CALLs the shim and
+    /// reads its variables back).
+    #[test]
+    fn identity_cmd_tool_runs_guarded_with_the_marker_cleared() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            let rig = rig_with("claude", kind);
+            let dir = rig.root.join("qontinui-identity-a");
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            for (argline, pinned) in [
+                ("hi", true),
+                ("\"fix the build\" now", true),
+                ("--resume abc hi", false),
+                ("-c", false),
+            ] {
+                let line = format!(
+                    "call claude {argline}\r\necho RC=%ERRORLEVEL%\r\n\
+                     if defined QONTINUI_INSTALL_INTERCEPT_GUARD echo GUARD-LEAKED\r\n\
+                     echo SHA-AFTER=[%QONTINUI_POLICY_DELIVERED_SHA%]"
+                );
+                let (out, _) = run_line_full(&rig, &line, &path, &[]);
+                assert!(out.contains("RC=7"), "{kind:?} {argline}: {out}");
+                assert_eq!(run_count(&rig), 1, "{kind:?} {argline}: {out}");
+                let rec = recorded(&rig)
+                    .unwrap_or_else(|| panic!("{kind:?} {argline}: never ran: {out}"));
+                assert_eq!(rec.guard, "GUARD=[1]", "{kind:?} {argline}: {}", rec.text);
+                assert_eq!(rec.sha, "SHA=[]", "{kind:?} {argline}: {}", rec.text);
+                assert_eq!(
+                    has_pin(&rec.argv),
+                    pinned,
+                    "{kind:?} {argline}: {}",
+                    rec.text
+                );
+                assert!(!out.contains("GUARD-LEAKED"), "{kind:?} {argline}: {out}");
+                assert!(
+                    out.contains("SHA-AFTER=[inheritedsha]"),
+                    "{kind:?} {argline}: the caller's marker: {out}"
+                );
+            }
+            let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+            let (out, code) = run_typed(&rig, "claude hi", &path, &guard);
+            assert_eq!(code, Some(7), "{kind:?} nested: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} nested: {out}"));
+            assert_eq!(rec.guard, "GUARD=[1]", "{kind:?} nested: {}", rec.text);
+            assert_eq!(
+                rec.sha, "SHA=[inheritedsha]",
+                "{kind:?} nested: {}",
+                rec.text
+            );
+            assert_eq!(rec.raw.trim_end(), "hi", "{kind:?} nested: {}", rec.text);
+        }
+    }
+
+    /// A line feed in the arguments is REFUSED with nothing run (review 22
+    /// A3, review 23 A2/A7). A calling batch's delayed expansion puts one
+    /// there (`(claude !A!)` with `A=hi!LF!md INJECTED`). Inside a
+    /// parenthesised block cmd splits a line at it into two commands, and the
+    /// old captures were blocks: the text after it ran, and
+    /// `hi!LF!)) | md INJECTED & (rem` closed the block with its `))` and
+    /// piped into md, or truncated a file with `>`, before any check ran. The
+    /// capture is now a CALL outside any block, as is every dispatch, and
+    /// there cmd ENDS the line at a line feed, so none of the text after it
+    /// runs; but the dispatch would then lose the shim's own tail with it and
+    /// run the tool unpinned. The capture's CALL ends with a sentinel the run
+    /// draws, which a line feed cuts off, and such a capture is refused (exit
+    /// 255). Every row is refused, unquoted, quoted, the caller's own
+    /// `(claude -p "!A!")`, a `-c` the user chose, pinned or nested; the
+    /// victim file a `>` would truncate is unchanged, and nothing is created
+    /// in the working dir.
+    #[test]
+    fn identity_cmd_refuses_a_line_feed_without_running_the_rest() {
+        for kind in [Real::Cmd, Real::Exe, Real::NpmShim] {
+            let rig = rig_with("claude", kind);
+            let dir = rig.root.join("qontinui-identity-a");
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            let victim = rig.root.join("victim.txt");
+            let v = s(&victim);
+            // (A, how the caller passes it)
+            let rows: Vec<(String, &str)> = vec![
+                ("hi!LF!md INJECTED".into(), "!A!"),
+                ("hi!LF!)) | md INJECTED & (rem".into(), "!A!"),
+                ("hi!LF!)) & md INJECTED & (rem".into(), "!A!"),
+                (format!("hi!LF!)) >\"{v}\" & (rem"), "!A!"),
+                ("-c!LF!md INJECTED".into(), "!A!"),
+                ("\"hi!LF!md INJECTED\"".into(), "!A!"),
+                ("hi!LF!)) | md INJECTED & (rem".into(), "-p \"!A!\""),
+                (format!("hi!LF!)) >\"{v}\" & (rem"), "-p \"!A!\""),
+            ];
+            for (value, passed) in &rows {
+                for guard in [&[][..], &[("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")][..]] {
+                    std::fs::write(&victim, "PRECIOUS\r\n").unwrap();
+                    let line = format!(
+                        "setlocal EnableDelayedExpansion\r\nset LF=^\r\n\r\n\r\n\
+                         set \"A={value}\"\r\n(claude {passed})"
+                    );
+                    let what = format!("{kind:?} {passed} A={value} {guard:?}");
+                    // Named without CALL, the shim ends the driver: its code is the run's.
+                    let (out, code) = run_line_full(&rig, &line, &path, guard);
+                    assert_nothing_ran(&rig, &what, &out);
+                    assert_eq!(
+                        std::fs::read_to_string(&victim).unwrap(),
+                        "PRECIOUS\r\n",
+                        "{what}: the victim was written: {out}"
+                    );
+                    assert_eq!(code, Some(255), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                }
+            }
+        }
+    }
+
+    /// A capture written in one code page and read in another (review 20
+    /// A1; review 25 A2; review 26 A2). The code page belongs to the
+    /// console, so a second shim in it restoring its own can land between
+    /// this run's UTF-8 capture and the read. The interleaving is simulated
+    /// by a copy of the template that switches the console right after the
+    /// capture. Switched after EVERY capture, the 10 rounds run out: a read
+    /// in a code page off the single-byte list is refused with nothing run
+    /// (932, 54936, 1361, 20932: in 932 the UTF-8 bytes of U+00C1 (C3 81)
+    /// and the pipe after it (7C) decode as two characters, `81 7C` being
+    /// ONE double-byte character, so no pipe is seen while the dispatch runs
+    /// it), and one in 437 is checked strictly (an ordinary run is pinned, a
+    /// quoted operator refused). Switched after the FIRST capture only, the
+    /// capture is taken again and every run reads as if unraced.
+    #[test]
+    fn identity_cmd_retries_a_capture_read_in_another_code_page() {
+        let rig = rig("claude");
+        const CAPTURED: &str =
+            "call :scan_argv_capture %%* %%QSHIM_SENT%% >\"%ARGV_DIR%\\argv.txt\"\r\n@echo off\r\n";
+        assert_eq!(
+            IDENTITY_SHIM_CMD.matches(CAPTURED).count(),
+            1,
+            "the capture's write"
+        );
+        // A switch after EVERY capture (a peer that never stops): a read in
+        // a code page off the single-byte list is refused, every run; one on
+        // it is checked strictly, so an ordinary run is pinned and a quoted
+        // operator refused.
+        for (cp, argline, refused) in [
+            ("932", "\u{c1}^|md INJECTED", Some("code page changed")),
+            ("932", "x\u{c1}^|md INJECTED", Some("code page changed")),
+            ("932", "-p hi", Some("code page changed")),
+            (
+                "54936",
+                "\u{4e2d}^^^|md INJECTED",
+                Some("code page changed"),
+            ),
+            ("1361", "\u{4e2d}^^^|md INJECTED", Some("code page changed")),
+            (
+                "20932",
+                "\u{4e2d}^^^|md INJECTED",
+                Some("code page changed"),
+            ),
+            ("1252", "-p hi", None),
+            ("437", "-p hi", None),
+            ("720", "-p hi", None),
+            ("720", "\"a&b\"", Some("could not be held at UTF-8")),
+            ("437", "\"a&b\"", Some("could not be held at UTF-8")),
+            ("437", "\u{c1}^|md INJECTED", Some("unquoted")),
+            // The write undone to 437 (a peer undid the switch), the read
+            // forced to 65001 (a peer's own switch): checked strictly, since
+            // cmd's UTF-8 read keeps every ASCII byte (review 28 A1).
+            ("437>65001", "-p hi", None),
+            ("437>65001", "\"a&b\"", Some("could not be held at UTF-8")),
+            // A 932 write read in 65001 is refused (review 29 A2).
+            ("932>65001", "-p \"\u{30bd}\"", Some("code page changed")),
+        ] {
+            let name = format!("qontinui-identity-cp{}", cp.replace('>', "-"));
+            let dir = rig.root.join(&name);
+            let (undo, cp) = cp.split_once('>').map_or((None, cp), |(u, c)| (Some(u), c));
+            let mut raced =
+                IDENTITY_SHIM_CMD.replace(CAPTURED, &format!("{CAPTURED}{CHCP} {cp} >nul\r\n"));
+            if let Some(u) = undo {
+                assert_eq!(
+                    raced.matches(ID_WCP).count(),
+                    1,
+                    "the write's code page read"
+                );
+                raced = raced.replace(ID_WCP, &format!("{CHCP} {u} >nul\r\n{ID_WCP}"));
+            }
+            let a = shim_dir(
+                &rig,
+                &name,
+                &render_identity(&raced, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            let line = format!("claude {argline}");
+            let (out, code) = run_typed(&rig, &line, &path, &[]);
+            assert_nothing_ran(&rig, argline, &out);
+            match refused {
+                Some(why) => {
+                    assert_eq!(code, Some(255), "{cp} {argline}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{cp} {argline}: {out}");
+                    assert!(out.contains(why), "{cp} {argline}: the reason: {out}");
+                }
+                None => {
+                    assert_eq!(code, Some(7), "{cp} {argline}: {out}");
+                    let rec = recorded(&rig).unwrap_or_else(|| panic!("{cp}: {out}"));
+                    assert!(has_pin(&rec.argv), "{cp} {argline}: {}", rec.text);
+                }
+            }
+        }
+        // A switch after the FIRST capture only (a peer that restored its
+        // code page once): the capture is taken again, and every run reads
+        // as unraced, quoted operators included (review 25 A2).
+        let once =
+            format!("{CAPTURED}if not defined QX_RACED set \"QX_RACED=1\" & {CHCP} 437 >nul\r\n");
+        let name = "qontinui-identity-once";
+        let dir = rig.root.join(name);
+        let a = shim_dir(
+            &rig,
+            name,
+            &render_identity(&IDENTITY_SHIM_CMD.replace(CAPTURED, &once), "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        for (argline, want) in [
+            ("-p hi", &["-p", "hi", "--session-id", PIN][..]),
+            ("\"a&b\"", &["a&b", "--session-id", PIN]),
+        ] {
+            let (out, code) = run_typed(&rig, &format!("claude {argline}"), &path, &[]);
+            assert_eq!(code, Some(7), "once {argline}: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("once {argline}: {out}"));
+            assert_eq!(rec.argv, want, "once {argline}: {}", rec.text);
+        }
+        // The template itself, unraced, refuses the pipe as an operator and
+        // runs an operator-free U+00C1 prompt pinned.
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let (out, code) = run_typed(&rig, "claude \u{c1}^|md INJECTED", &path, &[]);
+        assert_eq!(code, Some(255), "{out}");
+        assert!(out.contains("unquoted"), "{out}");
+        assert_nothing_ran(&rig, "pipe", &out);
+        let (out, _) = run_typed(&rig, "claude -p \u{c1}", &path, &[]);
+        let rec = recorded(&rig).unwrap_or_else(|| panic!("never ran: {out}"));
+        assert_eq!(
+            rec.argv,
+            ["-p", "\u{c1}", "--session-id", PIN],
+            "{}",
+            rec.text
+        );
+    }
+
+    /// The line each template reads the code page its capture is written in
+    /// with (the 65001 switch just before it).
+    const ID_WCP: &str = "for /f \"tokens=2 delims=:\" %%c in ('%SystemRoot%\\System32\\chcp.com 2^>nul') do for /f \"delims=. \" %%d in (\"%%c\") do set \"WRITE_CP=%%d\"\r\n";
+    const SH_WCP: &str = "for /f \"tokens=2 delims=:\" %%c in ('%SystemRoot%\\System32\\chcp.com 2^>nul') do for /f \"delims=. \" %%d in (\"%%c\") do set \"CLS_WCP=%%d\"\r\n";
+
+    /// Review 27 A2: shim.cmd's own capture read in another code page. A
+    /// copy switches the console after EVERY capture: a read in a code page
+    /// off the single-byte list (multi-byte, or one whose trail bytes cmd
+    /// misreads) is refused ("Run it again") and nothing runs; one on it
+    /// (437, 1252, and 720 of review 27 A3) is checked strictly, so an
+    /// ordinary run runs and a quoted operator is refused. So is a read in
+    /// 65001 of a write the console undid to 437 (review 28 A1): cmd's
+    /// UTF-8 read keeps every ASCII byte. One row per verdict runs against
+    /// every kind of tool, guarded and not; the other rows against one
+    /// kind, unguarded (review 28 A5: the whole matrix took 66 runs, this
+    /// takes 28).
+    #[test]
+    fn shim_cmd_retries_a_capture_read_in_another_code_page() {
+        const CAPTURED: &str =
+            "call :classify_capture %%* >\"%CLS_DIR%\\args.txt\"\r\n@echo off\r\n";
+        assert_eq!(SHIM_CMD.matches(CAPTURED).count(), 1, "the capture's write");
+        assert_eq!(
+            SHIM_CMD.matches(SH_WCP).count(),
+            1,
+            "the write's code page read"
+        );
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        // (the code page the read is forced to, or `<write>><read>`: the
+        // switch to 65001 undone to <write> first; the arguments; the
+        // refusal)
+        type Row = (&'static str, &'static str, Option<&'static str>);
+        let held: &[Row] = &[
+            ("932", "run x", Some("Run it again")),
+            ("437", "run x", None),
+            ("437", "run \"a&b\"", Some("could not be held at UTF-8")),
+        ];
+        let once: &[Row] = &[
+            ("932", "run \u{c1}^|md INJECTED", Some("Run it again")),
+            ("54936", "run \u{4e2d}^^^|md INJECTED", Some("Run it again")),
+            ("1361", "run \u{4e2d}^^^|md INJECTED", Some("Run it again")),
+            ("20932", "run \u{4e2d}^^^|md INJECTED", Some("Run it again")),
+            ("1252", "run x", None),
+            ("720", "run x", None),
+            ("1252", "run \"a&b\"", Some("could not be held at UTF-8")),
+            ("720", "run \"a&b\"", Some("could not be held at UTF-8")),
+            ("437>65001", "run x", None),
+            (
+                "437>65001",
+                "run \"a&b\"",
+                Some("could not be held at UTF-8"),
+            ),
+            // A 932 write read in 65001: its trail byte 0x5C came back as a
+            // backslash (`<U+30BD>` is 83 5C), so the run is refused, not
+            // checked (review 29 A2).
+            (
+                "932>65001",
+                "--x=\"\u{30bd}\" install left-pad",
+                Some("Run it again"),
+            ),
+        ];
+        let mut cases: Vec<(Real, &[(&str, &str)], Row)> = Vec::new();
+        for kind in INSTALL_KINDS {
+            for env in [&[][..], &guard[..]] {
+                cases.extend(held.iter().map(|r| (kind, env, *r)));
+            }
+        }
+        cases.extend(once.iter().map(|r| (Real::Exe, &[][..], *r)));
+        for (kind, env, (cp, argline, refused)) in cases {
+            let rig = rig_with("npm", kind);
+            let (undo, cp) = cp.split_once('>').map_or((None, cp), |(u, c)| (Some(u), c));
+            let path = npm_shim(&rig, |b| {
+                let b = b.replace(CAPTURED, &format!("{CAPTURED}{CHCP} {cp} >nul\r\n"));
+                match undo {
+                    Some(u) => b.replace(SH_WCP, &format!("{CHCP} {u} >nul\r\n{SH_WCP}")),
+                    None => b,
+                }
+            });
+            let what = format!("{kind:?} guard={} {undo:?}>{cp} {argline}", !env.is_empty());
+            let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, env);
+            assert_nothing_ran(&rig, argline, &out);
+            match refused {
+                Some(why) => {
+                    assert_eq!(code, Some(255), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                    assert!(out.contains(why), "{what}: the reason: {out}");
+                }
+                None => {
+                    assert_eq!(code, Some(7), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                }
+            }
+        }
+    }
+
+    /// Review 27 A1: a switch to 65001 that did not hold is retaken on a
+    /// count of its own. Before, it shared the round counter (retaken only
+    /// while fewer than 3 rounds had run), so after two read-side retakes a
+    /// switch undone in round 3 was never retaken and the strict check
+    /// refused a quoted `&`. A copy of each template switches the console
+    /// after the capture in rounds 1 and 2 and undoes the switch to 65001
+    /// in round 3: the quoted `&` still runs. A switch undone in EVERY
+    /// round still ends (3 tries) in the strict check's refusal. Every chcp
+    /// of the template goes through a logger, which counts the switches to
+    /// 65001: 4 (two read-side retakes, the undone one, the one that held)
+    /// and exactly 3 (review 28 A2).
+    #[test]
+    fn cmd_shims_retake_a_switch_that_did_not_hold_after_read_side_retakes() {
+        const ID_CAPTURED: &str =
+            "call :scan_argv_capture %%* %%QSHIM_SENT%% >\"%ARGV_DIR%\\argv.txt\"\r\n@echo off\r\n";
+        const SH_CAPTURED: &str =
+            "call :classify_capture %%* >\"%CLS_DIR%\\args.txt\"\r\n@echo off\r\n";
+        for (body, anchor) in [
+            (IDENTITY_SHIM_CMD, ID_CAPTURED),
+            (IDENTITY_SHIM_CMD, ID_WCP),
+            (SHIM_CMD, SH_CAPTURED),
+            (SHIM_CMD, SH_WCP),
+        ] {
+            assert_eq!(body.matches(anchor).count(), 1, "{anchor}");
+        }
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        // The race's own chcp, spelled so the logger does not count it.
+        const RACE_CHCP: &str = r"%SystemRoot%\system32\chcp.com";
+        assert_ne!(RACE_CHCP, CHCP);
+        // Every chcp of the template through a logger in the rig's root.
+        let logged = |rig: &Rig, b: &str| -> (String, PathBuf) {
+            let log = rig.root.join("chcp-log.txt");
+            let logger = rig.root.join("chcplog.cmd");
+            std::fs::write(
+                &logger,
+                format!(
+                    "@echo off\r\n>>\"{}\" echo CHCP %*\r\n{CHCP} %*\r\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            (
+                b.replace(CHCP, &format!("call \"{}\"", logger.display())),
+                log,
+            )
+        };
+        let switches = |log: &Path| {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.trim_end() == "CHCP 65001")
+                .count()
+        };
+        // (the round the switch is undone in: "3" once, or every round)
+        for undone in ["%ROUND%==3", "%ROUND% GEQ 1"] {
+            let raced = |b: &str, round: &str, captured: &str, wcp: &str| {
+                b.replace(
+                    captured,
+                    &format!("{captured}if %{round}% LSS 3 {RACE_CHCP} 437 >nul\r\n"),
+                )
+                .replace(
+                    wcp,
+                    &format!(
+                        "if {} {RACE_CHCP} 437 >nul\r\n{wcp}",
+                        undone.replace("%ROUND%", &format!("%{round}%"))
+                    ),
+                )
+            };
+            let held = undone.ends_with("==3");
+            let tries = if held { 4 } else { 3 };
+            for kind in INSTALL_KINDS {
+                for env in [&[][..], &guard[..]] {
+                    let what = format!("{kind:?} guard={} undone {undone}", !env.is_empty());
+                    let rig = rig_with("npm", kind);
+                    let mut log = PathBuf::new();
+                    let path = npm_shim(&rig, |b| {
+                        let (b, l) = logged(&rig, &raced(&b, "CLS_ROUND", SH_CAPTURED, SH_WCP));
+                        log = l;
+                        b
+                    });
+                    let (out, code) = run_typed(&rig, "npm run \"a&b\"", &path, env);
+                    assert_eq!(switches(&log), tries, "shim {what}: switches: {out}");
+                    if held {
+                        assert_eq!(code, Some(7), "shim {what}: {out}");
+                        assert_eq!(run_count(&rig), 1, "shim {what}: {out}");
+                    } else {
+                        assert_eq!(code, Some(255), "shim {what}: {out}");
+                        assert_eq!(run_count(&rig), 0, "shim {what}: {out}");
+                        assert!(
+                            out.contains("could not be held at UTF-8"),
+                            "shim {what}: {out}"
+                        );
+                    }
+                }
+            }
+            let rig = rig("claude");
+            let dir = rig.root.join("qontinui-identity-a");
+            let (body, log) = logged(
+                &rig,
+                &raced(IDENTITY_SHIM_CMD, "CP_ROUND", ID_CAPTURED, ID_WCP),
+            );
+            let a = shim_dir(
+                &rig,
+                "qontinui-identity-a",
+                &render_identity(&body, "claude", &dir),
+                "claude",
+            );
+            let path = [s(&a), s(&rig.real)];
+            let (out, code) = run_typed(&rig, "claude -p \"a&b\"", &path, &[]);
+            assert_eq!(
+                switches(&log),
+                tries,
+                "identity undone {undone}: switches: {out}"
+            );
+            if held {
+                assert_eq!(code, Some(7), "identity undone {undone}: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("never ran: {out}"));
+                assert_eq!(rec.argv, ["-p", "a&b", "--session-id", PIN], "{}", rec.text);
+            } else {
+                assert_eq!(code, Some(255), "identity undone {undone}: {out}");
+                assert_eq!(run_count(&rig), 0, "identity undone {undone}: {out}");
+                assert!(
+                    out.contains("could not be held at UTF-8"),
+                    "identity: {out}"
+                );
+            }
+        }
+    }
+
+    /// Review 28 nit 5: in a console in code page 65000 cmd decodes the
+    /// batch as UTF-7, where a plus opens a shift sequence: `set /a X+=1`
+    /// stopped counting, and with no capture dir both shims never ended
+    /// (measured). Their arithmetic is now `-=-`, with no plus on any line
+    /// that runs. In a 65000 console a run ends: an ordinary one runs (the
+    /// switch to 65001 holds), one with no capture dir is refused with that
+    /// reason, and one whose switch is undone to 65000 every time (a capture
+    /// written in UTF-7, which writes `&` as `+ACY-`) is refused with the
+    /// 65000 reason and runs nothing, quoted operator or not.
+    #[test]
+    fn cmd_shims_end_in_a_console_in_code_page_65000() {
+        for line in SHIM_CMD.lines().chain(IDENTITY_SHIM_CMD.lines()) {
+            let live = line.trim_start().to_ascii_lowercase();
+            assert!(
+                live.starts_with("rem") || !line.contains('+'),
+                "a plus on a line that runs: {line}"
+            );
+        }
+        let u7 = format!("{CHCP} 65000 >nul & ");
+        for (tool, plain, quoted) in [
+            ("npm", "npm run x", "npm run \"a&b\""),
+            ("claude", "claude -p hi", "claude -p \"a&b\""),
+        ] {
+            let rig = rig_with(tool, Real::Exe);
+            let gone = s(&rig.root.join("no-such-dir"));
+            let no_dir = [("TEMP", gone.as_str()), ("TMP", gone.as_str())];
+            let render_at = |body: &str, at: &Path| {
+                if tool == "npm" {
+                    render(body, ShimTool::Npm, at)
+                } else {
+                    render_identity(body, "claude", at)
+                }
+            };
+            let (prefix, wcp, body) = if tool == "npm" {
+                ("qontinui-shim", SH_WCP, SHIM_CMD)
+            } else {
+                ("qontinui-identity", ID_WCP, IDENTITY_SHIM_CMD)
+            };
+            let dir = |name: &str, body: &str, at: &str| {
+                let a = shim_dir(
+                    &rig,
+                    &format!("{prefix}-{name}"),
+                    &render_at(body, &rig.root.join(format!("{prefix}-{at}"))),
+                    tool,
+                );
+                [s(&a), s(&rig.real)]
+            };
+            let path = dir("a", body, "a");
+            let want: [&[&str]; 2] = if tool == "npm" {
+                [&["run", "x"], &["run", "a&b"]]
+            } else {
+                [
+                    &["-p", "hi", "--session-id", PIN],
+                    &["-p", "a&b", "--session-id", PIN],
+                ]
+            };
+            for (line, want) in [plain, quoted].into_iter().zip(want) {
+                let (out, code) = run_typed(&rig, &format!("{u7}{line}"), &path, &[]);
+                assert_eq!(code, Some(7), "65000 {line}: {out}");
+                assert_eq!(run_count(&rig), 1, "65000 {line}: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("65000 {line}: {out}"));
+                assert_eq!(rec.argv, want, "65000 {line}: {}", rec.text);
+            }
+            // Rendered for a shim dir that does not exist (its name still
+            // marks it as a qontinui shim dir).
+            let path = dir("b", body, "gone");
+            for line in [plain, quoted] {
+                let (out, code) = run_typed(&rig, &format!("{u7}{line}"), &path, &no_dir);
+                assert_eq!(code, Some(255), "65000 no dir {line}: {out}");
+                assert_eq!(run_count(&rig), 0, "65000 no dir {line}: {out}");
+                assert!(out.contains("no capture dir"), "65000 no dir {line}: {out}");
+            }
+            assert_eq!(body.matches(wcp).count(), 1, "the write's code page read");
+            let undone = body.replace(wcp, &format!("{CHCP} 65000 >nul\r\n{wcp}"));
+            let path = dir("c", &undone, "c");
+            for line in [plain, quoted] {
+                let (out, code) = run_typed(&rig, line, &path, &[]);
+                assert_nothing_ran(&rig, line, &out);
+                assert_eq!(code, Some(255), "written in 65000 {line}: {out}");
+                assert_eq!(run_count(&rig), 0, "written in 65000 {line}: {out}");
+                assert!(
+                    out.contains("65000 (UTF-7)"),
+                    "written in 65000 {line}: {out}"
+                );
+            }
+        }
+    }
+
+    /// Review 29 A1: every length search read `if not "!X:~P,1!"==""`, and
+    /// cmd's IF `==` is linguistic: U+FEFF, U+FE0F and some 2500 others are
+    /// equal to `""` there. One such character on the first probe (index 32
+    /// of a 33 to 64 character capture) cut the walk short, so
+    /// `claude -p aaa..<U+FEFF> ^^"x" ^& md INJECTED "` ran md through npm's
+    /// claude.cmd, and the open-quote guard, a later --resume and a later
+    /// install verb went unseen, while an emoji prompt with U+FE0F was
+    /// refused. Every kind of tool, guarded and not.
+    #[test]
+    fn cmd_shims_walk_past_a_character_cmd_calls_empty() {
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        // The capture text is what follows the tool's name; index 32 is the
+        // first probe that lands for a length of 33 to 64.
+        let at32 = |head: &str, ch: char| {
+            let pad = 32 - head.chars().count();
+            format!("{head}{}{ch}", "a".repeat(pad))
+        };
+        for kind in INSTALL_KINDS {
+            for env in [&[][..], &guard[..]] {
+                let what = format!("{kind:?} guard={}", !env.is_empty());
+                // install shim
+                let rig = rig_with("npm", kind);
+                let path = npm_shim(&rig, |b| b);
+                for ch in ['\u{feff}', '\u{fe0f}'] {
+                    let args = format!("{} ^^\"x\" ^& md INJECTED \"", at32("run ", ch));
+                    let (out, code) = run_typed(&rig, &format!("npm {args}"), &path, env);
+                    assert_nothing_ran(&rig, &args, &out);
+                    assert_eq!(code, Some(255), "{what} npm {ch:?}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{what} npm {ch:?}: {out}");
+                }
+                let args = format!("{} install left-pad", at32("--x=", '\u{fe0f}'));
+                let (out, code) = run_typed(&rig, &format!("npm {args}"), &path, env);
+                assert_eq!(code, Some(7), "{what} npm install: {out}");
+                if env.is_empty() {
+                    assert!(out.contains(CLASSIFIED), "{what}: the install path: {out}");
+                }
+                // identity shim
+                let rig = rig_with("claude", kind);
+                let dir = rig.root.join("qontinui-identity-a");
+                let a = shim_dir(
+                    &rig,
+                    "qontinui-identity-a",
+                    &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                    "claude",
+                );
+                let path = [s(&a), s(&rig.real)];
+                for ch in ['\u{feff}', '\u{fe0f}'] {
+                    let args = format!("{} ^^\"x\" ^& md INJECTED \"", at32("-p ", ch));
+                    let (out, code) = run_typed(&rig, &format!("claude {args}"), &path, env);
+                    assert_nothing_ran(&rig, &args, &out);
+                    assert_eq!(code, Some(255), "{what} claude {ch:?}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{what} claude {ch:?}: {out}");
+                }
+                // An emoji prompt (U+2764 U+FE0F, the U+FE0F on the probe)
+                // runs, pinned (the guarded run is the passthrough, unpinned).
+                let prompt = format!("{}\u{2764}\u{fe0f}", "a".repeat(27));
+                let (out, code) = run_typed(&rig, &format!("claude -p \"{prompt}\""), &path, env);
+                assert_eq!(code, Some(7), "{what} emoji: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{what} emoji: {out}"));
+                let mut want = vec!["-p", prompt.as_str()];
+                if env.is_empty() {
+                    want.extend(["--session-id", PIN]);
+                }
+                assert_eq!(rec.argv, want, "{what} emoji: {}", rec.text);
+                // A quote left open after the probe is refused.
+                let args = format!("{} \"x", at32("-p ", '\u{feff}'));
+                let (out, code) = run_typed(&rig, &format!("claude {args}"), &path, env);
+                assert_eq!(code, Some(255), "{what} open quote: {out}");
+                assert_eq!(run_count(&rig), 0, "{what} open quote: {out}");
+                assert!(
+                    out.contains("double quote open"),
+                    "{what} open quote: {out}"
+                );
+                // A --resume after the probe is the user's choice: no pin.
+                let word = at32("-p hi ", '\u{feff}');
+                let word = &word["-p hi ".len()..];
+                let (out, code) = run_typed(
+                    &rig,
+                    &format!("claude -p hi {word} --resume abc"),
+                    &path,
+                    env,
+                );
+                assert_eq!(code, Some(7), "{what} resume: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{what} resume: {out}"));
+                assert_eq!(
+                    rec.argv,
+                    ["-p", "hi", word, "--resume", "abc"],
+                    "{}",
+                    rec.text
+                );
+                // Review 30 A1/A3: a word that only looks like a value flag
+                // or a bare `--` hides no choice after it: no pin.
+                for (args, want) in [
+                    ("\u{feff}--name -c", &["\u{feff}--name", "-c"][..]),
+                    (
+                        "\u{2060}--model --resume abc",
+                        &["\u{2060}--model", "--resume", "abc"][..],
+                    ),
+                    ("\u{feff}-- -c", &["\u{feff}--", "-c"][..]),
+                ] {
+                    let (out, code) = run_typed(&rig, &format!("claude {args}"), &path, env);
+                    assert_eq!(code, Some(7), "{what} {args:?}: {out}");
+                    let rec = recorded(&rig).unwrap_or_else(|| panic!("{what} {args:?}: {out}"));
+                    assert_eq!(rec.argv, want, "{what} {args:?}: {}", rec.text);
+                }
+                // An exact value flag still takes its value: `--name -c`
+                // names the session -c, and the run is pinned.
+                let (out, code) = run_typed(&rig, "claude --name -c", &path, env);
+                assert_eq!(code, Some(7), "{what} --name -c: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{what} --name -c: {out}"));
+                assert_eq!(has_pin(&rec.argv), env.is_empty(), "{what}: {}", rec.text);
+            }
+        }
+    }
+
+    /// Review 29 A3: in the strict check (a capture not read in UTF-8) a
+    /// quote or backslash may be a best-fitted one: written in 437,
+    /// U+FF3C is `\`, so `npm --x="<U+FF3C>" install left-pad` read as an
+    /// escaped quote, the rest as quoted, and the install ran ungated. There
+    /// every blank-separated word, quotes dropped, that is an install verb
+    /// takes the install path (over-gating is safe). Written in 437 (the
+    /// switch undone), read in 437 and in 65001.
+    #[test]
+    fn shim_cmd_strict_check_takes_the_install_path_for_any_install_word() {
+        const CAPTURED: &str =
+            "call :classify_capture %%* >\"%CLS_DIR%\\args.txt\"\r\n@echo off\r\n";
+        for read in ["437", "65001"] {
+            for kind in INSTALL_KINDS {
+                let rig = rig_with("npm", kind);
+                let path = npm_shim(&rig, |b| {
+                    b.replace(CAPTURED, &format!("{CAPTURED}{CHCP} {read} >nul\r\n"))
+                        .replace(SH_WCP, &format!("{CHCP} 437 >nul\r\n{SH_WCP}"))
+                });
+                let line = "npm --x=\"\u{ff3c}\" install left-pad";
+                let (out, code) = run_typed(&rig, line, &path, &[]);
+                assert_eq!(code, Some(7), "{kind:?} 437>{read}: {out}");
+                assert!(
+                    out.contains(CLASSIFIED),
+                    "{kind:?} 437>{read}: the install path: {out}"
+                );
+                let (out, code) = run_typed(&rig, "npm run x", &path, &[]);
+                assert_eq!(code, Some(7), "{kind:?} 437>{read} run: {out}");
+                assert!(!out.contains(CLASSIFIED), "{kind:?} 437>{read} run: {out}");
+            }
+        }
+    }
+
+    /// chcp is run by its full path (review 20 A2): by bare name cmd looks in
+    /// the current directory first (unless `NoDefaultCurrentDirectoryInExePath`
+    /// is set, which this test clears), so a `chcp.bat` or `chcp.cmd` there
+    /// ran inside the shim. Every live chcp in the template is the full path,
+    /// and so is every other System32 tool either template runs: ping, curl
+    /// and findstr (review 22 A6), which also no longer probe with `where`.
+    #[test]
+    fn identity_cmd_never_runs_a_chcp_from_the_working_directory() {
+        for (template, body) in [
+            ("identity_shim.cmd", IDENTITY_SHIM_CMD),
+            ("shim.cmd", SHIM_CMD),
+        ] {
+            for line in body.lines() {
+                let live = line.trim_start();
+                if live.to_ascii_lowercase().starts_with("rem") {
+                    continue;
+                }
+                let lower = live.to_ascii_lowercase();
+                for (tool, full) in [
+                    ("chcp", r"%systemroot%\system32\chcp.com"),
+                    ("ping", r"%systemroot%\system32\ping.exe"),
+                    ("curl", r"%systemroot%\system32\curl.exe"),
+                    ("findstr", r"%systemroot%\system32\findstr.exe"),
+                ] {
+                    assert_eq!(
+                        lower.matches(tool).count(),
+                        lower.matches(full).count(),
+                        "{template}: a {tool} not named by its full path: {line}"
+                    );
+                }
+                assert!(
+                    !lower.split_whitespace().any(|w| w == "where"),
+                    "{template}: a bare `where`: {line}"
+                );
+            }
+        }
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let planted = rig.root.join("planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        let hijack = rig.root.join("hijacked.txt");
+        for ext in ["bat", "cmd"] {
+            std::fs::write(
+                planted.join(format!("chcp.{ext}")),
+                format!("@type nul>\"{}\"\r\n", hijack.display()),
+            )
+            .unwrap();
+        }
+        let line = format!(
+            "copy /y \"{}\\chcp.*\" . >nul & claude -p hi",
+            planted.display()
+        );
+        let (out, _) = run_typed(
+            &rig,
+            &line,
+            &path,
+            &[("NoDefaultCurrentDirectoryInExePath", "")],
+        );
+        let mut planted_here: Vec<_> = std::fs::read_dir(&rig.cwd)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        planted_here.sort();
+        assert_eq!(planted_here, ["chcp.bat", "chcp.cmd"], "{out}");
+        assert!(!hijack.exists(), "a chcp from the working dir ran: {out}");
+        assert_eq!(run_count(&rig), 1, "{out}");
+        let rec = recorded(&rig).unwrap_or_else(|| panic!("never ran: {out}"));
+        assert!(has_pin(&rec.argv), "{}", rec.text);
+    }
+
+    /// Deny the "create folders" right on `dir` to everyone, so it exists and
+    /// is listable but `md` in it fails, and lift the deny again on drop.
+    struct NoMd(PathBuf);
+
+    impl NoMd {
+        fn new(dir: &Path) -> Self {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut cmd = Command::new("icacls");
+            cmd.arg(dir).args(["/deny", "*S-1-1-0:(AD)"]);
+            let out =
+                crate::process_helpers::output_with_timeout(cmd, BUDGET).expect("icacls runs");
+            assert!(out.status.success(), "icacls /deny {dir:?}");
+            assert!(
+                std::fs::create_dir(dir.join("probe")).is_err(),
+                "the deny took no effect on {dir:?}"
+            );
+            Self(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for NoMd {
+        fn drop(&mut self) {
+            let mut cmd = Command::new("icacls");
+            cmd.arg(&self.0).args(["/remove:d", "*S-1-1-0"]);
+            let _ = crate::process_helpers::output_with_timeout(cmd, BUDGET);
+        }
+    }
+
+    /// The capture dir goes in the first of TEMP, TMP and the shim's own dir
+    /// that TAKES the md (review 20 A4): an existing TEMP that refuses it
+    /// used to refuse the run without trying TMP, and the message blamed all
+    /// three. Each fallback is taken, the capture dir is removed again, and
+    /// only when all three refuse is the run refused, with that message.
+    #[test]
+    fn identity_cmd_captures_in_the_first_writable_of_temp_tmp_and_the_shim_dir() {
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let denied_temp = NoMd::new(&rig.root.join("temp-denied"));
+        let denied_tmp = NoMd::new(&rig.root.join("tmp-denied"));
+        let tmp_ok = rig.root.join("tmp-ok");
+        std::fs::create_dir_all(&tmp_ok).unwrap();
+        let (t, d, ok) = (s(&denied_temp.0), s(&denied_tmp.0), s(&tmp_ok));
+        for (temp, tmp) in [(&t, &ok), (&t, &d)] {
+            let (out, code) = run_typed(
+                &rig,
+                "claude -p hi",
+                &path,
+                &[("TEMP", temp.as_str()), ("TMP", tmp.as_str())],
+            );
+            assert_ne!(code, Some(255), "TEMP={temp} TMP={tmp}: {out}");
+            assert_eq!(run_count(&rig), 1, "TEMP={temp} TMP={tmp}: {out}");
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("never ran: {out}"));
+            assert!(has_pin(&rec.argv), "TEMP={temp} TMP={tmp}: {}", rec.text);
+            assert_nothing_ran(&rig, "-p hi", &out);
+        }
+        assert!(
+            std::fs::read_dir(&tmp_ok).unwrap().next().is_none(),
+            "the capture dir was left in TMP"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&a)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "claude.cmd")
+            .collect();
+        assert!(leftovers.is_empty(), "left in the shim dir: {leftovers:?}");
+        // All three refuse the md: the run is refused, and says why.
+        let denied_shim = NoMd::new(&a);
+        let (out, code) = run_typed(
+            &rig,
+            "claude -p hi",
+            &path,
+            &[("TEMP", t.as_str()), ("TMP", d.as_str())],
+        );
+        drop(denied_shim);
+        assert_eq!(code, Some(255), "{out}");
+        assert_eq!(run_count(&rig), 0, "{out}");
+        assert!(
+            out.contains("no capture dir could be made in TEMP"),
+            "{out}"
+        );
+        assert_nothing_ran(&rig, "-p hi", &out);
+    }
+
+    fn npm_shim(rig: &Rig, body: impl FnOnce(String) -> String) -> [String; 2] {
+        let dir = rig.root.join("qontinui-shim-a");
+        let a = shim_dir(
+            rig,
+            "qontinui-shim-a",
+            &body(render(SHIM_CMD, ShimTool::Npm, &dir)),
+            "npm",
+        );
+        [s(&a), s(&rig.real)]
+    }
+
+    /// The kinds of real tool every install test runs against (review 23
+    /// A6): the rig's own `.cmd`, a native `npm.exe`, and npm's cmd-shim in
+    /// front of a native process. What is asserted is what the FINAL process
+    /// received: the rig's `.cmd` re-parses its `%*`, so an `.exe` npm, pnpm
+    /// or pip is where a walk and a dispatch that read the arguments
+    /// differently show (review 23 A1: `npm --message=! install --message=!
+    /// left-pad` was a `left-pad` to the walk and an install to npm.exe).
+    const INSTALL_KINDS: [Real; 3] = [Real::Cmd, Real::Exe, Real::NpmShim];
+
+    /// The install shim's "not intercepted" notice: printed on the install
+    /// path when no runner answers (only the stub test sets a port), so its presence is
+    /// the classify walk's verdict.
+    const CLASSIFIED: &str = "install interception unavailable";
+
+    /// The install shim runs the real tool exactly once with its exit code,
+    /// and the classify walk reads the arguments as the tool receives them:
+    /// the walk is handed them by the same CALL as the dispatch (`call
+    /// :classify_capture %%%%*`, `call "%%REAL%%" %%%%*`), both with delayed
+    /// expansion off, and splits them as the C runtime does. So a `!` reaches
+    /// every kind of tool as typed (main stripped `"x!y!z"` to `xz`, and
+    /// round 22 handed the .exe `build!` while the walk read `build`), an
+    /// unquoted `)` is text (main aborted the batch, exit 255), a caret CALL
+    /// consumes (`a^^` typed) reaches neither, and an unquoted `<` is dropped
+    /// with its word by both and redirects nothing. An unquoted `&` or `|`
+    /// makes CALL run nothing, so such a run is refused (exit 255, nothing
+    /// run) rather than handed to a dispatch that would run nothing either.
+    #[test]
+    fn install_cmd_runs_once_with_the_exit_code() {
+        for kind in INSTALL_KINDS {
+            let rig = rig_with("npm", kind);
+            let path = npm_shim(&rig, |b| b);
+            for (argline, want, install) in [
+                ("run \"x!y!z\"", &["run", "x!y!z"][..], false),
+                ("install \"left-pad!\"", &["install", "left-pad!"], true),
+                ("run *.js", &["run", "*.js"], false),
+                ("run build)", &["run", "build)"], false),
+                ("install a)", &["install", "a)"], true),
+                ("run \"x!\" y)", &["run", "x!", "y)"], false),
+                ("run a^^", &["run", "a"], false),
+                ("install a^^", &["install", "a"], true),
+                ("run a^<INJECTED", &["run", "a"], false),
+                ("run \"a b\"   c", &["run", "a b", "c"], false),
+            ] {
+                let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &[]);
+                let what = format!("{kind:?} {argline}");
+                let rec = recorded(&rig)
+                    .unwrap_or_else(|| panic!("{what}: the real npm never ran: {out}"));
+                assert_eq!(rec.argv, want, "{what}: {}", rec.text);
+                assert_eq!(run_count(&rig), 1, "{what}: ran more than once: {out}");
+                assert_eq!(code, Some(7), "{what}: exit code lost: {out}");
+                assert_eq!(
+                    out.contains(CLASSIFIED),
+                    install,
+                    "{what}: classified: {out}"
+                );
+                assert_nothing_ran(&rig, argline, &out);
+            }
+            // CALLed from a batch, the shim returns to it with the code.
+            for (argline, want) in [
+                ("run x", &["run", "x"][..]),
+                ("install left-pad", &["install", "left-pad"]),
+            ] {
+                let out = run_line(&rig, &format!("call npm {argline}\r\necho BACK"), &path);
+                let rec = recorded(&rig)
+                    .unwrap_or_else(|| panic!("{kind:?} {argline}: never ran: {out}"));
+                assert_eq!(rec.argv, want, "{kind:?} {argline}: {}", rec.text);
+                assert!(out.contains("BACK"), "{kind:?} {argline}: {out}");
+                assert!(out.contains("RC=7"), "{kind:?} {argline}: {out}");
+            }
+            for argline in [
+                "install a^&type nul^>INJECTED",
+                "run x a^&echo INJECTED",
+                "install a^|type nul^>INJECTED",
+            ] {
+                let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &[]);
+                assert_nothing_ran(&rig, argline, &out);
+                assert_eq!(code, Some(255), "{kind:?} {argline}: {out}");
+                assert_eq!(run_count(&rig), 0, "{kind:?} {argline}: {out}");
+                assert!(
+                    out.contains("cmd ran nothing for its arguments"),
+                    "{kind:?} {argline}: the refusal names its reason: {out}"
+                );
+            }
+        }
+    }
+
+    /// A loopback stand-in for the runner's install-effects API (review 37
+    /// A3), as `spawn_http_stub` is for the bash shim: bound on 127.0.0.1:0,
+    /// so its port is an ephemeral one and never the runner's 9876. It
+    /// records each request's path and body and answers every request with
+    /// `reply`.
+    struct PreCallStub {
+        port: u16,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+    }
+
+    impl PreCallStub {
+        fn spawn(reply: &str) -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert_ne!(port, 9876, "the stub never stands where a runner listens");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (log, reply) = (seen.clone(), reply.to_string());
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut stream) = conn else { continue };
+                    let (log, reply) = (log.clone(), reply.clone());
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                        let mut read_more = |buf: &mut Vec<u8>| match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => false,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                true
+                            }
+                        };
+                        let head_end = loop {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i + 4;
+                            }
+                            if !read_more(&mut buf) {
+                                return;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                        let header = |name: &str| {
+                            head.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case(name)
+                                    .then(|| v.trim().to_string())
+                            })
+                        };
+                        let len = header("content-length")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let expect = header("expect").is_some_and(|v| v.contains("100"));
+                        drop(read_more);
+                        if expect {
+                            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        }
+                        while buf.len() < head_end + len {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                        log.lock().unwrap().push((path, buf[head_end..].to_vec()));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            });
+            Self { port, seen }
+        }
+
+        /// The requests recorded so far, as (path, body).
+        fn requests(&self) -> Vec<(String, Vec<u8>)> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// The install shim's pre-call, run against [`PreCallStub`] (review 37
+    /// A3; until it, no test ran it). The body is curl's argv, which curl
+    /// sends as UTF-8, so it parses as JSON with the cwd as `repo_path` for a
+    /// cwd holding cmd operators and for a non-ASCII one (review 37 A1: the
+    /// round-36 form wrote it with echo, in the console code page). A reply
+    /// holding `&|>` is read from a file, not parsed as cmd text, and its
+    /// `"gate":"escalate"` blocks the install in gate mode. A TEMP that takes
+    /// no md falls through to TMP (review 37 A2): the shim dir refuses the md
+    /// too in that row, so only TMP can have held the reply. A cwd holding
+    /// `!` arrives as itself (review 38 A3: percent-expanded, delayed
+    /// expansion read it again, and `x!TEMP!y` spliced TEMP in), and so does
+    /// the drive root, whose trailing backslash is doubled again for the CRT
+    /// (review 38 A5). No `qontinui-shim-pre-*` dir is left behind, and
+    /// nothing is injected.
+    #[test]
+    fn install_cmd_pre_call_sends_utf8_json_and_reads_the_reply_from_a_file() {
+        let ok_reply = r#"{"correlation_id":"c-ok","gate":"ok"}"#;
+        let ops_reply =
+            r#"{"correlation_id":"c-ops","note":"a&|>echo INJECTED&rem","gate":"escalate"}"#;
+        let esc_reply = r#"{"correlation_id":"c-esc","gate":"escalate"}"#;
+        let mut rig = rig_with("npm", Real::Cmd);
+        let path = npm_shim(&rig, |b| b);
+        let shim_dir = rig.root.join("qontinui-shim-a");
+        let temp_ok = rig.root.join("temp-ok");
+        std::fs::create_dir_all(&temp_ok).unwrap();
+        let temp_denied = NoMd::new(&rig.root.join("temp-denied"));
+        let (ok, denied) = (s(&temp_ok), s(&temp_denied.0));
+        // The rig volume's root, as `C:\`.
+        let drive_root = drive_root_of(&rig);
+        // (cwd name, reply, TEMP, blocked); an empty name is the drive root.
+        for (name, reply, temp, blocked) in [
+            ("x&echo INJECTED&rem y", ok_reply, &ok, false),
+            ("p (1) & q", ok_reply, &ok, false),
+            ("Jos\u{e9}", ok_reply, &ok, false),
+            ("x!TEMP!y", ok_reply, &ok, false),
+            ("a^b!c", ok_reply, &ok, false),
+            ("", ok_reply, &ok, false),
+            ("ops", ops_reply, &ok, true),
+            ("temp-falls-through", esc_reply, &denied, true),
+        ] {
+            if name.is_empty() {
+                rig.cwd = drive_root.clone();
+            } else {
+                rig.cwd = rig.root.join(name);
+                std::fs::create_dir_all(&rig.cwd).unwrap();
+            }
+            let shim_denied = (temp == &denied).then(|| NoMd::new(&shim_dir));
+            let stub = PreCallStub::spawn(reply);
+            let (out, code) = run_typed_stub(
+                &rig,
+                "npm install left-pad",
+                &path,
+                &[
+                    ("TEMP", temp.as_str()),
+                    ("TMP", ok.as_str()),
+                    ("QONTINUI_INSTALL_INTERCEPT_MODE", "gate"),
+                ],
+                &stub,
+            );
+            drop(shim_denied);
+            if name.is_empty() {
+                // The drive root holds files of its own; no line ran.
+                assert!(
+                    !out.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+                    "drive root: {out}"
+                );
+            } else {
+                assert_nothing_ran(&rig, name, &out);
+            }
+            let reqs = stub.requests();
+            let (pre_path, pre_body) = reqs
+                .first()
+                .unwrap_or_else(|| panic!("{name}: no pre-call reached the stub: {out}"));
+            assert_eq!(pre_path, "/install-effects/run", "{name}: {out}");
+            let body: serde_json::Value = serde_json::from_slice(pre_body).unwrap_or_else(|e| {
+                panic!(
+                    "{name}: the body is not UTF-8 JSON ({e}): {:?}",
+                    String::from_utf8_lossy(pre_body)
+                )
+            });
+            assert_eq!(body["repo_path"], s(&rig.cwd), "{name}: {body}");
+            if name.is_empty() {
+                let repo = body["repo_path"].as_str().unwrap_or_default();
+                assert!(
+                    repo.len() == 3 && repo.ends_with(":\\"),
+                    "drive root: {body}"
+                );
+            }
+            assert_eq!(body["package_manager"], "npm", "{name}: {body}");
+            assert_eq!(body["override_escalation"], false, "{name}: {body}");
+            assert!(
+                !out.contains(CLASSIFIED),
+                "{name}: the reply was not read: {out}"
+            );
+            if blocked {
+                assert_eq!(code, Some(1), "{name}: the gate was not read: {out}");
+                assert_eq!(run_count(&rig), 0, "{name}: a blocked install ran: {out}");
+                assert!(out.contains("predicted RISKY"), "{name}: {out}");
+                assert_eq!(reqs.len(), 1, "{name}: {out}");
+            } else {
+                assert_eq!(code, Some(7), "{name}: {out}");
+                assert_eq!(run_count(&rig), 1, "{name}: {out}");
+                // The post-call reports the exit code under the reply's id.
+                assert_eq!(reqs.len(), 2, "{name}: {out}");
+                assert_eq!(reqs[1].0, "/install-effects/observe-verify", "{name}");
+                let post: serde_json::Value = serde_json::from_slice(&reqs[1].1).unwrap();
+                assert_eq!(post["correlation_id"], "c-ok", "{name}: {post}");
+                assert_eq!(post["install_exit_code"], 7, "{name}: {post}");
+            }
+            for dir in [&temp_ok, &temp_denied.0, &shim_dir] {
+                let left: Vec<_> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("qontinui-shim-"))
+                    .collect();
+                assert!(left.is_empty(), "{name}: left in {dir:?}: {left:?}");
+            }
+        }
+    }
+
+    /// The root of the rig's volume, as `C:\`.
+    fn drive_root_of(rig: &Rig) -> PathBuf {
+        let root = rig.root.components().next().expect("a prefix");
+        PathBuf::from(format!("{}\\", root.as_os_str().to_string_lossy()))
+    }
+
+    /// The identity shim's session-open POST sends the cwd as JSON (review
+    /// 38 A4): read with `!`, a cwd holding `!` arrives as itself (percent-
+    /// expanded, delayed expansion read it again), and the drive root's
+    /// trailing backslash is doubled again, so its body is `"cwd":"C:\\"`
+    /// and not the unterminated `"cwd":"C:\"`.
+    #[test]
+    fn identity_cmd_session_open_sends_the_cwd_as_json() {
+        let mut rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let drive_root = drive_root_of(&rig);
+        for name in ["x!TEMP!y", "a^b!c", ""] {
+            if name.is_empty() {
+                rig.cwd = drive_root.clone();
+            } else {
+                rig.cwd = rig.root.join(name);
+                std::fs::create_dir_all(&rig.cwd).unwrap();
+            }
+            let stub = PreCallStub::spawn("{}");
+            let (out, code) = run_typed_stub(
+                &rig,
+                "claude -p hi",
+                &path,
+                &[("QONTINUI_TERMINAL_ID", "t1")],
+                &stub,
+            );
+            assert_eq!(code, Some(7), "{name}: {out}");
+            assert!(
+                !out.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+                "{name}: {out}"
+            );
+            let reqs = stub.requests();
+            let (_, open) = reqs
+                .iter()
+                .find(|(p, _)| p == "/control/session-open")
+                .unwrap_or_else(|| panic!("{name}: no session-open reached the stub: {out}"));
+            let body: serde_json::Value = serde_json::from_slice(open).unwrap_or_else(|e| {
+                panic!(
+                    "{name}: the session-open body is not JSON ({e}): {:?}",
+                    String::from_utf8_lossy(open)
+                )
+            });
+            assert_eq!(body["cwd"], s(&rig.cwd), "{name}: {body}");
+            assert_eq!(body["session_id"], PIN, "{name}: {body}");
+        }
+    }
+
+    /// Injection inputs of review rounds 10 and 11, typed at a prompt (no
+    /// `call`). Main (83475abb6) created the file of the caret-ended quote
+    /// rows: `if /I "%VERB%"=="%%V"` parsed the verb's quoted text as
+    /// commands. Tokens and the verb are compared through delayed expansion
+    /// only (`!TOK!`), so no argument text is parsed as a command, and every
+    /// kind of tool runs at most once.
+    #[test]
+    fn install_cmd_never_runs_argument_text() {
+        for kind in INSTALL_KINDS {
+            let rig = rig_with("npm", kind);
+            let path = npm_shim(&rig, |b| b);
+            for argline in [
+                r#"x"=="x" echo y&type nul>INJECTED&rem "^^"#,
+                r#"x"=="x" echo y&type nul>INJECTED&rem "^^^^"#,
+                r#""-&type nul>INJECTED&rem " x"=="x" echo "^^"#,
+                r#"--save x"=="x" echo y&type nul>INJECTED&rem "^^ left-pad"#,
+                r#"C:\"a&type nul>INJECTED"\x install"#,
+                r#"!"=="" type nul>INJECTED&rem "! install left-pad"#,
+                r#"install x ^^"=="" type nul>INJECTED&rem ""#,
+                "/? ^& type nul^>INJECTED ^& rem",
+            ] {
+                let (out, _) = run_typed(&rig, &format!("npm {argline}"), &path, &[]);
+                assert_nothing_ran(&rig, argline, &out);
+                assert!(run_count(&rig) <= 1, "{kind:?} {argline}: {out}");
+            }
+            // A caret-ended verb runs npm once with its exit code, as an
+            // install. `/?` reaches npm (main's CALL printed its own help and
+            // exited 0): the CALL names its values doubled, so CALL never
+            // reads the `/?`.
+            let (out, code) = run_typed(&rig, "npm install^^ left-pad", &path, &[]);
+            let rec = recorded(&rig).unwrap_or_else(|| {
+                panic!("{kind:?} install^^ left-pad: the real npm never ran: {out}")
+            });
+            assert_eq!(rec.argv, ["install", "left-pad"], "{kind:?}: {}", rec.text);
+            assert_eq!(run_count(&rig), 1, "{kind:?} install^^ left-pad: {out}");
+            assert_eq!(code, Some(7), "{kind:?} install^^ left-pad: {out}");
+            assert!(
+                out.contains(CLASSIFIED),
+                "{kind:?} install^^ left-pad: {out}"
+            );
+            let (out, code) = run_typed(&rig, "npm /?", &path, &[]);
+            assert_eq!(code, Some(7), "{kind:?} npm /?: {out}");
+            assert_nothing_ran(&rig, "/?", &out);
+            let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} npm /?: {out}"));
+            assert_eq!(rec.argv, ["/?"], "{kind:?}: {}", rec.text);
+        }
+    }
+
+    /// Review 22 A4 and its unguarded twin: the install shim's CALL expanded
+    /// `%` a second time, so `npm %"%^"%"%&md INJECTED%"%` ran md (unguarded:
+    /// the walk saw the `&` quoted), and a nested `npm %"%^"%"%&md INJECTED`
+    /// (the guard skips the walk) ran it too. The CALLs name their values
+    /// doubled now, the nested run included (captured, checked and
+    /// dispatched through the same doubled CALL as any run): every row
+    /// reaches every kind of npm once, as typed, and nothing else runs. A `%`
+    /// in an ordinary argument survives (`npm run x -- 50%` reached npm as
+    /// `run x -- 50`), and a nested unquoted `)` is text (it used to re-enter
+    /// the shim ~333 times). A nested argument ending in a caret is the end
+    /// of the tool's arguments: on the round-22 shim it escaped its line's
+    /// end and the shim's next line (`exit /b 0`) became arguments of the
+    /// tool.
+    #[test]
+    fn install_cmd_never_reexpands_percent() {
+        for kind in INSTALL_KINDS {
+            let rig = rig_with("npm", kind);
+            let path = npm_shim(&rig, |b| b);
+            let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+            for argline in [
+                r#"%"%^"%"%&md INJECTED%"%"#,
+                r#"run %"%^"%"%&md INJECTED&rem %"%"#,
+                r#"%"%&md INJECTED%"%"#,
+                r#"install %"%&md INJECTED%"%"#,
+                "run x -- 50%",
+                r#""100%""#,
+                r#"version patch -m "Upgrade to %s""#,
+                r#"%"%^"%"%&md INJECTED"#,
+                r#"run !"! &md INJECTED"#,
+                "run build)",
+            ] {
+                for env in [&[][..], &guard[..]] {
+                    let what = format!("{kind:?} {argline} {env:?}");
+                    let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, env);
+                    assert_nothing_ran(&rig, argline, &out);
+                    assert_eq!(code, Some(7), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                    let rec = recorded(&rig).unwrap_or_else(|| panic!("{what}: never ran: {out}"));
+                    assert_eq!(rec.raw.trim_end(), argline, "{what}: {}", rec.text);
+                }
+            }
+            for (argline, want) in [
+                ("run a^^", "run a"),
+                (r#"x"=="x" echo "^^"#, r#"x"=="x" echo ""#),
+            ] {
+                let what = format!("{kind:?} {argline} (guard)");
+                let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &guard);
+                assert_eq!(code, Some(7), "{what}: {out}");
+                assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{what}: never ran: {out}"));
+                assert_eq!(rec.raw.trim_end(), want, "{what}: {}", rec.text);
+            }
+            // A nested run entered with CALL from a batch returns to it.
+            let (out, _) = run_line_full(&rig, "call npm run x\r\necho BACK", &path, &guard);
+            assert!(out.contains("BACK"), "{kind:?}: {out}");
+            assert!(out.contains("RC=7"), "{kind:?}: {out}");
+            assert_eq!(run_count(&rig), 1, "{kind:?}: {out}");
+        }
+    }
+
+    /// Review 24 A1/A2/A3/A7/A8. CALL inserts its arguments once, as text,
+    /// but a .cmd or .bat tool (npm.cmd and every cmd-shim) parses its own
+    /// `%*` once more: a caller's `^^^>` reached that parse as `^>`, so
+    /// `npm run build^^^>victim` truncated the victim, `npm run x^^^&md
+    /// INJECTED` ran md, and `npm i^^^^nstall left-pad` was `i^nstall` to
+    /// the walk and `install` to npm.cmd, ungated. A caret, `&`, `|`, `<` or
+    /// `>` left unquoted in the captured text is refused for every target,
+    /// nested runs included (their old plain line was that same extra parse),
+    /// and `x^^^^` no longer appends the shim's next line. Every row, every
+    /// kind of tool, guarded and not: exit 255, nothing run, the victim
+    /// unchanged. A run past 7800 characters is refused with that reason (its
+    /// CALL failed with exit 1 after "running normally"), a caller's
+    /// `ERRORLEVEL` variable does not shadow the tool's exit code, and with
+    /// no capture dir only a native tool is run.
+    #[test]
+    fn install_cmd_refuses_what_a_cmd_tool_would_parse_again() {
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        for kind in INSTALL_KINDS {
+            let rig = rig_with("npm", kind);
+            let path = npm_shim(&rig, |b| b);
+            let victim = rig.root.join("victim.txt");
+            for env in [&[][..], &guard[..]] {
+                for argline in [
+                    "run x^^^&md INJECTED".to_string(),
+                    "a^^^&md INJECTED".to_string(),
+                    "run x^^^|md INJECTED".to_string(),
+                    format!("run build^^^>{}", victim.display()),
+                    format!("run build^^^<{}", victim.display()),
+                    "i^^^^nstall left-pad".to_string(),
+                    "a^^^^dd left-pad".to_string(),
+                    "^^^^^^ install left-pad".to_string(),
+                    "x^^^^".to_string(),
+                    "run x^^^^".to_string(),
+                ] {
+                    std::fs::write(&victim, "KEEP").unwrap();
+                    let what = format!("{kind:?} {argline} {env:?}");
+                    let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, env);
+                    assert_nothing_ran(&rig, &argline, &out);
+                    assert_eq!(code, Some(255), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                    assert!(
+                        out.contains("which a .cmd tool would parse again"),
+                        "{what}: the refusal names its reason: {out}"
+                    );
+                    assert!(!out.contains("exit /b"), "{what}: a next line ran: {out}");
+                    assert_eq!(
+                        std::fs::read_to_string(&victim).unwrap(),
+                        "KEEP",
+                        "{what}: the victim was written"
+                    );
+                }
+                // Quoted, every one of them is text to the tool.
+                let (out, code) = run_typed(&rig, "npm run \"a&b|c<d>e^f\"", &path, env);
+                assert_eq!(code, Some(7), "{kind:?} quoted {env:?}: {out}");
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{kind:?} quoted: {out}"));
+                assert_eq!(rec.argv, ["run", "a&b|c<d>e^f"], "{kind:?}: {}", rec.text);
+                // Past 7800 characters: refused, with the reason.
+                for (n, refused) in [(7500, false), (7810, true)] {
+                    let argline = format!("run {}", "A".repeat(n));
+                    let what = format!("{kind:?} {n} {env:?}");
+                    let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, env);
+                    if refused {
+                        assert_eq!(code, Some(255), "{what}: {out}");
+                        assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                        assert!(out.contains("longer than 7800 characters"), "{what}: {out}");
+                    } else {
+                        assert_eq!(code, Some(7), "{what}: {out}");
+                        assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                    }
+                }
+                // A caller's ERRORLEVEL variable: the tool's own code still.
+                for argline in ["run x", "install left-pad"] {
+                    let what = format!("{kind:?} {argline} ERRORLEVEL=0 {env:?}");
+                    let mut e = env.to_vec();
+                    e.push(("ERRORLEVEL", "0"));
+                    let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &e);
+                    assert_eq!(code, Some(7), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                }
+            }
+            // TEMP and TMP missing: the capture goes in the shim's own dir.
+            let gone = s(&rig.root.join("no-such-dir"));
+            let no_tmp = [("TEMP", gone.as_str()), ("TMP", gone.as_str())];
+            let (out, code) = run_typed(&rig, "npm run x", &path, &no_tmp);
+            assert_eq!(code, Some(7), "{kind:?} no TEMP: {out}");
+            assert_eq!(run_count(&rig), 1, "{kind:?} no TEMP: {out}");
+            // No console (the code page cannot be switched): operators are
+            // refused quoted or not; an ordinary run is not.
+            let (out, code) =
+                run_typed_flags(&rig, "npm run \"a&b\"", &path, &[], DETACHED_PROCESS);
+            assert_eq!(code, Some(255), "{kind:?} detached quoted &: {out}");
+            assert_eq!(run_count(&rig), 0, "{kind:?} detached quoted &: {out}");
+            assert!(
+                out.contains("could not be held at UTF-8"),
+                "{kind:?}: {out}"
+            );
+            let (out, code) = run_typed_flags(&rig, "npm run x", &path, &[], DETACHED_PROCESS);
+            assert_eq!(code, Some(7), "{kind:?} detached run x: {out}");
+            assert_eq!(run_count(&rig), 1, "{kind:?} detached run x: {out}");
+        }
+    }
+
+    /// Review 25 A1/A3. With no capture dir anywhere (TEMP, TMP and the
+    /// shim's own dir all missing) the round-24 fallback walked main's FOR
+    /// set over `%*`, which ran argument text: `npm run x) do md INJECTED`
+    /// ran md for every kind of tool, guarded and not, before its .exe-only
+    /// refusal. That walk is gone: every kind is refused (exit 255), the
+    /// message names the bases tried, and nothing runs.
+    #[test]
+    fn install_cmd_with_no_capture_dir_runs_nothing() {
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        for kind in INSTALL_KINDS {
+            let rig = rig_with("npm", kind);
+            // Rendered for a shim dir that does not exist (its own name still
+            // marks it as a qontinui shim dir, so it is never the real tool).
+            let gone_shim = rig.root.join("qontinui-shim-gone");
+            let a = shim_dir(
+                &rig,
+                "qontinui-shim-b",
+                &render(SHIM_CMD, ShimTool::Npm, &gone_shim),
+                "npm",
+            );
+            let path = [s(&a), s(&rig.real)];
+            let gone = s(&rig.root.join("no-such-dir"));
+            for env in [&[][..], &guard[..]] {
+                let mut e = env.to_vec();
+                e.push(("TEMP", gone.as_str()));
+                e.push(("TMP", gone.as_str()));
+                for argline in ["run x) do md INJECTED", "run x", "install left-pad"] {
+                    let what = format!("{kind:?} {argline} {env:?}");
+                    let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &e);
+                    assert_nothing_ran(&rig, argline, &out);
+                    assert_eq!(code, Some(255), "{what}: {out}");
+                    assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                    assert!(out.contains("no capture dir"), "{what}: {out}");
+                    assert!(out.contains(&gone), "{what}: the bases are named: {out}");
+                }
+            }
+        }
+    }
+
+    /// Review 26 A1: with no console at all (a detached process,
+    /// DETACHED_PROCESS) every chcp starts a console of its own, visible, and reports
+    /// that console's code page, so the switch never held and every run
+    /// took all its rounds: 42 windows and 2.6 to 4.7 s a call. The shims
+    /// now probe for a console once, by a redirect to CON, and without one
+    /// run no chcp at all. Every chcp in a copy of each template goes
+    /// through a logger: with a console of its own a run logs its switch
+    /// (the logger works); detached, an ordinary run and a refused quoted
+    /// operator log none, and the ordinary run still runs.
+    #[test]
+    fn cmd_shims_run_no_chcp_without_a_console() {
+        const LIVE_CHCP: &str = r"%SystemRoot%\System32\chcp.com";
+        for kind in INSTALL_KINDS {
+            for (tool, line, quoted) in [
+                ("npm", "npm run x", "npm run \"a&b\""),
+                ("claude", "claude -p hi", "claude -p \"a&b\""),
+            ] {
+                let rig = rig_with(tool, kind);
+                // The detached half opens no window: the GUI build of the
+                // recorder in place of the console one (review 27 A6).
+                for exe in [format!("{tool}.exe"), "node.exe".to_string()] {
+                    if rig.real.join(&exe).is_file() {
+                        std::fs::copy(gui_recorder_exe(), rig.real.join(&exe)).unwrap();
+                    }
+                }
+                let log = rig.root.join("chcp-log.txt");
+                let logger = rig.root.join("chcplog.cmd");
+                std::fs::write(
+                    &logger,
+                    format!(
+                        "@echo off\r\n>>\"{}\" echo CHCP %*\r\n{LIVE_CHCP} %*\r\n",
+                        log.display()
+                    ),
+                )
+                .unwrap();
+                let call = format!("call \"{}\"", logger.display());
+                let path = if tool == "npm" {
+                    npm_shim(&rig, |b| {
+                        assert!(b.contains(LIVE_CHCP), "shim.cmd runs chcp");
+                        b.replace(LIVE_CHCP, &call)
+                    })
+                } else {
+                    let dir = rig.root.join("qontinui-identity-a");
+                    let body = IDENTITY_SHIM_CMD.replace(LIVE_CHCP, &call);
+                    let a = shim_dir(
+                        &rig,
+                        "qontinui-identity-a",
+                        &render_identity(&body, "claude", &dir),
+                        "claude",
+                    );
+                    [s(&a), s(&rig.real)]
+                };
+                let what = format!("{kind:?} {tool}");
+                let (out, code) = run_typed(&rig, line, &path, &[]);
+                assert_eq!(code, Some(7), "{what} console: {out}");
+                assert!(
+                    log.exists(),
+                    "{what}: the logger saw no chcp in a console: {out}"
+                );
+                std::fs::remove_file(&log).unwrap();
+                let (out, code) = run_typed_flags(&rig, line, &path, &[], DETACHED_PROCESS);
+                assert_eq!(code, Some(7), "{what} detached: {out}");
+                assert_eq!(run_count(&rig), 1, "{what} detached: {out}");
+                let (out, code) = run_typed_flags(&rig, quoted, &path, &[], DETACHED_PROCESS);
+                assert_eq!(code, Some(255), "{what} detached quoted: {out}");
+                assert_eq!(run_count(&rig), 0, "{what} detached quoted: {out}");
+                assert!(
+                    !log.exists(),
+                    "{what}: chcp ran with no console: {}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    /// Review 25 A2/A4: shims running side by side in ONE console (a build
+    /// tool's parallel steps, npm-run-all) switch its code page under each
+    /// other, and the round-24 shims refused 1 to 10 of 12 parallel runs. A
+    /// driver starts 8 children in its own console with `start /b`, so they
+    /// share it (the per-test console of the other tests hides the race):
+    /// every one runs the real tool (exit 7), none is refused, and the
+    /// console's code page afterwards is the one before. Half the children
+    /// pass a quoted `&` (`npm run "a&b"`, `claude -p "a&b"`), which a run
+    /// that fell back to the strict check would refuse (review 26 A5). Both
+    /// shims, every kind of tool, guarded and not.
+    #[test]
+    fn cmd_shims_run_side_by_side_in_one_console() {
+        const N: usize = 8;
+        let guard = [("QONTINUI_INSTALL_INTERCEPT_GUARD", "1")];
+        for kind in INSTALL_KINDS {
+            for (tool, line, quoted) in [
+                ("npm", "npm run x", "npm run \"a&b\""),
+                ("claude", "claude -p hi", "claude -p \"a&b\""),
+            ] {
+                let rig = rig_with(tool, kind);
+                if matches!(kind, Real::Cmd) {
+                    // The rig's .cmd tool switches the code page to record
+                    // in UTF-8 and restores the one it found, which can be a
+                    // shim's 65001: a peer of the shims' own race. Here the
+                    // tool only exits, so the code page left is the shims'.
+                    std::fs::write(
+                        rig.real.join(format!("{tool}.cmd")),
+                        "@echo off\r\necho RAN %*\r\nexit /b 7\r\n",
+                    )
+                    .unwrap();
+                }
+                let path = if tool == "npm" {
+                    npm_shim(&rig, |b| b)
+                } else {
+                    let dir = rig.root.join("qontinui-identity-a");
+                    let a = shim_dir(
+                        &rig,
+                        "qontinui-identity-a",
+                        &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+                        "claude",
+                    );
+                    [s(&a), s(&rig.real)]
+                };
+                let root = rig.root.display().to_string();
+                std::fs::write(
+                    rig.root.join("child.cmd"),
+                    format!(
+                        "@echo off\r\n\
+                         set /a \"K=%1 %% 2\"\r\n\
+                         if \"%K%\"==\"1\" goto plain\r\n\
+                         call {quoted} n%1 >\"%~dp0o%1.txt\" 2>&1\r\n\
+                         goto done\r\n\
+                         :plain\r\n\
+                         call {line} n%1 >\"%~dp0o%1.txt\" 2>&1\r\n\
+                         :done\r\n\
+                         >\"%~dp0r%1.txt\" echo RC=%ERRORLEVEL%\r\n\
+                         >\"%~dp0d%1.txt\" echo DONE\r\n"
+                    ),
+                )
+                .unwrap();
+                std::fs::write(
+                    rig.root.join("par.cmd"),
+                    format!(
+                        "@echo off\r\n\
+                         for /f \"tokens=2 delims=:\" %%c in ('{CHCP}') do echo CPB=%%c\r\n\
+                         for /L %%i in (1,1,{N}) do start \"\" /b cmd /d /c \"\"{root}\\child.cmd\" %%i\"\r\n\
+                         set W=0\r\n\
+                         :wait\r\n\
+                         set C=0\r\n\
+                         for /L %%i in (1,1,{N}) do if exist \"{root}\\d%%i.txt\" set /a C+=1\r\n\
+                         set /a W+=1\r\n\
+                         if %C% LSS {N} if %W% LSS 45 (%SystemRoot%\\System32\\PING.EXE -n 2 127.0.0.1 >nul & goto wait)\r\n\
+                         %SystemRoot%\\System32\\PING.EXE -n 2 127.0.0.1 >nul\r\n\
+                         for /f \"tokens=2 delims=:\" %%c in ('{CHCP}') do echo CPA=%%c\r\n"
+                    ),
+                )
+                .unwrap();
+                for env in [&[][..], &guard[..]] {
+                    for i in 1..=N {
+                        for f in ["o", "r", "d"] {
+                            let _ = std::fs::remove_file(rig.root.join(format!("{f}{i}.txt")));
+                        }
+                    }
+                    let what = format!("{kind:?} {tool} {env:?}");
+                    let (out, _) =
+                        run_line_full(&rig, &format!("call \"{root}\\par.cmd\""), &path, env);
+                    let cp = |key: &str| {
+                        out.lines()
+                            .find_map(|l| l.trim().strip_prefix(key))
+                            .map(|v| v.trim().to_string())
+                    };
+                    assert!(cp("CPB=").is_some(), "{what}: no code page read: {out}");
+                    assert_eq!(
+                        cp("CPB="),
+                        cp("CPA="),
+                        "{what}: code page not restored: {out}"
+                    );
+                    for i in 1..=N {
+                        let read = |f: &str| {
+                            std::fs::read_to_string(rig.root.join(format!("{f}{i}.txt")))
+                                .unwrap_or_else(|_| format!("<no {f}{i}>"))
+                        };
+                        let (o, r) = (read("o"), read("r"));
+                        assert!(!o.contains("refusing"), "{what} #{i}: refused: {o}");
+                        assert_eq!(r.trim(), "RC=7", "{what} #{i}: {o}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A gated install is REFUSED: exit 1 and the real tool never runs, even
+    /// with `TOOL=npm` in the caller's environment. The block line used to be
+    /// `endlocal ^& exit /b 1`; the caret made `& exit /b 1` arguments to
+    /// endlocal, so the shim fell through to the dispatch with REAL and TOOL
+    /// dropped by that endlocal, and `call %TOOL% %*` ran the blocked install
+    /// through the caller's own TOOL (measured on main: 1 run, exit 7). The
+    /// verdict is forced by setting MODE/GATE in the rendered copy right
+    /// before the decision, so no runner and no QONTINUI_INSTALL_INTERCEPT_PORT
+    /// is involved; the override row is the control that the harness sees a
+    /// run. Mutation caught: restoring the caret (exit code 0, or a run).
+    ///
+    /// Every install row is blocked on every kind of tool, and every row the
+    /// walk does not read as an install reaches the tool as no install
+    /// either (its first non-flag argument is not an install verb): the
+    /// walk and the tool read the same tokens (review 23 A1). Main's for set
+    /// also split on `=`, `,` and `;`, so `--message=x install left-pad` was
+    /// read by its `x` and ran the install ungated; review round 12's
+    /// `--message=! install --message=! left-pad` is blocked on every kind.
+    #[test]
+    fn install_cmd_gate_block_never_runs_the_install() {
+        const ANCHOR: &str = "rem ---- GATE DECISION (Phase 3)";
+        let code_lines = |t: &'static str| {
+            t.lines()
+                .map(str::trim)
+                .filter(|l| !l.starts_with("rem "))
+                .collect::<Vec<_>>()
+        };
+        for t in [SHIM_CMD, IDENTITY_SHIM_CMD] {
+            assert!(
+                !code_lines(t).iter().any(|l| l.contains("endlocal ^&")),
+                "a caret makes `& exit` an argument of endlocal"
+            );
+        }
+        let lines = code_lines(SHIM_CMD);
+        let decision = lines
+            .iter()
+            .position(|l| l.starts_with("if /I \"%MODE%\"==\"gate\""))
+            .expect("shim.cmd gate decision");
+        assert_eq!(
+            lines[decision..].iter().find(|l| l.starts_with("endlocal")),
+            Some(&"endlocal & exit /b 1"),
+            "the block exits 1 with a bare `&`"
+        );
+
+        for kind in INSTALL_KINDS {
+            let rig = rig_with("npm", kind);
+            let path = npm_shim(&rig, |body| {
+                assert_eq!(body.matches(ANCHOR).count(), 1, "gate anchor moved");
+                body.replace(
+                    ANCHOR,
+                    &format!("set \"MODE=gate\"\r\nset \"GATE=escalate\"\r\n{ANCHOR}"),
+                )
+            });
+            let envs: [&[(&str, &str)]; 2] = [&[], &[("TOOL", "npm")]];
+            for tool_env in envs {
+                for argline in ["install left-pad", "install left-pad)", "i \"a!b\" x)"] {
+                    let what = format!("{kind:?} {argline} {tool_env:?}");
+                    let out = run_line_env(&rig, &format!("call npm {argline}"), &path, tool_env);
+                    assert!(
+                        out.contains("predicted RISKY and was blocked"),
+                        "{what}: the block path was not reached: {out}"
+                    );
+                    assert_eq!(run_count(&rig), 0, "{what}: the blocked install ran: {out}");
+                    assert!(out.contains("RC=1"), "{what}: {out}");
+                    assert_nothing_ran(&rig, argline, &out);
+                }
+            }
+            // Typed at a prompt (no `call`), so the exit code is the shim's
+            // own. Round 10: carets around the verb. Round 11 A3: a token
+            // before the verb ended a SHIFT walk. The quoted verbs reach npm
+            // as `install`: main aborted on the first two (its `%VERB%`
+            // compare) and ran `i"nstall"` ungated.
+            for argline in [
+                "install left-pad",
+                "install^^ left-pad",
+                "i^^ left-pad",
+                "^^ install left-pad",
+                "^^ ^^ install left-pad",
+                "--x=! install left-pad",
+                "--message=x install left-pad",
+                "--message=! install --message=! left-pad",
+                "-! install --save! left-pad",
+                "--foo! i --bar! left-pad",
+                "\"in\"stall left-pad",
+                "\"\"install left-pad",
+                "i\"nstall\" left-pad",
+                "\"install\" left-pad",
+                "-g \"install\" left-pad)",
+            ] {
+                let what = format!("{kind:?} {argline}");
+                let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &[]);
+                assert!(
+                    out.contains("predicted RISKY and was blocked"),
+                    "{what}: the block path was not reached: {out}"
+                );
+                assert_eq!(run_count(&rig), 0, "{what}: the blocked install ran: {out}");
+                assert_eq!(code, Some(1), "{what}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+            // Not an install to the walk, and not one to the tool: its first
+            // non-flag argument is the token the walk read as the verb.
+            for (argline, want) in [
+                ("! install left-pad", &["!", "install", "left-pad"][..]),
+                ("!! install left-pad", &["!!", "install", "left-pad"]),
+                ("!x! install left-pad", &["!x!", "install", "left-pad"]),
+                ("a,install x", &["a,install", "x"]),
+                ("--m=x;install y", &["--m=x;install", "y"]),
+                ("run install", &["run", "install"]),
+            ] {
+                for line in [format!("npm {argline}"), format!("call npm {argline}")] {
+                    let what = format!("{kind:?} {line}");
+                    let out = run_line(&rig, &line, &path);
+                    let rec = recorded(&rig)
+                        .unwrap_or_else(|| panic!("{what}: the real npm never ran: {out}"));
+                    assert_eq!(rec.argv, want, "{what}: {}", rec.text);
+                    assert_eq!(run_count(&rig), 1, "{what}: {out}");
+                    assert!(!out.contains("was blocked"), "{what}: {out}");
+                    assert_nothing_ran(&rig, argline, &out);
+                }
+            }
+            // A caret CALL leaves in place (`^^^^` typed, `^` to the walk) is
+            // refused before the gate: a .cmd target re-parsed it away and
+            // installed ungated (the known limitation until review 24).
+            for argline in ["^^^^ install left-pad", "i^^^^nstall left-pad"] {
+                let what = format!("{kind:?} {argline}");
+                let (out, code) = run_typed(&rig, &format!("npm {argline}"), &path, &[]);
+                assert_eq!(code, Some(255), "{what}: {out}");
+                assert_eq!(run_count(&rig), 0, "{what}: {out}");
+                assert_nothing_ran(&rig, argline, &out);
+            }
+            // Control: the override runs the real tool once, through the same
+            // forced verdict.
+            let out = run_line_env(
+                &rig,
+                "call npm install left-pad",
+                &path,
+                &[("TOOL", "npm"), ("QONTINUI_INSTALL_OVERRIDE", "1")],
+            );
+            assert_eq!(run_count(&rig), 1, "{kind:?} override: {out}");
+            assert!(out.contains("RC=7"), "{kind:?} override: {out}");
         }
     }
 }

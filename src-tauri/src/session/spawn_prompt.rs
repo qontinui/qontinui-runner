@@ -1393,6 +1393,11 @@ mod script_tests {
         std::fs::create_dir_all(&shim_dir).unwrap();
         std::fs::create_dir_all(&real_dir).unwrap();
         let out = fake_claude(&real_dir);
+        // A hook file and a pin, so the composed argv carries the shim's own
+        // flags and each row can pin where they land (review 35 A1). No
+        // intercept port: nothing is posted.
+        let settings = tmp.path().join("hook.json");
+        std::fs::write(&settings, "{}").unwrap();
         // The freshly written fake `claude` must read as settled, or the shim
         // waits out its settle check on every run.
         crate::install_effects_producer::intercept::shim_test_support::install_settled_stat(
@@ -1415,7 +1420,9 @@ mod script_tests {
                 ),
             )
             .env("QONTINUI_POLICY_DELIVERED_SHA", SHA)
-            .env("QONTINUI_POLICY_DELIVERED_FILE", delivered_file);
+            .env("QONTINUI_POLICY_DELIVERED_FILE", delivered_file)
+            .env("QONTINUI_CLAUDE_HOOK_SETTINGS", &settings)
+            .env("QONTINUI_PINNED_SESSION_ID", "pin-1");
         let shim_out =
             output_with_timeout(cmd, SCRIPT_BUDGET).expect("the shim runs inside its budget");
         // Same reason as `run_wrapper`: stderr is piped now, so surface it in the
@@ -1425,7 +1432,22 @@ mod script_tests {
             "identity shim failed: {}",
             String::from_utf8_lossy(&shim_out.stderr)
         );
-        std::fs::read_to_string(out).expect("the real claude ran")
+        std::fs::read_to_string(out)
+            .expect("the real claude ran")
+            .replace(&*settings.to_string_lossy(), "<hook>")
+    }
+
+    /// The `ARG=` lines the fake claude prints for `args` with the shim's own
+    /// flags inserted after the first `head` of them: before the terminator
+    /// Claude Code reads, which is not always the first literal `--`.
+    fn composed_args(args: &[&str], head: usize) -> String {
+        let ours = ["--settings", "<hook>", "--session-id", "pin-1"];
+        args[..head]
+            .iter()
+            .chain(ours.iter())
+            .chain(args[head..].iter())
+            .map(|a| format!("ARG={a}\n"))
+            .collect()
     }
 
     /// The bash identity shim keeps the marker pair ONLY for a launch that
@@ -1435,40 +1457,75 @@ mod script_tests {
     fn bash_identity_shim_keeps_the_marker_only_for_the_exact_composed_file() {
         let composed = "/rt/spawn-prompts/spawn-0123456789abcdef.md";
         let flag_attached = format!("--append-system-prompt-file={composed}");
-        for args in [
-            vec!["--append-system-prompt-file", composed, "-p", "hi"],
-            vec![flag_attached.as_str(), "-p", "hi"],
+        const APF: &str = "--append-system-prompt-file";
+        // (argv, how many of its arguments precede the shim's own flags)
+        for (args, head) in [
+            (vec![APF, composed, "-p", "hi"], 4),
+            (vec![flag_attached.as_str(), "-p", "hi"], 3),
             // A replacement flag spelled after `--` is prompt text.
-            vec![
-                "--append-system-prompt-file",
-                composed,
-                "--",
-                "--system-prompt",
-            ],
+            (vec![APF, composed, "--", "--system-prompt"], 2),
+            // The `--` is `--name`'s value, so it ends nothing and Claude
+            // Code reads the file (review 34 finding 4; the exe and `.cmd`
+            // shims carry the same rows). The shim's flags go after it, not
+            // into `--name`'s slot (review 35 A1).
+            (vec!["--name", "--", APF, composed], 4),
+            (vec!["-n", "--", flag_attached.as_str()], 3),
+            // The last occurrence decides (review 35 A7).
+            (vec![APF, "./eval.md", APF, composed], 4),
+            // `-d` takes an optional value, never an option-looking one, and
+            // `-n-` gives `-n` the value `-`: the flag is read after both
+            // (review 36; the `.cmd` fallback drops both, the safe way).
+            (vec!["-pd", APF, composed], 3),
+            (vec!["-n-", APF, composed], 3),
         ] {
             let got = run_identity_shim(composed, &args);
-            assert!(
-                got.starts_with(&format!("SHA=[{SHA}]\nFILE=[{composed}]\n")),
-                "{args:?}: {got}"
+            assert_eq!(
+                got,
+                format!(
+                    "SHA=[{SHA}]\nFILE=[{composed}]\n{}",
+                    composed_args(&args, head)
+                ),
+                "{args:?}"
             );
         }
-        for args in [
-            vec!["-p", "--append-system-prompt-file", "./eval.md"],
-            vec!["--append-system-prompt-file=./eval.md"],
-            vec!["--append-system-prompt-file", "./eval.md", composed],
-            vec!["--append-system-prompt", "x"],
-            vec!["-p", "hi"],
+        for (args, head) in [
+            (vec!["-p", APF, "./eval.md"], 3),
+            (vec!["--append-system-prompt-file=./eval.md"], 1),
+            (vec![APF, "./eval.md", composed], 3),
+            (vec!["--append-system-prompt", "x"], 2),
+            (vec!["-p", "hi"], 2),
             // The composed file beside a REPLACEMENT prompt: withheld.
-            vec![
-                "--append-system-prompt-file",
-                composed,
-                "--system-prompt",
-                "x",
-            ],
-            vec!["--system-prompt-file=./s.md", flag_attached.as_str()],
+            (vec![APF, composed, "--system-prompt", "x"], 4),
+            (
+                vec!["--system-prompt-file=./s.md", flag_attached.as_str()],
+                2,
+            ),
+            // The flag is `--name`'s value: Claude Code reads no file.
+            (vec!["--name", APF, composed], 3),
+            (vec!["-n", flag_attached.as_str()], 2),
+            // A replacement Claude Code reads past a `--` that is a value.
+            (
+                vec!["--name", "--", "--system-prompt", "x", APF, composed],
+                6,
+            ),
+            // A cluster's value letter or a variadic's first value takes the
+            // flag (review 35 A8).
+            (vec!["-pn", APF, composed, "hi"], 4),
+            (vec!["--add-dir", APF, composed], 3),
+            (vec!["--betas", APF, composed, "hi"], 4),
+            // The last occurrence decides (review 35 A7).
+            (vec![APF, composed, APF, "./eval.md"], 4),
+            // Past the real terminator the flag is prompt text: a cluster
+            // that re-reads `--`, or the `--` after one that is a value.
+            (vec!["-p-", APF, composed], 0),
+            (vec!["--model", "--", "--", APF, composed], 2),
         ] {
             let got = run_identity_shim(composed, &args);
-            assert!(got.starts_with("SHA=[]\nFILE=[]\n"), "{args:?}: {got}");
+            assert_eq!(
+                got,
+                format!("SHA=[]\nFILE=[]\n{}", composed_args(&args, head)),
+                "{args:?}"
+            );
         }
         // No inherited file: nothing to match, the SHA is dropped.
         let got = run_identity_shim("", &["--append-system-prompt-file", composed]);
