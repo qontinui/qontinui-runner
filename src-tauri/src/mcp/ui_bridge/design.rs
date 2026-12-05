@@ -61,7 +61,10 @@ fn params_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
 const ROOT_WIDTH_MARGIN_MS: u64 = 1_000;
 
 /// The lock wait the page applies to a request that names no `budgetMs`:
-/// ui-bridge's `DEFAULT_ROOT_WIDTH_BUDGET_MS`.
+/// ui-bridge's `DEFAULT_ROOT_WIDTH_BUDGET_MS`. The package does not export it,
+/// so `the_root_width_constants_match_the_pinned_sdk` reads it, and the relay's
+/// margin above, out of the pinned ui-bridge sibling: a pin bump that moves
+/// either fails there.
 const PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS: u64 = 7_000;
 
 /// [`params_payload`] for a request that takes ui-bridge's root-width lock
@@ -73,8 +76,10 @@ const PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS: u64 = 7_000;
 /// already answered TIMEOUT. A larger budget becomes the cap; a smaller one is
 /// kept; a malformed one is passed through for the page to refuse. An absent
 /// budget is left to the page's own default while that fits under the cap, and
-/// becomes the cap only when it does not, so a request that names no budget
-/// keeps the deadline it always had.
+/// becomes the cap only when it does not. A request that names no budget
+/// therefore waits the page's own 7 s, the deadline `design/responsive` had
+/// before this fit existed. (`control/viewport-constraints` took no lock at all
+/// before the shared runtime answered it.)
 pub(super) fn root_width_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
     fit_root_width_budget(params_payload(body), get_ui_bridge_timeout_ms())
 }
@@ -160,9 +165,12 @@ pub async fn ui_bridge_design_responsive_handler(
 
 /// Run a style audit against a loaded or provided style guide.
 ///
-/// On inner-error responses (e.g. no style guide loaded), `wrap_ipc_result`
-/// flattens the two-tier `{success:true, data:{success:false}}` envelope
-/// into a flat HTTP 400 with `{success:false, error:"..."}`. The happy path
+/// With no style guide in the body or loaded, the audit runs ui-bridge's
+/// built-in heuristics and answers 200 (`mode: "heuristic"`). On inner-error
+/// responses (e.g. a `rootFontSizePx` that is not a positive number, refused as
+/// `INVALID_REQUEST`), `wrap_ipc_result` flattens the two-tier
+/// `{success:true, data:{success:false}}` envelope into a flat HTTP 400 with
+/// `{success:false, error:"..."}`. The happy path
 /// is unchanged: HTTP 200 with `{success:true, data:<audit report>}`. This
 /// is the F2 fix originally landed here as `unwrap_inner_audit_error` and
 /// now centralized in `wrap_ipc_result` (sweep 2026-04-22).
@@ -360,9 +368,13 @@ mod params_payload_tests {
     //! The design routes answered by ui-bridge's shared runtime send their
     //! body under `params` — the one place `useDesignEvents` reads a field —
     //! so a caller's `viewports` on `/design/responsive` is no longer dropped.
-    use super::{fit_root_width_budget, params_payload};
+    use super::{
+        fit_root_width_budget, params_payload, PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS,
+        ROOT_WIDTH_MARGIN_MS,
+    };
     use axum::response::Json;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn a_body_is_sent_under_params() {
@@ -421,6 +433,50 @@ mod params_payload_tests {
         let fitted = fit_root_width_budget(params_payload(None), 500);
         assert_eq!(fitted["params"]["budgetMs"], json!(1));
     }
+
+    /// One `const <name> = <integer literal>;` out of the pinned ui-bridge
+    /// sibling's source, or `None` when the sibling is not checked out beside
+    /// qontinui-runner. That skip is the same one
+    /// `sdk_manifest_routes_are_exposed_by_runner` makes: CI checks the sibling
+    /// out at the pin in `.github/sibling-pins.conf`.
+    fn pinned_sdk_const(file: &str, name: &str) -> Option<u64> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ui-bridge/packages/ui-bridge/src")
+            .join(file);
+        let src = match std::fs::read_to_string(&path) {
+            Ok(src) => src,
+            Err(e) => {
+                eprintln!("skip {name}: {} unreadable ({e})", path.display());
+                return None;
+            }
+        };
+        let pattern = format!(r"\bconst\s+{name}\s*=\s*([0-9_]+)\s*;");
+        let re = regex::Regex::new(&pattern).expect("pattern compiles");
+        let caps = re
+            .captures(&src)
+            .unwrap_or_else(|| panic!("{name} not found in {}", path.display()));
+        Some(
+            caps[1]
+                .replace('_', "")
+                .parse()
+                .expect("an integer literal"),
+        )
+    }
+
+    /// The two root-width figures this module copies from ui-bridge, which the
+    /// package does not export, still match the pinned SDK.
+    #[test]
+    fn the_root_width_constants_match_the_pinned_sdk() {
+        if let Some(ms) =
+            pinned_sdk_const("core/root-width-lock.ts", "DEFAULT_ROOT_WIDTH_BUDGET_MS")
+        {
+            assert_eq!(ms, PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS);
+        }
+        if let Some(ms) = pinned_sdk_const("server/relay-handlers.ts", "ROOT_WIDTH_RELAY_MARGIN_MS")
+        {
+            assert_eq!(ms, ROOT_WIDTH_MARGIN_MS);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -442,7 +498,9 @@ mod design_audit_envelope_tests {
     #[test]
     fn inner_failure_with_explicit_error_is_unwrapped() {
         // The exact wire shape observed during manual testing 2026-04-25 when
-        // posting to /ai/design-audit without first loading a style guide.
+        // posting to /ai/design-audit without first loading a style guide. The
+        // runner no longer sends it (a guide-less audit now runs the
+        // heuristics), but it is still the shape of an untyped inner failure.
         let data = serde_json::json!({
             "error": "No style guide provided or loaded. Load one with design_load_style_guide first, or pass a guide in the request.",
             "requestId": "req-123",
