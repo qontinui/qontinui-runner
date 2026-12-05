@@ -1406,9 +1406,9 @@ mod design_runtime_code_tests {
     //! (plan `2026-11-15-runner-design-events-adopt-the-shared-ui-bridge-request-runtime`,
     //! Phase 2).
 
-    use qontinui_types::refusal::{NextAction, NextActionKind};
     use crate::mcp::ui_bridge::request::wrap_ipc_result;
     use axum::http::StatusCode;
+    use qontinui_types::refusal::{NextAction, NextActionKind};
     use serde_json::json;
 
     /// `(status, code, recovery)` the runner answers for a frontend envelope
