@@ -1,0 +1,700 @@
+#!/usr/bin/env node
+// Unit tests for ci-pnpm-audit-gate.mjs. All I/O is injected, so no test
+// touches git or the npm registry; the clock is injected too.
+// Derived from qontinui-runner#2620's ci-pnpm-audit-diff.test.mjs.
+//
+// Run with:
+//   node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  AuditUnreadable,
+  EXIT,
+  GRACE_DAYS,
+  GateUsageError,
+  WAIVERS_FILE,
+  auditConfigDrift,
+  auditEnv,
+  lockPackageCount,
+  escapeAnnotation,
+  parseAudit,
+  parseWaivers,
+  resolveBase,
+  runGate,
+} from "../ci-pnpm-audit-gate.mjs";
+
+const NOW = new Date("2026-12-05T12:00:00Z");
+const daysAgo = (n) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000).toISOString();
+const daysAhead = (n) => new Date(NOW.getTime() + n * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+// Valid-alphabet GHSA ids for fixtures.
+const G = {
+  a: "GHSA-2222-3333-4444",
+  b: "GHSA-5555-6666-7777",
+  c: "GHSA-8888-9999-cccc",
+  d: "GHSA-ffff-gggg-hhhh",
+};
+
+function advisory(id, module, severity, { ghsa = G.a, created = daysAgo(30), ...extra } = {}) {
+  return {
+    id,
+    module_name: module,
+    severity,
+    github_advisory_id: ghsa,
+    url: `https://github.com/advisories/${ghsa}`,
+    title: `${module} issue`,
+    created,
+    vulnerable_versions: "<2.0.0",
+    patched_versions: ">=2.0.0",
+    findings: [{ version: "1.0.0", paths: [`.>${module}`] }],
+    ...extra,
+  };
+}
+
+function report(...advisories) {
+  return reportWith({ vulnerabilities: {} }, ...advisories);
+}
+
+function reportWith(metadata, ...advisories) {
+  return JSON.stringify({
+    actions: [],
+    advisories: Object.fromEntries(advisories.map((a) => [String(a.id), a])),
+    muted: [],
+    metadata,
+  });
+}
+
+const PKG = '{"name":"x"}';
+
+/** A fake repo: rev -> { path: content }, plus an audit stub keyed by lock content. */
+function harness({ base, head, audits, waivers }) {
+  const headTree = waivers === undefined ? head : { ...head, [WAIVERS_FILE]: typeof waivers === "string" ? waivers : JSON.stringify(waivers) };
+  const revs = { BASE: base, HEAD: headTree };
+  const calls = [];
+  return {
+    calls,
+    deps: {
+      base: "BASE",
+      head: "HEAD",
+      now: NOW,
+      resolveRev: (rev) => (revs[rev] ? `sha-${rev}` : null),
+      readFile: (rev, path) => revs[rev][path] ?? null,
+      audit: (files) => {
+        calls.push(files);
+        const out = audits[files["pnpm-lock.yaml"]];
+        return typeof out === "function" ? out(calls.length) : { stdout: out };
+      },
+    },
+  };
+}
+
+/** Lock changed between BASE (lockA) and HEAD (lockB). */
+const changed = (audits, waivers) =>
+  harness({
+    base: { "package.json": PKG, "pnpm-lock.yaml": "lockA" },
+    head: { "package.json": PKG, "pnpm-lock.yaml": "lockB" },
+    audits,
+    waivers,
+  });
+
+/** Lock identical at BASE and HEAD (the diff arm is skipped). */
+const unchanged = (headReport, waivers) =>
+  harness({
+    base: { "package.json": PKG, "pnpm-lock.yaml": "lockA" },
+    head: { "package.json": PKG, "pnpm-lock.yaml": "lockA" },
+    audits: { lockA: headReport },
+    waivers,
+  });
+
+// ------------------------------------------------------------ the required cases
+
+test("diff arm: a new high introduced by the change fails (exit 3), even inside grace", () => {
+  const h = changed({ lockA: report(), lockB: report(advisory(1, "left-pad", "high", { created: daysAgo(1) })) });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.diff);
+  assert.deepEqual(r.fired, ["diff"]);
+  assert.deepEqual(r.diff.introduced.map((a) => a.module), ["left-pad"]);
+  assert.match(r.lines.join("\n"), /high +GHSA-2222-3333-4444 +left-pad +vulnerable <2\.0\.0 +patched >=2\.0\.0 +path \.>left-pad/);
+  assert.ok(r.annotations.some((a) => a.startsWith("::error title=pnpm audit gate (diff arm)") && a.includes("GHSA-2222-3333-4444")));
+});
+
+test("diff arm: an advisory already present at BASE is not introduced", () => {
+  const same = report(advisory(1, "ws", "high", { created: daysAgo(1) }));
+  const h = changed({ lockA: same, lockB: same });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.equal(r.diff.introduced.length, 0);
+  assert.equal(h.calls.length, 2, "a changed lock audits both sides");
+});
+
+test("diff arm: the same GHSA on another package is a new (package, advisory) pair", () => {
+  const h = changed({
+    lockA: report(advisory(1, "a", "high", { created: daysAgo(1) })),
+    lockB: report(advisory(1, "b", "high", { created: daysAgo(1) })),
+  });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.diff);
+  assert.deepEqual(r.diff.fixed.map((a) => a.module), ["a"]);
+});
+
+test("diff arm: a waiver does not cover an introduced advisory", () => {
+  const h = changed(
+    { lockA: report(), lockB: report(advisory(1, "left-pad", "high", { created: daysAgo(1) })) },
+    [{ ghsa: G.a, package: "left-pad", reason: "r", expires: daysAhead(10) }],
+  );
+  assert.equal(runGate(h.deps).exitCode, EXIT.diff);
+});
+
+test("absolute arm: a pre-existing high inside the grace window passes with a warning", () => {
+  const h = unchanged(report(advisory(1, "ws", "high", { created: daysAgo(2) })));
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.equal(r.absolute.inGrace.length, 1);
+  assert.equal(r.diff, null);
+  assert.equal(h.calls.length, 1, "BASE is not audited when the lock is unchanged");
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("ws") && a.includes("fails this gate in 5 day(s)")));
+});
+
+test("absolute arm: a pre-existing high outside the grace window fails (exit 4)", () => {
+  const h = unchanged(report(advisory(1, "ws", "high", { created: daysAgo(GRACE_DAYS + 1) })));
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.deepEqual(r.fired, ["absolute"]);
+  assert.match(r.lines.join("\n"), /failing: 1\n +high +GHSA-2222-3333-4444 +ws .*created \d{4}-\d{2}-\d{2} \(8d ago\)/);
+  assert.match(r.lines.join("\n"), /FAIL: arm\(s\) fired: absolute \(exit 4\)/);
+});
+
+test("absolute arm: the grace boundary is exactly 7 days", () => {
+  assert.equal(runGate(unchanged(report(advisory(1, "ws", "critical", { created: daysAgo(GRACE_DAYS) }))).deps).exitCode, EXIT.pass);
+  assert.equal(runGate(unchanged(report(advisory(1, "ws", "critical", { created: daysAgo(GRACE_DAYS + 0.01) }))).deps).exitCode, EXIT.absolute);
+});
+
+test("absolute arm: an aged high under a valid waiver passes", () => {
+  const h = unchanged(report(advisory(1, "ws", "high")), [{ ghsa: G.a, package: "ws", reason: "no fix upstream yet", expires: daysAhead(30) }]);
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.equal(r.absolute.waived.length, 1);
+  assert.match(r.lines.join("\n"), /waived until \d{4}-\d{2}-\d{2}: no fix upstream yet/);
+});
+
+test("absolute arm: a waiver for the same GHSA on a different package does not cover it", () => {
+  const h = unchanged(report(advisory(1, "ws", "high")), [{ ghsa: G.a, package: "not-ws", reason: "r", expires: daysAhead(5) }]);
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("covers no aged advisory")));
+});
+
+test("a waiver more than 30 days out fails the gate itself", () => {
+  const h = unchanged(report(advisory(1, "ws", "high")), [{ ghsa: G.a, package: "ws", reason: "r", expires: daysAhead(31) }]);
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.equal(r.absolute.failing.length, 1, "an invalid waiver covers nothing");
+  assert.match(r.absolute.problems[0], /31 days out; a waiver may run at most 30 days/);
+});
+
+test("an expired waiver fails, even when no advisory needs it", () => {
+  const h = unchanged(report(), [{ ghsa: G.a, package: "ws", reason: "r", expires: daysAhead(-1) }]);
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.match(r.absolute.problems[0], /EXPIRED/);
+  assert.ok(r.annotations.some((a) => a.startsWith("::error") && a.includes("bad waiver")));
+});
+
+test("a waiver expiring today is still valid", () => {
+  const h = unchanged(report(advisory(1, "ws", "high")), [{ ghsa: G.a, package: "ws", reason: "r", expires: daysAhead(0) }]);
+  assert.equal(runGate(h.deps).exitCode, EXIT.pass);
+});
+
+test("moderate, low and info advisories are ignored by both arms", () => {
+  const head = report(
+    advisory(1, "a", "moderate", { ghsa: G.a }),
+    advisory(2, "b", "low", { ghsa: G.b }),
+    advisory(3, "c", "info", { ghsa: G.c }),
+  );
+  const h = changed({ lockA: report(), lockB: head });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.match(r.lines[0], /3 moderate\/low\/info are not judged/);
+});
+
+test("an audit that cannot be read is UNKNOWN and fails (exit 1), after one retry", () => {
+  const h = changed({ lockA: report(), lockB: "ERR_PNPM_AUDIT_BAD_RESPONSE The audit endpoint responded with 503" });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.noVerdict);
+  assert.equal(r.verdict, "unknown");
+  assert.match(r.lines[0], /could not be performed/);
+  assert.equal(h.calls.length, 2, "head tried twice, base never reached");
+});
+
+test("an error-shaped JSON report and a spawn failure are UNKNOWN too", () => {
+  const err = unchanged(JSON.stringify({ error: { code: "ERR_PNPM_AUDIT_BAD_RESPONSE", message: "503" } }));
+  assert.equal(runGate(err.deps).verdict, "unknown");
+  const spawn = unchanged(undefined);
+  spawn.deps.audit = () => ({ stdout: undefined, error: new Error("spawn pnpm ENOENT") });
+  const r = runGate(spawn.deps);
+  assert.equal(r.verdict, "unknown");
+  assert.equal(r.exitCode, EXIT.noVerdict);
+});
+
+test("a base-side audit failure is UNKNOWN as well", () => {
+  const h = changed({ lockA: "", lockB: report() });
+  assert.equal(runGate(h.deps).verdict, "unknown");
+});
+
+// ------------------------------------------------------------ further cases
+
+test("both arms firing exits 5", () => {
+  const h = changed({
+    lockA: report(advisory(1, "old", "high", { ghsa: G.a })),
+    lockB: report(advisory(1, "old", "high", { ghsa: G.a }), advisory(2, "new", "critical", { ghsa: G.b, created: daysAgo(1) })),
+  });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.both);
+  assert.deepEqual(r.fired, ["diff", "absolute"]);
+});
+
+test("an advisory fixed by the change is reported and passes", () => {
+  const h = changed({ lockA: report(advisory(3, "vite", "high")), lockB: report() });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.deepEqual(r.diff.fixed.map((a) => a.module), ["vite"]);
+});
+
+test("a missing or unreadable created date is treated as aged", () => {
+  for (const created of [undefined, "not a date"]) {
+    const a = advisory(1, "ws", "high");
+    if (created === undefined) delete a.created;
+    else a.created = created;
+    const r = runGate(unchanged(report(a)).deps);
+    assert.equal(r.exitCode, EXIT.absolute, String(created));
+    assert.match(r.lines.join("\n"), /created \? \(unreadable: treated as aged\)/);
+  }
+});
+
+test("an unrecognised or missing severity is judged, not ignored", () => {
+  for (const severity of ["severe", undefined, ""]) {
+    const r = runGate(changed({ lockA: report(), lockB: report(advisory(6, "x", severity)) }).deps);
+    assert.equal(r.exitCode, EXIT.both, String(severity));
+  }
+});
+
+test("pnpm-lock.yaml absent at HEAD is no verdict (exit 1)", () => {
+  const h = harness({ base: { "package.json": PKG, "pnpm-lock.yaml": "lockA" }, head: { "package.json": PKG }, audits: {} });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.noVerdict);
+  assert.equal(r.verdict, "no-lockfile");
+  assert.equal(h.calls.length, 0);
+});
+
+test("pnpm-lock.yaml added at HEAD: every judged head advisory is introduced, base not audited", () => {
+  const h = harness({
+    base: { "package.json": PKG },
+    head: { "package.json": PKG, "pnpm-lock.yaml": "lockB" },
+    audits: { lockB: report(advisory(5, "vite", "high", { created: daysAgo(1) })) },
+  });
+  assert.equal(runGate(h.deps).exitCode, EXIT.diff);
+  assert.equal(h.calls.length, 1);
+});
+
+test("a waivers file that is not a JSON array is no verdict (exit 1)", () => {
+  for (const bad of ["{", '{"ghsa":"x"}']) {
+    const r = runGate(unchanged(report(), bad).deps);
+    assert.equal(r.exitCode, EXIT.noVerdict, bad);
+    assert.equal(r.verdict, "waivers-unreadable");
+  }
+});
+
+test("an absent waivers file is an empty list", () => {
+  assert.deepEqual(parseWaivers(null, NOW), { valid: [], problems: [] });
+});
+
+test("malformed waiver entries are problems that fire the absolute arm", () => {
+  const { valid, problems } = parseWaivers(
+    JSON.stringify([
+      null,
+      { ghsa: "CVE-2026-1", package: "a", reason: "r", expires: daysAhead(1) },
+      { ghsa: G.a, reason: "r", expires: daysAhead(1) },
+      { ghsa: G.a, package: "a", reason: " ", expires: daysAhead(1) },
+      { ghsa: G.a, package: "a", reason: "r", expires: "2026-02-31" },
+      { ghsa: G.a, package: "a", reason: "r", expires: daysAhead(1) },
+    ]),
+    NOW,
+  );
+  assert.equal(valid.length, 1);
+  assert.equal(problems.length, 5);
+});
+
+test("pnpm.auditConfig drift and any in-package ignore fail before an audit (exit 1)", () => {
+  const ignoring = JSON.stringify({ name: "x", pnpm: { auditConfig: { ignoreGhsas: [G.a] } } });
+  const drift = harness({
+    base: { "package.json": PKG, "pnpm-lock.yaml": "lockA" },
+    head: { "package.json": ignoring, "pnpm-lock.yaml": "lockA" },
+    audits: {},
+  });
+  const r = runGate(drift.deps);
+  assert.equal(r.exitCode, EXIT.noVerdict);
+  assert.equal(r.verdict, "config-drift");
+  assert.equal(drift.calls.length, 0);
+  // Already present at BASE (no drift) is still refused.
+  assert.equal(auditConfigDrift({ "package.json": ignoring }, { "package.json": ignoring }).failures.length, 1);
+});
+
+test(".npmrc values never appear in any output; credential keys are masked", () => {
+  const SECRET = "npm_SuperSecretToken123";
+  const HOST = "private.example.internal";
+  const h = harness({
+    base: { "package.json": PKG, "pnpm-lock.yaml": "lockA", ".npmrc": "registry=https://registry.npmjs.org/\n" },
+    head: { "package.json": PKG, "pnpm-lock.yaml": "lockA", ".npmrc": `registry=https://${HOST}/\n//${HOST}/:_authToken=${SECRET}\n` },
+    audits: { lockA: report() },
+  });
+  const r = runGate(h.deps);
+  const all = [...r.lines, ...r.annotations].join("\n");
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.ok(!all.includes(SECRET), all);
+  assert.ok(!all.includes(HOST), all);
+  assert.match(all, /<credential key> \(added\)/);
+  for (const files of h.calls) assert.deepEqual(Object.keys(files).sort(), ["package.json", "pnpm-lock.yaml"]);
+});
+
+test("an unresolvable revision is a usage error, not a verdict", () => {
+  const h = changed({});
+  h.deps.base = "NOPE";
+  assert.throws(() => runGate(h.deps), GateUsageError);
+});
+
+// ------------------------------------------------------------ review fixes
+
+/** A lockfile listing two packages, in pnpm 9 lockfile shape. */
+const LOCK2 = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies: {}\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: x}\n\n  b@2.0.0:\n    resolution: {integrity: y}\n\nsnapshots:\n\n  a@1.0.0: {}\n";
+
+test("lockPackageCount counts the keys of the top-level packages map only", () => {
+  assert.equal(lockPackageCount(LOCK2), 2);
+  assert.equal(lockPackageCount("lockfileVersion: '9.0'\npackages: {}\n"), 0);
+  assert.equal(lockPackageCount("lockA"), 0);
+});
+
+test("a report counting fewer dependencies than the lock lists packages is UNKNOWN (an ancestor workspace was audited)", () => {
+  for (const metadata of [
+    { vulnerabilities: {}, dependencies: 0, totalDependencies: 0 },
+    { vulnerabilities: {}, dependencies: 1, totalDependencies: 1 },
+    { vulnerabilities: {} },
+  ]) {
+    const h = unchanged(undefined);
+    h.deps.readFile = (rev, path) => ({ "package.json": PKG, "pnpm-lock.yaml": LOCK2 })[path] ?? null;
+    h.deps.audit = () => ({ stdout: reportWith(metadata) });
+    const r = runGate(h.deps);
+    assert.equal(r.exitCode, EXIT.noVerdict, JSON.stringify(metadata));
+    assert.equal(r.verdict, "unknown");
+    assert.match(r.lines[0], /lists 2 packages/);
+  }
+});
+
+test("a report counting every lock package (plus the root) is judged normally", () => {
+  const h = unchanged(undefined);
+  h.deps.readFile = (rev, path) => ({ "package.json": PKG, "pnpm-lock.yaml": LOCK2 })[path] ?? null;
+  h.deps.audit = () => ({ stdout: reportWith({ vulnerabilities: {}, dependencies: 3, totalDependencies: 3 }) });
+  assert.equal(runGate(h.deps).exitCode, EXIT.pass);
+});
+
+test("auditEnv drops every npm_config_* variable and points the user rc and XDG config at the scratch dir", () => {
+  const env = auditEnv(
+    { PATH: "/bin", npm_config_globalconfig: "/etc/npmrc", npm_config_registry: "https://evil/", NPM_CONFIG_AUDIT_LEVEL: "critical", npm_config_userconfig: "/home/u/.npmrc" },
+    "/scratch",
+  );
+  assert.equal(env.PATH, "/bin");
+  assert.equal(env.npm_config_registry, undefined);
+  assert.equal(env.NPM_CONFIG_AUDIT_LEVEL, undefined);
+  assert.equal(env.npm_config_userconfig, "/scratch/empty-npmrc");
+  assert.equal(env.npm_config_globalconfig, "/scratch/empty-npmrc");
+  assert.equal(env.XDG_CONFIG_HOME, "/scratch/xdg-config");
+  assert.deepEqual(Object.keys(env).filter((k) => /^npm_config_/i.test(k)).sort(), ["npm_config_globalconfig", "npm_config_manage_package_manager_versions", "npm_config_userconfig"]);
+});
+
+test("the grace window runs from the later of created and updated", () => {
+  // Created 9 days ago, updated (e.g. raised to high) yesterday: in grace.
+  const raised = unchanged(report(advisory(1, "ws", "high", { created: daysAgo(9), updated: daysAgo(1) })));
+  const r = runGate(raised.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.match(r.lines.join("\n"), /updated \d{4}-\d{2}-\d{2} \(1d ago\)/);
+  // An unparseable updated falls back to created.
+  assert.equal(runGate(unchanged(report(advisory(1, "ws", "high", { created: daysAgo(90), updated: "garbage" }))).deps).exitCode, EXIT.absolute);
+  // An updated earlier than created is ignored.
+  assert.equal(runGate(unchanged(report(advisory(1, "ws", "high", { created: daysAgo(2), updated: daysAgo(90) }))).deps).exitCode, EXIT.pass);
+  // A missing created stays old even with a recent updated.
+  const a = advisory(1, "ws", "high", { updated: daysAgo(1) });
+  delete a.created;
+  assert.equal(runGate(unchanged(report(a)).deps).exitCode, EXIT.absolute);
+});
+
+test("an update cannot push the grace window past created + 14 days: created 20d ago, updated yesterday, fails", () => {
+  const r = runGate(unchanged(report(advisory(1, "ws", "high", { created: daysAgo(20), updated: daysAgo(1) }))).deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.equal(r.absolute.failing.length, 1);
+});
+
+test("inside the 14-day cap an update still extends grace: created 10d ago, updated 1d ago, in grace", () => {
+  const r = runGate(unchanged(report(advisory(1, "ws", "high", { created: daysAgo(10), updated: daysAgo(1) }))).deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.equal(r.absolute.inGrace.length, 1);
+  // Ends at created + 14d (4 days away), not updated + 7d (6 days away).
+  assert.ok(r.annotations.some((a) => a.includes("fails this gate in 4 day(s)")), r.annotations.join("\n"));
+});
+
+test("the age label says updated only when the update moved the date to a later UTC day", () => {
+  const created = "2026-12-01T01:00:00.000Z";
+  const sameDay = runGate(unchanged(report(advisory(1, "ws", "high", { created, updated: "2026-12-01T20:00:00.000Z" }))).deps);
+  assert.match(sameDay.lines.join("\n"), /created 2026-12-01 \(\d+d ago\)/);
+  const laterDay = runGate(unchanged(report(advisory(1, "ws", "high", { created, updated: "2026-12-03T00:30:00.000Z" }))).deps);
+  assert.match(laterDay.lines.join("\n"), /updated 2026-12-03 \(\d+d ago\)/);
+});
+
+test("duplicate (package, GHSA) entries keep every vulnerable and patched range", () => {
+  const m = parseAudit(
+    report(
+      advisory(1, "brace-expansion", "high", { vulnerable_versions: "<1.1.20", patched_versions: ">=1.1.20" }),
+      advisory(2, "brace-expansion", "high", { vulnerable_versions: ">=4.0.0 <5.0.11", patched_versions: ">=5.0.11" }),
+    ),
+  );
+  const [a] = m.values();
+  assert.equal(a.vulnerable, "<1.1.20 || >=4.0.0 <5.0.11");
+  assert.equal(a.patched, ">=1.1.20 || >=5.0.11");
+});
+
+test("parseAudit refuses non-reports and merges duplicate (package, GHSA) entries", () => {
+  for (const bad of ["", "null", "[]", '{"metadata":{}}', '{"advisories":{}}']) {
+    assert.throws(() => parseAudit(bad), AuditUnreadable, bad);
+  }
+  const m = parseAudit(
+    report(
+      advisory(1, "ws", "high", { findings: [{ version: "8.0.0", paths: [".>a>ws"] }] }),
+      advisory(2, "ws", "high", { findings: [{ version: "7.0.0", paths: [".>b>ws"] }] }),
+    ),
+  );
+  assert.equal(m.size, 1);
+  assert.deepEqual([...m.values()][0].paths, [".>a>ws", ".>b>ws"]);
+});
+
+// ------------------------------------------------------------ resolveBase
+
+function fakeGit({ shallow = false, mergeBases = {}, ancestors = {}, unfetchable = [] }) {
+  const log = [];
+  let full = !shallow;
+  const git = {
+    revParse: (rev) => ({ HEAD: "H", "HEAD^": "C" })[rev] ?? null,
+    fetch: (refspecs, { depth }) => {
+      log.push(`fetch ${depth} ${refspecs.join(" ")}`);
+      if (depth === "unshallow") full = true;
+      return !refspecs.some((r) => unfetchable.includes(r));
+    },
+    isShallow: () => !full,
+    mergeBase: (_a, b) => {
+      const m = mergeBases[b];
+      if (!m) return null;
+      return full ? m.full ?? null : m.shallow ?? null;
+    },
+    isAncestor: (a) => {
+      const x = ancestors[a];
+      return Boolean(x && (full ? x.full : x.shallow));
+    },
+  };
+  return { git, log };
+}
+
+const MAIN = "refs/remotes/origin/main";
+
+test("resolveBase: pull_request uses the merge-base with the PR base, unshallowing when needed", () => {
+  const f = fakeGit({ shallow: true, mergeBases: { PB: { shallow: null, full: "M1" } } });
+  assert.equal(resolveBase({ eventName: "pull_request", prBaseSha: "PB" }, f.git).base, "M1");
+  assert.ok(f.log.some((l) => l.startsWith("fetch unshallow")));
+});
+
+test("resolveBase: push to main with an ancestor before uses before", () => {
+  const f = fakeGit({ ancestors: { B0: { full: true } } });
+  assert.equal(resolveBase({ eventName: "push", ref: "refs/heads/main", before: "B0" }, f.git).base, "B0");
+});
+
+test("resolveBase: merge-candidate push uses merge-base with main, never HEAD^", () => {
+  const ok = fakeGit({ mergeBases: { [MAIN]: { full: "M1" } } });
+  assert.equal(resolveBase({ eventName: "push", ref: "refs/heads/merge-candidate/1", before: "0000" }, ok.git).base, "M1");
+  const bad = fakeGit({ unfetchable: ["+refs/heads/main:refs/remotes/origin/main"] });
+  assert.throws(() => resolveBase({ eventName: "push", ref: "refs/heads/merge-candidate/1", before: "0000" }, bad.git), GateUsageError);
+});
+
+test("resolveBase: HEAD^ only as a loud last resort on a trunk push", () => {
+  const f = fakeGit({ mergeBases: { [MAIN]: { full: "H" } } });
+  const lines = [];
+  const r = resolveBase({ eventName: "push", ref: "refs/heads/main", before: "0000" }, f.git, (l) => lines.push(l));
+  assert.equal(r.base, "C");
+  assert.ok(lines.some((l) => l.startsWith("::warning") && l.includes("HEAD^")));
+});
+
+test("resolveBase: workflow_dispatch on trunk takes HEAD^ as expected, with no warning annotation", () => {
+  const f = fakeGit({ mergeBases: { [MAIN]: { full: "H" } } });
+  const lines = [];
+  const r = resolveBase({ eventName: "workflow_dispatch", ref: "refs/heads/main" }, f.git, (l) => lines.push(l));
+  assert.equal(r.base, "C");
+  assert.doesNotMatch(r.how, /LAST RESORT/);
+  assert.ok(!lines.some((l) => l.startsWith("::warning")), lines.join("\n"));
+});
+
+test("escapeAnnotation escapes %, CR and LF in the message only", () => {
+  assert.equal(escapeAnnotation("::error title=x::50% done\r\nnext"), "::error title=x::50%25 done%0D%0Anext");
+  assert.equal(escapeAnnotation("not a command\nline"), "not a command\nline");
+});
+
+// ------------------------------------------------------------ end to end
+//
+// Every test above calls runGate with injected I/O. These cross the real
+// entry instead: `node scripts/ci-pnpm-audit-gate.mjs --base <sha>` as a
+// subprocess, in a throwaway git repo, with real git and a real spawn of a
+// stub `pnpm` placed first on PATH. The stub prints the JSON file named by
+// GATE_E2E_REPORT, but only after checking how it was called: it exits 97
+// unless it got `--ignore-workspace` and no npm_config_* variable beyond the
+// three auditEnv sets. So main()'s argv parsing, its git reads, the audit
+// spawn (its arguments and the env it hands pnpm) and the exit code are all
+// exercised.
+
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "ci-pnpm-audit-gate.mjs");
+const E2E_SKIP = process.platform === "win32" ? "the stub `pnpm` is a POSIX shell script" : false;
+const E2E_LOCK = [
+  "lockfileVersion: '9.0'",
+  "",
+  "importers:",
+  "",
+  "  .:",
+  "    dependencies:",
+  "      left-pad:",
+  "        specifier: ^1.0.0",
+  "        version: 1.0.0",
+  "",
+  "packages:",
+  "",
+  "  left-pad@1.0.0:",
+  "    resolution: {integrity: sha512-x}",
+  "",
+  "snapshots:",
+  "",
+  "  left-pad@1.0.0: {}",
+  "",
+].join("\n");
+
+const STUB = [
+  "#!/bin/sh",
+  "# Stub pnpm for the e2e tests: refuses a call the gate must never make.",
+  'case " $* " in',
+  '  *" --ignore-workspace "*) ;;',
+  '  *) echo "stub pnpm: called without --ignore-workspace: $*" >&2; exit 97 ;;',
+  "esac",
+  "extra=$(env | sed -n 's/^\\([Nn][Pp][Mm]_[Cc][Oo][Nn][Ff][Ii][Gg]_[^=]*\\)=.*/\\1/p' \\",
+  "  | grep -v -x -e npm_config_userconfig -e npm_config_globalconfig -e npm_config_manage_package_manager_versions)",
+  'if [ -n "$extra" ]; then echo "stub pnpm: inherited npm_config_* reached the audit: $extra" >&2; exit 97; fi',
+  'cat "$GATE_E2E_REPORT"',
+  "exit 1 # pnpm audit exits 1 when it finds anything",
+  "",
+].join("\n");
+
+/**
+ * `parent` with every GIT_* variable removed and the system git config off.
+ * Inside a git hook GIT_DIR (and friends) are set, and without this the
+ * throwaway repo's commits would land in the CALLER's repository.
+ */
+function e2eEnv(parent) {
+  const env = Object.fromEntries(Object.entries(parent).filter(([k]) => !k.startsWith("GIT_")));
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  return env;
+}
+
+function git(cwd, env, ...args) {
+  // Hooks off: this is a throwaway repo, and the caller's global hooks must not run in it.
+  const r = spawnSync(
+    "git",
+    ["-c", "core.hooksPath=" + join(cwd, ".no-hooks"), "-c", "commit.gpgsign=false", "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...args],
+    { cwd, env, encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+/** Build the repo and the stub, run the CLI, return { status, stdout }. */
+function runCli(advisories, { parentEnv = process.env, root = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-e2e-")) } = {}) {
+  const env = e2eEnv(parentEnv);
+  try {
+    const repo = join(root, "repo");
+    const bin = join(root, "bin");
+    mkdirSync(repo);
+    mkdirSync(bin);
+    git(repo, env, "init", "-q");
+    mkdirSync(join(repo, "scripts"));
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "e2e", dependencies: { "left-pad": "^1.0.0" } }));
+    writeFileSync(join(repo, "pnpm-lock.yaml"), E2E_LOCK);
+    writeFileSync(join(repo, WAIVERS_FILE), "[]\n");
+    git(repo, env, "add", "-A");
+    git(repo, env, "commit", "-q", "-m", "base");
+    const base = git(repo, env, "rev-parse", "HEAD");
+    writeFileSync(join(repo, "README.md"), "head\n");
+    git(repo, env, "add", "-A");
+    git(repo, env, "commit", "-q", "-m", "head");
+
+    const reportPath = join(root, "report.json");
+    // One lock package plus the root importer, as pnpm counts them.
+    writeFileSync(reportPath, reportWith({ vulnerabilities: {}, dependencies: 2, totalDependencies: 2 }, ...advisories));
+    const stub = join(bin, "pnpm");
+    writeFileSync(stub, STUB);
+    chmodSync(stub, 0o755);
+
+    const childEnv = { ...env, PATH: `${bin}:${env.PATH}`, GATE_E2E_REPORT: reportPath };
+    // A CI parent must not switch the child to Actions mode or have it write the job summary.
+    delete childEnv.GITHUB_ACTIONS;
+    delete childEnv.GITHUB_STEP_SUMMARY;
+    const r = spawnSync(process.execPath, [SCRIPT, "--base", base], { cwd: repo, env: childEnv, encoding: "utf8" });
+    return { status: r.status, stdout: r.stdout + r.stderr };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const E2E_ADVISORY = { created: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString() };
+
+test("e2e: the CLI exits 4 on an aged high advisory", { skip: E2E_SKIP }, () => {
+  const r = runCli([advisory(1, "left-pad", "high", { ghsa: G.d, ...E2E_ADVISORY })]);
+  assert.equal(r.status, EXIT.absolute, r.stdout);
+  assert.match(r.stdout, /GHSA-ffff-gggg-hhhh/);
+  assert.match(r.stdout, /FAIL: arm\(s\) fired: absolute \(exit 4\)/);
+  assert.match(r.stdout, /skipped: package\.json and pnpm-lock\.yaml are byte-identical/);
+});
+
+test("e2e: the CLI exits 0 on a clean report", { skip: E2E_SKIP }, () => {
+  const r = runCli([]);
+  assert.equal(r.status, EXIT.pass, r.stdout);
+  assert.match(r.stdout, /PASS: neither arm fired/);
+});
+
+test("e2e: an inherited npm_config_* never reaches pnpm (the stub refuses one)", { skip: E2E_SKIP }, () => {
+  const r = runCli([], { parentEnv: { ...process.env, npm_config_registry: "https://evil.example/", NPM_CONFIG_AUDIT_LEVEL: "critical" } });
+  assert.equal(r.status, EXIT.pass, r.stdout);
+});
+
+test("e2e: an inherited GIT_DIR cannot make the e2e commit into another repo", { skip: E2E_SKIP }, () => {
+  const root = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-e2e-"));
+  const decoy = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-decoy-"));
+  try {
+    const clean = e2eEnv(process.env);
+    git(decoy, clean, "init", "-q");
+    git(decoy, clean, "commit", "-q", "--allow-empty", "-m", "decoy");
+    const count = () => git(decoy, clean, "rev-list", "--all", "--count");
+    const before = count();
+    const decoyGit = join(decoy, ".git");
+    const r = runCli([], { root, parentEnv: { ...process.env, GIT_DIR: decoyGit, GIT_WORK_TREE: decoy, GIT_INDEX_FILE: join(decoyGit, "index") } });
+    assert.equal(r.status, EXIT.pass, r.stdout);
+    assert.equal(count(), before, "the decoy repository received commits");
+  } finally {
+    rmSync(decoy, { recursive: true, force: true });
+  }
+});

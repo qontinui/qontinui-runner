@@ -24,6 +24,7 @@ while IFS= read -r f; do
 case "${f}" in
 .github/workflows/*|.github/actions/*) ;;
 scripts/check_untimed_subprocess.py) ;;
+scripts/ci-pnpm-audit-gate.mjs|scripts/__tests__/ci-pnpm-audit-gate.test.mjs) ;;
 *) continue ;;
 esac
 if grep -qxF "${f}" <<< "${NON_GATING}"; then continue; fi
@@ -188,4 +189,4 @@ cat "${RUNNER_TEMP}/notice.md" >> "${GITHUB_STEP_SUMMARY}"
 gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file "${RUNNER_TEMP}/notice.md"
 echo ""
 echo "Gating change declared, verified and recorded — CI integrity intact."
-PY body sha256 30fbc1b9fbbacaf0e2df3f66c986458fc9b938ad7954cbd2df2aa8de013a4bb3
+PY body sha256 652a615f92617c3252406db51d30b4dfaaf62096d4a4458021ae9b1ee89748cf
