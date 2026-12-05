@@ -309,13 +309,18 @@ where
                         why,
                         EndGrantSource::UserSession,
                     ),
-                    UserSessionResult::ConnectRejected { reason, .. } => local_result(
-                        request,
-                        session,
-                        EndOutcome::Unknown,
-                        format!("user_session_close_connect_failed: {reason}"),
-                        EndGrantSource::UserSession,
-                    ),
+                    // Rejected before `connected`: the close was never sent,
+                    // so this is a refusal with its typed cause, not `unknown`.
+                    UserSessionResult::ConnectRejected { code, reason } => {
+                        let (_code, message) = forced_refusal(code, &reason);
+                        local_result(
+                            request,
+                            session,
+                            EndOutcome::Refused,
+                            message,
+                            EndGrantSource::None,
+                        )
+                    }
                 };
             }
             // Any other answer — `operator_stamp_required` included — as it came.
@@ -872,6 +877,27 @@ mod tests {
         assert_eq!(r.outcome, EndOutcome::Refused);
         assert!(r.reason.unwrap().starts_with("target_terminal_unknown"));
         assert_eq!(rig.acts().len(), 1, "no close was sent");
+    }
+
+    /// The forced fallback's own connect rejected before `connected` sent no
+    /// close, so it is a typed refusal, never `unknown`.
+    #[tokio::test]
+    async fn a_forced_fallback_whose_close_connect_is_rejected_is_refused() {
+        let rig = Rig::new(
+            true,
+            vec![
+                UserSessionResult::Answered(refused("remote_block_required: x")),
+                UserSessionResult::ConnectRejected {
+                    code: Some(RejectCode::RunnerNotOwned),
+                    reason: "runner_not_owned: x".into(),
+                },
+            ],
+        );
+        let r = rig.run(true, Some("term-9")).await;
+        assert_eq!(r.outcome, EndOutcome::Refused);
+        let reason = r.reason.unwrap();
+        assert!(reason.starts_with("operator_not_device_owner"), "{reason}");
+        assert_eq!(*rig.device_ends.lock().unwrap(), 0);
     }
 
     #[tokio::test]
