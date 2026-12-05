@@ -2308,18 +2308,25 @@ async fn health(
     let fd_pressure = crate::ui_error::classify_fd_pressure(fd_inputs, ping_now_ms);
     let false_death_suppressed = crate::ui_error::false_death_suppressed_count();
     let fd_starved_suppressed = crate::ui_error::fd_starved_suppressed_count();
-    let native_ui = crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
-        probe_wedged: crate::ui_error::native_ui_probe_verdict(),
-        window_getter_unresponsive: window_visible_probe == "event_loop_unresponsive",
-        last_pong,
-        pong_age_ms,
-        last_event_pong: crate::ui_error::last_event_pong(),
-        event_pong_age_ms: crate::ui_error::last_event_pong_age_ms(),
-        // From the SAME snapshot (`last_ping_emit_ok`) and clock reading the
-        // `pingDelivery` verdict beside it was classified with, so the verdict
-        // and the published `lastPingEmitOk` come from one read.
-        ping: crate::ui_error::ping_ask_from(last_ping_emit_ok, ping_now_ms),
-    });
+    // Plan 2026-10-19-runner-ui-wedge-signal-…-process-spawns, Phase 3: read
+    // ONCE, so the native verdict and `derived_status` agree on it.
+    let app_runtime_starved = crate::ui_error::app_runtime_starved_now();
+    let native_ui = crate::ui_error::apply_app_runtime_starvation(
+        crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
+            probe_wedged: crate::ui_error::native_ui_probe_verdict(),
+            window_getter_unresponsive: window_visible_probe == "event_loop_unresponsive",
+            last_pong,
+            pong_age_ms,
+            last_event_pong: crate::ui_error::last_event_pong(),
+            event_pong_age_ms: crate::ui_error::last_event_pong_age_ms(),
+            // From the SAME snapshot (`last_ping_emit_ok`) and clock reading the
+            // `pingDelivery` verdict beside it was classified with, so the verdict
+            // and the published `lastPingEmitOk` come from one read.
+            ping: crate::ui_error::ping_ask_from(last_ping_emit_ok, ping_now_ms),
+        }),
+        app_runtime_starved,
+        crate::ui_error::app_runtime_starved_since_last_event_pong_ms(),
+    );
     let derived_status = crate::ui_error::compute_derived_status(&crate::ui_error::HealthInputs {
         has_ui_error: ui_error_snapshot.is_some(),
         has_recent_crash: recent_crash_snapshot.is_some(),
@@ -2333,6 +2340,8 @@ async fn health(
         // no refresher pass has concluded — UNKNOWN, never health.
         coord_credential_can_answer: crate::mcp::device_jwt_refresher::coord_credential_posture()
             .map(|s| s.posture.can_answer()),
+        // A starved `app-rt` is DEGRADED, never errored (no recovery).
+        app_runtime_starved,
     });
 
     // `frontendReady` is DERIVED, not latched (2026-08-05).
@@ -2756,6 +2765,17 @@ async fn health(
         // since boot. `lastSurfaceAt` / `lastTabOnlySurfaceAt: null` = no such
         // surface since boot.
         "focusCoalescer": crate::terminal::focus_coalescer::health_json(),
+        // Plan 2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-
+        // starved-by-process-spawns, Phase 0: is each tokio runtime actually
+        // being scheduled? One row per registered runtime (`app-rt`,
+        // `mcp-api-rt`, `fleet-hb-rt`, `fleet-pub-rt`), measured by an OS
+        // thread, so a starved `app-rt` reads `starved: true` here while this
+        // handler runs on `mcp-api-rt`. `lastTickAgeMs` / `starved` are `null`
+        // for a runtime that has never ticked (UNKNOWN, never 0 / false);
+        // `starved` is derived from tick age at read time. `episodes` /
+        // `currentEpisodeMs` / `longestEpisodeMs` are `null` (UNKNOWN) while
+        // the probe's watch thread is not live.
+        "runtimes": qontinui_runner_lib::runtime_lag::runtime_lag_report(),
         "ai": {
             "configured": ai_configured,
             "running": ai_running,
@@ -2913,6 +2933,13 @@ async fn health(
         // snapshot that gated it. `notifySocket: false` = inert (every
         // desktop/dev runner); `lastDecision: null` = UNKNOWN, not healthy.
         "sdNotify": crate::sd_notify::health_json(),
+        // The runner-owned Claude CLI updater (plan 2026-11-26-runner-cli-
+        // updater-fails-silently-on-a-read-only-install-dir, Phase 2): the last
+        // tick's decision and versions, the last install's outcome (persisted,
+        // so a restart serves it as `fromPriorProcess`), and `inProgress`.
+        // `null` = the updater has not ticked yet (UNKNOWN);
+        // `{"updaterRunsHere": false}` = no updater in this process (secondary).
+        "cliUpdate": crate::claude_cli_update::health_json(),
         // The six per-tenant egress switches (plan
         // 2026-10-10-spec-front-end-phase-9-generic-boundary, Phase 7): for
         // each flow, whether it may send right now, which rung decided it
@@ -6305,6 +6332,10 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // Plan 2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy
     // Phase 3: the agent upstream-adopt (identical body, latest publication only).
     "coord_adopt_upstream_prompt_document",
+    // The operator's agent-action exception list, read-only (coord plan
+    // `2026-11-27-every-action-is-agent-performable-unless-on-the-operator-exception-list`
+    // Phase 2).
+    "coord_agent_action_exceptions",
     "coord_agent_registry_effective",
     // Plan 2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type
     // Phase 4: admits the report the agent-spawn guard hook is to send (plan
@@ -6529,6 +6560,9 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_resolve_origin",
     "coord_resolve_pr_author_session",
     "coord_resolve_session",
+    // Plan 2026-11-29-a-failed-gate-whose-pr-reopened-blocks-its-registrants-finish
+    // Phase 4: the registrant's evidence-checked soft-archive retire verb.
+    "coord_retire_gate",
     // Plan 2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished
     // Phase 3: the undo of `coord_attest_intent_carried`. It writes a
     // retraction row (the newest row per pair wins) and never deletes one.
@@ -6543,6 +6577,11 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_session_worktrees",
     "coord_sessions_unfinished",
     "coord_set_gate_audience",
+    // Plan 2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to
+    // Phase 6, allowlisted ahead of coord: the tool itself is that plan's coord
+    // Phase 3 (set the session's default tenant for resource-less calls,
+    // admitted against `may_act_in`). Until it lands coord answers unknown-tool.
+    "coord_set_session_tenant",
     "coord_signature",
     "coord_slo_metrics",
     "coord_snooze_gate",
@@ -9849,6 +9888,20 @@ async fn coord_mcp_apply_tenant_verdict(
                 None,
             ),
         };
+    // A routed answer (plan 2026-11-29-a-session-acts-in-the-tenant-each-
+    // operation-belongs-to Phase 6) is judged against the tenants this device
+    // holds. That read touches secure storage, so it is made only when an
+    // answer actually carries a ROUTED `acting_tenant` stamp — coord also
+    // stamps `source: claim` on most resource-naming calls, which never
+    // consult the held set.
+    let held = if crate::coord_mcp_tenant::response_has_routed_answer(&response) {
+        coord_mcp_held_tenants().await
+    } else {
+        crate::coord_mcp_tenant::HeldTenants {
+            held: std::collections::BTreeSet::new(),
+            unread: Some("not read: the answer carries no routed acting_tenant stamp".to_string()),
+        }
+    };
     let key = nonce.unwrap_or("").to_string();
     let mut claim_first_notice = || crate::coord_mcp_tenant::claim_unverified_notice(&key);
     let (out, verdicts) = crate::coord_mcp_tenant::apply_tenant_verdict(
@@ -9856,23 +9909,61 @@ async fn coord_mcp_apply_tenant_verdict(
         response,
         &expected,
         caller_named.as_ref(),
+        &held,
         &mut claim_first_notice,
     );
     for v in &verdicts {
-        if let crate::coord_mcp_tenant::TenantVerdict::Mismatch { expected, answered } = &v.verdict
-        {
-            warn!(
-                verdict = "mismatch",
-                expected_tenant = %expected.label(),
-                expected_source = %expected.source,
-                answered_tenant = ?answered.tenant_id,
-                "coord-mcp proxy: a coord answer came from a different tenant than this \
-                 session's working directory implies — annotated TENANT MISMATCH"
-            );
+        match &v.verdict {
+            crate::coord_mcp_tenant::TenantVerdict::Mismatch { expected, answered } => {
+                warn!(
+                    verdict = "mismatch",
+                    expected_tenant = %expected.label(),
+                    expected_source = %expected.source,
+                    answered_tenant = ?answered.tenant_id,
+                    "coord-mcp proxy: a coord answer came from a different tenant than this \
+                     session's working directory implies — annotated TENANT MISMATCH"
+                );
+            }
+            crate::coord_mcp_tenant::TenantVerdict::Routed {
+                answered,
+                source,
+                held: crate::coord_mcp_tenant::RoutedHeld::Unheld { held },
+            } => {
+                warn!(
+                    verdict = "mismatch",
+                    routed_source = %source,
+                    answered_tenant = ?answered.tenant_id,
+                    held_tenants = ?held,
+                    "coord-mcp proxy: coord routed a call to a tenant this device holds no \
+                     credential for — annotated TENANT MISMATCH (a coord routing defect)"
+                );
+            }
+            _ => {}
         }
     }
     crate::coord_mcp_tenant::record_verdicts(nonce, &verdicts);
     out
+}
+
+/// The tenants this device holds a credential for, as a routed answer's
+/// verdict reads them ([`crate::coord_mcp_tenant::HeldTenants`], composed by
+/// [`crate::auth::HeldDeviceTenants::positively_held`]). Read on the blocking
+/// pool, since it touches secure storage. A route that could not be read is
+/// named in `unread`, so "not held" is never inferred from it.
+async fn coord_mcp_held_tenants() -> crate::coord_mcp_tenant::HeldTenants {
+    let read = tokio::task::spawn_blocking(|| {
+        let (held, unread) = crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new())
+            .positively_held();
+        crate::coord_mcp_tenant::HeldTenants {
+            held,
+            unread: unread.map(|e| e.to_string()),
+        }
+    })
+    .await;
+    read.unwrap_or_else(|e| crate::coord_mcp_tenant::HeldTenants {
+        held: std::collections::BTreeSet::new(),
+        unread: Some(format!("the held-tenant read did not complete ({e})")),
+    })
 }
 
 /// The ONLY coord READ routes the nonce-gated read passthrough may reach:
@@ -21765,6 +21856,12 @@ mod coord_provision_session_gate_tests {
         // creation-latency, Phase 4: the os-health readings, from the cell.
         assert!(
             region.contains("\"osHealth\": crate::os_health::health_json()"),
+            "{region}"
+        );
+        // Plan 2026-10-19-runner-ui-wedge-signal-…-process-spawns, Phase 0:
+        // `/health.runtimes` is the lag probe's only loopback reading.
+        assert!(
+            region.contains("\"runtimes\": qontinui_runner_lib::runtime_lag::runtime_lag_report()"),
             "{region}"
         );
     }

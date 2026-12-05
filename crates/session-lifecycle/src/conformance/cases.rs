@@ -165,7 +165,7 @@ pub(crate) const CASES: &[Case] = &[
     Case {
         file: "T15-cl14-ladder",
         json: include_str!("../../fixtures/conformance/T15-cl14-ladder.json"),
-        ignore: Some("decision surface lands in Phase 39: the CL-14 ladder replay with T15's ceiling recomputed under §2.1's R and pinned"),
+        ignore: None,
         deferred_test: false,
     },
     Case {
@@ -973,7 +973,6 @@ fn t14_deleted_cwd() {
 }
 
 #[test]
-#[ignore = "decision surface lands in Phase 39: the CL-14 ladder replay with T15's ceiling recomputed under §2.1's R and pinned"]
 fn t15_cl14_ladder() {
     super::check("T15-cl14-ladder");
 }
