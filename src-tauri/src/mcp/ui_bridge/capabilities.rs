@@ -483,7 +483,8 @@ pub async fn ui_bridge_capabilities_handler() -> Json<ApiResponse<serde_json::Va
             "design": {
                 "description": "Design inspection, styles, audit, responsive, evaluation",
                 "endpoints": ["design/element/{id}/styles", "design/snapshot", "design/audit", "design/responsive",
-                    "design/evaluate", "design/evaluate/baseline", "design/evaluate/contexts", "design/evaluate/diff"]
+                    "design/evaluate", "design/evaluate/baseline", "design/evaluate/contexts", "design/evaluate/diff",
+                    "design/style-guide/infer", "design/tokens/drift"]
             },
             "network": {
                 "description": "Network request monitoring",
