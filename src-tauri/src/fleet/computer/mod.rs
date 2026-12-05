@@ -46,6 +46,7 @@ pub(crate) mod access;
 pub(crate) mod events;
 pub(crate) mod gpu;
 pub(crate) mod identity;
+pub(crate) mod journal_oom;
 pub(crate) mod services;
 pub(crate) mod services_bound;
 pub(crate) mod wsl_guest;
