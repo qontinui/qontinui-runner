@@ -1103,14 +1103,18 @@ pub(crate) fn extract_response_data(response: &serde_json::Value) -> serde_json:
 /// the classifier assigned to it.
 ///
 /// 400 for everything the frontend refused about the CALLER's request — which
-/// is nearly all of it, and is why the default stays put. The exception is the
-/// case iteration 26 found: `GET /ui-bridge/control/specs` failing because the
+/// is nearly all of it, and is why the default stays put. There are three
+/// exceptions. The first is the case iteration 26 found:
+/// `GET /ui-bridge/control/specs` failing because the
 /// frontend's own spec fetch failed answered **HTTP 400 with
 /// `code: "INTERNAL_ERROR"`**, a pair that cannot both be true. 400 says the
 /// caller sent something bad; `INTERNAL_ERROR` says the server broke; and
 /// `code_for_status(400)` is `INVALID_JSON`, so the status and the code did not
 /// even name the same kind of event. Neither described what happened, which was
-/// that a DEPENDENCY answered badly — a 502.
+/// that a DEPENDENCY answered badly — a 502. The other two are the outcomes of
+/// ui-bridge's root-width lock, read back from the shared design runtime's
+/// `UB-*` codes: `ACTION_TIMEOUT` (503, a wait the page gave up on; retry) and
+/// `ACTION_REJECTED` (409, the page is mid-mutation).
 ///
 /// Deliberately a lookup on the code and not a general status ladder: making
 /// every unclassified inner failure a 500 would move a large, well-tested
