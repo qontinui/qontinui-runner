@@ -688,13 +688,32 @@ fn a_stalled_nudge_skips_the_catch_up() {
 const RATE_LIMIT_MENU: &str =
     include_str!("../fixtures/parked_screens/rate_limit_options_menu.txt");
 
+/// The bare-"Stop" `/rate-limit-options` menu (a usage-billed account, a
+/// `credits_required` rejection): a copy of `usage_limit`'s `STOP_MENU`, the
+/// fixture its `bare_stop_menu_fires` test pins the scanner firing on.
+/// SYNTHETIC: options 2 and 3 are invented and never read.
+const BARE_STOP_MENU: &str = "\
+✻ Waiting for 1 background agent to finish
+
+ What do you want to do?
+
+ ❯ 1. Stop
+   2. Add funds to continue with extra usage
+   3. Wait for limit to reset
+
+ Enter to confirm · Esc to cancel
+";
+
 /// Round-20 A1, the pure half: the catch-up's wait stands down on a
-/// usage-limit stop (the menu, or the limit-wait banner over the idle box);
-/// the nudge's policy is unchanged and keeps reading the menu as not ready.
+/// usage-limit stop (the menu in both its forms, or the limit-wait banner
+/// over the idle box); the nudge's policy is unchanged and keeps reading the
+/// menu as not ready.
 ///
 /// Mutation checks: dropping `stand_down_on_limit` from `CATCH_UP_WAIT`, or
-/// the limit check from `idle_step`, fails the first two assertions;
-/// applying it to `IdleWait::NUDGE` fails the third.
+/// the limit check from `idle_step`, fails the `LimitShown` assertions;
+/// dropping `limit_menu_stop` from `screen_shows_limit_stop` (round-21 R1)
+/// fails the bare-stop one; applying it to `IdleWait::NUDGE` fails the last
+/// two.
 #[test]
 fn the_catch_up_stands_down_on_a_usage_limit_stop() {
     use crate::terminal::account_migration as am;
@@ -709,10 +728,82 @@ fn the_catch_up_stands_down_on_a_usage_limit_stop() {
         am::idle_step(scr(LIMIT_WAIT), &mut debounce, CATCH_UP_WAIT),
         am::IdleStep::LimitShown
     );
+    // Round-21 R1: the bare-"Stop" menu the scanner fires on, which
+    // `shows_rate_limit_menu` (it needs the full option text) does not admit.
+    let bare = scr(BARE_STOP_MENU);
+    assert_eq!(
+        crate::terminal::usage_limit::window_indicates_usage_limit(BARE_STOP_MENU),
+        Some("rate-limit menu: stop"),
+        "the scanner fires on it"
+    );
+    assert!(!crate::terminal::limit_reset::shows_rate_limit_menu(&bare));
+    assert_eq!(
+        am::idle_step(bare.clone(), &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::LimitShown
+    );
     assert!(matches!(
         am::idle_step(menu, &mut debounce, am::IdleWait::NUDGE),
         am::IdleStep::Wait(_)
     ));
+    assert!(matches!(
+        am::idle_step(bare, &mut debounce, am::IdleWait::NUDGE),
+        am::IdleStep::Wait(_)
+    ));
+}
+
+/// Round-21 R2: the limit stop is read only on a screen the idle probe calls
+/// `NotYet`. An idle, submittable screen whose output merely QUOTES the
+/// limit-wait banner's "continuing automatically at" is `Ready` — the
+/// catch-up submits there rather than standing down and dropping the tail —
+/// while a real menu (always `NotYet`) still ends it.
+///
+/// Mutation check: testing the limit stop before the idle probe (the
+/// round-20 order) reads the quoting screen as `LimitShown`, failing the
+/// `Wait` / `Submit` assertions.
+#[test]
+fn a_ready_screen_quoting_the_limit_banner_is_not_a_limit_stop() {
+    use crate::terminal::account_migration as am;
+    let rule = "─".repeat(75);
+    let quoting = ScreenText {
+        lines: vec![
+            "● It printed \"continuing automatically at 6pm\" and waited.".to_string(),
+            rule.clone(),
+            "❯\u{a0}".to_string(),
+            rule,
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ],
+        cursor_row: 2,
+        cursor_col: 2,
+        cursor_row_dim: None,
+    };
+    assert_eq!(
+        am::probe_idle_prompt(&quoting),
+        am::IdlePromptProbe::Ready,
+        "precondition: idle and submittable"
+    );
+    assert!(
+        am::screen_shows_limit_stop(&quoting),
+        "precondition: the banner rule alone reads it as a stop"
+    );
+    let mut debounce = am::ReadyDebounce::default();
+    assert!(matches!(
+        am::idle_step(quoting.clone(), &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::Wait(_)
+    ));
+    assert_eq!(
+        am::idle_step(quoting, &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::Submit
+    );
+
+    let menu = scr(&RATE_LIMIT_MENU.replacen("1. Stop", "▮1. Stop", 1));
+    assert!(matches!(
+        am::probe_idle_prompt(&menu),
+        am::IdlePromptProbe::NotYet(_)
+    ));
+    assert_eq!(
+        am::idle_step(menu, &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::LimitShown
+    );
 }
 
 /// Round-20 A1, end to end over `run_claimed`: the destination account's limit
