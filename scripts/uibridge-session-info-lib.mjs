@@ -1687,16 +1687,32 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
       detail: `${label}: the title has no 'Coord session row:' line`,
     });
   } else if (!coordRow) {
-    findings.push({
-      status: "UNKNOWN",
-      detail: `${label}: tenancy.coordRow is absent — this runner predates the coord-row leg`,
-    });
+    const want = "Coord session row: unknown — runner predates the leg";
+    findings.push(
+      coordLine === want
+        ? {
+            status: "UNKNOWN",
+            detail: `${label}: tenancy.coordRow is absent — this runner predates the coord-row leg`,
+          }
+        : {
+            status: "FAIL",
+            detail: `${label}: coordRow absent, expected '${want}', saw '${coordLine}'`,
+          },
+    );
   } else if (coordRow.status === "registered") {
     if (!coordRow.tenantId) {
-      findings.push({
-        status: "UNKNOWN",
-        detail: `${label}: the coord row is registered but names no tenantId, so there is no tenant to check`,
-      });
+      const want = "Coord session row: ? (";
+      findings.push(
+        coordLine.startsWith(want)
+          ? {
+              status: "UNKNOWN",
+              detail: `${label}: the coord row is registered but names no tenantId, so there is no tenant to check`,
+            }
+          : {
+              status: "FAIL",
+              detail: `${label}: registered row with no tenantId, expected '${want}…)', saw '${coordLine}'`,
+            },
+      );
     } else {
       const want = `Coord session row: ${coordRow.tenantId} (`;
       findings.push(
