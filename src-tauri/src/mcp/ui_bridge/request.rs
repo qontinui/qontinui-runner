@@ -1156,9 +1156,10 @@ pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
 /// Note: this is a **back-compat shift** for callers that previously saw
 /// `HTTP 200 + {success:false, ...}` on soft failures — they now get HTTP 400.
 ///
-/// ## The one status the inner-failure arm does NOT serve as 400
+/// ## The statuses the inner-failure arm does NOT serve as 400
 ///
-/// See [`status_for_inner_failure`].
+/// `UPSTREAM_FETCH_FAILED` (502), `ACTION_TIMEOUT` (503) and `ACTION_REJECTED`
+/// (409); see [`status_for_inner_failure`].
 pub(crate) fn wrap_ipc_result(
     result: Result<serde_json::Value, String>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
@@ -1208,7 +1209,8 @@ pub(crate) fn wrap_ipc_result_keeping_failure_data(
             if data.get("success").and_then(|v| v.as_bool()) == Some(false) {
                 // Inner-failure envelope: flatten to a flat error body, at the
                 // status `status_for_inner_failure` picks for the classified
-                // code (400 for everything but `UPSTREAM_FETCH_FAILED`).
+                // code (400 except `UPSTREAM_FETCH_FAILED` 502,
+                // `ACTION_TIMEOUT` 503 and `ACTION_REJECTED` 409).
                 let error_msg = data
                     .get("error")
                     .and_then(|v| v.as_str())
