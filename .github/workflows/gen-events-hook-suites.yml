@@ -111,14 +111,15 @@ jobs:
           status=0
           # suite|may_skip. Only push-range-test has arms it may skip: two
           # real-cargo arms, skipped only where `cargo` is absent (ubuntu-latest
-          # ships it, so they normally run there). A self-hosted (light-lane)
-          # runner is not known to carry cargo, so there the skip is refused,
-          # and a runner without cargo fails here, by name, before any suite.
+          # ships it, so they normally run there). Anywhere that is not
+          # positively GitHub-hosted (a light-lane runner, or an empty or
+          # unrecognised runner.environment) the skip is refused, and a runner
+          # without a working cargo fails here, by name, before any suite.
           push_range_may_skip=yes
-          if [ "$LANE_ENVIRONMENT" = self-hosted ]; then
+          if [ "$LANE_ENVIRONMENT" != github-hosted ]; then
             push_range_may_skip=no
-            if ! command -v cargo >/dev/null 2>&1; then
-              echo "::error::self-hosted runner '${RUNNER_NAME:-unknown}' has no cargo on PATH, so push-range-test.sh would skip its two real-cargo arms; give this host cargo or move this job back to ubuntu-latest"
+            if ! cargo --version >/dev/null 2>&1; then
+              echo "::error::self-hosted runner '${RUNNER_NAME:-unknown}' has no working cargo, so push-range-test.sh would skip its two real-cargo arms; give this host cargo or move this job back to ubuntu-latest"
               status=1
             fi
           fi

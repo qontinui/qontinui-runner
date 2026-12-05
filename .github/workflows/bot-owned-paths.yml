@@ -62,7 +62,7 @@ name: bot-owned-paths
 #     which halves the jobs a label event costs; with no run there is no check
 #     row, so the previous selftest conclusion stands.
 #   * `edited`: covers a base re-target, which changes the diff.
-#   * `push`: the selftest workflow runs, and the advisory job reports a no-op
+#   * `push`: the selftest workflow runs (it is unfiltered on push), and the advisory job reports a no-op
 #     success. It covers main and the same merge-candidate globs ci.yml lists, so
 #     the context reports on every sha coord validates once it is required.
 #   * Closed PRs are skipped. Label churn after a land (e.g. `coord:landed`)
