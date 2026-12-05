@@ -449,7 +449,8 @@ pub fn render_pty_command(spec: &LaunchSpec, cfg: &LaunchConfig, is_windows: boo
 /// The shared flag-composition core. Both renderers build on this so the
 /// composed flag set can never diverge between argv and PTY.
 ///
-/// Order: `[permission] [model] [session] [other template flags…] [extra_required…]`.
+/// Order: `[permission] [model] [session] [other template flags…] [extra_required…]`
+/// `[-- salvaged prompt words…]` (the `--` only when the caller's tail has none).
 /// Precedence per flag: spec field > per-account claude template > global
 /// template > CLI default.
 fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
@@ -484,6 +485,13 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
 
     let mut template_model: Option<String> = None;
     let mut other_units: Vec<FlagUnit> = Vec::new();
+    // Prompt words that followed a DROPPED session choice. They are emitted
+    // last, behind a `--` (see step 6), never in template order: the dropped
+    // flag was what ended a preceding variadic option, and without it
+    // `--allowedTools Read -c Write the summary` would read as
+    // `--allowedTools Read Write the summary`, pre-approving `Write` (review
+    // 20 A3).
+    let mut salvaged: Vec<String> = Vec::new();
     let mut session_via_placeholder = false;
     // Index in `other_units` of the placeholder-positioned session flag that
     // carries the pin, so a second one can replace or be dropped (review A6).
@@ -552,7 +560,9 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                 // kind the spec pins with (`--resume`/`-r` for `resume_id`,
                 // `--session-id` for `session_id`), else the first.
                 n if names_session_id(n) => {
-                    if had_placeholder {
+                    if !had_placeholder {
+                        salvaged.extend(prompt_words_after_choice(unit, pin));
+                    } else {
                         let carries_pin = match pin {
                             Some(p) => unit.name.contains(p) || unit.values.iter().any(|v| v == p),
                             None => true,
@@ -563,6 +573,7 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                                 "launch template flag dropped: it names a session other than \
                                  the one the spec pins"
                             );
+                            salvaged.extend(prompt_words_after_choice(unit, pin));
                         } else if let (Some(_), Some(idx)) = (pin, kept_session_unit) {
                             let wants_resume = spec.resume_id.is_some();
                             let kept_matches = other_units
@@ -582,6 +593,7 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                                     "launch template flag dropped: another template flag \
                                      already carries the pinned session"
                                 );
+                                salvaged.extend(prompt_words_after_choice(d, pin));
                             }
                         } else {
                             session_via_placeholder = true;
@@ -603,15 +615,59 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                 // `2026-11-21-a-live-claude-session-loses-its-sessions-pid-json-record`,
                 // Phase 2). So whenever the spec names a session it is dropped,
                 // including when the template positions that id itself through
-                // `{sessionId}`.
+                // `{sessionId}`. A short-option cluster carrying `-c` / `-r`
+                // (`-pc`, `-rabc`) chooses one too: when the rest of it is
+                // boolean letters only, those are kept (`-pc` keeps `-p`, so
+                // print mode survives), and `-r`'s value goes with `-r`;
+                // anything else drops the cluster whole, so no remainder
+                // (`-c-permission-mode=x`) reaches the spawn past the arms
+                // above and below (review 17 A1). A template's bare `resume`
+                // is kept and becomes the pinned session's opening prompt.
                 n if pin.is_some()
                     && qontinui_runner_lib::claude_env::claude_argv_chooses_session(&[n]) =>
                 {
+                    let rest =
+                        qontinui_runner_lib::claude_env::short_cluster_without_session_choice(n);
+                    let kept = rest.as_ref().and_then(|r| r.kept.clone());
                     tracing::warn!(
                         flag = %flag_name_only(&unit.name),
+                        kept = kept.as_deref().unwrap_or(""),
                         "launch template flag dropped: the spec pins the session, so the \
                          template cannot choose a different one"
                     );
+                    // The kept letters face the allow-list like any template
+                    // flag (review 18 A2: under an allow-list `-pc` shipped
+                    // `-p` while a bare `-p` was dropped). The choice takes
+                    // only its own value; the words after it are prompt words
+                    // and stay, whichever arm drops the choice (review 18 A3,
+                    // review 19 A11), emitted behind the `--` of step 6.
+                    let skip = match &rest {
+                        Some(r) => usize::from(r.drops_values),
+                        None => choice_value_count(&unit.name),
+                    };
+                    let words = unit
+                        .values
+                        .into_iter()
+                        .skip(skip)
+                        .filter(|w| !pin.is_some_and(|p| w.contains(p)));
+                    match kept {
+                        Some(kept) if allow_list_spec && !is_permitted_under_allow_list(&kept) => {
+                            tracing::warn!(
+                                flag = %kept,
+                                "launch template flag dropped: not permitted under the \
+                                 allow-list permission mode"
+                            );
+                            salvaged.extend(words);
+                        }
+                        Some(kept) => {
+                            other_units.push(FlagUnit {
+                                name: kept,
+                                values: Vec::new(),
+                            });
+                            salvaged.extend(words);
+                        }
+                        None => salvaged.extend(words),
+                    }
                 }
                 // The append prompt flags are one mutually-exclusive group: when
                 // the caller supplies either (the runner's spawn-time carrier),
@@ -692,7 +748,22 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
 
     // 5. Caller's required trailing args, verbatim and in order (carries the
     //    `-- <prompt>` positional). Never reordered or deduped.
+    let caller_ended_options = extra_required.iter().any(|a| a == "--");
     out.extend(extra_required);
+
+    // 6. Prompt words salvaged from a dropped template session choice, LAST
+    //    and behind a literal `--` (the caller's own, when its tail carries
+    //    one), so none can be read as an option's value or a subcommand
+    //    (review 20 A3). They are not checked against the allow-list: after
+    //    `--` a word is prompt text and cannot widen what runs. The identity
+    //    shims insert their flags before the first `--`, so a pin they add
+    //    still reads as an option.
+    if !salvaged.is_empty() {
+        if !caller_ended_options {
+            out.push("--".to_string());
+        }
+        out.extend(salvaged);
+    }
 
     out
 }
@@ -815,6 +886,35 @@ fn names_session_id(name: &str) -> bool {
     matches!(t.as_str(), "--session-id" | "--resume" | "-r")
         || t.starts_with("--session-id=")
         || t.starts_with("--resume=")
+}
+
+/// How many of a dropped session choice's following template words are its
+/// own value: none for `-c` / `--continue` (boolean) and for an inline
+/// `--flag=value`, else the first (`-r <id>`, `--from-pr <n>`; commander gives
+/// an optional value the next non-option token too). Case-insensitive.
+fn choice_value_count(name: &str) -> usize {
+    let t = name.to_ascii_lowercase();
+    if t.contains('=') || t == "-c" || t == "--continue" {
+        0
+    } else {
+        1
+    }
+}
+
+/// The prompt words that followed a dropped full-token session choice: its own
+/// value (see [`choice_value_count`]) goes with it, the rest stay as prompt
+/// words (review 19 A11: `-r <id> summarize` used to lose `summarize`). A
+/// word carrying the pin came from a `{sessionId}` placeholder
+/// (`-c {sessionId}`), not from the operator's prompt, and goes too.
+fn prompt_words_after_choice<'a>(
+    unit: FlagUnit,
+    pin: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    let skip = choice_value_count(&unit.name);
+    unit.values
+        .into_iter()
+        .skip(skip)
+        .filter(move |w| !pin.is_some_and(|p| w.contains(p)))
 }
 
 /// Whether a session-naming flag (see [`names_session_id`]) RESUMES a session
@@ -1454,6 +1554,321 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--continue"), "{argv:?}");
     }
 
+    /// A template's bare `resume` is no session choice (Claude Code 2.1.334
+    /// has no `resume` command), so beside a spec-owned session id it is
+    /// kept, and Claude Code reads it as the OPENING PROMPT of the pinned
+    /// session: it rides after the spec's `--session-id`, is the value of no
+    /// option, and the argv chooses no session but the spec's.
+    #[test]
+    fn spec_owned_session_keeps_a_template_bare_resume_as_the_prompt() {
+        const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
+        let mut new_session = spec();
+        new_session.session_id = Some(ID.to_string());
+        let argv = render_argv(&new_session, &tmpl("claude resume --verbose"), "claude");
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "resume").count(),
+            1,
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "--session-id").count(),
+            1,
+            "{argv:?}"
+        );
+        assert_eq!(value_after(&argv, "--session-id"), Some(ID));
+        let sid = argv.iter().position(|a| a == "--session-id").unwrap();
+        let resume = argv.iter().position(|a| a == "resume").unwrap();
+        assert!(sid + 1 < resume, "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--verbose"), "{argv:?}");
+        // Claude Code reads it as a positional (the prompt), not as an
+        // option's value and not as a session choice.
+        let body = argv.get(1..).unwrap_or(&[]);
+        assert!(
+            qontinui_runner_lib::claude_env::claude_argv_scanned_tokens(body)
+                .iter()
+                .any(|t| t == "resume"),
+            "{argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "--continue" || a == "-c" || a == "-r" || a == "--resume"),
+            "{argv:?}"
+        );
+    }
+
+    /// A template cluster that carries a session choice loses only that
+    /// letter (review 16 A6): `-pc` keeps `-p`, so a pinned print-mode launch
+    /// stays in print mode; a cluster with nothing else (`-cc`) goes whole.
+    #[test]
+    fn spec_owned_session_keeps_a_template_clusters_other_letters() {
+        const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
+        let mut pinned = spec();
+        pinned.session_id = Some(ID.to_string());
+        for (template, kept) in [
+            ("claude -pc --verbose", Some("-p")),
+            ("claude -vpc", Some("-vp")),
+            ("claude -prabc", Some("-p")),
+            ("claude -cc", None),
+            ("claude -pcnx", None),
+        ] {
+            let argv = render_argv(&pinned, &tmpl(template), "claude");
+            let body = argv.get(1..).unwrap_or(&[]);
+            assert_eq!(
+                value_after(&argv, "--session-id"),
+                Some(ID),
+                "{template}: {argv:?}"
+            );
+            let scanned = qontinui_runner_lib::claude_env::claude_argv_scanned_tokens(body);
+            assert!(
+                !scanned.iter().any(|t| t == "-c" || t == "-r"),
+                "{template}: a session choice rode beside the pin: {argv:?}"
+            );
+            match kept {
+                Some(k) => assert!(argv.iter().any(|a| a == k), "{template}: {argv:?}"),
+                None => assert!(
+                    !argv.iter().any(|a| a.starts_with("-c")),
+                    "{template}: {argv:?}"
+                ),
+            }
+        }
+    }
+
+    /// A cluster whose remainder is not boolean letters is dropped WHOLE, so
+    /// nothing in it reaches the spawn past the template checks (review 17
+    /// A1: `-c-permission-mode=bypassPermissions` became
+    /// `--permission-mode=bypassPermissions`), and a dropped trailing `-r`
+    /// takes its resume id with it instead of leaving it as prompt text (A2).
+    #[test]
+    fn spec_owned_session_never_keeps_a_non_boolean_cluster_remainder() {
+        const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
+        let mut pinned = spec();
+        pinned.session_id = Some(ID.to_string());
+        for template in [
+            "claude -c-permission-mode=bypassPermissions",
+            "claude -c-dangerously-skip-permissions",
+            "claude -c-settings=evil.json",
+            "claude -pc-plugin-dir=evil",
+            "claude -cnfoo",
+            "claude -p-resume",
+            "claude -c-resume",
+        ] {
+            let argv = render_argv(&pinned, &tmpl(template), "claude");
+            let flag = template.trim_start_matches("claude ");
+            assert!(
+                !argv.iter().any(|a| a.contains("permission-mode=bypass")
+                    || a.contains("dangerously")
+                    || a.contains("evil")
+                    || a.contains("foo")
+                    || a.contains("resume")
+                    || a == flag),
+                "{template}: {argv:?}"
+            );
+            assert_eq!(
+                value_after(&argv, "--session-id"),
+                Some(ID),
+                "{template}: {argv:?}"
+            );
+        }
+        let argv = render_argv(&pinned, &tmpl("claude -pr 0123abcd --verbose"), "claude");
+        assert!(argv.iter().any(|a| a == "-p"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "0123abcd"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--verbose"), "{argv:?}");
+        // A trailing `-r` took only the first value; the rest is the prompt
+        // (review 18 A3).
+        let argv = render_argv(&pinned, &tmpl("claude -pr 0123abcd summarize"), "claude");
+        assert!(!argv.iter().any(|a| a == "0123abcd"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "summarize"), "{argv:?}");
+        // Every arm that drops a session choice keeps the words after the
+        // choice's own value (review 19 A11): `-c`/`--continue` and an inline
+        // `=` form take none, the others take the first.
+        for template in [
+            "claude -r 0123abcd summarize",
+            "claude -p -r 0123abcd summarize",
+            "claude --resume 0123abcd summarize",
+            "claude --session-id 0123abcd summarize",
+            "claude --resume=0123abcd summarize",
+            "claude --from-pr 0123abcd summarize",
+            "claude -c summarize",
+            "claude --continue summarize",
+            "claude -cr 0123abcd summarize",
+        ] {
+            let argv = render_argv(&pinned, &tmpl(template), "claude");
+            assert!(
+                !argv.iter().any(|a| a.contains("0123abcd")),
+                "{template}: {argv:?}"
+            );
+            assert!(
+                argv.iter().any(|a| a == "summarize"),
+                "{template}: {argv:?}"
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a == "-c" || a == "--continue" || a == "-r"),
+                "{template}: {argv:?}"
+            );
+            assert_eq!(
+                value_after(&argv, "--session-id"),
+                Some(ID),
+                "{template}: {argv:?}"
+            );
+        }
+        // The kept letters face the allow-list like any template flag: a
+        // bare `-p` is dropped there, so `-pc` must not ship `-p` (A2).
+        let mut listed = pinned.clone();
+        listed.permission = allow_list(&["Read"]);
+        for template in ["claude -p", "claude -pc", "claude -vpc"] {
+            let argv = render_argv(&listed, &tmpl(template), "claude");
+            assert!(
+                !argv.iter().any(|a| a == "-p" || a == "-vp" || a == "-v"),
+                "{template}: {argv:?}"
+            );
+            assert_eq!(
+                value_after(&argv, "--session-id"),
+                Some(ID),
+                "{template}: {argv:?}"
+            );
+        }
+        let argv = render_argv(&listed, &tmpl("claude -pc summarize"), "claude");
+        assert!(!argv.iter().any(|a| a == "-p"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "summarize"), "{argv:?}");
+    }
+
+    /// The values commander gives the variadic option `flag` in `argv`: its
+    /// first value whatever it looks like, then every token that is not
+    /// option-looking (longer than `-` and starting with it).
+    fn variadic_values<'a>(argv: &'a [String], flag: &str) -> Vec<&'a str> {
+        let Some(i) = argv.iter().position(|a| a == flag) else {
+            return Vec::new();
+        };
+        let mut vals = Vec::new();
+        for (n, v) in argv.iter().skip(i + 1).enumerate() {
+            if n > 0 && v.len() > 1 && v.starts_with('-') {
+                break;
+            }
+            vals.push(v.as_str());
+        }
+        vals
+    }
+
+    /// Prompt words kept after a dropped session choice go LAST, behind a
+    /// literal `--` (review 20 A3): in template order they re-attached to the
+    /// variadic option the dropped flag used to end, so under an allow-list
+    /// `-c Write the summary` beside `--allowedTools Read` pre-approved
+    /// `Write`, and `--add-dir /repo -c summarize` added a directory.
+    #[test]
+    fn salvaged_prompt_words_never_attach_to_a_preceding_option() {
+        const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
+        let mut pinned = spec();
+        pinned.session_id = Some(ID.to_string());
+        let mut listed = pinned.clone();
+        listed.permission = allow_list(&["Read"]);
+        let words = ["Write", "the", "summary"];
+        // The review's exact case, then the same words after a cluster and
+        // after a dropped `-r <id>`.
+        for template in [
+            "claude -c Write the summary --session-id {sessionId}",
+            "claude -c Write the summary",
+            "claude -pc Write the summary",
+            "claude -r 0123abcd Write the summary --session-id {sessionId}",
+        ] {
+            let argv = render_argv(&listed, &tmpl(template), "claude");
+            assert_eq!(
+                variadic_values(&argv, "--allowedTools"),
+                ["Read"],
+                "{template}: the allow-list widened: {argv:?}"
+            );
+            assert_eq!(
+                value_after(&argv, "--session-id"),
+                Some(ID),
+                "{template}: {argv:?}"
+            );
+            let end = argv
+                .iter()
+                .position(|a| a == "--")
+                .unwrap_or_else(|| panic!("{template}: no `--`: {argv:?}"));
+            assert_eq!(
+                argv.get(end + 1..),
+                Some(&words.map(String::from)[..]),
+                "{template}: {argv:?}"
+            );
+            let sid = argv.iter().position(|a| a == "--session-id").unwrap();
+            assert!(sid < end, "{template}: the pin is prompt text: {argv:?}");
+            let body = argv.get(1..).unwrap_or(&[]);
+            let scanned = qontinui_runner_lib::claude_env::claude_argv_scanned_tokens(body);
+            assert!(
+                !scanned.iter().any(|t| words.contains(&t.as_str())),
+                "{template}: a prompt word is read before the `--`: {argv:?}"
+            );
+        }
+        // No allow-list: a variadic `--add-dir` keeps its own value only.
+        let argv = render_argv(
+            &pinned,
+            &tmpl("claude --add-dir /repo -c summarize"),
+            "claude",
+        );
+        assert_eq!(variadic_values(&argv, "--add-dir"), ["/repo"], "{argv:?}");
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("summarize"),
+            "{argv:?}"
+        );
+        let end = argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(end + 2, argv.len(), "{argv:?}");
+        // A caller tail that already ends the options gets no second `--`
+        // (it would be a prompt word); the words follow the caller's.
+        let mut tail = pinned.clone();
+        tail.extra_required = vec!["--".to_string(), "do it".to_string()];
+        let argv = render_argv(
+            &tail,
+            &tmpl("claude --add-dir /repo -c summarize"),
+            "claude",
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "--").count(),
+            1,
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv.get(argv.len() - 3..),
+            Some(&["--", "do it", "summarize"].map(String::from)[..]),
+            "{argv:?}"
+        );
+        // A cluster dropped whole keeps a word its own in-cluster value did
+        // not take (review 20 A6): commander gives `-n` the `foo` of `-cnfoo`,
+        // and `-c-name=foo` carries its value inline. `-cn` gives `-n` the
+        // next word, which goes with it.
+        for (template, kept) in [
+            ("claude -cnfoo summarize", true),
+            ("claude -c-name=foo summarize", true),
+            ("claude -cn summarize", false),
+        ] {
+            let argv = render_argv(&pinned, &tmpl(template), "claude");
+            assert!(
+                !argv.iter().any(|a| a.contains("foo")),
+                "{template}: {argv:?}"
+            );
+            assert_eq!(
+                argv.last().map(String::as_str) == Some("summarize"),
+                kept,
+                "{template}: {argv:?}"
+            );
+            assert_eq!(
+                argv.iter().filter(|a| a.as_str() == "summarize").count(),
+                usize::from(kept)
+            );
+            assert_eq!(
+                value_after(&argv, "--session-id"),
+                Some(ID),
+                "{template}: {argv:?}"
+            );
+        }
+        // Nothing dropped, nothing salvaged: no `--` is added.
+        let argv = render_argv(&pinned, &tmpl("claude --verbose"), "claude");
+        assert!(!argv.iter().any(|a| a == "--"), "{argv:?}");
+    }
+
     /// The drop covers every spelling of a session choice in flag position,
     /// not only exact names: `-r <id>`, `--resume=<id>`, `--session-id=<id>`,
     /// `--from-pr <n>`, `--teleport` and `--cloud=<x>` in a template never ride
@@ -1532,6 +1947,14 @@ mod tests {
                 "{template}: {argv:?}"
             );
             assert!(!argv.iter().any(|a| a == "-c"), "{template}: {argv:?}");
+            // The dropped `-c`'s placeholder word is not kept as a prompt.
+            if template.contains("-c") {
+                assert_eq!(
+                    argv.iter().filter(|a| a.contains(ID)).count(),
+                    1,
+                    "{template}: {argv:?}"
+                );
+            }
         }
     }
 
