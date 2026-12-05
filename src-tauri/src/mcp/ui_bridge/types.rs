@@ -428,6 +428,11 @@ pub enum UiBridgeErrorCode {
     /// callers can self-correct without parsing prose. Loop iter-2 item 3 —
     /// mirrors the `tab/activate` -> `knownTabs` and the action-name gate's
     /// envelope shape.
+    ///
+    /// Also what a request answers when a step it depends on has not run:
+    /// ui-bridge's `NO_BASELINE` (`design/evaluate/diff` before
+    /// `design/evaluate/baseline`) reads back as this code, at 400 with
+    /// `fix_request`, since the caller fixes it by running the missing step.
     InvalidState,
     /// The `tabId` on a `tab/activate` request is not in the static
     /// `VALID_TAB_IDS` registry. Issued as a flat HTTP 400 with
@@ -916,12 +921,15 @@ pub fn next_action_for(code: &UiBridgeErrorCode) -> NextAction {
 /// handler chose, character for character. The two `UB-*` rows are ui-bridge's
 /// canonical vocabulary (`codes.json`), which the shared design runtime throws
 /// as-is; they are read back as the variant they name (`ACTION_TIMEOUT`,
-/// `ACTION_REJECTED`), the one place a row's name and its serialization differ.
+/// `ACTION_REJECTED`). They and `NO_BASELINE` (below) are the rows whose name
+/// and serialization differ.
 ///
 /// The design rows (`INVALID_REQUEST` .. `UB-ACTION-REJECTED`) are the failure
 /// codes ui-bridge's shared design and quality runtime assigns
 /// (`designFailureCode` / `qualityFailureCode`), which `useDesignEvents` sends
-/// as the response's `code` field.
+/// as the response's `code` field. `NO_BASELINE` is the code both SDK
+/// transports answer a baseline diff with no saved baseline; it reads back as
+/// `INVALID_STATE`, a precondition the caller fixes, not a runner defect.
 const TYPED_FRONTEND_CODES: &[(&str, UiBridgeErrorCode)] = &[
     ("SEND_KEYS_INVALID", UiBridgeErrorCode::SendKeysInvalid),
     ("WRITE_TEXT_INVALID", UiBridgeErrorCode::WriteTextInvalid),
@@ -943,6 +951,7 @@ const TYPED_FRONTEND_CODES: &[(&str, UiBridgeErrorCode)] = &[
     ("NO_DOM_REFERENCE", UiBridgeErrorCode::NoDomReference),
     ("UB-ACTION-TIMEOUT", UiBridgeErrorCode::ActionTimeout),
     ("UB-ACTION-REJECTED", UiBridgeErrorCode::ActionRejected),
+    ("NO_BASELINE", UiBridgeErrorCode::InvalidState),
 ];
 
 /// Look a handler's code up BY NAME — the STRUCTURED channel.
@@ -1472,6 +1481,14 @@ mod design_runtime_code_tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(code, "ACTION_REJECTED");
         assert_eq!(recovery, Some(NextAction::retry_after_ms(500)));
+    }
+
+    #[test]
+    fn no_baseline_is_a_400_fix_the_request() {
+        let (status, code, recovery) = answer("NO_BASELINE");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "INVALID_STATE");
+        assert_eq!(recovery, Some(NextAction::new(NextActionKind::FixRequest)));
     }
 
     #[test]
