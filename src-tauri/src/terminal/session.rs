@@ -3898,6 +3898,12 @@ impl TerminalSession {
                 .writer
                 .lock()
                 .map_err(|e| format!("Writer lock poisoned: {}", e))?;
+            // Under the writer lock, so the tag is the one of THIS write. An
+            // empty write never reaches the pane's writer, so it notes no tag:
+            // one noted here would ride the next write that skips the funnel.
+            if !data.is_empty() {
+                self.io.note_writer(&caller.tag());
+            }
             writer
                 .write_all(data)
                 .map_err(|e| format!("Failed to write to PTY: {}", e))?;
@@ -4168,6 +4174,7 @@ impl TerminalSession {
         let mut writer = self.writer.lock().map_err(|e| {
             format!("{PROMPT_PARTIALLY_WRITTEN}: the paste was written but the writer lock is poisoned before the submit enter: {e}")
         })?;
+        self.io.note_writer(&caller.tag());
         writer.write_all(SUBMIT_ENTER).map_err(|e| {
             format!("{PROMPT_PARTIALLY_WRITTEN}: the paste was written but the submit enter failed: {e}")
         })?;
@@ -4300,6 +4307,12 @@ impl TerminalSession {
                 .writer
                 .lock()
                 .map_err(|e| format!("Writer lock poisoned: {}", e))?;
+            // Under the writer lock, so the tag is the one of THIS write. It
+            // rides the paste's first frame; a paste split across writes
+            // stamps only that one (the tag is diagnostic only).
+            if !block.is_empty() {
+                self.io.note_writer(&caller.tag());
+            }
             // A paste that broke before its first byte wrote nothing; one that
             // broke after it may have left a fragment in the input box.
             write_all_counting(&mut **writer, &block).map_err(|(written, e)| {
