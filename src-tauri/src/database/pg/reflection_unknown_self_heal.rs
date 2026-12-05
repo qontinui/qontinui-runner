@@ -152,7 +152,10 @@ mod tests {
         let admin = connect(admin_url.as_str()).await;
         let scratch = format!("refl_unknown_{}", uuid::Uuid::new_v4().simple());
         admin
-            .batch_execute(&format!("CREATE DATABASE {scratch}"))
+            // From `template0`, not the default `template1`: the scratch
+            // database must start empty, whatever another test or tool may
+            // have left in `template1` on a shared cluster.
+            .batch_execute(&format!("CREATE DATABASE {scratch} TEMPLATE template0"))
             .await
             .expect("create scratch database");
         let mut scratch_url = admin_url.clone();

@@ -269,25 +269,31 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
     // the pre-multi-app shape.
     let scoped_label = args.app.as_deref();
 
-    // Probe required tables — the plan's queries reference
-    // `state_discovery_artifacts` and `cached_specs`, both of which may not
-    // exist on every dev DB shape. Fall back gracefully so the CLI is still
-    // useful when only one side is populated.
-    // The queries below read `pathname` and `captured_at` from
-    // `state_discovery_artifacts` and `page_id` from `cached_specs`. A table of
-    // that name that lacks them (the canonical schema's
-    // `state_discovery_artifacts` holds `artifact jsonb`, not per-page rows)
-    // cannot answer, so it reads as unavailable rather than failing the command.
-    let observed_exists = table_exists(client, "project", "state_discovery_artifacts").await?
-        && columns_exist(
-            client,
-            "project",
-            "state_discovery_artifacts",
-            &["pathname", "captured_at"],
-        )
-        .await?;
-    let specs_exists = table_exists(client, "project", "cached_specs").await?
-        && columns_exist(client, "project", "cached_specs", &["page_id"]).await?;
+    // Probe required tables. The queries below read `pathname` and
+    // `captured_at` from `state_discovery_artifacts` and `page_id` from
+    // `cached_specs`. A table that is absent, or present without those
+    // columns, cannot answer — and the canonical schema is the second case:
+    // its `state_discovery_artifacts` holds one `artifact jsonb` per
+    // derivation (no per-page rows), and it has no `project.cached_specs`.
+    // An unanswerable metric is reported as `unavailable` WITH the reason,
+    // never as a number and never silently, so a caller can tell "this
+    // schema cannot say" from "zero pages".
+    let observed_reason = unanswerable_reason(
+        client,
+        "state_discovery_artifacts",
+        &["pathname", "captured_at"],
+        "it stores one `artifact` jsonb per derivation, not per-page observation rows",
+    )
+    .await?;
+    let specs_reason = unanswerable_reason(
+        client,
+        "cached_specs",
+        &["page_id"],
+        "it has no per-page spec rows",
+    )
+    .await?;
+    let observed_exists = observed_reason.is_none();
+    let specs_exists = specs_reason.is_none();
 
     let (pages_observed, backlog) = if observed_exists && specs_exists {
         let row = client
@@ -398,6 +404,12 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                     None => Value::Null,
                 },
             );
+            if let Some(reason) = &specs_reason {
+                obj.insert("pages_specced_reason".to_string(), json!(reason));
+            }
+            if let Some(reason) = &observed_reason {
+                obj.insert("pages_observed_reason".to_string(), json!(reason));
+            }
             obj.insert("window_days".to_string(), json!(args.days));
             obj.insert("min_observations".to_string(), json!(args.min_observations));
             obj.insert("backlog".to_string(), json!(backlog));
@@ -418,14 +430,18 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
             args.days, args.min_observations
         );
         println!();
-        match pages_specced {
-            Some(n) => println!("  pages_specced:   {:>6}", n),
-            None => println!("  pages_specced:   unavailable (project.cached_specs not present)"),
+        match (pages_specced, &specs_reason) {
+            (Some(n), _) => println!("  pages_specced:   {:>6}", n),
+            (None, reason) => println!(
+                "  pages_specced:   unavailable ({})",
+                reason.as_deref().unwrap_or("unknown")
+            ),
         }
-        match pages_observed {
-            Some(n) => println!("  pages_observed:  {:>6}", n),
-            None => println!(
-                "  pages_observed:  unavailable (project.state_discovery_artifacts missing, or lacks pathname/captured_at)"
+        match (pages_observed, &observed_reason) {
+            (Some(n), _) => println!("  pages_observed:  {:>6}", n),
+            (None, reason) => println!(
+                "  pages_observed:  unavailable ({})",
+                reason.as_deref().unwrap_or("unknown")
             ),
         }
         match coverage_pct {
@@ -1053,6 +1069,27 @@ async fn columns_exist(
         .map_err(|e| format!("columns_exist({}.{}) failed: {}", schema, table, pg_msg(&e)))?;
     row.try_get(0)
         .map_err(|e| format!("columns_exist({}.{}) failed: {}", schema, table, pg_msg(&e)))
+}
+
+/// Why `project.<table>` cannot answer a coverage query, or `None` when it can:
+/// the table is absent, or present without every column in `columns` (in
+/// which case `shape` says what the table holds instead).
+async fn unanswerable_reason(
+    client: &Client,
+    table: &str,
+    columns: &[&str],
+    shape: &str,
+) -> Result<Option<String>, String> {
+    if !table_exists(client, "project", table).await? {
+        return Ok(Some(format!("project.{table} is not present")));
+    }
+    if !columns_exist(client, "project", table, columns).await? {
+        return Ok(Some(format!(
+            "project.{table} has no {} column(s): {shape}",
+            columns.join("/")
+        )));
+    }
+    Ok(None)
 }
 
 /// Whether `schema.name` exists as a table, read from `pg_catalog` (which,

@@ -412,43 +412,56 @@ async fn pg_both_reads_err_without_select_on_reflection_fixes() {
     insert_run(&admin, &run, &wf, Some("2026-01-01T00:00:00Z")).await;
     insert_knowledge(&admin, &format!("{wf}-k"), &run, Utc::now()).await;
 
+    // A role is cluster-wide, not per-database: one this test leaks outlives
+    // its database and accumulates across runs. So everything after CREATE
+    // ROLE runs under catch_unwind, and the role is dropped whatever happens.
     let role = format!("rt_p3_{}", uuid::Uuid::new_v4().simple());
     {
         let conn = admin.pool.get().await.expect("PG pool");
-        for statement in [
-            format!("CREATE ROLE {role}"),
-            format!("GRANT USAGE ON SCHEMA project, public TO {role}"),
-            format!("GRANT SELECT ON project.task_knowledge, project.task_runs TO {role}"),
-        ] {
-            conn.batch_execute(&statement)
-                .await
-                .expect("set up the role");
+        conn.batch_execute(&format!("CREATE ROLE {role}"))
+            .await
+            .expect("create the role");
+    }
+
+    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
+        {
+            let conn = admin.pool.get().await.expect("PG pool");
+            for statement in [
+                format!("GRANT USAGE ON SCHEMA project, public TO {role}"),
+                format!("GRANT SELECT ON project.task_knowledge, project.task_runs TO {role}"),
+            ] {
+                conn.batch_execute(&statement)
+                    .await
+                    .expect("set up the role");
+            }
         }
-    }
 
-    // The same database, with every connection acting as the role.
-    let url = admin.test_database_url().to_string();
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let as_role = format!("{url}{separator}options=-c%20role%3D{role}");
-    let limited =
-        PgDb::from_pool(PgDb::build_pool(&as_role).expect("a pool that connects as the role"));
+        // The same database, with every connection acting as the role.
+        let url = admin.test_database_url().to_string();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let as_role = format!("{url}{separator}options=-c%20role%3D{role}");
+        let limited =
+            PgDb::from_pool(PgDb::build_pool(&as_role).expect("a pool that connects as the role"));
 
-    let denied_rank = limited.score_knowledge_relevance(&wf, 10).await;
-    let denied_velocity = limited.compute_change_velocity("src/x.rs", 5).await;
+        let denied_rank = limited.score_knowledge_relevance(&wf, 10).await;
+        let denied_velocity = limited.compute_change_velocity("src/x.rs", 5).await;
 
-    {
-        let conn = admin.pool.get().await.expect("PG pool");
-        conn.batch_execute(&format!(
-            "GRANT SELECT ON project.reflection_fixes TO {role}"
-        ))
-        .await
-        .expect("grant the control");
-    }
-    let control_rank = limited.score_knowledge_relevance(&wf, 10).await;
-    let control_velocity = limited.compute_change_velocity("src/x.rs", 5).await;
+        {
+            let conn = admin.pool.get().await.expect("PG pool");
+            conn.batch_execute(&format!(
+                "GRANT SELECT ON project.reflection_fixes TO {role}"
+            ))
+            .await
+            .expect("grant the control");
+        }
+        let control_rank = limited.score_knowledge_relevance(&wf, 10).await;
+        let control_velocity = limited.compute_change_velocity("src/x.rs", 5).await;
+        // The role's connections hold privileges: close them before dropping it.
+        drop(limited);
+        (denied_rank, denied_velocity, control_rank, control_velocity)
+    }))
+    .await;
 
-    // The role's connections hold privileges: close them before dropping it.
-    drop(limited);
     {
         let conn = admin.pool.get().await.expect("PG pool");
         conn.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
@@ -456,6 +469,8 @@ async fn pg_both_reads_err_without_select_on_reflection_fixes() {
             .expect("drop the role");
     }
     clean(&admin, &wf).await;
+    let (denied_rank, denied_velocity, control_rank, control_velocity) =
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 
     let rank_err = denied_rank.expect_err("the ranker must not read past a denied table");
     assert!(rank_err.contains("permission denied"), "{rank_err}");

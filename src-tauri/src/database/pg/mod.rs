@@ -59,7 +59,6 @@ pub mod process_sessions;
 pub mod productivity_knowledge;
 pub mod prompt_evolution;
 pub mod prompt_registry;
-pub mod proposal_events;
 pub mod q_routing;
 pub mod queued_workflows;
 pub mod reasoning_traces;
