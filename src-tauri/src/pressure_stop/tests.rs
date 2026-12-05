@@ -1050,13 +1050,21 @@ fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn admit_spawn_records_its_critical_refusal_before_returning_it() {
+    // `admit_spawn` is a thin wrapper over `admit_spawn_observed`, which keeps
+    // the refusal's observation typed; the verdict, the record and the refusal
+    // text all live in the observed form.
     let src = include_str!("../resource_guard.rs");
-    let body = fn_body(src, "pub(crate) fn admit_spawn(");
+    let wrapper = fn_body(src, "pub(crate) fn admit_spawn(");
+    assert!(
+        wrapper.contains("admit_spawn_observed(what, resource_override, app)"),
+        "admit_spawn delegates to admit_spawn_observed"
+    );
+    let body = fn_body(src, "pub(crate) fn admit_spawn_observed(");
     let record = body
         .find("pressure_stop::record_observation(")
         .expect("admit_spawn records its refusal");
     let refusal = body
-        .rfind("Err(critical_refusal(what, &observation))")
+        .rfind("message: critical_refusal(what, &observation)")
         .expect("admit_spawn refuses");
     assert!(
         record < refusal,
