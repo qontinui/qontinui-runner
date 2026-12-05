@@ -1941,6 +1941,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::useless_conversion)] // spec_content_hash: String or Option<String>
     fn completion_counts_rolls_up_match_outcomes() {
         // Hand-construct three SpecCheckResults with deterministic outcomes
         // to exercise the rate-mean + outcome-bucket math.

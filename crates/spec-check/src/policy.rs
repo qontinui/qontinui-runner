@@ -418,6 +418,8 @@ pub mod factories {
 // ============================================================================
 
 #[cfg(test)]
+// `.into()` on spec_content_hash: no-op vs `String`, a wrap vs `Option<String>`.
+#[allow(clippy::useless_conversion)]
 mod tests {
     use super::*;
     use crate::{

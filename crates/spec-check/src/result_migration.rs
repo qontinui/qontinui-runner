@@ -64,6 +64,8 @@ fn migrate_v0_to_v1(mut value: serde_json::Value) -> serde_json::Value {
 }
 
 #[cfg(test)]
+// `.into()` on spec_content_hash: no-op vs `String`, a wrap vs `Option<String>`.
+#[allow(clippy::useless_conversion)]
 mod tests {
     use super::*;
     use crate::{

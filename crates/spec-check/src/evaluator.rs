@@ -206,6 +206,10 @@ pub fn evaluate_batch(snapshot: &UIBridgeSnapshot, specs: &[IrPageSpec]) -> Vec<
 // Core orchestration
 // ===========================================================================
 
+// `.into()` on `spec_content_hash` is a no-op against the pinned qontinui-types
+// (`String`) and a real wrap against `Option<String>`; keep it so the crate
+// builds against both.
+#[allow(clippy::useless_conversion)]
 fn evaluate_with_indexed(
     indexed: &IndexedSnapshot,
     spec: &IrPageSpec,
