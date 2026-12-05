@@ -1586,11 +1586,14 @@ export function tenantValueSpanAttrs(data) {
  *   the count and that names every bound tenant id; unmeasured → a line
  *   `Bound tenants: unknown — …`.
  * - `tenancy.coordRow.status == "registered"` → a line
- *   `Coord session row: <coordRow.tenantId> …`. Any other coord-row state is
- *   checked only for its `Coord session row:` line being present.
+ *   `Coord session row: <coordRow.tenantId> (…)`; `not_applicable` → the
+ *   exact terminal-hosted line; `unknown` → `Coord session row: unknown — <reason>`.
  *
- * A session with no `tenancy.display` renders no title by design, so it is
- * UNKNOWN for this arm, never a PASS. Every finding is
+ * A session with no `tenancy.display` has no tenancy to compare the title
+ * against (the span then titles itself with the row's absent-display text),
+ * so it is UNKNOWN for this arm, never a PASS. So is a coord row that names
+ * no tenant: an absent leg, `status: "unknown"`, or a registered row whose
+ * `tenantId` is null — the line is checked, but its tenant cannot be. Every finding is
  * `{status: "PASS"|"FAIL"|"UNKNOWN", detail}`. Pure.
  *
  * @param {{title: string|null|undefined, tenancy: any, label: string}} input
@@ -1601,7 +1604,7 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
     return [
       {
         status: "UNKNOWN",
-        detail: `${label}: /control/sessions/info carries no tenancy.display, so the row renders no title to check`,
+        detail: `${label}: /control/sessions/info carries no tenancy.display, so the row's title has no tenancy to compare against`,
       },
     ];
   }
@@ -1629,16 +1632,34 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
         detail: `${label}: expected a line starting '${prefix}', saw '${seen}'`,
       });
     } else {
-      const named = new Set(line.slice(prefix.length).split(", "));
-      const missing = ids.filter((id) => !named.has(id));
-      findings.push(
-        missing.length
-          ? {
-              status: "FAIL",
-              detail: `${label}: '${line}' omits bound tenant(s) ${missing.join(", ")}`,
-            }
-          : { status: "PASS", detail: `${label}: bound ${ids.length} named` },
-      );
+      const rest = line.slice(prefix.length);
+      if (ids.length === 0) {
+        findings.push(
+          rest === "none"
+            ? { status: "PASS", detail: `${label}: bound set measured empty, title says none` }
+            : {
+                status: "FAIL",
+                detail: `${label}: bound set is empty but the line reads '${line}', not '${prefix}none'`,
+              },
+        );
+      } else {
+        const named = rest.split(", ");
+        const missing = ids.filter((id) => !named.includes(id));
+        const extra = named.filter((id) => !ids.includes(id));
+        findings.push(
+          missing.length || extra.length
+            ? {
+                status: "FAIL",
+                detail:
+                  `${label}: '${line}'` +
+                  (missing.length ? ` omits bound tenant(s) ${missing.join(", ")}` : "") +
+                  (extra.length
+                    ? ` names tenant(s) outside the bound set ${extra.join(", ")}`
+                    : ""),
+              }
+            : { status: "PASS", detail: `${label}: bound ${ids.length} named` },
+        );
+      }
     }
   } else if (bound && bound.status !== "measured") {
     findings.push(
@@ -1657,6 +1678,7 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
   }
 
   // --- coord session row ---------------------------------------------------
+  // Mirrors the renderer's four arms (useSessionInfo.ts `tenantRowTitle`).
   const coordRow = tenancy?.coordRow ?? null;
   const coordLine = lines.find((l) => l.startsWith("Coord session row: "));
   if (!coordLine) {
@@ -1664,18 +1686,48 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
       status: "FAIL",
       detail: `${label}: the title has no 'Coord session row:' line`,
     });
-  } else if (coordRow?.status === "registered") {
-    const want = `Coord session row: ${coordRow.tenantId ?? "?"}`;
+  } else if (!coordRow) {
+    findings.push({
+      status: "UNKNOWN",
+      detail: `${label}: tenancy.coordRow is absent — this runner predates the coord-row leg`,
+    });
+  } else if (coordRow.status === "registered") {
+    if (!coordRow.tenantId) {
+      findings.push({
+        status: "UNKNOWN",
+        detail: `${label}: the coord row is registered but names no tenantId, so there is no tenant to check`,
+      });
+    } else {
+      const want = `Coord session row: ${coordRow.tenantId} (`;
+      findings.push(
+        coordLine.startsWith(want)
+          ? { status: "PASS", detail: `${label}: coord row ${coordRow.tenantId}` }
+          : { status: "FAIL", detail: `${label}: expected '${want}…)', saw '${coordLine}'` },
+      );
+    }
+  } else if (coordRow.status === "not_applicable") {
+    const want = "Coord session row: terminal-hosted — its tenant is the data-plane leg above";
     findings.push(
-      coordLine === want || coordLine.startsWith(`${want} `)
-        ? { status: "PASS", detail: `${label}: coord row ${coordRow.tenantId}` }
-        : { status: "FAIL", detail: `${label}: expected '${want} …', saw '${coordLine}'` },
+      coordLine === want
+        ? { status: "PASS", detail: `${label}: coord row terminal-hosted` }
+        : {
+            status: "FAIL",
+            detail: `${label}: coord row not_applicable, expected '${want}', saw '${coordLine}'`,
+          },
     );
   } else {
-    findings.push({
-      status: "PASS",
-      detail: `${label}: coord row '${coordRow?.status ?? "absent"}' disclosed`,
-    });
+    const want = `Coord session row: unknown — ${coordRow.reason ?? "no reason given"}`;
+    findings.push(
+      coordLine === want
+        ? {
+            status: "UNKNOWN",
+            detail: `${label}: the title says the coord row is unknown (${coordRow.reason ?? "no reason given"}), so its tenant is unchecked`,
+          }
+        : {
+            status: "FAIL",
+            detail: `${label}: coord row '${coordRow.status}', expected '${want}', saw '${coordLine}'`,
+          },
+    );
   }
   return findings;
 }
