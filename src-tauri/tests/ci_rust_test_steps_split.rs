@@ -2062,8 +2062,11 @@ fn frontend_checks_are_owned_by_frontend_tests() {
 ///    unformatted file should red the leg in seconds.
 /// 2. `Live AI extractor smoke` does not come back. Its secret was never set,
 ///    so it exited 0 before running anything on every run.
-/// 3. `security` runs no `pnpm audit`: `--audit-level=high` exits non-zero on
-///    main's lockfile, and an audit behind `|| true` can never fail.
+/// 3. `security` runs exactly one `pnpm audit`, the `pnpm audit gate` step, and
+///    it gates: it runs the gate script's unit tests and then the gate, with
+///    no `|| true` and no `continue-on-error`. The old step ran
+///    `pnpm audit --audit-level=moderate || true` and so could never fail
+///    (plan `2026-11-02-only-cargo-lock-is-gated-by-a-dependency-audit`, PR B).
 #[test]
 fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     const FMT: &str = "Format Rust code check";
@@ -2080,19 +2083,49 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
             .all(|s| step_name(s) != Some("Live AI extractor smoke")),
         "`Live AI extractor smoke` ran nothing on any run (its secret is unset); it must not come back"
     );
-    let audits: Vec<String> = job_steps(&doc, "security")
+    const GATE: &str = "pnpm audit gate";
+    let security = job_steps(&doc, "security");
+    let gate = find_step(&security, GATE);
+    let body = command_lines(gate, GATE);
+    for needed in [
+        "node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs",
+        "node scripts/ci-pnpm-audit-gate.mjs",
+    ] {
+        assert!(
+            body.contains(needed),
+            "`{GATE}` must run `{needed}`; its body is: {body}"
+        );
+    }
+    assert!(
+        !body.contains("||"),
+        "`{GATE}` must not swallow a failure with `||` (the old step's `|| true` \
+         made it zero evidence): {body}"
+    );
+    assert!(
+        gate.get("continue-on-error").is_none(),
+        "`{GATE}` must not carry `continue-on-error`; a gate that cannot fail the \
+         job is zero evidence"
+    );
+    assert!(
+        gate.get("if").is_none(),
+        "`{GATE}` must run on every `security` run; an `if:` would let it skip"
+    );
+    assert!(
+        doc["jobs"]["security"].get("continue-on-error").is_none(),
+        "the `security` job must not carry `continue-on-error`; it would make `{GATE}` advisory"
+    );
+    // Any other step that audits npm is the non-gating shape coming back.
+    let other_audits: Vec<String> = security
         .iter()
-        .filter(|s| s.get("run").is_some())
+        .filter(|s| s.get("run").is_some() && step_name(s) != Some(GATE))
         .filter_map(|s| {
             let label = step_name(s).unwrap_or("<unnamed>").to_string();
-            command_lines(s, &label)
-                .contains("pnpm audit")
-                .then_some(label)
+            let cmds = command_lines(s, &label);
+            (cmds.contains("pnpm audit") || cmds.contains("ci-pnpm-audit")).then_some(label)
         })
         .collect();
     assert!(
-        audits.is_empty(),
-        "`security` must run no `pnpm audit` until main's lockfile passes \
-         `--audit-level=high`; a non-gating audit is zero evidence: {audits:?}"
+        other_audits.is_empty(),
+        "`security` audits npm only through `{GATE}`: {other_audits:?}"
     );
 }

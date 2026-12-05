@@ -3169,11 +3169,40 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0548 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
-      # No `pnpm audit` step. It ran `--audit-level=moderate || true`, so it
-      # could never fail. `pnpm audit --audit-level=high` on main's lockfile
-      # exits 1 (high and critical advisories; re-measure with that command), so a gating audit
-      # would red every PR. The step was deleted rather than kept behind
-      # `|| true`, and the advisories are recorded for follow-up (plan
-      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-      # Phase 3).
+      # A hosted image ships node; a nawa org runner is not known to, and both
+      # the gate script and pnpm need it. Caches off: this job installs no
+      # dependencies, the gate only audits lockfiles.
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+          dest: ${{ runner.environment == 'self-hosted' && format('{0}/setup-pnpm', runner.temp) || '~/setup-pnpm' }}
+
+      # pnpm audit gate: high and critical npm advisories, ALL scopes (dev
+      # included), on two arms. (a) DIFF: a (package, GHSA) at HEAD that is
+      # absent at BASE fails (skipped when package.json + pnpm-lock.yaml are
+      # unchanged). (b) ABSOLUTE, always: an advisory at HEAD older than 7 days
+      # fails unless scripts/pnpm-audit-waivers.json carries an unexpired
+      # waiver for it (expiry at most 30 days out; an expired or over-long
+      # waiver fails too). The 7-day grace keeps an advisory published
+      # overnight from redding an unchanged tree (#2501). An audit that cannot
+      # run fails as UNKNOWN; a pnpm.auditConfig ignore is refused as drift.
+      # The exit code names the arm (3 diff, 4 absolute, 5 both, 1 no verdict).
+      # BASE (PR merge-base / trunk push `before` / merge-base with main for
+      # merge-candidate refs, where an unresolvable BASE is UNKNOWN) is
+      # resolved inside the script, fetching as needed. The step replaced
+      # `pnpm audit --audit-level=moderate || true`, which could never fail.
+      # Logic: scripts/ci-pnpm-audit-gate.mjs. Plan
+      # 2026-11-02-only-cargo-lock-is-gated-by-a-dependency-audit (PR B).
+      - name: pnpm audit gate
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs && node scripts/ci-pnpm-audit-gate.mjs
 

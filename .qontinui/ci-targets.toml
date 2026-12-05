@@ -192,9 +192,18 @@ observes = [
 ]
 
 [[targets]]
-# security: cargo audit over Cargo.lock — global.
+# security: cargo audit over Cargo.lock, and the pnpm audit gate over
+# package.json + pnpm-lock.yaml (all global), plus the gate's script, its
+# unit tests and its waivers file.
 name = "security"
-observes = ["Cargo.lock"]
+observes = [
+  "Cargo.lock",
+  "package.json",
+  "pnpm-lock.yaml",
+  "scripts/ci-pnpm-audit-gate.mjs",
+  "scripts/__tests__/ci-pnpm-audit-gate.test.mjs",
+  "scripts/pnpm-audit-waivers.json",
+]
 
 [[targets]]
 # route: runner-pool routing for the test job.
@@ -229,12 +238,15 @@ observes = [".qontinui/ci-targets.toml"]
 
 [[targets]]
 # ci-integrity (pull_request_target, paths .github/workflows/**,
-# .github/actions/**, scripts/check_untimed_subprocess.py).
+# .github/actions/**, scripts/check_untimed_subprocess.py,
+# scripts/ci-pnpm-audit-gate.mjs and its unit tests).
 name = "ci-integrity:guard-gating-workflows"
 observes = [
   ".github/workflows/**",
   ".github/actions/**",
   "scripts/check_untimed_subprocess.py",
+  "scripts/ci-pnpm-audit-gate.mjs",
+  "scripts/__tests__/ci-pnpm-audit-gate.test.mjs",
 ]
 
 [[targets]]
