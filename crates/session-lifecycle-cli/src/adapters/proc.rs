@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use session_lifecycle::{Argv, ProcRow, ProcTable};
+use session_lifecycle::{Argv, Platform, ProcRow, ProcTable};
 
 use crate::build_id::{Hosting, Launch};
 
@@ -54,6 +54,15 @@ impl Proc {
 
     pub fn at(root: impl Into<PathBuf>) -> Proc {
         Proc { root: root.into() }
+    }
+
+    /// The platform whose process model this adapter reads: always Linux,
+    /// whatever host compiled it. The kernel classifier must judge `/proc`
+    /// data (NUL-split [`Argv::Elements`], `comm` images) by Linux's measured
+    /// chains; judging it as the compile target's (`Platform::current()`)
+    /// made a Windows build read every Linux command line as unreadable.
+    pub fn platform(&self) -> Platform {
+        Platform::Linux
     }
 
     fn read(&self, pid: u32, name: &str) -> Option<Vec<u8>> {
