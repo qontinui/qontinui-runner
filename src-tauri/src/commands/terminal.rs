@@ -2840,6 +2840,10 @@ pub(crate) fn plan_session_migration(
     let record = store
         .get(claude_session_id)
         .ok_or_else(|| format!("unknown session: {claude_session_id}"))?;
+    // The record's own account. Which session the pane PROVABLY runs, and
+    // under which account, is resolved from the provider's live registry by
+    // [`run_session_migration`] (async — it takes a process look), which may
+    // correct both before anything is lifted or spawned.
     let src = record
         .config_dir
         .clone()
@@ -2858,7 +2862,7 @@ pub(crate) fn plan_session_migration(
             "no usable target account (every other account exhausted/cooled/unauthenticated)",
         )?,
     };
-    if dst == src {
+    if crate::terminal::account_migration::target_is_current_account(&dst, &src) {
         return Err("target account equals the session's current account".to_string());
     }
     Ok(SessionMigrationPlan {
@@ -2893,11 +2897,57 @@ pub(crate) async fn run_session_migration(
 ) -> Result<CommandResponse, String> {
     let SessionMigrationPlan {
         record,
-        src,
+        src: planned_src,
         dst,
         explicit_target,
     } = plan;
-    let claude_session_id = record.claude_session_id.clone();
+    // Which session does the pane PROVABLY run, under which account? Resolved
+    // from the provider's live registry before anything is lifted or spawned
+    // (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions,
+    // Phase 3). The click NAMES a session id, so a pane provably running a
+    // different id is refused (naming both), and so is a session live — or
+    // possibly live — in another process; an identity that merely could not
+    // be established falls back to the record, since the click is the
+    // operator's own confirmation, and the response says so. Here rather than
+    // in [`plan_session_migration`] so both doors (the webview command and the
+    // invoke proxy) run it, and because it is async (a process look).
+    let store = app
+        .try_state::<Arc<SessionLifecycleStore>>()
+        .ok_or("SessionLifecycleStore not managed")?
+        .inner()
+        .clone();
+    let subject = crate::terminal::account_migration::resolve_migration_subject(
+        app,
+        &store,
+        &record,
+        crate::terminal::migration_identity::MigrationTrigger::OperatorCommand,
+    )
+    .await
+    .map_err(|reason| format!("migration refused: {reason}"))?;
+    // The click is the confirmation: a `Rebound` correction is written now,
+    // before the migration re-reads the record by its id.
+    subject.commit_correction(&store);
+    let crate::terminal::account_migration::MigrationSubject {
+        record,
+        src_config_dir: src,
+        identity_note,
+        old_writer,
+        ..
+    } = subject;
+    // `dst` was planned against the record's account; the subject may name
+    // another one, so the same-account refusal is re-asked of the resolved
+    // `src` before anything is recorded.
+    if !crate::terminal::account_migration::target_is_current_account(&planned_src, &src) {
+        info!(
+            claude_session = %record.claude_session_id,
+            planned_src = %planned_src,
+            resolved_src = %src,
+            "migration: the provider registry names a different source account than the record"
+        );
+    }
+    if crate::terminal::account_migration::target_is_current_account(&dst, &src) {
+        return Err("target account equals the session's current account".to_string());
+    }
     // A picked target is already in the handoff ledger; an explicit one is not.
     if explicit_target {
         crate::ai_provider::record_handoff(&dst);
@@ -2909,7 +2959,7 @@ pub(crate) async fn run_session_migration(
     // (the new pane closed), unless the old pane is read to host no CLI — then
     // the new pane keeps the session.
     let outcome = crate::terminal::account_migration::migrate_session_off_runtime(
-        app, &record, &src, &dst, origin,
+        app, &record, &src, &dst, origin, old_writer,
     )
     .await
     .map_err(|e| {
@@ -2925,13 +2975,14 @@ pub(crate) async fn run_session_migration(
     Ok(CommandResponse {
         success: true,
         message: Some(format!(
-            "migrated session {claude_session_id} to {}",
-            outcome.to_config_dir
+            "migrated session {} to {} (identity {identity_note})",
+            record.claude_session_id, outcome.to_config_dir
         )),
         data: Some(serde_json::json!({
             "newTerminalId": outcome.new_terminal_id,
             "fromConfigDir": outcome.from_config_dir,
             "toConfigDir": outcome.to_config_dir,
+            "identity": identity_note,
         })),
     })
 }
