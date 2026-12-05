@@ -1849,12 +1849,15 @@ enum IdleStep {
 /// Pure: one rendered screen through [`probe_idle_prompt`] and the
 /// [`ReadyDebounce`], under `wait`'s busy and limit policies.
 ///
-/// The limit stop is tested only on a read the probe calls `NotYet`. A real
-/// limit menu or limit-wait banner always reads `NotYet` (its `esc to cancel`
-/// is dialog chrome, its options are numbered), so nothing is lost; while a
-/// `Ready` screen — idle and submittable — whose output merely QUOTES the
-/// banner's "continuing automatically at" is not a stop, and ending the
-/// catch-up on it would drop the tail (round-21 review R2).
+/// The limit stop is tested only on a read the probe calls `NotYet`. The
+/// measured `/rate-limit-options` menu always reads `NotYet` (numbered
+/// options, its `Esc to cancel` hint, a `✻` row). The limit-wait banner as
+/// modelled here (`… · esc to cancel`) reads `NotYet` too, because that hint
+/// is dialog text near the cursor; a banner drawn WITHOUT it is unmeasured,
+/// and over the idle box it would read `Ready` and be typed into. A `Ready`
+/// screen — idle and submittable — whose output merely QUOTES the banner's
+/// "continuing automatically at" is not a stop: ending the catch-up on it
+/// would drop the tail (round-21 review R2).
 fn idle_step(
     screen: crate::terminal::graceful_exit::ScreenText,
     debounce: &mut ReadyDebounce,
