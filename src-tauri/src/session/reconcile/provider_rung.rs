@@ -23,6 +23,29 @@
 //!   `refresh_titles_pass`, because the bind pass is skipped entirely once
 //!   every live pane is confirmed.
 //!
+//! ## One owner for "this pane now runs another id"
+//!
+//! Main's identity repair ([`super::identity_repair`]) also answers a pane
+//! whose valid row names an id its record is not keyed by — by RE-KEYING the
+//! record, which moves everything it carries onto the new id. The two split
+//! the situation by whether the record's id ever ran, and never overlap:
+//!
+//! - an UNCONFIRMED record (a spawn pin that never ran) is the repair's to
+//!   re-key: the pane's work just has another id;
+//! - a CONFIRMED record's id did run, so the new id is a SUCCESSOR (an in-pane
+//!   `/clear` or `/resume`). The re-bind here owns it: it waits for the
+//!   successor's transcript, then opens a FRESH record
+//!   ([`SessionLifecycleStore::open_successor_if_unchanged`]) and closes the
+//!   old one, so the old session's finish, handle, task run and gate binding
+//!   stay its own instead of making the new one read finished. The repair's
+//!   `plan_rekeys` skips confirmed records, and the store's re-key refuses
+//!   one under its lock.
+//!
+//! The re-bind keeps the re-key's guards: exactly one open record on the pane,
+//! a successor id that keys no open record elsewhere (the occupied guard), no
+//! OTHER live pane whose argv names either id (the argv guard; an unreadable
+//! argv table re-binds nothing), and a compare-and-set write.
+//!
 //! Both withhold a pane [`binder_exclusion`] names (2026-10-23 review fix 1):
 //! one whose valid row names an id another live pane's valid row also names
 //! (a fork — binding either pane would be a coin toss), and either side of an
@@ -32,6 +55,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::identity_repair::{note_occupied, AnchorArgvIds};
 use super::{
     bind_record, BindOrigin, LivePty, ProviderSessionIndex, ProviderSessionMeta, ReconcileAction,
     TranscriptCandidate,
@@ -40,7 +64,7 @@ use crate::process_capture::process_tree::ProcessSnapshot;
 use crate::session::claude_session_registry::{registry_row_validity, RowValidity};
 use crate::session::duplicate_hosts::HandoffExclusions;
 use crate::session::session_lifecycle_store::{
-    SessionLifecycleStore, TerminalSessionRecord, ORIGIN_AUTHORITATIVE,
+    SessionLifecycleStore, SuccessorOutcome, TerminalSessionRecord, ORIGIN_AUTHORITATIVE,
 };
 
 /// A provider-registry row for a live claude pid that passed
@@ -125,7 +149,8 @@ pub fn forked_session_ids<'a>(
 ///
 /// - its valid row names a FORKED id ([`forked_session_ids`]);
 /// - the terminal is one side of a migration hand-off — superseded by the
-///   store or respawned by the migration within the hand-off window
+///   store, or respawned by a migration whose hand-off is still held (the
+///   whole liveness proof) or inside its tail window after that
 ///   ([`HandoffExclusions`]);
 /// - its valid row names a session the migration just respawned elsewhere.
 ///
@@ -219,9 +244,12 @@ pub struct PlannedRebind {
 
 /// The decision half of [`rebind_confirmed_from_registry`]: every live PTY
 /// with a confirmed record whose pane's valid row names a different id
-/// ([`decide_registry_rebind`]) and that no [`binder_exclusion`] withholds.
-/// Reads no files and writes nothing, so a caller on the async runtime can
-/// probe the transcripts off it before [`apply_registry_rebinds`].
+/// ([`decide_registry_rebind`]) and that no [`binder_exclusion`] withholds,
+/// where that record is the ONLY open record on the pane and no open record
+/// is already keyed by the new id (the identity repair's single-record and
+/// occupied guards, logged once per pair like the repair's). Reads no files
+/// and writes nothing, so a caller on the async runtime can probe the
+/// transcripts and the argv off it before [`apply_registry_rebinds`].
 ///
 /// Also forgets deferred-re-bind log entries for terminals that are no
 /// longer live, so that set does not grow for the runner's lifetime.
@@ -238,6 +266,13 @@ where
     prune_deferred_logged(live);
     let rows = valid_rows_for_ptys(live.iter(), index, snapshot);
     let forked = forked_session_ids(live.iter(), &rows);
+    let open = store.open_records();
+    let mut open_on_terminal: HashMap<&str, usize> = HashMap::new();
+    let mut terminal_of_open: HashMap<&str, &str> = HashMap::new();
+    for r in &open {
+        *open_on_terminal.entry(r.terminal_id.as_str()).or_default() += 1;
+        terminal_of_open.insert(r.claude_session_id.as_str(), r.terminal_id.as_str());
+    }
     let mut out = Vec::new();
     for pty in live {
         let Some(ai_pid) = pty.ai_pid else { continue };
@@ -259,6 +294,22 @@ where
                 why,
                 "session binder: confirmed-record re-bind withheld"
             );
+            continue;
+        }
+        if open_on_terminal
+            .get(pty.terminal_id.as_str())
+            .is_some_and(|n| *n > 1)
+        {
+            tracing::debug!(
+                terminal_id = %rb.terminal_id,
+                record_session = %rb.from_session_id,
+                provider_session = %rb.to_session_id,
+                "session binder: confirmed-record re-bind withheld — two open records on the pane, so which one it ran is unknown"
+            );
+            continue;
+        }
+        if let Some(other_terminal) = terminal_of_open.get(rb.to_session_id.as_str()) {
+            note_occupied(&rb.from_session_id, &rb.to_session_id, other_terminal);
             continue;
         }
         out.push(PlannedRebind {
@@ -284,24 +335,32 @@ fn retain_live_terminals(set: &mut HashSet<(String, String)>, live: &[LivePty]) 
 }
 
 /// The write half of [`rebind_confirmed_from_registry`]: each planned re-bind
-/// paired with whether a transcript for the NEW id exists. With one, the
-/// re-bind is written CONFIRMED, so `record_open`'s single-tenant supersede
-/// retires the stale record on the same terminal in the same write. Without
-/// one yet (a `/clear` before the first prompt) it is deferred to a later
-/// tick and logged once. Returns the `Bind` actions written, for the
+/// paired with whether a transcript for the NEW id exists. With one, a FRESH
+/// confirmed record for the new id is opened and the old one closed in the
+/// same write ([`SessionLifecycleStore::open_successor_if_unchanged`]).
+/// Without one yet (a `/clear` before the first prompt) it is deferred to a
+/// later tick and logged once. Returns the `Bind` actions written, for the
 /// `session-bound` event.
+///
+/// `argv` is the claude anchor argv of every live pane, read after the plan:
+/// a re-bind is withheld while ANOTHER pane's argv names either id (an
+/// account migration's new pane may run `--resume <id>` before its provider
+/// row is written), and every re-bind is withheld when the argv read failed
+/// ([`AnchorArgvIds::Unknown`]) — the identity repair's argv guard.
 ///
 /// The plan was made before the caller's transcript probe, which awaits, so
 /// each re-bind is RE-CHECKED against the store as of `now_ms` first
 /// ([`rebind_still_applies`]): one whose record moved on, or whose pane or
 /// session became part of a migration hand-off meanwhile, is skipped
-/// (round-13 review S3). That re-check and the `record_open` after it are
-/// check-then-write, not one atomic step, so a hand-off can still land
-/// between them: the window is NARROWED from the whole transcript probe to
-/// that gap, not closed (round-14 review S2).
+/// (round-13 review S3). The record half of that re-check is repeated under
+/// the store's lock by the write itself, so a record that moved between the
+/// two is never overwritten; the hand-off half is still check-then-write, so a
+/// hand-off can land in that gap (round-14 review S2): the window is
+/// NARROWED, not closed.
 pub fn apply_registry_rebinds(
     store: &SessionLifecycleStore,
     planned: Vec<(PlannedRebind, bool)>,
+    argv: &AnchorArgvIds,
     now_ms: i64,
 ) -> Vec<ReconcileAction> {
     let exclusions = if planned.is_empty() {
@@ -327,6 +386,16 @@ pub fn apply_registry_rebinds(
             );
             continue;
         }
+        if let Some(why) = argv_withholds(&rb, argv) {
+            tracing::debug!(
+                terminal_id = %rb.terminal_id,
+                record_session = %rb.from_session_id,
+                provider_session = %rb.to_session_id,
+                why,
+                "session binder: confirmed-record re-bind withheld"
+            );
+            continue;
+        }
         if !transcript_exists {
             let first = deferred_logged()
                 .lock()
@@ -343,14 +412,40 @@ pub fn apply_registry_rebinds(
             }
             continue;
         }
-        store.record_open(bind_record(
+        let successor = bind_record(
             &pty,
             &rb.to_session_id,
             &rb.config_dir,
             ORIGIN_AUTHORITATIVE,
             true,
             zone_index,
-        ));
+        );
+        match store.open_successor_if_unchanged(&rb.from_session_id, successor) {
+            SuccessorOutcome::Opened(_) => {}
+            SuccessorOutcome::Occupied => {
+                let holder = store
+                    .get(&rb.to_session_id)
+                    .map(|r| r.terminal_id)
+                    .unwrap_or_default();
+                note_occupied(&rb.from_session_id, &rb.to_session_id, &holder);
+                continue;
+            }
+            SuccessorOutcome::Stale => {
+                tracing::debug!(
+                    terminal_id = %rb.terminal_id,
+                    record_session = %rb.from_session_id,
+                    provider_session = %rb.to_session_id,
+                    "session binder: re-bind skipped — the pane's record changed before the write"
+                );
+                continue;
+            }
+            SuccessorOutcome::Unavailable => continue,
+        }
+        // Launch-failure liveness is keyed by id and observes the PROCESS,
+        // which a `/clear` does not change: the old id's observed stamp moves
+        // to the new one, as the identity repair's re-key moves it.
+        crate::terminal::launch_failure::registry()
+            .carry_alive(&rb.from_session_id, &rb.to_session_id);
         tracing::info!(
             terminal_id = %rb.terminal_id,
             from_session = %rb.from_session_id,
@@ -367,6 +462,23 @@ pub fn apply_registry_rebinds(
         });
     }
     out
+}
+
+/// Pure: why the argv of the live panes withholds `rb`, if it does — another
+/// pane's anchor argv names the record's id or the new one, or the argv read
+/// failed. The re-bound pane's own argv is the ordinary case (a restored pane
+/// runs `--resume <old id>`) and withholds nothing.
+fn argv_withholds(rb: &RegistryRebind, argv: &AnchorArgvIds) -> Option<&'static str> {
+    match argv {
+        AnchorArgvIds::Unknown => Some("the anchors' command lines could not be read"),
+        AnchorArgvIds::Known(ids) => ids
+            .iter()
+            .any(|(terminal, sid)| {
+                terminal != &rb.terminal_id
+                    && (sid == &rb.from_session_id || sid == &rb.to_session_id)
+            })
+            .then_some("another live pane's argv names one of the two sessions"),
+    }
 }
 
 /// Whether a planned re-bind still holds against the store NOW: the pane's open
@@ -397,9 +509,10 @@ fn rebind_still_applies(
 
 /// Apply [`decide_registry_rebind`] to every live PTY with a confirmed record:
 /// [`plan_registry_rebinds`], then [`apply_registry_rebinds`] gated on
-/// `transcript_exists(config_dir, working_dir, sid)` for the NEW id. The
-/// synchronous composition, for callers already off the async runtime (and
-/// the tests); `refresh_titles_pass` probes on the blocking pool instead.
+/// `transcript_exists(config_dir, working_dir, sid)` for the NEW id and on
+/// `argv`. The synchronous composition, for callers already off the async
+/// runtime (and the tests); `refresh_titles_pass` probes on the blocking pool
+/// and reads the argv itself instead.
 ///
 /// A pane [`binder_exclusion`] names (forked id, migration hand-off) is never
 /// re-bound.
@@ -409,6 +522,7 @@ pub fn rebind_confirmed_from_registry<N, F>(
     index: &N,
     snapshot: &ProcessSnapshot,
     exclusions: &HandoffExclusions,
+    argv: &AnchorArgvIds,
     transcript_exists: F,
 ) -> Vec<ReconcileAction>
 where
@@ -426,7 +540,7 @@ where
             (p, found)
         })
         .collect();
-    apply_registry_rebinds(store, planned, chrono::Utc::now().timestamp_millis())
+    apply_registry_rebinds(store, planned, argv, chrono::Utc::now().timestamp_millis())
 }
 
 #[cfg(test)]
@@ -677,10 +791,15 @@ mod tests {
             .collect(),
         );
 
-        let actions =
-            rebind_confirmed_from_registry(&store, &live, &index, &snapshot, &none(), |_, _, _| {
-                true
-            });
+        let actions = rebind_confirmed_from_registry(
+            &store,
+            &live,
+            &index,
+            &snapshot,
+            &none(),
+            &no_argv(),
+            |_, _, _| true,
+        );
         assert_eq!(
             actions,
             vec![ReconcileAction::Bind {
@@ -708,6 +827,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            &no_argv(),
             |_, _, _| true
         )
         .is_empty());
@@ -722,6 +842,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            &no_argv(),
             |_, _, _| false
         )
         .is_empty());
@@ -771,6 +892,11 @@ mod tests {
 
     fn none() -> HandoffExclusions {
         HandoffExclusions::default()
+    }
+
+    /// No live pane's argv names any session.
+    fn no_argv() -> AnchorArgvIds {
+        AnchorArgvIds::none()
     }
 
     fn binds(actions: &[ReconcileAction]) -> Vec<&str> {
@@ -948,8 +1074,15 @@ mod tests {
             terminals: ["term-3".to_string()].into_iter().collect(),
             sessions: HashSet::new(),
         };
-        let actions =
-            rebind_confirmed_from_registry(&store, &live, &index, &snapshot, &ex, |_, _, _| true);
+        let actions = rebind_confirmed_from_registry(
+            &store,
+            &live,
+            &index,
+            &snapshot,
+            &ex,
+            &no_argv(),
+            |_, _, _| true,
+        );
         assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(
             store
@@ -960,11 +1093,329 @@ mod tests {
         );
         // Sanity: without the hand-off, term-3 re-binds (the forked pair still
         // does not).
-        let actions =
-            rebind_confirmed_from_registry(&store, &live, &index, &snapshot, &none(), |_, _, _| {
-                true
-            });
+        let actions = rebind_confirmed_from_registry(
+            &store,
+            &live,
+            &index,
+            &snapshot,
+            &none(),
+            &no_argv(),
+            |_, _, _| true,
+        );
         assert_eq!(binds(&actions), vec!["term-3"]);
+    }
+
+    /// A2 (one owner): the confirmed-record re-bind and the identity repair,
+    /// composed in ONE tick on ONE store in `main.rs`'s order (pre-evidence
+    /// snapshot, the re-bind, then `repair_identities` from that snapshot),
+    /// after an in-pane `/clear` out of a FINISHED session S into N:
+    /// - no transcript for N yet: nothing is written — S stays open and
+    ///   finished on its pane and no record for N exists (the repair used to
+    ///   re-key S to N here, so N read finished, carrying S's handle and task
+    ///   run);
+    /// - N's transcript exists: N is opened FRESH (not finished, no handle, no
+    ///   task run) and S is closed, keeping its own finish and handle.
+    /// The next tick, from a fresh snapshot, writes nothing in either case.
+    ///
+    /// Mutation checks: letting the repair re-key a confirmed record (deleting
+    /// both the `snapshot.confirmed` skip in `plan_rekeys` and the
+    /// `confirmed_at.is_none()` admit in `rekey_identity_if_unchanged`) re-keys
+    /// S to N in the first arm; writing the re-bind with `rekey_session`
+    /// instead of `open_successor_if_unchanged` deletes S and hands N its
+    /// finish in the second.
+    #[test]
+    fn a_clear_out_of_a_finished_session_composes_with_the_identity_repair() {
+        use super::super::identity_repair::{repair_identities, PreEvidenceSnapshot};
+        use super::super::ProviderRows;
+        use crate::session::claude_activity::ProviderRowValidity;
+
+        let live = vec![pty_anchored("term-1", 100, 1_000, "C:/repo")];
+        let snapshot = snap(&[100]);
+        let index = Rows(
+            [(100, vec![meta_row("n-after-clear", "C:/cfg", Some(FT))])]
+                .into_iter()
+                .collect(),
+        );
+        let rows = ProviderRows::from_pairs([(
+            "term-1".to_string(),
+            ProviderRowValidity::Valid {
+                session_id: "n-after-clear".into(),
+                config_dir: "C:/cfg".into(),
+            },
+        )]);
+        let finished_s = TerminalSessionRecord {
+            config_dir: Some("C:/cfg".into()),
+            finished_at: Some(5),
+            handle: Some("handle-s".into()),
+            task_run_id: Some("run-s".into()),
+            ..confirmed("s-finished", "term-1")
+        };
+
+        for transcript in [false, true] {
+            let dir = tempdir().unwrap();
+            let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+            store.record_open(finished_s.clone());
+
+            let pre = PreEvidenceSnapshot::take(&store);
+            let rebinds = rebind_confirmed_from_registry(
+                &store,
+                &live,
+                &index,
+                &snapshot,
+                &none(),
+                &no_argv(),
+                |_, _, _| transcript,
+            );
+            let repairs = repair_identities(&store, &pre, &rows, &AnchorArgvIds::none());
+            assert!(repairs.is_empty(), "transcript={transcript}: {repairs:?}");
+
+            let s = store.get("s-finished").expect("S's record is kept");
+            assert_eq!(s.finished_at, Some(5), "transcript={transcript}");
+            assert_eq!(
+                s.handle.as_deref(),
+                Some("handle-s"),
+                "transcript={transcript}"
+            );
+            if transcript {
+                assert_eq!(binds(&rebinds), vec!["term-1"]);
+                assert_eq!(s.state, "closed");
+                let n = store.get("n-after-clear").unwrap();
+                assert_eq!(
+                    (n.state.as_str(), n.terminal_id.as_str()),
+                    ("open", "term-1")
+                );
+                assert!(n.confirmed_at.is_some());
+                assert_eq!(n.finished_at, None, "N is a new conversation, not finished");
+                assert_eq!(n.handle, None);
+                assert_eq!(n.task_run_id, None);
+            } else {
+                assert!(rebinds.is_empty(), "{rebinds:?}");
+                assert_eq!(s.state, "open");
+                assert!(
+                    store.get("n-after-clear").is_none(),
+                    "no record for N until its transcript exists"
+                );
+            }
+
+            // The next tick: nothing more.
+            assert!(repair_identities(
+                &store,
+                &PreEvidenceSnapshot::take(&store),
+                &rows,
+                &AnchorArgvIds::none()
+            )
+            .is_empty());
+            assert!(store
+                .get("n-after-clear")
+                .is_none_or(|n| n.finished_at.is_none() && n.handle.is_none()));
+        }
+    }
+
+    /// A2: the re-bind keeps the identity repair's guards — another live
+    /// pane's argv naming either id, an unreadable argv table, a new id that
+    /// already keys an open record on another pane, and two open records on
+    /// the pane each re-bind nothing; the record stays on its old id.
+    ///
+    /// Mutation checks: deleting `argv_withholds` from
+    /// `apply_registry_rebinds` re-binds the first two; deleting the occupied
+    /// check in `plan_registry_rebinds` AND `open_successor_if_unchanged` pulls
+    /// `taken` onto term-1; deleting the single-record check in both re-binds
+    /// the two-record pane.
+    #[test]
+    fn the_confirmed_rebind_keeps_the_rekeys_guards() {
+        let live = vec![
+            pty_anchored("term-1", 100, 1_000, "C:/repo"),
+            pty_anchored("term-2", 200, 1_000, "C:/repo"),
+        ];
+        let snapshot = snap(&[100, 200]);
+        let index = |to: &str| {
+            Rows(
+                [(100, vec![meta_row(to, "C:/cfg", Some(FT))])]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let fresh = || {
+            let dir = tempdir().unwrap();
+            let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+            store.record_open(confirmed("s", "term-1"));
+            (dir, store)
+        };
+        let run = |store: &SessionLifecycleStore, to: &str, argv: &AnchorArgvIds| {
+            rebind_confirmed_from_registry(
+                store,
+                &live,
+                &index(to),
+                &snapshot,
+                &none(),
+                argv,
+                |_, _, _| true,
+            )
+        };
+
+        for other in ["s", "n"] {
+            let (_d, store) = fresh();
+            let argv = AnchorArgvIds::from_pairs([("term-2", other)]);
+            assert!(run(&store, "n", &argv).is_empty(), "{other}");
+            assert_eq!(
+                store
+                    .find_open_by_terminal("term-1")
+                    .unwrap()
+                    .claude_session_id,
+                "s"
+            );
+            // The pane's OWN argv naming its old id is the ordinary case.
+            let own = AnchorArgvIds::from_pairs([("term-1", "s")]);
+            assert_eq!(binds(&run(&store, "n", &own)), vec!["term-1"], "{other}");
+        }
+
+        let (_d, store) = fresh();
+        assert!(run(&store, "n", &AnchorArgvIds::Unknown).is_empty());
+        assert_eq!(
+            store
+                .find_open_by_terminal("term-1")
+                .unwrap()
+                .claude_session_id,
+            "s"
+        );
+
+        // Occupied: the new id keys an open record on term-2.
+        let (_d, store) = fresh();
+        store.record_open(confirmed("taken", "term-2"));
+        assert!(run(&store, "taken", &no_argv()).is_empty());
+        assert_eq!(store.get("taken").unwrap().terminal_id, "term-2");
+        assert_eq!(store.get("s").unwrap().state, "open");
+
+        // Two open records on the pane. `record_open` supersedes a sibling on
+        // the same terminal, so the second is put back by its exact write.
+        let (_d, store) = fresh();
+        store.restore_record_exact(confirmed("s-twin", "term-1"));
+        assert_eq!(
+            store
+                .open_records()
+                .iter()
+                .filter(|r| r.terminal_id == "term-1")
+                .count(),
+            2
+        );
+        assert!(run(&store, "n", &no_argv()).is_empty());
+        assert!(store.get("n").is_none());
+    }
+
+    /// A2: the successor write is a compare-and-set — the store refuses it
+    /// when the predecessor is no longer the pane's one open confirmed record,
+    /// or the successor id keys an open record elsewhere; a CLOSED record
+    /// under the successor id is re-opened (a `/resume` of it).
+    #[test]
+    fn open_successor_if_unchanged_checks_under_the_lock() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let pty = pty_anchored("term-1", 100, 1_000, "C:/repo");
+        let succ = |sid: &str| bind_record(&pty, sid, "C:/cfg", ORIGIN_AUTHORITATIVE, true, 0);
+
+        // No predecessor on the pane.
+        assert!(matches!(
+            store.open_successor_if_unchanged("p", succ("n")),
+            SuccessorOutcome::Stale
+        ));
+        // An UNCONFIRMED predecessor is the re-key's, not a successor's.
+        store.record_open(TerminalSessionRecord {
+            confirmed_at: None,
+            ..confirmed("p", "term-1")
+        });
+        assert!(matches!(
+            store.open_successor_if_unchanged("p", succ("n")),
+            SuccessorOutcome::Stale
+        ));
+        store.confirm_session("p");
+        // Occupied by an open record on another pane.
+        store.record_open(confirmed("busy", "term-9"));
+        assert!(matches!(
+            store.open_successor_if_unchanged("p", succ("busy")),
+            SuccessorOutcome::Occupied
+        ));
+        assert_eq!(store.get("busy").unwrap().terminal_id, "term-9");
+        // A closed record under the id is re-opened here.
+        store.record_close("busy", "exited");
+        assert!(matches!(
+            store.open_successor_if_unchanged("p", succ("busy")),
+            SuccessorOutcome::Opened(_)
+        ));
+        assert_eq!(store.get("busy").unwrap().terminal_id, "term-1");
+        assert_eq!(store.get("p").unwrap().state, "closed");
+    }
+
+    /// A7: rung 2½ withholds a bind when the row's session is open on ANOTHER
+    /// live, anchored pane that is not proven to run a different id, and rung
+    /// 2 reads an owner's own valid row before its argv — so the two rungs no
+    /// longer move one record back and forth. Pane t1 was launched `--resume
+    /// p-launched` and its valid row names `s`; pane t2 was launched `--resume
+    /// s` and has no valid row.
+    ///
+    /// Mutation checks: deleting the rung-2½ owner guard in
+    /// `run_reconcile_with_provider` moves `s` onto t1 in the first arm;
+    /// reverting the owner test to argv-only binds `s` onto t2 in the second.
+    #[test]
+    fn rungs_two_and_two_and_a_half_do_not_ping_pong_one_record() {
+        let live = vec![
+            pty_anchored("t1", 100, 1_000, "C:/repo"),
+            pty_anchored("t2", 200, 1_000, "C:/repo"),
+        ];
+        let snapshot = snap(&[100, 200]);
+        let mut by_wd = HashMap::new();
+        by_wd.insert(
+            "C:/repo".to_string(),
+            vec![cand("s", "C:/cfg", Some(1_500))],
+        );
+        let index = FakeIndex {
+            by_wd,
+            existing_ids: ["s".to_string()].into_iter().collect(),
+        };
+        let cmdlines: HashMap<u32, String> =
+            [(100, "p-launched".to_string()), (200, "s".to_string())]
+                .into_iter()
+                .collect();
+        let row = |sid: &str| ValidProviderRow {
+            session_id: sid.into(),
+            config_dir: "C:/cfg".into(),
+        };
+        let run = |store: &SessionLifecycleStore, rows: &HashMap<u32, ValidProviderRow>| {
+            run_reconcile_with_provider(store, &live, &snapshot, &index, &cmdlines, rows, &none())
+        };
+        let t1_row: HashMap<u32, ValidProviderRow> = [(100, row("s"))].into_iter().collect();
+
+        // The record sits on t2, which may still run it: t1 does not take it,
+        // pass after pass.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(confirmed("s", "t2"));
+        for pass in 0..2 {
+            let actions = run(&store, &t1_row);
+            assert!(binds(&actions).is_empty(), "pass {pass}: {actions:?}");
+            assert_eq!(store.get("s").unwrap().terminal_id, "t2", "pass {pass}");
+        }
+
+        // The record sits on t1, whose valid row names it: t2's stale argv
+        // does not take it back.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(confirmed("s", "t1"));
+        for pass in 0..2 {
+            let actions = run(&store, &t1_row);
+            assert!(binds(&actions).is_empty(), "pass {pass}: {actions:?}");
+            assert_eq!(store.get("s").unwrap().terminal_id, "t1", "pass {pass}");
+        }
+
+        // Control: t2's own valid row PROVES it runs another id, so t1 takes
+        // the record from it.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(confirmed("s", "t2"));
+        let both: HashMap<u32, ValidProviderRow> =
+            [(100, row("s")), (200, row("other"))].into_iter().collect();
+        let actions = run(&store, &both);
+        assert!(binds(&actions).contains(&"t1"), "{actions:?}");
+        assert_eq!(store.get("s").unwrap().terminal_id, "t1");
     }
 
     /// Fix 6: a VALID registry row that disagrees with the launch argv wins —
@@ -1052,14 +1503,16 @@ mod tests {
         store.record_open(confirmed("sid-old", "r13s3-handoff"));
         store.mark_terminal_superseded("r13s3-handoff", "r13s3-handoff-new");
         assert!(
-            apply_registry_rebinds(&store, vec![(plan("r13s3-handoff"), true)], now).is_empty(),
+            apply_registry_rebinds(&store, vec![(plan("r13s3-handoff"), true)], &no_argv(), now)
+                .is_empty(),
             "a hand-off pane is not re-bound"
         );
 
         // The record was re-bound to another id during the probe.
         store.record_open(confirmed("sid-other", "r13s3-moved"));
         assert!(
-            apply_registry_rebinds(&store, vec![(plan("r13s3-moved"), true)], now).is_empty(),
+            apply_registry_rebinds(&store, vec![(plan("r13s3-moved"), true)], &no_argv(), now)
+                .is_empty(),
             "a record that moved on is not overwritten"
         );
         assert_eq!(
@@ -1073,7 +1526,7 @@ mod tests {
         // Control: nothing changed — applied.
         store.record_open(confirmed("sid-old", "r13s3-same"));
         assert_eq!(
-            apply_registry_rebinds(&store, vec![(plan("r13s3-same"), true)], now).len(),
+            apply_registry_rebinds(&store, vec![(plan("r13s3-same"), true)], &no_argv(), now).len(),
             1
         );
         assert_eq!(

@@ -608,3 +608,74 @@ fn the_tail_event_carries_truncation_and_the_delivery_enum() {
         TailDelivery::GaveUp
     );
 }
+
+/// A3 — the follow-up holds the session's in-flight claim from before its
+/// delta-sync gate until its catch-up has ended: a usage-limit
+/// reset-continue started meanwhile is refused (and re-parks, since the
+/// holder is not another continue), and so is a second migration. Released
+/// once the follow-up ends.
+///
+/// Mutation checks: dropping the claim before `then` runs (`drop(claim)` at
+/// the top of `run_claimed`, or not handing it over in `confirm_migration`)
+/// fails the in-`then` assertions; holding it past the end fails the final
+/// one.
+#[tokio::test]
+async fn the_follow_up_holds_the_session_until_its_catch_up_has_ended() {
+    use crate::terminal::account_migration as am;
+    let sid = "test/followup/claim-held-through-catch-up";
+    let claim = am::claim_migration_slot(sid).expect("the session is free");
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_in = std::sync::Arc::clone(&ran);
+    run_claimed(
+        "t-followup-claim".to_string(),
+        None,
+        std::time::Duration::from_secs(1),
+        Some(claim),
+        move |_gate| async move {
+            // Stands in for the nudge and the catch-up's 20-minute wait.
+            tokio::task::yield_now().await;
+            let holder = am::claim_for_continue(sid).expect_err("a reset-continue stands off");
+            assert!(
+                am::continue_refusal_reparks(holder),
+                "and re-parks its stop rather than dropping it"
+            );
+            assert!(
+                matches!(
+                    am::claim_migration_slot(sid),
+                    Err(am::MigrationRefusal::InFlight { .. })
+                ),
+                "a second migration stands off too"
+            );
+            ran_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !crate::session::in_flight::is_in_flight(sid),
+        "released once the follow-up ends"
+    );
+}
+
+/// A3 — a nudge reported stalled skips the catch-up: nothing is typed into a
+/// stuck pane, and the session is not held through the catch-up's 20-minute
+/// wait. Every other plan, and a delivered nudge, are unchanged.
+///
+/// Mutation check: ignoring `nudge_stalled` in `catch_up_after_nudge` fails
+/// the first assertion.
+#[test]
+fn a_stalled_nudge_skips_the_catch_up() {
+    let deliver = || CatchUpPlan::Deliver("catch up".to_string());
+    assert_eq!(
+        catch_up_after_nudge(deliver(), true),
+        CatchUpPlan::SkipNudgeStalled
+    );
+    assert_eq!(catch_up_after_nudge(deliver(), false), deliver());
+    for plan in [
+        CatchUpPlan::Unknown,
+        CatchUpPlan::NoneToDeliver,
+        CatchUpPlan::SkipAutoContinueOff,
+    ] {
+        assert_eq!(catch_up_after_nudge(plan.clone(), true), plan);
+    }
+}

@@ -54,10 +54,11 @@ use crate::terminal::graceful_exit::ProcIdentity;
 ///
 /// Windows: yes — the live `sessions/<pid>.json` files carry `procStart` as
 /// a decimal-string FILETIME, e.g. `"procStart":"134374313248442634"` with
-/// `"pidDomain":"win32:<host>"`, the clock the snapshot reads. Elsewhere: the Linux clock
-/// (`ps -o lstart` in UTC, read from the CLI bundle — see the
-/// `claude_session_registry` module doc) is implemented but has never met a
-/// real Linux registry file. So off Windows a pane whose identity cannot be
+/// `"pidDomain":"win32:<host>"`, the clock the snapshot reads. Elsewhere: the Linux
+/// clock (a `/proc/<pid>/stat` start-tick count under a `linux:` domain,
+/// compared with the snapshot's `start_ticks` by the one shared rule,
+/// `claude_session_registry::proc_start_validity`) has not been checked
+/// against this build's own Linux runs. So off Windows a pane whose identity cannot be
 /// validated is [`MigrationIdentity::Unverifiable`]: the migration keeps its
 /// PRE-identity-check behaviour (migrate the runner's record, with a `warn!`
 /// naming why identity was not checked) instead of silently refusing every
@@ -268,7 +269,8 @@ pub fn resolve_with_pane_pids(
     }
 }
 
-/// I/O resolver: take ONE process-table snapshot (one `PaneLook`), find the
+/// I/O resolver: take ONE fresh process-table snapshot (one
+/// `PaneLook::take_fresh`), find the
 /// pane's claude pids from the pane's `child_pid` ([`resolve_with_pane_pids`]),
 /// read and validate every registry row against that same snapshot, and
 /// decide. `pane_child_pid = None` (the manager could not resolve the pane's
@@ -306,7 +308,11 @@ async fn resolve_migration_identity_with(
     };
     // One look: the process table plus Claude Code's registry for the pane's
     // subtree, so the writer anchor counts an npm-installed `claude` too.
-    let look = crate::terminal::graceful_exit::PaneLook::take(&[root]).await;
+    // FRESH, never the shared memo: the verdict acts on an ABSENCE (no second
+    // live holder of the session), and a memoised table up to
+    // `process_table::MEMO_TTL` old can miss a `claude` that started since
+    // (`PaneLook::take_fresh`'s contract).
+    let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
     let snapshot = look.snapshot().clone();
     if snapshot.names.is_empty() {
         return (
@@ -498,6 +504,24 @@ pub fn same_config_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod tests {
     use super::*;
     use crate::session::claude_session_registry::StaleRow;
+
+    /// A9 — the resolver acts on an ABSENCE (no second live holder of the
+    /// session), so its look must be fresh, never the process-table memo
+    /// (`PaneLook::take_fresh`'s contract, `graceful_exit`).
+    ///
+    /// Mutation check: reverting the resolver to the memoised look fails it.
+    #[test]
+    fn the_identity_resolver_reads_a_fresh_process_table() {
+        let src = include_str!("migration_identity.rs");
+        let start = src
+            .find("async fn resolve_migration_identity_with(")
+            .expect("the resolver");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        assert!(body.contains("PaneLook::take_fresh(&[root])"), "{body}");
+        let memo = ["PaneLook::take", "(&"].concat();
+        assert!(!body.contains(&memo), "the memoised look is back: {body}");
+    }
 
     /// The verified-clock (Windows) decision — every pre-existing case.
     fn decide_migration_identity(
