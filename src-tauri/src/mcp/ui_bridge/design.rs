@@ -60,14 +60,21 @@ fn params_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
 /// ui-bridge's relay keeps the same margin (`ROOT_WIDTH_RELAY_MARGIN_MS`).
 const ROOT_WIDTH_MARGIN_MS: u64 = 1_000;
 
+/// The lock wait the page applies to a request that names no `budgetMs`:
+/// ui-bridge's `DEFAULT_ROOT_WIDTH_BUDGET_MS`.
+const PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS: u64 = 7_000;
+
 /// [`params_payload`] for a request that takes ui-bridge's root-width lock
 /// (`design/responsive`, `control/viewport-constraints`), with `params.budgetMs` —
 /// how long the page may wait for the lock — fitted under this envelope's own
 /// wait, as the SDK's relay fits it under its command timeout
 /// (`fitRootWidthBudget`). Without it a caller's budget past the IPC wait let
 /// the page go on narrowing and restoring the root after the HTTP call had
-/// already answered TIMEOUT. An absent budget becomes the cap; a smaller one is
-/// kept; a malformed one is passed through for the page to refuse.
+/// already answered TIMEOUT. A larger budget becomes the cap; a smaller one is
+/// kept; a malformed one is passed through for the page to refuse. An absent
+/// budget is left to the page's own default while that fits under the cap, and
+/// becomes the cap only when it does not, so a request that names no budget
+/// keeps the deadline it always had.
 pub(super) fn root_width_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
     fit_root_width_budget(params_payload(body), get_ui_bridge_timeout_ms())
 }
@@ -81,7 +88,7 @@ fn fit_root_width_budget(mut payload: serde_json::Value, ipc_wait_ms: u64) -> se
         return payload;
     };
     let over_cap = match params.get("budgetMs") {
-        None | Some(serde_json::Value::Null) => true,
+        None | Some(serde_json::Value::Null) => PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS > cap,
         Some(asked) => asked
             .as_f64()
             .is_some_and(|ms| ms.is_finite() && ms > cap as f64),
@@ -384,20 +391,29 @@ mod params_payload_tests {
     }
 
     /// A root-width budget never outlasts the IPC wait (10 s here, so the cap
-    /// is 9 s): an absent one becomes the cap, a larger one is cut to it, a
-    /// smaller one is kept, and a malformed one reaches the page to refuse.
+    /// is 9 s): a larger one is cut to it, a smaller one is kept, a malformed
+    /// one reaches the page to refuse, and an absent one is left to the page's
+    /// own 7 s default, which fits.
     #[test]
     fn a_root_width_budget_is_fitted_under_the_ipc_wait() {
         let fit = |body: serde_json::Value| {
             fit_root_width_budget(params_payload(Some(Json(body))), 10_000)["params"]["budgetMs"]
                 .clone()
         };
-        assert_eq!(fit(json!({})), json!(9000));
-        assert_eq!(fit(json!({ "budgetMs": null })), json!(9000));
+        assert_eq!(fit(json!({})), json!(null));
+        assert_eq!(fit(json!({ "budgetMs": null })), json!(null));
         assert_eq!(fit(json!({ "budgetMs": 60_000 })), json!(9000));
         assert_eq!(fit(json!({ "budgetMs": 2_500 })), json!(2500));
         assert_eq!(fit(json!({ "budgetMs": -1 })), json!(-1));
         assert_eq!(fit(json!({ "budgetMs": "soon" })), json!("soon"));
+    }
+
+    /// Under an IPC wait too short for the page's 7 s default, an absent
+    /// budget becomes the cap.
+    #[test]
+    fn an_absent_budget_becomes_the_cap_when_the_page_default_does_not_fit() {
+        let fitted = fit_root_width_budget(params_payload(None), 5_000);
+        assert_eq!(fitted["params"]["budgetMs"], json!(4000));
     }
 
     #[test]
