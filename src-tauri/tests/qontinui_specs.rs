@@ -9,10 +9,15 @@
 //! spawned binary as `RUNNER_DATABASE_URL`, with `QONTINUI_HOME` pointed at an
 //! empty temp dir so no real `profiles.json` can override it.
 //!
-//! Test #6: `coverage_with_app_filter_returns_one_section` — `--app foo`
-//! produces a single-section output (text) / single-key map (json).
-//! Test #7: `coverage_without_app_filter_returns_grouped_output` — omitted
-//! `--app` produces one section per registered app.
+//! - `coverage_rejects_an_unregistered_app_filter` — `--app <unknown id>`
+//!   exits 2 and says the id is not registered.
+//! - `coverage_without_app_filter_reports_why_the_canonical_schema_cannot_answer`
+//!   — on the canonical schema (whose `state_discovery_artifacts` holds an
+//!   `artifact` jsonb, and which has no `project.cached_specs`) both metrics
+//!   are `unavailable` and each carries its reason.
+//! - `coverage_counts_specced_pages_when_cached_specs_can_answer` — once a
+//!   `project.cached_specs` with `page_id` exists, `pages_specced` is the
+//!   real distinct-page count.
 
 use std::process::Command;
 
@@ -43,7 +48,7 @@ fn run_cli(
 }
 
 #[test]
-fn coverage_with_app_filter_returns_one_section() {
+fn coverage_rejects_an_unregistered_app_filter() {
     let bin = binary_path();
     let db = qontinui_runner_lib::embedded_pg::test_harness::fresh_database_blocking();
     let app_id = format!(
@@ -80,41 +85,77 @@ fn coverage_with_app_filter_returns_one_section() {
     );
 }
 
-#[test]
-fn coverage_without_app_filter_returns_grouped_output() {
-    let bin = binary_path();
-    let db = qontinui_runner_lib::embedded_pg::test_harness::fresh_database_blocking();
-    let out = run_cli(&bin, &db, &["coverage", "--format", "json"]);
-
-    let code = out.status.code().unwrap_or(-1);
-    assert!(
-        code == 0,
+/// Run `coverage --format json` with no `--app` and return the single
+/// `(aggregate)` section (a fresh database registers no apps).
+fn aggregate_coverage(
+    bin: &str,
+    db: &qontinui_runner_lib::embedded_pg::test_harness::TestDatabase,
+) -> serde_json::Value {
+    let out = run_cli(bin, db, &["coverage", "--format", "json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
         "expected exit 0 with no --app filter; stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // The output is a JSON object whose keys are app_ids (or
-    // `(aggregate)` if the registry is empty). Either way, the top-level
-    // shape MUST be an object map — never a bare numeric / array, because
-    // the per-app sectioning shape is what downstream dashboards consume.
     let parsed: serde_json::Value =
-        serde_json::from_str(&stdout).expect("--format json output must parse as JSON");
-    assert!(
-        parsed.is_object(),
-        "expected top-level object (per-app map), got: {:?}",
-        parsed
+        serde_json::from_slice(&out.stdout).expect("--format json output must parse as JSON");
+    let sections = parsed.as_object().expect("top-level per-app object map");
+    assert_eq!(
+        sections.keys().collect::<Vec<_>>(),
+        vec!["(aggregate)"],
+        "no app is registered, so the one section is the aggregate: {parsed}"
     );
-    let keys: Vec<String> = parsed.as_object().unwrap().keys().cloned().collect();
+    sections["(aggregate)"].clone()
+}
+
+#[test]
+fn coverage_without_app_filter_reports_why_the_canonical_schema_cannot_answer() {
+    let bin = binary_path();
+    let db = qontinui_runner_lib::embedded_pg::test_harness::fresh_database_blocking();
+    let section = aggregate_coverage(&bin, &db);
+
+    assert_eq!(section["pages_observed"], "unavailable", "{section}");
+    assert_eq!(section["pages_specced"], "unavailable", "{section}");
+    assert!(section["coverage_pct"].is_null(), "{section}");
+    let observed = section["pages_observed_reason"].as_str().unwrap_or("");
     assert!(
-        !keys.is_empty(),
-        "per-app map must have at least one section (aggregate fallback if registry is empty)"
+        observed.contains("project.state_discovery_artifacts has no pathname/captured_at")
+            && observed.contains("`artifact` jsonb"),
+        "pages_observed must say why the canonical table cannot answer: {section}"
     );
-    // Each section value must have the canonical coverage shape.
-    for (_app_id, section) in parsed.as_object().unwrap() {
-        assert!(
-            section.get("window_days").is_some(),
-            "section missing window_days: {}",
-            section
-        );
-    }
+    assert_eq!(
+        section["pages_specced_reason"], "project.cached_specs is not present",
+        "{section}"
+    );
+    assert_eq!(section["window_days"], 90, "{section}");
+    assert_eq!(section["backlog"], serde_json::json!([]), "{section}");
+}
+
+#[test]
+fn coverage_counts_specced_pages_when_cached_specs_can_answer() {
+    let bin = binary_path();
+    let db = qontinui_runner_lib::embedded_pg::test_harness::fresh_database_blocking();
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let (client, conn) = tokio_postgres::connect(db.url(), tokio_postgres::NoTls)
+            .await
+            .expect("connect to the test database");
+        tokio::spawn(conn);
+        client
+            .batch_execute(
+                "CREATE TABLE project.cached_specs (page_id text NOT NULL); \
+                 INSERT INTO project.cached_specs VALUES ('/a'), ('/a'), ('/b');",
+            )
+            .await
+            .expect("seed project.cached_specs");
+    });
+
+    let section = aggregate_coverage(&bin, &db);
+    assert_eq!(section["pages_specced"], 2, "distinct page_ids: {section}");
+    assert!(section.get("pages_specced_reason").is_none(), "{section}");
+    // The observed side is still unanswerable on this schema, so there is no
+    // ratio to report.
+    assert_eq!(section["pages_observed"], "unavailable", "{section}");
+    assert!(section["coverage_pct"].is_null(), "{section}");
 }
