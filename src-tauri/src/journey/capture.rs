@@ -982,9 +982,9 @@ async fn process_event(pg: &PgDb, cursors: &mut Cursors, event: JourneyEvent) {
             hold,
             at,
         } => {
-            if let Some(displaced) = cursors.open_held_with_timeline(
-                &key, &action, provenance, hint, at, hold, timeline,
-            ) {
+            if let Some(displaced) =
+                cursors.open_held_with_timeline(&key, &action, provenance, hint, at, hold, timeline)
+            {
                 write_edge(pg, displaced).await;
             }
         }

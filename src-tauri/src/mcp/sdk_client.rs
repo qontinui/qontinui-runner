@@ -9678,11 +9678,12 @@ mod tests {
                     capabilities: vec![],
                     port: 0,
                 },
-                client: reqwest::Client::new(),
+                client: crate::mcp::sdk_http::SdkHttpClient::unsigned(reqwest::Client::new()),
                 connected_at: 0,
                 transport_kind: None,
                 physical_device_id: None,
                 activated_by: None,
+                bearer: ConnectionBearer::Absent,
             },
         );
         mgr.active_url = Some(url.to_string());

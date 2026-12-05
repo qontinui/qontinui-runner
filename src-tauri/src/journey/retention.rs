@@ -1424,6 +1424,7 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         let none: Option<String> = None;
+        let no_timeline: Option<serde_json::Value> = None;
         let to_node: Option<serde_json::Value> = Some(current.clone());
         let fingerprint: Option<String> = Some("fp".into());
         let (build, instance, kind, outcome, key) =
@@ -1445,6 +1446,7 @@ mod tests {
             &fingerprint,
             &none,
             &none,
+            &no_timeline,
         ];
         let row = conn
             .query_one(EDGE_WRITE_SQL, &params)
