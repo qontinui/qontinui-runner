@@ -1644,7 +1644,7 @@ fn deterministic_and_version_stamped() {
             a.fn_version,
             SemVer {
                 major: 0,
-                minor: 1,
+                minor: 2,
                 patch: 0
             }
         );
