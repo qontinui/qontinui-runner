@@ -1714,7 +1714,7 @@ mod tests {
             None,
             |_: &serde_json::Value| {
                 Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
+                    qontinui_types::canonical_hash::CanonicalHashError::Serialize(
                         "refused for the test".to_string(),
                     ),
                 )
@@ -1767,7 +1767,7 @@ mod tests {
             None,
             |_: &serde_json::Value| {
                 Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
+                    qontinui_types::canonical_hash::CanonicalHashError::Serialize(
                         "refused for the test".to_string(),
                     ),
                 )
@@ -1947,7 +1947,7 @@ mod tests {
             result_schema_version: 1,
             snapshot_id: String::new(),
             snapshot_sha256: None,
-            spec_content_hash: String::new(),
+            spec_content_hash: None,
             spec_version: "1.0".into(),
             page_id: "p".into(),
             state_results: vec![],

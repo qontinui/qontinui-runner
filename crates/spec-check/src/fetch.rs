@@ -354,7 +354,7 @@ mod tests {
     }
 
     fn refusing_hasher(_: &serde_json::Value) -> Result<String, CanonicalHashError> {
-        Err(CanonicalHashError::Canonicalize(
+        Err(CanonicalHashError::Serialize(
             "refused for the test".to_string(),
         ))
     }
