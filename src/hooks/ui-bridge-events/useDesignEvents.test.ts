@@ -29,13 +29,17 @@ vi.mock("@qontinui/ui-bridge", async (importOriginal) => {
     designAuditOf: vi.fn(real.designAuditOf),
     designSnapshotOf: vi.fn(real.designSnapshotOf),
     evaluateRegisteredQuality: vi.fn(real.evaluateRegisteredQuality),
+    // jsdom cannot drive real pseudo-states; a test reads what reached it.
+    captureStateVariations: vi.fn(async () => []),
   };
 });
 
 import {
+  captureStateVariations,
   designAuditOf,
   designSnapshotOf,
   evaluateRegisteredQuality,
+  listContexts,
   responsiveSnapshotsOf,
 } from "@qontinui/ui-bridge";
 import type { StyleGuideConfig } from "@qontinui/ui-bridge";
@@ -73,7 +77,7 @@ function setup(elements: RegisteredElement[], loadedGuide: StyleGuideConfig | nu
     expect(handled).toBe(true);
     return responses[responses.length - 1];
   };
-  return { send, responses };
+  return { send, handle, responses };
 }
 
 function registered(id: string, element: unknown = mount(id)): RegisteredElement {
@@ -100,6 +104,7 @@ beforeEach(() => {
   vi.mocked(designAuditOf).mockClear();
   vi.mocked(designSnapshotOf).mockClear();
   vi.mocked(evaluateRegisteredQuality).mockClear();
+  vi.mocked(captureStateVariations).mockClear();
 });
 
 afterEach(() => {
@@ -297,5 +302,30 @@ describe("useDesignEvents — style inference and drift", () => {
     const response = await send("design_diff_tokens", {});
 
     expect(response.success).toBe(false);
+  });
+});
+
+describe("useDesignEvents — inline answers", () => {
+  it("design_evaluate_contexts answers the SDK's own context list", async () => {
+    const { send } = setup([]);
+
+    const response = await send("design_evaluate_contexts");
+
+    expect(response).toMatchObject({ success: true, data: listContexts() });
+    expect(listContexts().length).toBeGreaterThan(0);
+  });
+
+  it("state styles reads a caller's states from the top level, where the Rust handler merges the body", async () => {
+    const { handle, responses } = setup([registered("save")]);
+
+    await handle({
+      requestId: "req-1",
+      type: "design_get_state_styles",
+      elementId: "save",
+      states: ["hover"],
+    } as UIBridgeRequestPayload);
+
+    expect(responses[responses.length - 1]).toMatchObject({ success: true });
+    expect(vi.mocked(captureStateVariations).mock.calls[0][1]).toEqual(["hover"]);
   });
 });

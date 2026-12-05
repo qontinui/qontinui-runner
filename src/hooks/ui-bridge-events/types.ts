@@ -3,6 +3,7 @@ import type {
   RegisteredComponent,
   ElementIdentifier,
   ElementState,
+  InteractionStateName,
   SerializedElementAction,
   StyleGuideConfig,
 } from "@qontinui/ui-bridge";
@@ -538,6 +539,12 @@ export interface UIBridgeRequestPayload {
    */
   timeout_ms?: number;
   elementId?: string;
+  /**
+   * `design_get_state_styles`: the interaction states to capture. Its Rust
+   * handler merges the HTTP body into the payload's top level beside
+   * `elementId`, so a caller's `states` arrives here, not under `params`.
+   */
+  states?: InteractionStateName[];
   componentId?: string;
   actionId?: string;
   action?: {
