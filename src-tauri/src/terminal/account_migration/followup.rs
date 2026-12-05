@@ -153,7 +153,11 @@ pub(crate) fn spawn_post_migration(
 /// scanner fires a frozen screen's hint only once: a limit the nudge's or the
 /// catch-up's turn hit on the DESTINATION account would otherwise never be
 /// acted on (round-20 review A1). Marking the pane due re-scans it on the next
-/// tick, and the hint it fires finds the session free. The scanner dispatches
+/// tick and clears its debounce stamp (the refused firing had set it), so the
+/// next scan re-sends the hint at once, and it finds the session free. That
+/// production passes `mark_due` here is pinned by the source-text test
+/// `the_follow_up_makes_the_pane_due_once_its_claim_is_released` in
+/// `account_migration.rs`. The scanner dispatches
 /// that hint itself, with no lock and no claim held here, so this cannot
 /// recurse into, or deadlock on, the claim.
 async fn run_claimed<D, DF>(

@@ -1814,8 +1814,24 @@ impl IdleWait {
 /// while anyone waits for an idle prompt — the `/rate-limit-options` menu, or
 /// the limit-wait banner over the idle box. [`IdleWait::stand_down_on_limit`]
 /// reads it.
+///
+/// The menu is read in BOTH of the forms the usage-limit scanner fires on:
+/// the full "Stop and wait for limit to reset" option
+/// ([`super::limit_reset::shows_rate_limit_menu`]), and the bare `1. Stop`
+/// option a usage-billed account or a `credits_required` rejection draws
+/// ([`super::usage_limit::limit_menu_stop`], over the normalized
+/// [`super::usage_limit::bottom_rows_text`]). Missing the bare form would
+/// leave the catch-up waiting out its deadline against a menu whose hint the
+/// scanner already fired and the claim refused (round-21 review R1). The
+/// bare form is read HERE only: `shows_rate_limit_menu` also decides when an
+/// `Esc` is sent, which this does not widen.
 pub(crate) fn screen_shows_limit_stop(screen: &crate::terminal::graceful_exit::ScreenText) -> bool {
-    super::limit_reset::shows_rate_limit_menu(screen) || followup::screen_shows_limit_wait(screen)
+    super::limit_reset::shows_rate_limit_menu(screen)
+        || followup::screen_shows_limit_wait(screen)
+        || super::usage_limit::limit_menu_stop(&super::output_scan::normalize(
+            &super::usage_limit::bottom_rows_text(&screen.lines.join("\n")),
+        ))
+        .is_some()
 }
 
 /// What one grid read tells the watcher loop to do.
@@ -1832,15 +1848,18 @@ enum IdleStep {
 
 /// Pure: one rendered screen through [`probe_idle_prompt`] and the
 /// [`ReadyDebounce`], under `wait`'s busy and limit policies.
+///
+/// The limit stop is tested only on a read the probe calls `NotYet`. A real
+/// limit menu or limit-wait banner always reads `NotYet` (its `esc to cancel`
+/// is dialog chrome, its options are numbered), so nothing is lost; while a
+/// `Ready` screen — idle and submittable — whose output merely QUOTES the
+/// banner's "continuing automatically at" is not a stop, and ending the
+/// catch-up on it would drop the tail (round-21 review R2).
 fn idle_step(
     screen: crate::terminal::graceful_exit::ScreenText,
     debounce: &mut ReadyDebounce,
     wait: IdleWait,
 ) -> IdleStep {
-    if wait.stand_down_on_limit && screen_shows_limit_stop(&screen) {
-        debounce.reset();
-        return IdleStep::LimitShown;
-    }
     match probe_idle_prompt(&screen) {
         IdlePromptProbe::Busy if wait.stand_down_on_busy => IdleStep::StandDown,
         IdlePromptProbe::Busy => {
@@ -1849,6 +1868,9 @@ fn idle_step(
         }
         IdlePromptProbe::NotYet(why) => {
             debounce.reset();
+            if wait.stand_down_on_limit && screen_shows_limit_stop(&screen) {
+                return IdleStep::LimitShown;
+            }
             IdleStep::Wait(why)
         }
         IdlePromptProbe::Ready if !debounce.settled(screen) => IdleStep::Wait(
@@ -2510,7 +2532,11 @@ async fn old_pane_claude_now(app: &tauri::AppHandle, terminal_id: &str) -> Optio
 ///   decides a reuse: different pids, or the same pid with two KNOWN (`> 0`)
 ///   start times that differ. The same pid with either start unknown (`0`)
 ///   cannot be ruled the same process or another, so it is not a relaunch
-///   and `proven` is kept (round-20 review A2).
+///   and `proven` is kept (round-20 review A2) — as whichever of the two
+///   carries a KNOWN start: a `proven` whose start read `0` gives way to a
+///   same-pid `now` whose start is known, so a later
+///   [`crate::terminal::graceful_exit::alive_in`] can still detect pid reuse
+///   (round-21 review R5).
 /// - `proven` read, `now` not: kept. An unreadable or undecided re-read is
 ///   UNKNOWN, not "gone"; and if the process really exited, the sync finds it
 ///   gone at once, which is correct.
@@ -2529,6 +2555,7 @@ fn settle_old_writer(
                 now: now.pid,
             })
         }
+        (Some(was), Some(now)) if was.started_at <= 0 && now.started_at > 0 => Ok(Some(now)),
         (Some(was), _) => Ok(Some(was)),
         (None, now) => Ok(now),
     }
@@ -4332,6 +4359,38 @@ mod tests {
         );
     }
 
+    /// Round-21 R4: production's follow-up passes
+    /// `usage_limit::mark_due` as `run_claimed`'s `on_release` — the end-to-end
+    /// test `a_limit_menu_during_the_catch_up_ends_it_and_rescans_once_released`
+    /// (followup_tests.rs) hands in its own closure, so it cannot see the
+    /// production wiring.
+    ///
+    /// Mutation checks: passing a no-op (`|_| {}`) or any other function as
+    /// `on_release`, or dropping the argument, fails it; so does moving
+    /// `mark_due` ahead of the `then` closure.
+    #[test]
+    fn the_follow_up_makes_the_pane_due_once_its_claim_is_released() {
+        const SRC: &str = include_str!("account_migration/followup.rs");
+        let from = SRC
+            .find("\npub(crate) fn spawn_post_migration(")
+            .expect("spawn_post_migration");
+        let rest = SRC.get(from..).expect("a char boundary");
+        let body = rest
+            .get(..rest.find("\n}\n").expect("the end of its body"))
+            .expect("a char boundary");
+        let call = body
+            .split_once("run_claimed(")
+            .expect("spawns run_claimed")
+            .1;
+        let then = call
+            .find("move |gate| run(p, gate),")
+            .expect("the `then` closure");
+        let on_release = call
+            .find("crate::terminal::usage_limit::mark_due,")
+            .expect("on_release is usage_limit::mark_due");
+        assert!(then < on_release, "mark_due is the argument after `then`");
+    }
+
     /// A reset-continue holds the session in the ONE in-flight registry: it
     /// does not start while another mover holds the session, and while it
     /// holds it no mover (a migration, the resume door) can start.
@@ -4662,7 +4721,10 @@ mod tests {
         );
         assert_eq!(settle_old_writer(sid, None, None), Ok(None));
         // Round-20 A2: the same pid with an UNKNOWN start time on either side
-        // is not provably another process — `proven` is kept, never refused.
+        // is not provably another process — never refused. Round-21 R5: of
+        // the two, the identity with a KNOWN start is kept, so a later
+        // `alive_in` can still detect pid reuse. Mutation check: keeping
+        // `was` unconditionally fails the second assertion.
         let start_unknown = ProcIdentity {
             pid: 100,
             started_at: 0,
@@ -4674,8 +4736,8 @@ mod tests {
         );
         assert_eq!(
             settle_old_writer(sid, Some(start_unknown), Some(proven)),
-            Ok(Some(start_unknown)),
-            "(P,0) proven, (P,T) re-read: kept"
+            Ok(Some(proven)),
+            "(P,0) proven, (P,T) re-read: the KNOWN start is kept (round-21 R5)"
         );
         assert!(
             settle_old_writer(sid, Some(start_unknown), Some(relaunched)).is_err(),
