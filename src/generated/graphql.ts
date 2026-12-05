@@ -941,6 +941,11 @@ export const UiBridgeErrorCode = {
    * callers can self-correct without parsing prose. Loop iter-2 item 3 —
    * mirrors the `tab/activate` -> `knownTabs` and the action-name gate's
    * envelope shape.
+   *
+   * Also what a request answers when a step it depends on has not run:
+   * ui-bridge's `NO_BASELINE` (`design/evaluate/diff` before
+   * `design/evaluate/baseline`) reads back as this code, at 400 with
+   * `fix_request`, since the caller fixes it by running the missing step.
    */
   InvalidState: "INVALID_STATE",
   /**
