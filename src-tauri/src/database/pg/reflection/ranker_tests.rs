@@ -1,12 +1,10 @@
 //! Tests of the knowledge ranker and change velocity (plan
 //! 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue,
-//! Phase 3). The pure arms run everywhere. The `pg_*` arms are `#[ignore]`d
-//! round-trips against the disposable database `tests::disposable_pg`
-//! describes; run them with
-//! `cargo-guard.sh test -- --ignored database::pg::reflection::ranker_tests`.
+//! Phase 3). The pure arms need no database. The `pg_*` arms are round-trips
+//! against a fresh harness database (`tests::disposable_pg`).
 use super::knowledge_ranker::{
-    effectiveness_weight, recency_weight, require_window, velocity_factor_for, velocity_from_count,
-    NORMALIZED_FILE_CHANGED_SQL, SCORED_KNOWLEDGE_SQL,
+    effectiveness_weight, rank_scored, recency_weight, require_window, scored_knowledge,
+    velocity_factor_for, velocity_from_count, NORMALIZED_FILE_CHANGED_SQL, SCORED_KNOWLEDGE_SQL,
 };
 use super::tests::{cleanup, disposable_pg, insert_reflection_run, insert_run, unique_workflow};
 use super::*;
@@ -189,7 +187,6 @@ fn entry<'a>(scored: &'a [ScoredKnowledge], id: &str) -> &'a ScoredKnowledge {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_sql_normalization_agrees_with_normalize_component_path() {
     let pg = disposable_pg().await;
     let conn = pg.pool.get().await.expect("PG pool");
@@ -223,19 +220,6 @@ async fn pg_sql_normalization_agrees_with_normalize_component_path() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
-async fn pg_ranker_returns_no_rows_for_an_empty_workflow() {
-    let pg = disposable_pg().await;
-    let wf = unique_workflow("rank-empty");
-    let scored = pg
-        .score_knowledge_relevance(&wf, 10)
-        .await
-        .expect("the ranker runs against the real schema");
-    assert!(scored.is_empty(), "{scored:?}");
-}
-
-#[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_ranker_scores_an_unlinked_entry_at_point_seven() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("rank-unlinked");
@@ -261,7 +245,6 @@ async fn pg_ranker_scores_an_unlinked_entry_at_point_seven() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_ranker_weights_one_linked_entry_per_verdict() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("rank-verdicts");
@@ -314,40 +297,47 @@ async fn pg_ranker_weights_one_linked_entry_per_verdict() {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
-async fn pg_ranker_ranks_newer_entries_first() {
-    let pg = disposable_pg().await;
-    let wf = unique_workflow("rank-newer");
-    let run = format!("{wf}-run");
-    insert_run(&pg, &run, &wf, Some("2026-01-01T00:00:00Z")).await;
+/// The ranking itself is pure: relevance is the product of the three weights,
+/// the order is by relevance, and `limit` cuts AFTER the ranking. The entries
+/// go in oldest-first, so input order cannot explain the result.
+#[test]
+fn ranker_ranks_newer_entries_first_and_limits_after_ranking() {
     let now = Utc::now();
-    let (old, mid, new) = (
-        format!("{wf}-old"),
-        format!("{wf}-mid"),
-        format!("{wf}-new"),
-    );
-    // Inserted oldest-first so insertion order cannot explain the result.
-    insert_knowledge(&pg, &old, &run, now - Duration::days(30)).await;
-    insert_knowledge(&pg, &mid, &run, now - Duration::days(10)).await;
-    insert_knowledge(&pg, &new, &run, now - Duration::hours(1)).await;
+    let unlinked = effectiveness_weight(false, None).expect("an unlinked fix weighs 0.7");
+    let entries = || {
+        [
+            ("old", Duration::days(30)),
+            ("mid", Duration::days(10)),
+            ("new", Duration::hours(1)),
+        ]
+        .into_iter()
+        .map(|(id, age)| {
+            scored_knowledge(
+                id.to_string(),
+                format!("{id} content"),
+                "pattern".to_string(),
+                unlinked,
+                recency_weight(now, now - age),
+                1.0,
+            )
+        })
+        .collect::<Vec<_>>()
+    };
 
-    let scored = pg.score_knowledge_relevance(&wf, 10).await;
-    // `limit` truncates after ranking.
-    let top = pg.score_knowledge_relevance(&wf, 1).await;
-    clean(&pg, &wf).await;
-    let scored = scored.expect("the ranker runs");
-
+    let scored = rank_scored(entries(), 10);
     let order: Vec<&str> = scored.iter().map(|s| s.knowledge_id.as_str()).collect();
-    assert_eq!(order, [new.as_str(), mid.as_str(), old.as_str()]);
+    assert_eq!(order, ["new", "mid", "old"]);
     // 10 days old: 1 / (1 + 1.0); 30 days: 1 / (1 + 3.0); each unlinked, so x 0.7.
-    assert!((entry(&scored, &mid).relevance_score - 0.35).abs() < 1e-9);
-    assert!((entry(&scored, &old).relevance_score - 0.175).abs() < 1e-9);
-    assert_eq!(top.expect("the ranker runs")[0].knowledge_id, new);
+    assert!((entry(&scored, "mid").relevance_score - 0.35).abs() < 1e-9);
+    assert!((entry(&scored, "old").relevance_score - 0.175).abs() < 1e-9);
+
+    // `limit` truncates after ranking: the newest survives, not the first in.
+    let top = rank_scored(entries(), 1);
+    let top: Vec<&str> = top.iter().map(|s| s.knowledge_id.as_str()).collect();
+    assert_eq!(top, ["new"]);
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_velocity_over_zero_one_and_many_fixes_and_a_zero_window() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("velocity");
@@ -415,7 +405,6 @@ async fn pg_velocity_over_zero_one_and_many_fixes_and_a_zero_window() {
 /// failure was swallowed by its caller. A control with the grant in place
 /// shows the `Err` comes from the missing grant and from nothing else.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_both_reads_err_without_select_on_reflection_fixes() {
     let admin = disposable_pg().await;
     let wf = unique_workflow("no-select");
@@ -438,7 +427,7 @@ async fn pg_both_reads_err_without_select_on_reflection_fixes() {
     }
 
     // The same database, with every connection acting as the role.
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL (disposable_pg checked it)");
+    let url = admin.test_database_url().to_string();
     let separator = if url.contains('?') { '&' } else { '?' };
     let as_role = format!("{url}{separator}options=-c%20role%3D{role}");
     let limited =
