@@ -1567,12 +1567,20 @@ pub fn project_session_info(
         .map(String::from);
     let (name_value, name_source) = match live_name {
         // A live row's name is ground truth, and its own `nameSource` (absent ⇒
-        // operator-renamed) is the provenance that goes with it.
+        // operator-renamed) is the provenance that goes with it. It is mapped
+        // into the WIRE vocabulary like the durable arm: Claude Code spells a
+        // `/rename` `nameSource: "user"`, which must reach the wire as
+        // `"operator"`, never verbatim (plan
+        // 2026-12-05-session-info-oracle-answers-gates-after-confirm-and-reads-a-laid-out-page).
         Some(n) => (
             Some(n),
-            crate::session::session_lifecycle_store::durable_name_source(
-                live.and_then(|l| l.name_source.as_deref()),
-            ),
+            wire_name_source(Some(
+                crate::session::session_lifecycle_store::durable_name_source(
+                    live.and_then(|l| l.name_source.as_deref()),
+                )
+                .as_str(),
+            ))
+            .to_string(),
         ),
         None => (
             non_empty(rec.session_name.as_ref()),
@@ -2523,6 +2531,53 @@ mod tests {
         let body = env.body.unwrap();
         assert_eq!(body.name.value, None);
         assert_eq!(body.name.source, NAME_SOURCE_UNKNOWN);
+    }
+
+    fn live_named(name_source: Option<&str>) -> LiveClaudeSession {
+        LiveClaudeSession {
+            session_id: "77777777-7777-4777-8777-777777777777".to_string(),
+            name: "uibridge-fixture-operator-named".to_string(),
+            name_source: name_source.map(String::from),
+            pid: 1,
+            account: crate::session::past_sessions::PastSessionAccount {
+                label: "niklas".to_string(),
+                wrapper: "claude".to_string(),
+            },
+            working_dir: "/tmp/x".to_string(),
+            status: "idle".to_string(),
+            kind: "interactive".to_string(),
+            started_at: 0,
+            updated_at: 0,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
+            resume_command: None,
+        }
+    }
+
+    /// A live row's provenance reaches the WIRE vocabulary, never verbatim:
+    /// Claude Code spells a `/rename` `nameSource: "user"` (observed on
+    /// v2.1.337, 2026-12-05, coord finding 84321579), which the session-info
+    /// oracle's T0.4 saw leak through as `source: "user"`.
+    #[test]
+    fn live_name_source_is_mapped_into_the_wire_vocabulary() {
+        let rec = record("77777777-7777-4777-8777-777777777777");
+        for (raw, wire) in [
+            (Some("user"), NAME_SOURCE_OPERATOR),
+            (None, NAME_SOURCE_OPERATOR),
+            (Some("derived"), NAME_SOURCE_DERIVED),
+        ] {
+            let live = live_named(raw);
+            let env =
+                project_session_info(&rec, Some(&live), true, project_prs(&[]), unknown_tenancy());
+            let name = env.body.unwrap().name;
+            assert_eq!(
+                name.value.as_deref(),
+                Some("uibridge-fixture-operator-named")
+            );
+            assert_eq!(name.source, wire, "live nameSource {raw:?}");
+        }
     }
 
     #[test]
