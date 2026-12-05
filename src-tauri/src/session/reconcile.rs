@@ -1459,16 +1459,23 @@ pub async fn refresh_titles_pass(
     }
 }
 
-/// Whether a transcript for `sid` exists under account `cfg` for working dir
-/// `wd` — the re-bind's gate. Blocking (it resolves the project dir). A
-/// failed stat is not proof of a transcript, so the re-bind is deferred
-/// exactly as for an absent one, but logged as what it is, not read as
-/// absence.
+/// Whether a transcript for `sid` exists under account `cfg` — the re-bind's
+/// gate. Looked up at the project dir of the PTY's working dir `wd` first,
+/// then by session id across every `projects/<dir>/` of the SAME account
+/// ([`session_transcript_in`](crate::terminal::transcript::session_transcript_in)):
+/// a `claude` started in a subdirectory of the pane's cwd (`cd sub && claude`)
+/// writes under the subdirectory's project dir, and a probe of `wd`'s alone
+/// would defer that re-bind forever (round-20 review A3). Session ids are
+/// unique, and only `cfg`'s own dirs are read, so another account's frozen
+/// copy of a migrated session never satisfies it. Blocking (it resolves the
+/// project dir, and lists `projects/` when the exact path misses). A failed
+/// stat is not proof of a transcript, so the re-bind is deferred exactly as
+/// for an absent one, but logged as what it is, not read as absence.
 fn rebind_transcript_exists(cfg: &str, wd: &str, sid: &str) -> bool {
     if cfg.is_empty() {
         return false;
     }
-    let path = crate::terminal::transcript::session_transcript_path(Path::new(cfg), wd, sid);
+    let path = crate::terminal::transcript::session_transcript_in(Path::new(cfg), wd, sid);
     path.try_exists().unwrap_or_else(|e| {
         tracing::debug!(
             provider_session = %sid,
