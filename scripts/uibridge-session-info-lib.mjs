@@ -1652,3 +1652,149 @@ export function badgeCardinality({ registryIds, zones, unboundZones = [] }) {
         unboundBadges,
       };
 }
+
+// ===========================================================================
+// The Tenant row's hover title (plan
+// `2026-11-12-session-info-row-title-is-unreachable-through-the-ui-bridge`,
+// follow-up arm)
+// ===========================================================================
+
+/** The attribute marking the Tenant row's value span — the child that carries `title`. */
+export const SESSION_INFO_OVERFLOW_ATTR = "data-session-info-overflow";
+
+/**
+ * The value span inside a row's `GET /ui-bridge/control/element/<id>/tree?depth=1`
+ * answer: the ONE direct child whose `attrs[data-session-info-overflow]` is
+ * `"truncate"`. The registry element itself is the row wrapper, which carries
+ * no `title`; the tree route is the only UI Bridge read that reaches the span.
+ * Pure.
+ *
+ * @param {any} data  the `data` of the tree route's envelope
+ * @returns {{ok:true, attrs:Record<string,string>} | {ok:false, reason:string}}
+ */
+export function tenantValueSpanAttrs(data) {
+  const tree = data?.tree;
+  if (!tree || typeof tree !== "object") {
+    return { ok: false, reason: "the tree read carried no data.tree" };
+  }
+  const children = Array.isArray(tree.children) ? tree.children : [];
+  const spans = children.filter(
+    (c) => c && typeof c === "object" && c.attrs?.[SESSION_INFO_OVERFLOW_ATTR] === "truncate",
+  );
+  if (spans.length === 0) {
+    return {
+      ok: false,
+      reason: `no child of the row carries ${SESSION_INFO_OVERFLOW_ATTR}="truncate" (${children.length} child(ren))`,
+    };
+  }
+  if (spans.length > 1) {
+    return {
+      ok: false,
+      reason: `${spans.length} children carry ${SESSION_INFO_OVERFLOW_ATTR}="truncate"; exactly one is the value span`,
+    };
+  }
+  return { ok: true, attrs: spans[0].attrs };
+}
+
+/**
+ * Compare the Tenant row's hover title with what `/control/sessions/info`
+ * says the row must disclose. Mirrors `tenantRowTitle` (`useSessionInfo.ts`)
+ * for the two legs a session cannot be seen to verify anywhere else:
+ *
+ * - `tenancy.display.bound` measured → a line `Bound tenants (N): …` whose N is
+ *   the count and that names every bound tenant id; unmeasured → a line
+ *   `Bound tenants: unknown — …`.
+ * - `tenancy.coordRow.status == "registered"` → a line
+ *   `Coord session row: <coordRow.tenantId> …`. Any other coord-row state is
+ *   checked only for its `Coord session row:` line being present.
+ *
+ * A session with no `tenancy.display` renders no title by design, so it is
+ * UNKNOWN for this arm, never a PASS. Every finding is
+ * `{status: "PASS"|"FAIL"|"UNKNOWN", detail}`. Pure.
+ *
+ * @param {{title: string|null|undefined, tenancy: any, label: string}} input
+ */
+export function tenantRowTitleFindings({ title, tenancy, label }) {
+  const display = tenancy?.display ?? null;
+  if (!display) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: /control/sessions/info carries no tenancy.display, so the row renders no title to check`,
+      },
+    ];
+  }
+  if (typeof title !== "string" || title.length === 0) {
+    return [
+      {
+        status: "FAIL",
+        detail: `${label}: tenancy.display is present but the Tenant value span carries no title`,
+      },
+    ];
+  }
+  const lines = title.split("\n");
+  const findings = [];
+
+  // --- bound tenants -------------------------------------------------------
+  const bound = display.bound ?? null;
+  if (bound?.status === "measured" && Array.isArray(bound.tenantIds)) {
+    const ids = bound.tenantIds.map(String);
+    const prefix = `Bound tenants (${ids.length}): `;
+    const line = lines.find((l) => l.startsWith(prefix));
+    if (!line) {
+      const seen = lines.find((l) => l.startsWith("Bound tenants")) ?? "(no Bound tenants line)";
+      findings.push({
+        status: "FAIL",
+        detail: `${label}: expected a line starting '${prefix}', saw '${seen}'`,
+      });
+    } else {
+      const named = new Set(line.slice(prefix.length).split(", "));
+      const missing = ids.filter((id) => !named.has(id));
+      findings.push(
+        missing.length
+          ? {
+              status: "FAIL",
+              detail: `${label}: '${line}' omits bound tenant(s) ${missing.join(", ")}`,
+            }
+          : { status: "PASS", detail: `${label}: bound ${ids.length} named` },
+      );
+    }
+  } else if (bound && bound.status !== "measured") {
+    findings.push(
+      lines.some((l) => l.startsWith("Bound tenants: unknown — "))
+        ? { status: "PASS", detail: `${label}: bound unmeasured, title says unknown` }
+        : {
+            status: "FAIL",
+            detail: `${label}: bound.status='${bound.status}' but the title has no 'Bound tenants: unknown — …' line`,
+          },
+    );
+  } else {
+    findings.push({
+      status: "UNKNOWN",
+      detail: `${label}: tenancy.display.bound is absent — this runner predates the bound leg`,
+    });
+  }
+
+  // --- coord session row ---------------------------------------------------
+  const coordRow = tenancy?.coordRow ?? null;
+  const coordLine = lines.find((l) => l.startsWith("Coord session row: "));
+  if (!coordLine) {
+    findings.push({
+      status: "FAIL",
+      detail: `${label}: the title has no 'Coord session row:' line`,
+    });
+  } else if (coordRow?.status === "registered") {
+    const want = `Coord session row: ${coordRow.tenantId ?? "?"}`;
+    findings.push(
+      coordLine === want || coordLine.startsWith(`${want} `)
+        ? { status: "PASS", detail: `${label}: coord row ${coordRow.tenantId}` }
+        : { status: "FAIL", detail: `${label}: expected '${want} …', saw '${coordLine}'` },
+    );
+  } else {
+    findings.push({
+      status: "PASS",
+      detail: `${label}: coord row '${coordRow?.status ?? "absent"}' disclosed`,
+    });
+  }
+  return findings;
+}
