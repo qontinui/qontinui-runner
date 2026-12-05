@@ -127,34 +127,28 @@ mod tests {
     async fn connect(url: &str) -> tokio_postgres::Client {
         let (client, connection) = tokio_postgres::connect(url, NoTls)
             .await
-            .unwrap_or_else(|e| panic!("connect to the disposable PG: {e}"));
+            .unwrap_or_else(|e| panic!("connect to the harness PG: {e}"));
         tokio::spawn(async move {
             let _ = connection.await;
         });
         client
     }
 
-    /// The disposable server from `DATABASE_URL`, refusing an unset variable
-    /// and the dev database `qontinui_db`. The test never writes to that
-    /// database itself: it creates, uses and drops its own scratch database.
-    fn fixture_url() -> url::Url {
-        let raw = std::env::var("DATABASE_URL").expect(
-            "refusing to run: DATABASE_URL is unset; point it at a DISPOSABLE Postgres \
-             (qontinui-claude-config/scripts/ephemeral-db.sh start pgvector)",
-        );
-        let url = url::Url::parse(&raw).expect("DATABASE_URL must be a URL");
-        let dbname = url.path().trim_start_matches('/');
-        assert_ne!(
-            dbname, "qontinui_db",
-            "refusing to run against the dev database qontinui_db; use a disposable one"
-        );
-        url
+    /// The test-harness server (the runner's bundled PostgreSQL), reached
+    /// through a fresh harness database whose role may `CREATE DATABASE`. The
+    /// round-trip needs a database with NO project tables at first, which the
+    /// harness's canonical clones are not, so it makes its own scratch
+    /// database on that server and drops it afterwards. The harness database
+    /// is returned so it outlives the admin connection.
+    async fn fixture() -> (crate::embedded_pg::test_harness::TestDatabase, url::Url) {
+        let host = crate::embedded_pg::test_harness::fresh_database().await;
+        let url = url::Url::parse(host.url()).expect("the harness URL is a URL");
+        (host, url)
     }
 
     #[tokio::test]
-    #[ignore = "needs a DISPOSABLE PG via DATABASE_URL (ephemeral-db.sh start pgvector); never qontinui_db"]
     async fn boot_self_heal_lets_reflection_columns_hold_unknown() {
-        let admin_url = fixture_url();
+        let (_host, admin_url) = fixture().await;
         let admin = connect(admin_url.as_str()).await;
         let scratch = format!("refl_unknown_{}", uuid::Uuid::new_v4().simple());
         admin

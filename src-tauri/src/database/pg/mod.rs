@@ -1509,6 +1509,18 @@ impl PgDb {
         std::sync::Arc::new(Self::for_test_database(database))
     }
 
+    /// The connection URL of the harness database behind a
+    /// [`new_for_test`](Self::new_for_test) `PgDb`, for a test that must open
+    /// its own connection to the same database (for example as another role).
+    /// Panics on a `PgDb` the harness did not make.
+    #[cfg(test)]
+    pub fn test_database_url(&self) -> &str {
+        self.test_database
+            .as_ref()
+            .expect("test_database_url: this PgDb was not made by new_for_test")
+            .url()
+    }
+
     /// A `PgDb` on `database`, which [`PGDB_TEST_TEMPLATE`] already
     /// provisioned — so it builds the pool only, and does not re-run
     /// [`verify_and_provision`](Self::verify_and_provision) per test.
