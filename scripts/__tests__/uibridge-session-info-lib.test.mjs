@@ -23,6 +23,7 @@ import {
   buildFixtureTerminalRequest,
   classifyTerminalSpawn,
   compareBadgeElement,
+  expectedBoundMembership,
   deriveAccountName,
   imageBasename,
   isRunnerImage,
@@ -1156,7 +1157,13 @@ describe("compareBadgeElement", () => {
     const t = tenancy({ display: DISPLAY_RESOLVED });
     const el = badge({
       label: `This session acts as tenant ${T_ACT} via its coord credential.`,
-      dataset: { tenantDiverged: "false", tenantDisplayStatus: "resolved", tenantActing: T_ACT },
+      dataset: {
+        tenantDiverged: "false",
+        tenantDisplayStatus: "resolved",
+        tenantActing: T_ACT,
+        // DISPLAY_RESOLVED carries no `bound`, which the runner reads as unmeasured.
+        tenantBoundMembership: "set-unread",
+      },
     });
     const r = compareBadgeElement(el, PRESENT, t, { build: "b1" });
     assert.equal(r.status, "PASS");
@@ -1165,13 +1172,18 @@ describe("compareBadgeElement", () => {
       label: "PASS",
       diverged: "PASS",
       acting: "PASS",
+      membership: "PASS",
     });
   });
   test("row_stamp source: data-tenant-acting must be ABSENT — present is a FAIL", () => {
     const t = tenancy({ stamp: T_STAMP, display: DISPLAY_STAMP_ONLY });
     const ok = badge({
       label: `This session is acting as tenant ${T_STAMP}.`,
-      dataset: { tenantDiverged: "false", tenantDisplayStatus: "stamp_only" },
+      dataset: {
+        tenantDiverged: "false",
+        tenantDisplayStatus: "stamp_only",
+        tenantBoundMembership: "set-unread",
+      },
     });
     assert.equal(compareBadgeElement(ok, PRESENT, t).status, "PASS");
     const bad = badge({
@@ -1223,7 +1235,12 @@ describe("compareBadgeElement", () => {
     });
     const good = badge({
       label: "TENANT MISMATCH — this session does not act as one tenant.",
-      dataset: { tenantDiverged: "true", tenantDisplayStatus: "mismatch", tenantActing: T_ACT },
+      dataset: {
+        tenantDiverged: "true",
+        tenantDisplayStatus: "mismatch",
+        tenantActing: T_ACT,
+        tenantBoundMembership: "set-unread",
+      },
     });
     assert.equal(compareBadgeElement(good, PRESENT, t).status, "PASS");
     const bad = badge({
@@ -1270,6 +1287,159 @@ describe("compareBadgeElement", () => {
     const r = compareBadgeElement(null, { expect: "unknown", reason: "picker unread" }, null);
     assert.equal(r.status, "UNKNOWN");
     assert.match(r.findings[0].detail, /picker unread/);
+  });
+});
+
+/** Bound sets shaped like `tenancy.display.bound`. */
+const BOUND_ONE = { status: "measured", tenantIds: [T_ACT], reason: null };
+const BOUND_OTHER = { status: "measured", tenantIds: [T_CRED], reason: null };
+const BOUND_EMPTY = { status: "measured", tenantIds: [], reason: null };
+const BOUND_UNREAD = { status: "unknown", tenantIds: [], reason: "paired_user_unreadable" };
+
+describe("expectedBoundMembership — restates tenantBoundMembership over the raw display", () => {
+  const d = (over = {}) => ({
+    ...DISPLAY_RESOLVED,
+    bound: BOUND_ONE,
+    actingInBoundSet: true,
+    ...over,
+  });
+  // The arms of `useSessionInfo.test.ts`'s `tenantBoundMembership` table.
+  test("classifies each measured membership", () => {
+    assert.equal(expectedBoundMembership(d()), "in");
+    assert.equal(
+      expectedBoundMembership(d({ bound: BOUND_OTHER, actingInBoundSet: false })),
+      "out",
+    );
+    assert.equal(expectedBoundMembership(d({ actingInBoundSet: null })), "unknown");
+    assert.equal(expectedBoundMembership(d({ actingInBoundSet: undefined })), "unknown");
+    assert.equal(expectedBoundMembership(d({ actingInBoundSet: "true" })), "unknown");
+  });
+  test("never claims membership of a set it could not read", () => {
+    for (const actingInBoundSet of [true, false, null]) {
+      assert.equal(
+        expectedBoundMembership(d({ bound: BOUND_UNREAD, actingInBoundSet })),
+        "set-unread",
+      );
+    }
+    // A missing or malformed `bound` counts as unmeasured.
+    assert.equal(expectedBoundMembership(d({ bound: undefined })), "set-unread");
+    assert.equal(expectedBoundMembership(d({ bound: [BOUND_ONE] })), "set-unread");
+    assert.equal(expectedBoundMembership(d({ bound: "measured" })), "set-unread");
+  });
+  test("reads a measured empty set as no bound tenants, whatever membership claims", () => {
+    for (const actingInBoundSet of [true, false, null]) {
+      assert.equal(
+        expectedBoundMembership(d({ bound: BOUND_EMPTY, actingInBoundSet })),
+        "no-bound-tenants",
+      );
+    }
+    // Only string entries count, as the normalizer keeps only those.
+    assert.equal(
+      expectedBoundMembership(d({ bound: { status: "measured", tenantIds: [7, null] } })),
+      "no-bound-tenants",
+    );
+    assert.equal(
+      expectedBoundMembership(d({ bound: { status: "measured", tenantIds: "x" } })),
+      "no-bound-tenants",
+    );
+  });
+  test("places nothing in a non-empty set when the display names no tenant", () => {
+    assert.equal(
+      expectedBoundMembership(d({ status: "unknown", tenantId: null, actingInBoundSet: false })),
+      null,
+    );
+    assert.equal(expectedBoundMembership(d({ tenantId: "   ", actingInBoundSet: false })), null);
+    assert.equal(expectedBoundMembership(d({ tenantId: 42 })), null);
+  });
+  test("no display, or a status the normalizer rejects, expects the attribute absent", () => {
+    assert.equal(expectedBoundMembership(null), null);
+    assert.equal(expectedBoundMembership(undefined), null);
+    assert.equal(expectedBoundMembership("resolved"), null);
+    assert.equal(expectedBoundMembership(d({ status: "bogus" })), null);
+    assert.equal(expectedBoundMembership(d({ status: undefined })), null);
+    for (const status of ["resolved", "mismatch", "stamp_only", "unknown"]) {
+      assert.equal(expectedBoundMembership(d({ status })), "in");
+    }
+  });
+});
+
+describe("compareBadgeElement — data-tenant-bound-membership", () => {
+  const LABEL = `acts as tenant ${T_ACT}`;
+  const cmp = (display, membership, opts = {}, displayStatus = "resolved") => {
+    const dataset = { tenantDiverged: "false", tenantActing: T_ACT };
+    if (displayStatus !== null) dataset.tenantDisplayStatus = displayStatus;
+    if (membership !== undefined) dataset.tenantBoundMembership = membership;
+    const r = compareBadgeElement(badge({ label: LABEL, dataset }), PRESENT, tenancy({ display }), {
+      build: "b-test",
+      ...opts,
+    });
+    return { r, m: r.findings.find((f) => f.check === "membership") };
+  };
+  const disp = (over) => ({ ...DISPLAY_RESOLVED, ...over });
+  const ROWS = [
+    ["in", disp({ bound: BOUND_ONE, actingInBoundSet: true })],
+    ["out", disp({ bound: BOUND_OTHER, actingInBoundSet: false })],
+    ["unknown", disp({ bound: BOUND_ONE, actingInBoundSet: null })],
+    ["no-bound-tenants", disp({ bound: BOUND_EMPTY, actingInBoundSet: true })],
+    ["set-unread", disp({ bound: BOUND_UNREAD, actingInBoundSet: true })],
+  ];
+  for (const [want, display] of ROWS) {
+    test(`'${want}': the matching value PASSES, every other value FAILS`, () => {
+      const { r, m } = cmp(display, want);
+      assert.equal(m.status, "PASS", m.detail);
+      assert.equal(r.status, "PASS");
+      for (const [other] of ROWS) {
+        if (other === want) continue;
+        const bad = cmp(display, other);
+        assert.equal(bad.m.status, "FAIL", `${other} vs ${want}`);
+        assert.equal(bad.r.status, "FAIL");
+        assert.match(bad.m.detail, new RegExp(`backend display implies '${want}'`));
+      }
+    });
+  }
+  test("an unread set with actingInBoundSet: true still expects set-unread, never in", () => {
+    const display = disp({ bound: BOUND_UNREAD, actingInBoundSet: true });
+    assert.equal(cmp(display, "in").m.status, "FAIL");
+    assert.equal(cmp(display, "set-unread").m.status, "PASS");
+  });
+  test("an empty measured set with actingInBoundSet: false expects no-bound-tenants, never out", () => {
+    const display = disp({ bound: BOUND_EMPTY, actingInBoundSet: false });
+    assert.equal(cmp(display, "out").m.status, "FAIL");
+    assert.equal(cmp(display, "no-bound-tenants").m.status, "PASS");
+  });
+  test("a blank tenantId in a non-empty set expects the attribute absent", () => {
+    const display = disp({ tenantId: "  ", bound: BOUND_ONE, actingInBoundSet: false });
+    assert.equal(cmp(display, undefined).m.status, "PASS");
+    const present = cmp(display, "out");
+    assert.equal(present.m.status, "FAIL");
+    assert.match(present.m.detail, /must be ABSENT/);
+  });
+  test("present where absent is expected (a rejected display status) is a FAIL", () => {
+    const { m } = cmp(disp({ status: "bogus", bound: BOUND_ONE }), "in");
+    assert.equal(m.status, "FAIL");
+    assert.match(m.detail, /must be ABSENT/);
+  });
+  test("absent where a value is expected: FAIL on a build known to carry it", () => {
+    const { r, m } = cmp(ROWS[0][1], undefined, { boundMembershipAttr: true });
+    assert.equal(m.status, "FAIL");
+    assert.equal(r.status, "FAIL");
+    assert.match(m.detail, /absent, expected 'in' \(runner build b-test contains 702177e69\)/);
+  });
+  test("absent where a value is expected: UNKNOWN naming the build when it cannot be established", () => {
+    for (const boundMembershipAttr of [null, undefined]) {
+      const { r, m } = cmp(ROWS[0][1], undefined, { boundMembershipAttr });
+      assert.equal(m.status, "UNKNOWN");
+      assert.equal(r.status, "UNKNOWN");
+      assert.match(m.detail, /runner build b-test is not known to contain 702177e69/);
+    }
+    const old = cmp(ROWS[0][1], undefined, { boundMembershipAttr: false });
+    assert.equal(old.m.status, "UNKNOWN");
+    assert.match(old.m.detail, /runner build b-test predates 702177e69/);
+  });
+  test("a badge with no data-tenant-display-status reads membership UNKNOWN, even on a known build", () => {
+    const { m } = cmp(ROWS[0][1], undefined, { boundMembershipAttr: true }, null);
+    assert.equal(m.status, "UNKNOWN");
+    assert.match(m.detail, /predates the badge display attributes \(PR #2787\)/);
   });
 });
 
