@@ -2355,11 +2355,19 @@ async fn spawn_looping_agent_terminal(
         ));
     }
 
-    // Spread across pages with room (the one page-capacity rule, as continuations).
-    let target_page = crate::terminal::page_placement::pick_page_for_new_session(
-        &terminal_manager,
-        crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+    // Looping agents (the Merge Shepherd among them) share the stewards'
+    // `stewards-<n>` pages (see `terminal::spawn_pages`), under the
+    // restore-aware loads of `terminal::page_placement`.
+    let placement = crate::terminal::spawn_pages::place(
+        crate::terminal::spawn_pages::SpawnGroup::Steward,
+        || {
+            crate::terminal::page_placement::page_loads(
+                &terminal_manager,
+                crate::terminal::page_placement::lifecycle_store(app).as_deref(),
+            )
+        },
     );
+    let target_page = placement.page_id().to_string();
 
     let capture_hint = crate::commands::terminal::SessionCaptureHint {
         config_dir: selected_config_dir,
@@ -2396,38 +2404,40 @@ async fn spawn_looping_agent_terminal(
         Some(format!("looping-agent:{}", def.id)),
         def.repos.first().cloned(),
     );
-    let (terminal_id, _coord_session) =
-        crate::spawn_off_worker::run_terminal_create_off_worker(move || {
-            crate::commands::terminal::create_tracked_terminal_session_backend(
-                &tm,
-                &sr,
-                create_app,
-                tab_title,
-                workdir,
-                None,
-                topic,
-                repo,
-                command,
-                None,
-                capture_hint,
-                Some(target_page),
-                // UNATTENDED spawn — respect the critical floor. A looping agent is
-                // by construction the one caller that will ask again: the supervisor
-                // re-evaluates its definitions on every tick, so a refusal now is a
-                // deferral, not a cancellation. `do_spawn` classifies the refusal by
-                // its `resource_guard:critical:` prefix and does NOT feed it to
-                // `note_spawn_failure`, so the agent restarts on the first tick after
-                // the box has commit to spare rather than sitting out an escalating
-                // backoff it did nothing to earn — a resource verdict is not a broken
-                // agent. (Without that arm the refusal would land in the generic
-                // `Err` arm and the fifth one would delay the restart by up to
-                // 15 minutes past recovery.) Overriding here would instead let a loop
-                // hammer a starved machine with new `claude` processes indefinitely —
-                // the exact shape of the 2026-08-06→07 incident.
-                false,
-            )
-        })
-        .await?;
+    let created = crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+        crate::commands::terminal::create_tracked_terminal_session_backend(
+            &tm,
+            &sr,
+            create_app,
+            tab_title,
+            workdir,
+            None,
+            topic,
+            repo,
+            command,
+            None,
+            capture_hint,
+            Some(target_page),
+            // UNATTENDED spawn — respect the critical floor. A looping agent is
+            // by construction the one caller that will ask again: the supervisor
+            // re-evaluates its definitions on every tick, so a refusal now is a
+            // deferral, not a cancellation. `do_spawn` classifies the refusal by
+            // its `resource_guard:critical:` prefix and does NOT feed it to
+            // `note_spawn_failure`, so the agent restarts on the first tick after
+            // the box has commit to spare rather than sitting out an escalating
+            // backoff it did nothing to earn — a resource verdict is not a broken
+            // agent. (Without that arm the refusal would land in the generic
+            // `Err` arm and the fifth one would delay the restart by up to
+            // 15 minutes past recovery.) Overriding here would instead let a loop
+            // hammer a starved machine with new `claude` processes indefinitely —
+            // the exact shape of the 2026-08-06→07 incident.
+            false,
+        )
+    })
+    .await;
+    // Listed by the manager now (or failed): the reservation would double-count.
+    placement.release();
+    let (terminal_id, _coord_session) = created?;
     Ok((terminal_id, pinned_session_id))
 }
 
