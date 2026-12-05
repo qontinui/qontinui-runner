@@ -363,6 +363,13 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
         (Some(s), Some(o)) if o > 0 => Some((s as f64 / o as f64) * 100.0),
         _ => None,
     };
+    // Both sides answered but there is nothing to divide by: say so, so a
+    // null ratio is not mistaken for an unanswerable schema. (When a side is
+    // unavailable, its own `*_reason` already explains the null.)
+    let coverage_reason: Option<&str> = match (pages_specced, pages_observed) {
+        (Some(_), Some(0)) => Some("no pages observed in window"),
+        _ => None,
+    };
 
     // spec-multi-app Stream E.6: build the per-app section list for output.
     // With `--app`, the section list is just that one app; without it, we
@@ -404,6 +411,9 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                     None => Value::Null,
                 },
             );
+            if let Some(reason) = coverage_reason {
+                obj.insert("coverage_pct_reason".to_string(), json!(reason));
+            }
             if let Some(reason) = &specs_reason {
                 obj.insert("pages_specced_reason".to_string(), json!(reason));
             }
@@ -444,9 +454,10 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                 reason.as_deref().unwrap_or("unknown")
             ),
         }
-        match coverage_pct {
-            Some(p) => println!("  coverage:        {:>5.1} %", p),
-            None => println!("  coverage:        n/a"),
+        match (coverage_pct, coverage_reason) {
+            (Some(p), _) => println!("  coverage:        {:>5.1} %", p),
+            (None, Some(reason)) => println!("  coverage:        n/a ({})", reason),
+            (None, None) => println!("  coverage:        n/a"),
         }
         if !backlog.is_empty() {
             println!();

@@ -123,8 +123,8 @@ pub struct RecentEditor {
 ///   - `0.4` — only directory-level overlap (the conflict lies under a
 ///     candidate's parent dir, compared by whole path components).
 ///
-///   A directory that is the probe's `cwd` (the repo root) or a filesystem
-///   root never scores: it would make every holding a collision.
+///   A directory that is the probe's `cwd` (the repo root), an ancestor of
+///   it, or a filesystem root never scores: it would make every holding a collision.
 #[derive(Debug, Serialize)]
 pub struct PredictedCollision {
     /// Flatten so the JSON shape is `FileConflict`'s fields plus
@@ -199,7 +199,7 @@ pub struct ConflictReport {
 /// Every path comparison is by whole components (`Path::starts_with` /
 /// `Path::ends_with`), never by raw string prefix, so `/repo/src` does not
 /// match `/repo/src-tauri/...`. A directory that is the probe's `repo_root`
-/// (its `cwd`), a filesystem root, or empty is too broad to say anything: it
+/// (its `cwd`) or any ancestor of it, a filesystem root, or empty is too broad to say anything: it
 /// would make every holding in the repo a collision, so it scores nothing.
 ///
 /// Returns the highest confidence found across all candidates.
@@ -221,8 +221,12 @@ fn confidence_for_conflict(
         .filter(|r| !r.is_empty())
         .map(Path::new);
     // A directory that covers the whole repo (or more) narrows nothing.
-    let too_broad =
-        |dir: &Path| dir.as_os_str().is_empty() || dir.parent().is_none() || Some(dir) == repo_root;
+    // That is the repo root itself and every directory above it.
+    let too_broad = |dir: &Path| {
+        dir.as_os_str().is_empty()
+            || dir.parent().is_none()
+            || repo_root.is_some_and(|root| root.starts_with(dir))
+    };
 
     let conflict_p = Path::new(conflict_path);
     let conflict_basename = conflict_p
@@ -1534,6 +1538,32 @@ mod tests {
             assert!(
                 predicted.is_empty(),
                 "{hint}: a repo-wide candidate must not collide with every holding: {predicted:?}"
+            );
+        }
+
+        // Nor does a directory ABOVE the cwd: probing from /repo/sub, a
+        // hint at /repo/README.md says nothing about /repo/sub/x.rs.
+        let nested = FileRegistryManager::new();
+        nested
+            .register(
+                &["/repo/sub/x.rs".to_string()],
+                &unique_task_run_id("ancestor"),
+                "Holder Workflow",
+                None,
+            )
+            .await;
+        for hint in ["/repo/README.md", "/repo"] {
+            let hinted = vec![hint.to_string()];
+            let (_, predicted) = predict(
+                &nested,
+                Some("touch the parent"),
+                "/repo/sub",
+                Some(&hinted),
+            )
+            .await;
+            assert!(
+                predicted.is_empty(),
+                "{hint}: an ancestor of the cwd must not collide: {predicted:?}"
             );
         }
 
