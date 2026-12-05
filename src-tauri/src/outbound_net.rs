@@ -107,6 +107,9 @@ pub use crate::profiles::TrustMode;
 pub mod failure_kind;
 /// The OS DNS resolver for reqwest clients, off tokio's blocking pool.
 pub mod os_dns;
+/// The runner's async `reqwest` client constructors (`os_dns` module doc),
+/// in place of the raw `reqwest::Client::{new, builder}`.
+pub use os_dns::{client, client_builder};
 /// Corporate CA trust: the per-stack census and its measurements (Phase 5).
 pub mod tls_trust;
 pub use failure_kind::{chain_kind, current_runtime_label, failure_kind};

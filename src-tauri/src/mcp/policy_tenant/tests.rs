@@ -364,7 +364,7 @@ fn a_request_is_sent_only_under_the_target_tenants_own_credential() {
 /// credential for B is refused before it is sent.
 #[test]
 fn build_checked_sends_tenant_bs_request_only_under_bs_credential() {
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let (a, b) = (tenant(0xA1), tenant(0xB2));
     let target_b = fetch_target(PolicyTenantDecision::Owned(b), || Some(a)).unwrap();
     let url = "https://coord.example.com/coord/session-compliance/config";
@@ -384,7 +384,7 @@ fn build_checked_sends_tenant_bs_request_only_under_bs_credential() {
 /// An untenanted bearer is still sent (it is the default credential).
 #[test]
 fn build_checked_refuses_a_request_that_presents_no_credential_at_all() {
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let target = fetch_target(PolicyTenantDecision::DefaultSlot, || None).unwrap();
     let url = "https://coord.example.com/coord/sessions/x/compliance";
     let refused = build_checked(client.post(url), target)
@@ -403,7 +403,7 @@ fn build_checked_refuses_a_request_that_presents_no_credential_at_all() {
 #[test]
 fn no_stop_hook_request_is_built_for_a_tenant_with_no_usable_credential() {
     let _store = super::test_support::isolated_store();
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let t = Uuid::new_v4();
     let target = fetch_target(PolicyTenantDecision::Owned(t), || {
         panic!("Owned never reads the default")
@@ -717,7 +717,7 @@ fn the_target_label_names_the_tenant_and_carries_the_cause_apart() {
 fn the_two_tenant_runner_presents_each_scopes_own_credential() {
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let _runner = test_support::two_tenant_runner(a, b);
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let url = "https://coord.example.com/coord/x";
     for (scope, tenant) in [
         (TenantScope::Owned(b), Some(b)),
