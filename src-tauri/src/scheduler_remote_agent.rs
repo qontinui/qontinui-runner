@@ -445,6 +445,7 @@ pub(crate) async fn launch(
         coord_mcp,
         &args,
         true,
+        None,
     )
     .await
     .map_err(|e| format!("spawn scheduled session: {e:#}"))?;
