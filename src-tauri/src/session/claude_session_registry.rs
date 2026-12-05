@@ -77,25 +77,25 @@
 //!   decimal-string FILETIME) with `"pidDomain":"win32:<host>"` (quoted here
 //!   rather than a path: a file is named for a pid, and need not outlast the
 //!   process that wrote it).
-//! - **Linux / WSL** — the sources DISAGREE, and the disagreement is
-//!   unresolved here. The 2.1.307 bundle read says `ps -o lstart= -p <pid>`
-//!   run with `TZ=UTC LC_ALL=C` (`"Fri Oct 23 09:15:30 2026"`), with `pidDomain:
+//! - **Linux / WSL** — two shapes are known, and [`proc_start_validity`]
+//!   compares both. The 2.1.307 bundle read says `ps -o lstart= -p <pid>` run
+//!   with `TZ=UTC LC_ALL=C` (`"Fri Oct 23 09:15:30 2026"`), with `pidDomain:
 //!   "win32:<machine-id>:<pid-ns>"` (sic); a row of that shape is compared
 //!   against the snapshot's `/proc` start second
 //!   ([`ProcessSnapshot::creation_times`]) within [`LSTART_TOLERANCE_SECS`].
-//!   But a 2026-10 Linux registry row the census tests quote carries
-//!   `"procStart":"285826587"` — a `/proc/<pid>/stat` field-22 tick count —
-//!   and [`super::claude_activity`] reads that form under a `linux:` domain.
-//!   This check does not compare that form: a numeric `procStart` is read as
-//!   a FILETIME, which the Linux snapshot does not carry, and a `linux:`
-//!   domain is [`UnknownRow::UnsupportedPidDomain`] — UNKNOWN either way,
-//!   never a mismatch. So a caller that must not regress off Windows (the
-//!   account migration) treats an unvalidatable row there as "identity not
-//!   checked", not as a refusal: see
+//!   A 2026-10 Linux registry row the census tests quote carries
+//!   `"procStart":"285826587"` under a `linux:` domain — a `/proc/<pid>/stat`
+//!   field-22 tick count — compared exactly against the snapshot's start ticks
+//!   ([`ProcessSnapshot::start_ticks`]); a pid with none is UNKNOWN. Until
+//!   2026-12 this reader read every `linux:` row UNKNOWN while the provider-row
+//!   reader validated it — two answers for one row in one tick (review A8).
+//!   The account migration still treats an unvalidatable row off Windows as
+//!   "identity not checked", not as a refusal: see
 //!   `terminal::migration_identity::PROC_START_CLOCK_VERIFIED`.
 //!
 //! [`ProcessSnapshot::creation_filetimes`]: crate::process_capture::process_tree::ProcessSnapshot::creation_filetimes
 //! [`ProcessSnapshot::creation_times`]: crate::process_capture::process_tree::ProcessSnapshot::creation_times
+//! [`ProcessSnapshot::start_ticks`]: crate::process_capture::process_tree::ProcessSnapshot::start_ticks
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -552,7 +552,7 @@ pub fn read_live_sessions(
 /// it by 0-9 ticks. Every value in
 /// [`ProcessSnapshot::creation_filetimes`](crate::process_capture::process_tree::ProcessSnapshot::creation_filetimes)
 /// now comes from `GetProcessTimes` (the in-process walk, or the CIM
-/// fallback's claude-image overlay) — the same kernel value Claude Code
+/// fallback's overlay of claude and JS-runtime pids) — the same kernel value Claude Code
 /// writes — so a valid row is expected to match exactly and no current source
 /// needs the slack. It is kept as harmless margin, not as a correction: a pid
 /// is never reused within one microsecond (a reused pid differs by seconds to
@@ -596,12 +596,15 @@ pub enum UnknownRow {
     /// The row carries no `procStart` (older CLI) — the pid is a live claude,
     /// but nothing proves the row is that process's own.
     NoProcStart,
-    /// `procStart` is not a number.
+    /// `procStart` does not parse for its domain (or overflows its clock).
     MalformedProcStart,
-    /// `pidDomain` names a clock this runner does not compare against.
+    /// `pidDomain` is absent, or names a clock this runner does not compare
+    /// against.
     UnsupportedPidDomain,
-    /// The snapshot has no comparable creation time for the pid (non-Windows,
-    /// or `GetProcessTimes` could not read it).
+    /// The clock the row's domain needs is not known for the pid: no exact
+    /// FILETIME (a `win32:` FILETIME row — off Windows, or `GetProcessTimes`
+    /// could not read it), no creation second, or no `/proc` start ticks (a
+    /// `linux:` row).
     CreationTimeUnavailable,
     /// `<pid>.json` names a LIVE claude pid but could not be read or parsed
     /// (even after one retry) — most likely caught mid-write. Its session id
@@ -678,9 +681,12 @@ fn pid_may_be_live_claude(
 /// A row is VALID iff (a) its pid is a LIVE process in `snapshot` that could
 /// be a Claude Code ([`pid_may_be_live_claude`]: a countable `claude` image,
 /// or a JS runtime an npm-installed Claude Code runs as)
-/// AND (b) its `procStart` is that pid's creation time to the microsecond
-/// ([`PROC_START_TOLERANCE_TICKS`]). Registry `status`/`updatedAt` are NOT
-/// liveness signals and are not read (a working pid read `busy` for 4 h).
+/// AND (b) its `procStart` is that pid's start by [`proc_start_validity`] —
+/// the ONE clock rule, which the provider-row reader
+/// ([`super::claude_activity::provider_row_validity`]) applies too, so the two
+/// readers of one tick cannot disagree about one row (2026-12 review A8).
+/// Registry `status`/`updatedAt` are NOT liveness signals and are not read (a
+/// working pid read `busy` for 4 h).
 ///
 /// Order matters: an UNKNOWN table (unreadable, or a stale memo — see
 /// `ProcessSnapshot::stale`) is UNKNOWN before anything else; a pid that
@@ -698,40 +704,98 @@ pub fn registry_row_validity(
     if !pid_may_be_live_claude(pid, snapshot) {
         return RowValidity::Stale(StaleRow::PidNotLiveClaude);
     }
+    proc_start_validity(
+        proc_start,
+        pid_domain,
+        &super::claude_activity::PidClock::from_snapshot(pid, snapshot),
+    )
+}
+
+/// THE clock rule: is a row's `procStart` (under its `pidDomain`) the start of
+/// the process whose clocks are `clock`? Every registry/provider row validity
+/// verdict in the runner reduces to this one function; the callers add only
+/// what is theirs (the registry reader: is the pid a live claude in the table;
+/// the provider reader: does the file name the pid, and do several valid files
+/// agree).
+///
+/// - No `procStart` (an older CLI) is UNKNOWN; so is no `pidDomain` — a row
+///   that names no clock cannot be checked against one.
+/// - `win32:` with a decimal `procStart`: a FILETIME, compared with the
+///   kernel's exact creation FILETIME within [`PROC_START_TOLERANCE_TICKS`].
+///   No FILETIME for the pid is UNKNOWN — never a comparison by the coarser
+///   creation second.
+/// - `win32:` with a `ps -o lstart` time (the 2.1.307 bundle's Linux shape,
+///   whose domain is `win32:<machine-id>:<pid-ns>`, sic): compared with the
+///   creation second within [`LSTART_TOLERANCE_SECS`].
+/// - `linux:` with a decimal `procStart`: `/proc/<pid>/stat` field-22 start
+///   ticks. The pid's own start ticks decide whenever the clock has them (a
+///   garbled value is UNKNOWN); otherwise `btime + ticks / CLK_TCK` must equal
+///   the creation second, and any missing input or overflow is UNKNOWN.
+/// - Any other domain is UNKNOWN; a `procStart` that does not parse for its
+///   domain is UNKNOWN (malformed), never a mismatch.
+pub fn proc_start_validity(
+    proc_start: Option<&str>,
+    pid_domain: Option<&str>,
+    clock: &super::claude_activity::PidClock,
+) -> RowValidity {
     let Some(raw) = proc_start.map(str::trim).filter(|s| !s.is_empty()) else {
         return RowValidity::Unknown(UnknownRow::NoProcStart);
     };
-    // Only the Windows FILETIME clock is compared today. An absent domain is
-    // accepted: the value is compared against the FILETIME map, which is empty
-    // off Windows, so it degrades to UNKNOWN there rather than mismatching.
-    if let Some(domain) = pid_domain {
-        if !domain.starts_with("win32:") {
-            return RowValidity::Unknown(UnknownRow::UnsupportedPidDomain);
-        }
-    }
-    if let Ok(row_ticks) = raw.parse::<u64>() {
-        // Windows: FILETIME.
-        let Some(&snap_ticks) = snapshot.creation_filetimes.get(&pid) else {
-            return RowValidity::Unknown(UnknownRow::CreationTimeUnavailable);
-        };
-        return if row_ticks.abs_diff(snap_ticks) < PROC_START_TOLERANCE_TICKS {
+    let Some(domain) = pid_domain else {
+        return RowValidity::Unknown(UnknownRow::UnsupportedPidDomain);
+    };
+    let verdict = |same: bool| {
+        if same {
             RowValidity::Valid
         } else {
             RowValidity::Stale(StaleRow::ProcStartMismatch)
+        }
+    };
+    if domain.starts_with("win32:") {
+        if let Ok(row_ticks) = raw.parse::<u64>() {
+            let Some(snap_ticks) = clock.creation_filetime else {
+                return RowValidity::Unknown(UnknownRow::CreationTimeUnavailable);
+            };
+            return verdict(row_ticks.abs_diff(snap_ticks) < PROC_START_TOLERANCE_TICKS);
+        }
+        let Some(row_secs) = parse_lstart_utc(raw) else {
+            return RowValidity::Unknown(UnknownRow::MalformedProcStart);
         };
+        let Some(snap_secs) = clock.creation_secs.filter(|s| *s > 0) else {
+            return RowValidity::Unknown(UnknownRow::CreationTimeUnavailable);
+        };
+        return verdict((row_secs - snap_secs).abs() <= LSTART_TOLERANCE_SECS);
     }
-    // Linux / WSL: `ps -o lstart` in UTC (see the module doc).
-    let Some(row_secs) = parse_lstart_utc(raw) else {
-        return RowValidity::Unknown(UnknownRow::MalformedProcStart);
-    };
-    let Some(&snap_secs) = snapshot.creation_times.get(&pid).filter(|s| **s > 0) else {
-        return RowValidity::Unknown(UnknownRow::CreationTimeUnavailable);
-    };
-    if (row_secs - snap_secs).abs() <= LSTART_TOLERANCE_SECS {
-        RowValidity::Valid
-    } else {
-        RowValidity::Stale(StaleRow::ProcStartMismatch)
+    if domain.starts_with("linux:") {
+        let Ok(row_ticks) = raw.parse::<u64>() else {
+            return RowValidity::Unknown(UnknownRow::MalformedProcStart);
+        };
+        if let Some(actual) = clock.proc_start_ticks.as_deref() {
+            return match actual.trim().parse::<u64>() {
+                Ok(actual) => verdict(actual == row_ticks),
+                // A garbled `/proc` token says nothing.
+                Err(_) => RowValidity::Unknown(UnknownRow::CreationTimeUnavailable),
+            };
+        }
+        let (Some(btime), Some(tck), Some(creation)) =
+            (clock.btime, clock.clk_tck, clock.creation_secs)
+        else {
+            return RowValidity::Unknown(UnknownRow::CreationTimeUnavailable);
+        };
+        if tck <= 0 {
+            return RowValidity::Unknown(UnknownRow::CreationTimeUnavailable);
+        }
+        // An out-of-range `procStart` or overflowing arithmetic is UNKNOWN,
+        // not a decisive mismatch.
+        let Some(secs) = i64::try_from(row_ticks)
+            .ok()
+            .and_then(|t| btime.checked_add(t / tck))
+        else {
+            return RowValidity::Unknown(UnknownRow::MalformedProcStart);
+        };
+        return verdict(secs == creation);
     }
+    RowValidity::Unknown(UnknownRow::UnsupportedPidDomain)
 }
 
 /// One registry file with its validity against ONE process-table snapshot —
@@ -1668,8 +1732,19 @@ mod tests {
             registry_row_validity(7, Some("abc"), W, &snap),
             RowValidity::Unknown(UnknownRow::MalformedProcStart)
         );
+        // A `linux:` row needs the pid's `/proc` start ticks, which this
+        // (Windows-shaped) snapshot does not carry: UNKNOWN, not a mismatch.
         assert_eq!(
             registry_row_validity(7, Some("1000"), Some("linux:box"), &snap),
+            RowValidity::Unknown(UnknownRow::CreationTimeUnavailable)
+        );
+        // A clock this runner does not compare, or none named at all.
+        assert_eq!(
+            registry_row_validity(7, Some("1000"), Some("darwin:box"), &snap),
+            RowValidity::Unknown(UnknownRow::UnsupportedPidDomain)
+        );
+        assert_eq!(
+            registry_row_validity(7, Some("1000"), None, &snap),
             RowValidity::Unknown(UnknownRow::UnsupportedPidDomain)
         );
         // A claude whose creation time the snapshot does not carry.
@@ -1978,6 +2053,119 @@ mod tests {
         );
         assert_eq!(
             v(300, "yesterday"),
+            RowValidity::Unknown(UnknownRow::MalformedProcStart)
+        );
+    }
+
+    /// A8: one validity rule. The registry reader and the provider-row reader
+    /// give ONE answer for one row against one snapshot — including the
+    /// `linux:` start-ticks rows the registry reader used to read UNKNOWN
+    /// while the provider reader validated them, and the `win32:` rows the
+    /// provider reader used to accept within a whole second.
+    ///
+    /// Mutation checks: restoring the registry reader's old `linux:` arm
+    /// (`UnsupportedPidDomain`) fails the two `linux` cases; restoring the
+    /// provider reader's 1 s FILETIME slack fails `win32 1 s off`.
+    #[test]
+    fn the_registry_and_provider_readers_agree_on_every_row() {
+        use super::super::claude_activity::{
+            provider_row_validity, PidClock, ProviderRowValidity, ValidityMode,
+        };
+        const FT: u64 = 134_369_000_000_000_000;
+        const TICKS: u64 = 285_826_587;
+        let mut snap = snap_with(&[(7, FT)]);
+        snap.names.insert(8, "claude".to_string());
+        snap.start_ticks.insert(8, TICKS);
+        snap.names.insert(9, "claude".to_string()); // no clocks at all
+
+        let cases: [(&str, u32, Option<&str>, String, &str); 7] = [
+            (
+                "win32 exact",
+                7,
+                Some("win32:h"),
+                (FT + 3).to_string(),
+                "valid",
+            ),
+            (
+                "win32 1 s off",
+                7,
+                Some("win32:h"),
+                (FT + 10_000_000).to_string(),
+                "stale",
+            ),
+            (
+                "linux ticks",
+                8,
+                Some("linux:h"),
+                TICKS.to_string(),
+                "valid",
+            ),
+            (
+                "linux ticks off",
+                8,
+                Some("linux:h"),
+                (TICKS - 1).to_string(),
+                "stale",
+            ),
+            (
+                "linux no ticks",
+                9,
+                Some("linux:h"),
+                TICKS.to_string(),
+                "unknown",
+            ),
+            (
+                "win32 no filetime",
+                9,
+                Some("win32:h"),
+                FT.to_string(),
+                "unknown",
+            ),
+            ("no domain", 7, None, FT.to_string(), "unknown"),
+        ];
+        for (name, pid, domain, proc_start, want) in cases {
+            let registry =
+                match registry_row_validity(pid, Some(proc_start.as_str()), domain, &snap) {
+                    RowValidity::Valid => "valid",
+                    RowValidity::Stale(_) => "stale",
+                    RowValidity::Unknown(_) => "unknown",
+                };
+            let body = serde_json::json!({
+                "pid": pid,
+                "sessionId": "s",
+                "procStart": proc_start,
+                "pidDomain": domain,
+            })
+            .to_string();
+            let provider = match provider_row_validity(
+                pid,
+                &[(PathBuf::from("c"), body)],
+                &PidClock::from_snapshot(pid, &snap),
+                ValidityMode::Strict,
+            ) {
+                ProviderRowValidity::Valid { .. } => "valid",
+                ProviderRowValidity::Stale => "stale",
+                ProviderRowValidity::Unknown => "unknown",
+            };
+            assert_eq!((registry, provider), (want, want), "{name}");
+        }
+    }
+
+    /// A8: the `linux:` clock against a snapshot's `/proc` start ticks:
+    /// exact equality is the same process, any other count a reused pid.
+    #[test]
+    fn validity_compares_a_linux_start_ticks_row_exactly() {
+        let mut snap = snap_with(&[]);
+        snap.names.insert(300, "claude".to_string());
+        snap.start_ticks.insert(300, 5_000_000);
+        let v = |ps: &str| registry_row_validity(300, Some(ps), Some("linux:box"), &snap);
+        assert_eq!(v("5000000"), RowValidity::Valid);
+        assert_eq!(
+            v("5000001"),
+            RowValidity::Stale(StaleRow::ProcStartMismatch)
+        );
+        assert_eq!(
+            v("Fri Oct 23 09:15:30 2026"),
             RowValidity::Unknown(UnknownRow::MalformedProcStart)
         );
     }

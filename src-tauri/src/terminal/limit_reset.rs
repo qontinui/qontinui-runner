@@ -52,10 +52,18 @@ pub(crate) const PARK_WITHOUT_RESET_MS: i64 = 60 * 60 * 1000;
 /// `Esc`, and ONE retry that waits up to another 180 s
 /// (`account_migration::followup`), so the nudge can still be typing about
 /// 7 minutes after the migration. Two more minutes of slack for the probe and
-/// a slow pane. Inside it, the carried stop is left to that nudge — a
-/// reset-continue here could type a second continue into the same idle
-/// prompt; after it, a stop the transcript still ends at was not answered,
-/// and is continued like any other.
+/// a slow pane. Inside it, the carried stop is left to that nudge (parked,
+/// [`ParkReason::MigrationNudgeWait`]); after it, a stop the transcript still
+/// ends at was not answered, and is continued like any other.
+///
+/// The window is NOT what keeps two prompts out of one pane. The follow-up
+/// also types a transcript catch-up, which can wait 20 minutes through busy
+/// turns — far past any window. What excludes a reset-continue for the whole
+/// follow-up is the session's in-flight claim, which the migration hands to
+/// its follow-up and which the follow-up holds until its catch-up has ended
+/// (`account_migration::followup`): a continue that finds it held re-parks
+/// its stop ([`ParkReason::ContinueRetry`]) instead of typing. The window
+/// only spares that re-park churn while the nudge itself may still run.
 pub(crate) const MIGRATION_NUDGE_WINDOW_MS: i64 = 540_000;
 
 /// Typed into a session that stopped at its account's usage limit, once the

@@ -63,7 +63,7 @@ use crate::session::restore_record_emitter::RestoreRecordEmitter;
 use crate::session::snapshot_history::{SnapshotHistory, SnapshotSession, TranscriptProbe};
 
 mod identity_cas;
-pub use identity_cas::{IdentityCas, RekeyOutcome};
+pub use identity_cas::{IdentityCas, RekeyOutcome, SuccessorOutcome};
 
 /// The runner's own app-data root, `~/.qontinui/runner`, keeping the existing
 /// "." fallback for a home-less environment. Base for the instance-scoped
@@ -1125,6 +1125,22 @@ pub struct RunnerRestartUnreported {
     pub detail: String,
 }
 
+/// The durable deltas of one open: the merged record plus every sibling it
+/// superseded — O(1) in the number of sessions, never the whole map.
+fn open_deltas(
+    merged: &TerminalSessionRecord,
+    superseded: &[TerminalSessionRecord],
+) -> Vec<LifecycleDelta> {
+    let mut deltas = Vec::with_capacity(1 + superseded.len());
+    deltas.push(LifecycleDelta::Upsert {
+        rec: Box::new(merged.clone()),
+    });
+    deltas.extend(superseded.iter().map(|r| LifecycleDelta::Upsert {
+        rec: Box::new(r.clone()),
+    }));
+    deltas
+}
+
 /// Pure decision for the close observer (plan D2): should this just-closed
 /// record be reported `work_unreported` because a runner restart orphaned its
 /// continuation?
@@ -1216,7 +1232,9 @@ impl TerminalSessionRecord {
     /// before this constructor existed.
     ///
     /// The one constructor for "this pane now runs a different session" —
-    /// the binder's bind/re-bind (`reconcile::bind_record`) and the account
+    /// the binder's bind/re-bind (`reconcile::bind_record`; the re-bind of a
+    /// confirmed record writes it through
+    /// [`SessionLifecycleStore::open_successor_if_unchanged`]) and the account
     /// migration's `Rebound` correction — so the two never disagree about
     /// what carries over. Copying the old session's record instead carried
     /// its `finished_at` / `handle` / `task_run_id` onto the new id (round-12
@@ -2097,6 +2115,40 @@ impl SessionLifecycleStore {
     /// A brand-new record sets `opened_at == last_seen_at == now`. Atomic-
     /// writes after mutating.
     pub fn record_open(&self, rec: TerminalSessionRecord) {
+        let now = Utc::now().timestamp_millis();
+        let (merged, superseded) = {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on record_open");
+                    return;
+                }
+            };
+            let (merged, superseded) = Self::open_locked(&mut m, rec, now);
+            self.persist(m, &open_deltas(&merged, &superseded));
+            (merged, superseded)
+        };
+        self.finish_open(merged, superseded);
+    }
+
+    /// The post-write half of every open ([`Self::record_open`],
+    /// [`Self::open_successor_if_unchanged`]): the snapshot-history entry and
+    /// the Phase 4 cloud mirror, both AFTER the durable local write and both
+    /// from the MERGED record (origin/confirmation preservation applied).
+    fn finish_open(&self, merged: TerminalSessionRecord, superseded: Vec<TerminalSessionRecord>) {
+        self.snapshot_change(std::iter::once(merged.clone()).chain(superseded));
+        self.mirror_restore_record(&merged);
+    }
+
+    /// The whole mutation of [`Self::record_open`], applied to the map the
+    /// caller holds locked: returns the merged record and every sibling it
+    /// superseded. The caller persists [`open_deltas`] of the two under the
+    /// same lock, then calls [`Self::finish_open`].
+    fn open_locked(
+        m: &mut HashMap<String, TerminalSessionRecord>,
+        rec: TerminalSessionRecord,
+        now: i64,
+    ) -> (TerminalSessionRecord, Vec<TerminalSessionRecord>) {
         // Normalize a stray empty/whitespace-only config_dir to None: it must
         // never become a bogus `CLAUDE_CONFIG_DIR=""` on resume, and the sticky
         // guard below must treat "no account reported" uniformly as None (so an
@@ -2117,7 +2169,6 @@ impl SessionLifecycleStore {
             gate_consuming_device_id: non_empty(rec.gate_consuming_device_id),
             ..rec
         };
-        let now = Utc::now().timestamp_millis();
         // Captured before `rec`'s fields are moved into the entry below — used
         // after the entry mutation to evict any phantom sibling on the same
         // terminal (see the supersede scan further down).
@@ -2130,264 +2181,240 @@ impl SessionLifecycleStore {
         // `observed` bind). `confirmed_at` is `Option<i64>` (Copy) — safe to
         // read here before `rec`'s fields are moved into the entry below.
         let new_is_confirmed = rec.confirmed_at.is_some();
-        let (merged, superseded) = {
-            let mut m = match self.map.lock() {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(error = %e, "session_lifecycle_store: lock poisoned on record_open");
-                    return;
-                }
-            };
-            // W-B: a BRAND-NEW record binding a terminal inherits the spawn-time
-            // device default another open record on that terminal already
-            // carries. The seam records a provisional row at spawn; an account
-            // launcher then types `claude --session-id <its own id>`, whose row
-            // is the one the tenancy report reads — without this it would lose
-            // the value the spawn recorded. A record that already EXISTED (a
-            // resume/restore) never inherits: its spawn was not this terminal's.
-            let is_new_record = !m.contains_key(&rec.claude_session_id);
-            let inherited_spawn_default = if is_new_record
-                && rec.spawn_device_default.is_none()
-                && !new_terminal_id.trim().is_empty()
-            {
-                m.values()
-                    .filter(|o| o.state == "open" && o.terminal_id == new_terminal_id)
-                    .find_map(|o| o.spawn_device_default.clone())
-            } else {
-                None
-            };
-            let entry =
-                m.entry(rec.claude_session_id.clone())
-                    .or_insert_with(|| TerminalSessionRecord {
-                        opened_at: now,
-                        ..rec.clone()
-                    });
-            // Preserve opened_at on an existing record; refresh everything
-            // else and re-open.
-            // config_dir is STICKY (like the `confirmed_at` monotonic guard
-            // below): a later write that omits it — a provider that doesn't
-            // report an account, a zone-move backstop, Gemini — must NOT clobber
-            // a known-good account binding. Take the incoming value only when it
-            // is Some (empty already normalized to None at the top of the fn).
-            if rec.config_dir.is_some() {
-                entry.config_dir = rec.config_dir;
-            }
-            entry.working_dir = rec.working_dir;
-            entry.page_id = rec.page_id;
-            entry.zone_index = rec.zone_index;
-            entry.title = rec.title;
-            // terminal_id is STICKY against an empty/placeholder incoming (like
-            // the `config_dir` guard above): a write that omits the terminal —
-            // an empty/whitespace-only id (a provider that didn't report it)
-            // — must NOT clobber a real binding. Clobbering it
-            // would orphan the row AND dodge the single-tenant-terminal invariant
-            // below (which is gated on a non-empty terminal_id). Take the incoming
-            // value only when it names a terminal.
-            if !rec.terminal_id.trim().is_empty() {
-                entry.terminal_id = rec.terminal_id;
-            }
-            entry.provider = rec.provider;
-            // Unasserted origin (zone-move backstop / boot re-assert) must not
-            // degrade an authoritative binding to reconciled — preserve on
-            // None. The incoming value is normalized so a legacy caller still
-            // passing "pinned"/"guessed" lands as authoritative/reconciled.
-            if let Some(origin) = normalize_origin(rec.origin) {
-                entry.origin = Some(origin);
-            }
-            // Confirmation is monotonic: a provisional re-record (the spawn-time
-            // writer, a zone-move backstop) must NEVER clear a confirmation a
-            // provider hook already set. An incoming `Some` (a hook-sourced write
-            // carrying confirmation) DOES set it. So: take the incoming value when
-            // present, else preserve the existing one.
-            if rec.confirmed_at.is_some() {
-                entry.confirmed_at = rec.confirmed_at;
-            }
-            // The fleet session handle is STICKY like `config_dir`: handle
-            // acquisition is a separate best-effort write
-            // ([`Self::set_handle`]) and virtually no `record_open` caller
-            // knows the handle — a re-record without one (zone-move backstop,
-            // boot re-assert, provider hook) must never clear it. Take the
-            // incoming value only when present.
-            if rec.handle.is_some() {
-                entry.handle = rec.handle;
-            }
-            // The D1 identity fields are STICKY for the same reason
-            // `config_dir` is: they come from sources that are absent far more
-            // often than they are wrong (the live registry only exists while
-            // the process does; the spawn writer knows the account but not the
-            // name; the hook knows neither). Absent ⇒ keep. A caller that
-            // genuinely wants to CHANGE one passes it — last write wins — but
-            // no caller can blank one by omission.
-            if rec.account_label.is_some() {
-                entry.account_label = rec.account_label;
-            }
-            if rec.account_wrapper.is_some() {
-                entry.account_wrapper = rec.account_wrapper;
-            }
-            if rec.session_name.is_some() {
-                entry.session_name = rec.session_name;
-            }
-            if rec.name_source.is_some() {
-                entry.name_source = rec.name_source;
-            }
-            if rec.tenant_id.is_some() {
-                entry.tenant_id = rec.tenant_id;
-            }
-            if rec.task_run_id.is_some() {
-                entry.task_run_id = rec.task_run_id;
-            }
-            if rec.bypass_permissions.is_some() {
-                entry.bypass_permissions = rec.bypass_permissions;
-            }
-            // The restore markers are sticky too: a re-record (the frontend's
-            // post-restore re-assert, a zone move, the provider hook) must not
-            // erase the fact that this record was re-materialized by a boot
-            // restore — that fact is the census's only evidence.
-            if rec.restored_from_boot_at.is_some() {
-                entry.restored_from_boot_at = rec.restored_from_boot_at;
-            }
-            if rec.restore_tier.is_some() {
-                entry.restore_tier = rec.restore_tier;
-            }
-            // The gate identity (plan 2026-10-03 D1) is STICKY: the
-            // session-open hook and the boot-restore re-record write this
-            // record again carrying no gate, and blanking it would leave a
-            // continuation unreportable after a runner crash.
-            if rec.gate_id.is_some() {
-                entry.gate_id = rec.gate_id;
-            }
-            if rec.gate_consuming_device_id.is_some() {
-                entry.gate_consuming_device_id = rec.gate_consuming_device_id;
-            }
-            if rec.gate_bound_boot_ms.is_some() {
-                entry.gate_bound_boot_ms = rec.gate_bound_boot_ms;
-            }
-            // W-B: set ONCE — the default a session was spawned under never
-            // changes, so a re-record can fill an absent value but never replace
-            // a recorded one.
-            if entry.spawn_device_default.is_none() {
-                entry.spawn_device_default = rec.spawn_device_default.or(inherited_spawn_default);
-            }
-            // A CLOSED record re-opening (a resume under the same id) starts a
-            // new run: the previous run's wind-down outcome is not this run's,
-            // and leaving it would let a later close read as "wound down".
-            // An already-open record keeps it (`exit_stuck` / `not_attempted`
-            // are recorded on open records).
-            if entry.state == "closed" {
-                entry.wind_down_outcome = None;
-                entry.wind_down_at = None;
-                entry.wind_down_arm = None;
-            }
-            entry.state = "open".to_string();
-            entry.closed_at = None;
-            entry.close_reason = None;
-            // A (re-)opened session BOUND to a terminal is no longer waiting
-            // for an account choice — the verified resume that re-asserts it
-            // ends the wait. A re-record that leaves the row unbound (a blank
-            // incoming terminal over a held, detached row) is not a bind, so
-            // the hold stays — the same rule as [`Self::rebind_terminal`].
-            if !entry.terminal_id.trim().is_empty() {
-                entry.awaiting_account_since = None;
-            }
-            entry.last_seen_at = now;
-            let merged = entry.clone();
-
-            // Single-tenant-terminal invariant: a PTY terminal hosts at most
-            // ONE live provider session. When a new record that PROVES a real
-            // session owns the terminal binds it, any OTHER still-open record on
-            // the SAME terminal that no provider hook ever confirmed is a
-            // superseded phantom — evict it so restore never resurrects a
-            // session that never ran.
-            //
-            // "Proves a real session" = either AUTHORITATIVE (the runner knows
-            // the id exactly — a pinned/typed `--session-id`) OR CONFIRMED of
-            // ANY origin. The confirmed arm is what closes the launch-agnostic
-            // `observed`-orphan class: a process-anchored, uniquely-correlated
-            // `observed` bind is confirmed the moment its transcript is found,
-            // and that confirmation proves the terminal's real session — so its
-            // unconfirmed siblings are phantoms, evicted here while the terminal
-            // is still alive.
-            //
-            // The split this fixes: the always-on identity seam records a fresh
-            // pinned id at SHELL spawn, but an account/CLI launcher then TYPES
-            // `claude --session-id <its own id>` into that shell, so the seam's
-            // row and the launcher's row bind the same terminal under two ids —
-            // the seam row is the orphan (unconfirmed, no transcript).
-            //
-            // Two eviction arms, distinguished so the registry + logs stay
-            // readable:
-            //   * UNCONFIRMED sibling → `"superseded"` — the phantom seam row
-            //     above. Retired by ANY authoritative-or-confirmed incoming.
-            //   * CONFIRMED sibling → `"superseded-terminal-reuse"` — a PRIOR
-            //     real run whose exit-close never fired (crash / missed poll) on
-            //     a PTY that a long-lived shell then reused for the next `claude`
-            //     run. A terminal hosts ONE live session at a time, so when a NEW
-            //     CONFIRMED session binds it the prior confirmed run is a
-            //     superseded previous tenant and must be closed — otherwise these
-            //     accumulate as stale `open` confirmed rows and collapse onto one
-            //     terminal at restore (the P4 mass-strand). Gated on
-            //     `new_is_confirmed`: only a NEW CONFIRMED binding retires a prior
-            //     confirmed sibling — an authoritative-but-UNCONFIRMED incoming
-            //     (itself not yet proven) must NOT evict a confirmed row.
-            let mut superseded: Vec<TerminalSessionRecord> = Vec::new();
-            if (new_is_authoritative || new_is_confirmed) && !new_terminal_id.is_empty() {
-                for other in m.values_mut() {
-                    // A row held for an account choice is never a sibling: the
-                    // hold detached its terminal, so it cannot share this one.
-                    if other.claude_session_id == new_id
-                        || other.terminal_id != new_terminal_id
-                        || other.state != "open"
-                    {
-                        continue;
-                    }
-                    if other.confirmed_at.is_none() {
-                        other.state = "closed".to_string();
-                        other.closed_at = Some(now);
-                        other.close_reason = Some(CLOSE_REASON_SUPERSEDED.to_string());
-                        // A closed record's restore can never be retried — see
-                        // `reap_restore_marker_on_close`.
-                        reap_restore_marker_on_close(other);
-                        superseded.push(other.clone());
-                        info!(
-                            terminal_id = %new_terminal_id,
-                            superseded = %other.claude_session_id,
-                            by = %new_id,
-                            "session-restore: evicted unconfirmed phantom sibling — new authoritative session bound the terminal"
-                        );
-                    } else if new_is_confirmed {
-                        other.state = "closed".to_string();
-                        other.closed_at = Some(now);
-                        other.close_reason =
-                            Some(CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE.to_string());
-                        // A closed record's restore can never be retried — see
-                        // `reap_restore_marker_on_close`.
-                        reap_restore_marker_on_close(other);
-                        superseded.push(other.clone());
-                        info!(
-                            terminal_id = %new_terminal_id,
-                            superseded = %other.claude_session_id,
-                            by = %new_id,
-                            "session-restore: retired prior confirmed session on a reused terminal — new confirmed session bound it"
-                        );
-                    }
-                }
-            }
-            // O(1) durable write: the merged record plus any sibling this open
-            // superseded — never the whole map.
-            let mut deltas = Vec::with_capacity(1 + superseded.len());
-            deltas.push(LifecycleDelta::Upsert {
-                rec: Box::new(merged.clone()),
-            });
-            deltas.extend(superseded.iter().map(|r| LifecycleDelta::Upsert {
-                rec: Box::new(r.clone()),
-            }));
-            self.persist(m, &deltas);
-            (merged, superseded)
+        // W-B: a BRAND-NEW record binding a terminal inherits the spawn-time
+        // device default another open record on that terminal already
+        // carries. The seam records a provisional row at spawn; an account
+        // launcher then types `claude --session-id <its own id>`, whose row
+        // is the one the tenancy report reads — without this it would lose
+        // the value the spawn recorded. A record that already EXISTED (a
+        // resume/restore) never inherits: its spawn was not this terminal's.
+        let is_new_record = !m.contains_key(&rec.claude_session_id);
+        let inherited_spawn_default = if is_new_record
+            && rec.spawn_device_default.is_none()
+            && !new_terminal_id.trim().is_empty()
+        {
+            m.values()
+                .filter(|o| o.state == "open" && o.terminal_id == new_terminal_id)
+                .find_map(|o| o.spawn_device_default.clone())
+        } else {
+            None
         };
-        self.snapshot_change(std::iter::once(merged.clone()).chain(superseded));
-        // Phase 4 cloud mirror — emit AFTER the durable local write, from
-        // the MERGED record (origin/confirmation preservation applied).
-        self.mirror_restore_record(&merged);
+        let entry =
+            m.entry(rec.claude_session_id.clone())
+                .or_insert_with(|| TerminalSessionRecord {
+                    opened_at: now,
+                    ..rec.clone()
+                });
+        // Preserve opened_at on an existing record; refresh everything
+        // else and re-open.
+        // config_dir is STICKY (like the `confirmed_at` monotonic guard
+        // below): a later write that omits it — a provider that doesn't
+        // report an account, a zone-move backstop, Gemini — must NOT clobber
+        // a known-good account binding. Take the incoming value only when it
+        // is Some (empty already normalized to None at the top of the fn).
+        if rec.config_dir.is_some() {
+            entry.config_dir = rec.config_dir;
+        }
+        entry.working_dir = rec.working_dir;
+        entry.page_id = rec.page_id;
+        entry.zone_index = rec.zone_index;
+        entry.title = rec.title;
+        // terminal_id is STICKY against an empty/placeholder incoming (like
+        // the `config_dir` guard above): a write that omits the terminal —
+        // an empty/whitespace-only id (a provider that didn't report it)
+        // — must NOT clobber a real binding. Clobbering it
+        // would orphan the row AND dodge the single-tenant-terminal invariant
+        // below (which is gated on a non-empty terminal_id). Take the incoming
+        // value only when it names a terminal.
+        if !rec.terminal_id.trim().is_empty() {
+            entry.terminal_id = rec.terminal_id;
+        }
+        entry.provider = rec.provider;
+        // Unasserted origin (zone-move backstop / boot re-assert) must not
+        // degrade an authoritative binding to reconciled — preserve on
+        // None. The incoming value is normalized so a legacy caller still
+        // passing "pinned"/"guessed" lands as authoritative/reconciled.
+        if let Some(origin) = normalize_origin(rec.origin) {
+            entry.origin = Some(origin);
+        }
+        // Confirmation is monotonic: a provisional re-record (the spawn-time
+        // writer, a zone-move backstop) must NEVER clear a confirmation a
+        // provider hook already set. An incoming `Some` (a hook-sourced write
+        // carrying confirmation) DOES set it. So: take the incoming value when
+        // present, else preserve the existing one.
+        if rec.confirmed_at.is_some() {
+            entry.confirmed_at = rec.confirmed_at;
+        }
+        // The fleet session handle is STICKY like `config_dir`: handle
+        // acquisition is a separate best-effort write
+        // ([`Self::set_handle`]) and virtually no `record_open` caller
+        // knows the handle — a re-record without one (zone-move backstop,
+        // boot re-assert, provider hook) must never clear it. Take the
+        // incoming value only when present.
+        if rec.handle.is_some() {
+            entry.handle = rec.handle;
+        }
+        // The D1 identity fields are STICKY for the same reason
+        // `config_dir` is: they come from sources that are absent far more
+        // often than they are wrong (the live registry only exists while
+        // the process does; the spawn writer knows the account but not the
+        // name; the hook knows neither). Absent ⇒ keep. A caller that
+        // genuinely wants to CHANGE one passes it — last write wins — but
+        // no caller can blank one by omission.
+        if rec.account_label.is_some() {
+            entry.account_label = rec.account_label;
+        }
+        if rec.account_wrapper.is_some() {
+            entry.account_wrapper = rec.account_wrapper;
+        }
+        if rec.session_name.is_some() {
+            entry.session_name = rec.session_name;
+        }
+        if rec.name_source.is_some() {
+            entry.name_source = rec.name_source;
+        }
+        if rec.tenant_id.is_some() {
+            entry.tenant_id = rec.tenant_id;
+        }
+        if rec.task_run_id.is_some() {
+            entry.task_run_id = rec.task_run_id;
+        }
+        if rec.bypass_permissions.is_some() {
+            entry.bypass_permissions = rec.bypass_permissions;
+        }
+        // The restore markers are sticky too: a re-record (the frontend's
+        // post-restore re-assert, a zone move, the provider hook) must not
+        // erase the fact that this record was re-materialized by a boot
+        // restore — that fact is the census's only evidence.
+        if rec.restored_from_boot_at.is_some() {
+            entry.restored_from_boot_at = rec.restored_from_boot_at;
+        }
+        if rec.restore_tier.is_some() {
+            entry.restore_tier = rec.restore_tier;
+        }
+        // The gate identity (plan 2026-10-03 D1) is STICKY: the
+        // session-open hook and the boot-restore re-record write this
+        // record again carrying no gate, and blanking it would leave a
+        // continuation unreportable after a runner crash.
+        if rec.gate_id.is_some() {
+            entry.gate_id = rec.gate_id;
+        }
+        if rec.gate_consuming_device_id.is_some() {
+            entry.gate_consuming_device_id = rec.gate_consuming_device_id;
+        }
+        if rec.gate_bound_boot_ms.is_some() {
+            entry.gate_bound_boot_ms = rec.gate_bound_boot_ms;
+        }
+        // W-B: set ONCE — the default a session was spawned under never
+        // changes, so a re-record can fill an absent value but never replace
+        // a recorded one.
+        if entry.spawn_device_default.is_none() {
+            entry.spawn_device_default = rec.spawn_device_default.or(inherited_spawn_default);
+        }
+        // A CLOSED record re-opening (a resume under the same id) starts a
+        // new run: the previous run's wind-down outcome is not this run's,
+        // and leaving it would let a later close read as "wound down".
+        // An already-open record keeps it (`exit_stuck` / `not_attempted`
+        // are recorded on open records).
+        if entry.state == "closed" {
+            entry.wind_down_outcome = None;
+            entry.wind_down_at = None;
+            entry.wind_down_arm = None;
+        }
+        entry.state = "open".to_string();
+        entry.closed_at = None;
+        entry.close_reason = None;
+        // A (re-)opened session BOUND to a terminal is no longer waiting
+        // for an account choice — the verified resume that re-asserts it
+        // ends the wait. A re-record that leaves the row unbound (a blank
+        // incoming terminal over a held, detached row) is not a bind, so
+        // the hold stays — the same rule as [`Self::rebind_terminal`].
+        if !entry.terminal_id.trim().is_empty() {
+            entry.awaiting_account_since = None;
+        }
+        entry.last_seen_at = now;
+        let merged = entry.clone();
+
+        // Single-tenant-terminal invariant: a PTY terminal hosts at most
+        // ONE live provider session. When a new record that PROVES a real
+        // session owns the terminal binds it, any OTHER still-open record on
+        // the SAME terminal that no provider hook ever confirmed is a
+        // superseded phantom — evict it so restore never resurrects a
+        // session that never ran.
+        //
+        // "Proves a real session" = either AUTHORITATIVE (the runner knows
+        // the id exactly — a pinned/typed `--session-id`) OR CONFIRMED of
+        // ANY origin. The confirmed arm is what closes the launch-agnostic
+        // `observed`-orphan class: a process-anchored, uniquely-correlated
+        // `observed` bind is confirmed the moment its transcript is found,
+        // and that confirmation proves the terminal's real session — so its
+        // unconfirmed siblings are phantoms, evicted here while the terminal
+        // is still alive.
+        //
+        // The split this fixes: the always-on identity seam records a fresh
+        // pinned id at SHELL spawn, but an account/CLI launcher then TYPES
+        // `claude --session-id <its own id>` into that shell, so the seam's
+        // row and the launcher's row bind the same terminal under two ids —
+        // the seam row is the orphan (unconfirmed, no transcript).
+        //
+        // Two eviction arms, distinguished so the registry + logs stay
+        // readable:
+        //   * UNCONFIRMED sibling → `"superseded"` — the phantom seam row
+        //     above. Retired by ANY authoritative-or-confirmed incoming.
+        //   * CONFIRMED sibling → `"superseded-terminal-reuse"` — a PRIOR
+        //     real run whose exit-close never fired (crash / missed poll) on
+        //     a PTY that a long-lived shell then reused for the next `claude`
+        //     run. A terminal hosts ONE live session at a time, so when a NEW
+        //     CONFIRMED session binds it the prior confirmed run is a
+        //     superseded previous tenant and must be closed — otherwise these
+        //     accumulate as stale `open` confirmed rows and collapse onto one
+        //     terminal at restore (the P4 mass-strand). Gated on
+        //     `new_is_confirmed`: only a NEW CONFIRMED binding retires a prior
+        //     confirmed sibling — an authoritative-but-UNCONFIRMED incoming
+        //     (itself not yet proven) must NOT evict a confirmed row.
+        let mut superseded: Vec<TerminalSessionRecord> = Vec::new();
+        if (new_is_authoritative || new_is_confirmed) && !new_terminal_id.is_empty() {
+            for other in m.values_mut() {
+                // A row held for an account choice is never a sibling: the
+                // hold detached its terminal, so it cannot share this one.
+                if other.claude_session_id == new_id
+                    || other.terminal_id != new_terminal_id
+                    || other.state != "open"
+                {
+                    continue;
+                }
+                if other.confirmed_at.is_none() {
+                    other.state = "closed".to_string();
+                    other.closed_at = Some(now);
+                    other.close_reason = Some(CLOSE_REASON_SUPERSEDED.to_string());
+                    // A closed record's restore can never be retried — see
+                    // `reap_restore_marker_on_close`.
+                    reap_restore_marker_on_close(other);
+                    superseded.push(other.clone());
+                    info!(
+                        terminal_id = %new_terminal_id,
+                        superseded = %other.claude_session_id,
+                        by = %new_id,
+                        "session-restore: evicted unconfirmed phantom sibling — new authoritative session bound the terminal"
+                    );
+                } else if new_is_confirmed {
+                    other.state = "closed".to_string();
+                    other.closed_at = Some(now);
+                    other.close_reason = Some(CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE.to_string());
+                    // A closed record's restore can never be retried — see
+                    // `reap_restore_marker_on_close`.
+                    reap_restore_marker_on_close(other);
+                    superseded.push(other.clone());
+                    info!(
+                        terminal_id = %new_terminal_id,
+                        superseded = %other.claude_session_id,
+                        by = %new_id,
+                        "session-restore: retired prior confirmed session on a reused terminal — new confirmed session bound it"
+                    );
+                }
+            }
+        }
+        (merged, superseded)
     }
 
     /// Mark an open session closed. No-op (no error) if the session is
@@ -2652,7 +2679,8 @@ impl SessionLifecycleStore {
     /// PTYs whose session has moved to a new pane and whose close is still
     /// expected. Read by the duplicate-host detector
     /// ([`crate::session::duplicate_hosts`]) to exclude the account
-    /// migration's own hand-off window. Empty on a poisoned lock (the detector
+    /// migration's own hand-off (held for the liveness proof, then a tail
+    /// window). Empty on a poisoned lock (the detector
     /// then simply excludes less, never more).
     pub fn superseded_terminal_ids(&self) -> HashSet<String> {
         self.superseded_terminals

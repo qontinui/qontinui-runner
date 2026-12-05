@@ -25,9 +25,25 @@
 //! 4. **The catch-up**: when the rescued tail holds task notifications or
 //!    operator prompts, ONE bounded single-line message through the same idle
 //!    watcher, waiting through the nudge's turn rather than standing down on
-//!    it — unless `auto_continue_after_migration` is off, when nothing is
-//!    typed (the tail is still saved and reported). Then
+//!    it — unless `auto_continue_after_migration` is off, or the nudge was
+//!    reported stalled, when nothing is typed (the tail is still saved and
+//!    reported; a stalled pane is not one to wait 20 minutes on). Then
 //!    `session-account-migration-tail` reports the tail.
+//!
+//! ## The session stays claimed while anything may be typed
+//!
+//! When the follow-up will type (`auto_continue_after_migration` on), it holds
+//! the migration's own in-flight claim ([`super::MigrationInFlight`], handed
+//! over by `confirm_migration` with no gap) from before the delta-sync gate
+//! until the catch-up has ended ([`spawn_post_migration`]). The catch-up can
+//! wait 20 minutes through busy turns: unclaimed, a usage-limit
+//! reset-continue (`limit_reset`, whose window is far shorter) or a second
+//! migration could type into, or retire, the pane meanwhile, and both
+//! prompts would submit at the next idle. Claimed, a reset-continue is
+//! refused and re-parks its stop, and a migration, the resume door and the
+//! respawn receiver are refused, until the follow-up ends. Every wait here
+//! ends when the pane goes away, so a dead pane does not keep the session
+//! held.
 //!
 //! Every screen rule reads the pane's BOTTOM rows only
 //! ([`crate::terminal::usage_limit::bottom_rows_text`]): a banner or a spinner
@@ -44,13 +60,13 @@
 //! | `transcriptTailLines`, `transcriptTailUnparseable` | counts; `null` when the tail is UNKNOWN (never 0) |
 //! | `transcriptTailTruncated` | the read hit its byte bound; `null` when UNKNOWN |
 //! | `transcriptTailPath` | where the tail was saved, when it was |
-//! | `transcriptTailDelivery` | `none_to_deliver` / `delivered` / `submit_failed` / `gave_up` (the idle watcher stood down without submitting) / `skipped_auto_continue_off`; `null` when the tail is UNKNOWN |
+//! | `transcriptTailDelivery` | `none_to_deliver` / `delivered` / `submit_failed` / `gave_up` (the idle watcher stood down without submitting, or the nudge stalled so it was not attempted) / `skipped_auto_continue_off`; `null` when the tail is UNKNOWN |
 //! | `transcriptTailDelivered` | `transcriptTailDelivery == "delivered"` |
 //!
 //! The decisions are pure ([`decide_stall`], [`screen_shows_limit_wait`],
 //! [`esc_still_warranted`], [`nudge_step`], [`evidence_line`],
 //! [`screen_excerpt`], [`stall_finding_body`], [`catch_up_plan`],
-//! [`tail_event`]); the rest is wiring.
+//! [`catch_up_after_nudge`], [`tail_event`]); the rest is wiring.
 
 use serde_json::json;
 use tauri::Emitter;
@@ -95,17 +111,40 @@ pub(crate) struct PostMigration {
 /// Run the follow-up detached, gated on the step-4b delta sync's report
 /// (`sync_done`; `None` when no sync runs). Best-effort throughout: nothing
 /// here reaches the migration's own result.
+///
+/// `claim` is the migration's in-flight claim, handed over when the follow-up
+/// will type (see the module doc): held for the whole follow-up, released when
+/// it ends — or with the task, if it is cancelled.
 pub(crate) fn spawn_post_migration(
     p: PostMigration,
     sync_done: Option<tokio::sync::oneshot::Receiver<DeltaSyncOutcome>>,
+    claim: Option<super::MigrationInFlight>,
 ) {
     let terminal_id = p.new_terminal_id.clone();
-    tauri::async_runtime::spawn(super::run_after_delta_sync(
+    tauri::async_runtime::spawn(run_claimed(
         terminal_id,
         sync_done,
         super::NUDGE_SYNC_WAIT,
+        claim,
         move |gate| run(p, gate),
     ));
+}
+
+/// The follow-up's whole future: `then` gated on the delta sync
+/// ([`super::run_after_delta_sync`]), with `claim` held from before the gate
+/// until `then` has ended. Free of the app so the hold is testable.
+async fn run_claimed<D, DF>(
+    terminal_id: String,
+    sync_done: Option<tokio::sync::oneshot::Receiver<DeltaSyncOutcome>>,
+    deadline: std::time::Duration,
+    claim: Option<super::MigrationInFlight>,
+    then: D,
+) where
+    D: FnOnce(SyncGate) -> DF,
+    DF: std::future::Future<Output = ()>,
+{
+    let _claim = claim;
+    super::run_after_delta_sync(terminal_id, sync_done, deadline, then).await;
 }
 
 async fn run(p: PostMigration, gate: SyncGate) {
@@ -120,6 +159,7 @@ async fn run(p: PostMigration, gate: SyncGate) {
         );
         None
     };
+    let mut nudge_stalled = false;
     if p.auto_continue {
         let carried = p.carried.clone();
         let text = super::nudge_text_after_sync(
@@ -128,12 +168,21 @@ async fn run(p: PostMigration, gate: SyncGate) {
             move || super::resumable_subagents_after_sync(carried),
         )
         .await;
-        nudge_with_stall_recovery(&p, &text).await;
+        nudge_stalled = nudge_with_stall_recovery(&p, &text).await == NudgeEnd::Stalled;
     }
 
-    let delivery = match catch_up_plan(tail.as_ref(), p.auto_continue) {
+    let plan = catch_up_after_nudge(catch_up_plan(tail.as_ref(), p.auto_continue), nudge_stalled);
+    let delivery = match plan {
         CatchUpPlan::Unknown => None,
         CatchUpPlan::NoneToDeliver => Some(TailDelivery::NoneToDeliver),
+        CatchUpPlan::SkipNudgeStalled => {
+            warn!(
+                terminal_id = %p.new_terminal_id,
+                session = %p.claude_session_id,
+                "migration tail catch-up NOT typed — the continue nudge was reported stalled, so the pane is not waited on; the rescued lines are on disk under <sid>/migration-tail/"
+            );
+            Some(TailDelivery::GaveUp)
+        }
         CatchUpPlan::SkipAutoContinueOff => {
             info!(
                 terminal_id = %p.new_terminal_id,
@@ -211,6 +260,11 @@ pub(crate) enum CatchUpPlan {
     /// runner types nothing into the resumed session (2026-10-23 review fix
     /// 13). The tail is still saved and the event still sent.
     SkipAutoContinueOff,
+    /// Something to deliver, but the continue nudge was reported stalled:
+    /// nothing is typed, and the session is not held for the catch-up's long
+    /// wait on a pane that is stuck ([`catch_up_after_nudge`]). Reported as
+    /// [`TailDelivery::GaveUp`].
+    SkipNudgeStalled,
     /// Type this ONE message once the pane is idle.
     Deliver(String),
 }
@@ -230,14 +284,28 @@ pub(crate) fn catch_up_plan(tail: Option<&TailRescue>, auto_continue: bool) -> C
     }
 }
 
+/// Pure: the catch-up plan once the nudge has ended. A stalled nudge turns a
+/// `Deliver` into [`CatchUpPlan::SkipNudgeStalled`]: the stall is already
+/// reported, the pane sits on a screen the idle watcher would not type into,
+/// and waiting [`CATCH_UP_WAIT`] on it would hold the session's in-flight
+/// claim — refusing the second migration an exhausted destination needs —
+/// for 20 minutes. Every other plan stands.
+pub(crate) fn catch_up_after_nudge(plan: CatchUpPlan, nudge_stalled: bool) -> CatchUpPlan {
+    match plan {
+        CatchUpPlan::Deliver(_) if nudge_stalled => CatchUpPlan::SkipNudgeStalled,
+        other => other,
+    }
+}
+
 /// How the tail's catch-up ended — `transcriptTailDelivery`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TailDelivery {
     NoneToDeliver,
     Delivered,
     SubmitFailed,
-    /// The idle watcher stood down without submitting: its deadline passed,
-    /// or the pane went away.
+    /// The idle watcher stood down without submitting (its deadline passed,
+    /// or the pane went away), or the catch-up was not attempted because the
+    /// continue nudge was reported stalled.
     GaveUp,
     SkippedAutoContinueOff,
 }
@@ -666,9 +734,18 @@ async fn probe_exhaustion(config_dir: &str) -> Exhaustion {
     }
 }
 
+/// How the continue nudge ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NudgeEnd {
+    /// Delivered, or moot (the session picked itself up, or the pane is gone).
+    Done,
+    /// Reported stalled ([`report_stalled`]).
+    Stalled,
+}
+
 /// Deliver the nudge; on a give-up, capture and log the screen, then either
 /// `Esc` + retry once or report the stall.
-async fn nudge_with_stall_recovery(p: &PostMigration, nudge: &str) {
+async fn nudge_with_stall_recovery(p: &PostMigration, nudge: &str) -> NudgeEnd {
     let mut retried = false;
     let mut esc_sent = false;
     loop {
@@ -679,11 +756,11 @@ async fn nudge_with_stall_recovery(p: &PostMigration, nudge: &str) {
         };
         let outcome = prompt_when_idle(&p.new_terminal_id, nudge, label, IdleWait::NUDGE).await;
         let last_refusal = match nudge_step(outcome) {
-            NudgeStep::Done => return,
+            NudgeStep::Done => return NudgeEnd::Done,
             NudgeStep::Stalled(reason) => {
                 let screen = pane_screen(&p.new_terminal_id);
                 report_stalled(p, reason, screen.as_ref(), esc_sent).await;
-                return;
+                return NudgeEnd::Stalled;
             }
             NudgeStep::GaveUp { last_refusal } => last_refusal,
         };
@@ -711,7 +788,7 @@ async fn nudge_with_stall_recovery(p: &PostMigration, nudge: &str) {
                         warn!(terminal_id = %p.new_terminal_id, error = %e, "continue nudge: the one Esc could not be written");
                         report_stalled(p, StallReason::EscNotDelivered, fresh.as_ref(), false)
                             .await;
-                        return;
+                        return NudgeEnd::Stalled;
                     }
                     esc_sent = true;
                     info!(
@@ -731,7 +808,7 @@ async fn nudge_with_stall_recovery(p: &PostMigration, nudge: &str) {
             }
             StallAction::Stalled(reason) => {
                 report_stalled(p, reason, screen.as_ref(), esc_sent).await;
-                return;
+                return NudgeEnd::Stalled;
             }
         }
     }

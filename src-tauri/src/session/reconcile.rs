@@ -87,7 +87,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::process_capture::process_tree::ProcessSnapshot;
-use crate::session::claude_activity::{read_provider_rows, ProviderRowValidity};
+use crate::session::claude_activity::{read_provider_rows, ProviderAnchor, ProviderRowValidity};
 use crate::session::claude_session_registry::RawRegistry;
 use crate::session::duplicate_hosts::HandoffExclusions;
 use crate::session::session_lifecycle_store::{
@@ -252,7 +252,10 @@ const START_ANCHOR_SKEW_SECS: i64 = 5;
 ///   A row that DISAGREES with the argv id discards the argv id first, so the
 ///   `cmdline_id_live_owner` guard (which is about the argv id) does not apply
 ///   to it; a row whose id another live pane also runs, or a migration
-///   hand-off pane, never reaches this fn ([`provider_rung::binder_exclusion`]).
+///   hand-off pane, never reaches this fn ([`provider_rung::binder_exclusion`]),
+///   and neither does a row whose id's open record sits on another live,
+///   anchored pane not proven (by its own valid row) to run a different id —
+///   rung 2½'s live-owner guard, applied by [`run_reconcile_with_provider`].
 ///
 /// `anchor_start_unix` is the claude anchor's creation time (epoch seconds);
 /// `claimed_ids` are session ids already bound to OTHER live terminals — removing
@@ -653,21 +656,63 @@ pub fn run_reconcile_with_provider<I: TranscriptIndex>(
         let candidates = index.candidates_for(&pty.working_dir);
         // Read per terminal, not once per pass: a bind earlier in this pass may
         // already have moved the row.
+        //
+        // The owner's own VALID provider row outranks its argv here as it does
+        // for binding (fix 6): an owner whose row names this session runs it
+        // whatever its launch argv says, and one whose row names another does
+        // not. Without the first half, a record rung 2½ had moved onto a pane
+        // launched as `--resume P` was moved straight back by the next pane's
+        // stale argv (2026-12 review A7).
         let cmdline_id_live_owner: Option<String> = cmdline_sid
             .and_then(|sid| store.get(sid))
             .filter(|r| {
                 r.state == "open"
                     && anchored_terminal_pids
                         .get(r.terminal_id.as_str())
-                        .is_some_and(|owner_pid| {
-                            cmdline_ids
+                        .is_some_and(|owner_pid| match provider_rows.get(owner_pid) {
+                            Some(owner_row) => Some(owner_row.session_id.as_str()) == cmdline_sid,
+                            None => cmdline_ids
                                 .get(owner_pid)
-                                .is_none_or(|owner_sid| Some(owner_sid.as_str()) == cmdline_sid)
+                                .is_none_or(|owner_sid| Some(owner_sid.as_str()) == cmdline_sid),
                         })
             })
             .map(|r| r.terminal_id);
         let via_provider =
             provider_row.is_some_and(|row| cmdline_sid.is_none_or(|id| id != row.session_id));
+        // Rung 2½'s live-owner guard (A7), the twin of rung 2's: a row's id
+        // whose open record sits on ANOTHER live, anchored pane is not moved
+        // here unless that pane is PROVEN to run a different id — its own
+        // valid row names one. Its argv does not prove it (the argv is exactly
+        // what a valid row outranks), and an owner with no valid row may still
+        // run the session: moving the record would hand the next pass's rung 2
+        // a reason to move it back, every tick.
+        if via_provider {
+            if let Some(owner) = provider_row
+                .and_then(|row| store.get(&row.session_id))
+                .filter(|r| {
+                    r.state == "open"
+                        && r.terminal_id != pty.terminal_id
+                        && anchored_terminal_pids
+                            .get(r.terminal_id.as_str())
+                            .is_some_and(|owner_pid| {
+                                provider_rows.get(owner_pid).is_none_or(|owner_row| {
+                                    owner_row.session_id == r.claude_session_id
+                                })
+                            })
+                })
+                .map(|r| r.terminal_id)
+            {
+                tracing::debug!(
+                    terminal_id = %pty.terminal_id,
+                    owner_terminal = %owner,
+                    "session binder: provider-row bind withheld — the session's record sits on another live pane not proven to run a different id"
+                );
+                actions.push(ReconcileAction::LeaveAlone {
+                    terminal_id: pty.terminal_id.clone(),
+                });
+                continue;
+            }
+        }
         let action = decide_bind_for_live_pty(
             pty,
             existing.as_ref(),
@@ -1346,7 +1391,10 @@ pub fn refresh_titles<N: ProviderSessionIndex>(
 /// Phase 4): for the same reason — a confirmed fleet never enters the bind
 /// pass — an in-pane `/clear` / `/resume` or a rung-3 mis-bind is only
 /// correctable here. The re-bind runs first so the title refresh then sees the
-/// corrected record.
+/// corrected record. It is the ONE owner of a confirmed record whose pane now
+/// runs another id: [`identity_repair`] re-keys only unconfirmed records (see
+/// `provider_rung`'s module doc), and only when something is planned does it
+/// read the anchors' argv, for the re-key's argv guard.
 pub async fn refresh_titles_pass(
     store: &SessionLifecycleStore,
     live: &[LivePty],
@@ -1388,10 +1436,19 @@ pub async fn refresh_titles_pass(
                 tracing::debug!(error = %e, "session binder: re-bind transcript probe did not complete — deferring");
                 vec![false; n]
             });
-            // Re-checked against the store as it is AFTER the await.
+            // The identity repair's argv guard: every live anchor's argv, in
+            // one targeted query, read only when something is planned.
+            let argv = identity_repair::AnchorArgvIds::read_anchors(
+                live.iter()
+                    .filter_map(|p| Some((p.terminal_id.clone(), p.ai_pid?)))
+                    .collect(),
+            )
+            .await;
+            // Re-checked against the store as it is AFTER the awaits.
             apply_registry_rebinds(
                 store,
                 planned.into_iter().zip(found).collect(),
+                &argv,
                 chrono::Utc::now().timestamp_millis(),
             )
         }
@@ -1435,9 +1492,21 @@ pub struct TitlesPassOutcome {
 /// The valid provider-registry rows of ONE tick, keyed by terminal id: the
 /// STRICT [`provider_row_validity`](crate::session::claude_activity::provider_row_validity)
 /// verdict for each live PTY's claude anchor pid. Computed once per tick (off
-/// the async executor) and handed to the bind pass's rung-2 pre-emption, to
-/// the coord re-key and to [`identity_repair`], so all three read the same
-/// answer.
+/// the async executor) and handed to the coord re-key and to
+/// [`identity_repair`], so those two read the same verdicts.
+///
+/// The bind pass's rung 2½, the confirmed-record re-bind and the duplicate-host
+/// detector read a DIFFERENT input — the tick's raw registry read, validated by
+/// [`registry_row_validity`](crate::session::claude_session_registry::registry_row_validity)
+/// ([`valid_rows_for_ptys`]) — so the two sets can still differ where the two
+/// READS do: a file written or deleted between them, a config dir one read
+/// listed and the other did not, a pid with several valid files. What can no
+/// longer differ is the VERDICT on one row: both functions reduce to one clock
+/// rule,
+/// [`proc_start_validity`](crate::session::claude_session_registry::proc_start_validity)
+/// (2026-12 review A8). The ownership split between the identity repair's
+/// re-key and the confirmed re-bind (unconfirmed vs confirmed records) keeps a
+/// difference between the reads from making them act on one record twice.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProviderRows {
     by_terminal: HashMap<String, ProviderEntry>,
@@ -1520,17 +1589,21 @@ pub fn compute_provider_rows_blocking(
 ) -> ProviderRows {
     let snapshot = look.snapshot();
     let anchored = anchor_live_ptys(live, look);
-    let pids: Vec<(u32, Option<i64>)> = anchored
+    let anchors: Vec<ProviderAnchor> = anchored
         .iter()
         .filter_map(|p| {
             let pid = p.ai_pid?;
-            Some((pid, snapshot.creation_times.get(&pid).copied()))
+            Some(ProviderAnchor {
+                pid,
+                creation_secs: snapshot.creation_times.get(&pid).copied(),
+                creation_filetime: snapshot.creation_filetimes.get(&pid).copied(),
+            })
         })
         .collect();
-    if pids.is_empty() {
+    if anchors.is_empty() {
         return ProviderRows::default();
     }
-    let verdicts = read_provider_rows(&config_dirs(), &pids);
+    let verdicts = read_provider_rows(&config_dirs(), &anchors);
     ProviderRows::from_entries(anchored.iter().filter_map(|p| {
         let pid = p.ai_pid?;
         let verdict = verdicts.get(&pid)?.clone();
@@ -2302,6 +2375,12 @@ mod tests {
             stale: false,
             parent_map: HashMap::from([(1, vec![31524])]),
             creation_times: HashMap::from([(31524, created)]),
+            // The anchor's exact FILETIME: a win32 row is compared with it
+            // and nothing coarser (the one validity rule, review A8).
+            creation_filetimes: HashMap::from([(
+                31524,
+                ((created + 11_644_473_600) as u64) * 10_000_000,
+            )]),
             ..Default::default()
         };
         let rows = compute_provider_rows_blocking(
