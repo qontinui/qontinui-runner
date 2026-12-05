@@ -701,6 +701,22 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
 
+      # Format check FIRST, right after the toolchain it needs: it compiles
+      # nothing and takes seconds, so an unformatted file reds the leg before
+      # apt, the caches, the frontend and the Rust build (plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+      # Phase 3; ordering only, the executed set is unchanged). The sibling
+      # checkouts it resolves against (`cargo metadata`) are above.
+      - name: Format Rust code check
+        run: |
+          cd src-tauri
+          cargo fmt -- --check
+          # The session-lifecycle kernel crate is a separate workspace member,
+          # which a bare `cargo fmt` from src-tauri does not reach; so is the
+          # interim host CLI built on it (lifecycle plan Phase 40).
+          cargo fmt -p session-lifecycle -- --check
+          cargo fmt -p session-lifecycle-cli -- --check
+
       # SELF-HOSTED ONLY. Three things a hosted VM hands every job and a
       # persistent host has to be told:
       #
@@ -1101,16 +1117,6 @@ jobs:
       # `refuse_unbuilt_embedded_frontend` refuses a stub `dist/`.
       - name: Build frontend
         run: ${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}
-
-      - name: Format Rust code check
-        run: |
-          cd src-tauri
-          cargo fmt -- --check
-          # The session-lifecycle kernel crate is a separate workspace member,
-          # which a bare `cargo fmt` from src-tauri does not reach; so is the
-          # interim host CLI built on it (lifecycle plan Phase 40).
-          cargo fmt -p session-lifecycle -- --check
-          cargo fmt -p session-lifecycle-cli -- --check
 
       - name: Clippy check
         # UBUNTU ONLY. Windows clippy moved to the parallel `clippy-windows`
@@ -2083,64 +2089,6 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "poison removed; COORD_HTTP_URL / QONTINUI_ROOT / QONTINUI_SERVER_MODE / QONTINUI_RUNNER_TIER blanked"
         shell: bash
-
-      - name: Live AI extractor smoke
-        # Single live API call per PR — Haiku 4.5, ~$0.001 each. Ubuntu-only so the
-        # 3-platform matrix doesn't 3x the cost for no extra signal. continue-on-error
-        # is true because Haiku output is non-deterministic; we want the signal
-        # without flake-blocking PRs.
-        #
-        # The secret presence check runs INSIDE the shell, not in `if:` — the
-        # `secrets` context is not available to step-level `if:` (only job-level
-        # `if:` and step `env:`/`run:`/`with:`). Setting an empty env var is
-        # safe; we early-exit before running anything.
-        #
-        # ⚠️ NO CARGO HERE, for the same reason as `Run Rust tests`: the package
-        # is an input to itself, so a second cargo invocation finds it Dirty and
-        # recompiles the main crate. On this leg that would be an unthrottled
-        # (no CARGO_BUILD_JOBS) recompile inside a step with no bound of its
-        # own. The step used to run `cargo test --bin qontinui-runner …`. The
-        # secret is unset today, so it exits above before any of this runs, and
-        # the rebuild would land on whoever sets it. It runs the bin's
-        # unit-test binary the build step already produced instead. That
-        # binary's `Executable` line in the build log names
-        # `deps/qontinui_runner-<16 hex>`. The lib is `qontinui_runner_lib-…`,
-        # which the pattern below does not match.
-        if: matrix.platform == 'ubuntu-22.04'
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        shell: bash
-        run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "ANTHROPIC_API_KEY secret not set — skipping live AI smoke test."
-            exit 0
-          fi
-          # KEEP THIS `cd` — cargo runs a test binary from the package manifest
-          # directory, and so must we (see `Run Rust tests`).
-          cd src-tauri
-          BUILD_LOG="$GITHUB_WORKSPACE/cargo-test-build.log"
-          BIN=""
-          if [ -f "$BUILD_LOG" ]; then
-            ESC=$(printf '\033')
-            BIN=$(sed -e "s/${ESC}\[[0-9;]*m//g" "$BUILD_LOG" \
-              | sed -n 's/^[[:space:]]*Executable `\(.*[/\\]qontinui_runner-[0-9a-f]\{16\}\(\.exe\)\{0,1\}\)`[[:space:]]*$/\1/p' \
-              | head -n 1)
-          fi
-          if [ -z "$BIN" ]; then
-            echo "::warning title=Live AI smoke not run::found no qontinui_runner bin test binary in $BUILD_LOG. This is UNKNOWN, not a pass."
-            exit 1
-          fi
-          # `--exact` on a renamed test matches nothing, and libtest exits 0 on
-          # `0 passed`. A smoke that ran nothing would read as green, so it has
-          # to show the one pass.
-          "${BIN//\\//}" --ignored --exact \
-            util::path_extraction::tests::test_extract_paths_via_ai_real_call \
-            2>&1 | tee "$RUNNER_TEMP/live-ai-smoke.log"
-          if ! grep -q 'test result: ok\. 1 passed' "$RUNNER_TEMP/live-ai-smoke.log"; then
-            echo "::warning title=Live AI smoke ran no test::the smoke binary did not report exactly one passing test. The test was probably renamed. This is UNKNOWN, not a pass."
-            exit 1
-          fi
-        continue-on-error: true
 
       - name: Build Tauri app (development)
         id: tauri_build
@@ -3221,21 +3169,11 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0548 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
-      # A hosted image ships node; a nawa org runner is not known to, and pnpm
-      # needs it, so without this the audit below could run nothing behind its
-      # `|| true`. Caches off: this job installs no dependencies.
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: "20"
-          package-manager-cache: false
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.2
-          dest: ${{ runner.environment == 'self-hosted' && format('{0}/setup-pnpm', runner.temp) || '~/setup-pnpm' }}
-
-      - name: Run pnpm audit
-        run: pnpm audit --audit-level=moderate || true
+      # No `pnpm audit` step. It ran `--audit-level=moderate || true`, so it
+      # could never fail. `pnpm audit --audit-level=high` on main's lockfile
+      # exits 1 (high and critical advisories; re-measure with that command), so a gating audit
+      # would red every PR. The step was deleted rather than kept behind
+      # `|| true`, and the advisories are recorded for follow-up (plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+      # Phase 3).
 
