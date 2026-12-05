@@ -141,6 +141,8 @@ pub(crate) fn build_interpret_command(prompt: &str) -> Command {
         // but those have no useful effect on a one-shot routing call.
         .arg("--disallowed-tools")
         .arg("Edit,Write,Bash,WebFetch,WebSearch,NotebookEdit,Task,Agent")
+        // Every runner-spawned `claude` carries a minted id in argv.
+        .args(crate::claude_session::runner::cli_session_id_args())
         .arg("--model")
         .arg("haiku")
         .arg(prompt)
@@ -268,6 +270,31 @@ mod spawn_env_tests {
                 "{marker} must still be stripped"
             );
         }
+    }
+
+    /// Every interpreter spawn carries exactly one minted `--session-id`.
+    #[test]
+    fn interpret_command_carries_exactly_one_session_id() {
+        let cmd = build_interpret_command("open the settings page");
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--session-id").count(),
+            1,
+            "{argv:?}"
+        );
+        let i = argv.iter().position(|a| a == "--session-id").unwrap();
+        assert!(
+            uuid::Uuid::parse_str(&argv[i + 1])
+                .map(|u| u.get_version_num() == 4)
+                .unwrap_or(false),
+            "{argv:?}"
+        );
+        assert_eq!(argv[i + 2], "--model", "{argv:?}");
+        assert_eq!(argv.last().unwrap(), "open the settings page");
     }
 
     /// The non-interactive git credential posture, asserted from the ONE shared

@@ -73,6 +73,100 @@ pub(super) fn run_claude_cli(
     }
 }
 
+/// The flags every file-mode `claude --print` carries after `--print`: a minted
+/// `--session-id <uuid>` (a v4 uuid, so no quoting is needed) and the optional
+/// model override. See `claude_session::runner::CliPin`.
+fn file_mode_flags(model_override: Option<&str>) -> String {
+    let [flag, id] = crate::claude_session::runner::cli_session_id_args();
+    let model = model_override
+        .map(|m| format!(" --model {}", m))
+        .unwrap_or_default();
+    format!(" {flag} {id}{model}")
+}
+
+/// The shell command string a file-mode spawn runs for `mode`: PowerShell on
+/// Windows, `bash -c` under WSL, `sh -c` natively. `flags` is
+/// [`file_mode_flags`]. Pure, so every arm is testable on any OS.
+fn file_pipe_command(
+    mode: CliExecutionMode,
+    prompt_path: &str,
+    claude_program: &str,
+    config_dir: Option<&str>,
+    flags: &str,
+) -> String {
+    match mode {
+        CliExecutionMode::WindowsNative | CliExecutionMode::Auto => {
+            // If config_dir is set, we need to set the env var in PowerShell
+            if let Some(dir) = config_dir {
+                let escaped_dir = dir.replace('\'', "''");
+                format!(
+                    "$env:CLAUDE_CONFIG_DIR = '{}'; Get-Content -Path '{}' -Raw -Encoding UTF8 | {} --print{}",
+                    escaped_dir, prompt_path, claude_program, flags
+                )
+            } else {
+                format!(
+                    "Get-Content -Path '{}' -Raw -Encoding UTF8 | {} --print{}",
+                    prompt_path, claude_program, flags
+                )
+            }
+        }
+        CliExecutionMode::Wsl => {
+            // Convert the Windows path to a WSL path.
+            let wsl_path = prompt_path.replace('\\', "/").replace("C:", "/mnt/c");
+            posix_pipe_command(&wsl_path, claude_program, config_dir, flags)
+        }
+        CliExecutionMode::Native => {
+            posix_pipe_command(prompt_path, claude_program, config_dir, flags)
+        }
+    }
+}
+
+/// `cat <path> | claude --print<flags>` for a POSIX shell, with an optional
+/// `CLAUDE_CONFIG_DIR` export.
+fn posix_pipe_command(
+    path: &str,
+    claude_program: &str,
+    config_dir: Option<&str>,
+    flags: &str,
+) -> String {
+    if let Some(dir) = config_dir {
+        let escaped_dir = dir.replace('\'', "'\\''");
+        format!(
+            "export CLAUDE_CONFIG_DIR='{}'; cat '{}' | {} --print{}",
+            escaped_dir, path, claude_program, flags
+        )
+    } else {
+        format!("cat '{}' | {} --print{}", path, claude_program, flags)
+    }
+}
+
+/// The argv (after the program) of an arg-mode `claude --print -p <prompt>`
+/// spawn for `mode`. The minted `--session-id` pair goes before `--print`, so
+/// the prompt stays directly after `-p`. Pure, so every arm is testable on any
+/// OS.
+fn arg_mode_args(
+    mode: CliExecutionMode,
+    claude_program: &str,
+    prompt: &str,
+    model_override: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    match mode {
+        CliExecutionMode::WindowsNative | CliExecutionMode::Auto => {
+            args.extend(["/c".to_string(), claude_program.to_string()]);
+        }
+        CliExecutionMode::Wsl => args.push(claude_program.to_string()),
+        CliExecutionMode::Native => {}
+    }
+    args.extend(crate::claude_session::runner::cli_session_id_args());
+    args.extend(["--print".to_string(), "-p".to_string(), prompt.to_string()]);
+    if let Some(model) = model_override {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    args
+}
+
 /// Run Claude CLI with prompt in a temp file (for long prompts).
 ///
 /// Writes the prompt to a temp file and uses PowerShell to read it and pipe to Claude.
@@ -97,28 +191,20 @@ fn run_claude_cli_with_file(
     // Build a PowerShell command that reads the file and pipes to Claude
     let prompt_path = prompt_file.to_string_lossy();
 
-    // Build model flag if override is provided
-    let model_flag = model_override
-        .map(|m| format!(" --model {}", m))
-        .unwrap_or_default();
+    // Flags after `--print`: the minted `--session-id` plus the model override.
+    let flags = file_mode_flags(model_override);
 
     let output_result = match effective_mode {
         CliExecutionMode::WindowsNative | CliExecutionMode::Auto => {
             // Use PowerShell to read file and pipe to Claude
             // This properly handles the stdin piping that cmd.exe struggles with
-            // If config_dir is set, we need to set the env var in PowerShell
-            let ps_command = if let Some(dir) = config_dir {
-                let escaped_dir = dir.replace('\'', "''");
-                format!(
-                    "$env:CLAUDE_CONFIG_DIR = '{}'; Get-Content -Path '{}' -Raw -Encoding UTF8 | {} --print{}",
-                    escaped_dir, prompt_path, claude_program, model_flag
-                )
-            } else {
-                format!(
-                    "Get-Content -Path '{}' -Raw -Encoding UTF8 | {} --print{}",
-                    prompt_path, claude_program, model_flag
-                )
-            };
+            let ps_command = file_pipe_command(
+                effective_mode,
+                &prompt_path,
+                claude_program,
+                config_dir,
+                &flags,
+            );
             spawn_and_wait_with_doctor(
                 crate::process_helpers::no_window("powershell.exe").args([
                     "-NoProfile",
@@ -132,26 +218,14 @@ fn run_claude_cli_with_file(
             )
         }
         CliExecutionMode::Wsl => {
-            // For WSL, use cat to read file and pipe
-            let wsl_path = prompt_file.to_string_lossy().replace("\\", "/");
-            // Convert Windows path to WSL path
-            let wsl_prompt = if let Some(dir) = config_dir {
-                let escaped_dir = dir.replace('\'', "'\\''");
-                format!(
-                    "export CLAUDE_CONFIG_DIR='{}'; cat '{}' | {} --print{}",
-                    escaped_dir,
-                    wsl_path.replace("C:", "/mnt/c"),
-                    claude_program,
-                    model_flag
-                )
-            } else {
-                format!(
-                    "cat '{}' | {} --print{}",
-                    wsl_path.replace("C:", "/mnt/c"),
-                    claude_program,
-                    model_flag
-                )
-            };
+            // For WSL, use cat to read file and pipe (path converted to /mnt/c form)
+            let wsl_prompt = file_pipe_command(
+                effective_mode,
+                &prompt_path,
+                claude_program,
+                config_dir,
+                &flags,
+            );
             spawn_and_wait_with_doctor(
                 crate::process_helpers::no_window("wsl").args(["bash", "-c", &wsl_prompt]),
                 "Claude CLI response (WSL file)",
@@ -160,18 +234,13 @@ fn run_claude_cli_with_file(
         }
         CliExecutionMode::Native => {
             // On Unix, use cat to read and pipe
-            let native_cmd = if let Some(dir) = config_dir {
-                let escaped_dir = dir.replace('\'', "'\\''");
-                format!(
-                    "export CLAUDE_CONFIG_DIR='{}'; cat '{}' | {} --print{}",
-                    escaped_dir, prompt_path, claude_program, model_flag
-                )
-            } else {
-                format!(
-                    "cat '{}' | {} --print{}",
-                    prompt_path, claude_program, model_flag
-                )
-            };
+            let native_cmd = file_pipe_command(
+                effective_mode,
+                &prompt_path,
+                claude_program,
+                config_dir,
+                &flags,
+            );
             spawn_and_wait_with_doctor(
                 crate::process_helpers::no_window("sh").args(["-c", &native_cmd]),
                 "Claude CLI response (native file)",
@@ -210,12 +279,12 @@ fn run_claude_cli_with_arg(
     let output_result = match effective_mode {
         CliExecutionMode::WindowsNative | CliExecutionMode::Auto => {
             let mut cmd = crate::process_helpers::cmd_no_window();
-            let mut args = vec!["/c", claude_program, "--print", "-p", prompt];
-            if let Some(model) = model_override {
-                args.push("--model");
-                args.push(model);
-            }
-            cmd.args(&args);
+            cmd.args(arg_mode_args(
+                effective_mode,
+                claude_program,
+                prompt,
+                model_override,
+            ));
             if let Some(dir) = config_dir {
                 cmd.env("CLAUDE_CONFIG_DIR", dir);
             }
@@ -223,12 +292,12 @@ fn run_claude_cli_with_arg(
         }
         CliExecutionMode::Wsl => {
             let mut cmd = crate::process_helpers::no_window("wsl");
-            let mut args = vec![claude_program, "--print", "-p", prompt];
-            if let Some(model) = model_override {
-                args.push("--model");
-                args.push(model);
-            }
-            cmd.args(&args);
+            cmd.args(arg_mode_args(
+                effective_mode,
+                claude_program,
+                prompt,
+                model_override,
+            ));
             if let Some(dir) = config_dir {
                 cmd.env("CLAUDE_CONFIG_DIR", dir);
             }
@@ -236,12 +305,12 @@ fn run_claude_cli_with_arg(
         }
         CliExecutionMode::Native => {
             let mut cmd = crate::process_helpers::no_window(claude_program);
-            let mut args = vec!["--print", "-p", prompt];
-            if let Some(model) = model_override {
-                args.push("--model");
-                args.push(model);
-            }
-            cmd.args(&args);
+            cmd.args(arg_mode_args(
+                effective_mode,
+                claude_program,
+                prompt,
+                model_override,
+            ));
             if let Some(dir) = config_dir {
                 cmd.env("CLAUDE_CONFIG_DIR", dir);
             }
@@ -329,10 +398,12 @@ pub(crate) fn build_scorer_command(
     let mut cmd = if std::env::consts::OS == "windows" {
         let mut c = crate::process_helpers::cmd_no_window();
         c.args(["/c", program, "--print"]);
+        c.args(crate::claude_session::runner::cli_session_id_args());
         c
     } else {
         let mut c = crate::process_helpers::no_window(program);
         c.arg("--print");
+        c.args(crate::claude_session::runner::cli_session_id_args());
         c
     };
     if let Some(dir) = config_dir {
@@ -513,7 +584,87 @@ fn process_cli_output(output: std::process::Output) -> AiResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::build_scorer_command;
+    use super::{arg_mode_args, build_scorer_command, file_mode_flags, file_pipe_command};
+    use crate::settings::CliExecutionMode;
+
+    const ALL_MODES: [CliExecutionMode; 4] = [
+        CliExecutionMode::WindowsNative,
+        CliExecutionMode::Auto,
+        CliExecutionMode::Wsl,
+        CliExecutionMode::Native,
+    ];
+
+    fn is_v4_uuid(s: &str) -> bool {
+        uuid::Uuid::parse_str(s)
+            .map(|u| u.get_version_num() == 4)
+            .unwrap_or(false)
+    }
+
+    /// Scorer argv: exactly one `--session-id` followed by a v4 uuid, with
+    /// `--print` still present (whichever OS arm compiled in).
+    #[test]
+    fn scorer_command_carries_exactly_one_session_id() {
+        let argv_of = || -> Vec<String> {
+            build_scorer_command("claude", None)
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect()
+        };
+        let argv = argv_of();
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--session-id").count(),
+            1,
+            "{argv:?}"
+        );
+        let i = argv.iter().position(|a| a == "--session-id").unwrap();
+        assert!(is_v4_uuid(&argv[i + 1]), "{argv:?}");
+        assert!(argv.contains(&"--print".to_string()), "{argv:?}");
+        // Two spawns mint two different ids.
+        assert_ne!(argv_of()[i + 1], argv[i + 1]);
+    }
+
+    /// Arg mode, every OS arm: one `--session-id <v4>` pair, and the prompt
+    /// stays immediately after `-p`.
+    #[test]
+    fn arg_mode_argv_carries_exactly_one_session_id_in_every_arm() {
+        for mode in ALL_MODES {
+            let argv = arg_mode_args(mode, "claude", "do the thing", Some("haiku"));
+            assert_eq!(
+                argv.iter().filter(|a| *a == "--session-id").count(),
+                1,
+                "{mode:?}: {argv:?}"
+            );
+            let i = argv.iter().position(|a| a == "--session-id").unwrap();
+            assert!(is_v4_uuid(&argv[i + 1]), "{mode:?}: {argv:?}");
+            let p = argv.iter().position(|a| a == "-p").unwrap();
+            assert_eq!(argv[p + 1], "do the thing", "{mode:?}: {argv:?}");
+            assert_eq!(&argv[argv.len() - 2..], ["--model", "haiku"], "{mode:?}");
+            let prefix: &[&str] = match mode {
+                CliExecutionMode::WindowsNative | CliExecutionMode::Auto => &["/c", "claude"],
+                CliExecutionMode::Wsl => &["claude"],
+                CliExecutionMode::Native => &[],
+            };
+            assert_eq!(&argv[..prefix.len()], prefix, "{mode:?}: {argv:?}");
+        }
+    }
+
+    /// File mode, every arm (PowerShell, WSL, native; with and without a
+    /// config dir): exactly one `--session-id <v4>` right after `--print`.
+    #[test]
+    fn file_mode_command_carries_exactly_one_session_id_in_every_arm() {
+        for mode in ALL_MODES {
+            for dir in [None, Some("/cfg")] {
+                let flags = file_mode_flags(Some("opus"));
+                let cmd = file_pipe_command(mode, "/tmp/p.txt", "claude", dir, &flags);
+                assert_eq!(cmd.matches("--session-id").count(), 1, "{mode:?}: {cmd}");
+                let tail = cmd.split("--print ").nth(1).expect("--print then flags");
+                let mut words = tail.split_whitespace();
+                assert_eq!(words.next(), Some("--session-id"), "{cmd}");
+                assert!(is_v4_uuid(words.next().unwrap()), "{mode:?}: {cmd}");
+                assert_eq!(words.collect::<Vec<_>>(), ["--model", "opus"], "{cmd}");
+            }
+        }
+    }
 
     // =======================================================================
     // Auto-response option scorer — production call-site coverage for the
