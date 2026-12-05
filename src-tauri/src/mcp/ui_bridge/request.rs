@@ -1164,6 +1164,9 @@ pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
 ///
 /// `UPSTREAM_FETCH_FAILED` (502), `ACTION_TIMEOUT` (503) and `ACTION_REJECTED`
 /// (409); see [`status_for_inner_failure`].
+// The Err is the `(StatusCode, Json<ApiResponse<_>>)` pair the route handlers
+// return unchanged; boxing it would only move the unbox into every caller.
+#[allow(clippy::result_large_err)]
 pub(crate) fn wrap_ipc_result(
     result: Result<serde_json::Value, String>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
@@ -1204,6 +1207,9 @@ pub(crate) fn wrap_ipc_result(
 /// the verdict fields (`success` + [`FAILURE_VERDICT_FIELDS`]). A failure with
 /// no payload forwards nothing — `data` stays absent. Success and transport
 /// arms are identical to [`wrap_ipc_result`].
+// The Err is the `(StatusCode, Json<ApiResponse<_>>)` pair the route handlers
+// return unchanged; boxing it would only move the unbox into every caller.
+#[allow(clippy::result_large_err)]
 pub(crate) fn wrap_ipc_result_keeping_failure_data(
     result: Result<serde_json::Value, String>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<serde_json::Value>>)>
