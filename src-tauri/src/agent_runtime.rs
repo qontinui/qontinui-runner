@@ -11321,7 +11321,8 @@ async fn run_agent_subprocess(
     // hand its added trees to the remover: a child that ran, even one that
     // exited at once, may have written in them.
     let mut child_ever_started = false;
-    // Set by both operator-stop breaks; [`terminal_report`] reads it so a stop
+    // Set by every operator-stop exit (both loop breaks and the ACP `Stopped`
+    // arm); [`terminal_report`] reads it so a stop
     // keeps its `spawn-failed` report whatever the last attempt's exit code was.
     let mut stop_requested = false;
 
@@ -11377,6 +11378,7 @@ async fn run_agent_subprocess(
                     child_ever_started = true;
                     final_reason =
                         Some("stopped by operator (events.agent.stop_requested)".to_string());
+                    stop_requested = true;
                 }
                 acp_continuation::AcpSpawnEnd::Failed {
                     reason,
