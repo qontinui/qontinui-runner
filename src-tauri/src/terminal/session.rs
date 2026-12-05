@@ -8092,10 +8092,15 @@ pub(crate) mod tests {
             vec!["-r", "52e88829-c137-421d-893a-b45feac50a00"],
             vec!["--continue"],
             vec!["-c"],
-            vec!["resume"],
+            vec!["--from-pr", "12"],
         ] {
             assert!(!loses(&claude_argv(&chosen)), "{chosen:?} chose a session");
         }
+        // Claude Code has no `resume` subcommand, so a bare `resume` is a
+        // prompt; in `-w resume` it is `-w`'s optional worktree name. Neither
+        // chooses a session, so the pane loses its pin.
+        assert!(loses(&claude_argv(&["resume"])));
+        assert!(loses(&claude_argv(&["-w", "resume"])));
         assert!(!loses(&TerminalSession::build_command_from(None)));
         assert!(!loses(&TerminalSession::build_command_from(Some(vec![
             "bash".to_string(),
