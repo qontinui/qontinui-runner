@@ -117,6 +117,10 @@ export function useDesignEvents(
           );
 
         case "design_get_element_styles": {
+          // The SDK's lookup: a registered element with a live DOM node, or a
+          // typed refusal. Unlike state styles below, there is no selector or
+          // `data-testid` fallback, so an id only the DOM knows answers
+          // ELEMENT_NOT_FOUND here and can still answer on `/state-styles`.
           const id = paramsOf(payload).elementId;
           return answer(() => {
             if (typeof id !== "string" || id === "") {
