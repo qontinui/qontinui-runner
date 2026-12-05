@@ -117,10 +117,14 @@ pub struct RecentEditor {
 /// score so the frontend can bracket warnings (1.0 / 0.7 / 0.4):
 ///   - `1.0` — an extracted candidate (or a `hinted_files` entry) matches
 ///     the conflict path literally.
-///   - `0.7` — a candidate matches the conflict's basename, or a candidate
-///     path is a substring of the conflict path (or vice versa).
-///   - `0.4` — only directory-level overlap (a candidate's parent dir is a
-///     prefix of the conflict path, but the basenames don't match).
+///   - `0.7` — a candidate matches the conflict's basename, is a trailing
+///     run of the conflict's path components, or is a directory containing
+///     the conflict.
+///   - `0.4` — only directory-level overlap (the conflict lies under a
+///     candidate's parent dir, compared by whole path components).
+///
+///   A directory that is the probe's `cwd` (the repo root) or a filesystem
+///   root never scores: it would make every holding a collision.
 #[derive(Debug, Serialize)]
 pub struct PredictedCollision {
     /// Flatten so the JSON shape is `FileConflict`'s fields plus
@@ -189,13 +193,21 @@ pub struct ConflictReport {
 /// (already normalized) and `hinted_set` (already normalized). Hits in
 /// `hinted_set` are always treated as 1.0 matches when the path matches
 /// literally; otherwise the same scoring rubric as extracted candidates
-/// applies (basename / substring / parent-dir overlap).
+/// applies (basename / path-suffix or containing directory / parent-dir
+/// overlap).
+///
+/// Every path comparison is by whole components (`Path::starts_with` /
+/// `Path::ends_with`), never by raw string prefix, so `/repo/src` does not
+/// match `/repo/src-tauri/...`. A directory that is the probe's `repo_root`
+/// (its `cwd`), a filesystem root, or empty is too broad to say anything: it
+/// would make every holding in the repo a collision, so it scores nothing.
 ///
 /// Returns the highest confidence found across all candidates.
 fn confidence_for_conflict(
     conflict_path: &str,
     candidates: &[String],
     hinted_set: &std::collections::HashSet<String>,
+    repo_root: Option<&str>,
 ) -> f32 {
     use std::path::Path;
 
@@ -204,18 +216,25 @@ fn confidence_for_conflict(
         return 1.0;
     }
 
+    let repo_root = repo_root
+        .map(|r| r.trim_end_matches('/'))
+        .filter(|r| !r.is_empty())
+        .map(Path::new);
+    // A directory that covers the whole repo (or more) narrows nothing.
+    let too_broad =
+        |dir: &Path| dir.as_os_str().is_empty() || dir.parent().is_none() || Some(dir) == repo_root;
+
     let conflict_p = Path::new(conflict_path);
     let conflict_basename = conflict_p
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let conflict_parent = conflict_p.parent().and_then(|p| p.to_str()).unwrap_or("");
 
     let mut best: f32 = 0.0;
 
     for candidate in candidates {
         // Already covered the literal-match case above; here we look for
-        // basename / substring / directory-overlap matches.
+        // basename / suffix / directory-overlap matches.
         let candidate_p = Path::new(candidate);
         let candidate_basename = candidate_p
             .file_name()
@@ -229,23 +248,24 @@ fn confidence_for_conflict(
             continue;
         }
 
-        // 0.7 — substring match either direction (e.g. candidate
-        // "src/foo.rs", conflict "/repo/src/foo.rs").
+        // 0.7 — the candidate is a trailing run of the conflict's components
+        // (candidate "src/foo", conflict "/repo/src/foo"), or a directory that
+        // contains the conflict and is narrower than the repo.
         if !candidate.is_empty()
-            && (conflict_path.contains(candidate.as_str()) || candidate.contains(conflict_path))
+            && (conflict_p.ends_with(candidate_p)
+                || (conflict_p.starts_with(candidate_p) && !too_broad(candidate_p)))
         {
             best = best.max(0.7);
             continue;
         }
 
-        // 0.4 — directory-level overlap (candidate's parent dir is a
-        // prefix of the conflict path) but basenames did not match.
-        let candidate_parent = candidate_p.parent().and_then(|p| p.to_str()).unwrap_or("");
-        if !candidate_parent.is_empty()
-            && (conflict_path.starts_with(candidate_parent)
-                || conflict_parent.starts_with(candidate_parent))
-        {
-            best = best.max(0.4);
+        // 0.4 — directory-level overlap: the conflict lies under the
+        // candidate's parent directory, compared by whole components, and
+        // that directory is narrower than the repo.
+        if let Some(candidate_parent) = candidate_p.parent() {
+            if !too_broad(candidate_parent) && conflict_p.starts_with(candidate_parent) {
+                best = best.max(0.4);
+            }
         }
     }
 
@@ -284,14 +304,15 @@ fn union_hinted(
 ///
 /// A holding collides when it is held at exactly a candidate path (confidence
 /// 1.0), OR when [`confidence_for_conflict`] scores it above zero against the
-/// candidate set: a basename or substring match (0.7) or a shared parent
-/// directory (0.4). Exact-path detection alone never reached those two arms,
+/// candidate set: a basename, path-suffix or containing-directory match (0.7)
+/// or a shared parent directory (0.4). Exact-path detection alone never reached those two arms,
 /// because the registry is keyed by full path, so the rubric scored only
 /// conflicts that were already literal matches.
 async fn predict_collisions(
     registry: &crate::executor::file_registry::FileRegistryManager,
     candidates: &[String],
     hinted_set: &std::collections::HashSet<String>,
+    repo_root: Option<&str>,
 ) -> Vec<PredictedCollision> {
     if candidates.is_empty() {
         return Vec::new();
@@ -309,7 +330,7 @@ async fn predict_collisions(
         if holding.worktree_id.is_some() || exact.contains(&holding.file_path) {
             continue;
         }
-        if confidence_for_conflict(&holding.file_path, candidates, hinted_set) > 0.0 {
+        if confidence_for_conflict(&holding.file_path, candidates, hinted_set, repo_root) > 0.0 {
             fuzzy.entry(holding.file_path.clone()).or_default().push(
                 crate::executor::file_registry::ConflictHolder {
                     task_run_id: holding.holder_task_run_id,
@@ -330,7 +351,8 @@ async fn predict_collisions(
     conflicts
         .into_iter()
         .map(|conflict| {
-            let confidence = confidence_for_conflict(&conflict.file_path, candidates, hinted_set);
+            let confidence =
+                confidence_for_conflict(&conflict.file_path, candidates, hinted_set, repo_root);
             PredictedCollision {
                 conflict,
                 confidence,
@@ -905,10 +927,12 @@ async fn probe_conflicts(
     // (regex ∪ AI) ∪ hinted_files: the candidate list / `extracted_candidates`.
     let (candidates, hinted_set) = union_hinted(ai_union, req.hinted_files.as_deref());
 
+    let repo_root = crate::executor::file_registry::normalize_path(&req.cwd);
     let predicted_collisions = predict_collisions(
         &state.app_state.file_registry_manager,
         &candidates,
         &hinted_set,
+        Some(&repo_root),
     )
     .await;
 
@@ -1220,7 +1244,9 @@ mod tests {
     ) -> (Vec<String>, Vec<PredictedCollision>) {
         let extracted = crate::util::path_extraction::extract_candidate_paths(prompt, cwd);
         let (candidates, hinted_set) = union_hinted(extracted, hinted_files);
-        let predicted = predict_collisions(registry, &candidates, &hinted_set).await;
+        let repo_root = normalize_path(cwd);
+        let predicted =
+            predict_collisions(registry, &candidates, &hinted_set, Some(&repo_root)).await;
         (candidates, predicted)
     }
 
@@ -1445,6 +1471,82 @@ mod tests {
             "directory-overlap confidence should be 0.4, got {}",
             row.confidence
         );
+    }
+
+    /// The directory arm compares whole path components: a candidate under
+    /// `/repo/src` does not collide with a holding under `/repo/src-tauri`,
+    /// which a raw string prefix would call a 0.4 overlap.
+    #[tokio::test]
+    async fn probe_conflicts_directory_overlap_is_by_whole_components() {
+        let registry = FileRegistryManager::new();
+        let lookalike = "/repo/src-tauri/lib.rs";
+        let sibling = "/repo/src/lib.rs";
+        for path in [lookalike, sibling] {
+            registry
+                .register(
+                    &[path.to_string()],
+                    &unique_task_run_id("components"),
+                    "Holder Workflow",
+                    None,
+                )
+                .await;
+        }
+
+        let hinted = vec!["/repo/src/other.rs".to_string()];
+        let (_, predicted) =
+            predict(&registry, Some("touch the sibling"), "/repo", Some(&hinted)).await;
+
+        let paths: Vec<&str> = predicted
+            .iter()
+            .map(|c| c.conflict.file_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![normalize_path(sibling).as_str()],
+            "only the true sibling overlaps; /repo/src-tauri is not under /repo/src"
+        );
+        assert!((predicted[0].confidence - 0.4).abs() < f32::EPSILON);
+    }
+
+    /// A candidate whose directory is the repo root (the probe's `cwd`) or a
+    /// filesystem root says nothing about WHICH file it means. Scoring it
+    /// would make every holding in the repo a collision, and the launch menu
+    /// dims launch at three or more collisions whatever their confidence.
+    #[tokio::test]
+    async fn probe_conflicts_a_repo_root_candidate_predicts_no_collision() {
+        let registry = FileRegistryManager::new();
+        let held = ["/repo/src/lib.rs", "/repo/src/main.rs", "/repo/docs/x.md"];
+        for path in held {
+            registry
+                .register(
+                    &[path.to_string()],
+                    &unique_task_run_id("root"),
+                    "Holder Workflow",
+                    None,
+                )
+                .await;
+        }
+
+        for hint in ["/repo/README.md", "/repo", "/Cargo.toml"] {
+            let hinted = vec![hint.to_string()];
+            let (_, predicted) =
+                predict(&registry, Some("touch the repo"), "/repo", Some(&hinted)).await;
+            assert!(
+                predicted.is_empty(),
+                "{hint}: a repo-wide candidate must not collide with every holding: {predicted:?}"
+            );
+        }
+
+        // The control: a candidate one level down still overlaps its own
+        // directory, and only that directory.
+        let hinted = vec!["/repo/src/new.rs".to_string()];
+        let (_, predicted) = predict(&registry, Some("touch src"), "/repo", Some(&hinted)).await;
+        let mut paths: Vec<&str> = predicted
+            .iter()
+            .map(|c| c.conflict.file_path.as_str())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["/repo/src/lib.rs", "/repo/src/main.rs"]);
     }
 
     #[tokio::test]

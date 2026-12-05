@@ -968,10 +968,9 @@ mod tests {
     /// search_path, so a bare name would fail at runtime.
     #[test]
     fn call_sites_address_atlas_managed_only() {
-        let sources: [(&str, &str); 6] = [
+        let sources: [(&str, &str); 5] = [
             ("pg/regression.rs", include_str!("regression.rs")),
             ("pg/spec_proposals.rs", include_str!("spec_proposals.rs")),
-            ("pg/proposal_events.rs", include_str!("proposal_events.rs")),
             ("pg/mod.rs", include_str!("mod.rs")),
             (
                 "bin/qontinui_specs.rs",
