@@ -48,7 +48,28 @@ to stop one session. Instead:
    right table here. If the failed session is listed and not idle, stop and
    tell the user to close its tab first; restoring files under a session that
    is still writing them is how a rewind gets clobbered.
-2. `POST /sessions/<task_run_id>/finish` with `{"reason": "rewind-session:
+2. **Retire the failed session's implement→ship net first.** This step
+   records a finish for ANOTHER session, which leaves any plan reserve that
+   session holds, and its net, in place; about 4 h later the heartbeat's
+   `coord_closed_idle` release clears the net and coord dispatches a
+   duplicate `/implement-plan` beside the replay (or, with `--no-replay`,
+   against the manual re-prompt the user asked for). Run
+   `bash <workspace-root>/qontinui-claude-config/scripts/retire-nets-for-finish.sh --target <task_run_id> --by "rewind-session"`
+   and quote its last line. `RETIRED` and `NONE` (exit 0) go ahead. A plan
+   reserve's holder carries the HARNESS session id, so `NONE` is clean only
+   when `<task_run_id>` is known to be that id (the SDK plane, where the two
+   coincide); otherwise report it as `UNKNOWN (task_run_id may not be the
+   harness id)`, the same reading the 404 caveat below gives a divergent id.
+   A `RETIRED` line ending in an `inert=` note withdrew nothing for the stems
+   it names (their reserve is held by another owner or device, so only a
+   `--net-gate <id>` retires those nets): that net is still open, so quote the
+   note in the report rather than reading the line as clean.
+   `NET_UNRETIRED` (3) or `UNKNOWN` (2) never withhold the finish, and neither does an
+   install that carries no such script; name the line (or the absence) in
+   the report so the open net is on the record. Plan
+   `2026-11-12-a-third-party-finish-still-fires-a-live-sessions-implement-ship-net`.
+
+   Then `POST /sessions/<task_run_id>/finish` with `{"reason": "rewind-session:
    reverted and replayed"}`. This is metadata only and never touches the
    process. It is the same path-addressed door `/finish-session` Part B Step 1
    uses, and its answer is read the same way: from the BODY, not the status
@@ -317,6 +338,7 @@ Rewound session <task_run_id>:
   files restored: <N>
   files skipped (no snapshot): <M>
   failed session marked finished: yes | n/a (no lifecycle record)
+  implement→ship net: <retire-nets-for-finish.sh last line> | UNKNOWN (task_run_id may not be the harness id) | script absent
   coord: finished (<coord_session_id>) | NOT confirmed (<what work-status returned>) | UNKNOWN (<why>) | UNKNOWN (no finish POST 200, so no read)
   replay spawned: yes | no
   new session id: <taskRunId from the spawn response, or "—" if --no-replay>
