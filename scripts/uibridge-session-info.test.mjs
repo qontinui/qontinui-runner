@@ -121,6 +121,7 @@ import {
   buildFixtureTerminalRequest,
   classifyTerminalSpawn,
   compareBadgeElement,
+  isAncestorFromExit,
   killTargetRunner,
   openResidue,
   parseZoneViewState,
@@ -2410,8 +2411,9 @@ function boundMembershipAttrFor(repoDir, gitSha) {
     ["-C", repoDir, "merge-base", "--is-ancestor", BOUND_MEMBERSHIP_COMMIT, gitSha],
     { encoding: "utf8", timeout: 60_000, windowsHide: true },
   );
-  if (r.status === 0) return { value: true, detail: `yes (${gitSha} contains it)` };
-  if (r.status === 1) return { value: false, detail: `no (${gitSha} predates it)` };
+  const value = isAncestorFromExit(r.status);
+  if (value === true) return { value, detail: `yes (${gitSha} contains it)` };
+  if (value === false) return { value, detail: `no (${gitSha} predates it)` };
   const why = (r.stderr || "").trim() || (r.error ? String(r.error.message ?? r.error) : "");
   return {
     value: null,

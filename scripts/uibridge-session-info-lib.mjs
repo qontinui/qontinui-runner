@@ -1367,6 +1367,20 @@ export function expectedBoundMembership(display) {
   return "unknown";
 }
 
+/**
+ * `git merge-base --is-ancestor`'s exit status → `true` (ancestor), `false`
+ * (not an ancestor) or `null` (UNKNOWN: an error, a missing object, a timeout
+ * with no status). Pure; the oracle's `boundMembershipAttrFor` runs the git.
+ *
+ * @param {number|null|undefined} status
+ * @returns {boolean|null}
+ */
+export function isAncestorFromExit(status) {
+  if (status === 0) return true;
+  if (status === 1) return false;
+  return null;
+}
+
 /** The badge's full label: aria-label / title carry it; the visible text is a stem. */
 function badgeLabel(element) {
   for (const v of [
@@ -1401,11 +1415,13 @@ function badgeLabel(element) {
  *   `expectedBoundMembership(tenancy.display)`, or is ABSENT when that is
  *   `null` (qontinui-runner #2866, `702177e69`). A different value, or a value
  *   where absence is expected, is a FAIL. An ABSENT attribute where a value is
- *   expected is a FAIL only when `opts.boundMembershipAttr` is `true` (the
- *   caller established that the target build contains `702177e69`); otherwise
- *   — `false`, `null` or not given, or a badge with no
- *   `data-tenant-display-status` (a pre-#2787 build) — it is UNKNOWN naming
- *   the build, never PASS.
+ *   expected is a FAIL, and an ABSENT attribute where absence is expected a
+ *   PASS, only when `opts.boundMembershipAttr` is `true` (the caller
+ *   established that the target build contains `702177e69`); otherwise —
+ *   `false`, `null` or not given, or a badge with no
+ *   `data-tenant-display-status` (a pre-#2787 build) — an absent attribute
+ *   is UNKNOWN naming the build: a build that never emits it proves nothing
+ *   by omitting it.
  *
  * An `unknown` expectation renders the whole arm UNKNOWN with its reason.
  * Overall: any FAIL → FAIL; else any UNKNOWN → UNKNOWN; else PASS.
@@ -1497,7 +1513,13 @@ export function compareBadgeElement(element, expectation, tenancy, opts = {}) {
     );
   } else {
     const actingAttr = readAttr(element, "data-tenant-acting");
-    const wantActing = display?.source === "row_stamp" ? null : (display?.tenantId ?? null);
+    // The runner trims the display id and reads a blank one as no tenant
+    // (`normalizeTenantDisplay`), so the expectation does too.
+    const actingId =
+      typeof display?.tenantId === "string" && display.tenantId.trim() !== ""
+        ? display.tenantId.trim()
+        : null;
+    const wantActing = display?.source === "row_stamp" ? null : actingId;
     if (wantActing === null) {
       if (actingAttr.present) {
         add(
@@ -1543,14 +1565,14 @@ export function compareBadgeElement(element, expectation, tenancy, opts = {}) {
         `${who}: data-tenant-bound-membership='${membership.value}', backend display implies '${wantMembership}'`,
       );
     }
-  } else if (wantMembership === null) {
-    add("membership", "PASS", `${who}: data-tenant-bound-membership absent, as expected`);
   } else if (!status.present) {
     add(
       "membership",
       "UNKNOWN",
-      `${who}: no data-tenant-display-status — runner build ${build} predates the badge display attributes (PR #2787), so data-tenant-bound-membership (expected '${wantMembership}') cannot be compared`,
+      `${who}: no data-tenant-display-status — runner build ${build} predates the badge display attributes (PR #2787), so data-tenant-bound-membership (expected ${wantMembership === null ? "ABSENT" : `'${wantMembership}'`}) cannot be compared`,
     );
+  } else if (opts.boundMembershipAttr === true && wantMembership === null) {
+    add("membership", "PASS", `${who}: data-tenant-bound-membership absent, as expected`);
   } else if (opts.boundMembershipAttr === true) {
     add(
       "membership",
@@ -1565,7 +1587,7 @@ export function compareBadgeElement(element, expectation, tenancy, opts = {}) {
     add(
       "membership",
       "UNKNOWN",
-      `${who}: data-tenant-bound-membership is absent (expected '${wantMembership}'), and runner build ${build} ${why}`,
+      `${who}: data-tenant-bound-membership is absent (expected ${wantMembership === null ? "ABSENT" : `'${wantMembership}'`}), and runner build ${build} ${why}`,
     );
   }
   return verdict();
