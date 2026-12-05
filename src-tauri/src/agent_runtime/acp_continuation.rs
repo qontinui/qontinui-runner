@@ -392,6 +392,10 @@ impl GateBackend for CoordGateBackend {
             ContinuationOutcome::Spawned,
             None,
             None,
+            // The ACP arm holds no episode (GateIdentity carries none); `spawned`
+            // is durable whatever the claim state.
+            None,
+            true,
         )
         .await;
     }
