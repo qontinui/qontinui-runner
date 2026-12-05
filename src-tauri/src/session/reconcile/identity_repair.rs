@@ -38,6 +38,19 @@
 //! write. Every guard below applies to it too, plus one: an id that already
 //! keys another open record is never re-keyed onto (logged once per pair).
 //!
+//! Only an UNCONFIRMED record is re-keyed. A re-key moves the record whole —
+//! its `finished_at`, `handle`, `task_run_id`, gate binding and restore stamps
+//! become the new id's — which is right for a spawn pin that never ran and
+//! wrong for a CONFIRMED record, whose id did run: there the pane's new id is a
+//! successor conversation (an in-pane `/clear` or `/resume`), and moving the
+//! record made the new session read finished. That case is the provider
+//! rung's confirmed-record re-bind
+//! (`provider_rung::apply_registry_rebinds`), which waits for the successor's
+//! transcript and then opens a FRESH record, closing the old one. `plan_rekeys`
+//! skips a record the pre-evidence snapshot read as confirmed, and the store's
+//! re-key refuses a confirmed record under its lock, so the two never act on
+//! the same record.
+//!
 //! ## Guards
 //!
 //! - **Decided from a pre-evidence snapshot, written by compare-and-set.** The
@@ -88,15 +101,23 @@ use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 #[derive(Debug, Clone, Default)]
 pub struct PreEvidenceSnapshot {
     by_session: HashMap<String, (String, Option<String>)>,
+    /// The open records that were CONFIRMED at the read: the confirmed-record
+    /// re-bind's to move, never [`plan_rekeys`]'.
+    confirmed: HashSet<String>,
 }
 
 impl PreEvidenceSnapshot {
     /// Read the store now. Call it before `compute_provider_rows`, so every
     /// write that lands after the read is visible to the compare-and-set.
     pub fn take(store: &SessionLifecycleStore) -> Self {
+        let open = store.open_records();
         Self {
-            by_session: store
-                .open_records()
+            confirmed: open
+                .iter()
+                .filter(|r| r.confirmed_at.is_some())
+                .map(|r| r.claude_session_id.clone())
+                .collect(),
+            by_session: open
                 .into_iter()
                 .map(|r| (r.claude_session_id, (r.terminal_id, r.config_dir)))
                 .collect(),
@@ -138,14 +159,26 @@ impl AnchorArgvIds {
         if plan_repairs(snapshot, rows).is_empty() && plan_rekeys(snapshot, rows).is_empty() {
             return Self::Known(HashMap::new());
         }
+        Self::read_anchors(
+            rows.entries()
+                .map(|(terminal_id, (pid, _), _)| (terminal_id.to_string(), pid))
+                .collect(),
+        )
+        .await
+    }
+
+    /// Read the argv of each `(terminal id, claude anchor pid)` in ONE targeted
+    /// command-line query on the blocking pool. A pid of `0` (no anchor) is
+    /// skipped; no anchors at all is a query-free `Known` empty answer.
+    pub async fn read_anchors(anchors: Vec<(String, u32)>) -> Self {
         let mut terminals_by_pid: HashMap<u32, Vec<String>> = HashMap::new();
-        for (terminal_id, (pid, _), _) in rows.entries() {
+        for (terminal_id, pid) in anchors {
             if pid != 0 {
-                terminals_by_pid
-                    .entry(pid)
-                    .or_default()
-                    .push(terminal_id.to_string());
+                terminals_by_pid.entry(pid).or_default().push(terminal_id);
             }
+        }
+        if terminals_by_pid.is_empty() {
+            return Self::Known(HashMap::new());
         }
         let pids: Vec<u32> = terminals_by_pid.keys().copied().collect();
         let Some(lines) = command_lines_for_pids(&pids).await else {
@@ -277,9 +310,11 @@ struct PlannedRekey<'a> {
 
 /// Every terminal whose valid row names a session that no open record on that
 /// terminal is keyed by, where exactly ONE open record sits on the terminal
-/// (two would leave which one the pane runs ambiguous), no other terminal's
-/// valid row names the row's session (the overlap guard), and no open record
-/// anywhere is already keyed by it (the occupied guard, logged once per pair).
+/// (two would leave which one the pane runs ambiguous), that record was
+/// UNCONFIRMED at the snapshot (a confirmed one is the provider rung's
+/// successor re-bind — see the module doc), no other terminal's valid row
+/// names the row's session (the overlap guard), and no open record anywhere is
+/// already keyed by it (the occupied guard, logged once per pair).
 fn plan_rekeys<'a>(
     snapshot: &'a PreEvidenceSnapshot,
     rows: &'a ProviderRows,
@@ -303,6 +338,9 @@ fn plan_rekeys<'a>(
         let [(old_id, from)] = records.as_slice() else {
             continue; // two open records on one pane: which one runs is unknown
         };
+        if snapshot.confirmed.contains(*old_id) {
+            continue; // its id ran: a successor, the confirmed-record re-bind's
+        }
         if terminals_by_session.get(new_id).copied().unwrap_or(0) > 1 {
             continue; // the overlap guard
         }
@@ -324,9 +362,10 @@ fn plan_rekeys<'a>(
     out
 }
 
-/// Log, at `info!` and ONCE per `(old id, new id)` pair, that a re-key was
-/// refused because the pane's live id already keys another record.
-fn note_occupied(old_id: &str, new_id: &str, other_terminal: &str) {
+/// Log, at `info!` and ONCE per `(old id, new id)` pair, that a re-key (or the
+/// provider rung's successor re-bind) was refused because the pane's live id
+/// already keys another record.
+pub(super) fn note_occupied(old_id: &str, new_id: &str, other_terminal: &str) {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, String)>>> =
         std::sync::OnceLock::new();
     let first = SEEN
@@ -606,6 +645,18 @@ mod tests {
         ));
     }
 
+    /// An open, UNCONFIRMED (spawn-pinned) record — the kind a re-key moves.
+    fn open_pinned(store: &SessionLifecycleStore, sid: &str, terminal_id: &str, dir: &str) {
+        store.record_open(bind_record(
+            &live(terminal_id, 1),
+            sid,
+            dir,
+            ORIGIN_AUTHORITATIVE,
+            false,
+            UNZONED_ZONE_INDEX,
+        ));
+    }
+
     fn valid(terminal_id: &str, sid: &str, dir: &str) -> (String, ProviderRowValidity) {
         (
             terminal_id.to_string(),
@@ -785,7 +836,7 @@ mod tests {
     /// the record is re-keyed to its id under `.claude-ben`.
     #[test]
     fn a_pane_under_another_config_dir_is_rekeyed_from_that_dirs_provider_row() {
-        use crate::session::claude_activity::read_provider_rows;
+        use crate::session::claude_activity::{read_provider_rows, ProviderAnchor};
 
         const PID: u32 = 3_999_917;
         const CREATED: i64 = 1_795_762_191;
@@ -793,7 +844,7 @@ mod tests {
         let support = homes.path().join(".claude-support");
         let ben = homes.path().join(".claude-ben");
         // A Windows-domain row: its FILETIME `procStart` is checked against the
-        // anchor's creation time on every OS.
+        // anchor's exact creation FILETIME on every OS.
         let write_row = |dir: &PathBuf, sid: &str, started: i64| {
             std::fs::create_dir_all(dir.join("sessions")).unwrap();
             let row = serde_json::json!({
@@ -818,12 +869,20 @@ mod tests {
             "rk-dir-pinned",
             support_str,
             ORIGIN_AUTHORITATIVE,
-            true,
+            false,
             UNZONED_ZONE_INDEX,
         ));
         let snapshot = PreEvidenceSnapshot::take(&store);
-        let mut verdicts =
-            read_provider_rows(&[support.clone(), ben.clone()], &[(PID, Some(CREATED))]);
+        let mut verdicts = read_provider_rows(
+            &[support.clone(), ben.clone()],
+            &[ProviderAnchor {
+                pid: PID,
+                creation_secs: Some(CREATED),
+                // The anchor's exact FILETIME, which a win32 row is compared
+                // with (the one validity rule, review A8).
+                creation_filetime: Some(((CREATED + 11_644_473_600) * 10_000_000) as u64),
+            }],
+        );
         let rows = ProviderRows::from_entries([(
             "term-1".to_string(),
             (PID, Some(CREATED)),
@@ -846,12 +905,14 @@ mod tests {
     /// The re-key's guards: an overlap-window row (two panes' valid rows name
     /// the live id), a live id that already keys another open record, two
     /// open records on the pane, and another pane's argv naming either id
-    /// each re-key nothing.
+    /// each re-key nothing. Each is exercised on an UNCONFIRMED record — the
+    /// only kind a re-key moves — so the guard, not the confirmed skip, is
+    /// what refuses it.
     #[test]
     fn the_rekey_is_refused_under_each_guard() {
         // Overlap.
         let (_d, store) = store();
-        open_confirmed(&store, "rk-overlap", "term-1", ROOT_A);
+        open_pinned(&store, "rk-overlap", "term-1", ROOT_A);
         let rows = ProviderRows::from_pairs([
             valid("term-1", "rk-overlap-live", ROOT_B),
             valid("term-2", "rk-overlap-live", ROOT_C),
@@ -867,7 +928,7 @@ mod tests {
 
         // Occupied: the live id keys an open record on another pane.
         let (_d, store) = fresh_store();
-        open_confirmed(&store, "rk-occ", "term-1", ROOT_A);
+        open_pinned(&store, "rk-occ", "term-1", ROOT_A);
         open_confirmed(&store, "rk-occ-live", "term-9", ROOT_B);
         let rows = ProviderRows::from_pairs([valid("term-1", "rk-occ-live", ROOT_B)]);
         assert!(repair_identities(
@@ -884,7 +945,7 @@ mod tests {
         // `record_open` supersedes a sibling on the same terminal, so the
         // second record is put into the snapshot the guard reads directly.
         let (_d, store) = fresh_store();
-        open_confirmed(&store, "rk-two-a", "term-1", ROOT_A);
+        open_pinned(&store, "rk-two-a", "term-1", ROOT_A);
         let mut snapshot = PreEvidenceSnapshot::take(&store);
         snapshot.by_session.insert(
             "rk-two-b".to_string(),
@@ -897,7 +958,7 @@ mod tests {
         // Another pane's argv names the record's id or the live id.
         for other in ["rk-argv", "rk-argv-live"] {
             let (_d, store) = fresh_store();
-            open_confirmed(&store, "rk-argv", "term-1", ROOT_A);
+            open_pinned(&store, "rk-argv", "term-1", ROOT_A);
             let rows = ProviderRows::from_pairs([valid("term-1", "rk-argv-live", ROOT_B)]);
             let argv = AnchorArgvIds::from_pairs([("term-2", other)]);
             assert!(
@@ -1077,6 +1138,61 @@ mod tests {
         assert_eq!(payloads[0].config_dir, ROOT_B);
         assert!(payloads[0].confirmed);
         assert!(!payloads[0].provider_reported);
+    }
+
+    /// A2 (one owner): a CONFIRMED record whose own pane's valid row names
+    /// another id is never re-keyed — its id ran, so the pane's new id is a
+    /// successor, the provider rung's re-bind's to open fresh. Moving the
+    /// record would carry its `finished_at`, `handle` and `task_run_id` onto
+    /// the successor. Two guards say so, each isolated below: `plan_rekeys`
+    /// skips a record the snapshot read as confirmed, and the store refuses a
+    /// record confirmed AFTER the snapshot that read it unconfirmed.
+    ///
+    /// Mutation checks: deleting the `snapshot.confirmed` skip in
+    /// `plan_rekeys` re-keys `rk-snap` (the second arm); deleting the
+    /// `confirmed_at.is_none()` admit in `rekey_identity_if_unchanged` re-keys
+    /// `rk-late` (the third).
+    #[test]
+    fn a_confirmed_record_is_never_rekeyed_to_its_panes_new_id() {
+        // The ordinary case: confirmed in the snapshot and in the store.
+        let (_d, store) = store();
+        open_confirmed(&store, "rk-ran", "term-1", ROOT_A);
+        store.set_handle("rk-ran", "handle-ran");
+        let rows = ProviderRows::from_pairs([valid("term-1", "rk-ran-next", ROOT_A)]);
+        assert!(repair_identities(
+            &store,
+            &PreEvidenceSnapshot::take(&store),
+            &rows,
+            &AnchorArgvIds::none()
+        )
+        .is_empty());
+        assert!(store.get("rk-ran-next").is_none());
+        assert_eq!(
+            store.get("rk-ran").unwrap().handle.as_deref(),
+            Some("handle-ran")
+        );
+
+        // The plan's skip alone: the snapshot read the record as confirmed (a
+        // stored record cannot be un-confirmed, so it is put into the snapshot
+        // directly — the store would refuse the write anyway otherwise).
+        let (_d, store) = fresh_store();
+        open_pinned(&store, "rk-snap", "term-1", ROOT_A);
+        let mut snapshot = PreEvidenceSnapshot::take(&store);
+        snapshot.confirmed.insert("rk-snap".to_string());
+        let rows = ProviderRows::from_pairs([valid("term-1", "rk-snap-next", ROOT_A)]);
+        assert!(repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
+        assert!(store.get("rk-snap-next").is_none());
+
+        // The store's admit alone: unconfirmed at the snapshot, confirmed
+        // before the write.
+        let (_d, store) = fresh_store();
+        open_pinned(&store, "rk-late", "term-1", ROOT_A);
+        let snapshot = PreEvidenceSnapshot::take(&store);
+        store.confirm_session("rk-late");
+        let rows = ProviderRows::from_pairs([valid("term-1", "rk-late-next", ROOT_A)]);
+        assert!(repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
+        assert!(store.get("rk-late-next").is_none());
+        assert_eq!(store.get("rk-late").unwrap().state, "open");
     }
 
     struct TwoRootIndex(Vec<TranscriptCandidate>);

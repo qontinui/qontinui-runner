@@ -1,16 +1,32 @@
-//! A short-lived ledger of the account migration's own respawns, read by the
-//! duplicate-host detector ([`crate::session::duplicate_hosts`]) so the
-//! migration's ~12 s hand-off (old pane still alive while the resumed pane has
-//! started) is never reported as a fork (plan
+//! A ledger of the account migration's own respawns, read by the
+//! duplicate-host detector ([`crate::session::duplicate_hosts`]) and the
+//! session binder's hand-off exclusion so the migration's hand-off (old pane
+//! still alive while the resumed pane has started) is never reported as a fork
+//! (plan
 //! `2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions`,
 //! Phase 5).
 //!
-//! Lives in its own file, not in `account_migration.rs`, which only calls
-//! [`note_migration_respawn`] — with the NEW terminal id and the session id —
-//! as each resumed pane is spawned (`MigrationSpawnSpec::spawn_with`, while
-//! the old pane still runs during the liveness proof) and again on the proven
-//! arm, once `respawn_liveness::confirm_respawn` has superseded and closed the
-//! old pane (its `claude` may still be exiting).
+//! The hand-off lasts as long as the respawn holds its closes — the whole
+//! liveness proof (`respawn_liveness::RESUME_LIVENESS_DEADLINE` per attempt,
+//! `MAX_RESPAWN_ATTEMPTS` attempts, plus the CLI hold and retry pauses), which
+//! can run for many minutes, and the old pane is marked superseded only at the
+//! proven close. A fixed window shorter than that reported the migration's own
+//! hand-off as a fork mid-proof (and told the operator to close a pane by
+//! hand, which the respawn then reads as a user close). So the migration
+//! takes a [`HandoffHold`] ([`hold_handoff`]) across the whole respawn: while
+//! it is held the session, and every terminal noted for it, are excluded
+//! whatever their age; when it drops (any return, a cancelled future) the
+//! session's entries are re-stamped, and [`HANDOFF_WINDOW_MS`] runs from
+//! THERE — the tail in which the old (or a rolled-back new) pane's `claude`
+//! is still exiting.
+//!
+//! Lives in its own file, not in `account_migration.rs`, which only takes the
+//! hold (`confirm_migration`) and calls [`note_migration_respawn`] — with the
+//! NEW terminal id and the session id — as each resumed pane is spawned
+//! (`MigrationSpawnSpec::spawn_with`, while the old pane still runs during the
+//! liveness proof) and again on the proven arm, once
+//! `respawn_liveness::confirm_respawn` has superseded and closed the old pane
+//! (its `claude` may still be exiting).
 //!
 //! It also keeps the respawned PANES for the usage-limit watcher's replay
 //! suppression (Phase 2b, [`usage_limit_replay_verdict`]): a pane a migration
@@ -33,7 +49,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a respawn excludes its session from duplicate reporting.
+/// How long a session stays excluded from duplicate reporting AFTER its
+/// migration's [`HandoffHold`] dropped (or after a respawn noted with no hold
+/// held): the tail in which a closed pane's `claude` is still exiting. The
+/// respawn itself is covered by the hold, however long its proof runs.
 pub const HANDOFF_WINDOW_MS: i64 = 60_000;
 
 struct Entry {
@@ -42,34 +61,130 @@ struct Entry {
     at_ms: i64,
 }
 
-static LEDGER: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+/// The respawn ledger plus the sessions whose hand-off is held open (count of
+/// live [`HandoffHold`]s per session — a second hold of one session is
+/// refused upstream by the in-flight registry, but a count costs nothing and
+/// never lets one drop end another's hold).
+#[derive(Default)]
+struct Ledger {
+    entries: Vec<Entry>,
+    held: HashMap<String, usize>,
+}
 
-/// Record that the account migration respawned `session_id` into
-/// `new_terminal_id` at `now_ms` (each spawn, and again once the respawn is
-/// proven alive and the old pane closed).
-pub fn note_migration_respawn(new_terminal_id: &str, session_id: &str, now_ms: i64) {
-    if let Ok(mut l) = LEDGER.lock() {
-        l.retain(|e| now_ms - e.at_ms <= HANDOFF_WINDOW_MS);
-        l.push(Entry {
+impl Ledger {
+    fn live(&self, e: &Entry, now_ms: i64) -> bool {
+        self.held.contains_key(&e.session_id) || now_ms - e.at_ms <= HANDOFF_WINDOW_MS
+    }
+
+    fn note(&mut self, new_terminal_id: &str, session_id: &str, now_ms: i64) {
+        let held = &self.held;
+        self.entries
+            .retain(|e| held.contains_key(&e.session_id) || now_ms - e.at_ms <= HANDOFF_WINDOW_MS);
+        self.entries.push(Entry {
             terminal_id: new_terminal_id.to_string(),
             session_id: session_id.to_string(),
             at_ms: now_ms,
         });
     }
-}
 
-/// Terminals and session ids respawned by a migration within
-/// [`HANDOFF_WINDOW_MS`] of `now_ms`.
-pub fn recent_migration_handoffs(now_ms: i64) -> (HashSet<String>, HashSet<String>) {
-    let mut terminals = HashSet::new();
-    let mut sessions = HashSet::new();
-    if let Ok(l) = LEDGER.lock() {
-        for e in l.iter().filter(|e| now_ms - e.at_ms <= HANDOFF_WINDOW_MS) {
-            terminals.insert(e.terminal_id.clone());
-            sessions.insert(e.session_id.clone());
+    fn hold(&mut self, session_id: &str) {
+        *self.held.entry(session_id.to_string()).or_default() += 1;
+    }
+
+    /// One hold of `session_id` ends at `now_ms`. When it was the last, the
+    /// session stays excluded for [`HANDOFF_WINDOW_MS`] from now: its entries
+    /// are re-stamped, and an entry is added under the session alone when it
+    /// has none (a respawn that spawned nothing still had a hand-off begin).
+    fn release(&mut self, session_id: &str, now_ms: i64) {
+        let Some(n) = self.held.get_mut(session_id) else {
+            return;
+        };
+        *n -= 1;
+        if *n > 0 {
+            return;
+        }
+        self.held.remove(session_id);
+        let mut any = false;
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.session_id == session_id)
+        {
+            e.at_ms = e.at_ms.max(now_ms);
+            any = true;
+        }
+        if !any {
+            self.entries.push(Entry {
+                terminal_id: String::new(),
+                session_id: session_id.to_string(),
+                at_ms: now_ms,
+            });
         }
     }
-    (terminals, sessions)
+
+    fn recent(&self, now_ms: i64) -> (HashSet<String>, HashSet<String>) {
+        let mut terminals = HashSet::new();
+        let mut sessions: HashSet<String> = self.held.keys().cloned().collect();
+        for e in self.entries.iter().filter(|e| self.live(e, now_ms)) {
+            if !e.terminal_id.is_empty() {
+                terminals.insert(e.terminal_id.clone());
+            }
+            sessions.insert(e.session_id.clone());
+        }
+        (terminals, sessions)
+    }
+}
+
+static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+
+fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
+    let mut guard = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(Ledger::default))
+}
+
+/// Record that the account migration respawned `session_id` into
+/// `new_terminal_id` at `now_ms` (each spawn, and again once the respawn is
+/// proven alive and the old pane closed).
+pub fn note_migration_respawn(new_terminal_id: &str, session_id: &str, now_ms: i64) {
+    with_ledger(|l| l.note(new_terminal_id, session_id, now_ms));
+}
+
+/// Holds one session's migration hand-off open: while any hold of the session
+/// lives, [`recent_migration_handoffs`] names the session and every terminal
+/// noted for it, whatever their age. Dropping it — on return, on `?`, while
+/// unwinding, or with a cancelled future — starts the [`HANDOFF_WINDOW_MS`]
+/// tail from that moment.
+#[must_use = "the hand-off is excluded only while the hold lives"]
+#[derive(Debug)]
+pub struct HandoffHold {
+    session_id: String,
+}
+
+/// Open `session_id`'s hand-off for as long as the returned hold lives. The
+/// account migration takes it before its first respawn and keeps it until the
+/// respawn has settled (`account_migration::confirm_migration`), so the
+/// exclusion spans the whole liveness proof — up to
+/// `RESUME_LIVENESS_DEADLINE` × `MAX_RESPAWN_ATTEMPTS` plus the CLI hold and
+/// retry pauses — rather than a fixed window that proof can outlast.
+pub fn hold_handoff(session_id: &str) -> HandoffHold {
+    with_ledger(|l| l.hold(session_id));
+    HandoffHold {
+        session_id: session_id.to_string(),
+    }
+}
+
+impl Drop for HandoffHold {
+    fn drop(&mut self) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        with_ledger(|l| l.release(&self.session_id, now_ms));
+    }
+}
+
+/// Terminals and session ids of a migration hand-off as of `now_ms`: every
+/// session whose hand-off is held ([`hold_handoff`]) with every terminal noted
+/// for it, plus those noted or released within [`HANDOFF_WINDOW_MS`].
+pub fn recent_migration_handoffs(now_ms: i64) -> (HashSet<String>, HashSet<String>) {
+    with_ledger(|l| l.recent(now_ms))
 }
 
 /// How long a migration-respawned pane's usage-limit matches are ignored when
@@ -222,6 +337,86 @@ mod tests {
         assert!(sids.contains("handoff-test-sid"));
         let (terms, _) = recent_migration_handoffs(t0 + HANDOFF_WINDOW_MS + 1);
         assert!(!terms.contains("handoff-test-term"));
+    }
+
+    /// A1 — a hold keeps the hand-off excluded past the window for as long
+    /// as the respawn runs (the proof can run `RESUME_LIVENESS_DEADLINE` ×
+    /// `MAX_RESPAWN_ATTEMPTS`, far past 60 s), and its release starts the
+    /// tail from the release, not from the spawn.
+    ///
+    /// Mutation checks: ignoring `held` in `live` fails the mid-proof
+    /// assertions; dropping the re-stamp in `release` fails the tail
+    /// assertion; removing the hold before the count reaches zero fails the
+    /// nested-hold assertion.
+    #[test]
+    fn a_held_handoff_outlives_the_window_and_its_release_starts_the_tail() {
+        let mut l = Ledger::default();
+        let t0 = 1_000_000_i64;
+        l.hold("sid-a");
+        assert!(
+            l.recent(t0).1.contains("sid-a"),
+            "held before the first spawn"
+        );
+        l.note("term-new", "sid-a", t0);
+        let proof = respawn_proof_bound_ms();
+        let mid = t0 + proof;
+        assert!(
+            mid - t0 > HANDOFF_WINDOW_MS,
+            "the proof outlasts the window"
+        );
+        let (terms, sids) = l.recent(mid);
+        assert!(terms.contains("term-new"), "mid-proof, past the window");
+        assert!(sids.contains("sid-a"));
+        // A later note under the hold must not prune the held entry.
+        l.note("term-other", "sid-b", mid);
+        assert!(l.recent(mid).0.contains("term-new"));
+
+        // Nested hold: one release does not end the other.
+        l.hold("sid-a");
+        l.release("sid-a", mid);
+        assert!(l.recent(mid + HANDOFF_WINDOW_MS * 10).1.contains("sid-a"));
+
+        l.release("sid-a", mid);
+        let (terms, sids) = l.recent(mid + HANDOFF_WINDOW_MS - 1);
+        assert!(terms.contains("term-new"), "the tail runs from the release");
+        assert!(sids.contains("sid-a"));
+        let (terms, sids) = l.recent(mid + HANDOFF_WINDOW_MS + 1);
+        assert!(!terms.contains("term-new"), "and then ends");
+        assert!(!sids.contains("sid-a"));
+    }
+
+    /// A hold whose respawn spawned nothing still leaves the session in the
+    /// tail after release, and never names an empty terminal id.
+    #[test]
+    fn a_released_hold_with_no_spawn_keeps_the_session_for_the_tail() {
+        let mut l = Ledger::default();
+        l.hold("sid-c");
+        l.release("sid-c", 5_000);
+        let (terms, sids) = l.recent(5_000 + HANDOFF_WINDOW_MS);
+        assert!(sids.contains("sid-c"));
+        assert!(!terms.contains(""));
+        l.release("sid-c", 6_000); // an unmatched release is a no-op
+    }
+
+    /// The global hold: dropping it releases (the RAII path the migration
+    /// relies on, including a cancelled future).
+    #[test]
+    fn dropping_a_handoff_hold_releases_it() {
+        let sid = "handoff-test-raii-sid";
+        let far = chrono::Utc::now().timestamp_millis() + 100 * HANDOFF_WINDOW_MS;
+        {
+            let _hold = hold_handoff(sid);
+            assert!(recent_migration_handoffs(far).1.contains(sid));
+        }
+        assert!(!recent_migration_handoffs(far).1.contains(sid));
+    }
+
+    /// The liveness proof's own bound, from `respawn_liveness`' constants —
+    /// pinned so a longer deadline or more attempts cannot silently re-open
+    /// the gap a fixed window left.
+    fn respawn_proof_bound_ms() -> i64 {
+        let per_attempt = super::super::respawn_liveness::RESUME_LIVENESS_DEADLINE.as_millis();
+        (per_attempt * super::super::respawn_liveness::MAX_RESPAWN_ATTEMPTS as u128) as i64
     }
 
     // ---- Phase 2b: replay suppression ------------------------------------
