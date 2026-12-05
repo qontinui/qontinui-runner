@@ -26,7 +26,7 @@ use tracing::info;
 
 use crate::mcp::types::{ApiResponse, ApiState};
 
-use super::request::{ui_bridge_request_sync, wrap_ipc_result};
+use super::request::{ui_bridge_request_sync, wrap_ipc_result, TARGET_WINDOW_FIELD};
 
 /// The IPC payload for a request the frontend answers through ui-bridge's
 /// shared request runtime: the HTTP body under `params`, the same wrapping the
@@ -35,11 +35,23 @@ use super::request::{ui_bridge_request_sync, wrap_ipc_result};
 /// `{}` — every one of these requests has defaults for all of its fields — so
 /// these routes stay body-optional where the macro's `Json` extractor would
 /// refuse a bodyless POST.
+///
+/// A body `windowLabel` is routing, not request data: it is lifted OUT of
+/// `params` onto the outer payload, where `split_target_window` reads it, so
+/// these routes still address a pop-out window the way they did when the body
+/// was forwarded unwrapped (CONTRACT.md, "windowLabel").
 fn params_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
-    let params = body
+    let mut params = body
         .map(|Json(b)| b)
         .unwrap_or_else(|| serde_json::json!({}));
-    serde_json::json!({ "params": params })
+    let window = params
+        .as_object_mut()
+        .and_then(|fields| fields.remove(TARGET_WINDOW_FIELD));
+    let mut payload = serde_json::json!({ "params": params });
+    if let (Some(window), Some(outer)) = (window, payload.as_object_mut()) {
+        outer.insert(TARGET_WINDOW_FIELD.to_string(), window);
+    }
+    payload
 }
 
 /// Get extended computed styles for a single element.
@@ -318,6 +330,19 @@ mod params_payload_tests {
     #[test]
     fn an_absent_body_is_empty_params() {
         assert_eq!(params_payload(None), json!({ "params": {} }));
+    }
+
+    /// A body `windowLabel` stays where `split_target_window` reads it — on
+    /// the outer payload — so snapshot / responsive / audit still reach a
+    /// pop-out window instead of silently answering from the main one.
+    #[test]
+    fn a_body_window_label_is_lifted_out_of_params() {
+        assert_eq!(
+            params_payload(Some(Json(
+                json!({ "windowLabel": "term-1", "viewports": [480] })
+            ))),
+            json!({ "windowLabel": "term-1", "params": { "viewports": [480] } })
+        );
     }
 }
 
