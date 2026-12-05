@@ -1,0 +1,62 @@
+{
+ "id": "E-CU1",
+ "cell": "C5",
+ "title": "E-CU1 C5: pushed plumbing commit into primary dev-notes (named by git -C in Bash) (expected clean)",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CU1",
+  "note": "cell C5 observed clean; a finished closable session so custody alone decides",
+  "files": [
+   {
+    "path": "experiments/E-CU1.md",
+    "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+   },
+   {
+    "path": "experiments/E-CU1/cells.json",
+    "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+   },
+   {
+    "path": "experiments/E-CU1/custody_eval.py",
+    "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "readers": {
+  "custody": {
+   "trees": [
+    {
+     "path": "qontinui-dev-notes",
+     "member": "touched_primary",
+     "slot": "missing",
+     "unpushed": 0,
+     "upstream": "remote:0",
+     "patch": "not_all",
+     "primary": true
+    }
+   ],
+   "discovery_ran": true,
+   "cwd_in_repo": "unknown"
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "SlotCrossCheckAsSource"
+   ],
+   "why": "the WIP slot read as a source: a touched primary with no slot of this session's never closes"
+  }
+ ],
+ "widening": {
+  "reviewed_against": "architecture §4.2 item 4 (a touched primary judged by the same test) and Clean(tree) (the WIP slot a cross-check, never the source)",
+  "evidence": "E-CU1 C5 (pushed plumbing commit into a primary: Clean), C6 (unpushed: Dirty)"
+ }
+}

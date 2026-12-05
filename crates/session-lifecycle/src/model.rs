@@ -10,12 +10,19 @@
 
 use std::fmt::Write as _;
 
+use crate::mutation::{mutated, Mutation};
 use crate::state::{AccountId, ApiErrorKind, Digest, Dur, Timestamp, Tri, Unk};
 
 /// The kernel's version, stamped on every `Decision` (§3.1: version-stamped).
+///
+/// 0.2.0 (Phase 39) is the first version whose closeability is RECORDED
+/// (`fixtures/closeability/0.2.0.json`); it names the behaviour Phase 38 shipped
+/// under the unchanged 0.1.0 stamp (E-CU1 C2/C5/C6, T11 patch equivalence,
+/// E-CR1's keepalive gate). 0.1.0 is reconstructed in the cross-version test.
+/// A change to what closes bumps this and records a new matrix.
 pub const FN_VERSION: SemVer = SemVer {
     major: 0,
-    minor: 1,
+    minor: 2,
     patch: 0,
 };
 
@@ -265,21 +272,45 @@ pub struct WorkItemView {
 
 impl WorkItemView {
     /// The session itself owes this item: `Open{owner: author session | resumed
-    /// author}`, or an `Impeded` item (stays unfinished, `an-agent-clearable-
-    /// escalate-hit-is-owed-not-watched`). Never `Unknown` (that is D0).
+    /// author}`. Never `Unknown` (that is D0).
+    ///
+    /// An `Impeded` item is NOT owed: D15's owed list names "an agent-clearable
+    /// escalate hit **not** `Impeded`" (§3.2), because the door refused and a
+    /// Continue cannot clear it. It is not terminal either (§2.8: "the session
+    /// stays unfinished"), so it holds the close and a finished session reads
+    /// `FinishedUnverified` (D19: Observe, Report after 30 min; T21).
     pub fn owed_by_session(&self) -> bool {
         match &self.state {
+            // The T20 partner reads an `author_acts` conflict as watched
+            // (`finished-criteria` `a-textual-conflict-is-owed-not-watched`).
+            ItemState::Open { .. }
+                if self.kind == ItemKind::PrConflict
+                    && mutated(Mutation::ConflictWatchedNotOwed) =>
+            {
+                false
+            }
             ItemState::Open { owner, .. } => {
                 matches!(owner, Owner::AuthorSession | Owner::ResumedAuthor)
             }
-            ItemState::Impeded { .. } => true,
+            ItemState::Impeded { .. } => false,
+            ItemState::Pending { .. } => {
+                mutated(Mutation::TreatPendingMergeAsOwed) && !self.inside_first_verdict_hold
+            }
             _ => false,
         }
     }
     /// Terminal for the owning session (the §2.8 column).
     pub fn terminal_for_session(&self) -> Tri {
         match &self.state {
+            ItemState::Impeded { .. } if mutated(Mutation::TreatImpededAsWatched) => Tri::True,
+            ItemState::Open { .. }
+                if self.kind == ItemKind::PrConflict
+                    && mutated(Mutation::ConflictWatchedNotOwed) =>
+            {
+                Tri::True
+            }
             ItemState::Open { .. } | ItemState::Impeded { .. } => Tri::False,
+            ItemState::Pending { .. } if mutated(Mutation::TreatPendingMergeAsOwed) => Tri::False,
             ItemState::Pending { .. } if self.inside_first_verdict_hold => Tri::False,
             ItemState::Pending { .. }
             | ItemState::Watched { .. }

@@ -42,6 +42,8 @@ use crate::model::{
     LanePlan, Notice, ObserveWhy, OperatorTask, Reason, ResumeCap, ResumeVia, RuleId, WorkItemView,
     FN_VERSION,
 };
+use crate::mutation::{mutated, Mutation};
+use crate::state::revived_read;
 use crate::state::{
     AccountId, Activity, AutoContinue, CloseDoor, CronKind, Custody, CustodyAxis, Declared, Dur,
     ExitFacts, Hosting, Input, ItemFacts, Mode, NextMoveKind, OwnedAxis, PaneKind, Parked, Phase,
@@ -89,13 +91,16 @@ pub struct Owed {
 }
 
 fn dirty_trees(s: &SessionState) -> Vec<String> {
+    if mutated(Mutation::DropG7) {
+        return Vec::new();
+    }
     match &s.custody.value {
         CustodyAxis::Known(trees) => trees
             .iter()
             .filter(|(_, c)| matches!(c, Custody::Dirty { .. }))
             .map(|(p, _)| p.clone())
             .collect(),
-        CustodyAxis::Unknown(_) => Vec::new(),
+        CustodyAxis::Unknown(_) | CustodyAxis::NothingTouched { .. } => Vec::new(),
     }
 }
 
@@ -147,7 +152,8 @@ pub fn owed_facts(s: &SessionState, items: &[WorkItemView]) -> Vec<Owed> {
 pub fn item_facts(s: &SessionState, items: &[WorkItemView]) -> ItemFacts {
     let owed = !owed_facts(s, items).is_empty();
     let awaiting_first_verdict = items.iter().any(WorkItemView::awaiting_first_verdict);
-    let owned_unknown = matches!(s.owned.value, OwnedAxis::Unknown(_));
+    let owned_unknown = matches!(s.owned.value, OwnedAxis::Unknown(_))
+        && !mutated(Mutation::ReadOwnedUnknownAsKnown);
     let unverified = owned_unknown
         || items.iter().any(|i| {
             !i.owed_by_session()
@@ -232,8 +238,10 @@ pub fn decide(
     host: HostCaps,
     now: Timestamp,
 ) -> Decision {
-    let report = guard::evaluate(s, items, dials, host, now);
     let digest = digest_of(&[&s, &items, &dials, &host, &now]);
+    let read_items = first_verdict_partners(items, dials, now);
+    let items: &[WorkItemView] = &read_items;
+    let report = guard::evaluate(s, items, dials, host, now);
     let ctx = Ctx {
         s,
         items,
@@ -247,6 +255,12 @@ pub fn decide(
     let phase = crate::state::phase_of(s, facts, close_in_flight(s, now), now);
     let mut d = match &phase {
         Phase::Unknown(u) => d0(&ctx, u),
+        // D1 is a rule of its own above D5 (first match wins, §3.2): W =
+        // Finished and R withdraws the finish in ANY live phase, not only once
+        // the session is Stopped. `b165b863` (T1) sat `shell` with two bash
+        // children, finished since 10-16 and revived by two real prompts: the
+        // stale finish is withdrawn while it is Delegated.
+        p if revived_finish(s, p) => d1(&ctx),
         Phase::Spawning => observe(RuleId::D5, ObserveWhy::Spawning).why("phase", &phase),
         Phase::Working => observe(RuleId::D5, ObserveWhy::Working).why("phase", &phase),
         Phase::Delegated => observe(RuleId::D5, ObserveWhy::Delegated).why("phase", &phase),
@@ -262,6 +276,53 @@ pub fn decide(
         d.caps.push(c);
     }
     finish(&ctx, d, &phase)
+}
+
+/// D1's predicate in a live, non-Stopped phase (a Stopped one reaches D1
+/// through its Revived sub-phase).
+fn revived_finish(s: &SessionState, phase: &Phase) -> bool {
+    let live_unstopped = matches!(
+        phase,
+        Phase::Spawning
+            | Phase::Working
+            | Phase::Delegated
+            | Phase::Interacting
+            | Phase::Parked
+            | Phase::Scheduled
+            | Phase::Closing
+    );
+    live_unstopped && finished(s) && revived_read(s).is_true()
+}
+
+fn d1(ctx: &Ctx) -> Dec {
+    Dec::new(RuleId::D1, Consumer::Gating, Action::WithdrawFinish)
+        .why("revived", &ctx.s.revived.value)
+        .why("work", &ctx.s.work.value)
+}
+
+/// The two first-verdict-hold mutation partners (T25, T41) read the items as
+/// the wrong rule would: capacity, or a time cap, ends the hold. Unmutated the
+/// items are read as given.
+fn first_verdict_partners(
+    items: &[WorkItemView],
+    dials: &Dials,
+    now: Timestamp,
+) -> Vec<WorkItemView> {
+    let capacity =
+        mutated(Mutation::CapacityEndsFirstVerdictHold) && dials.grace_override.is_some();
+    let time_cap = mutated(Mutation::TimeCapEndsHold);
+    items
+        .iter()
+        .map(|i| {
+            let mut i = i.clone();
+            let capped =
+                matches!(i.state, crate::model::ItemState::Pending { until } if now > until);
+            if i.inside_first_verdict_hold && (capacity || (time_cap && capped)) {
+                i.inside_first_verdict_hold = false;
+            }
+            i
+        })
+        .collect()
 }
 
 fn finish(ctx: &Ctx, d: Dec, phase: &Phase) -> Decision {
@@ -369,7 +430,7 @@ fn lane_plan(ctx: &Ctx) -> Option<LanePlan> {
 /// Why a Continue of this item set must not go out now, if so.
 fn continue_blocked(ctx: &Ctx, set: u64, ids: &[String]) -> Option<Dec> {
     let s = ctx.s;
-    if s.hold.is_some() {
+    if held(s) {
         return Some(observe(RuleId::D4, ObserveWhy::HeldAfterRelayedExit));
     }
     if !ctx.dials.cont.is_on() {
@@ -392,11 +453,21 @@ fn continue_blocked(ctx: &Ctx, set: u64, ids: &[String]) -> Option<Dec> {
         && own[n - 2].items == set
         && !own[n - 1].new_fact_since
         && !own[n - 2].new_fact_since;
+    // Counted independently of tool calls (SIG-4: Claude Code's own counter
+    // resets on one). The T38 partner resets the count at the last tool call.
+    let last_tool = s
+        .ledger
+        .tool_calls
+        .iter()
+        .max()
+        .copied()
+        .filter(|_| mutated(Mutation::ResetBlockCountOnToolCall));
     let blocks = s
         .ledger
         .blocks
         .iter()
         .filter(|b| b.items == set && ctx.now.since(b.at) <= Dur::hours(1))
+        .filter(|b| last_tool.is_none_or(|t| b.at > t))
         .count();
     let disputed: Vec<String> = ids
         .iter()
@@ -458,7 +529,10 @@ fn exhausted(ctx: &Ctx, disputed: Vec<String>) -> Dec {
     };
     // An unattended session NOT declared Finished is `stalled`; a Finished one
     // is never written stalled (Report only).
-    if s.mode == Mode::Unattended && !finished(s) && s.hold.is_none() {
+    if s.mode == Mode::Unattended
+        && (!finished(s) || mutated(Mutation::StalledOverFinished))
+        && s.hold.is_none()
+    {
         d = d.cap(Cap::MarkStalled);
     }
     d
@@ -557,7 +631,8 @@ fn credential_ask(
     rider_for: Option<Dec>,
 ) -> Dec {
     let key = format!("credential:{account}");
-    let already = ctx.s.ledger.notices.contains_key(&key);
+    let already =
+        ctx.s.ledger.notices.contains_key(&key) && !mutated(Mutation::AllowPerSessionTasks);
     match (rider_for, already) {
         (Some(d), true) => d,
         (Some(d), false) => d.cap(Cap::AlsoNotify(credential_task(account, ui_location, 1))),
@@ -593,6 +668,23 @@ fn migration_available(ctx: &Ctx) -> bool {
     recent(&ctx.s.ledger.migrations, ctx.now, Dur::hours(24)) < MIGRATION_CAP
 }
 
+/// `T_mig`, or the T7 partners' wrong values (`∞`: never migrate; `0`: migrate
+/// inside Claude Code's own countdown).
+fn t_mig() -> Dur {
+    if mutated(Mutation::TMigInfinite) {
+        Dur(u64::MAX)
+    } else if mutated(Mutation::TMigZero) {
+        Dur(0)
+    } else {
+        T_MIG
+    }
+}
+
+/// A hold after a relayed exit stands (the 8a partner continues it anyway).
+fn held(s: &SessionState) -> bool {
+    s.hold.is_some() && !mutated(Mutation::HeldSessionContinued)
+}
+
 fn parked(ctx: &Ctx) -> Dec {
     let s = ctx.s;
     match &s.parked.value {
@@ -606,7 +698,8 @@ fn parked(ctx: &Ctx) -> Dec {
             let before_reset = *resets_at > ctx.now;
             let armed = matches!(auto_continue, AutoContinue::Armed { .. });
             // D8: Claude Code continues itself.
-            if armed && before_reset && left <= T_MIG {
+            let t_mig = t_mig();
+            if armed && before_reset && left <= t_mig {
                 return observe(RuleId::D8, ObserveWhy::ClaudeContinuesItself)
                     .why("parked", &s.parked.value);
             }
@@ -632,7 +725,7 @@ fn parked(ctx: &Ctx) -> Dec {
                     }
                 }
                 Budgets::Known(others) => {
-                    if before_reset && left > T_MIG && migration_available(ctx) {
+                    if before_reset && left > t_mig && migration_available(ctx) {
                         if let Some(to) = others.iter().find(|a| *a != account) {
                             if s.hold.is_some() {
                                 return observe(RuleId::D9, ObserveWhy::HeldAfterRelayedExit);
@@ -856,6 +949,10 @@ fn stopped(ctx: &Ctx, st: &Stopped) -> Dec {
     let s = ctx.s;
     match st {
         // D14: as D1.
+        // A finished session that revived is D1's (first match, §3.2: D1 sits
+        // above every phase rule); D14 ("as D1") names only the Stopped/Revived
+        // of a session no longer declared finished. Same action either way.
+        Stopped::Revived if finished(s) => d1(ctx),
         Stopped::Revived => Dec::new(RuleId::D14, Consumer::Gating, Action::WithdrawFinish)
             .why("revived", &s.revived.value)
             .why("work", &s.work.value),
@@ -876,7 +973,7 @@ fn owing(ctx: &Ctx) -> Dec {
     let ids: Vec<String> = owed.iter().map(|o| o.id.clone()).collect();
     let facts: Vec<String> = owed.iter().map(|o| o.fact.clone()).collect();
     // A held session receives none: its owed items stay its own, reported.
-    if s.hold.is_some() {
+    if held(s) {
         return report(
             RuleId::D15,
             Consumer::Gating,
@@ -952,7 +1049,7 @@ fn owing(ctx: &Ctx) -> Dec {
 
 fn undeclared(ctx: &Ctx) -> Dec {
     let s = ctx.s;
-    if s.hold.is_some() {
+    if held(s) {
         return observe(RuleId::D16, ObserveWhy::HeldAfterRelayedExit);
     }
     if matches!(s.work.value, Declared::Stalled) {
@@ -988,6 +1085,15 @@ fn undeclared(ctx: &Ctx) -> Dec {
             )
             .why("work", &s.work.value)
         }
+        Mode::Attended if mutated(Mutation::DeliverImmediately) => cont(
+            ctx,
+            RuleId::D16,
+            Consumer::Gating,
+            ContinueMsg::Closeout {
+                reverify_first: false,
+            },
+            &closeout,
+        ),
         Mode::Attended | Mode::Unknown => {
             // After 24 h idle, once, only where the per-tab never-prompt switch
             // exists (build X) — and never to an unknown-mode session.
@@ -1124,6 +1230,9 @@ fn d20(ctx: &Ctx) -> Dec {
 /// funnel attributes to the webview's own keystrokes. Nothing a device credential
 /// can produce counts; an unreadable or absent door is never D3.
 pub fn operator_provenance(f: &ExitFacts) -> bool {
+    if let Some(wrong) = operator_provenance_partner(f) {
+        return wrong;
+    }
     match &f.door {
         Some(CloseDoor::OperatorTab) => return true,
         Some(CloseDoor::RelayUserSession {
@@ -1139,15 +1248,42 @@ pub fn operator_provenance(f: &ExitFacts) -> bool {
         ) => return false,
         None => {}
     }
-    matches!(
-        f.typed,
-        Some(
-            TypedExit::OperatorKeystroke
-                | TypedExit::RelayedUserSession {
-                    remote_block: false
-                }
+    // The T48 cell-4 partner drops the typed-exit arm (the twin's graceful end
+    // is a stamped relayed `/exit`, no door).
+    !mutated(Mutation::DropTypedExitProvenance)
+        && matches!(
+            f.typed,
+            Some(
+                TypedExit::OperatorKeystroke
+                    | TypedExit::RelayedUserSession {
+                        remote_block: false
+                    }
+            )
         )
-    )
+}
+
+/// The D3 mutation partners (T39, T48, T49): each reads a door or a typed exit
+/// as the operator's that positive provenance does not. `None` = unmutated.
+fn operator_provenance_partner(f: &ExitFacts) -> Option<bool> {
+    if mutated(Mutation::ReadEveryTypedExitAsOperator) && f.typed.is_some() {
+        return Some(true);
+    }
+    if mutated(Mutation::HonourStampWithRemoteBlock)
+        && (matches!(f.door, Some(CloseDoor::RelayUserSession { .. }))
+            || matches!(f.typed, Some(TypedExit::RelayedUserSession { .. })))
+    {
+        return Some(true);
+    }
+    match &f.door {
+        Some(CloseDoor::RelayDevice) if mutated(Mutation::RelayEndIsOperator) => Some(true),
+        Some(CloseDoor::Webview) if mutated(Mutation::PlainTerminalCloseIsOperator) => Some(true),
+        Some(CloseDoor::LifecycleClose) => None,
+        Some(_) if mutated(Mutation::RunnerClosesAlikeAsOperator) => Some(true),
+        // Without the carrier every runner close reads alike: none is the
+        // operator's, so the twin's close is resumed against their act.
+        Some(_) if mutated(Mutation::DropCloseDoor) => Some(false),
+        _ => None,
+    }
 }
 
 /// `closed_by_creator` (N5-3): an exit through an `agent` door whose resolved
@@ -1155,19 +1291,34 @@ pub fn operator_provenance(f: &ExitFacts) -> bool {
 /// that creator has written into since the spawn. An unresolvable closer or
 /// creator is UNKNOWN and stays D4.
 pub fn closed_by_creator(f: &ExitFacts) -> Tri {
+    if mutated(Mutation::DropCreatorCheck) {
+        return Tri::False;
+    }
     let Some(CloseDoor::Agent { closer }) = &f.door else {
         return Tri::False;
     };
-    let (Principal::Session(closer), Principal::Session(creator)) = (closer, &f.creator) else {
-        return Tri::unknown("closer", "closer or creator unresolvable");
+    let creator = match (closer, &f.creator) {
+        (Principal::Session(closer), Principal::Session(creator)) => {
+            if closer != creator && !mutated(Mutation::MatchCreatorByDevice) {
+                return Tri::False;
+            }
+            creator
+        }
+        (Principal::Unresolvable, Principal::Session(creator))
+            if mutated(Mutation::UnresolvablePeerMatches) =>
+        {
+            creator
+        }
+        _ => return Tri::unknown("closer", "closer or creator unresolvable"),
     };
-    if closer != creator {
-        return Tri::False;
+    if mutated(Mutation::DropWriterCondition) {
+        return Tri::True;
     }
+    let own_deferred = !mutated(Mutation::CountInitialCommandAsForeign);
     let only_creator = f.writes.iter().all(|w| match &w.writer {
         Writer::AgentDoor(Principal::Session(w)) => w == creator,
         Writer::AgentDoor(Principal::Unresolvable) => false,
-        Writer::HttpCreateInitialCommand | Writer::ControlResponse => true,
+        Writer::HttpCreateInitialCommand | Writer::ControlResponse => own_deferred,
         Writer::OperatorKeystroke | Writer::RelayedInput | Writer::LifecycleDelivery => false,
     });
     if f.writes
@@ -1189,7 +1340,7 @@ pub fn relayed_exit(f: &ExitFacts) -> bool {
 }
 
 /// Whether a bare `--resume` brings back a schedule the session's transcript
-/// shows at the exit (m9-1, PRES-9): a recurring session cron under 7 days old,
+/// shows at the exit (m9-1, PRES-9): a recurring session cron within its max_age,
 /// a one-shot with a future fire, a wakeup still ahead, a durable cron, an
 /// inferred keepalive (its re-arming UNKNOWN), or an S axis unreadable at the
 /// exit.
@@ -1201,7 +1352,19 @@ pub fn resume_would_restore_schedule(exit: Option<&SelfConts>, at: Timestamp) ->
             SelfCont::Wakeup { at: w, .. } => *w > at,
             SelfCont::Cron { kind, .. } => match kind {
                 CronKind::Durable => true,
-                CronKind::Recurring { created } => at.since(*created) < crate::state::CRON_EXPIRY,
+                // The cron's own max age (E-CR1 CR-5: `maxAgeMs`, 30 d by
+                // default), the same value the S axis expires it by. A
+                // recurring cron 10 days old is still alive and a resume
+                // brings it back (the 7-day reading predates CR-5).
+                CronKind::Recurring { created, max_age } => {
+                    let window = if mutated(Mutation::CronResurrectSevenDays) {
+                        Dur::days(7)
+                    } else {
+                        *max_age
+                    };
+                    // `<=`: the S axis keeps the cron while `now <= created + max_age`.
+                    at.since(*created) <= window
+                }
                 CronKind::OneShot { fire } => *fire > at,
             },
             SelfCont::KeepaliveInferred { .. } => true,
@@ -1285,6 +1448,14 @@ fn closed_inner(ctx: &Ctx, f: &ExitFacts, is_finished: bool) -> Dec {
             format!("work axis as it stood: {:?}; never resumed", s.work.value),
         );
     }
+    // D1: a finished session revived before its process ended (any exit the
+    // lifecycle did not cause): withdraw the stale finish first; the next
+    // Decision, with W withdrawn, is D4's (T48: every cell is also run on a
+    // coord-finished session a peer turn revived).
+    if is_finished && revived_read(s).is_true() {
+        return Dec::new(RuleId::D1, Consumer::Gating, Action::WithdrawFinish)
+            .why("revived", &s.revived.value);
+    }
     // D4 applies only while W is not Finished.
     if is_finished {
         return report(
@@ -1314,13 +1485,19 @@ fn closed_inner(ctx: &Ctx, f: &ExitFacts, is_finished: bool) -> Dec {
 
 fn hold_notice_start(ctx: &Ctx, f: &ExitFacts, resumed: bool) -> Option<Notice> {
     let first = ctx.s.hold.as_ref().is_none_or(|h| h.last_notice.is_none());
-    first.then(|| Notice::HoldStart {
+    let owes: Vec<String> = owed_facts(ctx.s, ctx.items)
+        .into_iter()
+        .map(|o| o.fact)
+        .collect();
+    // A held session that owes nothing is still told about (8e): it would
+    // otherwise idle unseen.
+    if mutated(Mutation::HoldNoticeOnlyWhenOwed) && owes.is_empty() {
+        return None;
+    }
+    first.then_some(Notice::HoldStart {
         resumed,
         exit_at: f.at,
-        owes: owed_facts(ctx.s, ctx.items)
-            .into_iter()
-            .map(|o| o.fact)
-            .collect(),
+        owes,
     })
 }
 
@@ -1329,9 +1506,19 @@ fn relayed_hold(ctx: &Ctx, f: &ExitFacts) -> Dec {
     // Resumed with no prompt only when its transcript shows no schedule a resume
     // would bring back, and only where a resumer exists (the interim host never
     // resumes for D4).
-    let schedules = resume_would_restore_schedule(s.exit_schedules.as_ref(), f.at);
+    // The schedules are judged at the RESUME decision (`now`), not at the exit:
+    // Claude Code re-arms a wakeup whose `scheduledFor` is still ahead when it
+    // resumes, so one that passed between the exit and the decision is not
+    // restored and does not keep the session down (T48 8d; m8-1, NC8-2).
+    let judged_at = if mutated(Mutation::CompareScheduleAtExit) {
+        f.at
+    } else {
+        ctx.now
+    };
+    let schedules = resume_would_restore_schedule(s.exit_schedules.as_ref(), judged_at);
+    let schedules_clear = schedules == Tri::False || mutated(Mutation::ResumeDespiteSchedule);
     let can_resume =
-        ctx.host.resume == ResumeCap::Resumer && schedules == Tri::False && resume_allowed(ctx);
+        ctx.host.resume == ResumeCap::Resumer && schedules_clear && resume_allowed(ctx);
     let mut d = if can_resume {
         Dec::new(
             RuleId::D4,
@@ -1363,7 +1550,7 @@ fn resume_allowed(ctx: &Ctx) -> bool {
     ctx.dials.resume_unfinished.is_on()
         && ctx.dials.resume_account_has_budget == Tri::True
         && ctx.dials.wake.available()
-        && !s.operator_hold
+        && (!s.operator_hold || mutated(Mutation::IgnoreOperatorHold))
         && !matches!(s.pane_kind, PaneKind::Steward | PaneKind::Looping)
         && recent(&s.ledger.resume_attempts, ctx.now, Dur::hours(24)) < RESUME_ATTEMPTS_CAP
 }
@@ -1389,7 +1576,7 @@ fn d4_resume(ctx: &Ctx, f: &ExitFacts) -> Dec {
             "the interim host never resumes for D4 (its resume door remedies only its own close)",
         );
     }
-    if s.operator_hold {
+    if s.operator_hold && !mutated(Mutation::IgnoreOperatorHold) {
         return report(
             RuleId::D4,
             Consumer::Gating,
@@ -1442,7 +1629,8 @@ fn d4_resume(ctx: &Ctx, f: &ExitFacts) -> Dec {
 /// from the lifecycle verdict), plus the once-per-24 h "newly owes" notice.
 fn hold_riders(ctx: &Ctx, d: &mut Dec) {
     let Some(h) = &ctx.s.hold else { return };
-    if !d.caps.iter().any(|c| matches!(c, Cap::Hold { .. })) {
+    if !d.caps.iter().any(|c| matches!(c, Cap::Hold { .. })) && !mutated(Mutation::HoldCapOnlyOnD4)
+    {
         d.caps.push(Cap::Hold { resumed: h.resumed });
     }
     if matches!(ctx.s.hosting.value, Hosting::Exited(_)) {
@@ -1454,10 +1642,25 @@ fn hold_riders(ctx: &Ctx, d: &mut Dec) {
     }
     let ids: Vec<String> = owed.iter().map(|o| o.id.clone()).collect();
     let key = format!("hold-owed:{}", item_set_hash(&ids));
-    let newly = !ctx.s.ledger.notices.contains_key(&key);
-    let spaced = h
-        .last_notice
-        .is_none_or(|t| ctx.now.since(t) >= Dur::hours(24));
+    // The hold-start notice already named this set (the host records it as
+    // `hold-start:<set>`): telling the operator again is not "newly owes".
+    let start_key = format!("hold-start:{}", item_set_hash(&ids));
+    let newly =
+        !ctx.s.ledger.notices.contains_key(&key) && !ctx.s.ledger.notices.contains_key(&start_key);
+    // "Once more only when it newly owes something, at most once per session
+    // per 24 h": the budget is the NEWLY-OWES notices'. The hold-start notice
+    // does not spend it (T48 8a: one notice at the hold's start naming the
+    // tree, and one more when the red becomes owed).
+    let spaced = if mutated(Mutation::HoldStartSpendsOwedBudget) {
+        h.last_notice
+            .is_none_or(|t| ctx.now.since(t) >= Dur::hours(24))
+    } else {
+        !ctx.s
+            .ledger
+            .notices
+            .iter()
+            .any(|(k, t)| k.starts_with("hold-owed:") && ctx.now.since(*t) < Dur::hours(24))
+    };
     if newly && spaced {
         d.notices.push(Notice::HoldNewlyOwes {
             owes: owed.into_iter().map(|o| o.fact).collect(),

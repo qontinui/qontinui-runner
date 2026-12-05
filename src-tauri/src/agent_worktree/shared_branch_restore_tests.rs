@@ -91,6 +91,7 @@ impl Canon {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let mut out = checkout_shared_branches(&[(&row, &self.path)]).expect("switch");
         assert_eq!(out.len(), 1);
@@ -384,6 +385,8 @@ fn provision_like_a_session(dir: &Path) {
     let agents = crate::fleet_agents::provision_fleet_agents_into(
         &claude.join("agents"),
         &crate::provision_guard::KeepDecisions::default(),
+        &mut Vec::new(),
+        &mut Vec::new(),
     )
     .expect("agents");
     assert!(agents.written > 0, "the agent definitions were written");
@@ -572,6 +575,7 @@ fn a_switch_rollback_removes_the_block() {
         origin: Some("requested".to_string()),
         sibling_store_sha: None,
         parent_sha_provenance: ParentShaProvenance::default(),
+        stacked_on: None,
     };
     let (r1, r2) = (row(&first), row(&second));
 

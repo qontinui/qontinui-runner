@@ -1,0 +1,62 @@
+[package]
+name = "session-lifecycle-cli"
+version = "0.1.0"
+description = "The interim session-lifecycle host CLI (qontinui-lifecycle): reads the running runner's doors, never its internals"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+# Plan 2026-10-28-one-session-lifecycle-authority, Phase 40 (node P13-4), PR 1
+# of 4: the skeleton, the I1 allow-list, the dated actuator backstop and the VT
+# composer witness. The remaining PRs add the file/proc adapters and the
+# registry-gated paste (2), the journal and the typed exit (3), and the coord
+# adapter and run loop (4).
+#
+# A separate binary that talks to a running runner over its loopback HTTP
+# doors only: no Tauri, no tokio, no dependency on the src-tauri crate (the
+# crates/pty-holder and crates/session-lifecycle precedent). Every dependency
+# below was already in Cargo.lock when this crate was added; keep it that way.
+
+[lib]
+name = "session_lifecycle_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qontinui-lifecycle"
+path = "src/main.rs"
+
+[dependencies]
+session-lifecycle = { path = "../session-lifecycle" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+# The compiled-in I1 allow-list (allowlist.toml) is parsed with the toml major
+# src-tauri already links.
+toml = "1"
+# The composer witness's cell widths and combining-mark folding, standing in
+# for pyte 0.8.2's `wcwidth` / `unicodedata` (see src/witness/screen.rs).
+unicode-width = "0.2"
+unicode-normalization = "0.1"
+# Plain-HTTP blocking client for http://127.0.0.1:<port> only: no TLS feature,
+# so it adds no crate the lock does not already carry.
+ureq = { version = "2", default-features = false }
+
+# crates/session-lifecycle's tiered policy, verbatim (itself pty-holder's,
+# itself the src-tauri/Cargo.toml [lints] of plan
+# 2026-07-05-lint-tiers-and-diff-scoped-gates): correctness/suspicious DENY,
+# `string_slice` DENY, style/perf warn. CI lints this crate with `-D warnings`
+# in the REQUIRED `test` job's ubuntu `Clippy check` step, so the warn tiers
+# are fatal here.
+[lints.rust]
+unfulfilled_lint_expectations = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = 1 }
+suspicious = { level = "deny", priority = 1 }
+string_slice = { level = "deny", priority = 2 }
+disallowed_methods = { level = "deny", priority = 2 }
+perf = { level = "warn", priority = 1 }
+complexity = { level = "warn", priority = 0 }
+style = { level = "warn", priority = 0 }
+pedantic = { level = "allow", priority = 0 }
+nursery = { level = "allow", priority = 0 }

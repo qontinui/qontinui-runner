@@ -2844,8 +2844,16 @@ mod tests {
         );
         let watcher = squash(include_str!("terminal/transcript_watcher.rs"));
         assert!(
-            watcher.contains(&squash("t.transcript_sync_open(&session_id)")),
+            watcher.contains(&squash(
+                "t.admit(session_id, bytes.len(), t.transcript_sync_open(session_id))"
+            )),
             "the watcher asks the tailer's session-tenant gate"
+        );
+        assert!(
+            watcher.contains(&squash(
+                "t.admit_sidechain(session_id, bytes.len(), t.transcript_sync_open(session_id))"
+            )),
+            "a subagent sidechain's admit passes through the same transcript_sync_open gate"
         );
         let emitter = squash(include_str!("session/transcript_emitter.rs"));
         assert!(
