@@ -424,9 +424,12 @@ pub fn terminal_write(
 /// frontend's xterm.js `onTitleChange` handler (see
 /// `components/terminal/ZoneGrid.tsx`) invokes this whenever it
 /// observes a new OSC 0/2 title in a `terminal-output` paint. The
-/// runner mirrors the new title onto `TerminalSession.title` and emits
-/// a `terminal-title-changed` event so other webview windows / WS
-/// subscribers stay consistent.
+/// runner stores it as `TerminalSession::activity_title` and emits a
+/// `terminal-title-changed` event (`{id, activityTitle}`) so other webview
+/// windows / WS subscribers stay consistent. It writes ONLY the activity
+/// title: never `TerminalSession.title` and never the lifecycle record's
+/// `title`, which names the conversation (plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
 ///
 #[tauri::command]
 pub fn terminal_set_title(
@@ -2396,9 +2399,36 @@ pub fn terminal_report_bridge_registration_failure(
 /// while an operator's click refuses a session the partial read DOES show
 /// live, and the window-name hook keeps updating. Failing the whole read would
 /// hand the click paths `null`, which they read as "go ahead".
+///
+/// With `withHolders: true`, each row also names the runner pane that holds
+/// it — `terminalId` / `pageId` — attributed by
+/// `session::live_holders::attribute_holders` over the SAME process snapshot
+/// the liveness check uses (plan
+/// 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity,
+/// Phase 2). Both keys are OMITTED when the pane is unknown: a process outside
+/// every runner pane, one under two panes, or one whose pane root failed the
+/// PID-reuse guard. An omitted pane never means "not live".
+///
+/// Pane attribution is OPT-IN because it costs a holder census (bounded at
+/// `holder_census::CENSUS_TIMEOUT`) on top of the snapshot. Only the
+/// click-resume gate needs it, to offer "go to the existing pane"; the names
+/// poller and the restore paths need liveness alone and omit the argument.
 #[tauri::command]
-pub async fn terminal_claude_session_list_live() -> Result<CommandResponse, String> {
+pub async fn terminal_claude_session_list_live(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    with_holders: Option<bool>,
+) -> Result<CommandResponse, String> {
     let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
+    let terminal_manager: Arc<TerminalManager> = terminal_manager.inner().clone();
+    // The holder census BEFORE the snapshot (as `tracking_health::compute`
+    // takes it): every holder pid it names is then judged against a snapshot
+    // at least as new as the answer. Never fails — an unreadable pane
+    // directory only leaves holder-backed panes rooted at their child pid.
+    let census = if with_holders.unwrap_or(false) {
+        Some(crate::terminal::holder_census::take(&terminal_manager).await)
+    } else {
+        None
+    };
     // Re-check liveness: a crashed process cannot remove its own registry file,
     // so PID presence is the guard against reporting a dead session as open.
     //
@@ -2416,26 +2446,60 @@ pub async fn terminal_claude_session_list_live() -> Result<CommandResponse, Stri
         &live_pids,
         &crate::session::claude_session_registry::may_host_claude(&snapshot),
     );
+    let crate::session::claude_session_registry::LiveSessions {
+        sessions,
+        unlistable,
+        unreadable_records,
+    } = read;
+
+    let sessions = match &census {
+        Some(census) => {
+            let panes = crate::session::live_holders::pane_roots(&terminal_manager.list(), census);
+            // The walk reads liveness through a PaneLook, as every subtree
+            // read does, so an npm-installed `claude` (a `node` process the
+            // registry names) is attributed to its pane too.
+            let look = crate::terminal::graceful_exit::PaneLook::take_fresh(
+                &crate::session::live_holders::look_roots(&panes),
+            )
+            .await;
+            let guard = crate::session::live_holders::ReuseGuard {
+                verified: &census.verified_terminal_pids,
+                boot_unix_millis: crate::session::tracking_health::primary_boot_unix_millis(),
+            };
+            crate::session::live_holders::with_holding_panes(
+                sessions,
+                &panes,
+                &look,
+                std::process::id(),
+                &guard,
+            )
+        }
+        None => crate::session::live_holders::without_holding_panes(sessions),
+    };
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(live_sessions_payload(read)),
+        data: Some(live_sessions_payload(
+            &sessions,
+            &unlistable,
+            &unreadable_records,
+        )),
     })
 }
 
-/// The `data` of [`terminal_claude_session_list_live`]: the rows, plus what
-/// the read could not see (see that command's docs for why both travel).
+/// The `data` of [`terminal_claude_session_list_live`]: the rows (each with
+/// its holding pane when one was attributed), plus what the read could not
+/// see (see that command's docs for why both travel).
 fn live_sessions_payload(
-    read: crate::session::claude_session_registry::LiveSessions,
+    sessions: &[crate::session::live_holders::LiveSessionRow],
+    unlistable: &[crate::session::claude_activity::UnlistableSessionsDir],
+    unreadable_records: &[crate::session::claude_session_registry::UnreadableRecord],
 ) -> serde_json::Value {
-    let unlistable: Vec<String> = read.unlistable.iter().map(ToString::to_string).collect();
-    let unreadable_records: Vec<String> = read
-        .unreadable_records
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let unlistable: Vec<String> = unlistable.iter().map(ToString::to_string).collect();
+    let unreadable_records: Vec<String> =
+        unreadable_records.iter().map(ToString::to_string).collect();
     serde_json::json!({
-        "sessions": read.sessions,
+        "sessions": sessions,
         "unlistable": unlistable,
         "unreadableRecords": unreadable_records,
     })
@@ -3709,25 +3773,50 @@ mod tests {
     #[test]
     fn the_live_session_payload_names_what_the_read_could_not_see() {
         use crate::session::claude_activity::UnlistableSessionsDir;
-        use crate::session::claude_session_registry::{LiveSessions, UnreadableRecord};
+        use crate::session::claude_session_registry::UnreadableRecord;
 
-        let complete = live_sessions_payload(LiveSessions::default());
+        use crate::session::claude_session_registry::LiveClaudeSession;
+        use crate::session::past_sessions::PastSessionAccount;
+
+        let complete = live_sessions_payload(&[], &[], &[]);
         assert_eq!(
             complete,
             serde_json::json!({ "sessions": [], "unlistable": [], "unreadableRecords": [] })
         );
 
-        let partial = live_sessions_payload(LiveSessions {
-            sessions: Vec::new(),
-            unlistable: vec![UnlistableSessionsDir {
+        let row = LiveClaudeSession {
+            session_id: "9b40e22d".into(),
+            name: "maxim".into(),
+            name_source: None,
+            pid: 49448,
+            account: PastSessionAccount {
+                label: "hotmail".into(),
+                wrapper: "clh".into(),
+            },
+            working_dir: "D:/qontinui-root".into(),
+            status: "busy".into(),
+            kind: "interactive".into(),
+            started_at: 1,
+            updated_at: 2,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
+            resume_command: None,
+        };
+        let rows = crate::session::live_holders::without_holding_panes(vec![row]);
+        let partial = live_sessions_payload(
+            &rows,
+            &[UnlistableSessionsDir {
                 sessions_dir: std::path::PathBuf::from("/h/.claude-a/sessions"),
                 error: "Permission denied".to_string(),
             }],
-            unreadable_records: vec![UnreadableRecord {
+            &[UnreadableRecord {
                 path: std::path::PathBuf::from("/h/.claude/sessions/7.json"),
                 error: "does not parse".to_string(),
             }],
-        });
+        );
+        assert_eq!(partial["sessions"][0]["sessionId"], "9b40e22d");
         assert_eq!(
             partial["unlistable"],
             serde_json::json!(["/h/.claude-a/sessions (Permission denied)"])

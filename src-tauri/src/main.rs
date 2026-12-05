@@ -5587,19 +5587,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // tick", never a panic that would break the liveness loop.
                         // The tick's live PTYs, projected once for the bind
                         // pass, the provider-registry read and the title pass.
+                        // Each pass resolves the claude anchor from the
+                        // snapshot it is handed.
                         let live_ptys: Vec<session::reconcile::LivePty> = live
                             .iter()
-                            .map(|i| session::reconcile::LivePty {
-                                terminal_id: i.id.clone(),
-                                pid: i.pid,
-                                working_dir: i.working_dir.clone(),
-                                page_id: i.page_id.clone(),
-                                title: i.title.clone(),
-                                // Each pass resolves the claude anchor from
-                                // the snapshot it is handed.
-                                ai_pid: None,
-                                ai_start_unix: None,
-                            })
+                            .map(session::reconcile::LivePty::from_info)
                             .collect();
                         // The provider's own `<pid>.json` rows for every live
                         // anchor, read ONCE per tick on the blocking pool (plan
@@ -5638,12 +5630,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             &provider_rows,
                         );
 
-                        // Title convergence (phantom-id plan B6). An in-Claude
-                        // `/rename` emits NO OSC-0 title, so the runner's rename
-                        // sink never fires for it and the registry keeps the
-                        // spawn-time name forever (a restore then reopens the
-                        // pane mislabelled). This adopts the provider's own
-                        // session name from its live-session index.
+                        // Title convergence (phantom-id plan B6). The OSC title
+                        // has been observed to carry the CLI's current ACTIVITY,
+                        // not an in-Claude `/rename` — and whatever it carries,
+                        // since plan 2026-10-27-click-resume-forks-a-live-
+                        // conversation-and-pane-titles-hide-its-identity D3 it
+                        // never reaches the record. So this pass is the record
+                        // title's only automatic writer — without it the
+                        // registry keeps the spawn-time name forever (a restore
+                        // then reopens the pane mislabelled). It adopts the
+                        // provider's own session name from its live-session
+                        // index.
                         //
                         // Deliberately OUTSIDE the `needs_reconcile` guard: that
                         // guard is false precisely when every live PTY is bound
@@ -5706,20 +5703,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 let reconcile_app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    // run_at_boot enriches the claude anchor itself from its
+                    // own fresh snapshot.
                     let live: Vec<session::reconcile::LivePty> = reconcile_tm
                         .list()
-                        .into_iter()
-                        .map(|i| session::reconcile::LivePty {
-                            terminal_id: i.id,
-                            pid: i.pid,
-                            working_dir: i.working_dir,
-                            page_id: i.page_id,
-                            title: i.title,
-                            // run_at_boot enriches the claude anchor itself from
-                            // its own fresh snapshot.
-                            ai_pid: None,
-                            ai_start_unix: None,
-                        })
+                        .iter()
+                        .map(session::reconcile::LivePty::from_info)
                         .collect();
                     // The boot pass reads the provider rows too, so a pane whose
                     // claude was resumed before this runner started is re-keyed
