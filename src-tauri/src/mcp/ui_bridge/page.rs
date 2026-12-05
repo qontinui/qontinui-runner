@@ -40,10 +40,24 @@ use super::{ipc_handler_get, ipc_handler_post};
 // `D:\qontinui-root\ui-bridge\packages\ui-bridge\src\react\commandHandlers.ts`
 // (only `setViewportConstraints` is currently registered there; the other two
 // kinds will return "handler not found" until added).
-ipc_handler_post!(
-    ui_bridge_set_viewport_constraints_handler,
-    "set_viewport_constraints"
-);
+
+/// `POST /ui-bridge/control/viewport-constraints`. The runner window answers it with
+/// ui-bridge's `viewportConstraintsOf`, under the same root-width lock as
+/// `design/responsive`, so its `budgetMs` is fitted under the IPC wait the same
+/// way (`design::root_width_payload`).
+pub async fn ui_bridge_set_viewport_constraints_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    wrap_ipc_result(
+        ui_bridge_request_sync(
+            &state,
+            "set_viewport_constraints",
+            super::design::root_width_payload(body),
+        )
+        .await,
+    )
+}
 ipc_handler_get!(ui_bridge_page_get_routes_handler, "get_routes");
 ipc_handler_post!(
     ui_bridge_page_navigate_to_handler_dispatch,
