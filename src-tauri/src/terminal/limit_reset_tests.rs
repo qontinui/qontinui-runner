@@ -280,18 +280,19 @@ fn a_stop_from_before_the_latest_migration_is_left_to_that_migration() {
     assert_eq!(
         decide(&carried),
         LimitAction::Park {
-            due_at_ms: NOW - 60_000 + 300_000 + 120_000,
+            due_at_ms: NOW - 60_000 + MIGRATION_NUDGE_WINDOW_MS + 120_000,
             reason: ParkReason::MigrationNudgeWait,
         }
     );
     // Past that window the stop was never answered: continue it, whatever
     // the OLD account's reset says.
-    carried.migrated_at_ms = Some(NOW - 300_001);
+    carried.migrated_at_ms = Some(NOW - MIGRATION_NUDGE_WINDOW_MS - 1);
     assert_eq!(
         decide(&carried),
         LimitAction::Continue(stop(Some(NOW + 86_400_000)))
     );
-    assert_eq!(MIGRATION_NUDGE_WINDOW_MS, 300_000);
+    // Covers the nudge, its one Esc + retry, and slack (followup.rs).
+    assert_eq!(MIGRATION_NUDGE_WINDOW_MS, 540_000);
     // A stop with no timestamp beside a recorded migration: the same.
     let mut untimed = inputs(
         LimitStopRead::Stopped(LimitStop {

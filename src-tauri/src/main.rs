@@ -5591,6 +5591,15 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // store / cmdline / snapshot op inside swallows its own
                         // errors, so a failure degrades to "bound nothing this
                         // tick", never a panic that would break the liveness loop.
+                        // ONE read of every account's `sessions/*.json` per
+                        // tick, on the blocking pool, shared by the bind pass,
+                        // the title / re-bind pass and the duplicate-host
+                        // detector below (plan 2026-10-21-account-migration-…,
+                        // review fix 8). An incomplete read is "no evidence"
+                        // to every consumer, never "no rows". (The coord
+                        // re-key and identity repair read `provider_rows`
+                        // below, their own per-anchor read.)
+                        let tick_registry = session::reconcile::read_registry_off_runtime().await;
                         // The tick's live PTYs, projected once for the bind
                         // pass, the provider-registry read and the title pass.
                         let live_ptys: Vec<session::reconcile::LivePty> = live
@@ -5627,6 +5636,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 &poll_lifecycle_store,
                                 &live_ptys,
                                 &look,
+                                &tick_registry,
                                 "periodic",
                             )
                             .await;
@@ -5656,11 +5666,23 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // and confirmed — which is exactly the state a session
                         // gets renamed in. Gating this on it would mean it never
                         // ran. Reuses this tick's `snap`; fail-open.
-                        session::reconcile::refresh_titles_pass(
+                        //
+                        // The same unguarded pass re-binds a CONFIRMED record
+                        // whose pane's VALID provider-registry row names a
+                        // different session (in-pane /clear, or a rung-3
+                        // mis-bind) — plan 2026-10-21-account-migration-…
+                        // Phase 4. Its binds reach the tab like the bind pass's.
+                        // It runs before the identity repair below; a record it
+                        // re-binds is past `pre_evidence`, so the repair leaves
+                        // it for the next tick.
+                        let titles_outcome = session::reconcile::refresh_titles_pass(
                             &poll_lifecycle_store,
                             &live_ptys,
                             &look,
-                        );
+                            &tick_registry,
+                        )
+                        .await;
+                        emit_session_bound(&poll_app_handle, &titles_outcome.rebinds);
 
                         // Identity repair (plan 2026-11-16-boot-reconcile-
                         // reverts-…, D2): write each open record's config_dir
@@ -5690,6 +5712,20 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         emit_session_bound_payloads(
                             &poll_app_handle,
                             session::reconcile::identity_repair::repair_bound_payloads(&repairs),
+                        );
+
+                        // Duplicate-host report (same plan, Phase 5): a session
+                        // id held by two VALID interactive processes is a forked
+                        // conversation. Report-only — one warn + one coord
+                        // finding per new occurrence; never closes anything.
+                        // Unguarded for the same reason as the titles pass, and
+                        // reuses this tick's `look` (an unknown table is
+                        // UNKNOWN, never "no duplicates").
+                        session::duplicate_hosts::run_duplicate_hosts_pass(
+                            &poll_lifecycle_store,
+                            &live_ptys,
+                            &look,
+                            &tick_registry,
                         );
 
                         poll_lifecycle_store.prune(

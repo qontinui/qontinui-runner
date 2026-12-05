@@ -47,10 +47,16 @@ pub(crate) const PARK_WITHOUT_RESET_MS: i64 = 60 * 60 * 1000;
 
 /// How long after a migration its own continue nudge can still be in flight:
 /// the nudge waits up to `NUDGE_SYNC_WAIT` (45 s) for the delta sync, then up
-/// to 180 s for an idle prompt; one more minute of slack. Inside it, the
-/// carried stop is left to that nudge; after it, a stop the transcript still
-/// ends at was not answered, and is continued like any other.
-pub(crate) const MIGRATION_NUDGE_WINDOW_MS: i64 = 300_000;
+/// to 180 s for an idle prompt. A nudge that gives up over the CLI's
+/// limit-wait banner is then followed by a fresh usage probe, at most one
+/// `Esc`, and ONE retry that waits up to another 180 s
+/// (`account_migration::followup`), so the nudge can still be typing about
+/// 7 minutes after the migration. Two more minutes of slack for the probe and
+/// a slow pane. Inside it, the carried stop is left to that nudge — a
+/// reset-continue here could type a second continue into the same idle
+/// prompt; after it, a stop the transcript still ends at was not answered,
+/// and is continued like any other.
+pub(crate) const MIGRATION_NUDGE_WINDOW_MS: i64 = 540_000;
 
 /// Typed into a session that stopped at its account's usage limit, once the
 /// limit has reset. Same shape as the migration's continue nudge; here the
