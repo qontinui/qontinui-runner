@@ -41,6 +41,12 @@ name: bot-owned-paths
 # it would hold them forever (ci-integrity.yml, "WHY THIS IS NOT A REQUIRED STATUS
 # CONTEXT"). A PR touching no bot-owned path passes in seconds.
 #
+# LANE. Light self-hosted lane, ram-2g: sparse checkouts of main and a `gh` API
+# read with github.token (`contents: read`); no sudo, no toolchain and no process
+# side effects (plan 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane's
+# criteria). A fork PR, or a lane variable other than `self-hosted`, runs on
+# ubuntu-latest. The label-event volume above is why this job is worth moving.
+#
 # TRIGGERS.
 #   * `labeled` / `unlabeled`: two arms are labels, so adding the override or the
 #     schemas-pair label must re-decide without a push. Labels and their history
@@ -89,7 +95,8 @@ jobs:
   bot-owned-paths:
     name: bot-owned-paths (advisory)
     if: github.event_name != 'pull_request' || github.event.pull_request.state != 'closed'
-    runs-on: ubuntu-latest
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
       # On a push (main, merge-candidate) there is no PR to decide. The job still

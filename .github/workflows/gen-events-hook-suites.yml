@@ -32,6 +32,15 @@ name: gen-events hook suites
 # without it every case reports SKIPPED and the script still exits 0, so the
 # step below refuses a run that skipped anything or passed nothing.
 #
+# LANE. Light self-hosted lane, ram-2g: a checkout, node and bash over throwaway
+# repos under $RUNNER_TEMP; no sudo and no toolchain install (plan
+# 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane's criteria).
+# A fork PR, or a lane variable other than `self-hosted`, runs on ubuntu-latest.
+# push-range-test.sh's two real-cargo arms SKIP where `cargo` is absent, and a
+# light host is not guaranteed to carry it, so on a self-hosted runner the step
+# refuses those skips and fails naming the runner when `cargo` is not on PATH:
+# lost coverage shows up as a host red on the first run instead of as a green.
+#
 # Follow-up to qontinui-runner#2733.
 # Plan: qontinui-dev-notes plans/2026-10-30-runner-gen-events-drift-blames-pushes-for-drift-already-on-main.md
 
@@ -73,7 +82,8 @@ concurrency:
 jobs:
   suites:
     name: gen-events hook suites
-    runs-on: ubuntu-latest
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -90,6 +100,8 @@ jobs:
 
       - name: Run the suites, refusing a vacuous pass
         shell: bash
+        env:
+          LANE_ENVIRONMENT: ${{ runner.environment }}
         run: |
           # GitHub runs `shell: bash` as `bash -eo pipefail`. Turn -e OFF: a
           # failing suite must still print its log and its ::error, and the
@@ -99,12 +111,22 @@ jobs:
           status=0
           # suite|may_skip. Only push-range-test has arms it may skip: two
           # real-cargo arms, skipped only where `cargo` is absent (ubuntu-latest
-          # ships it, so they normally run here).
+          # ships it, so they normally run there). A self-hosted (light-lane)
+          # runner is not known to carry cargo, so there the skip is refused,
+          # and a runner without cargo fails here, by name, before any suite.
+          push_range_may_skip=yes
+          if [ "$LANE_ENVIRONMENT" = self-hosted ]; then
+            push_range_may_skip=no
+            if ! command -v cargo >/dev/null 2>&1; then
+              echo "::error::self-hosted runner '${RUNNER_NAME:-unknown}' has no cargo on PATH, so push-range-test.sh would skip its two real-cargo arms; give this host cargo or move this job back to ubuntu-latest"
+              status=1
+            fi
+          fi
           for entry in \
             gen-events-file-attribution-test.sh\|no \
             gen-events-drift-attribution-test.sh\|no \
             gen-events-drift-root-test.sh\|no \
-            push-range-test.sh\|yes; do
+            "push-range-test.sh|${push_range_may_skip}"; do
             suite="${entry%|*}"; may_skip="${entry#*|}"
             log="$RUNNER_TEMP/${suite%.sh}.log"
             echo "::group::${suite}"

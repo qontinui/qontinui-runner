@@ -20,12 +20,29 @@ name: bot-owned-paths selftest
 # kept because a base re-target changes the merge ref this suite checks out.
 # Closed PRs are skipped, as in bot-owned-paths.yml.
 #
+# PATHS. Both triggers carry a `paths:` filter: the script, its fixture suite and
+# this file, which is exactly the suite's reads (sparse-checkout of scripts/ci;
+# the suite builds its fixtures under a temp dir) and the ci-targets `observes`
+# for `bot-owned-paths-selftest`. The workflow's own file is listed so an edit to
+# it re-runs it (src-tauri/tests/workflow_paths_self_inclusion.rs). This check is
+# not required, so a path-skipped run publishes no row and the last conclusion
+# stands, as for gen-events-hook-suites.yml.
+#
+# LANE. Light self-hosted lane, ram-2g: a sparse checkout and bash, with no sudo,
+# no toolchain and no process or socket side effects (the criteria of plan
+# 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane). A fork PR,
+# or a lane variable other than `self-hosted`, runs on ubuntu-latest.
+#
 # Plan: qontinui-dev-notes plans/2026-11-04-runner-generated-and-ledger-files-are-
 # merge-neutral-and-land-behind-a-drain.md, Phase 0.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
+    paths:
+      - "scripts/ci/bot-owned-paths.sh"
+      - "scripts/ci/bot-owned-paths-test.sh"
+      - ".github/workflows/bot-owned-paths-selftest.yml"
   push:
     branches:
       - main
@@ -33,6 +50,10 @@ on:
       - 'merge-candidate/**'
       - 'merge-candidate-spec/**'
       - 'merge-candidate-batch/**'
+    paths:
+      - "scripts/ci/bot-owned-paths.sh"
+      - "scripts/ci/bot-owned-paths-test.sh"
+      - ".github/workflows/bot-owned-paths-selftest.yml"
 
 permissions:
   contents: read
@@ -48,7 +69,8 @@ jobs:
   selftest:
     name: bot-owned-paths selftest
     if: github.event_name != 'pull_request' || github.event.pull_request.state != 'closed'
-    runs-on: ubuntu-latest
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
