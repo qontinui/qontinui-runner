@@ -18,15 +18,16 @@
 //!   three miss goes red here. The expression's fork-PR clause is asserted
 //!   separately, so a fork PR never runs on a self-hosted host.
 //! * No step of the three runs `sudo`, `apt-get` or `cargo install`, or uses a
-//!   toolchain-installing action. Those are the criteria plan
+//!   Rust-toolchain-installing action (`setup-node` into the runner's tool
+//!   cache is allowed; gen-events uses it). Those are the criteria plan
 //!   `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane` used
 //!   to keep `design-guide` and `holder-crates` on hosted: a light host is a
 //!   persistent, shared box, so a job must bring nothing it would install.
-//! * The selftest's new `paths:` filter is on both triggers and lists the
-//!   workflow's own file (`workflow_paths_self_inclusion.rs` checks the last
-//!   part for every workflow; this pins that the filter EXISTS here).
-//! * `gen-events hook suites` refuses push-range-test's cargo-arm skips on a
-//!   self-hosted runner and names the runner when cargo is missing, so lost
+//! * The selftest's `pull_request` `paths:` filter is EXACTLY its ci-targets
+//!   `observes` list, and `push` carries no filter (a host-caused red on main
+//!   must re-run on the next push, not wait for one of three files to change).
+//! * `gen-events hook suites` refuses push-range-test's cargo-arm skips on any
+//!   runner that is not positively GitHub-hosted and names the runner when cargo is missing, so lost
 //!   coverage on a light host is a red rather than a green.
 
 use std::path::PathBuf;
@@ -158,37 +159,64 @@ fn the_moved_jobs_install_nothing_on_the_host() {
 }
 
 #[test]
-fn the_selftest_is_path_filtered_on_both_triggers_and_includes_itself() {
+fn the_selftest_pr_filter_is_exactly_its_observes_and_push_is_unfiltered() {
     let doc = workflow("bot-owned-paths-selftest");
     let on = doc
         .get("on")
         .or_else(|| doc.get(serde_yaml::Value::Bool(true)))
         .expect("bot-owned-paths-selftest.yml has no `on:`");
-    for trigger in ["pull_request", "push"] {
-        let paths: Vec<&str> = on
-            .get(trigger)
-            .and_then(|t| t.get("paths"))
-            .and_then(|p| p.as_sequence())
-            .unwrap_or_else(|| panic!("`{trigger}` carries no `paths:` filter"))
+    let mut paths: Vec<String> = on
+        .get("pull_request")
+        .and_then(|t| t.get("paths"))
+        .and_then(|p| p.as_sequence())
+        .expect("`pull_request` carries no `paths:` filter")
+        .iter()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
+    paths.sort();
+
+    let targets_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(".qontinui")
+        .join("ci-targets.toml");
+    let targets: toml::Table = std::fs::read_to_string(&targets_path)
+        .expect("read .qontinui/ci-targets.toml")
+        .parse()
+        .expect("parse .qontinui/ci-targets.toml");
+    let mut observes: Vec<String> = targets
+        .get("targets")
+        .and_then(|t| t.as_array())
+        .and_then(|ts| {
+            ts.iter().find(|t| {
+                t.get("name").and_then(|n| n.as_str()) == Some("bot-owned-paths-selftest")
+            })
+        })
+        .and_then(|t| t.get("observes"))
+        .and_then(|o| o.as_array())
+        .expect("ci-targets.toml has no `observes` for bot-owned-paths-selftest")
+        .iter()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
+    observes.sort();
+    assert_eq!(
+        paths, observes,
+        "the selftest's `pull_request.paths` must be exactly its ci-targets `observes`"
+    );
+    assert!(
+        paths
             .iter()
-            .filter_map(|p| p.as_str())
-            .collect();
-        for want in [
-            "scripts/ci/bot-owned-paths.sh",
-            "scripts/ci/bot-owned-paths-test.sh",
-            ".github/workflows/bot-owned-paths-selftest.yml",
-        ] {
-            assert!(
-                paths.contains(&want),
-                "`{trigger}.paths` must list `{want}` (it is in the ci-targets `observes` \
-                 for bot-owned-paths-selftest); got {paths:?}"
-            );
-        }
-    }
+            .any(|p| p == ".github/workflows/bot-owned-paths-selftest.yml"),
+        "the filter must list the workflow's own file"
+    );
+    assert!(
+        on.get("push").and_then(|t| t.get("paths")).is_none(),
+        "`push` must stay unfiltered: on the self-hosted lane a host-caused red on main \
+         would otherwise stand until one of the filtered files changes"
+    );
 }
 
 #[test]
-fn gen_events_refuses_a_cargo_skip_on_a_self_hosted_runner() {
+fn gen_events_refuses_a_cargo_skip_unless_positively_github_hosted() {
     let doc = workflow("gen-events-hook-suites");
     let step = job(&doc, "gen-events-hook-suites", "suites")
         .get("steps")
@@ -209,9 +237,9 @@ fn gen_events_refuses_a_cargo_skip_on_a_self_hosted_runner() {
     );
     let run = step.get("run").and_then(|r| r.as_str()).unwrap_or_default();
     for needle in [
-        "if [ \"$LANE_ENVIRONMENT\" = self-hosted ]; then",
+        "if [ \"$LANE_ENVIRONMENT\" != github-hosted ]; then",
         "push_range_may_skip=no",
-        "if ! command -v cargo >/dev/null 2>&1; then",
+        "if ! cargo --version >/dev/null 2>&1; then",
         "${RUNNER_NAME:-unknown}",
         "\"push-range-test.sh|${push_range_may_skip}\"",
     ] {
