@@ -1533,3 +1533,217 @@ export function badgeCardinality({ registryIds, zones, unboundZones = [] }) {
         unboundBadges,
       };
 }
+
+// ===========================================================================
+// The Tenant row's hover title (plan
+// `2026-11-12-session-info-row-title-is-unreachable-through-the-ui-bridge`,
+// follow-up arm)
+// ===========================================================================
+
+/** The attribute marking the Tenant row's value span — the child that carries `title`. */
+export const SESSION_INFO_OVERFLOW_ATTR = "data-session-info-overflow";
+
+/**
+ * The value span inside a row's `GET /ui-bridge/control/element/<id>/tree?depth=1`
+ * answer: the ONE direct child whose `attrs[data-session-info-overflow]` is
+ * `"truncate"`. The registry element itself is the row wrapper, which carries
+ * no `title`; the tree route is the only UI Bridge read that reaches the span.
+ * Pure.
+ *
+ * @param {any} data  the `data` of the tree route's envelope
+ * @returns {{ok:true, attrs:Record<string,string>} | {ok:false, reason:string}}
+ */
+export function tenantValueSpanAttrs(data) {
+  const tree = data?.tree;
+  if (!tree || typeof tree !== "object") {
+    return { ok: false, reason: "the tree read carried no data.tree" };
+  }
+  const children = Array.isArray(tree.children) ? tree.children : [];
+  const spans = children.filter(
+    (c) => c && typeof c === "object" && c.attrs?.[SESSION_INFO_OVERFLOW_ATTR] === "truncate",
+  );
+  if (spans.length === 0) {
+    return {
+      ok: false,
+      reason: `no child of the row carries ${SESSION_INFO_OVERFLOW_ATTR}="truncate" (${children.length} child(ren))`,
+    };
+  }
+  if (spans.length > 1) {
+    return {
+      ok: false,
+      reason: `${spans.length} children carry ${SESSION_INFO_OVERFLOW_ATTR}="truncate"; exactly one is the value span`,
+    };
+  }
+  return { ok: true, attrs: spans[0].attrs };
+}
+
+/**
+ * Compare the Tenant row's hover title with what `/control/sessions/info`
+ * says the row must disclose. Mirrors `tenantRowTitle` (`useSessionInfo.ts`)
+ * for the two legs a session cannot be seen to verify anywhere else:
+ *
+ * - `tenancy.display.bound` measured → a line `Bound tenants (N): …` whose N is
+ *   the count and that names every bound tenant id; unmeasured → a line
+ *   `Bound tenants: unknown — …`.
+ * - `tenancy.coordRow.status == "registered"` → a line
+ *   `Coord session row: <coordRow.tenantId> (…)`; `not_applicable` → the
+ *   exact terminal-hosted line; `unknown` → `Coord session row: unknown — <reason>`.
+ *
+ * A session with no `tenancy.display` has no tenancy to compare the title
+ * against (the span then titles itself with the row's absent-display text),
+ * so it is UNKNOWN for this arm, never a PASS. So is a coord row that names
+ * no tenant: an absent leg, `status: "unknown"`, or a registered row whose
+ * `tenantId` is null — the line is checked, but its tenant cannot be. Every finding is
+ * `{status: "PASS"|"FAIL"|"UNKNOWN", detail}`. Pure.
+ *
+ * @param {{title: string|null|undefined, tenancy: any, label: string}} input
+ */
+export function tenantRowTitleFindings({ title, tenancy, label }) {
+  const display = tenancy?.display ?? null;
+  if (!display) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: /control/sessions/info carries no tenancy.display, so the row's title has no tenancy to compare against`,
+      },
+    ];
+  }
+  if (typeof title !== "string" || title.length === 0) {
+    return [
+      {
+        status: "FAIL",
+        detail: `${label}: tenancy.display is present but the Tenant value span carries no title`,
+      },
+    ];
+  }
+  const lines = title.split("\n");
+  const findings = [];
+
+  // --- bound tenants -------------------------------------------------------
+  const bound = display.bound ?? null;
+  if (bound?.status === "measured" && Array.isArray(bound.tenantIds)) {
+    const ids = bound.tenantIds.map(String);
+    const prefix = `Bound tenants (${ids.length}): `;
+    const line = lines.find((l) => l.startsWith(prefix));
+    if (!line) {
+      const seen = lines.find((l) => l.startsWith("Bound tenants")) ?? "(no Bound tenants line)";
+      findings.push({
+        status: "FAIL",
+        detail: `${label}: expected a line starting '${prefix}', saw '${seen}'`,
+      });
+    } else {
+      const rest = line.slice(prefix.length);
+      if (ids.length === 0) {
+        findings.push(
+          rest === "none"
+            ? { status: "PASS", detail: `${label}: bound set measured empty, title says none` }
+            : {
+                status: "FAIL",
+                detail: `${label}: bound set is empty but the line reads '${line}', not '${prefix}none'`,
+              },
+        );
+      } else {
+        const named = rest.split(", ");
+        const missing = ids.filter((id) => !named.includes(id));
+        const extra = named.filter((id) => !ids.includes(id));
+        findings.push(
+          missing.length || extra.length
+            ? {
+                status: "FAIL",
+                detail:
+                  `${label}: '${line}'` +
+                  (missing.length ? ` omits bound tenant(s) ${missing.join(", ")}` : "") +
+                  (extra.length
+                    ? ` names tenant(s) outside the bound set ${extra.join(", ")}`
+                    : ""),
+              }
+            : { status: "PASS", detail: `${label}: bound ${ids.length} named` },
+        );
+      }
+    }
+  } else if (bound && bound.status !== "measured") {
+    findings.push(
+      lines.some((l) => l.startsWith("Bound tenants: unknown — "))
+        ? { status: "PASS", detail: `${label}: bound unmeasured, title says unknown` }
+        : {
+            status: "FAIL",
+            detail: `${label}: bound.status='${bound.status}' but the title has no 'Bound tenants: unknown — …' line`,
+          },
+    );
+  } else {
+    findings.push({
+      status: "UNKNOWN",
+      detail: `${label}: tenancy.display.bound is absent — this runner predates the bound leg`,
+    });
+  }
+
+  // --- coord session row ---------------------------------------------------
+  // Mirrors the renderer's four arms (useSessionInfo.ts `tenantRowTitle`).
+  const coordRow = tenancy?.coordRow ?? null;
+  const coordLine = lines.find((l) => l.startsWith("Coord session row: "));
+  if (!coordLine) {
+    findings.push({
+      status: "FAIL",
+      detail: `${label}: the title has no 'Coord session row:' line`,
+    });
+  } else if (!coordRow) {
+    const want = "Coord session row: unknown — runner predates the leg";
+    findings.push(
+      coordLine === want
+        ? {
+            status: "UNKNOWN",
+            detail: `${label}: tenancy.coordRow is absent — this runner predates the coord-row leg`,
+          }
+        : {
+            status: "FAIL",
+            detail: `${label}: coordRow absent, expected '${want}', saw '${coordLine}'`,
+          },
+    );
+  } else if (coordRow.status === "registered") {
+    if (!coordRow.tenantId) {
+      const want = "Coord session row: ? (";
+      findings.push(
+        coordLine.startsWith(want)
+          ? {
+              status: "UNKNOWN",
+              detail: `${label}: the coord row is registered but names no tenantId, so there is no tenant to check`,
+            }
+          : {
+              status: "FAIL",
+              detail: `${label}: registered row with no tenantId, expected '${want}…)', saw '${coordLine}'`,
+            },
+      );
+    } else {
+      const want = `Coord session row: ${coordRow.tenantId} (`;
+      findings.push(
+        coordLine.startsWith(want)
+          ? { status: "PASS", detail: `${label}: coord row ${coordRow.tenantId}` }
+          : { status: "FAIL", detail: `${label}: expected '${want}…)', saw '${coordLine}'` },
+      );
+    }
+  } else if (coordRow.status === "not_applicable") {
+    const want = "Coord session row: terminal-hosted — its tenant is the data-plane leg above";
+    findings.push(
+      coordLine === want
+        ? { status: "PASS", detail: `${label}: coord row terminal-hosted` }
+        : {
+            status: "FAIL",
+            detail: `${label}: coord row not_applicable, expected '${want}', saw '${coordLine}'`,
+          },
+    );
+  } else {
+    const want = `Coord session row: unknown — ${coordRow.reason ?? "no reason given"}`;
+    findings.push(
+      coordLine === want
+        ? {
+            status: "UNKNOWN",
+            detail: `${label}: the title says the coord row is unknown (${coordRow.reason ?? "no reason given"}), so its tenant is unchecked`,
+          }
+        : {
+            status: "FAIL",
+            detail: `${label}: coord row '${coordRow.status}', expected '${want}', saw '${coordLine}'`,
+          },
+    );
+  }
+  return findings;
+}
