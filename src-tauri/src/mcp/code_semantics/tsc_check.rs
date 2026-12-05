@@ -402,6 +402,24 @@ fn is_js_like(file: &Path) -> bool {
 /// `ok: false` with the whole-project error set; a nonzero exit with NO parsed
 /// file diagnostics (config/toolchain failure) → `Envelope::unavailable`.
 async fn run_tsc(tsc: &Path, tsconfig: &Path) -> Envelope {
+    run_tsc_within(tsc, tsconfig, TSC_TIMEOUT).await
+}
+
+/// [`run_tsc`] with the ceiling injected, so a test can drive the timeout path
+/// without waiting [`TSC_TIMEOUT`].
+///
+/// The whole process TREE dies with a timed-out or dropped run, not only the
+/// spawned pid. On Windows the spawned pid is the `cmd.exe` running `tsc.cmd`
+/// and the compiler is its `node.exe` grandchild, so `kill_on_drop` alone
+/// would leave `node` compiling after the timeout. The
+/// [`ChildTreeGuard`](crate::process_helpers::ChildTreeGuard) (a kill-on-close
+/// Job Object on Windows, an own process group + `killpg` on Unix) is dropped
+/// on every early return, and on a dropped future, which reaps that tree. A run
+/// that completes disarms it, so nothing is killed after a normal exit. Same
+/// shape as `ci_node::checkout::run_git_with`.
+async fn run_tsc_within(tsc: &Path, tsconfig: &Path, ceiling: Duration) -> Envelope {
+    use crate::process_helpers::ChildTreeGuard;
+
     let project_dir = tsconfig.parent().unwrap_or(Path::new("."));
 
     let mut cmd = tokio_no_window(tsc);
@@ -411,24 +429,29 @@ async fn run_tsc(tsc: &Path, tsconfig: &Path) -> Envelope {
         .arg("--pretty")
         .arg("false")
         .current_dir(project_dir)
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    ChildTreeGuard::arm_tokio(&mut cmd);
 
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Envelope::unavailable("typecheck", &format!("tsc spawn failed: {e}")),
     };
+    let tree = ChildTreeGuard::attach_armed_tokio(&child);
 
-    let out = match tokio::time::timeout(TSC_TIMEOUT, child.wait_with_output()).await {
+    // Every early return below drops `tree`, which kills the tree.
+    let out = match tokio::time::timeout(ceiling, child.wait_with_output()).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Envelope::unavailable("typecheck", &format!("tsc failed: {e}")),
         Err(_) => {
             return Envelope::unavailable(
                 "typecheck",
-                &format!("tsc timed out after {}s", TSC_TIMEOUT.as_secs()),
+                &format!("tsc timed out after {}s", ceiling.as_secs()),
             )
         }
     };
+    tree.disarm();
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let errors = parse_tsc_output(&stdout);
@@ -625,6 +648,167 @@ Found 2 errors.";
         assert!(!is_js_like(Path::new("a.tsx")));
     }
 
+    /// A fake `tsc.cmd` whose real work runs in a GRANDCHILD (`cmd.exe` →
+    /// `powershell.exe`, the same shape as `tsc.cmd` → `node.exe`). The
+    /// grandchild writes its own pid to `child.pid` beside the script, then
+    /// sleeps far past any test budget.
+    #[cfg(windows)]
+    fn fake_tsc_with_grandchild(dir: &Path) -> (PathBuf, PathBuf) {
+        let script = dir.join("tsc.cmd");
+        let pid_file = dir.join("child.pid");
+        std::fs::write(
+            &script,
+            "@echo off\r\n\
+             powershell.exe -NoProfile -NonInteractive -Command \
+             \"Set-Content -LiteralPath '%~dp0child.pid' -Value $PID; Start-Sleep -Seconds 600\"\r\n",
+        )
+        .unwrap();
+        (script, pid_file)
+    }
+
+    /// Poll for the grandchild's pid while `task` runs, for at most `ceiling`
+    /// (the run's own ceiling, so the two budgets cannot disagree). Panics if
+    /// the task ends first or no pid appears in time: the kill under test can
+    /// only be checked once the grandchild is known to have started.
+    #[cfg(windows)]
+    async fn await_grandchild_pid(
+        pid_file: &Path,
+        task: &tokio::task::JoinHandle<Envelope>,
+        ceiling: Duration,
+    ) -> u32 {
+        let deadline = std::time::Instant::now() + ceiling;
+        loop {
+            if let Some(pid) = std::fs::read_to_string(pid_file)
+                .ok()
+                .and_then(|s| s.trim().trim_start_matches('\u{feff}').parse::<u32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                !task.is_finished(),
+                "run_tsc_within reached its {ceiling:?} ceiling before the grandchild wrote \
+                 its pid: powershell took longer than that to start, so the kill was not tested"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake tsc's grandchild never wrote {} within {ceiling:?}",
+                pid_file.display()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Is `pid` still a running process? A pid that cannot be opened is gone.
+    /// It cannot tell a reused pid from the grandchild; within the 10 s poll
+    /// window that is a negligible false failure, not a false pass.
+    #[cfg(windows)]
+    fn process_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: OpenProcess has no preconditions; a null return is handled.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        // SAFETY: `h` is the handle opened above and closed right after.
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        // SAFETY: `h` is a valid handle from OpenProcess, closed exactly once.
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+
+    /// Terminate `pid`, which this test started and read back itself, but only
+    /// while it is still a `powershell.exe` image: a pid reused by an unrelated
+    /// process is left alone. Used only on the failure path, so a surviving
+    /// grandchild does not outlive the test.
+    #[cfg(windows)]
+    fn terminate(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        };
+        // SAFETY: OpenProcess has no preconditions; a null return is handled.
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if h.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `h` is valid; `buf` holds `len` u16s and `len` is updated in place.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        };
+        let is_powershell = ok != 0
+            && buf.get(..len as usize).is_some_and(|name| {
+                String::from_utf16_lossy(name)
+                    .to_ascii_lowercase()
+                    .ends_with("\\powershell.exe")
+            });
+        if is_powershell {
+            // SAFETY: `h` is a valid handle opened with PROCESS_TERMINATE above.
+            unsafe { TerminateProcess(h, 1) };
+        }
+        // SAFETY: `h` is a valid handle from OpenProcess, closed exactly once.
+        unsafe { CloseHandle(h) };
+    }
+
+    #[cfg(windows)]
+    async fn assert_gone_soon(pid: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while process_alive(pid) {
+            if std::time::Instant::now() >= deadline {
+                terminate(pid);
+                panic!("grandchild pid {pid} survived the tsc run that started it");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The timeout path reaps the `tsc.cmd` grandchild, not only `cmd.exe`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn timed_out_tsc_cmd_kills_its_grandchild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tsc, pid_file) = fake_tsc_with_grandchild(tmp.path());
+        let tsconfig = tmp.path().join("tsconfig.json");
+        let ceiling = Duration::from_secs(30);
+        let task = tokio::spawn(async move { run_tsc_within(&tsc, &tsconfig, ceiling).await });
+        let pid = await_grandchild_pid(&pid_file, &task, ceiling).await;
+        let env = task.await.unwrap();
+        assert!(
+            env.result.to_string().contains("timed out"),
+            "expected the timeout envelope, got {}",
+            env.result
+        );
+        assert_gone_soon(pid).await;
+    }
+
+    /// Dropping the run's future (a cancelled handler) reaps the grandchild.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropped_tsc_run_kills_its_grandchild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tsc, pid_file) = fake_tsc_with_grandchild(tmp.path());
+        let tsconfig = tmp.path().join("tsconfig.json");
+        let ceiling = Duration::from_secs(600);
+        let task = tokio::spawn(async move { run_tsc_within(&tsc, &tsconfig, ceiling).await });
+        let pid = await_grandchild_pid(&pid_file, &task, Duration::from_secs(60)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_gone_soon(pid).await;
+    }
+
     #[test]
     fn warm_envelope_is_tsc_provenance_full_coverage() {
         let env = warm_envelope(json!({"ok": true, "errors": []}));
@@ -633,26 +817,60 @@ Found 2 errors.";
         assert_eq!(env.credibility.boundary, "high");
     }
 
-    /// LIVE: requires a repo-local `tsc` in the runner frontend. Skips (passes)
-    /// when unavailable. Asserts a deliberate type error is observed and a clean
-    /// project is `ok`.
+    /// LIVE: requires a repo-local `tsc` in the runner frontend of the checkout
+    /// under test. Skips (passes) when no `tsc` is installed there, or when
+    /// `node` is absent or cannot run inside the sandbox. Once `node` has
+    /// answered, it asserts that `tsc` observes a deliberate type error with
+    /// [`PROV_TSC`] provenance; an unavailable envelope is a failure. It does
+    /// not check a clean project.
+    ///
+    /// The scope is THIS checkout's own `tsconfig.json`
+    /// (`CARGO_MANIFEST_DIR/..`), never the workspace root's shared primary
+    /// checkout's: a peer's tsconfig there cannot change what is checked. The
+    /// `tsc` binary itself is whatever [`find_tsc`] reaches walking up from
+    /// that tsconfig, which in an allocated worktree can be a linked or
+    /// workspace-root install. No settings door or `QONTINUI_ROOT` read is
+    /// involved, so it neither saves the real `settings.json` (the
+    /// qontinui-runner#1769 class) nor skips under CI's poisoned
+    /// `QONTINUI_ROOT`.
+    ///
+    /// `tsc` is a `node` image, so it runs inside an
+    /// [`crate::test_env::IsolatedAmbient`] (`session::npm_claude_fixture`
+    /// says why). `node` is resolved to an absolute path first, under the env
+    /// lock, because the sandbox empties `HOME` / `USERPROFILE`. Not gated on
+    /// [`is_available`]: that probe runs `tsc --version` into a process-wide
+    /// `Lazy`, so it would either run unsandboxed or cache `available = false`
+    /// for the whole test process.
     #[tokio::test]
     async fn live_tsc_observes_a_deliberate_type_error() {
-        if !is_available() {
-            eprintln!("skipping live tsc test: no repo-local tsc for the default scope");
+        let _env = crate::test_env::env_lock();
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri has a parent");
+        let tsconfig = checkout.join("tsconfig.json");
+        if !tsconfig.exists() {
+            eprintln!(
+                "skipping live tsc test: no {} in the checkout under test",
+                tsconfig.display()
+            );
             return;
         }
-        let scope = match default_ts_scope() {
-            Some(s) => s,
+        let tsc = match find_tsc(&tsconfig) {
+            Some(t) => t,
             None => {
-                eprintln!("skipping live tsc test: no default TS scope");
+                eprintln!(
+                    "skipping live tsc test: no node_modules/.bin/{TSC_BIN} from {}",
+                    checkout.display()
+                );
                 return;
             }
         };
-        let tsc = match find_tsc(Path::new(&scope.project)) {
-            Some(t) => t,
+        // `tsc` runs on `node` (its shebang, or `tsc.cmd` on Windows), found on
+        // PATH, which the sandbox leaves untouched.
+        let node = match crate::automation_stack::which("node") {
+            Some(p) => p,
             None => {
-                eprintln!("skipping live tsc test: tsc not found from scope");
+                eprintln!("skipping live tsc test: `node` is not on PATH");
                 return;
             }
         };
@@ -668,18 +886,60 @@ Found 2 errors.";
         let bad = tmp.path().join("bad.ts");
         std::fs::write(&bad, "const n: number = \"not a number\";\n").unwrap();
 
-        let env = run_tsc(&tsc, &tmp.path().join("tsconfig.json")).await;
-        if env.provenance == PROV_TSC {
-            assert_eq!(env.coverage, 1.0);
-            let errs = env.result["errors"].as_array().unwrap();
-            assert!(!errs.is_empty(), "tsc should flag the type mismatch");
-            assert_eq!(env.result["ok"], false);
-            assert_eq!(errs[0]["code"], "TS2322");
-        } else {
-            eprintln!(
-                "live tsc test: tolerating non-observe envelope provenance={}",
-                env.provenance
-            );
+        let _ambient = crate::test_env::isolated_ambient();
+        // Confirm `node` runs inside the sandbox; otherwise skip with the
+        // cause. Bounded, so a wedged `node` cannot hold the env lock
+        // indefinitely (`kill_on_drop` ends it when the timeout drops the
+        // future).
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::process::Command::new(&node)
+                .arg("--version")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match probe {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                eprintln!(
+                    "skipping live tsc test: {} --version exited {} inside the sandbox \
+                     (HOME and USERPROFILE point at an empty dir there; if this is a \
+                     version-manager shim it cannot resolve its target)",
+                    node.display(),
+                    out.status
+                );
+                return;
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "skipping live tsc test: {} could not run: {e}",
+                    node.display()
+                );
+                return;
+            }
+            Err(_) => {
+                eprintln!(
+                    "skipping live tsc test: {} --version did not answer within 10s",
+                    node.display()
+                );
+                return;
+            }
         }
+
+        // `tsc` and `node` both resolved and `node` runs, so an unavailable
+        // envelope is a failure, not an environment to tolerate.
+        let env = run_tsc(&tsc, &tmp.path().join("tsconfig.json")).await;
+        assert_eq!(
+            env.provenance, PROV_TSC,
+            "tsc did not observe; unavailable reason: {}",
+            env.result
+        );
+        assert_eq!(env.coverage, 1.0);
+        let errs = env.result["errors"].as_array().unwrap();
+        assert!(!errs.is_empty(), "tsc should flag the type mismatch");
+        assert_eq!(env.result["ok"], false);
+        assert_eq!(errs[0]["code"], "TS2322");
+        eprintln!("live tsc test ran: tsc observed {}", errs[0]["code"]);
     }
 }
