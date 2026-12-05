@@ -1920,8 +1920,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn compute_over_the_real_table_counts_an_npm_claude_and_blocks_the_restart() {
-        use crate::session::npm_claude_fixture::{NpmClaudeFixture, FIXTURE_LOCK};
-        let _serial = FIXTURE_LOCK.lock().await;
+        use crate::session::npm_claude_fixture::NpmClaudeFixture;
         let fixture = NpmClaudeFixture::spawn().await;
         let pid = fixture.pid();
         // The PID-reuse guard reads the runner's boot: before the child began,
@@ -1969,8 +1968,7 @@ mod tests {
         let report = &dropped.report;
         assert!(
             !classified(report) && !undecided(report),
-            "a `node` no record names is not a claude (any other unlistable sessions dir on \
-             this box would make it undecided instead): {report:?}"
+            "a `node` no record names is not a claude: {report:?}"
         );
         assert!(report.partition_covers_total(), "{report:?}");
 
