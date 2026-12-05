@@ -1275,6 +1275,19 @@ mod tests {
     use crate::spec_api::storage;
     use serde_json::json;
 
+    /// A real refusal from the canonicalizer, built without naming a variant:
+    /// they differ between qontinui-types revisions and this file must
+    /// compile against both.
+    fn canonical_refusal() -> qontinui_types::canonical_hash::CanonicalHashError {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refused for the test"))
+            }
+        }
+        qontinui_types::canonical_hash::canonical_hash(&Unserializable).unwrap_err()
+    }
+
     fn minimal_snapshot_json() -> serde_json::Value {
         json!({
             "timestamp": 1_700_000_000_000_i64,
@@ -1712,13 +1725,7 @@ mod tests {
             None,
             None,
             None,
-            |_: &serde_json::Value| {
-                Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
-                        "refused for the test".to_string(),
-                    ),
-                )
-            },
+            |_: &serde_json::Value| Err(canonical_refusal()),
         )
         .expect("a refused telemetry hash must not fail the SDK snapshot fetch");
         assert_eq!(hash, None);
@@ -1765,13 +1772,7 @@ mod tests {
             None,
             None,
             None,
-            |_: &serde_json::Value| {
-                Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
-                        "refused for the test".to_string(),
-                    ),
-                )
-            },
+            |_: &serde_json::Value| Err(canonical_refusal()),
         )
         .expect("a refused telemetry hash must not fail the SDK snapshot fetch");
         assert_eq!(hash, None);
@@ -1947,7 +1948,7 @@ mod tests {
             result_schema_version: 1,
             snapshot_id: String::new(),
             snapshot_sha256: None,
-            spec_content_hash: String::new(),
+            spec_content_hash: String::new().into(),
             spec_version: "1.0".into(),
             page_id: "p".into(),
             state_results: vec![],
