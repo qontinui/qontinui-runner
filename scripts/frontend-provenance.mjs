@@ -284,7 +284,7 @@ export function verifyFrontend(root, { expect } = {}) {
       kind: "exe_embeds_different_dist",
       recorded: recorded.frontendSrcHash,
       expected: expect,
-      reason: "the exe embeds a different dist than the one on disk - rebuild the Rust half (`pnpm run build:exe`)",
+      reason: "the exe embeds a different dist than the one on disk - rebuild the Rust half (`pnpm run build:exe`; add `--profile dev` for an exe launched from debug/)",
     };
   }
   let now;
@@ -312,7 +312,7 @@ export function verifyFrontend(root, { expect } = {}) {
     recomputed,
     differing: differing.slice(0, 10),
     differingCount: differing.length,
-    reason: "`src` changed since the last frontend build - rebuild the frontend (`pnpm run build:exe`)",
+    reason: "`src` changed since the last frontend build - rebuild the frontend (`pnpm run build:exe`; add `--profile dev` for an exe launched from debug/)",
   };
 }
 
@@ -350,7 +350,7 @@ export function verifyRust(root, { expectRust, expectSha } = {}) {
     // build.rs stamps rustSrcHash when its script re-runs, which `build:exe`
     // always makes happen; the supervisor's frontend-failed path may not (see
     // build.rs, "What these stamps can and cannot see").
-    reason: "Rust sources differ from the ones the exe's provenance describes - rebuild with `pnpm run build:exe` (a bare `cargo build` does not re-stamp)",
+    reason: "Rust sources differ from the ones the exe's provenance describes - rebuild with `pnpm run build:exe` (add `--profile dev` for an exe launched from debug/; a bare `cargo build` does not re-stamp)",
   };
 }
 
