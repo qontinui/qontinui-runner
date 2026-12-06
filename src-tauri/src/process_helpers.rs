@@ -3948,7 +3948,7 @@ mod console_window_guard {
             (
                 "binary 0b10_0000_0000",
                 "a.rs",
-                "fn f(c: &mut C) { c.creation_flags(0b10_0000_0000); }\n",
+                "fn f(c: &mut C) { c.creation_flags(0b10_0000_0000 | CREATE_NO_WINDOW); }\n",
                 none,
             ),
             (
