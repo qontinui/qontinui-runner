@@ -516,8 +516,9 @@ mod tests {
         let start = src
             .find("async fn resolve_migration_identity_with(")
             .expect("the resolver");
-        let body = &src[start..];
-        let body = &body[..body.find("\n}\n").expect("its end")];
+        let body = src.get(start..).expect("the resolver's tail");
+        let end = body.find("\n}\n").expect("its end");
+        let body = body.get(..end).expect("its body");
         assert!(body.contains("PaneLook::take_fresh(&[root])"), "{body}");
         let memo = ["PaneLook::take", "(&"].concat();
         assert!(!body.contains(&memo), "the memoised look is back: {body}");
