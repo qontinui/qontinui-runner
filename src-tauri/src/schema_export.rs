@@ -19,6 +19,65 @@ use schemars::schema_for;
 use serde_json::{Map, Value};
 
 // ============================================================================
+// Schema-only field helper
+// ============================================================================
+
+/// Schema-only stand-in for an `Option<T>` field that is ALWAYS serialized —
+/// no `skip_serializing_if`, so `None` goes out as `null`, never as a missing
+/// key.
+///
+/// Used as `#[schemars(with = "crate::schema_export::Nullable<T>")]`. The
+/// schemas are exported under schemars' default *deserialize* contract, in
+/// which a plain `Option<T>` field is OPTIONAL (`x?: T | null`), because serde
+/// accepts it missing on the way in. For a payload the runner EMITS that
+/// overstates the uncertainty: the key is always there. This wrapper keeps the
+/// nullable schema but is not itself an `Option`, so schemars marks the field
+/// required (`x: T | null`) — the shape a consumer actually receives. Serde is
+/// untouched; the field stays `Option<T>`.
+pub struct Nullable<T>(std::marker::PhantomData<T>);
+
+impl<T: schemars::JsonSchema> schemars::JsonSchema for Nullable<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        <Option<T> as schemars::JsonSchema>::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <Option<T> as schemars::JsonSchema>::json_schema(generator)
+    }
+}
+
+/// Schema-only stand-in for a free `String` field whose KNOWN values are the
+/// closed vocabulary `V`, but which is open at runtime — serde accepts and
+/// round-trips any string (user rows, imports, community payloads).
+///
+/// Used as `#[schemars(with = "crate::schema_export::OpenVocab<V>")]`. The
+/// schema is `V | string`: the vocabulary stays named and published (so `V`'s
+/// own binding is still there to narrow against), while the field's binding
+/// admits the foreign values the wire really carries instead of overstating
+/// them as impossible. Serde is untouched; the field stays `String`.
+pub struct OpenVocab<V>(std::marker::PhantomData<V>);
+
+impl<V: schemars::JsonSchema> schemars::JsonSchema for OpenVocab<V> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("OpenVocab_{}", V::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [generator.subschema_for::<V>(), { "type": "string" }]
+        })
+    }
+}
+
+// ============================================================================
 // Export function
 // ============================================================================
 
@@ -814,7 +873,7 @@ pub fn export_all_schemas() -> Value {
     // 2026-08-31-runner-publishes-embedded-command-defaults Phase 1). The
     // corpus resolves `account override → fleet default → embedded default`,
     // and the store has never held a row for that third rung — the bodies
-    // exist only inside THIS binary (`fleet_commands.rs`, `fleet_skills.rs`,
+    // exist only inside THIS binary (`fleet_commands.rs`, the fleet skills module,
     // `fleet_agents.rs`), so qontinui-web has no baseline to diff an override
     // against. This is the type the runner publishes to close that gap.
     // Registered HERE, beside `AgentTextUnit*`, and deliberately NOT beside
