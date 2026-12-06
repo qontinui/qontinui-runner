@@ -418,15 +418,10 @@ pub(crate) async fn launch(
         .await;
     }
 
-    // Most-available account, so the child does not spawn under a
-    // quota-exhausted default and die on its first request — unless the
-    // caller already chose one, which the spawn override below pins.
-    if account.is_none() {
-        let _ = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
-            crate::ai_provider::pick_best_account,
-        )
-        .await;
-    }
+    // No account pick here: with no pin, `spawn_claude_child` takes this
+    // spawn's own most-available pick, so the child does not spawn under a
+    // quota-exhausted default and die on its first request. A caller that
+    // already chose an account pins it through the spawn override below.
 
     let session_id = uuid::Uuid::new_v4().to_string();
     let prompt = compose_prompt(&spec.prompt, &spec.mcp_connections);
@@ -438,10 +433,13 @@ pub(crate) async fn launch(
         &crate::settings::get_claude_session_permission(),
     )?;
 
+    // A chosen account is a PIN for this spawn; `None` lets the spawn take its
+    // own pick.
+    let account_pin = account.map(crate::ai_provider::AccountChoice::Pinned);
     let (mut child, preconditions) = crate::agent_runtime::spawn_claude_child(
         &workdir_s,
         &prompt,
-        account.as_deref(),
+        account_pin.as_ref(),
         coord_mcp,
         &args,
         true,
@@ -654,11 +652,13 @@ mod tests {
     }
 
     /// A limit relaunch's account is pinned: `launch` hands `Some(account)` to
-    /// `spawn_claude_child` as the spawn's account override, and runs
-    /// `pick_best_account` only when no account was chosen. Pinned on the
-    /// source, because `launch` spawns a real `claude`.
+    /// `spawn_claude_child` as the spawn's account override, and runs no
+    /// picker of its own — with no pin, `spawn_claude_child` takes this
+    /// spawn's own pick (plan
+    /// `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`).
+    /// Pinned on the source, because `launch` spawns a real `claude`.
     #[test]
-    fn launch_pins_a_chosen_account_and_skips_the_picker() {
+    fn launch_pins_a_chosen_account_and_runs_no_picker() {
         let src = include_str!("scheduler_remote_agent.rs").replace("\r\n", "\n");
         let (_, launch) = src
             .split_once("pub(crate) async fn launch(")
@@ -666,26 +666,22 @@ mod tests {
         let (launch, _) = launch.split_once("\n}\n").expect("end of launch");
         let (sig, body) = launch.split_once(") -> Result<").expect("signature");
         assert!(sig.contains("account: Option<String>,"), "{sig}");
-
-        // The picker runs only under `account.is_none()`.
-        let (_, gated) = body
-            .split_once("if account.is_none() {")
-            .expect("the picker is gated on no chosen account");
-        let (gated, after_gate) = gated.split_once("\n    }\n").expect("gate ends");
-        assert!(gated.contains("crate::ai_provider::pick_best_account"));
-        assert_eq!(
-            body.matches("pick_best_account").count(),
-            1,
-            "no ungated pick"
+        assert!(
+            !body.contains(&["crate::ai_provider::", "pick_best_account"].concat()),
+            "launch must not pick: spawn_claude_child takes the spawn's own pick"
         );
 
         // The spawn receives the chosen account as its override.
-        let (_, spawn) = after_gate
+        let (_, spawn) = body
             .split_once("crate::agent_runtime::spawn_claude_child(")
-            .expect("spawn after the gate");
+            .expect("spawn");
         let (args, _) = spawn.split_once(".await").expect("spawn args");
         let args: Vec<&str> = args.split(',').map(str::trim).collect();
-        assert_eq!(args.get(2), Some(&"account.as_deref()"), "{args:?}");
+        assert_eq!(args.get(2), Some(&"account_pin.as_ref()"), "{args:?}");
+        assert!(
+            body.contains("account.map(crate::ai_provider::AccountChoice::Pinned)"),
+            "the chosen account is carried as a pin"
+        );
     }
 
     /// A3: through that gate, an operator's checkout whose `.claude/` the
