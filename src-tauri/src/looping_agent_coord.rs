@@ -33,8 +33,8 @@ use tracing::{debug, warn};
 
 use qontinui_runner_lib::looping_agent::desired_state::CoordDesiredState;
 use qontinui_runner_lib::looping_agent::lease::{
-    parse_acquire_result, parse_heartbeat_result, AcquireOutcome, HeartbeatOutcome,
-    LEASE_CLAIM_KIND, LEASE_TTL_SECS,
+    parse_acquire_body, parse_heartbeat_body, AcquireOutcome, HeartbeatOutcome, LEASE_CLAIM_KIND,
+    LEASE_TTL_SECS,
 };
 
 /// How often the desired state is refreshed. 45s matches
@@ -134,7 +134,7 @@ async fn fetch_desired_state() -> Result<Vec<CoordDesiredState>, String> {
     let url = format!("{base}/coord/agent-desired-state");
     let client = http_client()?;
 
-    // coord-tenant-scope(device): fleet-wide supervisor poll -- only base is in scope (:133); coord lifts the tenant from the JWT so a device reads only its own fleet's desired state.
+    // coord-tenant-scope(device): fleet-wide supervisor poll -- only the coord base (from coord_base_with_source) is in scope; coord lifts the tenant from the JWT so a device reads only its own fleet's desired state.
     let resp = crate::auth::attach_device_auth(client.get(&url))
         .send()
         .await
@@ -231,7 +231,7 @@ pub async fn acquire_slot(
     let url = format!("{base}/claims/acquire");
     let body = claim_body(resource_key, machine_id, agent_id, claude_session_id);
 
-    // coord-tenant-scope(device): the Tier-0 per-machine slot lease: claim_body sets agent_session_id: Value::Null explicitly (:206) and no tenant_id -- sending nothing is correct.
+    // coord-tenant-scope(device): the Tier-0 per-machine slot lease: claim_body sets agent_session_id: Value::Null explicitly and no tenant_id -- sending nothing is correct.
     let resp = match crate::auth::attach_device_auth(client.post(&url).json(&body))
         .send()
         .await
@@ -250,15 +250,9 @@ pub async fn acquire_slot(
         Ok(v) => v,
         Err(e) => return AcquireOutcome::Unavailable(format!("decode: {e}")),
     };
-    match v.get("result").and_then(|r| r.as_str()) {
-        Some(result) => parse_acquire_result(
-            result,
-            v.get("current_holder")
-                .and_then(|s| s.as_str())
-                .map(str::to_string),
-        ),
-        None => AcquireOutcome::Unavailable("body missing `result` discriminator".to_string()),
-    }
+    // The body is the semantic-reserve shape on today's wire (`granted`/`held`
+    // + `holder`), the plain shape tolerated — the pure parse handles both.
+    parse_acquire_body(&v)
 }
 
 /// `POST /claims/heartbeat` on a lease we believe we hold.
@@ -291,10 +285,7 @@ pub async fn heartbeat_slot(
         Ok(v) => v,
         Err(e) => return HeartbeatOutcome::Unavailable(format!("decode: {e}")),
     };
-    match v.get("result").and_then(|r| r.as_str()) {
-        Some(result) => parse_heartbeat_result(result),
-        None => HeartbeatOutcome::Unavailable("body missing `result` discriminator".to_string()),
-    }
+    parse_heartbeat_body(&v)
 }
 
 /// `POST /claims/release` — best-effort. Frees the slot IMMEDIATELY on a clean
@@ -307,7 +298,7 @@ pub async fn release_slot(resource_key: &str, machine_id: &uuid::Uuid, agent_id:
     };
     let url = format!("{base}/claims/release");
     let body = claim_body(resource_key, machine_id, agent_id, None);
-    // coord-tenant-scope(device): same per-machine slot lease, release verb; claude_session_id is passed None at :306.
+    // coord-tenant-scope(device): same per-machine slot lease, release verb; claude_session_id is passed None by release_slot.
     match crate::auth::attach_device_auth(client.post(&url).json(&body))
         .send()
         .await
@@ -335,7 +326,7 @@ pub async fn fetch_playbook(name: &str) -> Option<String> {
     let client = http_client().ok()?;
     let url = format!("{base}/coord/agent-playbook/{name}");
 
-    // coord-tenant-scope(device): only name and base are in scope (:330-332); the fleet playbook is a per-tenant document and the device default IS the fleet this runner belongs to.
+    // coord-tenant-scope(device): only name and the coord base (from coord_base_with_source) are in scope; the fleet playbook is a per-tenant document and the device default IS the fleet this runner belongs to.
     let resp = crate::auth::attach_device_auth(client.get(&url))
         .send()
         .await
