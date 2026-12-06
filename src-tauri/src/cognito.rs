@@ -1025,6 +1025,32 @@ mod tests {
     }
 
     /// Wait (bounded) until the pending slot holds `url` with its launch error.
+    /// Returns `None` if the attempt thread ended first (e.g. its bind lost a
+    /// race for the port to an unrelated process) so the caller can retry.
+    fn wait_for_pending_or_exit(
+        url: &str,
+        attempt: &std::thread::JoinHandle<Result<String, String>>,
+    ) -> Option<PendingSignIn> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(p) = pending_sign_in() {
+                if p.authorize_url == url && p.browser_launch_error.is_some() {
+                    return Some(p);
+                }
+            }
+            if attempt.is_finished() {
+                return None;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pending sign-in for {url}; slot holds {:?}",
+                pending_sign_in()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for the pending slot to hold `url`; the attempt must still be live.
     fn wait_for_pending(url: &str) -> PendingSignIn {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -1042,15 +1068,35 @@ mod tests {
         }
     }
 
+    /// Start an attempt on a free port and wait for it to register. The port
+    /// from `free_port` is released before the attempt binds it, so another
+    /// process can take it in between; that attempt ends with a bind error and
+    /// is retried on a fresh port instead of failing the test.
+    fn start_registered_attempt(
+        url: &'static str,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<Result<String, String>>,
+        PendingSignIn,
+    ) {
+        for _ in 0..5 {
+            let port = free_port();
+            let attempt = start_attempt(port, url);
+            if let Some(pending) = wait_for_pending_or_exit(url, &attempt) {
+                return (port, attempt, pending);
+            }
+            let _ = attempt.join();
+        }
+        panic!("no attempt for {url} registered after 5 ports");
+    }
+
     #[test]
     fn a_failed_browser_launch_surfaces_the_authorize_url_and_cancel_frees_the_port() {
         let _guard = PENDING_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let port = free_port();
-        let attempt = start_attempt(port, "https://auth.example/authorize?attempt=one");
-
-        let pending = wait_for_pending("https://auth.example/authorize?attempt=one");
+        let (port, attempt, pending) =
+            start_registered_attempt("https://auth.example/authorize?attempt=one");
         assert_eq!(pending.callback_port, port);
         assert_eq!(
             pending.browser_launch_error.as_deref(),
