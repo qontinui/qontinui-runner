@@ -476,6 +476,51 @@ If `work_unit.status` is `shipped` (or otherwise terminal), or `delivery` reads
 `/vet-plan` §0.25 arm 1, in ANY tenant, the plan is **already done** — STOP.
 This is the durable signal the TTL'd claim and the path-based tools miss.
 
+A unit that is NOT done can still carry the phase you are about to take, and
+the reserve cannot see that either: it lapses two hours after the session that
+held it dies, while that session's branch survives for days. So when you are
+taking ONE phase of the plan, read two more things off the citations answer:
+`coord_work_unit_list_citations(<plan-slug>)` under `MATCH`, or under `MULTI`
+its device-authed twin, read under each bearer as above:
+`curl -sS -H "@<path>" https://coord.qontinui.io/coord/agent-work-units/<plan-slug>/citations`.
+A failed or unparseable read is UNKNOWN for both checks, never "nothing
+landed". Name each hit in your first text turn:
+
+1. **The phase you are taking already landed.** Ask it the way the tool's own
+   description says to: `phases_delivered` contains N, OR
+   `phases_complete_scope` is `true`. For a lettered phase (`Phase B`), ask
+   whether `phases_delivered_labels` contains `B`, OR `phases_complete_scope`
+   is `true` (a landed `complete` scope adds no labels). A phase listed in
+   `phases_attested` is done too, without a PR: read `phase_attestations` for
+   its evidence. A landed phase means a peer
+   already shipped it: find its PR among the `merged: true` citations (its
+   `Plan:` marker names the phase), diff your intended change against that PR,
+   and coordinate rather than re-implement. This is the case behind plan
+   `2026-09-20-two-sessions-shipped-one-plan-phase-and-coord-held-the-evidence`:
+   on 2026-09-19 a session adopted a dead peer's branch for Phase B of
+   `2026-09-17-tenant-rename` while a third session's Phase B had already
+   merged as qontinui-coord#2228, and re-implemented the whole phase as #2270.
+   The converse does NOT hold. A phase absent from `phases_delivered` is not
+   proven free: `phases_delivered` counts only PRs whose `Plan:` marker
+   carried a `phases:` or `delivers:` scope, so a merged PR with no scope delivers a phase
+   coord cannot see. A null `phases_remaining`, or `phases_delivered_labels`
+   reading null, is UNKNOWN. When the phase matters, read the `Plan:` markers
+   of the `merged: true` citations yourself.
+2. **A PR for this plan is in flight.** A citation row reading `merged: false`
+   and `closed_unmerged: false`, with `delivery_state_unknown_reason` null, on
+   an answer carrying no top-level `merged_degraded_reason`, whose
+   `delivery.evidence_complete` is not `false` and whose `evidence_gaps` name no stale
+   cached row for that PR, is an open PR on `branch`. The read is select-only
+   and never re-reads GitHub, so a stale row can show a landed or closed PR as
+   unmerged: when a gap names one, the row is UNKNOWN until
+   `coord_work_unit_refresh_citations(<plan-slug>)` re-reads it. If you are about to adopt that branch, you are adopting, not
+   starting. If it is not yours, it belongs to a peer, who may still be live:
+   coordinate before writing a line. Any other row that is neither
+   definitively merged nor definitively closed-unmerged (`merged: null`, a
+   non-null `delivery_state_unknown_reason`, or a not-merged row on a degraded
+   answer) is UNKNOWN. It is neither in flight nor done, so say so. A
+   `merged: true` row stays definitive even on a degraded answer.
+
 ### 2. Derive concrete globs from the plan (not free text)
 
 Read the plan's cited files / prior-art table and turn them into a **globset path
