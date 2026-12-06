@@ -1805,7 +1805,11 @@ async fn vision_extract_handler(
     // Miss → capture + encode + call OCR.
     let (png_bytes, capture_backend) =
         capture_and_encode_png(&state, &req.region, &req.element, &req.target).await?;
-    let (blocks, aggregate_text) = client
+    let vision_ai::OcrExtraction {
+        blocks,
+        aggregate_text,
+        ..
+    } = client
         .extract(&png_bytes, "image/png", min_conf)
         .await
         .map_err(|e| {
@@ -1912,7 +1916,12 @@ async fn vision_describe_handler(
         })?;
     let resp = DescribeResponse {
         description: vlm.description,
-        structured: vlm.structured,
+        // Only a parsed twin is surfaced; prose-only and invalid twins keep
+        // the pre-envelope `None` until the routes answer the envelope.
+        structured: match vlm.structured {
+            vision_ai::StructuredTwin::Parsed(s) => Some(s),
+            _ => None,
+        },
         tokens: vlm.tokens,
         model: model_name.clone(),
         cached: false,
