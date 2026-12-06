@@ -3911,6 +3911,31 @@ pub(crate) fn adopt_restored_continuation_at(
     claude_session_id: &str,
     current_boot_ms: i64,
 ) -> Option<(String, uuid::Uuid, Option<uuid::Uuid>)> {
+    let app = crate::tauri_app_handle::current();
+    let manager = app
+        .as_ref()
+        .and_then(tauri::Manager::try_state::<Arc<crate::terminal::TerminalManager>>);
+    adopt_restored_continuation_in(
+        store,
+        claude_session_id,
+        current_boot_ms,
+        manager.as_deref().map(|m| m.as_ref()),
+    )
+}
+
+/// [`adopt_restored_continuation_at`] against an explicit terminal registry
+/// (`None` when it cannot be reached). Besides re-registering the resumed
+/// continuation, it stamps the pane's census origin as a gate continuation:
+/// the restore typed `claude --resume` into a pane `terminal_create` opened
+/// as an operator tab, so without the stamp the live census of coord-dispatched
+/// sessions ([`crate::fleet::dispatched_sessions`]) would not count a
+/// continuation the runner's own continuation registry does.
+pub(crate) fn adopt_restored_continuation_in(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    current_boot_ms: i64,
+    manager: Option<&crate::terminal::TerminalManager>,
+) -> Option<(String, uuid::Uuid, Option<uuid::Uuid>)> {
     let (terminal_id, gate_id, consuming_device_id) =
         store.adopt_restored_gate(claude_session_id, current_boot_ms)?;
     crate::agent_runtime::register_restored_continuation(
@@ -3918,6 +3943,18 @@ pub(crate) fn adopt_restored_continuation_at(
         gate_id,
         consuming_device_id,
     );
+    if let Some(manager) = manager {
+        if !manager.prove_spawn_origin(
+            &terminal_id,
+            crate::coord_drain_state::SpawnOrigin::GateContinuation,
+        ) {
+            warn!(
+                terminal_id = %terminal_id,
+                claude_session = %claude_session_id,
+                "restored continuation: its pane is not in the terminal registry; the live census cannot count it"
+            );
+        }
+    }
     Some((terminal_id, gate_id, consuming_device_id))
 }
 

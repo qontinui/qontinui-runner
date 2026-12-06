@@ -72,6 +72,12 @@ pub use heartbeat_loop::spawn_heartbeat;
 /// module docs.
 pub(crate) mod resource_sample;
 
+/// The live census of coord-dispatched sessions this runner hosts, published
+/// on [`resource_sample`]'s host lane as `live_dispatched_sessions` (plan
+/// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+/// Phase 2.3).
+pub(crate) mod dispatched_sessions;
+
 /// TCP socket-state census for one port, split by which side owns the fd
 /// (plan `2026-08-31-devops-runner-9876-accept-path-starved-by-close-wait-sockets`,
 /// Phase 1). Consumed by [`resource_sample`]'s host lane; see its module docs
