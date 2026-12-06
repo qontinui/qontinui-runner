@@ -169,10 +169,10 @@ pub fn decide_migration_identity(
     }
     // One process, one identity: the SAME file read twice (one config dir
     // reached under two spellings — the discovery sweep dedups by exact path,
-    // which is case-sensitive while a Windows or default macOS path is not)
-    // is one row, not two. Only an exact repeat collapses — same pid, same
-    // id, same account;
-    // one pid with two DIFFERENT ids (or accounts) stays ambiguous.
+    // which is case-sensitive while a Windows path is not) is one row, not
+    // two (on Windows; off it `same_config_path` is text). Only an exact
+    // repeat collapses — same pid, same id, same account; one pid with two
+    // DIFFERENT ids (or accounts) stays ambiguous.
     let mut valid_pane: Vec<&RegistryRow> = Vec::new();
     for r in pane_rows.iter().copied().filter(|r| r.validity.is_valid()) {
         if !valid_pane.iter().any(|v| {
@@ -475,11 +475,16 @@ pub fn same_config_dir(a: &str, b: &str) -> bool {
 /// lowercased with `/` normalised to `\`, a verbatim prefix stripped
 /// (`\\?\C:\x` is `C:\x`, `\\?\UNC\host\share` is `\\host\share` — what
 /// `canonicalize` hands back), then compared component by component.
-/// Elsewhere: `Path` equality, and when that fails, two paths that both
-/// exist are the same dir when they name the same file (device and inode).
-/// So on a case-insensitive macOS volume `.claude-Erik` and `.claude-erik`
-/// are one dir, as they are on disk, while on a case-sensitive volume they
-/// stay two. A path that does not exist compares as text (case-sensitive).
+/// Elsewhere: case-sensitive `Path` equality, deliberately text. On a
+/// case-insensitive macOS volume a case-only difference therefore compares
+/// unequal, and that is the account identity there: Claude Code names a
+/// config dir's Keychain login after the `CLAUDE_CONFIG_DIR` string itself,
+/// so two spellings of one dir can hold two logins. Residual: such a pair,
+/// both listed, yields duplicate registry rows, so the identity is
+/// unestablished and the migration proceeds on its record with a warning
+/// ([`PROC_START_CLOCK_VERIFIED`] is false there) without the second-holder
+/// check. Deliberately pure: no filesystem access (callers run on the async
+/// runtime).
 pub fn same_config_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
@@ -501,17 +506,7 @@ pub fn same_config_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        if a == b {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-                return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-            }
-        }
-        false
+        a == b
     }
 }
 
@@ -1086,8 +1081,9 @@ mod tests {
         );
     }
 
-    /// Elsewhere two paths that do not exist compare as text: case-sensitive,
-    /// while `.` segments and a trailing slash still do not count.
+    /// Elsewhere the comparison stays case-sensitive (even on a
+    /// case-insensitive macOS volume), while `.` segments and a trailing slash
+    /// still do not count.
     #[cfg(not(windows))]
     #[test]
     fn unix_config_dirs_compare_case_sensitively() {
@@ -1096,25 +1092,6 @@ mod tests {
             "/home/me/./.claude-a"
         ));
         assert!(!same_config_dir("/home/me/.claude-a", "/home/me/.Claude-A"));
-    }
-
-    /// Two spellings of one EXISTING dir are one config dir: here a symlink,
-    /// on a case-insensitive macOS volume a case-only difference. Both reach
-    /// the same device and inode. Two distinct existing dirs stay two.
-    ///
-    /// Mutation check: dropping the device/inode arm fails the first assert.
-    #[cfg(unix)]
-    #[test]
-    fn unix_spellings_of_one_existing_dir_are_the_same_config_dir() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let real = tmp.path().join(".claude-a");
-        let other = tmp.path().join(".claude-b");
-        std::fs::create_dir(&real).expect("mkdir a");
-        std::fs::create_dir(&other).expect("mkdir b");
-        let link = tmp.path().join("alias");
-        std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        assert!(same_config_path(&real, &link));
-        assert!(!same_config_path(&real, &other));
     }
 
     /// Round-11 S1: a verbatim prefix (`\\?\`, `\\?\UNC\`) — what
