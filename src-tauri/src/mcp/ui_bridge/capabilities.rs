@@ -247,7 +247,8 @@ fn batch_execute_bad_request(error: &str, detail: &str) -> (StatusCode, Json<Api
 
 /// Journey ledger choke point (plan
 /// 2026-09-20-ui-bridge-represents-the-users-path-and-the-passage-of-time, M3):
-/// `/control/batch-execute` is ONE `batch_action` (`batch:<n>`) on its first target; an empty batch
+/// `/control/batch-execute` is ONE `batch_action` (`batch:<n>`) on its first target (an
+/// element, or the component action a first `componentAction` step names); an empty batch
 /// records nothing.
 pub async fn ui_bridge_control_batch_execute_handler(
     State(state): State<Arc<ApiState>>,
@@ -347,11 +348,17 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
                 }
             }
 
+            // A `componentAction` step is the body of the component-action
+            // route with its two ids beside it (ui-bridge core's
+            // `controlBatch` grammar). It used to fall into the arm below and
+            // answer "Unknown step type" inside a 200.
+            "componentAction" => run_component_action_step(&state, i, step).await,
+
             unknown => {
                 serde_json::json!({
                     "index": i,
                     "success": false,
-                    "error": format!("Unknown step type: {}", unknown)
+                    "error": unknown_step_error(unknown)
                 })
             }
         };
@@ -373,6 +380,105 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
         "completed": completed,
         "total": total,
     }))))
+}
+
+/// The grammar of a `/control/batch-execute` step, as the answer to a step this
+/// route cannot run quotes it. The `componentAction` form is ui-bridge core's
+/// own wording ([`super::action_wire::COMPONENT_ACTION_STEP_SHAPE`]).
+fn step_shape() -> String {
+    format!(
+        "{{\"type\":\"action\",\"elementId\":\"<elementId>\",\"action\":\"<action>\",\"params\":{{…}}}} \
+         (also \"element_id\" in place of \"elementId\"), {}, \
+         {{\"type\":\"wait\",\"ms\":<milliseconds>}} or {{\"type\":\"snapshot\"}}",
+        super::action_wire::COMPONENT_ACTION_STEP_SHAPE
+    )
+}
+
+/// The error of a step whose `type` this route does not run. It names the
+/// grammar it does run, so an agent that sends a step kind from another surface
+/// learns the spelling here instead of guessing.
+fn unknown_step_error(step_type: &str) -> String {
+    let shown = if step_type.is_empty() {
+        "(none)"
+    } else {
+        step_type
+    };
+    format!("Unknown step type: {shown}. Expected {}.", step_shape())
+}
+
+/// The code a failed step carries: the answer's own `code` verbatim
+/// (`time_not_frozen`), else the canonical code its `failureDetails.errorCode`
+/// names, as ui-bridge core's `describeInnerFailure` derives it.
+fn failure_code(answer: &serde_json::Value) -> Option<String> {
+    answer
+        .get("code")
+        .and_then(|v| v.as_str())
+        .filter(|code| !code.is_empty())
+        .map(String::from)
+        .or_else(|| super::diagnostics::extract_error_code(answer).map(|c| c.as_str().to_string()))
+}
+
+/// One `componentAction` step's result, in the shape ui-bridge core gives every
+/// step of its `controlBatch`: `{index, type, label?, success, durationMs, data,
+/// error?, code?}`, where `data` is the step's own answer, failed or not.
+/// `answered` is what the step produced: the webview's answer (read strictly: an
+/// answer with no boolean `success` is a failure, never a success), the
+/// refusal that failed the step before anything was dispatched, or a transport
+/// error.
+fn component_action_step_result(
+    index: usize,
+    step: &serde_json::Value,
+    elapsed: std::time::Duration,
+    answered: Result<serde_json::Value, String>,
+) -> serde_json::Value {
+    let (answer, outcome) = match answered {
+        Ok(data) => super::request::normalize_action_result(data),
+        Err(e) => (
+            serde_json::json!({ "success": false, "error": e }),
+            super::request::ActionOutcome::Failed(Some(e)),
+        ),
+    };
+    let mut result = serde_json::json!({
+        "index": index,
+        "type": "componentAction",
+        "success": outcome.succeeded(),
+        "durationMs": elapsed.as_secs_f64() * 1000.0,
+        "data": answer,
+    });
+    if let Some(label) = step.get("label").and_then(|v| v.as_str()) {
+        result["label"] = serde_json::Value::String(label.to_string());
+    }
+    if !outcome.succeeded() {
+        // An empty `error` names nothing, so it takes the fallback as an absent
+        // one does (ui-bridge core's `describeInnerFailure`).
+        let error = outcome
+            .error_message()
+            .filter(|error| !error.is_empty())
+            .unwrap_or_else(|| {
+                format!("batch-execute step {index} (componentAction) failed but supplied no error message.")
+            });
+        result["error"] = serde_json::Value::String(error);
+        if let Some(code) = failure_code(&result["data"]) {
+            result["code"] = serde_json::Value::String(code);
+        }
+    }
+    result
+}
+
+/// Run one `componentAction` step on the runner's own UI. A step that names no
+/// component or action, or whose `params` is not an object, is refused before
+/// anything is dispatched ([`super::action_wire::step_component_action_payload`]).
+async fn run_component_action_step(
+    state: &Arc<ApiState>,
+    index: usize,
+    step: &serde_json::Value,
+) -> serde_json::Value {
+    let started = Instant::now();
+    let answered = match super::action_wire::step_component_action_payload(step) {
+        Ok(payload) => ui_bridge_request_sync(state, "execute_component_action", payload).await,
+        Err(invalid) => Ok(invalid.response(index)),
+    };
+    component_action_step_result(index, step, started.elapsed(), answered)
 }
 
 // ============================================================================
@@ -425,13 +531,14 @@ pub async fn ui_bridge_capabilities_handler() -> Json<ApiResponse<serde_json::Va
                 "batchExecute": {
                     "method": "POST",
                     "path": "/ui-bridge/control/batch-execute",
-                    "description": "Execute mixed action / wait / snapshot steps serially. Unlike `batch`, steps are typed and need not all be element actions.",
+                    "description": "Execute mixed action / componentAction / wait / snapshot steps serially on the runner's own UI. Unlike `batch`, steps are typed and need not all be element actions. A componentAction step is the body of POST /ui-bridge/control/component/:id/action/:actionId with its two ids beside it: a step whose componentId or actionId is not a non-empty string, or whose params is neither absent, null nor an object, fails as that step with code UB-VALIDATION-ERROR and dispatches nothing. Its result is { index, type, label?, success, durationMs, data, error?, code? }, `data` being the action's own answer, and under stop_on_error the batch stops at the first failed step. requestId, timeoutMs and verifyEffect are action params here, as on that route. A connected SDK app takes the same steps at POST /ui-bridge/sdk/control/batch.",
                     "body": {
-                        "actions": "[{ type: 'action'|'wait'|'snapshot', ... }] (alias: `steps`) — REQUIRED; a body carrying neither key is a 400 `steps_missing`, an empty batch must be asked for explicitly as []",
+                        "actions": "[{ type: 'action'|'componentAction'|'wait'|'snapshot', ... }] (alias: `steps`) — REQUIRED; a body carrying neither key is a 400 `steps_missing`, an empty batch must be asked for explicitly as []",
                         "stopOnError": "boolean (default: true) (aliases: `stop_on_error`, `stopOnFailure`)"
                     },
                     "stepShapes": {
                         "action": "{ type: 'action', elementId (alias: `element_id`), action: string | { action, params?, waitOptions?, ... }, params? }",
+                        "componentAction": super::action_wire::COMPONENT_ACTION_STEP_SHAPE,
                         "wait": "{ type: 'wait', ms: number }",
                         "snapshot": "{ type: 'snapshot' }"
                     }
@@ -1768,8 +1875,14 @@ mod pong_provenance_tests {
 
 #[cfg(test)]
 mod batch_execute_request_tests {
-    use super::{batch_stop_on_error, resolve_batch_steps};
+    use super::{
+        batch_stop_on_error, component_action_step_result, resolve_batch_steps, unknown_step_error,
+    };
+    use crate::mcp::ui_bridge::action_wire::{
+        step_component_action_payload, COMPONENT_ACTION_STEP_SHAPE,
+    };
     use serde_json::json;
+    use std::time::Duration;
 
     #[test]
     fn reads_the_canonical_actions_key() {
@@ -1837,5 +1950,284 @@ mod batch_execute_request_tests {
     #[test]
     fn a_non_bool_flag_falls_back_to_the_default() {
         assert!(batch_stop_on_error(&json!({"stop_on_error": "no"})));
+    }
+
+    /// The manifest was the only in-repo description of this route's body, and
+    /// it listed three step kinds. A `componentAction` step fell into the
+    /// `unknown =>` arm and answered "Unknown step type" inside a 200, so it is
+    /// named here beside the other step shapes, in ui-bridge core's own words:
+    /// the two ids, the request half it forwards and the route it is the body
+    /// of. The refusal and the SDK route that takes the same body are in the
+    /// description.
+    #[tokio::test]
+    async fn the_manifest_documents_the_component_action_step() {
+        let axum::Json(manifest) = super::ui_bridge_capabilities_handler().await;
+        let data = manifest.data.expect("the manifest carries data");
+        let batch = data
+            .pointer("/categories/control/batchExecute")
+            .expect("the manifest lists batch-execute");
+        let shape = batch
+            .pointer("/stepShapes/componentAction")
+            .and_then(|v| v.as_str())
+            .expect("batch-execute documents a `componentAction` step shape");
+        for needle in [
+            r#"{"type":"componentAction","componentId":"<componentId>","actionId":"<actionId>","params":{…}}"#,
+            r#"(also "requestId", "timeoutMs" and "verifyEffect" beside "params", as on POST /control/component/:id/action/:actionId)"#,
+        ] {
+            assert!(shape.contains(needle), "{needle} missing from: {shape}");
+        }
+        let description = batch
+            .pointer("/description")
+            .and_then(|v| v.as_str())
+            .expect("batch-execute carries a description");
+        for needle in [
+            "componentAction",
+            "UB-VALIDATION-ERROR",
+            "POST /ui-bridge/sdk/control/batch",
+        ] {
+            assert!(
+                description.contains(needle),
+                "{needle} missing from: {description}"
+            );
+        }
+        let actions = batch
+            .pointer("/body/actions")
+            .and_then(|v| v.as_str())
+            .expect("batch-execute documents its `actions` body key");
+        assert!(actions.contains("componentAction"), "{actions}");
+    }
+
+    /// The handler needs an `ApiState` with a Tauri app handle, so this guards
+    /// its source, as `action_wire`'s element-route guard does. The step match
+    /// has a `componentAction` arm that hands the step to the one runner of it;
+    /// that runner builds its payload with
+    /// `action_wire::step_component_action_payload` BEFORE anything is
+    /// dispatched (so a refused step reaches no UI), dispatches exactly that
+    /// payload as `execute_component_action`, and answers a refusal as the
+    /// step's own answer. Whitespace is dropped before anything is matched, so
+    /// a rustfmt re-wrap of a call changes neither verdict.
+    #[test]
+    fn the_component_action_arm_runs_through_the_wire_helper() {
+        const SRC: &str = include_str!("capabilities.rs");
+        let flat = |text: &str| -> String { text.split_whitespace().collect() };
+        let start = SRC
+            .find("async fn ui_bridge_control_batch_execute_handler_dispatch(")
+            .expect("the batch-execute dispatch fn is present");
+        let rest = SRC.get(start..).expect("`find` returns a char boundary");
+        // Structural end: the first closing brace at column 0.
+        let end = rest.find("\n}\n").expect("the handler ends");
+        let handler = rest.get(..end).expect("`find` returns a char boundary");
+        let arm_start = handler.find("\"componentAction\" =>").expect(
+            "the step match has no `componentAction` arm, so the `unknown =>` arm answers \
+             \"Unknown step type\"",
+        );
+        let after_arm = handler.get(arm_start..).expect("a char boundary");
+        let arm_end = after_arm
+            .find("unknown =>")
+            .expect("`unknown =>` follows the arm");
+        let arm = flat(after_arm.get(..arm_end).expect("a char boundary"));
+        assert!(
+            arm.contains("run_component_action_step(&state,i,step)"),
+            "the arm hands the step to its runner: {arm}"
+        );
+
+        // The anchors are assembled, so this test's own text cannot satisfy them
+        // when the runner is absent.
+        let runner_anchor = ["async fn ", "run_component_action_step", "("].concat();
+        let runner_start = SRC
+            .find(&runner_anchor)
+            .expect("`run_component_action_step` is the one runner of the step");
+        let runner_rest = SRC.get(runner_start..).expect("a char boundary");
+        let runner_end = runner_rest.find("\n}\n").expect("the runner ends");
+        let runner = flat(runner_rest.get(..runner_end).expect("a char boundary"));
+        let build = runner
+            .find(
+                &[
+                    "super::action_wire::",
+                    "step_component_action_payload",
+                    "(step)",
+                ]
+                .concat(),
+            )
+            .expect("the runner builds its payload with the action_wire helper");
+        let dispatch = runner
+            .find(
+                &[
+                    "ui_bridge_request_sync(state,\"execute_component_action\",",
+                    "payload)",
+                ]
+                .concat(),
+            )
+            .expect("the runner dispatches the helper's payload, unchanged, as `execute_component_action`");
+        assert!(
+            build < dispatch,
+            "a step that names no component is refused before the first IPC call"
+        );
+        assert!(
+            runner.contains(&["Err(invalid)=>", "Ok(invalid.response(index))"].concat()),
+            "a refused step answers with its typed refusal and dispatches nothing: {runner}"
+        );
+    }
+
+    /// A step this route cannot run says what it can run, so an agent that
+    /// sends a step kind from another surface learns the spelling here.
+    #[test]
+    fn an_unknown_step_names_the_grammar_this_route_runs() {
+        let error = unknown_step_error("click");
+        assert!(
+            error.starts_with("Unknown step type: click. Expected "),
+            "{error}"
+        );
+        for needle in [
+            "\"type\":\"action\"",
+            "\"type\":\"wait\"",
+            "\"type\":\"snapshot\"",
+            COMPONENT_ACTION_STEP_SHAPE,
+        ] {
+            assert!(error.contains(needle), "{needle} missing from: {error}");
+        }
+        assert!(
+            unknown_step_error("").starts_with("Unknown step type: (none). Expected "),
+            "a step with no `type` is not shown as an empty name"
+        );
+    }
+
+    /// The step's result is the one core's `controlBatch` gives every step.
+    #[test]
+    fn a_successful_component_action_step_reports_its_own_answer() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a", "label": "advance"});
+        let answer = json!({"success": true, "data": {"frame": 3}});
+        let result =
+            component_action_step_result(2, &step, Duration::from_micros(1500), Ok(answer.clone()));
+        assert_eq!(result["index"], json!(2));
+        assert_eq!(result["type"], json!("componentAction"));
+        assert_eq!(result["label"], json!("advance"));
+        assert_eq!(result["success"], json!(true));
+        let duration = result["durationMs"]
+            .as_f64()
+            .expect("a step reports how long it took, in milliseconds");
+        assert!(
+            (duration - 1.5).abs() < 1e-9,
+            "1500us is 1.5 ms, got {duration}"
+        );
+        assert_eq!(result["data"], answer);
+        assert!(
+            result.get("error").is_none() && result.get("code").is_none(),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn a_refused_action_fails_the_step_with_its_own_answer_and_code() {
+        let step = json!({"type": "componentAction", "componentId": "scene:city", "actionId": "camera.set"});
+        let answer = json!({
+            "success": false,
+            "error": "scene time is not frozen",
+            "code": "time_not_frozen",
+            "details": {"frame": 4},
+        });
+        let result = component_action_step_result(0, &step, Duration::ZERO, Ok(answer.clone()));
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(result["error"], json!("scene time is not frozen"));
+        assert_eq!(result["code"], json!("time_not_frozen"));
+        assert_eq!(
+            result["data"], answer,
+            "the FULL answer rides on a failure too"
+        );
+        assert!(result.get("label").is_none(), "{result}");
+    }
+
+    #[test]
+    fn a_failure_with_no_code_of_its_own_gets_the_canonical_one_its_error_code_names() {
+        let step = json!({"type": "componentAction", "componentId": "nope", "actionId": "a"});
+        let answer = json!({
+            "success": false,
+            "error": "Component not found: nope",
+            "failureDetails": {"errorCode": "ELEMENT_NOT_FOUND"},
+        });
+        let result = component_action_step_result(0, &step, Duration::ZERO, Ok(answer));
+        assert_eq!(result["code"], json!("UB-ELEM-NOT-FOUND"));
+    }
+
+    #[test]
+    fn an_answer_with_no_boolean_success_is_not_a_success() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+        let result =
+            component_action_step_result(0, &step, Duration::ZERO, Ok(json!({"frame": 3})));
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(
+            result["data"]["success"],
+            json!(false),
+            "normalised, so no later reader re-reads it as success"
+        );
+        assert_eq!(
+            result["error"],
+            json!(crate::mcp::ui_bridge::request::INDETERMINATE_ACTION_ERROR)
+        );
+    }
+
+    #[test]
+    fn a_failure_that_names_no_error_still_says_which_step_failed() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+        let result =
+            component_action_step_result(4, &step, Duration::ZERO, Ok(json!({"success": false})));
+        assert_eq!(
+            result["error"],
+            json!("batch-execute step 4 (componentAction) failed but supplied no error message.")
+        );
+        // An empty `error` names nothing either.
+        let empty = component_action_step_result(
+            5,
+            &step,
+            Duration::ZERO,
+            Ok(json!({"success": false, "error": ""})),
+        );
+        assert_eq!(
+            empty["error"],
+            json!("batch-execute step 5 (componentAction) failed but supplied no error message.")
+        );
+    }
+
+    #[test]
+    fn a_transport_error_fails_the_step() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+        let result = component_action_step_result(
+            1,
+            &step,
+            Duration::ZERO,
+            Err("UI Bridge request timed out".to_string()),
+        );
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(result["error"], json!("UI Bridge request timed out"));
+        assert_eq!(
+            result["data"],
+            json!({"success": false, "error": "UI Bridge request timed out"})
+        );
+        assert!(result.get("code").is_none(), "{result}");
+    }
+
+    /// A refused step is a failed step with code `UB-VALIDATION-ERROR`, core's
+    /// `invalidAnswer` as its data, and the grammar in its error.
+    #[test]
+    fn a_refused_step_fails_as_that_step_with_the_validation_code() {
+        let step = json!({"type": "componentAction", "label": "go", "actionId": "a"});
+        let invalid = step_component_action_payload(&step).expect_err("no componentId");
+        let result =
+            component_action_step_result(3, &step, Duration::ZERO, Ok(invalid.response(3)));
+        assert_eq!(result["index"], json!(3));
+        assert_eq!(result["type"], json!("componentAction"));
+        assert_eq!(result["label"], json!("go"));
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(result["code"], json!("UB-VALIDATION-ERROR"));
+        assert_eq!(
+            result["data"]["failureDetails"]["errorCode"],
+            json!("INVALID_REQUEST")
+        );
+        let error = result["error"].as_str().expect("an error string");
+        assert!(
+            error.contains("\"componentId\" is missing")
+                && error.contains(COMPONENT_ACTION_STEP_SHAPE),
+            "{error}"
+        );
     }
 }

@@ -131,15 +131,20 @@ impl ActionSpec {
         }
     }
 
-    /// A batch of element actions is ONE trigger: `actionType` is
-    /// `batch:<n>` and the target is the FIRST step's element. `None` for an
-    /// empty batch — nothing acted.
+    /// A batch of actions is ONE trigger: `actionType` is `batch:<n>` and the
+    /// target is the FIRST step's: its element, or the component action a
+    /// `componentAction` step names. `None` for an empty batch — nothing acted.
+    ///
+    /// The batch carries no declared effect even when it opens on a component
+    /// action ([`resolve_trigger`]): that effect describes the one action, and
+    /// the batch is more than it.
     pub(crate) fn batch(steps: &[serde_json::Value]) -> Option<Self> {
         let first = steps.first()?;
-        Some(Self::batch_kind(
-            &format!("batch:{}", steps.len()),
-            first_target(first),
-        ))
+        let mut spec = Self::batch_kind(&format!("batch:{}", steps.len()), first_target(first));
+        if first.get("type").and_then(|t| t.as_str()) == Some("componentAction") {
+            spec.target = component_target(first);
+        }
+        Some(spec)
     }
 
     /// A composite action recorded as `batch_action` with a route-kind
@@ -218,6 +223,24 @@ impl ActionSpec {
     }
 }
 
+/// The component action a `componentAction` step names: a component target
+/// only when it names both ids as non-empty strings, else unresolved. A step
+/// that names no component acted on none, whatever else it carries.
+fn component_target(step: &serde_json::Value) -> TriggerTarget {
+    let id = |key: &str| {
+        step.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    match (id("componentId"), id("actionId")) {
+        (Some(component_id), Some(action_id)) => TriggerTarget::Component {
+            component_id: component_id.to_string(),
+            action_id: action_id.to_string(),
+        },
+        _ => TriggerTarget::Unresolved,
+    }
+}
+
 /// The element id a step names (`elementId` / `element_id`), if any.
 pub(crate) fn first_target(step: &serde_json::Value) -> Option<String> {
     step.get("elementId")
@@ -288,9 +311,16 @@ pub(crate) fn resolve_trigger(action: &ActionSpec, from: &AffordanceIndex) -> Jo
         } => (
             Some(component_action_fingerprint(component_id, action_id)),
             None,
-            from.component_actions
-                .get(&(component_id.clone(), action_id.clone()))
-                .and_then(|a| a.declared_effect),
+            // The declared effect belongs to the one action. A batch that opens
+            // on a component action is more than that action (and an
+            // element-first batch carries none: its `effect_action` is `None`).
+            if action.choke_point == ChokePoint::BatchAction {
+                None
+            } else {
+                from.component_actions
+                    .get(&(component_id.clone(), action_id.clone()))
+                    .and_then(|a| a.declared_effect)
+            },
         ),
         TriggerTarget::Unresolved => (None, None, None),
     };
@@ -906,6 +936,89 @@ mod tests {
             ActionSpec::batch(&[]).is_none(),
             "an empty batch acted on nothing"
         );
+    }
+
+    #[test]
+    fn a_component_first_batch_is_one_trigger_on_its_first_component() {
+        let steps = vec![
+            json!({"type": "componentAction", "componentId": "grid", "actionId": "refresh",
+                   "params": {"rows": 3}}),
+            json!({"type": "action", "elementId": "second", "action": "click"}),
+        ];
+        let spec = ActionSpec::batch(&steps).unwrap();
+        assert_eq!(spec.action_type, "batch:2");
+        assert_eq!(
+            spec.target,
+            TriggerTarget::Component {
+                component_id: "grid".into(),
+                action_id: "refresh".into(),
+            }
+        );
+        assert_eq!(spec.choke_point, ChokePoint::BatchAction);
+        assert_eq!(
+            spec.effect_action, None,
+            "no single action applies to a batch"
+        );
+    }
+
+    #[test]
+    fn a_component_step_is_a_target_only_when_it_names_both_ids() {
+        let step = |component: serde_json::Value, action: serde_json::Value| json!({"type": "componentAction", "componentId": component, "actionId": action});
+        let grid_refresh = TriggerTarget::Component {
+            component_id: "grid".into(),
+            action_id: "refresh".into(),
+        };
+        for (first, expected) in [
+            (step(json!("grid"), json!("refresh")), grid_refresh),
+            (step(json!("grid"), json!("")), TriggerTarget::Unresolved),
+            (step(json!(""), json!("refresh")), TriggerTarget::Unresolved),
+            (step(json!("grid"), json!(null)), TriggerTarget::Unresolved),
+            (step(json!(7), json!("refresh")), TriggerTarget::Unresolved),
+            (
+                json!({"type": "componentAction", "actionId": "refresh"}),
+                TriggerTarget::Unresolved,
+            ),
+        ] {
+            let spec = ActionSpec::batch(&[first.clone()]).unwrap();
+            assert_eq!(spec.target, expected, "{first}");
+            assert_eq!(
+                spec.action_type, "batch:1",
+                "{first}: a nameless step still acted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_carries_no_declared_effect_whatever_its_first_target() {
+        let mut idx = AffordanceIndex::default();
+        idx.component_actions.insert(
+            ("grid".to_string(), "purge".to_string()),
+            Affordance {
+                fingerprint: "component:grid:purge".into(),
+                role: None,
+                declared_effect: Some(IrEffect::Destructive),
+                navigation: false,
+            },
+        );
+        let batch = ActionSpec::batch(&[
+            json!({"type": "componentAction", "componentId": "grid", "actionId": "purge"}),
+            json!({"type": "componentAction", "componentId": "grid", "actionId": "refresh"}),
+        ])
+        .unwrap();
+        let trigger = resolve_trigger(&batch, &idx);
+        assert_eq!(
+            trigger.target_fingerprint.as_deref(),
+            Some("component:grid:purge"),
+            "the batch is fingerprinted by its first step"
+        );
+        assert_eq!(
+            trigger.declared_effect, None,
+            "two actions are not the first one's declared effect (an element-first batch carries none either)"
+        );
+        assert_eq!(trigger.choke_point, ChokePoint::BatchAction);
+        // The same component action on its own keeps the effect it declares.
+        let alone = resolve_trigger(&ActionSpec::component("grid", "purge"), &idx);
+        assert_eq!(alone.declared_effect, Some(IrEffect::Destructive));
     }
 
     #[test]
