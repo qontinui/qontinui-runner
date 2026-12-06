@@ -170,8 +170,9 @@ pub fn decide_migration_identity(
     // One process, one identity: the SAME file read twice (one config dir
     // reached under two spellings — the discovery sweep dedups by exact path,
     // which is case-sensitive while a Windows path is not) is one row, not
-    // two. Only an exact repeat collapses — same pid, same id, same account;
-    // one pid with two DIFFERENT ids (or accounts) stays ambiguous.
+    // two (on Windows; off it `same_config_path` is text). Only an exact
+    // repeat collapses — same pid, same id, same account; one pid with two
+    // DIFFERENT ids (or accounts) stays ambiguous.
     let mut valid_pane: Vec<&RegistryRow> = Vec::new();
     for r in pane_rows.iter().copied().filter(|r| r.validity.is_valid()) {
         if !valid_pane.iter().any(|v| {
@@ -474,8 +475,16 @@ pub fn same_config_dir(a: &str, b: &str) -> bool {
 /// lowercased with `/` normalised to `\`, a verbatim prefix stripped
 /// (`\\?\C:\x` is `C:\x`, `\\?\UNC\host\share` is `\\host\share` — what
 /// `canonicalize` hands back), then compared component by component.
-/// Elsewhere: case-sensitive `Path` equality (on a case-insensitive macOS
-/// volume a case-only difference compares unequal).
+/// Elsewhere: `Path` equality, component by component and case-sensitive,
+/// so a trailing slash or a `.` segment does not count and letter case does.
+/// On a case-insensitive macOS volume a case-only difference therefore
+/// compares unequal; whether Claude Code treats such a pair as one login is
+/// not established here. Residual: such a pair,
+/// both listed, yields duplicate registry rows, so the identity is
+/// unestablished and the migration proceeds on its record with a warning
+/// ([`PROC_START_CLOCK_VERIFIED`] is false there) without the second-holder
+/// check. Deliberately pure: no filesystem access (callers run on the async
+/// runtime).
 pub fn same_config_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
