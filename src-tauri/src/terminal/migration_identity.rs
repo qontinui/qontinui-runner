@@ -474,7 +474,8 @@ pub fn same_config_dir(a: &str, b: &str) -> bool {
 /// lowercased with `/` normalised to `\`, a verbatim prefix stripped
 /// (`\\?\C:\x` is `C:\x`, `\\?\UNC\host\share` is `\\host\share` — what
 /// `canonicalize` hands back), then compared component by component.
-/// Elsewhere: `Path` equality, case-sensitive like the filesystem.
+/// Elsewhere: case-sensitive `Path` equality (on a case-insensitive macOS
+/// volume a case-only difference compares unequal).
 pub fn same_config_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
@@ -1071,8 +1072,9 @@ mod tests {
         );
     }
 
-    /// Elsewhere the comparison stays case-sensitive, like the filesystem,
-    /// while `.` segments and a trailing slash still do not count.
+    /// Elsewhere the comparison stays case-sensitive (even on a
+    /// case-insensitive macOS volume), while `.` segments and a trailing slash
+    /// still do not count.
     #[cfg(not(windows))]
     #[test]
     fn unix_config_dirs_compare_case_sensitively() {
