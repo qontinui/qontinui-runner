@@ -594,8 +594,9 @@ where
                 StatusCode::GATEWAY_TIMEOUT,
                 Json(api_error(format!(
                     "invoke proxy: in-process invoke of '{}' did not answer within {}ms — \
-                     the runner's own status read is blocked (settings read or the \
-                     server-mode lock), not the webview",
+                     the runner's own status read is blocked (blocking-pool queue, \
+                     settings read, the server-mode lock or a ServerModeState \
+                     accessor), not the webview",
                     COMMAND,
                     bound.as_millis()
                 ))),
