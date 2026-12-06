@@ -120,7 +120,7 @@ run_case "look-alike bot login is not arm (a) -> fail" 1 "FAIL:" \
 run_case "no bot-owned path -> pass" 0 "no bot-owned path touched" \
   "jspinak" "" "$CODE"$'\n'"$LOCK"
 run_case "a nested Cargo.lock is not arm (b) scope -> fail" 1 "FAIL:" \
-  "jspinak" "" "$PINS"$'\n'"vendor/tao-0.35.0/Cargo.lock"
+  "jspinak" "" "$PINS"$'\n'"vendor/tao-0.37.2/Cargo.lock"
 run_case "fleet_commands.rs (the module, not the bundle) -> no bot path" 0 "no bot-owned path touched" \
   "jspinak" "" "src-tauri/src/fleet_commands.rs"$'\n'"src-tauri/src/fleet_commands_index.rs"
 run_case "a % in a file name is escaped (%25) in the ::error command" 1 "::error title=bot-owned-paths::a bot-owned path (src-tauri/src/fleet_commands/a%250A::error::injected.md)" \
