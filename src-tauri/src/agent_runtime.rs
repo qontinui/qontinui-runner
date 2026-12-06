@@ -12104,9 +12104,15 @@ async fn run_agent_subprocess(
 
     hb_task.abort();
 
+    // A supersede can also land asynchronously (the consumed-ack settle or the
+    // spool drain) after the child already exited 0, without ever cancelling
+    // the loop's stop token. Treat it as a stop so a launch coord superseded is
+    // never reported as a clean exit — the failure tail below reads the same
+    // flag.
+    let stopped_or_superseded = stop_requested || launch_was_superseded(payload.agent_id);
     if let Some(body) = clean_exit_report(
         final_exit_code,
-        stop_requested,
+        stopped_or_superseded,
         final_phase,
         restarts,
         primary_push_ref.as_deref(),
