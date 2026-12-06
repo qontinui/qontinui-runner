@@ -166,7 +166,15 @@ impl Fixture {
     /// Run the bundled Python helper the way a session does, leaving its
     /// `__pycache__/` beside it. `false` when no python3 is on PATH.
     fn compile_helper(&self) -> bool {
-        let src = self.tree.join(".claude/skills/demo/lib/mod_a.py");
+        // Join component by component: a single `join(".claude/skills/…")`
+        // leaves `/` inside a `\` path on Windows, py_compile records that
+        // mixed spelling as the code's filename, and the helper rightly
+        // refuses a filename that is not a normalised absolute path. An
+        // import writes the platform's own separators, so this is the shape
+        // a session produces.
+        let src = [".claude", "skills", "demo", "lib", "mod_a.py"]
+            .iter()
+            .fold(self.tree.clone(), |p, c| p.join(c));
         let mut cmd = crate::process_helpers::no_window("python3");
         cmd.arg("-c")
             .arg("import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)")
