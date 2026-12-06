@@ -488,7 +488,7 @@ fn workload_census_cache() -> &'static RwLock<Option<bool>> {
 }
 
 /// Whether the tenant allows the workload class census
-/// (`crate::fleet::workload_census`). `false` once coord has explicitly
+/// ([`crate::fleet::workload_census`]). `false` once coord has explicitly
 /// answered `workload_census_enabled: false`, and from then on until coord
 /// answers otherwise — an auth/absent reset does not lift it (see
 /// [`next_workload_census_switch`]). A tenant that never answered, and a
