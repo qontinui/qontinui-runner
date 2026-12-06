@@ -1,10 +1,10 @@
 ---
-description: "Shepherd this session's PRs to landed — watch CI, fix red in-session, diagnose green-but-stuck PRs via coord's pr-merge events, merge a diagnosed coord defect directly through the one notifying door (scripts/agent-direct-merge.sh; served policy git-operations direct-merge-with-notification, operator decision 2026-10-16), then write a remediation plan and run /vet-imp on it so coord itself gets fixed."
-argument-hint: "[repo#123 ...] [--threshold=45m] [--no-merge] [--no-remediate] [--once] [--attest-intent=<gate_id|none>]"
+description: "Shepherd this session's PRs to landed — act on CI red, conflicts and holds now and gate the rest, fix red in-session, diagnose green-but-stuck PRs via coord's pr-merge events, merge a diagnosed coord defect directly through the one notifying door (scripts/agent-direct-merge.sh; served policy git-operations direct-merge-with-notification, operator decision 2026-10-16), then write a remediation plan and run /vet-imp on it so coord itself gets fixed."
+argument-hint: "[repo#123 ...] [--threshold=45m] [--no-merge] [--no-remediate] [--once] [--round=<k>] [--rechecks=<n>] [--attest-intent=<gate_id|none>]"
 allowed-tools: Read, Write, Edit, Bash, PowerShell, Grep, Glob, Monitor, Skill, ToolSearch, TaskCreate, TaskUpdate, Agent
 ---
 
-# Babysit PRs — shepherd session PRs to landed
+# Babysit PRs — shepherd session PRs to landed: act on what is actionable now, gate the rest
 
 Automates the previously-manual loop: *review the stuck PRs → diagnose why coord
 didn't land them → recover → write a remediation plan → vet-imp it*. The core
@@ -53,7 +53,30 @@ unchanged. Step 5a carries the procedure.
     either way; under `--no-merge` write it as a diagnosis-only record.
   - `--no-remediate` — skip the remediation-plan + `/vet-imp` step (recovery
     only). The defect evidence is still written to the PR comment.
-  - `--once` — single pass (no watch loop): assess, act, report, exit.
+  - `--once` — single pass (no in-turn wait at all): assess, act, report, exit.
+  - `--round=<k>` — how many fix pushes a dedicated shepherding lineage has
+    already made on this PR (default `0`). A continuation is a fresh session
+    with no memory of the last one, so this argument is how Step 3's 3 fix
+    rounds count ACROSS invocations. It counts fix pushes only: Step 3's 2
+    infra re-runs stay a per-HEAD budget, read off the head's own runs
+    (`run_attempt`), and are never counted here. Step 2's dedicated exit writes
+    `--round=<k+1>` into the continuation args when this invocation pushed a
+    fix, else `--round=<k>`. **At `--round=3` a further red is handed off, not
+    fixed** (Step 3's cap rule), and no `pr_ci_red` is registered for it:
+    `pr_ci_red` is one-shot, and its registrant caps the rounds
+    (`_gate-registration.md`, `pr_ci_red`).
+  - `--rechecks=<n>` — how many consecutive `time_elapsed` re-check wakes this
+    lineage has spent without pushing a fix (default `0`). Step 2's dedicated
+    exit registers such a re-check where nothing else would wake the run (its
+    item 4, gate (e), names each case) and writes `--rechecks=<n+1>` into it; any
+    invocation that pushes a fix writes `--rechecks=0`. An `author_acts`
+    rebase push is not a fix push: it neither advances `--round` nor resets
+    `--rechecks`. **At `--rechecks=3` no
+    further re-check is registered**: the run hands the PR to coord (Step 2's
+    dedicated exit, item 4) and records a finding.
+  - Every non-default flag a dedicated run was invoked with (`--threshold`,
+    `--no-merge`, `--no-remediate`) rides the continuation args beside
+    `--round` and `--rechecks`, so the continuation runs with the same flags.
   - `--attest-intent=<failed gate_id | none>` — an intent-attestation hand-off (`none` when no
     failed gate watches the duplicate). It comes with exactly two pr-refs: the CLOSED duplicate
     first, then its LANDED successor. Step 1 sends the pair straight to the intent-attestation
@@ -115,7 +138,17 @@ declaration does and does not give up. Nothing here changes Step 3: a red PR is
 still fixed here, and editing the tree re-occupies it. In a subagent, declare
 only worktrees the subagent itself allocated.
 
-## Step 2 — Watch loop
+## Step 2 — Read each head, act on what is actionable now, gate the wait
+
+⚠️ **No loop survives the turn.** Every invocation, closeout or dedicated, reads
+each PR's head, acts on what can be acted on NOW, then hands every remaining
+wait — CI still running, a land, a clock still aging — to a coord gate whose
+continuation does the follow-up, reads the gate back, and stops [policy:
+planning-and-scope/dependency-wait-and-resume]. A wait is not owed work, and a
+session kept alive to watch CI or the train holds a slot and RAM doing nothing
+the gate's continuation will not do [policy:
+planning-and-scope/pr-session-finished-at-push-closed-at-first-verdict]. The two
+exits below are where each use stops.
 
 ⚠️ **Do not hand-write the poll. Invoke `scripts/watch-until.sh`.** Two of the
 three watcher failures of 2026-09-06 (coord finding `952fafad`) were loops
@@ -137,10 +170,22 @@ head with zero checks cannot satisfy it — the vacuous green this step warns
 about below. Background and the three transcripts:
 `knowledge-base/qontinui-specific/watcher-honesty.md`.
 
-**It is the default route, not the only one.** The skeleton is single-probe by
-design, so a multi-PR fan-out still goes through the Monitor tool — one
-`watch-until.sh --pr` per PR, or the hand-rolled loop below if you genuinely
-need one table across PRs. Whichever you use, the traps below still apply.
+**It is a BOUNDED in-turn wait, never a cross-turn one.** Use it for one
+evaluation, for the `--prove` self-check, or to wait out a run that is already
+in flight in THIS turn and that this session's own next action needs (a re-run
+Step 3 just started, say) — under a timeout, inside the turn. One evaluation is
+`--timeout 0 --max-unobserved 1`: one poll, then exit 0 when the condition
+holds, 1 when it did not hold on that poll, and 3 when the poll could not be
+read. The script has no `--once` flag and refuses one (exit 2); `--once` is
+this command's own argument. Exit 0 is not green: the `--pr` default condition
+also holds for a red head, an all-skipped head and a merged or closed PR, so
+read the whole line its `reason=` carries, `pr_state=` included. Never
+leave it, or a Monitor, running past the turn to wait for CI, a land or a
+clock: that wait belongs to the gates the two exits below register. The
+skeleton is single-probe by design, so a bounded multi-PR read still goes
+through the Monitor tool — one `watch-until.sh --pr` per PR, or the hand-rolled
+loop below if you genuinely need one table across PRs, ended inside the turn.
+Whichever you use, the traps below still apply.
 
 **Closeout exit — when the authoring session runs this on its own PRs** (see
 the scope rule under "Rules"). Closeout mode does **not** loop and does not
@@ -162,9 +207,13 @@ push no longer hold the session open):
   their results by webhook and pushes a later red to the author: its
   `ci_rework` prompt to a live author, its `pr_fix` fixer lane for a dead one.
   Waiting for them is not owed work.
-- `first_fully_green_at` was stamped at least once on that head. A later red
-  flip, or a red that appeared because `main` moved, does not un-green it for
-  this test. The stamp's reset rule below serves Step 4's clock, not this exit.
+- The head's check history shows a fully green moment: on that head, at
+  least one non-skipped check passed and every non-skipped check that ran has
+  a passing attempt (`pr-checks.sh` rows, or coord's check rows, read across
+  run attempts). A later red flip, or a red that appeared because `main`
+  moved, does not un-green it for this test. The derived
+  `first_fully_green_at` below exists only while the head is green, so it
+  cannot answer this test; it serves Step 4's clock, not this exit.
 - Red only for a cause that is not a code error: refused before it ran,
   starved or abandoned in a queue, or a real failure that a control on pristine
   `main` proves pre-existing [policy:
@@ -181,22 +230,361 @@ see `/unattended`'s `pr_merged` hazards. Report the PR as
 `handed-to-train (gate <id>)`, naming its check state (`green`, `pending`, or
 the non-code red class). That is the state `/unattended` calls WATCHED and the
 session-protocol footer calls `in-train`, and the session owes nothing further
-on it [policy: finish-to-zero-means-zero-OWED-BY-THIS-SESSION].
+on it [policy: finish-to-zero-means-zero-owed-by-this-session].
 
 In closeout mode the time tick, Step 4's diagnosis and `--threshold` do not
 apply: nothing is waited on, so nothing ages. `--once` behaves the same.
 
-A dedicated shepherding session ignores this exit and keeps watching to
-`MERGED` / `CLOSED`.
+**Dedicated exit — when a dedicated shepherding session runs this** (see the
+scope rule under "Rules"). Landed is its goal, reached ACROSS invocations: each
+invocation acts on what is actionable now and hands the rest to gates whose
+continuation re-runs this command [policy:
+finished-criteria/finishing-is-a-handoff-not-an-abandonment]. It never keeps a
+loop alive to get there [policy: planning-and-scope/dependency-wait-and-resume].
 
-Use the Monitor tool (persistent) with a poll script that emits one line per
-state transition per PR: each check flip (`pass`/`fail`), `MERGED`, `CLOSED`.
-Poll every 60s; cover ALL terminal states (a filter that only matches success
-signals is a silent-failure bug). Between events, do nothing — the monitor
-re-invokes you. With `--once`, skip the monitor and evaluate immediately.
+1. **Read the PR's state, then claim it.** Read `coord_pr_status` first: on
+   a MERGED or CLOSED PR do not claim (coord answers `head_not_current` to a
+   claim on a PR that is not open) — take the retire-and-exit branch below
+   directly. On an open PR, `coord_adopt_pr` with `action: "claim"` on the
+   current head, as Step 3's claim block spells it. This one claim covers the
+   whole invocation up to a fix push (which releases it at once, item 3), and
+   any Step 6 foreign-branch adoption it makes (both claim blocks say how they
+   defer to it); it serialises two continuations that clear together.
+
+   **The lineage tag.** Every continuation this command registers carries a
+   `hint` whose first line is exactly `babysit-prs lineage <owner/repo>#<n>`,
+   with any further context on the lines after it. A **live lineage gate**,
+   for this item and item 2, is an open gate whose continuation skill is
+   `babysit-prs` AND whose `hint_head` (as `coord_gate_list` serves it, the
+   hint's first line, trimmed) EQUALS that marker line for this PR (never a
+   prefix test, which matches `#120` for `#12`), on any device, with its
+   continuation `armed`
+   and `will_dispatch`; one whose continuation was cancelled does not count.
+   A gate without the marker — `/handoff-stuck-pr`'s `claim_terminal`
+   hand-off, a `/dev-ops-steward` hand-off, a peer shepherd's gate — is not
+   this lineage's: leave it alone and never cancel it. Transition: an armed
+   `babysit-prs` gate naming this PR whose `hint_head` carries no marker and
+   that was registered before the tag existed (e.g. #3126's
+   `b5c49cac-96ef-449f-9930-efd2a83b1c1d`) is treated as this lineage's ONCE —
+   retired in item 2 and replaced by a marked one — unless it is a
+   `/handoff-stuck-pr` `claim_terminal` gate or another skill's hand-off.
+   "Before the tag existed" is an operational test, not a judgement: the
+   gate's predicate kind is `pr_ci_red`, `pr_conflicting` or `time_elapsed`
+   (never `claim_terminal`), and its `registered_at` is earlier than the
+   commit that added the lineage marker to this file on the default branch
+   (the first line of `git -C <config checkout> log --reverse -S
+   'babysit-prs lineage' --format=%cI origin/main --
+   .claude/commands/babysit-prs.md`, after a fetch: the committer date of the
+   commit that introduced it, which on a fast-forward land precedes the land
+   itself). A gate that fails either half, or a date that cannot be read, is
+   not this lineage's: leave it alone (it fires at most once).
+   - On **`held_by`** — another run, a coord fixer, or this lineage's own
+     pushed-head observe marker while its fix's CI runs — or on an **UNKNOWN**
+     answer (`not_visible`, an error, or no answer through any door), make no
+     change to the PR and leave every gate in place: the holder's gates still
+     watch. When no live lineage gate remains (the one that spawned you has
+     cleared; find them as item 2 does), register item 4's re-check,
+     gate (e) (`time_elapsed`,
+     `duration_secs` = `--threshold`, same `--round`, `--rechecks=<n+1>`) and
+     read it back; at `--rechecks=3`, register none and take item 4's cap
+     hand-off instead. On an UNKNOWN answer, also record a finding
+     (`coord_post_finding`) naming the PR, its head and the answer. Then exit.
+   - On `head_not_current`, re-read the head and claim once more. On
+     `capped`, take item 4's cap hand-off.
+   - On a **merged or closed PR** (read above, never claimed), retire this
+     lineage's gates (item 2), its `time_elapsed` ones above all, without a
+     claim — nothing can race on a landed or closed PR — then exit.
+2. **Only after `claimed` (or on a merged or closed PR), retire this
+   lineage's earlier gates.** Find them by their marker, not by an anchor.
+   `coord_gate_list` matches `resource_key` exactly, and lineage gates sit
+   on many anchors:
+   - the lineage anchor item 4 registers on;
+   - the bare `<owner/repo>#<n>`;
+   - other suffixes (`#<n>:ci-red`, `#<n>:babysit-conflict-3`, ...);
+   - `claim_kind: "babysit"`;
+   - work-unit anchors (item 3's predecessor park).
+
+   Measured on 2026-12-03 across all 4465 open gates in the authoring
+   tenant: of 25 lineage-marked gates, 11 sat on the bare key, 1 on the
+   lineage anchor, and 13 on neither.
+
+   So page `coord_gate_list {open_only: true, limit: 100, offset: <k>}` with
+   NO anchor filter until `truncated` is false. The list is newest first and
+   moves while you page: a gate on a page already read that leaves `open`
+   pulls a row past the next page boundary unread. So step `offset` by 90,
+   not 100, and dedupe the rows by `gate_id`. A page counts as read only when
+   all of these hold:
+   - the answer's `isError` is `false`;
+   - its `structuredContent.truncated` is a boolean;
+   - for every page after the first, its first row is a `gate_id` you
+     already hold. If it is not, more rows left than the overlap covers.
+
+   `coord-revive.sh call` exits 0 on a tool error, so the exit status does
+   not show any of this.
+
+   The rows are at `.structuredContent.gates[]`, and the marker is at each
+   row's `continuation.hint_head`. Keep only the rows that pass item 1's
+   test: those are the live lineage gates. The device is NOT part of the
+   test, since a continuation may run on another device.
+
+   That was 45 pages and 41 s on 2026-12-03, so run it outside your context:
+   - one bounded call per page, `COORD_REVIVE_CALL_TIMEOUT=<M> timeout -k 5
+     <N>`, with N above M plus the door's own resolution time (the script's
+     usage text);
+   - the loop itself under a deadline that ends its whole process tree.
+
+   A page that was not read leaves the census UNKNOWN, never empty. On an
+   UNKNOWN census:
+   - retire the live lineage gates the pages you did read show;
+   - name the unread page in a finding (`coord_post_finding`);
+   - in item 1's held_by arm, count it as a live lineage gate remaining, so
+     nothing is registered there.
+
+   The gate that spawned you has already cleared, so it is not among the live
+   lineage gates. For each live lineage gate,
+   `coord_cancel_continuation`, then `coord_withdraw_gate`, and read the gate
+   back (`withdrawn`). Withdraw is registrant-only
+   (`_gate-registration.md`, "Withdraw is registrant-only"): where it is
+   refused (NotRegistrant: another device registered it, or the same device
+   under a different agent id), the cancelled
+   continuation is the retirement — read that back, never mute the gate, and
+   name its id in the closeout. Coord's auto-registered `pr_merged` gate is
+   never this lineage's. Retire before registering: a `time_elapsed` gate is
+   NOT withdrawn on land, unlike `pr_ci_red` and `pr_conflicting`, so a merged
+   or closed PR still owes this retirement, then releases any claim it holds
+   and exits cleanly.
+3. **Act on everything actionable NOW**, still holding the claim. **A run
+   makes at most ONE push** — a fix or an `author_acts` rebase, never both,
+   so two pushes never move the head in one run; a rebase-then-fix takes the
+   next invocation. The claim is head-scoped, so **release it IMMEDIATELY
+   after that push, whichever kind it is**, with `pushed_head` set to the
+   FULL sha pushed: coord's observe marker then lands on the new head, and a
+   later claimant gets `held_by` (tier 14), which item 1 handles. The rest of
+   the run proceeds without a claim.
+   - Step 3 on a settled code red it may fix (its own PR, or one adopted per
+     the "Rules" bullet) while `--round` is below 3;
+   - a Step 3 infra re-run while the head's per-head re-run budget lasts;
+   - one rebase and push on `rebase_block_disposition: author_acts` [policy:
+     finished-criteria/a-textual-conflict-is-owed-not-watched] — not a fix
+     push: it neither advances `--round` nor resets `--rechecks`. Only on a
+     PR this session authored, the test the "Rules" bullet sets for a fix
+     [policy: git-operations/own-artifact-lifecycle]. That excludes the
+     original of any adoption, whose branch is never pushed to (Step 6). It
+     also excludes a successor an earlier round opened: its author is that
+     round's session. Any other PR is foreign:
+     - when an open `/handoff-stuck-pr` gate for this PR already reads back,
+       it carries the PR. Do not re-run the skill; a re-run registers again.
+       That gate is a `claim_terminal` on the author's session claim, not
+       on the PR, so a PR-keyed `coord_gate_list` misses it. Read
+       `coord_gate_list {open_only: true, claim_kind: "session"}` until
+       `truncated` is false, and count a row only when all of these hold:
+       predicate `claim_terminal`; no lineage marker in its `hint_head`;
+       `continuation.args[0]` is this PR; and the continuation is `armed`
+       and `will_dispatch`;
+     - otherwise run `/handoff-stuck-pr` and act on its exit. Pass
+       `--no-message` when the hint that spawned this run records a message
+       an earlier run sent (its `Tried:` line), because a plain re-run sends
+       it again:
+       - exit 0 or 5: its gate carries the PR. On exit 5, deliver the
+         message as the skill's exit-5 row says;
+       - exit 2: re-issue the one write its `NEXT:` line names. A gate that
+         then reads back counts as exit 0; otherwise register gate (e);
+       - exit 3 or 4: the author session is gone. The conflict is owed, not
+         coord's fixer lane's (the clause above), so adopt it per Step 6
+         "Adopting a foreign branch" [policy:
+         git-operations/abandoned-pr-branch-is-adoptable-by-route-around].
+         Gate the new successor PR as item 4's foreign-red paragraph says.
+         When Step 6's reservation reads `ADOPTED`, the work is already
+         adopted: register no (a), (c), (d) or (e) on this PR, and report it
+         beside the PR or PRs that line names;
+       - exit 6 (author UNKNOWN) or exit 1: neither rebase nor adopt.
+         Register gate (e).
+
+     An adoption pushes only its new branch. That is not this item's one
+     push, and the original PR's claim is released with no `pushed_head`
+     (item 4's last bullet). Measured: two lineage rounds of
+     qontinui-coord#4772 rebased in place a branch whose author session was
+     not theirs, with the author's liveness unmeasured (finding `57fd4d91`);
+   - escalate evidence for an agent-clearable `escalate-path hits` blocker
+     (4d's `escalate-path-matched` table) [policy:
+     finished-criteria/an-agent-clearable-escalate-hit-is-owed-not-watched];
+   - a predecessor park [policy:
+     git-operations/park-the-predecessor-while-its-successor-is-in-flight];
+   - Step 4 → 7 when any Step 4 entry clause's durable stamp (below) has
+     ALREADY aged past `--threshold`.
+4. **Gate the rest, still holding the claim.** For each PR still open,
+   register through `/gate` only the gates whose predicate coord would NOT
+   find met at registration — judged by coord's own predicate, not by this
+   command's colour words. A gate born met either respawns at once with the
+   same args (an unbounded chain) or drops its continuation
+   (`continuation_dropped_born_cleared`) and wakes nothing. Read each back by
+   its `gate_id` [policy:
+   coordination/gate-read-back]. The continuation is
+   `{"action":"run_skill","skill":"babysit-prs","args":["<owner/repo>#<n>","--round=<k>","--rechecks=<n>", <non-default flags>],"hint":"babysit-prs lineage <owner/repo>#<n>\nPlan: <plan-stem>\nWhy: <2 sentences at most>\nPR: <owner/repo#N>\nBlocked: <block_reason_code>[ xN since <ISO8601>]\nResource-keys: <key>[, <key>...]\nTried: <what this run did, and did NOT do>"}`,
+   with the values "Arguments" gives. The hint's first line is item 1's
+   lineage tag; below it go the labelled brief lines of `_gate-registration.md`
+   → "The brief" (`Plan:` / `Why:` / `PR:` / `Blocked:` / `Resource-keys:` /
+   `Tried:`), each omitted when there is no value, within its 2000-character cap.
+
+   **Anchor every gate below except (b) on the lineage anchor**:
+   `claim_kind: "pr"`, `resource_key: "<owner/repo>#<n>:babysit-lineage"`.
+   Coord matches an anchor by exact `claim_kind` and `resource_key`, so this
+   key is not the auto-PR hook's `<owner/repo>#<n>` anchor, the one the
+   `claim:pr` hazard in `/gate` A2 and `_gate-registration.md` is about. Coord
+   dedups a registration on tenant + anchor + predicate. Only (a) and (d) can
+   dedup: (c) and (e) carry `since` = registration time, so their predicates
+   never repeat. An (a) or (d) that an earlier run could only cancel, not
+   withdraw, stays open until its predicate clears or the PR lands or
+   closes. That happens when another device registered it, or the same
+   device under a different agent id. Such a row always answers `dropped`: a
+   cancel leaves its continuation on the row, and adoption needs a row with
+   none. So read the reply's `warnings[]` before the read-back:
+   - On `continuation_adopted_dedup_hit`, your continuation was armed onto
+     that row. Read that row back as the gate.
+   - On `continuation_dropped_dedup_hit`, the row is open but carries no
+     continuation of yours, so that gate is NOT registered. Name the row's
+     `gate_id` on the `Tried:` line of the next continuation-bearing gate
+     this run registers, if any, and always in the exit report. A dropped (a)
+     also holds no `stuck_ci_red` lane, so coord's fixer may take the next
+     red.
+   - On `continuation_unconfirmed_dedup_hit`, `coord_gate_inspect` that row.
+     A continuation of yours armed on it is the adopted case, and none is the
+     dropped case. An unreadable answer is UNKNOWN: name it as the dropped
+     case says, and treat it as dropped for the rule below. Never register
+     that gate again elsewhere before the inspect answers, because coord's
+     own warning says that can arm two continuations. (e) is not that
+     re-registration: it is a different predicate.
+
+   When a gate dropped and no other gate this run registers would wake it (no
+   (c), no (e)), register ONE (e) for the run, under the cap. One fixed key is
+   a deliberate trade: while a row an earlier run could only cancel, of the
+   same predicate, stays open on it, each later run's (a) or (d) drops to
+   this (e). That run then
+   loses its red or conflict wake until the next re-check, and spends a
+   `--rechecks` step.
+
+   - (a) `pr_ci_red {repo, pr_number}` with the continuation above — the
+     author's claim on the next fix (`_gate-registration.md`, `pr_ci_red`). Coord
+     clears it once every check on the current head is completed and at
+     least one is in its failure set — `ci_conclusion_is_failure`:
+     `failure`, `cancelled`, `timed_out` or `action_required`
+     (qontinui-coord `gates.rs`) — so a cancel-only, timed-out or
+     `action_required` head meets it too. Register it only when (i) this
+     session may fix the PR's red — its own PR, or one adopted per the
+     "Rules" bullet — and `--round` is below 3, AND (ii) the head has at least
+     one check still in flight, or no checks yet, or every settled check
+     passed or skipped with none in that failure set. After a re-run this run
+     started, read the head back and confirm a check is in flight before
+     registering. A `RunSkill` `pr_ci_red` holds coord's `stuck_ci_red` fixer lane,
+     so on a PR this session may not fix (a foreign PR, the cap) it is never
+     registered and the fixer stays free. It is head-following: after a fix
+     push it watches the new head and the run stops; the fix's first verdict
+     is not waited on [policy:
+     planning-and-scope/pr-session-finished-at-push-closed-at-first-verdict].
+     Coord withdraws it on land (`pr_landed_watch_moot`).
+   - (b) the read-back `pr_merged` gate: read back coord's auto-registered one
+     (the "auto gate on every PR" of Step 6 item 2) and register one only if
+     none exists. It carries no follow-up continuation of its own; the re-run
+     rides (a), (c), (d) and (e) [policy:
+     git-operations/a-distinct-landing-follow-up-must-not-ride-a-pr-merged-continuation].
+   - (c) when ANY Step 4 entry clause's stamp has not yet aged past
+     `--threshold` (green, `no-ci`, cancel-only, queued), `time_elapsed` with
+     `duration_secs` = the threshold minus that stamp's age (the smallest such
+     remainder), same continuation, same `--rechecks`. Nothing else re-wakes a
+     stationary head, and this wake is bounded by the stamp itself.
+   - (d) `pr_conflicting {repo, pr_number}` with the same continuation, only
+     when the head is NOT conflicting right now. Then it is required: a later
+     textual conflict is owed work and nothing else re-wakes the session. It
+     is learn-only and dedups against coord's fixer (`_gate-registration.md`,
+     `pr_conflicting`).
+   - (e) the **re-check**: `time_elapsed` with `duration_secs` = `--threshold`,
+     same continuation, `--rechecks=<n+1>`, registered under the cap in each
+     case where nothing above would wake the run:
+     - the head is settled red and this run did not change it — a non-code
+       red (Step 3's classes) whose per-head re-run budget is spent, or a red
+       a control on `main` proves pre-existing;
+     - the head is settled with a `cancelled`, `timed_out` or
+       `action_required` check and no code red this run may fix (coord's
+       failure set meets (a) there, so (a) is not registered);
+     - the head is conflicting now and `rebase_block_disposition` is not
+       `author_acts` (coord's conflict lane owns it);
+     - a foreign `author_acts` conflict that item 3 neither handed off nor
+       adopted: `/handoff-stuck-pr` exit 6 or 1, or an exit 2 whose gate did
+       not read back. It also covers an adoption Step 6's reservation refused
+       (`HELD`, `RENEWED` or UNKNOWN; a `RENEWED` straight after this
+       session's own UNKNOWN is released first, as the script's header
+       says). An `ADOPTED` reservation registers no (e) (item 3). Whichever
+       path reached this arm, record any `MESSAGE=<id>` the skill sent on
+       the gate's `Tried:` line, so the next round re-runs with
+       `--no-message`;
+     - a 4d **Transient** class after Step 4 has run, when (c) no longer
+       applies because the stamp has already aged;
+     - a red this session may not fix and no `/handoff-stuck-pr` gate carries
+       it: a foreign PR whose author is gone and that coord's fixer lane
+       owns, or a PR at `--round=3`.
+
+     For a foreign red whose author is LIVE, run `/handoff-stuck-pr`; when its
+     hand-off gate is already open for this PR, that gate carries the PR, so
+     do not re-run it (a re-run registers again, and a plain one re-sends;
+     `--no-message` is the re-run after an exit-3 or exit-6 send). It registers a gate
+     only on exit 0 (handed off) or exit 5 (gate registered, message
+     unaddressed); on those, that gate carries the continuation, so register
+     no (a) and no (e). On exit 4 (the author already closed), act on the PR
+     yourself as that skill instructs — Step 3, through Step 6's "Adopting a
+     foreign branch". That adoption opens a NEW successor PR, which is this
+     session's own: gate it through the closeout exit (its `pr_merged`
+     read-back) and name it in the report beside the original. On any other
+     exit, register gate (e), recording any `MESSAGE=<id>` the skill sent on
+     its `Tried:` line so the next round re-runs with `--no-message`.
+     **At `--rechecks=3`, register no (e)** — the cap hand-off, taken from item
+     1 as well: hand the PR to coord — its merge
+     train, fixer and `stuck_pr_nudge` lanes, with (b) read back — report it
+     `handed-to-train (gate <pr_merged id>)` with the reason, and record a
+     finding (`coord_post_finding`) naming the PR, its head, the last block
+     code and the three re-checks spent.
+   - A run that did NOT push releases the claim only now (`action:
+     "release"`, no `pushed_head`). Releasing before the gates are read back
+     would let a sibling continuation claim and withdraw the gates just
+     registered. A run that pushed — a fix or an `author_acts` rebase —
+     already released at that push (item 3).
+5. **Report and finish.** Report each PR as `handed-to-train (gates <ids in
+   full>)` with its check state [policy: coordination/record-gate-ids-in-full],
+   naming any gate item 2 could only cancel, and declare the session
+   `finished`, naming those gates [policy:
+   planning-and-scope/a-fully-gated-wait-declares-finished]. A gate not read
+   back does not carry its item.
+
+A partial precursor of this shape (2026-11-27): a session registered a
+`pr_ci_red` gate (`b5c49cac-96ef-449f-9930-efd2a83b1c1d`) with continuation
+`run_skill babysit-prs` (args `<owner/repo>#<n>`) beside coord's
+auto-registered `pr_merged` gate (`c04ab810-f2f0-4e71-a1a1-f4f9b98f1f80`), and
+stopped. It carries no `pr_conflicting` gate and no `--round`, and it was
+registered, not yet exercised end to end: both gates then read `open`, with
+continuations `never_dispatched`.
+
+With `--once`, skip any in-turn wait and evaluate immediately.
+
+**Durable clocks.** A continuation is a fresh session with no memory of an
+earlier poll, so **a continuation never stamps a clock from its own first
+poll**: Step 4's stamps are DERIVED from durable observations, re-derived on
+every invocation.
+
+- `first_fully_green_at` = the newest `completed_at` among the CURRENT head's
+  passing non-skipped checks (`pr-checks.sh` rows, or `coord_pr_status`
+  `.checks[]`), defined only when the head is fully green by the predicate
+  below.
+- `no_ci_since` = the head commit's push time (`coord_pr_status`'s head
+  observation, else the head commit's committer date), defined only when the
+  head carries zero non-skipped checks, under the rules below.
+- The cancel-only and queued entry clauses (Step 4) age from the same durable
+  stamps: the head's push time, or the newest `completed_at` among its settled
+  checks.
 
 ⚠️ **A transition-only filter cannot deliver the two stationary classes this step
-tracks, so the loop needs a TIME tick as well as an event one.**
+tracks, so any loop needs a TIME tick as well as an event one — and across turns
+that tick is a `time_elapsed` gate.** This applies to every bounded in-turn loop
+above, and it is why the dedicated exit registers gate (c): Step 4's clock is a
+durable stamp plus a `time_elapsed` gate, never a transition.
 `pass`/`fail`/`MERGED`/`CLOSED` are
 *transitions*; a head whose CI **never fired** emits none of them, ever, and
 neither does a head whose only non-passing check is a **`cancel`** once that
@@ -217,8 +605,11 @@ is by definition zero, and nothing wakes you again; a settled `cancel` is
 stationary by the argument above. Green-then-stuck is starved exactly as
 never-fired is.
 
-So: emit a line on each transition **and** on a fixed time tick while any PR is
-in a non-terminal state, whatever its checks are doing. ⚠️ **State that tick's
+So: a bounded in-turn loop emits a line on each transition — covering ALL
+terminal states, `pass`/`fail`/`MERGED`/`CLOSED`, because a filter that only
+matches success signals is a silent-failure bug — **and** on a fixed time tick
+while any PR is in a non-terminal state, whatever its checks are doing. Across
+turns the same bound is met by gate (c)'s `duration_secs`. ⚠️ **State that tick's
 bound in SECONDS, not in polls.** "Every Nth poll" and "Step 4's threshold" are
 different units, and an agent that sets `N` to the threshold's *number* produces
 a tick 60× too slow at a 60 s poll while believing it satisfied the bound. The
@@ -235,8 +626,8 @@ green"* warning below exists to close, and shortening it here reintroduces that
 defect at the point of definition — where a reader who skims to the parenthetical
 and stops will find it. The diagnosis clock (Step 4) starts there and RESETS
 whenever the head changes or a check flips red. Track **`no_ci_since`** beside it — the
-first poll at which the CURRENT head was **successfully read** and carried
-**zero non-skipped** checks. ⚠️ **"Zero non-skipped", not "zero" — otherwise
+head's push time (see "Durable clocks" above), stamped only once a read of the
+CURRENT head **succeeded** and showed it carrying **zero non-skipped** checks. ⚠️ **"Zero non-skipped", not "zero" — otherwise
 tightening the green predicate opens a fresh hole.** A head whose checks all
 conclude `skipped` has *check rows*, so a literal zero-rows clock never stamps;
 it also has no non-skipped check that passed, so `first_fully_green_at` never
@@ -545,13 +936,15 @@ only for what it sends you to fix:
   counts and validation live in `/merge-train-steward` (where your deployment provides it) →
   “The `failure`-side discriminator is STEP-LEVEL”.
 - **Real failure**: fix in the PR's worktree, commit, push. Bounded to ~3
-  fix rounds per PR (per `feedback_autonomous_commit_ship`); if still red,
-  surface to the operator with the evidence and stop touching that PR.
+  fix rounds per PR (per `feedback_autonomous_commit_ship`), counted across a
+  dedicated lineage's invocations by `--round`; if still red, surface to the
+  operator with the evidence and stop touching that PR.
 
-  ⚠️ **Does that PR still carry the push?** A PR you are watching can land
-  under you between one poll and the next, and coord's ff-land normally leaves
+  ⚠️ **Does that PR still carry the push?** A PR you are shepherding can land
+  under you between one invocation and the next (or between your read and your
+  push), and coord's ff-land normally leaves
   the branch in place — so the push succeeds and nothing carries the fix
-  toward `main`. That includes the shape a watch loop most easily misreads: an
+  toward `main`. That includes the shape a re-read most easily misreads: an
   ff-land that leaves the PR **OPEN** (phantom-open) and moves its head to
   your new commit, which passes a naive re-check. Decide it by
   `knowledge-base/qontinui-specific/coord-ff-lands.md` → "Pushing to a branch
@@ -575,6 +968,13 @@ Shepherd on another machine and a peer running this command all read one
 exclusion, the reserved claim `coord_adopt_pr` writes (plan
 `2026-11-18-merge-shepherd-subagents-and-cross-machine-anti-overlap` D3.3). So,
 once Step 3 has decided to change the PR and before you commit:
+
+In a dedicated exit (Step 2), the invocation's claim, taken in that exit's
+item 1, already holds the head and covers this fix: skip the claim below,
+push, and release that claim immediately after the push with `pushed_head`
+(the exit's item 3), so the observe marker lands on the new head. Its `held_by` / UNKNOWN rule
+(item 1) is the one that applies. The claim below, and its answer rules, are
+for a closeout run, which holds no invocation claim.
 
 ```
 coord_adopt_pr {repo: "<owner/repo>", pr_number: <N>, head_sha: "<current head, full sha>", action: "claim"}
@@ -631,6 +1031,11 @@ second clause is load-bearing: Step 2 forbids stamping `first_fully_green_at` on
 a zero-check head, and Step 3's entry is "a check **fails**" — so without it a
 never-fired PR satisfies neither step's entry and falls into a gap between them,
 which is the exact silent stall 4d's `ci-pending` note exists to catch.
+
+A clause whose stamp has not yet aged past the threshold is not waited on: it
+is handed to the `time_elapsed` gate (c) of Step 2's dedicated exit (item 4), whose
+continuation re-derives the stamp and enters here once it has aged [policy:
+planning-and-scope/dependency-wait-and-resume].
 
 **Third clause — a `cancel`-only head, and it is TERMINAL.** Enter also on a head
 whose only non-passing check is in the **`cancel`** bucket, aged past the same
@@ -761,43 +1166,80 @@ A `coord-down` PR enters Step 6, where the merge is yours through
 fully down the merge can exit 5 (merged, not notified) when the HTTP twin is
 down too. Post the notification by hand once coord answers.
 
-**4c. Coord's verdict** — mint a headless operator token and read the event
-stream (never echo the token):
+**4c. Coord's verdict** — read the event stream through the AGENT door. Never mint
+an operator credential for it: `GET /pr-merge/events/<owner>/<repo>/<pr>` and its
+sibling `GET /pr-merge/verdict/<owner>/<repo>/<pr>` are FLEET routes (coord gates
+them on `FleetPrincipal`), so any coord device or agent JWT reads them. Over MCP,
+`coord_pr_merge_verdict {repo, pr_number}` serves the same verdict derivation. The
+SSM-password Cognito mint this step used to carry is RETIRED (served policy
+`coordination` `operator-bearer-for-tenant-scoped-reads`, amended after coord finding
+`67bbd8ce-9ed2-4e54-9938-15980cd8447e`): it put the operator's own password into an
+agent's process for a read that never needed it.
 
 ```powershell
-$cid = aws ssm get-parameter --name /qontinui/cognito/coord-headless-client-id --region eu-central-1 --query Parameter.Value --output text
-$em  = aws ssm get-parameter --name /qontinui/operator/email --with-decryption --region eu-central-1 --query Parameter.Value --output text
-$pw  = aws ssm get-parameter --name /qontinui/operator/password --with-decryption --region eu-central-1 --query Parameter.Value --output text
-# The operator PASSWORD must not reach the `aws` process's argv: an inline
-# `--auth-parameters` pair puts it in a cmdline that any peer session on this
-# machine can read (`Get-CimInstance Win32_Process`). Pass the whole request
-# through `--cli-input-json file://…` instead — the same off-argv door that
-# `curl --data-binary @file` provides in the bash runbooks.
-# WriteAllText with a BOM-less UTF8Encoding, NOT Set-Content -Encoding utf8:
-# 5.1 writes a BOM there and the AWS CLI's file:// JSON parser rejects it.
-$bodyFile = [System.IO.Path]::GetTempFileName()
-try {
-  $body = @{
-    UserPoolId     = 'us-east-1_rgTB9dbZ1'
-    ClientId       = $cid
-    AuthFlow       = 'ADMIN_USER_PASSWORD_AUTH'
-    AuthParameters = @{ USERNAME = $em; PASSWORD = $pw }
-  } | ConvertTo-Json -Depth 4 -Compress
-  [System.IO.File]::WriteAllText($bodyFile, $body, (New-Object System.Text.UTF8Encoding($false)))
-  $tok = (aws cognito-idp admin-initiate-auth --cli-input-json "file://$bodyFile" --region us-east-1 --output json | ConvertFrom-Json).AuthenticationResult.IdToken
-} finally { Remove-Item $bodyFile -Force -ErrorAction SilentlyContinue }
-# The header goes in an in-process hashtable, never on a cmdline.
-$h = @{ Authorization = "Bearer $tok" }
-Invoke-RestMethod -Uri "https://coord.qontinui.io/pr-merge/events/<owner>/<repo>/<pr>" -Headers $h
+# Any LIVE coord device or agent JWT. Never echo it; the header stays in-process.
+function Test-JwtLive([string]$t) {
+  if ($t -notmatch '^[\w-]+\.([\w-]+)\.[\w-]+$') { return $false }
+  $p = $Matches[1].Replace('-', '+').Replace('_', '/'); $p += '=' * ((4 - $p.Length % 4) % 4)
+  $exp = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json).exp
+  return ($exp -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 60)
+}
+$tok = $env:COORD_DEVICE_JWT
+if (-not (Test-JwtLive $tok)) {
+  $tok = Get-Content -Raw "$HOME/.qontinui/coord-device-jwt" -ErrorAction SilentlyContinue
+  if ($tok) { $tok = $tok -replace '^\s*(Bearer\s+)?', '' -replace '\s+$', '' }
+}
+if (-not (Test-JwtLive $tok)) {
+  # The anonymous bootstrap mint: a device-subject agent JWT, no secret at rest.
+  # Device id in the fleet order: $env:QONTINUI_MACHINE_ID, then machine.json
+  # `device_id`, then its legacy `machine_id`. No id means no POST.
+  $m = $null
+  $mf = "$HOME/.qontinui/machine.json"
+  if (Test-Path -LiteralPath $mf) {
+    try { $m = Get-Content -Raw -LiteralPath $mf | ConvertFrom-Json } catch { $m = $null }
+  }
+  $dev = $env:QONTINUI_MACHINE_ID
+  if (-not $dev -and $m) { $dev = if ($m.device_id) { $m.device_id } else { $m.machine_id } }
+  if ($dev) {
+    $req = @{ device_id = "$dev" }
+    if ($m -and $m.active_tenant_id) { $req.tenant_id = "$($m.active_tenant_id)" }
+    try {
+      $tok = (Invoke-RestMethod -Method Post -Uri 'https://coord.qontinui.io/agents/credential' `
+        -ContentType 'application/json' -Body ($req | ConvertTo-Json -Compress)).token
+    } catch {
+      # No bearer rides on this request, so its error body carries no secret.
+      # A 422 tenant_ambiguous here is the case the note below tells you to act on.
+      Write-Warning "bootstrap mint refused: HTTP $($_.Exception.Response.StatusCode.value__) $($_.ErrorDetails.Message)"
+      $tok = $null
+    }
+  }
+}
+if (Test-JwtLive $tok) {
+  $h = @{ Authorization = "Bearer $tok" }
+  Invoke-RestMethod -Uri "https://coord.qontinui.io/pr-merge/events/<owner>/<repo>/<pr>" -Headers $h
+} else {
+  Write-Warning 'no live coord token from any rung: the coord verdict is UNKNOWN (run /coord-revive)'
+}
 ```
+
+A leading `Bearer ` is stripped so a token file saved with that word does not
+produce a malformed header. A device bound to several
+tenants may get `422 tenant_ambiguous` from the bootstrap mint when
+`machine.json` names no `active_tenant_id`: set `$req.tenant_id` to the tenant
+that owns the repo. On such a device every rung's token acts in ITS tenant, not
+necessarily the repo's, so an empty or `pr_not_found` answer is UNKNOWN until
+the token is re-issued under the tenant proven to own the repo. When no rung yields a
+live token, the read is UNKNOWN — run `/coord-revive`, which walks the same doors
+and names the dead one; never fall back to an operator password.
 
 From the newest events read: the latest `predicate_eval`'s
 `block_reason_code` + `detail`, any `unlandable_cycle` rows (and their
 `cycles` counter), and whether the newest `hydration.head_sha` matches the
-PR's CURRENT head (mismatch = stale ingest). Also useful:
-`GET /pr-merge/graph?repo=<repo>&pr=<n>` (`cycle_detected`, `cycle_members`)
-and `GET /merge/queue` (an in-flight proposal means coord is actively landing
-it — WAIT, do not race it).
+PR's CURRENT head (mismatch = stale ingest). Also useful, on the same token:
+`coord_pr_status` `dep_edges` for the PR's dependency edges, and
+`GET /merge/queue` (an in-flight proposal means coord is actively landing it —
+WAIT, do not race it). `GET /pr-merge/graph` is tenant-scoped: it answers a
+device or agent JWT `403 tenant_not_resolved`, so it is not an agent read.
 
 **4d. Classify** the `block_reason_code`. `<session-workdir>` is the coord-revive skill directory's root: the session
 workdir the runner provisioned the skill into, else — for a hand-started session
@@ -808,7 +1250,7 @@ error, not a missing door.
 
 | Class | Codes / signals | Action |
 |---|---|---|
-| **Transient — wait** | `ci-pending` (**only once you have PROVEN CI actually fired — see the note under this table**), `below-green-dwell`, `merge-state-unsettled` (young), in-flight proposal in `/merge/queue` | Nothing. Reset no clocks; check again next poll. |
+| **Transient — wait** | `ci-pending` (**only once you have PROVEN CI actually fired — see the note under this table**), `below-green-dwell`, `merge-state-unsettled` (young), in-flight proposal in `/merge/queue` | Nothing in-session. Reset no clocks; hand the re-check to Step 2's dedicated-exit re-check, gate (e): a `time_elapsed` of `--threshold` carrying the continuation, bounded by `--rechecks` (at 3: hand the PR to coord and record a finding), never to a live wait. |
 | **Legitimate hold — fix the cause, NEVER bypass** | `ci-not-green`, `main-red` (except on the red-main fix PR itself, labelled `coord:red-main-fix`: it is the one PR that cannot pass a red main, so ask coord's expedited door for it first (Step 5a). Where the door did not serve it, in parallel with the door and unchanged, `scripts/agent-direct-merge.sh` may merge it as before, under `direct-merge-with-notification`. Where it did serve it, the script may merge it only under Step 5a's recovery condition), `main-status-unknown`, `not-open`, `required-checks-missing`, `behind-main-or-unstable` (DIRTY), `auto-merge-disabled`, `dry-run-mode`, `escalate-path-matched`, `has-cross-repo-dependency` via `stacked-on` with parent still open, `has-cross-repo-dependency` whose detail reads `waits-on:<repo>#<n> (declared upstream via that PR's coord:upstream-of label; …)`, `dependency-upstream-closed` (both: see the `waits-on:` note under this table) | Fix in-session (rebase, fix CI). For `escalate-path-matched`, read what coord is actually waiting on and fix THAT — see the note under this table; never route around it (no recovery merge, no override you arrange yourself). ⚠️ For `ci-not-green` **and `main-red` alike, run Step 3's step-level classifier on the failed job FIRST**: a Tier-1/2/T kill is not a cause to fix, it is a re-run — of main's own run in the `main-red` case — and it will **never** self-heal on its own. A `main-red` hold is a legitimate hold either way, but the remedy is not the same one. |
 | **Coord defect — recover + remediate** | `unlandable_cycle` spinning (cycles > ~5) with all members green (unless its code is `has-cross-repo-dependency` or `dependency-upstream-closed` -- a stale or retracted dependency row: clear it at its source with Step 5 lever 2, because Step 6's door refuses both codes); `merge-state-unsettled` dwell > 2× threshold on a fully-green head (phantom required-context wedge, coord#638 — **unless the missing required context's workflow DID run on this head and that run's latest attempt is a 0-job `startup_failure`, or the workflow never triggered on this head because its own `on:` filter excludes it: that is no coord defect but a Legitimate hold, so follow the matching arm of Step 4's preamble**); latest hydration `head_sha` ≠ current head for > 1h (stale ingest); predicate `result: pass` with no landing and no queue entry for > 1h; `has-blocking-label` on a live PR (retired code — should be extinct) | Step 5 → 6. |
 | **Coord down** | no leader across 4–8 health samples, **and** `bash <session-workdir>/.claude/skills/coord-revive/coord-revive.sh --floor-claim` printed a `FLOOR-CLAIM:` block reading `verdict=FLOOR` — paste it into the report. `verdict=UNKNOWN` (exit 5: sampled under this box's own load) is NOT this class; wait for the builds to finish and sample again | Step 6 directly — the merge through `scripts/agent-direct-merge.sh`; expect exit 5 (merged, notify later) while coord is down. |
@@ -852,11 +1294,11 @@ not apply to this code), no override arranged by the agent.
 
 | `pending_gate` | What coord is waiting on | Action | Exit state |
 |---|---|---|---|
-| `migration_classifier` | the migration failed coord's additive-safety classifier (`qontinui-coord` `crates/coord/src/pr_merge/migration_classifier.rs`); `reason` names the op | Fix the named op in the migration and push — `auto_if_provably_safe` then lands it with no human. If the op is fine and the CLASSIFIER is wrong, fix the classifier in qontinui-coord (plan → `/vet-imp`) and file a finding; the PR waits on that fix — or, if the op is intended, clear it through the evidence door as an `agent` hit (step 6 below) | `fixed-and-waiting` (migration fixed, or evidence bundle accepted and the hit cleared) or `blocked-legitimate` (classifier fix in flight) |
-| `reversal_gate` | the repo's `Migration Reversal Gate` check at the head is absent or not green | Fix that check | `fixed-and-waiting` |
-| `migration_disposition` | coord could not EVALUATE the migration (fetch failure, no GitHub App client, file missing at head) — not a check | Fix the cause `reason` names; if transient, re-evaluate (`coord_reevaluate`) | `fixed-and-waiting` |
+| `migration_classifier` | the migration failed coord's additive-safety classifier (`qontinui-coord` `crates/coord/src/pr_merge/migration_classifier.rs`); `reason` names the op | Fix the named op in the migration and push — `auto_if_provably_safe` then lands it with no human. If the op is fine and the CLASSIFIER is wrong, fix the classifier in qontinui-coord (plan → `/vet-imp`) and file a finding; the PR waits on that fix — or, if the op is intended, clear it through the evidence door as an `agent` hit (step 6 below) | `fixed-and-gated` (migration fixed, or evidence bundle accepted and the hit cleared) or `blocked-legitimate` (classifier fix in flight) |
+| `reversal_gate` | the repo's `Migration Reversal Gate` check at the head is absent or not green | Fix that check | `fixed-and-gated` |
+| `migration_disposition` | coord could not EVALUATE the migration (fetch failure, no GitHub App client, file missing at head) — not a check | Fix the cause `reason` names; if transient, re-evaluate (`coord_reevaluate`) | `fixed-and-gated` |
 | `secret_scan` | the secret scan must pass, and THEN an operator override is still required | Get the scan green, then ask the operator — secrets is closed-list item 1 | `operator-escalated` |
-| `awaiting_operator_override` | category `infra` / `dependencies` / `other`, any disposition — and also a `migrations` hit whose policy is `block_hard` / `block_soft`, or any hit on coord's secret floor. ⚠️ **Off the floor, the string predates coord's evidence door and does NOT mean operator-only** — coord's own `next_action` names the door for those hits, migrations included; only for a floor hit does it say operator-only, and mean it | Read the per-hit `clearable_by` table (next note) and act per hit: `agent` → submit an evidence bundle (a `migrations` hit adds the conditions in step 6 below); `operator` → ask the operator with a recommendation (closed-list item 2) | `fixed-and-waiting` (bundle accepted, every hit cleared) or `operator-escalated` (an `operator` hit remains) |
+| `awaiting_operator_override` | category `infra` / `dependencies` / `other`, any disposition — and also a `migrations` hit whose policy is `block_hard` / `block_soft`, or any hit on coord's secret floor. ⚠️ **Off the floor, the string predates coord's evidence door and does NOT mean operator-only** — coord's own `next_action` names the door for those hits, migrations included; only for a floor hit does it say operator-only, and mean it | Read the per-hit `clearable_by` table (next note) and act per hit: `agent` → submit an evidence bundle (a `migrations` hit adds the conditions in step 6 below); `operator` → ask the operator with a recommendation (closed-list item 2) | `fixed-and-gated` (bundle accepted, every hit cleared) or `operator-escalated` (an `operator` hit remains) |
 
 **Read `clearable_by` per HIT before deciding anyone but you acts — the
 verdict's `escalate` block does not carry it.** Coord appends a per-hit table
@@ -1090,7 +1532,7 @@ queued, not skipped. No runs ⇒ no check rows ⇒ coord parks the PR in
 any sweep that counts reds reports it healthy. 4a's `DIRTY` triage does catch the
 **CONFLICTING** half — but the **never-fired-yet-not-conflicting** half passes 4a
 clean and arrives *here*, where this table would have you wait on it forever.
-Prove which one you have *before* returning to the poll loop:
+Prove which one you have *before* handing the PR to a gate as transient:
 
 - `/reevaluate` reports `input_freshness.ci_check_row_count: 0`, **and**
 - `gh api "repos/<owner>/<repo>/actions/runs?head_sha=<FULL 40-char sha>"`
@@ -1153,10 +1595,17 @@ coord parks it in `ci-pending` forever"**.
 
 ## Step 5 — Sanctioned recovery levers (before any admin-merge)
 
-Try cheapest-first; give each one ~2 poll cycles to take effect:
+Try cheapest-first. Re-read the block once after each, inside the turn (a
+bounded in-turn wait, Step 2); a lever whose effect has not shown by then is
+handed to Step 2's dedicated-exit gates (item 4), not waited on:
 
-1. **Force re-evaluation**: `POST /pr-merge/prs/<owner>/<repo>/<pr>/reevaluate`
-   (same bearer) — runs one predicate eval immediately. Cures stale snapshots.
+1. **Force re-evaluation**: `coord_reevaluate`, or its HTTP twin
+   `POST /pr-merge/prs/<owner>/<repo>/<pr>/reevaluate` — runs one predicate eval
+   immediately. Cures stale snapshots. The HTTP twin takes a holder-issued device
+   JWT carrying the `introspect` scope (else `403 missing_introspect_scope`).
+   The anonymous `POST /agents/credential` token from 4c never gets that far:
+   coord's bootstrap-mint write guard refuses every write it carries with `403`
+   and code `bootstrap_credential_scope`.
 2. **Remove the defective input** when the diagnosis identifies one — e.g.
    a `coord:upstream-of=` label that 4d's `waits-on:` note found obsolete or
    contradictory is retracted from the upstream PR (once coord re-syncs that
@@ -1253,8 +1702,9 @@ Try cheapest-first; give each one ~2 poll cycles to take effect:
    landed". Hydrating a PR that already landed strands the commit and moves
    nothing.
 
-If a lever clears the block (predicate flips to `pass`/`ci-pending`), return
-to the watch loop — coord lands it, no admin-merge.
+If a lever clears the block (predicate flips to `pass`/`ci-pending`), go on to
+Step 2's dedicated exit, item 4 (its closeout exit in closeout mode) — coord
+lands it, no admin-merge.
 
 ## Step 5a — Expedited land: ask coord first (red-main remedy only)
 
@@ -1636,21 +2086,35 @@ Then:
    coord's fixers off the original PR.** So before your first commit, ALSO take
    the original PR's reserved claim, as in Step 3:
    `coord_adopt_pr {repo, pr_number: <N>, head_sha: <its current head>, action: "claim"}`.
+   Inside a dedicated run (Step 2's dedicated exit), item 1's claim on that PR
+   already covers this: skip this claim and its release, and item 1's
+   `held_by` / UNKNOWN rule applies.
    Adopt only on `claimed`. `held_by` means another worker holds that head, so
    release your `adopt-wip:` reservation and do not adopt. Release the
    `coord_adopt_pr` claim (no `pushed_head`, since you never push to the
    original) once your new PR reads back, together with the `adopt-wip:` release
    above. The two locks answer different questions, and an adoption holds both.
-   **Record the supersession once your new PR reads back.** Call
-   `coord_declare_supersession` for each original PR you adopted, naming the
-   original as predecessor and your new PR as successor (same repo), and read
-   `superseded_by_status` back off the original's `coord_pr_status` card. A
-   closed original with no recorded declaration reads `not_watched` in
+   **Record the supersession once your new PR reads back.** Its title
+   carries the declaration: `supersedes #N` for each original PR #N you
+   adopted (same repo), as plain text, since coord skips a backticked or quoted
+   token and reads the title only. Coord's title recorder writes it from the PR
+   webhook while your PR is still open, so read it back off the original's
+   `coord_pr_status` card: `superseded_by_status: recorded`, with your PR in
+   `superseded_by` and `declared_in: title`. `coord_declare_supersession` is
+   not the door here: coord refuses it until the successor has landed
+   ("declare once it lands"). After your PR lands it repairs a title that
+   carried no token, reading the body's `Adoption-Supersedes:` line as the
+   reference, as step (a) of "Closing a duplicate this session superseded"
+   below. It does not repair a refusal listed in `superseded_by_refused`: the
+   door re-checks the author and repo ownership that the refusal's `arm` names
+   and refuses again, so a refusal is fixed at its cause, not retried. A closed
+   original with no recorded declaration reads `not_watched` in
    `coord_session_obligations`, which keeps its authoring session from
    passing `/finish-session` step 0.6 even after your PR lands. A recorded
    declaration whose same-repo successor landed reads `landed`. The
    `Adoption-Supersedes:` line in the PR body is disclosure, not a
-   declaration, and coord does not read it. (Plan
+   declaration: the title recorder never reads it, and the door reads it only
+   as step (a)'s reference. (Plan
    `2026-11-21-session-obligations-honor-a-landed-supersession-successor`.)
    The clause's bound is the original branch: never rebase it, never
    force-push it, never push to it at all. Take its content onto a fresh
@@ -1816,9 +2280,14 @@ an admin-merge happened — produces a plan so the defect class dies:
     a backed-up runner pool, is coord's to carry, not a reason to stay. Step 4's
     green-past-threshold clock does not keep this session alive.
   - **A dedicated shepherding session** — invoked as a gate's
-    `run_skill babysit-prs` continuation, or launched to watch PRs it did not
+    `run_skill babysit-prs` continuation, or launched to shepherd PRs it did not
     author. The served policy names this command as that separate activity, so
-    landed IS its goal: Steps 2 and 4–7 apply in full. Two adjustments:
+    landed is its goal, reached ACROSS invocations, never by keeping a wait
+    alive [policy: planning-and-scope/dependency-wait-and-resume]. Each
+    invocation takes Step 2's dedicated exit: it claims the PR, runs Steps
+    3–7 on what is actionable now, registers and reads back only the gates
+    not already met, releases the claim, and declares the session finished.
+    Two adjustments:
     - Step 1's auto-detection finds only branches this session owns, so pass
       the PRs as explicit pr-refs (a gate continuation carries them in its
       args). Otherwise Step 1 finds none and exits. A DRAFT among PRs a gate's
@@ -1870,7 +2339,27 @@ an admin-merge happened — produces a plan so the defect class dies:
 - **Don't race coord.** An in-flight queue proposal always wins; wait.
 - **Subagents are counted by coord, and fixers stay bounded.** Every subagent
   this command starts (a fresh-context reviewer, or a fixer) first takes a child
-  slot: `coord_child_slot {action: "acquire"}`, and spawns on `granted`.
+  slot: `coord_child_slot {action: "acquire"}`, and spawns on `granted`. Every
+  acquire that spawns a `code-reviewer` subagent (a pre-PR, expedite,
+  escalate-evidence or adoption independence review), and only those, names
+  its registry agent:
+  `coord_child_slot {action: "acquire", agent: "code-reviewer"}` (JSON body
+  `{"action":"acquire","agent":"code-reviewer"}` over any other door). When
+  that row is policy-required and enabled, a coord serving the Phase 1 change
+  admits one such child per live
+  parent under this session's own slot instead of grading it as a new launch,
+  and the grant's `admitted_as` is coord Phase 1's expected contract:
+  `parent_covered` | `device_graded` (the ordinary device arms admitted it);
+  absent = UNKNOWN. Record `admitted_as` in the exit report. A fixer acquire never
+  sends `agent`: a fixer is real new work and stays device-graded.
+  **A coord that predates the field** answers a reviewer acquire with an
+  unknown-argument or unknown-field refusal that names `agent` (its schema
+  accepts only `action` and `n`). That is not a slot refusal: retry the SAME
+  acquire ONCE WITHOUT `agent` (`coord_child_slot {action: "acquire"}`,
+  device-graded), and record `admitted_as` as UNKNOWN for that run; only that
+  retry's own answer is then read as a grant or a refusal. Once a run has
+  fallen back, every later acquire in it, the backoff retries below included,
+  stays bare (no `agent`).
   Any other answer (the tool missing, unknown, unreachable or silent) is
   settled by this rule, and nothing else:
 
@@ -1905,7 +2394,10 @@ an admin-merge happened — produces a plan so the defect class dies:
      - any other HTTP code (`401`, `403`, `405`, `422`, ...) — the route
        exists, so admission IS deployed and the tool must work. Call it through
        `coord-revive.sh call coord_child_slot '{"action":"acquire"}'` (the
-       coord-revive skill's resolver). If that fails too, it is a refusal.
+       coord-revive skill's resolver), or for a reviewer
+       `coord-revive.sh call coord_child_slot '{"action":"acquire","agent":"code-reviewer"}'`.
+       If that fails too, it is a refusal
+       (except the unknown-`agent` refusal, which takes the one bare retry above).
      - `000`, an empty code, or a timeout — UNKNOWN, which is a refusal.
   3. **Transport down** — the call is unreachable, times out, or answers
      "Command failed with no output" — is a refusal for this cycle: start no
@@ -1925,7 +2417,7 @@ an admin-merge happened — produces a plan so the defect class dies:
   (`{action: "heartbeat", n}`) and check every child. Never end a turn only
   waiting on a child. Release each slot (`{action: "release", n}`) as soon as its
   child returns. An explicit `refused`, or an error from a coord that serves the
-  tool, is a REFUSAL:
+  tool (except the unknown-`agent` refusal, which takes the one bare retry above), is a REFUSAL:
   - a **fixer** is not spawned; do that work yourself, serially;
   - a **reviewer** whose review a gate requires (a pre-PR review, the
     independence review an expedite or an adoption needs) is never replaced by
@@ -1933,17 +2425,123 @@ an admin-merge happened — produces a plan so the defect class dies:
     `degrade` disposition (served `verification-and-evidence`
     `code-review-invocation-path`). Release the slot of every child that has
     already returned (a child still running stays counted), and retry the
-    acquire with a bounded backoff, 3 tries over about 10 minutes. Still
-    refused: open no PR and request no expedite for that change, and report the
-    PR as `blocked-legitimate` with
-    `pre-PR review owed; reviewer child slot refused (held_by=<key>)`. For a
+    acquire (still naming `agent: "code-reviewer"`, unless this run fell back
+    to the bare acquire) with a bounded backoff, 3
+    tries over about 10 minutes. Still refused: open no PR and request no
+    expedite for that change; push the change as it stands (including a
+    rebased `-r` branch) before registering; once the branch below is pushed, release this
+    session's `coord_adopt_pr` claim on the PR (no `pushed_head`: nothing was
+    pushed to it) and, for an adoption, the `adopt-wip:` reservation, so the
+    resume can re-take them; THEN register the review-retry gate below, and report
+    the PR as `blocked-legitimate` with
+    `pre-PR review owed; reviewer child slot refused (held_by=<key>)` and the
+    gate's id. For a
     pre-PR review, record it through `review-arm-record.sh`: the registry read in `reads[]` as it
     came back, with `"blocked": "pre-PR review owed; reviewer child slot refused
     (held_by=<key>)"` added to that read row; NO `reviews[]` row, because no
     review ran; and no arm of your own invention. When the change is an
     adoption's NEW branch, push that branch so the work survives the worktree's
     reclaim; never push to an open PR's head on this stop, because that push
-    would be the unreviewed change.
+    would be the unreviewed change. A change bound for an open PR's head is
+    pushed instead to a NEW branch (`<pr head branch>-review-owed-<short sha>`,
+    the short sha of the change's own commit, no PR), so the resume has
+    something to review and a second refusal does not collide; its push to the
+    PR head waits for the review.
+    On a refused push, still release the `coord_adopt_pr` claim and the
+    `adopt-wip:` reservation, report the PR `blocked-legitimate` with no gate
+    id, and post the status finding below with `retry_gate_id` absent, naming
+    the refused push, the sha and why no gate was registered. Keep the commit
+    durable: keep the worktree allocated (do not hand it back), record the
+    commit on a local WIP ref
+    (`git update-ref refs/wip/review-owed/<short sha> <full sha>`), and name
+    both the worktree path and the ref in that finding.
+
+    **The review-retry gate** replaces the in-session backoff as the recovery
+    path (served `planning-and-scope` `dependency-wait-and-resume`). Once the
+    branch is pushed, register through the `/gate` skill (the transport
+    cascade, plus A2b's owning-tenant routing for the repo). When this
+    command's own loop would pick the same PR's change up again, this rule
+    decides it.
+
+    The loop takes a change up only on one of these answers:
+    1. `coord_withdraw_gate` the gate by its `gate_id`, with a `reason`. On
+       verdict `withdrawn` coord holds the only right to resume (the withdraw
+       cancels an unconsumed continuation, armed or dispatched): take it up.
+    2. If the withdraw is refused because the gate already cleared,
+       `coord_cancel_continuation` it (with a `reason`). This is best-effort:
+       coord's consume stamp has no cancelled guard. Take the change up only
+       when the answer is `{"cancelled": true}` (or with `"already": true`)
+       AND a `coord_gate_inspect` read-back shows `continuation.cancelled_at`
+       set with `continuation.consumed_at` null, and a second read-back about
+       30 s later still shows both. (`coord_gate_inspect` nests these under
+       `continuation`; a missing key is UNKNOWN: do not take the change up.)
+       An UNKNOWN withdraw answer is settled by one read-back showing
+       `verdict` `withdrawn`; an UNKNOWN cancel answer needs the same two
+       read-backs about 30 s apart.
+       `already_consumed` with `continuation.state` `work_unreported`,
+       `work_abandoned` or `spawn_failed` (not `spawn_failed_redriving`, a
+       separate state) means no session is working it: take it up too.
+       Whenever the change is taken up after step 1 did not answer
+       `withdrawn`, the resume's existing-PR guard is the backstop: if a PR
+       from the pushed branch exists in any state, shepherd that PR or stop;
+       never open a second.
+    3. Every remaining answer leaves the change to the resume: do not take it
+       up; say so in the report, and post a coord finding naming the branch, the PR, the
+       attempt and the `gate_id`, so the change has a durable record whether
+       or not the resume runs.
+
+    The gate:
+
+    - anchor: claim-anchored, `claim_kind: "review_retry"`, `resource_key`
+      `<owner>/<repo>#<n>` when the change is for an open PR `#<n>` this run owns or claimed with `coord_adopt_pr`
+      (the `PR:` arm), else `<owner>/<repo>@<branch>` for the pushed branch (an
+      adoption included). Anchor choice follows `/gate` A2;
+    - predicate: `time_elapsed {duration_secs: 1800}` (`since` defaults to
+      now), `clearance_audience: "agent"`;
+    - continuation: typed
+      `{"action":"run_skill","skill":"babysit-prs","args":[<"owner/repo#n" when PR: names one, else nothing>],"target_device_id":"<this device>","repos":["<repo>"],"hint":"<brief>"}`
+      (`args` a JSON array; the `Adopts:` and no-PR arms pass none, so after the
+      hint opens the PR the run shepherds it as that session's own PR) with NO
+      `pin`, so the device is the default Prefer and coord may place the resume
+      on a device with headroom;
+    - `hint`: the `/gate` A5 lines (references before bodies, a line with no
+      value omitted) plus a `Do:` line, ≤2000 chars, worded to run BEFORE the
+      skill's own loop. `PR:` names only an open PR this run owns or claimed with `coord_adopt_pr`;
+      an adoption names the original PR on `Adopts:`, never on `PR:`, so the
+      `PR:` arm cannot be taken for it. `Do:` is the common text followed by
+      exactly ONE arm text, the one whose line the brief carries (filled with a 115-char agent branch name and
+      a 40-hex sha, measured: `Adopts:` 1804, `PR:` 1884, neither 1595 chars):
+
+      ```
+      Plan: <plan stem, if the change has one; omit otherwise>
+      Why: pre-PR review owed; the reviewer child slot was refused (held_by=<key>).
+      PR: <owner/repo#n, the PR arm only; omit otherwise>
+      Adopts: <owner/repo#N, the adoption arm only; omit otherwise>
+      Resource-keys: <owner>/<repo>@<branch>[, <owner/repo#n or #N>]
+      Do: <common text> <the one arm text>
+      Tried: attempt <N> of 3; 3 reviewer acquires over ~10 min (held_by=<key>); change at <full sha> pushed to <branch>; no inline review, no PR opened, nothing pushed to a PR head.
+      ```
+
+      - common text: If the PR the change served has landed or closed, or a PR from the pushed branch (Resource-keys) already exists in any state (gh pr list --state all --head on it), shepherd that PR or stop; never open a second. Never end silently: held_by or HELD before attempt 3 releases what you took and re-registers this gate as attempt N+1; every other outcome that reaches no push and no PR (any stop, hand-off or UNKNOWN, in any arm) releases what you took and posts a coord finding naming that branch, the PR, the attempt number and the answer that stopped it.
+      - `Adopts:` arm: Run /babysit-prs Step 6 for <owner/repo#N> from "Own the branch first": re-read git-operations, re-run /handoff-stuck-pr and re-prove the owner absent ("Then branch on what it says": a live owner is handed off, not adopted); then "Adopting a foreign branch" from its start, with that branch as the adoption's new branch. Those decide every /handoff-stuck-pr exit, adopt-wip-reserve answer and coord_adopt_pr answer. Review with the reviewer slot named agent code-reviewer before its PR opens. Then shepherd.
+      - `PR:` arm: Treat <owner/repo#n> exactly as /babysit-prs Step 3 treats a red PR you are fixing: its full coord_adopt_pr answer ladder (proceed only on claimed; held_by, head_not_current, capped, not_visible and an UNKNOWN each as that step says) and its "Does that PR still carry the push?" check (coord-ff-lands.md) before and after the push; the change to push is on that branch. Re-read the PR's checks first: if the failure the change addressed is gone, push nothing. Review with the reviewer slot named agent code-reviewer (re-review a rebased diff) before the push. Never open a PR. Then shepherd.
+      - neither (no PR, not an adoption): Compare the branch's merge-base with origin/<default>; if it moved, rebase onto a fresh branch <branch>-r<short sha> and push it before the review. Review with the reviewer slot named agent code-reviewer, then open the PR from that branch. Then shepherd.
+    - attempt bound: a first stop is attempt 1. A run resumed from this
+      gate's hint reads its `attempt N of 3` and, refused again, registers
+      attempt N+1. A run that is itself attempt 3 registers NO further gate: it
+      stops and posts a coord finding naming the PR or `<branch>` and every
+      attempt's `held_by`.
+
+    Read the gate back (served `coordination` `gate-read-back`) and record its
+    `gate_id` in the exit report. Then post the status finding below. A registration that fails over
+    every `/gate` transport is named in the report and that finding (door and
+    exact error); the stop stands either way.
+
+    **The status finding** (every reviewer-refused stop, gate or no gate):
+    `coord_post_finding`, `kind: "status"`, `resource_keys` the branch and the
+    PR, whose body's first line is a JSON object carrying `"retry_gate_id"`
+    (absent when no gate was registered), the branch, the PR and the attempt.
+    Read it back.
 
   Step 3 fixes in-session. A dedicated shepherding session that splits red PRs
   across fixer subagents follows the served `agent_playbook/merge-shepherd` §4
@@ -1956,8 +2554,9 @@ an admin-merge happened — produces a plan so the defect class dies:
   Children pass no `effort`, so they inherit yours, and they never claim or take
   slots themselves: this session is the single claimant.
 - **Report on exit**: per-PR final state (merged-by-coord / `expedited-landed (request <id>)` / `expedite-pending (request <id>)` / `expedite-refused (<code>[, request <id>])` / `expedite-unreached (<observed>)` / **handed-to-operator**
-  / admin-merged [after request <id>] / fixed-and-waiting / blocked-legitimate / operator-escalated
-  / `handed-to-train (gate <id>)` for a closeout exit (Step 2), with its check
+  / admin-merged [after request <id>] / fixed-and-gated / blocked-legitimate / operator-escalated
+  / `handed-to-train (gate <id>)` for a closeout exit and `handed-to-train
+  (gates <ids in full>)` for a dedicated exit (Step 2), each with its check
   state),
   defects found, plan path + vet-imp outcome. `handed-to-operator` is the state
   a diagnosed defect ends in when an agent ran this command, and it carries the
