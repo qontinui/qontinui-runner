@@ -40,11 +40,11 @@ importers:
         specifier: ^0.2.0
         version: 0.2.0(@qontinui/ui-bridge@0.65.0(react-dom@19.2.5(react@19.2.5))(react@19.2.5)(ws@8.21.0))
       '@qontinui/workflow-ui':
-        specifier: ^0.1.0
-        version: 0.1.0(@xyflow/react@12.10.2(@types/react@19.2.14)(immer@11.1.4)(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(lucide-react@1.14.0(react@19.2.5))(mermaid@11.15.0)(react-window@2.2.7(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(react@19.2.5)
+        specifier: ^0.2.0
+        version: 0.2.0(@qontinui/workflow-utils@0.2.0)(@xyflow/react@12.10.2(@types/react@19.2.14)(immer@11.1.4)(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(lucide-react@1.14.0(react@19.2.5))(mermaid@11.15.0)(react-window@2.2.7(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(react@19.2.5)
       '@qontinui/workflow-utils':
-        specifier: ^0.1.0
-        version: 0.1.0
+        specifier: ^0.2.0
+        version: 0.2.0
       '@radix-ui/react-dialog':
         specifier: ^1.1.15
         version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
@@ -1239,9 +1239,10 @@ packages:
       ws:
         optional: true
 
-  '@qontinui/workflow-ui@0.1.0':
-    resolution: {integrity: sha512-78F+ujUIKP1+SzdxAePSxbhTGPlmv5V+UywmQUQtlJuQFgsYFBUw5LWRN3T+zTRAFIZ9IThTr6MaEaRIBWEfYg==}
+  '@qontinui/workflow-ui@0.2.0':
+    resolution: {integrity: sha512-8CZ9W0ESwWOpu7RmgPdXkT+jdzUi0vPnrJ5tjVN2VaXvzu8k/A15PWzb3hgE13Zuo8EeZU3e5LmAiRpzn0u1IQ==}
     peerDependencies:
+      '@qontinui/workflow-utils': ^0.2.0
       '@xyflow/react': '>=12.0.0'
       lucide-react: '>=0.300.0'
       mermaid: '>=11.0.0'
@@ -1251,8 +1252,8 @@ packages:
       mermaid:
         optional: true
 
-  '@qontinui/workflow-utils@0.1.0':
-    resolution: {integrity: sha512-0XWv/mxIdT97p/yfCVLmvVozZl+EHaXdOMkVTCtPE4We57fSXfMHxNUb3m+wakmE3AerhlKHKKQPl+RfXBH+kw==}
+  '@qontinui/workflow-utils@0.2.0':
+    resolution: {integrity: sha512-i+fyhQEVyWxa8S0mUYntWIEW9Ed0C5+TuYREiH+PK6b6LoBQ0Os2SlPtHj/+bkR3X1hE0yERRSMOPC3JeVpIkQ==}
 
   '@radix-ui/number@1.1.1':
     resolution: {integrity: sha512-MkKCwxlXTgz6CFoJx3pCwn07GKp36+aZyu/u2Ln2VrA5DcdyCZkASEDBTd8x5whTQQL5CiYf4prXKLcgQdv29g==}
@@ -6345,10 +6346,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@qontinui/workflow-ui@0.1.0(@xyflow/react@12.10.2(@types/react@19.2.14)(immer@11.1.4)(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(lucide-react@1.14.0(react@19.2.5))(mermaid@11.15.0)(react-window@2.2.7(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(react@19.2.5)':
+  '@qontinui/workflow-ui@0.2.0(@qontinui/workflow-utils@0.2.0)(@xyflow/react@12.10.2(@types/react@19.2.14)(immer@11.1.4)(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(lucide-react@1.14.0(react@19.2.5))(mermaid@11.15.0)(react-window@2.2.7(react-dom@19.2.5(react@19.2.5))(react@19.2.5))(react@19.2.5)':
     dependencies:
       '@qontinui/shared-types': 0.6.0
-      '@qontinui/workflow-utils': 0.1.0
+      '@qontinui/workflow-utils': 0.2.0
       '@xyflow/react': 12.10.2(@types/react@19.2.14)(immer@11.1.4)(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
       lucide-react: 1.14.0(react@19.2.5)
       react: 19.2.5
@@ -6356,7 +6357,7 @@ snapshots:
     optionalDependencies:
       mermaid: 11.15.0
 
-  '@qontinui/workflow-utils@0.1.0':
+  '@qontinui/workflow-utils@0.2.0':
     dependencies:
       '@qontinui/shared-types': 0.6.0
 
