@@ -1541,12 +1541,12 @@ mod tests {
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
+                "SessionLifecycleStore::open_locked",
                 "CLOSE_REASON_SUPERSEDED",
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
+                "SessionLifecycleStore::open_locked",
                 "CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE",
             ),
             (
