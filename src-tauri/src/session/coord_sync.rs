@@ -10654,10 +10654,11 @@ mod tests {
 
         /// 409 `harness_session_already_bound` → `refused` +1 (never `landed`),
         /// the row leaves the queue, the next tick restores the local id and
-        /// re-queues; once the competing row lapses a 2xx gives `landed` +1 and
-        /// the tick after that queues nothing.
+        /// HOLDS the pair (no re-queue while the hold runs); once the hold ends
+        /// and the competing row has lapsed, the retry's 2xx gives `landed` +1
+        /// and the tick after that queues nothing.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_rekey_is_counted_restored_and_requeued_until_it_lands() {
+        async fn a_refused_rekey_is_counted_restored_held_and_lands_after_the_hold() {
             let _amb = crate::test_env::isolated_ambient();
             let (reg, coord, outbox, rec, _dir) = harness().await;
             rec.lock().await.rekey_conflict_ids = vec![LIVE.to_string()];
@@ -10685,9 +10686,21 @@ mod tests {
             );
             assert_eq!(ledger.last_landed(row), None);
 
-            // Next tick: restored to what coord holds, then re-queued by rung 2.
+            // Next tick: restored to what coord holds, and the same evidence
+            // is held, not re-queued.
             let tick2 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
-            assert_eq!(tick2, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+            assert_eq!(
+                tick2,
+                vec![("t1".to_string(), RekeyOutcome::BoundElsewhere)]
+            );
+            assert!(rekey_rows(&outbox, row).is_empty(), "held, not re-sent");
+            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+
+            // The hold ends and the competing row has lapsed: coord accepts.
+            ledger.end_cooldowns_for_test();
+            rec.lock().await.rekey_conflict_ids.clear();
+            let tick3 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
+            assert_eq!(tick3, vec![("t1".to_string(), RekeyOutcome::Queued)]);
             let rows = rekey_rows(&outbox, row);
             assert_eq!(rows.len(), 1, "one re-key per tick: {rows:?}");
             assert_eq!(
@@ -10695,9 +10708,6 @@ mod tests {
                 json!(PIN),
                 "local id restored before the re-queue"
             );
-
-            // The competing row lapses: coord accepts.
-            rec.lock().await.rekey_conflict_ids.clear();
             coord.drain_once_for_test().await;
             assert_eq!(
                 ledger.counts(RekeySource::Rung2),
@@ -10710,18 +10720,19 @@ mod tests {
             );
             assert_eq!(ledger.last_landed(row).as_deref(), Some(LIVE));
 
-            let tick3 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
+            let tick4 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
             assert_eq!(
-                tick3,
+                tick4,
                 vec![("t1".to_string(), RekeyOutcome::AlreadyCurrent)]
             );
             assert!(rekey_rows(&outbox, row).is_empty());
         }
 
         /// A refused HOOK re-key has no per-tick evidence to re-supply it, so
-        /// the settle step re-queues the refused id itself.
+        /// the settle step keeps it: held (deferred) while the hold runs, and
+        /// re-queued by the tick once the hold ends.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_hook_rekey_is_requeued_by_the_settle_step() {
+        async fn a_refused_hook_rekey_is_requeued_once_its_hold_ends() {
             let _amb = crate::test_env::isolated_ambient();
             let (reg, coord, outbox, rec, _dir) = harness().await;
             rec.lock().await.rekey_conflict_ids = vec![LIVE.to_string()];
@@ -10735,6 +10746,13 @@ mod tests {
             coord.drain_once_for_test().await;
             assert_eq!(coord.rekeys().counts(RekeySource::Hook).refused, 1);
 
+            apply_reconcile_tick(&reg, &[], |_| None);
+            assert!(rekey_rows(&outbox, row).is_empty(), "held, not re-sent");
+            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+            apply_reconcile_tick(&reg, &[], |_| None);
+            assert!(rekey_rows(&outbox, row).is_empty(), "still held");
+
+            coord.rekeys().end_cooldowns_for_test();
             apply_reconcile_tick(&reg, &[], |_| None);
             let rows = rekey_rows(&outbox, row);
             assert_eq!(rows.len(), 1, "{rows:?}");
@@ -11242,11 +11260,14 @@ mod tests {
                     .all(|a| matches!(a, ReconcileAction::LeaveAlone { .. })),
                 "a confirmed record is never re-bound: {second:?}"
             );
+            // The refusal is held: the tick restores the record and keeps the
+            // evidence, but sends nothing while the hold runs.
             apply_reconcile_tick(&reg, &second, lookup);
             coord.drain_once_for_test().await;
-            assert_eq!(coord.rekeys().counts(RekeySource::Rung2).refused, 2);
-            assert_eq!(coord_rekey_patches(&*rec.lock().await, row), 2);
+            assert_eq!(coord.rekeys().counts(RekeySource::Rung2).refused, 1);
+            assert_eq!(coord_rekey_patches(&*rec.lock().await, row), 1);
 
+            coord.rekeys().end_cooldowns_for_test();
             rec.lock().await.rekey_conflict_ids.clear();
             apply_reconcile_tick(&reg, &second, lookup);
             coord.drain_once_for_test().await;
@@ -11266,7 +11287,7 @@ mod tests {
             coord.drain_once_for_test().await;
             assert_eq!(
                 coord_rekey_patches(&*rec.lock().await, row),
-                3,
+                2,
                 "nothing more once it landed"
             );
         }

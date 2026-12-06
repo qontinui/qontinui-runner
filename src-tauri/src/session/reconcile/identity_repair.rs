@@ -36,7 +36,13 @@
 //! the row's id ([`SessionLifecycleStore::rekey_identity_if_unchanged`]), with
 //! the row's grade (`observed`, confirmed) and its config dir in the same
 //! write. Every guard below applies to it too, plus one: an id that already
-//! keys another open record is never re-keyed onto (logged once per pair).
+//! keys another open record is never re-keyed onto (logged once per pair) —
+//! unless that record sits on a pane the terminal manager no longer has
+//! ([`PreEvidenceSnapshot::with_live_terminals`]). That record is the
+//! session's pre-restart one, left on its gone pane while the live pane runs
+//! the session; it is evicted in the re-key's own write
+//! ([`SessionLifecycleStore::rekey_identity_over_dead_pane_if_unchanged`]),
+//! which carries its session-scoped fields onto the re-keyed record.
 //!
 //! ## Guards
 //!
@@ -88,6 +94,10 @@ use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 #[derive(Debug, Clone, Default)]
 pub struct PreEvidenceSnapshot {
     by_session: HashMap<String, (String, Option<String>)>,
+    /// The terminal manager's live terminal ids, read AFTER the store (so a
+    /// pane created before the read is in it). `None` = not read: every
+    /// terminal counts as live, and an occupied re-key is refused.
+    live_terminals: Option<HashSet<String>>,
 }
 
 impl PreEvidenceSnapshot {
@@ -100,7 +110,27 @@ impl PreEvidenceSnapshot {
                 .into_iter()
                 .map(|r| (r.claude_session_id, (r.terminal_id, r.config_dir)))
                 .collect(),
+            live_terminals: None,
         }
+    }
+
+    /// The terminal manager's live terminals, read AFTER [`Self::take`]. With
+    /// them, a re-key onto an id whose record sits on a terminal NOT among
+    /// them evicts that record instead of being refused.
+    pub fn with_live_terminals(mut self, live: impl IntoIterator<Item = String>) -> Self {
+        self.live_terminals = Some(live.into_iter().collect());
+        self
+    }
+
+    /// Whether `terminal_id` is positively gone: the live set was read and
+    /// does not hold it. A blank id (a record held for an account choice,
+    /// detached from any pane) is never "gone".
+    fn is_dead_terminal(&self, terminal_id: &str) -> bool {
+        !terminal_id.trim().is_empty()
+            && self
+                .live_terminals
+                .as_ref()
+                .is_some_and(|live| !live.contains(terminal_id))
     }
 
     /// The open records on each terminal, as `(session id, config dir)`.
@@ -273,13 +303,18 @@ struct PlannedRekey<'a> {
     terminal_id: &'a str,
     from: Option<&'a str>,
     to: &'a str,
+    /// The gone pane an open record already keyed by `new_id` sits on, which
+    /// the re-key evicts; `None` when no record is keyed by `new_id`.
+    dead_occupant_terminal: Option<&'a str>,
 }
 
 /// Every terminal whose valid row names a session that no open record on that
 /// terminal is keyed by, where exactly ONE open record sits on the terminal
 /// (two would leave which one the pane runs ambiguous), no other terminal's
 /// valid row names the row's session (the overlap guard), and no open record
-/// anywhere is already keyed by it (the occupied guard, logged once per pair).
+/// on a live (or unknown) terminal is already keyed by it (the occupied guard,
+/// logged once per pair). A record keyed by it on a gone terminal is planned
+/// for eviction ([`PlannedRekey::dead_occupant_terminal`]).
 fn plan_rekeys<'a>(
     snapshot: &'a PreEvidenceSnapshot,
     rows: &'a ProviderRows,
@@ -306,10 +341,16 @@ fn plan_rekeys<'a>(
         if terminals_by_session.get(new_id).copied().unwrap_or(0) > 1 {
             continue; // the overlap guard
         }
-        if let Some((other_terminal, _)) = snapshot.by_session.get(new_id) {
-            note_occupied(old_id, new_id, other_terminal);
-            continue; // the occupied guard
-        }
+        let dead_occupant_terminal = match snapshot.by_session.get(new_id) {
+            None => None,
+            Some((other_terminal, _)) if snapshot.is_dead_terminal(other_terminal) => {
+                Some(other_terminal.as_str())
+            }
+            Some((other_terminal, _)) => {
+                note_occupied(old_id, new_id, other_terminal);
+                continue; // the occupied guard
+            }
+        };
         let Some(to) = row_dir.to_str() else {
             continue;
         };
@@ -319,6 +360,7 @@ fn plan_rekeys<'a>(
             terminal_id,
             from: *from,
             to,
+            dead_occupant_terminal,
         });
     }
     out
@@ -434,6 +476,7 @@ pub fn repair_identities(
         terminal_id,
         from,
         to,
+        dead_occupant_terminal,
     } in rekeys
     {
         if argv_ids
@@ -455,8 +498,26 @@ pub fn repair_identities(
             account_wrapper: Some(account.wrapper),
             ..Default::default()
         };
-        match store.rekey_identity_if_unchanged(old_id, new_id, terminal_id, from, &update, now_ms)
-        {
+        let outcome = match dead_occupant_terminal {
+            None => store.rekey_identity_if_unchanged(
+                old_id,
+                new_id,
+                terminal_id,
+                from,
+                &update,
+                now_ms,
+            ),
+            Some(dead) => store.rekey_identity_over_dead_pane_if_unchanged(
+                old_id,
+                new_id,
+                terminal_id,
+                from,
+                dead,
+                &update,
+                now_ms,
+            ),
+        };
+        match outcome {
             RekeyOutcome::Rekeyed(rec) => {
                 // `rekey_session`'s contract: launch-failure liveness is keyed
                 // by id, so the old id's observed stamp moves to the new one.
@@ -466,6 +527,7 @@ pub fn repair_identities(
                     from_session = %old_id,
                     to_session = %new_id,
                     config_dir = %to,
+                    evicted_from_dead_terminal = dead_occupant_terminal.unwrap_or(""),
                     "session reconcile: re-keyed the lifecycle record to the pane's provider session id"
                 );
                 out.push(IdentityRepair {
@@ -906,6 +968,85 @@ mod tests {
                 "{other}"
             );
             assert!(store.get("rk-argv").is_some(), "{other}");
+        }
+    }
+
+    /// The resumed-pane defect (primary.log, runner e8ed487f0): after a
+    /// restart the session's old record is still open on its pre-restart pane,
+    /// which the terminal manager no longer has, while the live pane — spawned
+    /// with a fresh pin — runs the session. The re-key evicts the dead pane's
+    /// record in the same write and binds the live pane, keeping the
+    /// session's name; nothing is left keyed on the dead pane.
+    #[test]
+    fn a_rekey_onto_an_id_whose_record_sits_on_a_dead_terminal_evicts_it() {
+        let (_d, store) = store();
+        store.record_open(bind_record(
+            &live("term-live", 1),
+            "rk-dead-pin",
+            ROOT_A,
+            ORIGIN_AUTHORITATIVE,
+            false,
+            UNZONED_ZONE_INDEX,
+        ));
+        open_confirmed(&store, "rk-dead-sess", "term-gone", ROOT_B);
+        assert!(store.update_identity(
+            "rk-dead-sess",
+            &SessionIdentityUpdate {
+                session_name: Some("resumed work".to_string()),
+                ..Default::default()
+            },
+        ));
+        let rows = ProviderRows::from_pairs([valid("term-live", "rk-dead-sess", ROOT_B)]);
+        let snapshot =
+            PreEvidenceSnapshot::take(&store).with_live_terminals(["term-live".to_string()]);
+
+        let repairs = repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none());
+
+        assert_eq!(repairs.len(), 1, "{repairs:?}");
+        assert_eq!(repairs[0].session_id, "rk-dead-sess");
+        assert_eq!(repairs[0].rekeyed_from.as_deref(), Some("rk-dead-pin"));
+        assert!(store.get("rk-dead-pin").is_none());
+        let rec = store.get("rk-dead-sess").unwrap();
+        assert_eq!(rec.terminal_id, "term-live");
+        assert_eq!(rec.config_dir.as_deref(), Some(ROOT_B));
+        assert_eq!(rec.session_name.as_deref(), Some("resumed work"));
+        assert!(
+            store
+                .open_records()
+                .iter()
+                .all(|r| r.terminal_id != "term-gone"),
+            "the dead pane's record is gone"
+        );
+
+        // The next tick has nothing left to do.
+        let next = PreEvidenceSnapshot::take(&store).with_live_terminals(["term-live".to_string()]);
+        assert!(repair_identities(&store, &next, &rows, &AnchorArgvIds::none()).is_empty());
+    }
+
+    /// The occupied guard still holds when the other record's pane is LIVE,
+    /// and when the live set was never read (every pane counts as live).
+    #[test]
+    fn a_rekey_onto_an_id_whose_record_sits_on_a_live_terminal_is_still_refused() {
+        for live_set in [Some(vec!["term-1".to_string(), "term-9".to_string()]), None] {
+            let (_d, store) = store();
+            open_confirmed(&store, "rk-live-occ", "term-1", ROOT_A);
+            open_confirmed(&store, "rk-live-occ-live", "term-9", ROOT_B);
+            let rows = ProviderRows::from_pairs([valid("term-1", "rk-live-occ-live", ROOT_B)]);
+            let mut snapshot = PreEvidenceSnapshot::take(&store);
+            if let Some(ids) = live_set.clone() {
+                snapshot = snapshot.with_live_terminals(ids);
+            }
+
+            assert!(
+                repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty(),
+                "{live_set:?}"
+            );
+            assert!(store.get("rk-live-occ").is_some(), "{live_set:?}");
+            assert_eq!(
+                store.get("rk-live-occ-live").unwrap().terminal_id,
+                "term-9",
+                "{live_set:?}"
+            );
         }
     }
 

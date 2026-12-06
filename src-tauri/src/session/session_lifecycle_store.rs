@@ -460,6 +460,39 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// Carry a session's own fields from `occupant` — a record keyed by the same
+/// session id, left on a pane that no longer exists — onto `rec`, the record
+/// re-keyed to that id over it ([`SessionLifecycleStore::rekey_where`]).
+///
+/// The occupant is the session's earlier record, so what belongs to the
+/// SESSION (its name, fleet handle, tenant, task run, gate continuation and
+/// first-open time) comes from it when it has a value; what belongs to the
+/// PANE (terminal, page, zone, title, account, grade) stays `rec`'s. Without
+/// this the eviction would drop a continuation's gate identity, and the
+/// session could no longer report it.
+pub(crate) fn inherit_session_fields(
+    rec: &mut TerminalSessionRecord,
+    occupant: &TerminalSessionRecord,
+) {
+    fn prefer<T: Clone>(slot: &mut Option<T>, from: &Option<T>) {
+        if from.is_some() {
+            *slot = from.clone();
+        }
+    }
+    prefer(&mut rec.session_name, &occupant.session_name);
+    prefer(&mut rec.name_source, &occupant.name_source);
+    prefer(&mut rec.handle, &occupant.handle);
+    prefer(&mut rec.tenant_id, &occupant.tenant_id);
+    prefer(&mut rec.task_run_id, &occupant.task_run_id);
+    prefer(&mut rec.gate_id, &occupant.gate_id);
+    prefer(
+        &mut rec.gate_consuming_device_id,
+        &occupant.gate_consuming_device_id,
+    );
+    prefer(&mut rec.gate_bound_boot_ms, &occupant.gate_bound_boot_ms);
+    rec.opened_at = rec.opened_at.min(occupant.opened_at);
+}
+
 /// [`TerminalSessionRecord::name_source`] value meaning "an operator chose this
 /// name" (a `/rename`, or a launch-time name).
 pub const NAME_SOURCE_OPERATOR: &str = "operator";
@@ -4499,18 +4532,25 @@ impl SessionLifecycleStore {
     /// carried: it lives in `terminal::launch_failure::registry()`, keyed by
     /// the old id — a caller carries it with `registry().carry_alive`.
     pub fn rekey_session(&self, old_id: &str, new_id: &str) -> RekeyOutcome {
-        self.rekey_where(old_id, new_id, |_| true, |_| {})
+        self.rekey_where(old_id, new_id, |_| true, |_| false, |_| {})
     }
 
     /// The one re-key primitive: under the store's lock, re-key `old_id` to
     /// `new_id` only when `admit` accepts the record as it stands, applying
     /// `mutate` to it in the same persisted write (one `Remove` + one `Upsert`
     /// delta, so a reader never sees the id change without the rest).
+    ///
+    /// A record already keyed by `new_id` refuses the re-key
+    /// ([`RekeyOutcome::Occupied`]) unless `evict_occupant` accepts it. An
+    /// evicted occupant is replaced by the re-keyed record in the same write,
+    /// which first inherits the occupant's session-scoped fields
+    /// ([`inherit_session_fields`]).
     pub(crate) fn rekey_where(
         &self,
         old_id: &str,
         new_id: &str,
         admit: impl FnOnce(&TerminalSessionRecord) -> bool,
+        evict_occupant: impl FnOnce(&TerminalSessionRecord) -> bool,
         mutate: impl FnOnce(&mut TerminalSessionRecord),
     ) -> RekeyOutcome {
         if old_id == new_id {
@@ -4530,13 +4570,19 @@ impl SessionLifecycleStore {
             if !admit(current) {
                 return RekeyOutcome::Stale;
             }
-            if m.contains_key(new_id) {
-                return RekeyOutcome::Occupied;
-            }
+            let evicting = match m.get(new_id) {
+                None => false,
+                Some(occupant) if evict_occupant(occupant) => true,
+                Some(_) => return RekeyOutcome::Occupied,
+            };
             let Some(mut rec) = m.remove(old_id) else {
                 return RekeyOutcome::Missing;
             };
+            let evicted = if evicting { m.remove(new_id) } else { None };
             rec.claude_session_id = new_id.to_string();
+            if let Some(occupant) = &evicted {
+                inherit_session_fields(&mut rec, occupant);
+            }
             mutate(&mut rec);
             m.insert(new_id.to_string(), rec.clone());
             self.persist(
