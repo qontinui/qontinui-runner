@@ -503,7 +503,13 @@ fn oversized_stamped_file_is_not_residue() {
     let big = format!("{COMMAND_BODY}{}", "x".repeat(WHOLE_MAX as usize));
     write(
         &fx.tree.join(".claude/commands/cmd.md"),
-        with_provenance(&command_canonical("cmd"), &big, "canonical", Some(&fx.sha12)).as_bytes(),
+        with_provenance(
+            &command_canonical("cmd"),
+            &big,
+            "canonical",
+            Some(&fx.sha12),
+        )
+        .as_bytes(),
     );
     let j = fx.judge();
     assert!(j.uncommitted.is_none(), "{j:?}");
