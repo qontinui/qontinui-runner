@@ -1024,6 +1024,60 @@ mod tests {
         })
     }
 
+    /// Start an attempt on a free port and wait (bounded) until the pending
+    /// slot holds `url` with its launch error. `free_port` releases the port
+    /// before the attempt binds it, so under a loaded parallel test run another
+    /// socket can take it in between; the attempt then ends at `bind` without
+    /// ever registering. That is retried on a fresh port; any other early end
+    /// panics with the attempt's own result instead of an opaque empty slot.
+    fn start_pending(
+        url: &'static str,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<Result<String, String>>,
+        PendingSignIn,
+    ) {
+        for _ in 0..5 {
+            let port = free_port();
+            let handle = start_attempt(port, url);
+            if let Some(p) = wait_for_pending_or_end(url, &handle) {
+                return (port, handle, p);
+            }
+            let result = handle.join().expect("attempt thread");
+            let err = result.expect_err("an attempt with no browser cannot succeed");
+            assert!(
+                err.contains("could not bind loopback callback"),
+                "attempt ended before registering for a reason other than a bind race: {err}"
+            );
+        }
+        panic!("every free port was taken before the attempt could bind it");
+    }
+
+    /// `Some` once the slot holds `url` with its launch error; `None` if the
+    /// attempt thread ended first.
+    fn wait_for_pending_or_end(
+        url: &str,
+        handle: &std::thread::JoinHandle<Result<String, String>>,
+    ) -> Option<PendingSignIn> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(p) = pending_sign_in() {
+                if p.authorize_url == url && p.browser_launch_error.is_some() {
+                    return Some(p);
+                }
+            }
+            if handle.is_finished() {
+                return None;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pending sign-in for {url}; slot holds {:?}",
+                pending_sign_in()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// Wait (bounded) until the pending slot holds `url` with its launch error.
     fn wait_for_pending(url: &str) -> PendingSignIn {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1047,10 +1101,7 @@ mod tests {
         let _guard = PENDING_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let port = free_port();
-        let attempt = start_attempt(port, "https://auth.example/authorize?attempt=one");
-
-        let pending = wait_for_pending("https://auth.example/authorize?attempt=one");
+        let (port, attempt, pending) = start_pending("https://auth.example/authorize?attempt=one");
         assert_eq!(pending.callback_port, port);
         assert_eq!(
             pending.browser_launch_error.as_deref(),
@@ -1082,9 +1133,7 @@ mod tests {
         let _guard = PENDING_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let port = free_port();
-        let first = start_attempt(port, "https://auth.example/authorize?attempt=first");
-        wait_for_pending("https://auth.example/authorize?attempt=first");
+        let (port, first, _) = start_pending("https://auth.example/authorize?attempt=first");
 
         // The 2026-11-15 shape: a retry inside the first attempt's window.
         // Before P1.2 it failed with `Address already in use`.
