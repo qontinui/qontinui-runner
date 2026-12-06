@@ -206,10 +206,6 @@ pub fn evaluate_batch(snapshot: &UIBridgeSnapshot, specs: &[IrPageSpec]) -> Vec<
 // Core orchestration
 // ===========================================================================
 
-// `.into()` on `spec_content_hash` is a no-op against the pinned qontinui-types
-// (`String`) and a real wrap against `Option<String>`; keep it so the crate
-// builds against both.
-#[allow(clippy::useless_conversion)]
 fn evaluate_with_indexed(
     indexed: &IndexedSnapshot,
     spec: &IrPageSpec,
@@ -235,9 +231,7 @@ fn evaluate_with_indexed(
         result_schema_version: RESULT_SCHEMA_VERSION,
         snapshot_id: SENTINEL_SNAPSHOT_ID.to_string(),
         snapshot_sha256: None,
-        // `.into()` so this compiles against qontinui-types where the field
-        // is `String` and where it is `Option<String>`.
-        spec_content_hash: spec_content_hash.into(),
+        spec_content_hash,
         spec_version: spec.version.clone(),
         page_id: spec.id.clone(),
         state_results,
@@ -485,13 +479,13 @@ fn build_internal_fingerprint(indexed: &IndexedSnapshot) -> BridgeFingerprint {
 
 /// JCS + SHA-256 of the IR spec — `sha256-<hex>`. Routes through the
 /// fetch-module helper to keep the canonicalization rules in one place.
-/// On serialization failure (shouldn't happen for a well-typed IR), emits
-/// a fixed sentinel hash so callers can still observe the result.
-fn hash_spec(spec: &IrPageSpec) -> String {
-    match serde_json::to_value(spec) {
-        Ok(value) => compute_content_sha256(&value).unwrap_or_else(|_| "sha256-".to_string()),
-        Err(_) => "sha256-".to_string(),
-    }
+/// The spec's canonical content hash, or `None` when it cannot be computed
+/// (the document does not serialize, or the canonical hasher refuses a
+/// number RFC 8785 cannot carry exactly). Never a placeholder digest:
+/// `SpecCheckResult.spec_content_hash` treats absence as unknown.
+fn hash_spec(spec: &IrPageSpec) -> Option<String> {
+    let value = serde_json::to_value(spec).ok()?;
+    compute_content_sha256(&value).ok()
 }
 
 fn now_iso8601() -> String {
@@ -760,6 +754,27 @@ mod tests {
         assert_eq!(result.state_results[0].match_rate, 0.5);
         assert_eq!(result.summary.match_outcome, MatchOutcome::PartialMatch);
         assert_eq!(result.summary.severity_counts.error, 1);
+    }
+
+    #[test]
+    fn spec_content_hash_is_absent_not_a_placeholder_when_the_hasher_refuses() {
+        // An integer beyond 2^53 - 1 has no exact RFC 8785 form, so the
+        // canonical hasher refuses the document. The result must carry no
+        // hash at all, never a placeholder digest that two refused specs
+        // would share.
+        let s = snap(vec![]);
+        let a = assertion(
+            "a1",
+            "error",
+            serde_json::json!({ "id": 9_007_199_254_740_993u64 }),
+            true,
+        );
+        let spec = page_spec("page-big", vec![state("s1", "Loaded", Some(true), vec![a])]);
+
+        let result = evaluate(&s, &spec);
+        assert_eq!(result.spec_content_hash, None);
+        // The evaluation itself is unaffected by the missing hash.
+        assert_eq!(result.state_results.len(), 1);
     }
 
     #[test]
