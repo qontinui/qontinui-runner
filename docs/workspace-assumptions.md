@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 115 | 116 | 96 | 18 | 1 | 0 |
+| `os_bound_tooling` | 117 | 118 | 96 | 20 | 1 | 0 |
 
 ## `repo_layout` (66 rows)
 
@@ -245,7 +245,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (115 rows)
+## `os_bound_tooling` (117 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -322,6 +322,7 @@ _No hits._
 | `src/process_capture/process_tree.rs` | `parse_wmi_creation_date` | `cfg(windows)-only fn 'parse_wmi_creation_date' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/process_capture/process_tree.rs` | `port_owner_pid_powershell` | `cfg(windows)-only fn 'port_owner_pid_powershell' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows-only Get-NetTCPConnection query, reached only through process_table's circuit when the in-process GetExtendedTcpTable listener read fails. Unix keeps its own lsof port_owner_pid. |
 | `src/process_capture/process_tree.rs` | `powershell_snapshot` | `cfg(windows)-only fn 'powershell_snapshot' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows-only PowerShell/WMI snapshot, reached only through process_table's circuit when the in-process sysinfo walk fails. Unix reads /proc in-process and has no external snapshot fallback. |
+| `src/process_capture/process_tree.rs` | `process_creation_filetime` | `cfg(windows)-only fn 'process_creation_filetime' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows-only OpenProcess/GetProcessTimes read that overlays exact creation FILETIMEs onto the PowerShell/WMI snapshot, called only from inside powershell_snapshot (itself cfg(windows)). Unix takes start times from /proc in the in-process walk and never reaches this fallback. |
 | `src/process_helpers.rs` | `ChildTreeGuard::attach_raw` | `cfg(windows)-only fn 'attach_raw' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/process_helpers.rs` | `cmd_no_window` | `no_window("cmd.exe")` | 1 | unreviewed |
 | `src/process_helpers.rs` | `tokio_cmd_no_window` | `tokio_no_window("cmd.exe")` | 1 | unreviewed |
@@ -341,6 +342,7 @@ _No hits._
 | `src/step_executor/legacy_steps.rs` | `StepExecutor::execute_shell_command_step` | `"powershell"` | 1 | unreviewed |
 | `src/step_executor/legacy_steps.rs` | `StepExecutor::execute_shell_command_step` | `let mut c = crate::process_helpers::tokio_no_window("powershell");` | 1 | unreviewed |
 | `src/terminal/claude_resume_sniff.rs` | `is_claude_program` | `matches!(base, "claude" \| "claude.exe" \| "claude.cmd" \| "claude.ps1")` | 1 | unreviewed |
+| `src/terminal/migration_identity.rs` | `key` | `cfg(windows)-only fn 'key' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — A helper nested in same_config_path's cfg(windows) block that folds case, separators and the \\?\ / \\?\UNC\ verbatim prefixes before comparing. The enclosing fn has its own cfg(not(windows)) arm (plain Path equality, case-sensitive like the filesystem), so every target compares paths. |
 | `src/terminal/session.rs` | `TerminalSession::assign_to_job_object` | `cfg(windows)-only fn 'assign_to_job_object' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/ui_thread_probe.rs` | `publish_ui_thread_of` | `cfg(windows)-only fn 'publish_ui_thread_of' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Captures the main window's owning thread id via GetWindowThreadProcessId when the HWND is cached; called only from the cfg(windows) HWND-cache path, and off Windows there is no HWND, and the record's 'ui_thread' field reads "unsupported_platform". |
 | `src/ui_thread_probe.rs` | `resolve_own_main_window` | `cfg(windows)-only fn 'resolve_own_main_window' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |

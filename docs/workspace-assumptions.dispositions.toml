@@ -728,6 +728,26 @@ reviewed = [
 
 [[disposition]]
 class = "os_bound_tooling"
+file = "src/process_capture/process_tree.rs"
+symbol = "process_creation_filetime"
+disposition = "fallback_correct"
+note = "The Windows-only OpenProcess/GetProcessTimes read that overlays exact creation FILETIMEs onto the PowerShell/WMI snapshot, called only from inside powershell_snapshot (itself cfg(windows)). Unix takes start times from /proc in the in-process walk and never reaches this fallback."
+reviewed = [
+    "cfg(windows)-only fn `process_creation_filetime` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/terminal/migration_identity.rs"
+symbol = "key"
+disposition = "fallback_correct"
+note = "A helper nested in same_config_path's cfg(windows) block that folds case, separators and the \\\\?\\ / \\\\?\\UNC\\ verbatim prefixes before comparing. The enclosing fn has its own cfg(not(windows)) arm (plain Path equality, case-sensitive like the filesystem), so every target compares paths."
+reviewed = [
+    "cfg(windows)-only fn `key` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
 file = "src/fleet/computer/services.rs"
 symbol = "sc"
 disposition = "fallback_correct"
