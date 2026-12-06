@@ -2041,6 +2041,87 @@
     },
     {
       "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"it equals a version qontinui-claude-config origin/main held and replaced, but this \\",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"it equals neither qontinui-claude-config origin/main nor its checkout's copy\"",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"neither qontinui-claude-config origin/main nor its checkout holds it\".to_string()",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"qontinui-claude-config\",",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "match unreadable(ccfg.as_deref(), \"qontinui-claude-config\") {",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::never_reason",
+      "excerpt": "(\"qontinui-claude-config\", self.refs.ccfg.as_deref()),",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Names the two provisioner-source histories in the never-provisioned reason; an absent checkout yields an UNKNOWN reason, never residue."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "ServedRefs::under",
+      "excerpt": "ccfg: workspace_root.map(|w| w.join(\"qontinui-claude-config\")),",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Locates the reference checkout under the resolved workspace root; None or a missing dir is UNKNOWN downstream (fail closed), never a pass."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "const NEVER",
+      "excerpt": "const NEVER: &str = \"no runner provisioner source (the qontinui-claude-config or qontinui-runner history) has ever held this path\";",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Prose of the never-provisioned verdict reason; no path is opened from it."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "static CANONICAL",
+      "excerpt": "r\"^qontinui-claude-config:\\.claude/(?:commands/[A-Za-z0-9._-]+\\.md|skills/[A-Za-z0-9._-]+/SKILL\\.md)$\",",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The provenance stamp grammar: canonical= names the qontinui-claude-config source by the stamp's own vocabulary (crate::provenance), not a filesystem path."
+    },
+    {
+      "class": "repo_layout",
       "file": "src/slash_commands.rs",
       "symbol": "commands_directory_in",
       "excerpt": "\"<workspace-root>/qontinui-claude-config/.claude/commands\",",
