@@ -29,10 +29,13 @@ use axum::{
 };
 use image::RgbaImage;
 use qontinui_vision_core::{
-    contract::EncodedFormat, AlphaPolicy, Annotation, AnnotationStyle, Frame, FrameSource,
-    OutputContract, Pipeline, RedactKind, RedactRegion, Region, ResizeStrategy, Stage,
+    contract::EncodedFormat, AlphaPolicy, Annotation, AnnotationStyle, CacheProvenance, Frame,
+    FrameSource, Observation, ObservationCoverage, ObservationState, ObservationStatus,
+    OutputContract, Pipeline, Producer, Provenance, RedactKind, RedactRegion, Region,
+    ResizeStrategy, Stage, UnknownCode, UnmeasuredDimension,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::Digest;
 use tracing::{debug, info, warn};
 
@@ -374,26 +377,39 @@ pub struct ExtractRequest {
     pub target: Option<String>,
 }
 
+/// The measured value of `POST /ui-bridge/vision/extract`, carried inside an
+/// [`Observation`] (plan
+/// `2026-09-20-ui-bridge-observations-distinguish-cannot-see-from-not-present-and-carry-provenance`,
+/// Phase 2). No pixels.
+///
+/// Present only under `status: "measured"`. The other two answers carry no
+/// value at all: `absent` ("the model looked, with full coverage, and saw no
+/// text") and `unknown` (with a typed `unknown.code`: `below_confidence_floor`,
+/// `model_reply_unparseable`, `producer_failed`, `app_unreachable`).
+///
+/// **`provenance.confidence` departs from the envelope's reading here.** The
+/// envelope defines `confidence: null` as "a deduction, not an estimate";
+/// every extract answer rests on an OCR model's estimate. A `measured` answer
+/// stamps the weakest kept block's confidence. An `absent` answer (the model
+/// returned no text block, or only whitespace/duplicates) and an `unknown`
+/// one carry `null` because the model reported NO number to stamp — not
+/// because the answer was deduced. Read `null` on this route as "no
+/// confidence was reported", never as "certain".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExtractResponse {
+pub struct ExtractValue {
     pub blocks: Vec<vision_ai::OcrBlock>,
     /// Block texts joined by newline in scan order (top-to-bottom). Useful
     /// for `contains` / `regex` searches without walking the bbox list.
     pub aggregate_text: String,
-    /// Model alias the request was routed to (after env-var resolution).
-    pub model: String,
-    /// True iff we read from cache instead of calling the model.
-    pub cached: bool,
-    /// Capture backend that produced the underlying frame, when known.
-    /// `"Webview2CapturePreview"` | `"MonitorCrop"`; `None` for device /
-    /// synthetic frames where no runner-window backend applies.
-    #[serde(
-        rename = "captureBackend",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub capture_backend: Option<String>,
+    /// How many raw model blocks each post-processing step removed. A
+    /// non-zero `belowConfidence` is also named in
+    /// `provenance.coverage.unmeasured` — text the model saw and was not sure
+    /// of was not ruled out.
+    ///
+    /// The model alias, capture backend and target live in
+    /// `provenance.source`; "served from cache" lives in `provenance.cache`.
+    pub dropped: vision_ai::DroppedBlocks,
 }
 
 /// `POST /ui-bridge/vision/describe` request shape (plan §3.2). VLM
@@ -421,21 +437,34 @@ pub struct DescribeRequest {
     pub target: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// The measured value of `POST /ui-bridge/vision/describe`, carried inside an
+/// [`Observation`]. No pixels.
+///
+/// **`provenance.confidence` departs from the envelope's reading here.** The
+/// envelope defines `confidence: null` as "a deduction, not an estimate";
+/// every describe answer rests on a VLM's estimate. Only a structured twin
+/// that passed strict validation carries a model-reported number, and that
+/// number is stamped on the outer answer and on `structured`. A prose-only
+/// reply (`structured` absent) and an invalid twin (`structured` unknown —
+/// its self-reported number is not trusted, since the twin failed
+/// validation) carry `null` because no usable number was reported, not
+/// because the caption was deduced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DescribeResponse {
+pub struct DescribeValue {
     /// Human-readable caption. Retained as a deliberate dual-audience
-    /// feature (plan goal #3) — byte-unchanged contract vs. pre-Phase-4.
+    /// feature (plan goal #3).
     pub description: String,
-    /// Closed-schema machine twin of `description` (plan §8 Phase 4).
-    /// `None` when the VLM reply was prose-only or failed strict
-    /// validation; `description` is still populated in that case
-    /// (graceful fallback, `UB-VLM-STRUCTURED-PARSE-FAIL` logged).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structured: Option<vision_ai::VlmStructuredSummary>,
-    pub tokens: Option<vision_ai::VlmTokens>,
-    pub model: String,
-    pub cached: bool,
+    /// Closed-schema machine twin of `description` (plan §8 Phase 4), as its
+    /// own observation so its two missing states stay apart: `absent` when
+    /// the VLM answered prose-only (no twin offered), `unknown` with
+    /// `model_reply_unparseable` when a twin was offered and failed strict
+    /// validation.
+    ///
+    /// The model alias and the endpoint's token accounting live in
+    /// `provenance.source` (`model`, `tokens` — `null` when the endpoint
+    /// reported none).
+    pub structured: Observation<vision_ai::VlmStructuredSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1749,208 +1778,796 @@ async fn vision_raw_handler(
     })))
 }
 
+// ============================================================================
+// Observation envelope for the model-backed routes (extract / describe)
+//
+// Plan 2026-09-20-ui-bridge-observations-distinguish-cannot-see-from-not-present-and-carry-provenance,
+// Phase 2. Both routes used to answer `blocks: []` / `structured` omitted for
+// "nothing there", "the model could not be read" and "every block fell under
+// the floor" alike, and a model or capture failure as a 500 with prose. Each
+// now answers HTTP 200 with an `Observation` whose `status` is `measured`,
+// `absent` or `unknown` (with a typed `unknown.code`), decided by the fixed
+// rules on `judge_extraction` / `judge_description`. Non-2xx is kept only for
+// a malformed request (a region outside the frame, an element id that does
+// not resolve, a `target` that resolves to no frame source or cannot be
+// captured over its transport) — each with the refusal it already had.
+//
+// ONE code rule for capture failures, on extract, describe, analyze and
+// assert alike (`frame_source_unknown`): an app that could not be reached is
+// `app_unreachable`; a capture that was attempted and failed (window gone,
+// device capture error, element-rect lookup failure, encode error) is
+// `producer_failed`, with a detail that names the capture rather than the
+// model.
+// ============================================================================
+
+/// Producer id of `POST /ui-bridge/vision/extract` (wire contract).
+pub const EXTRACT_PRODUCER_ID: &str = "runner/vision-extract";
+/// Producer id of `POST /ui-bridge/vision/describe` (wire contract).
+pub const DESCRIBE_PRODUCER_ID: &str = "runner/vision-describe";
+/// Producer id of the frame observation `vision/analyze` and `vision/assert`
+/// carry: the runner's own frame capture, not any analyzer.
+pub const FRAME_PRODUCER_ID: &str = "runner/vision-frame";
+
+/// What the extract/describe cache key is derived from. Named on every
+/// answer's `provenance.cache.keyInputs` because it is what tells a reader
+/// the key CANNOT see a page that changed on its own: the mutation counter
+/// is bumped by control actions and `vision/mutation-occurred`, never by an
+/// async load, poll or timer.
+pub const MODEL_CACHE_KEY_INPUTS: [&str; 2] = ["mutation_id", "request"];
+
+/// A runner-side producer at THIS crate's version.
+fn runner_producer(id: &str) -> Producer {
+    Producer::new(id, env!("CARGO_PKG_VERSION"))
+}
+
+fn model_cache_provenance(
+    hit: bool,
+    stored_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> CacheProvenance {
+    CacheProvenance {
+        hit,
+        stored_at,
+        key_inputs: MODEL_CACHE_KEY_INPUTS
+            .iter()
+            .map(|k| (*k).to_string())
+            .collect(),
+    }
+}
+
+/// Rewrite an observation's provenance without touching its state.
+///
+/// `edit` must not change `coverage`: an `absent` is rebuilt through
+/// [`Observation::absent`], which re-checks the full-coverage invariant, and
+/// a violation degrades to `unknown{producer_failed}` rather than panicking.
+fn restamp<T>(obs: Observation<T>, edit: impl FnOnce(&mut Provenance)) -> Observation<T> {
+    let (state, mut provenance) = obs.into_parts();
+    edit(&mut provenance);
+    match state {
+        ObservationState::Measured(v) => Observation::measured(v, provenance),
+        ObservationState::Absent => {
+            let fallback = provenance.clone();
+            Observation::absent(provenance).unwrap_or_else(|e| {
+                Observation::unknown(
+                    UnknownCode::ProducerFailed,
+                    format!("internal: provenance edit broke the absent invariant: {e}"),
+                    fallback,
+                )
+            })
+        }
+        ObservationState::Unknown(u) => Observation::unknown(u.code, u.detail, provenance),
+    }
+}
+
+/// One cached extract/describe answer, as stored on disk.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedObservation<T> {
+    /// When this entry was written.
+    stored_at: chrono::DateTime<chrono::Utc>,
+    /// When the pixels the answer describes were sampled — carried out of the
+    /// cache verbatim, so a hit states the ORIGINAL observation time rather
+    /// than the time it was served.
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    observation: Observation<T>,
+}
+
+fn read_cached_observation<T: serde::de::DeserializeOwned>(
+    path: &StdPath,
+) -> Result<CachedObservation<T>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("decode {}: {e}", path.display()))
+}
+
+/// Serve a model-backed observation through the vision cache.
+///
+/// - Hit (and not `force`): the stored observation, with
+///   `cache: {hit: true, storedAt, keyInputs}` and its ORIGINAL `observedAt`.
+///   An entry that cannot be read or decoded is treated as a miss.
+/// - Miss: `produce` runs; its answer carries `cache: {hit: false,
+///   storedAt: null, keyInputs}`. It is stored only when `cacheable` says so.
+///   An `unknown` is a failure to look, and caching it would keep answering
+///   "could not look" after the cause has gone — and the same holds for a
+///   `measured` answer that CONTAINS an unknown (describe's `structured`
+///   twin), so each route passes its own predicate ([`answer_is_cacheable`],
+///   [`describe_is_cacheable`]).
+///
+/// `produce` returns `Err` only for a malformed request, which the handler
+/// turns into a non-2xx; nothing is cached for it.
+async fn serve_cached_observation<T, E, F, Fut>(
+    cache: &qontinui_vision_core::VisionCache,
+    key: &[u8; 32],
+    force: bool,
+    route: &str,
+    cacheable: fn(&Observation<T>) -> bool,
+    produce: F,
+) -> Result<Observation<T>, E>
+where
+    T: Serialize + serde::de::DeserializeOwned + Clone,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Observation<T>, E>>,
+{
+    if !force {
+        if let Some(hit) = cache.get(key) {
+            match read_cached_observation::<T>(&hit.path) {
+                Ok(entry) => {
+                    debug!(
+                        "{route}: cache HIT key={} status={:?}",
+                        hit.sha256_hex,
+                        entry.observation.status()
+                    );
+                    let stored_at = entry.stored_at;
+                    let observed_at = entry.observed_at;
+                    return Ok(restamp(entry.observation, |p| {
+                        p.observed_at = observed_at;
+                        p.cache = Some(model_cache_provenance(true, Some(stored_at)));
+                    }));
+                }
+                Err(e) => warn!("{route}: unreadable cache entry, treating as a miss: {e}"),
+            }
+        }
+    }
+
+    let obs = restamp(produce().await?, |p| {
+        p.cache = Some(model_cache_provenance(false, None));
+    });
+    if cacheable(&obs) {
+        let entry = CachedObservation {
+            stored_at: chrono::Utc::now(),
+            observed_at: obs.provenance().observed_at,
+            observation: obs.clone(),
+        };
+        match serde_json::to_vec(&entry) {
+            Ok(bytes) => {
+                if let Err(e) = cache.put(key, &bytes, "json") {
+                    warn!("{route}: cache put failed: {e} (continuing)");
+                }
+            }
+            Err(e) => warn!("{route}: cache encode failed: {e} (continuing)"),
+        }
+    }
+    Ok(obs)
+}
+
+/// Whether an answer may be stored: anything but an `unknown`.
+fn answer_is_cacheable<T>(obs: &Observation<T>) -> bool {
+    obs.status() != ObservationStatus::Unknown
+}
+
+/// Whether a describe answer may be stored: not `unknown`, AND its nested
+/// `structured` twin not `unknown` either. A twin the model offered and
+/// botched is a failure to look at the structure; caching it would pin
+/// `model_reply_unparseable` to this key until the page mutates.
+fn describe_is_cacheable(obs: &Observation<DescribeValue>) -> bool {
+    answer_is_cacheable(obs)
+        && obs
+            .value()
+            .is_none_or(|v| v.structured.status() != ObservationStatus::Unknown)
+}
+
+/// The typed reason for a failed model call. A reply that arrived and could
+/// not be parsed is the MODEL's failure; everything else (transport, timeout,
+/// a non-2xx from the endpoint) is the producer failing to get an answer.
+fn ai_error_code(e: &vision_ai::AiError) -> UnknownCode {
+    match e {
+        vision_ai::AiError::Parse(_) => UnknownCode::ModelReplyUnparseable,
+        vision_ai::AiError::Status(_) | vision_ai::AiError::Http(_) => UnknownCode::ProducerFailed,
+    }
+}
+
+/// A confidence the model reported, brought into the envelope's `0..=1`
+/// contract. Non-finite stays non-finite so `with_confidence` records `null`.
+fn model_confidence(c: f64) -> f64 {
+    if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        c
+    }
+}
+
+/// Judge one OCR call into an observation. The rules are all deterministic
+/// count comparisons or error-variant matches:
+///
+/// | model call | raw | kept | belowConfidence | answer |
+/// |---|---|---|---|---|
+/// | `Err(Parse)` | – | – | – | `unknown{model_reply_unparseable}` |
+/// | `Err(Status / Http)` | – | – | – | `unknown{producer_failed}` |
+/// | ok | 0 | 0 | 0 | `absent` |
+/// | ok | >0 | 0 | 0 | `absent` (every block was whitespace or a duplicate) |
+/// | ok | >0 | 0 | >0 | `unknown{below_confidence_floor}` |
+/// | ok | >0 | >0 | any | `measured` (degraded when belowConfidence > 0) |
+///
+/// Coverage counts what the model was asked to read: its raw blocks
+/// (`considered = raw`, `measured = raw - belowConfidence`, and a non-zero
+/// `belowConfidence` named as unmeasured `text`) — or, when the model
+/// returned no block at all, the one image region it read in full
+/// (`considered = measured = 1`). So `absent` is never claimed over text the
+/// model saw and was not sure of, and never over nothing considered (the
+/// envelope refuses `absent` with `considered: 0`).
+fn judge_extraction(
+    result: Result<vision_ai::OcrExtraction, vision_ai::AiError>,
+    model: &str,
+    min_confidence: f64,
+    observed_at: chrono::DateTime<chrono::Utc>,
+    source: Map<String, Value>,
+    evaluated_at: chrono::DateTime<chrono::Utc>,
+) -> Observation<ExtractValue> {
+    let mut source = source;
+    source.insert("model".into(), Value::from(model));
+    let provenance = |coverage: ObservationCoverage| {
+        Provenance::new(runner_producer(EXTRACT_PRODUCER_ID), evaluated_at, coverage)
+            .with_observed_at(observed_at)
+            .with_source(source.clone())
+    };
+    let x = match result {
+        Ok(x) => x,
+        Err(e) => {
+            return Observation::unknown(
+                ai_error_code(&e),
+                format!("OCR call to model `{model}`: {e}"),
+                provenance(ObservationCoverage::default()),
+            );
+        }
+    };
+
+    let below = x.dropped.below_confidence;
+    let kept = x.blocks.len() as u64;
+    let coverage = if x.raw_count == 0 {
+        // The model read the whole region and returned no block.
+        ObservationCoverage::full(1)
+    } else {
+        ObservationCoverage {
+            considered: x.raw_count,
+            measured: x.raw_count.saturating_sub(below),
+            unmeasured: if below > 0 {
+                vec![UnmeasuredDimension::new(
+                    "text",
+                    below,
+                    UnknownCode::BelowConfidenceFloor,
+                )]
+            } else {
+                Vec::new()
+            },
+        }
+    };
+
+    if kept == 0 && below > 0 {
+        return Observation::unknown(
+            UnknownCode::BelowConfidenceFloor,
+            format!(
+                "the model returned {} block(s) and every one carrying text ({below}) scored \
+                 under minConfidence {min_confidence:.3}; text may be present — lower \
+                 minConfidence or re-capture a sharper region",
+                x.raw_count
+            ),
+            provenance(coverage),
+        );
+    }
+    if kept == 0 {
+        let prov = provenance(coverage);
+        let fallback = prov.clone();
+        return Observation::absent(prov).unwrap_or_else(|e| {
+            Observation::unknown(
+                UnknownCode::ProducerFailed,
+                format!("internal: {e}"),
+                fallback,
+            )
+        });
+    }
+
+    // The weakest block the answer rests on, like the assertion DSL's OCR fold.
+    let confidence = x
+        .blocks
+        .iter()
+        .map(|b| model_confidence(b.confidence))
+        .fold(f64::INFINITY, f64::min);
+    Observation::measured(
+        ExtractValue {
+            blocks: x.blocks,
+            aggregate_text: x.aggregate_text,
+            dropped: x.dropped,
+        },
+        provenance(coverage).with_confidence(confidence),
+    )
+}
+
+/// Run OCR over a captured image and judge the answer. A capture that was
+/// attempted and failed is `unknown{producer_failed}` (the detail says it was
+/// the capture, not the model) with `observedAt: null`: no sample was taken.
+pub(super) async fn run_extract(
+    client: &OcrClient,
+    captured: Result<CapturedImage, CaptureUnknown>,
+    min_confidence: f64,
+) -> Observation<ExtractValue> {
+    let captured = match captured {
+        Ok(c) => c,
+        Err(why) => {
+            return Observation::unknown(
+                why.code,
+                why.sentence("read"),
+                Provenance::new(
+                    runner_producer(EXTRACT_PRODUCER_ID),
+                    chrono::Utc::now(),
+                    ObservationCoverage::default(),
+                ),
+            );
+        }
+    };
+    let result = client
+        .extract(&captured.png, "image/png", min_confidence)
+        .await;
+    judge_extraction(
+        result,
+        client.model(),
+        min_confidence,
+        captured.observed_at,
+        captured.source,
+        chrono::Utc::now(),
+    )
+}
+
+/// Judge one VLM call into an observation.
+///
+/// - `Err(Parse)` → `unknown{model_reply_unparseable}`; `Err(Status/Http)` →
+///   `unknown{producer_failed}`.
+/// - An empty caption → `unknown{model_reply_unparseable}`: the prompt asks
+///   the model to SAY a region is blank, so an empty reply is not a
+///   statement that the region is.
+/// - Otherwise `measured`, whose `structured` is its own observation:
+///   `measured` (a twin that passed strict validation, confidence = the
+///   twin's self-reported one), `absent` (prose-only — no twin offered), or
+///   `unknown{model_reply_unparseable}` (a twin offered and refused). The
+///   refused case also names `structured` as unmeasured on the outer
+///   coverage, so the caption stands degraded.
+fn judge_description(
+    result: Result<vision_ai::VlmDescription, vision_ai::AiError>,
+    model: &str,
+    observed_at: chrono::DateTime<chrono::Utc>,
+    source: Map<String, Value>,
+    evaluated_at: chrono::DateTime<chrono::Utc>,
+) -> Observation<DescribeValue> {
+    let mut source = source;
+    source.insert("model".into(), Value::from(model));
+    let tokens = result
+        .as_ref()
+        .ok()
+        .and_then(|d| d.tokens)
+        .and_then(|t| serde_json::to_value(t).ok())
+        .unwrap_or(Value::Null);
+    source.insert("tokens".into(), tokens);
+    let provenance = |coverage: ObservationCoverage| {
+        Provenance::new(
+            runner_producer(DESCRIBE_PRODUCER_ID),
+            evaluated_at,
+            coverage,
+        )
+        .with_observed_at(observed_at)
+        .with_source(source.clone())
+    };
+    let d = match result {
+        Ok(d) => d,
+        Err(e) => {
+            return Observation::unknown(
+                ai_error_code(&e),
+                format!("VLM call to model `{model}`: {e}"),
+                provenance(ObservationCoverage::default()),
+            );
+        }
+    };
+    if d.description.is_empty() {
+        return Observation::unknown(
+            UnknownCode::ModelReplyUnparseable,
+            format!("model `{model}` returned an empty caption"),
+            provenance(ObservationCoverage {
+                considered: 1,
+                measured: 0,
+                unmeasured: vec![UnmeasuredDimension::new(
+                    "description",
+                    1,
+                    UnknownCode::ModelReplyUnparseable,
+                )],
+            }),
+        );
+    }
+
+    let mut outer_coverage = ObservationCoverage::full(1);
+    let mut outer_confidence = None;
+    let structured = match d.structured {
+        vision_ai::StructuredTwin::Parsed(summary) => {
+            outer_confidence = Some(model_confidence(summary.confidence));
+            let prov = provenance(ObservationCoverage::full(1))
+                .with_confidence(model_confidence(summary.confidence));
+            Observation::measured(summary, prov)
+        }
+        vision_ai::StructuredTwin::ProseOnly => {
+            let prov = provenance(ObservationCoverage::full(1));
+            let fallback = prov.clone();
+            Observation::absent(prov).unwrap_or_else(|e| {
+                Observation::unknown(
+                    UnknownCode::ProducerFailed,
+                    format!("internal: {e}"),
+                    fallback,
+                )
+            })
+        }
+        vision_ai::StructuredTwin::Invalid(reason) => {
+            let unmeasured =
+                UnmeasuredDimension::new("structured", 1, UnknownCode::ModelReplyUnparseable);
+            // The image was not measured IN FULL (its twin is missing), so it
+            // is counted unmeasured: measured + Σ unmeasured.count == considered.
+            outer_coverage = ObservationCoverage {
+                considered: 1,
+                measured: 0,
+                unmeasured: vec![unmeasured.clone()],
+            };
+            Observation::unknown(
+                UnknownCode::ModelReplyUnparseable,
+                format!("the structured twin failed strict validation: {reason}"),
+                provenance(ObservationCoverage {
+                    considered: 1,
+                    measured: 0,
+                    unmeasured: vec![unmeasured],
+                }),
+            )
+        }
+    };
+
+    let mut prov = provenance(outer_coverage);
+    if let Some(c) = outer_confidence {
+        prov = prov.with_confidence(c);
+    }
+    Observation::measured(
+        DescribeValue {
+            description: d.description,
+            structured,
+        },
+        prov,
+    )
+}
+
+/// Run the VLM over a captured image and judge the answer.
+pub(super) async fn run_describe(
+    client: &VlmClient,
+    captured: Result<CapturedImage, CaptureUnknown>,
+    extra_prompt: Option<&str>,
+    max_tokens: u32,
+) -> Observation<DescribeValue> {
+    let captured = match captured {
+        Ok(c) => c,
+        Err(why) => {
+            return Observation::unknown(
+                why.code,
+                why.sentence("describe"),
+                Provenance::new(
+                    runner_producer(DESCRIBE_PRODUCER_ID),
+                    chrono::Utc::now(),
+                    ObservationCoverage::default(),
+                ),
+            );
+        }
+    };
+    let result = client
+        .describe(&captured.png, "image/png", extra_prompt, max_tokens)
+        .await;
+    judge_description(
+        result,
+        client.model(),
+        captured.observed_at,
+        captured.source,
+        chrono::Utc::now(),
+    )
+}
+
+/// A handler's non-2xx answer.
+type HandlerError = (StatusCode, Json<ApiResponse<()>>);
+
+/// Capture for a model route, splitting a malformed request (kept non-2xx)
+/// from a capture that could not produce pixels (answered as an `unknown`
+/// observation — `app_unreachable` or `producer_failed`).
+async fn capture_for_model(
+    state: &Arc<ApiState>,
+    region: &Option<RegionRequest>,
+    element: &Option<String>,
+    target: &Option<String>,
+) -> Result<Result<CapturedImage, CaptureUnknown>, HandlerError> {
+    match capture_and_encode_png(state, region, element, target).await {
+        Ok(c) => Ok(Ok(c)),
+        Err(CaptureFailure::Request(rejection)) => Err(rejection),
+        Err(CaptureFailure::Unknown(why)) => Ok(Err(why)),
+    }
+}
+
 /// `POST /ui-bridge/vision/extract` (plan §3.2, Phase 4) — capture +
-/// PaddleOCR-via-llama-swap → text blocks with bbox. **No pixels in
-/// the response.** Cache-keyed by (mutation_id, request shape).
-#[expect(
-    clippy::string_slice,
-    reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-)]
+/// PaddleOCR-via-llama-swap → text blocks with bbox, answered as an
+/// [`Observation<ExtractValue>`]. **No pixels in the response.** Cache-keyed
+/// by (mutation_id, request shape); see [`serve_cached_observation`].
 async fn vision_extract_handler(
     State(state): State<Arc<ApiState>>,
     body: Option<Json<ExtractRequest>>,
-) -> Result<Json<ApiResponse<ExtractResponse>>, (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<Json<ApiResponse<Observation<ExtractValue>>>, (StatusCode, Json<ApiResponse<()>>)> {
     let req = body.map(|b| b.0).unwrap_or_default();
     let force = req.force.unwrap_or(false);
     let min_conf = req.min_confidence.unwrap_or(0.5).clamp(0.0, 1.0);
 
     let client = OcrClient::from_env();
-    let model_name = std::env::var(vision_ai::ENV_OCR_MODEL)
-        .unwrap_or_else(|_| vision_ai::DEFAULT_OCR_MODEL.to_string());
 
     // Cache key: composed pre-capture from request shape + mutation id.
     let mut_id = state
         .vision_mutation_id
         .load(std::sync::atomic::Ordering::Relaxed);
     let cache_input = format!(
-        "v=1|extract|mut={mut_id}|model={}|min_conf={:.3}|req={req:?}",
-        model_name, min_conf
+        "v=2|extract|mut={mut_id}|model={}|min_conf={:.3}|req={req:?}",
+        client.model(),
+        min_conf
     );
     let cache_key = qontinui_vision_core::sha256_of(cache_input.as_bytes());
 
-    if !force {
-        if let Some(hit) = state.vision_cache.get(&cache_key) {
-            let bytes = std::fs::read(&hit.path).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(api_error(format!("read cached extract: {}", e))),
-                )
-            })?;
-            let mut resp: ExtractResponse = serde_json::from_slice(&bytes).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(api_error(format!("decode cached extract: {}", e))),
-                )
-            })?;
-            resp.cached = true;
-            debug!(
-                "vision/extract: cache HIT key={} blocks={}",
-                &hit.sha256_hex[..12],
-                resp.blocks.len()
-            );
-            return Ok(Json(ApiResponse::success(resp)));
-        }
-    }
-
-    // Miss → capture + encode + call OCR.
-    let (png_bytes, capture_backend) =
-        capture_and_encode_png(&state, &req.region, &req.element, &req.target).await?;
-    let (blocks, aggregate_text) = client
-        .extract(&png_bytes, "image/png", min_conf)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("OCR call: {}", e))),
-            )
-        })?;
-    let resp = ExtractResponse {
-        blocks,
-        aggregate_text,
-        model: model_name.clone(),
-        cached: false,
-        capture_backend,
-    };
-    // Cache the response as JSON for next lookup. Strip backend provenance from
-    // the cached copy — a future cache hit is not the live backend.
-    let resp_json = serde_json::to_vec(&ExtractResponse {
-        capture_backend: None,
-        ..resp.clone()
-    })
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("encode extract: {}", e))),
-        )
-    })?;
-    if let Err(e) = state.vision_cache.put(&cache_key, &resp_json, "json") {
-        warn!("vision/extract: cache put failed: {} (continuing)", e);
-    }
+    let obs = serve_cached_observation(
+        &state.vision_cache,
+        &cache_key,
+        force,
+        "vision/extract",
+        answer_is_cacheable,
+        || async {
+            let captured =
+                capture_for_model(&state, &req.region, &req.element, &req.target).await?;
+            Ok::<_, HandlerError>(run_extract(&client, captured, min_conf).await)
+        },
+    )
+    .await?;
     info!(
-        "vision/extract: cache MISS model={} blocks={} aggregate_chars={}",
-        model_name,
-        resp.blocks.len(),
-        resp.aggregate_text.chars().count()
+        "vision/extract: model={} status={:?} cache_hit={}",
+        client.model(),
+        obs.status(),
+        obs.provenance().cache.as_ref().is_some_and(|c| c.hit)
     );
-    Ok(Json(ApiResponse::success(resp)))
+    Ok(Json(ApiResponse::success(obs)))
 }
 
-/// `POST /ui-bridge/vision/describe` (plan §3.2, Phase 4) — capture +
-/// VLM caption. **No pixels in the response.** Cache-keyed by
-/// (mutation_id, request shape, max_tokens, prompt).
-#[expect(
-    clippy::string_slice,
-    reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-)]
+/// `POST /ui-bridge/vision/describe` (plan §3.2, Phase 4) — capture + VLM
+/// caption, answered as an [`Observation<DescribeValue>`]. **No pixels in
+/// the response.** Cache-keyed by (mutation_id, request shape, max_tokens,
+/// prompt).
 async fn vision_describe_handler(
     State(state): State<Arc<ApiState>>,
     body: Option<Json<DescribeRequest>>,
-) -> Result<Json<ApiResponse<DescribeResponse>>, (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<Json<ApiResponse<Observation<DescribeValue>>>, (StatusCode, Json<ApiResponse<()>>)> {
     let req = body.map(|b| b.0).unwrap_or_default();
     let force = req.force.unwrap_or(false);
     let max_tokens = req.max_tokens.unwrap_or(256).clamp(64, 4096);
 
     let client = VlmClient::from_env();
-    let model_name = std::env::var(vision_ai::ENV_VLM_MODEL)
-        .unwrap_or_else(|_| vision_ai::DEFAULT_VLM_MODEL.to_string());
 
     let mut_id = state
         .vision_mutation_id
         .load(std::sync::atomic::Ordering::Relaxed);
     let cache_input = format!(
-        "v=1|describe|mut={mut_id}|model={}|tokens={}|req={req:?}",
-        model_name, max_tokens
+        "v=2|describe|mut={mut_id}|model={}|tokens={}|req={req:?}",
+        client.model(),
+        max_tokens
     );
     let cache_key = qontinui_vision_core::sha256_of(cache_input.as_bytes());
 
-    if !force {
-        if let Some(hit) = state.vision_cache.get(&cache_key) {
-            let bytes = std::fs::read(&hit.path).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(api_error(format!("read cached describe: {}", e))),
-                )
-            })?;
-            let mut resp: DescribeResponse = serde_json::from_slice(&bytes).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(api_error(format!("decode cached describe: {}", e))),
-                )
-            })?;
-            resp.cached = true;
-            debug!(
-                "vision/describe: cache HIT key={} chars={}",
-                &hit.sha256_hex[..12],
-                resp.description.chars().count()
-            );
-            return Ok(Json(ApiResponse::success(resp)));
-        }
-    }
-
-    // describe/ has no captureBackend field in its response; the backend label
-    // is intentionally ignored here.
-    let (png_bytes, _capture_backend) =
-        capture_and_encode_png(&state, &req.region, &req.element, &req.target).await?;
-    let vlm = client
-        .describe(&png_bytes, "image/png", req.prompt.as_deref(), max_tokens)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("VLM call: {}", e))),
+    let obs = serve_cached_observation(
+        &state.vision_cache,
+        &cache_key,
+        force,
+        "vision/describe",
+        describe_is_cacheable,
+        || async {
+            let captured =
+                capture_for_model(&state, &req.region, &req.element, &req.target).await?;
+            Ok::<_, HandlerError>(
+                run_describe(&client, captured, req.prompt.as_deref(), max_tokens).await,
             )
-        })?;
-    let resp = DescribeResponse {
-        description: vlm.description,
-        structured: vlm.structured,
-        tokens: vlm.tokens,
-        model: model_name.clone(),
-        cached: false,
-    };
-    let resp_json = serde_json::to_vec(&resp).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("encode describe: {}", e))),
-        )
-    })?;
-    if let Err(e) = state.vision_cache.put(&cache_key, &resp_json, "json") {
-        warn!("vision/describe: cache put failed: {} (continuing)", e);
-    }
+        },
+    )
+    .await?;
     info!(
-        "vision/describe: cache MISS model={} chars={}",
-        model_name,
-        resp.description.chars().count()
+        "vision/describe: model={} status={:?} cache_hit={}",
+        client.model(),
+        obs.status(),
+        obs.provenance().cache.as_ref().is_some_and(|c| c.hit)
     );
-    Ok(Json(ApiResponse::success(resp)))
+    Ok(Json(ApiResponse::success(obs)))
 }
 
-/// Capture the runner window, optionally crop to a region or element, and
-/// encode as PNG bytes. Shared by `vision/extract` and `vision/describe` —
-/// both want the same "raw-ish PNG to feed the model" output.
+/// A PNG ready for a model, with when and from where its pixels were sampled.
+#[derive(Debug, Clone)]
+pub(super) struct CapturedImage {
+    pub png: Vec<u8>,
+    /// The frame's own capture time ([`FrameSource::captured_at`]).
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    /// [`frame_source_projection`] of the frame the PNG was cut from, plus the
+    /// caller's `target` and the crop.
+    pub source: Map<String, Value>,
+}
+
+/// Why [`capture_and_encode_png`] produced no image.
+#[derive(Debug)]
+enum CaptureFailure {
+    /// The request addressed something that cannot be cut from the frame (a
+    /// `target` that resolves to no frame source or cannot be captured over its
+    /// transport, a region outside the frame, an element id that does not
+    /// resolve). Answered non-2xx, with the route's existing typed refusal:
+    /// it is the caller's input that is wrong, not the page.
+    Request(HandlerError),
+    /// A capture was attempted and could not produce pixels: answered as an
+    /// `unknown` observation with this code.
+    Unknown(CaptureUnknown),
+}
+
+/// Why a model route has no image: the [`UnknownCode`] its observation
+/// carries and the detail. A bare `String` converts as `producer_failed` (a
+/// capture that was attempted and failed).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CaptureUnknown {
+    pub(super) code: UnknownCode,
+    pub(super) detail: String,
+}
+
+impl From<String> for CaptureUnknown {
+    fn from(detail: String) -> Self {
+        Self {
+            code: UnknownCode::ProducerFailed,
+            detail,
+        }
+    }
+}
+
+impl CaptureUnknown {
+    /// The observation's unknown detail, naming why there was no image.
+    fn sentence(&self, what: &str) -> String {
+        match self.code {
+            UnknownCode::AppUnreachable => format!(
+                "the app could not be reached, so there was no image to {what}: {}",
+                self.detail
+            ),
+            _ => format!(
+                "frame capture failed, so there was no image to {what}: {}",
+                self.detail
+            ),
+        }
+    }
+}
+
+/// Classify a [`FrameSourceError`](super::vision_frame_source::FrameSourceError)
+/// for the observation routes, by its variant (never by its text):
+///
+/// - `UnknownTarget` / `Unsupported` → the request is wrong: the route's
+///   existing typed refusal (`400 UNKNOWN_VISION_TARGET`,
+///   `422 FRAME_SOURCE_UNSUPPORTED`), unchanged.
+/// - `Unreachable` → `app_unreachable`: the app was never reached, so nothing
+///   about the page was learned.
+/// - `CaptureFailed` / `RunnerCapture` → `producer_failed`: a capture was
+///   attempted and failed.
+///
+/// The detail keeps the source's own `CODE: message`, so the transport code
+/// survives inside the observation.
+fn frame_source_failure(e: &super::vision_frame_source::FrameSourceError) -> CaptureFailure {
+    use super::vision_frame_source::FrameSourceError as E;
+    match e {
+        E::UnknownTarget(_) | E::Unsupported { .. } => CaptureFailure::Request(e.to_json_err()),
+        E::Unreachable { .. } | E::CaptureFailed { .. } | E::RunnerCapture(_) => {
+            CaptureFailure::Unknown(frame_source_unknown(e))
+        }
+    }
+}
+
+/// The [`CaptureUnknown`] a soft-failed frame capture carries: the typed code
+/// for the variant and the source's `CODE: message` as detail. Shared by the
+/// model routes and by the frame observation `vision/analyze` and
+/// `vision/assert` answer with.
+pub(super) fn frame_source_unknown(
+    e: &super::vision_frame_source::FrameSourceError,
+) -> CaptureUnknown {
+    use super::vision_frame_source::FrameSourceError as E;
+    let code = match e {
+        E::Unreachable { .. } => UnknownCode::AppUnreachable,
+        // A target that does not resolve, or cannot be captured over its
+        // transport, is not a capture that was attempted: the routes that
+        // soft-fail (analyze, assert) carry it as a missing input.
+        E::UnknownTarget(_) | E::Unsupported { .. } => UnknownCode::InputMissing,
+        E::CaptureFailed { .. } | E::RunnerCapture(_) => UnknownCode::ProducerFailed,
+    };
+    CaptureUnknown {
+        code,
+        detail: e.to_frame_error(),
+    }
+}
+
+/// Classify a [`resolve_crop_region`] refusal for the model routes: a 4xx is
+/// the caller's malformed request (kept non-2xx, exactly as before); anything
+/// else (the element-rect lookup IPC failing) is a capture step that was
+/// attempted and failed.
+fn crop_failure(code: StatusCode, msg: String) -> CaptureFailure {
+    if code.is_client_error() {
+        CaptureFailure::Request((code, Json(api_error(msg))))
+    } else {
+        CaptureFailure::Unknown(msg.into())
+    }
+}
+
+/// The frame-source projection every frame-derived observation's
+/// `provenance.source` carries: what kind of source produced the frame, which
+/// runner-window backend (explicit `null` when none applies), its scale and
+/// capture time, and its full size.
+fn frame_source_projection(frame: &Frame) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "kind".into(),
+        Value::from(frame_source_kind_label(frame.source.kind)),
+    );
+    m.insert(
+        "captureBackend".into(),
+        capture_backend_label(frame).map_or(Value::Null, Value::from),
+    );
+    m.insert(
+        "scaleFactor".into(),
+        serde_json::json!(frame.source.scale_factor),
+    );
+    m.insert(
+        "capturedAt".into(),
+        Value::from(frame.source.captured_at.to_rfc3339()),
+    );
+    m.insert("width".into(), Value::from(frame.width));
+    m.insert("height".into(), Value::from(frame.height));
+    m
+}
+
+/// Capture the frame, optionally crop to a region or element, and encode as
+/// PNG bytes. Shared by `vision/extract` and `vision/describe` — both want
+/// the same "raw-ish PNG to feed the model" output.
 async fn capture_and_encode_png(
     state: &Arc<ApiState>,
     region_req: &Option<RegionRequest>,
     element_id: &Option<String>,
     target: &Option<String>,
-) -> Result<(Vec<u8>, Option<String>), (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<CapturedImage, CaptureFailure> {
     let provider = resolve_frame_provider(state, target)
         .await
-        .map_err(|e| e.to_json_err())?;
-    let frame = provider.frame(state).await.map_err(|e| e.to_json_err())?;
-    let capture_backend = capture_backend_label(&frame);
+        .map_err(|e| frame_source_failure(&e))?;
+    let frame = provider
+        .frame(state)
+        .await
+        .map_err(|e| frame_source_failure(&e))?;
     let crop = resolve_crop_region(state, region_req, element_id, frame.width, frame.height)
         .await
-        .map_err(|(code, msg)| (code, Json(api_error(msg))))?;
+        .map_err(|(code, msg)| crop_failure(code, msg))?;
+    let observed_at = frame.source.captured_at;
+    let mut source = frame_source_projection(&frame);
+    // Explicit `null` target = the runner's own window; explicit `null` crop =
+    // the whole frame.
+    source.insert(
+        "target".into(),
+        target.clone().map_or(Value::Null, Value::from),
+    );
+    source.insert(
+        "crop".into(),
+        crop.map_or(
+            Value::Null,
+            |r| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h}),
+        ),
+    );
     // PNG-only pipeline. No alpha policy here — we want lossless bytes to
     // feed the model; the model handles its own preprocessing.
     let mut pipeline = qontinui_vision_core::Pipeline::new();
@@ -1958,13 +2575,14 @@ async fn capture_and_encode_png(
         pipeline = pipeline.push(Stage::CropRegion(region));
     }
     pipeline = pipeline.push(Stage::Encode(EncodedFormat::Png));
-    let bytes = pipeline.run(frame).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("pipeline: {}", e))),
-        )
-    })?;
-    Ok((bytes, capture_backend))
+    let png = pipeline
+        .run(frame)
+        .map_err(|e| CaptureFailure::Unknown(format!("pipeline: {e}").into()))?;
+    Ok(CapturedImage {
+        png,
+        observed_at,
+        source,
+    })
 }
 
 /// `GET /ui-bridge/vision/cache/{sha256}` — stream a cached image.
@@ -2507,7 +3125,7 @@ async fn capture_frames(
     supplied: Option<&TextHiddenFrameRequest>,
     ids: Option<Vec<String>>,
     capture: bool,
-) -> (Option<Frame>, Option<String>, TextHidden) {
+) -> (Option<Frame>, Option<CaptureUnknown>, TextHidden) {
     if capture {
         return capture_text_hidden_arm(state).await;
     }
@@ -2515,12 +3133,16 @@ async fn capture_frames(
         Ok(provider) => provider.frame(state).await,
         Err(e) => Err(e),
     }
-    // Soft-fail, but keep the typed code: `CODE: message`.
-    .map_err(|e| e.to_frame_error());
+    // Soft-fail, but keep the typed code: an `UnknownCode` for the frame
+    // observation, and the source's `CODE: message` as its detail.
+    .map_err(|e| frame_source_unknown(&e));
     let (frame, frame_error) = match frame_result {
         Ok(f) => (Some(f), None),
         Err(e) => {
-            warn!("vision: frame capture failed, continuing snapshot-only: {e}");
+            warn!(
+                "vision: frame capture failed ({}), continuing snapshot-only: {}",
+                e.code, e.detail
+            );
             (None, Some(e))
         }
     };
@@ -2530,7 +3152,9 @@ async fn capture_frames(
     let Some(frame_a) = frame.as_ref() else {
         let error = format!(
             "frame B is the text-hidden twin of the frame, and no frame was captured ({})",
-            frame_error.as_deref().unwrap_or("no reason given")
+            frame_error
+                .as_ref()
+                .map_or("no reason given", |e| e.detail.as_str())
         );
         return (
             frame,
@@ -2602,7 +3226,7 @@ pub(crate) const VISION_CAPTURE_PERMITS: u32 = 2;
 /// bumps retire any capture cached before the TTL restore.
 async fn capture_text_hidden_arm(
     state: &Arc<ApiState>,
-) -> (Option<Frame>, Option<String>, TextHidden) {
+) -> (Option<Frame>, Option<CaptureUnknown>, TextHidden) {
     use super::text_visibility::{
         capture_text_hidden_pair, restore_after_cancel, schedule_mutation_bump, HideTimes,
         PairLockGuard,
@@ -2667,10 +3291,10 @@ async fn capture_text_hidden_arm(
 /// does not pair with frame A ([`pair_backends_agree`]).
 fn text_hidden_from_pair(
     out: super::text_visibility::TextHiddenPair<Frame>,
-) -> (Option<Frame>, Option<String>, TextHidden) {
+) -> (Option<Frame>, Option<CaptureUnknown>, TextHidden) {
     let (frame, frame_error) = match out.frame_a {
         Ok(f) => (Some(f), None),
-        Err(e) => (None, Some(e)),
+        Err(e) => (None, Some(CaptureUnknown::from(e))),
     };
     let (frame_b, error) = match (out.frame_b, frame.as_ref()) {
         (Ok(b), Some(a)) => match pair_backends_agree(a, &b) {
@@ -2829,6 +3453,20 @@ impl RequestHints for AnalyzeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzeResponse {
     pub analyzer: qontinui_vision_core::Analyzer,
+    /// Where this answer came from, in the Observation envelope's provenance
+    /// shape (every key always present). `producer` is
+    /// `vision-core/<analyzer>` at the linked vision-core version;
+    /// `coverage` restates the verdict (`considered: 1`; `checked` is
+    /// `measured: 1`, while `degraded` and `blocked` are `measured: 0` and
+    /// name the analyzer as the unmeasured dimension with the verdict's code,
+    /// so `measured + Σ unmeasured.count == considered` always holds);
+    /// `observedAt` is the frame's capture time for the pixel analyzers
+    /// (color, dynamic, image) and `null` for the snapshot-only ones, whose
+    /// snapshot carries no time; `confidence` is the weakest finding
+    /// confidence, `null` when every finding was deduced; `cache` is `null`
+    /// (no cache); `source` is the `snapshotAttribution` object. The verdict
+    /// itself stays in `verdict`.
+    pub provenance: Provenance,
     pub findings: Vec<qontinui_vision_core::Finding>,
     /// The analyzer's own verdict on whether its preconditions were met.
     ///
@@ -2862,15 +3500,16 @@ pub struct AnalyzeResponse {
     /// value is not by itself a trust signal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<qontinui_vision_core::SnapshotCoverage>,
-    /// `None` when no frame could be captured. The snapshot-only analyzers
-    /// (layout, typography, elements) still ran; see `frame_error`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame: Option<AnalyzedFrameInfo>,
-    /// Why frame capture failed, when it did. Always reported rather than
-    /// swallowed — a caller must be able to tell "the pixels agreed" from
-    /// "there were no pixels".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_error: Option<String>,
+    /// The frame this call captured, as ONE observation with three states.
+    /// It replaced an optional frame plus a separate error-string key — two
+    /// keys that could disagree, and an omitted frame read the same as an
+    /// older build. `measured` carries the frame's provenance
+    /// (`provenance.observedAt` = its capture time); `unknown` carries why
+    /// there were no pixels (`app_unreachable`, `producer_failed`, or
+    /// `input_missing` for a `target` that cannot supply a frame), with the
+    /// frame source's `CODE: message` as `unknown.detail`. The snapshot-only
+    /// analyzers (layout, typography, elements) ran either way.
+    pub frame: Observation<AnalyzedFrameInfo>,
     /// When this analyzer finished, on the runner's clock. Stamped the
     /// instant [`qontinui_vision_core::analyzers::run`] returns.
     ///
@@ -2952,7 +3591,9 @@ pub struct AnalyzedFrameInfo {
     ///
     /// Never absent. Every [`FrameSource`] the runner constructs stamps it,
     /// so a frame that exists has a capture time; a frame that does not
-    /// exist is reported as an absent `frame` plus a `frameError`.
+    /// exist is reported as a `frame` observation with `status: "unknown"`
+    /// (its `unknown.code` and `unknown.detail` say why), which carries no
+    /// value and therefore no `capturedAt`.
     pub captured_at: chrono::DateTime<chrono::Utc>,
     /// Device pixel ratio of the capture: `1.0` unscaled, `2.0` Retina. The
     /// snapshot's geometry is in CSS pixels while the frame's is in device
@@ -3012,10 +3653,11 @@ impl AnalyzeResponse {
         analyzer: qontinui_vision_core::Analyzer,
         result: qontinui_vision_core::AnalyzerResult,
         frame: Option<&Frame>,
-        frame_error: Option<String>,
+        frame_error: Option<CaptureUnknown>,
         snapshot: Option<&qontinui_vision_core::ElementSnapshot>,
         evaluated_at: chrono::DateTime<chrono::Utc>,
     ) -> Self {
+        let frame = frame_observation(frame, frame_error.as_ref());
         // Destructured exhaustively, with no `..`, so a field vision-core
         // adds to `AnalyzerResult` fails THIS build until it is either
         // forwarded or deliberately dropped here. `image_values` is the
@@ -3029,13 +3671,21 @@ impl AnalyzeResponse {
             findings,
             image_values,
         } = result;
+        let provenance = analyze_provenance(
+            analyzer,
+            &verdict,
+            &findings,
+            &frame,
+            snapshot,
+            evaluated_at,
+        );
         Self {
             analyzer,
+            provenance,
             findings,
             verdict,
             coverage,
-            frame: frame.map(AnalyzedFrameInfo::of),
-            frame_error,
+            frame,
             evaluated_at,
             snapshot_attribution: SnapshotAttribution::of(snapshot),
             image_values,
@@ -3264,15 +3914,27 @@ impl RequestHints for AssertRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AssertResponse {
     pub results: Vec<qontinui_vision_core::AssertionResult>,
-    pub all_passed: bool,
-    /// Why frame capture failed, when it did. Most assertions evaluate from
-    /// the snapshot and are untouched by it, but the pixel-reading image
-    /// assertions answer `unknown` without one (a slot placeholder marker can
-    /// still fail `no_placeholder_images`) — so it must be visible, not
-    /// inferred from a missing field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_error: Option<String>,
-    /// Provenance of the frame this call captured, when it captured one.
+    /// The whole call's verdict, three-way, by fixed precedence: `failed` if
+    /// any assertion failed, else `unknown` if any could not be evaluated,
+    /// else `passed`. An EMPTY assertion list is `unknown` — nothing was
+    /// evaluated, so nothing held. Replaced a two-state boolean, under which
+    /// `false` could not say whether anything actually FAILED.
+    pub outcome: qontinui_vision_core::AssertionOutcome,
+    /// How many results landed in each outcome.
+    pub outcome_counts: OutcomeCounts,
+    /// Where this answer came from, in the Observation envelope's provenance
+    /// shape. `producer` is `vision-core/assertions` at the linked
+    /// vision-core version; `coverage` counts assertions (`considered` = all,
+    /// `measured` = passed + failed, one unmeasured `assertion` entry per
+    /// unknown code); `observedAt` is the frame's capture time when a frame
+    /// was captured (the image assertions read it) and `null` otherwise — the
+    /// snapshot carries no time; `confidence` is the weakest result
+    /// confidence, `null` when every verdict was deduced; `cache` is `null`;
+    /// `source` is the `snapshotAttribution` object.
+    pub provenance: Provenance,
+    /// The frame this call captured, as ONE observation (see
+    /// [`AnalyzeResponse::frame`]); it replaced an optional frame plus a
+    /// separate error-string key.
     ///
     /// Only the L1 image assertions read the frame (`image_palette_within`,
     /// `no_near_duplicate_images`, `no_placeholder_images`,
@@ -3287,12 +3949,11 @@ pub struct AssertResponse {
     /// reported either way, because a caller cannot otherwise tell what the
     /// runner was looking at when it answered.
     ///
-    /// `None` states that no frame was captured, and `frameError` says why.
-    /// Same build-marker caveat as `coverage` below: the key is omitted
-    /// rather than `null`, so read `snapshotAttribution` first to know
-    /// whether the omission is a statement or an older build.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame: Option<AnalyzedFrameInfo>,
+    /// `status: "unknown"` states that no frame was captured, and
+    /// `unknown.code` / `unknown.detail` say why. The pixel-reading image
+    /// assertions answer `unknown` without one (a slot placeholder marker can
+    /// still fail `no_placeholder_images`).
+    pub frame: Observation<AnalyzedFrameInfo>,
     /// What the evaluator actually had to work with, computed from the
     /// snapshot itself rather than from any producer's claim — the same
     /// [`qontinui_vision_core::SnapshotCoverage::of`] the analyze path uses,
@@ -3481,14 +4142,18 @@ impl AssertResponse {
         results: Vec<qontinui_vision_core::AssertionResult>,
         snapshot: Option<&qontinui_vision_core::ElementSnapshot>,
         frame: Option<&Frame>,
-        frame_error: Option<String>,
+        frame_error: Option<CaptureUnknown>,
         evaluated_at: chrono::DateTime<chrono::Utc>,
     ) -> Self {
+        let frame = frame_observation(frame, frame_error.as_ref());
+        let outcome_counts = OutcomeCounts::of(&results);
+        let provenance = assert_provenance(&results, &frame, snapshot, evaluated_at);
         Self {
-            all_passed: results.iter().all(|r| r.passed),
+            outcome: outcome_counts.outcome(),
+            outcome_counts,
+            provenance,
             results,
-            frame_error,
-            frame: frame.map(AnalyzedFrameInfo::of),
+            frame,
             // The same function the analyze path calls, over the snapshot
             // this handler already holds: pure, O(elements), and it cannot
             // fail. A second implementation here would be free to drift from
@@ -3512,6 +4177,182 @@ impl AssertResponse {
         self.text_visibility = text_hidden.run;
         self
     }
+}
+
+/// Project a capture attempt onto the wire as an observation, stamped now.
+///
+/// `measured`: the frame's [`AnalyzedFrameInfo`], `observedAt` = its capture
+/// time, `source` = [`frame_source_projection`]. `unknown`: the
+/// [`CaptureUnknown`]'s code with its detail, and `observedAt: null` (no
+/// sample was taken). Neither a frame nor a reason (no capture was asked for)
+/// is `unknown{producer_not_run}`.
+fn frame_observation(
+    frame: Option<&Frame>,
+    error: Option<&CaptureUnknown>,
+) -> Observation<AnalyzedFrameInfo> {
+    let evaluated_at = chrono::Utc::now();
+    let producer = runner_producer(FRAME_PRODUCER_ID);
+    match (frame, error) {
+        (Some(f), _) => Observation::measured(
+            AnalyzedFrameInfo::of(f),
+            Provenance::new(producer, evaluated_at, ObservationCoverage::full(1))
+                .with_observed_at(f.source.captured_at)
+                .with_source(frame_source_projection(f)),
+        ),
+        (None, Some(e)) => Observation::unknown(
+            e.code,
+            format!("frame capture failed: {}", e.detail),
+            Provenance::new(producer, evaluated_at, ObservationCoverage::default()),
+        ),
+        (None, None) => Observation::unknown(
+            UnknownCode::ProducerNotRun,
+            "no frame capture was attempted",
+            Provenance::new(producer, evaluated_at, ObservationCoverage::default()),
+        ),
+    }
+}
+
+/// Per-outcome tally of an assert call's results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeCounts {
+    pub passed: u64,
+    pub failed: u64,
+    pub unknown: u64,
+}
+
+impl OutcomeCounts {
+    fn of(results: &[qontinui_vision_core::AssertionResult]) -> Self {
+        let mut c = Self::default();
+        for r in results {
+            match r.outcome {
+                qontinui_vision_core::AssertionOutcome::Passed => c.passed += 1,
+                qontinui_vision_core::AssertionOutcome::Failed => c.failed += 1,
+                qontinui_vision_core::AssertionOutcome::Unknown => c.unknown += 1,
+            }
+        }
+        c
+    }
+
+    /// Fixed precedence failed > unknown > passed; zero results is `unknown`.
+    fn outcome(&self) -> qontinui_vision_core::AssertionOutcome {
+        use qontinui_vision_core::AssertionOutcome as O;
+        if self.failed > 0 {
+            O::Failed
+        } else if self.unknown > 0 || self.passed == 0 {
+            O::Unknown
+        } else {
+            O::Passed
+        }
+    }
+}
+
+/// The `snapshotAttribution` object, as a provenance `source`.
+fn attribution_source(
+    snapshot: Option<&qontinui_vision_core::ElementSnapshot>,
+) -> Option<Map<String, Value>> {
+    match serde_json::to_value(SnapshotAttribution::of(snapshot)) {
+        Ok(Value::Object(m)) => Some(m),
+        _ => None,
+    }
+}
+
+/// The weakest of a set of reported confidences; `None` when none was
+/// reported (every item was a deduction).
+fn weakest_confidence(cs: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    cs.flatten().map(model_confidence).reduce(f64::min)
+}
+
+fn analyze_provenance(
+    analyzer: qontinui_vision_core::Analyzer,
+    verdict: &qontinui_vision_core::AnalyzerVerdict,
+    findings: &[qontinui_vision_core::Finding],
+    frame: &Observation<AnalyzedFrameInfo>,
+    snapshot: Option<&qontinui_vision_core::ElementSnapshot>,
+    evaluated_at: chrono::DateTime<chrono::Utc>,
+) -> Provenance {
+    use qontinui_vision_core::{Analyzer as A, AnalyzerVerdict as V};
+    let coverage = match verdict {
+        V::Checked => ObservationCoverage::full(1),
+        // Degraded: the findings stand, but the question was not measured IN
+        // FULL, so it counts as unmeasured — `measured + Σ unmeasured.count ==
+        // considered`. The verdict, not the coverage, separates degraded from
+        // blocked.
+        V::Degraded { code, .. } | V::Blocked { code, .. } => ObservationCoverage {
+            considered: 1,
+            measured: 0,
+            unmeasured: vec![UnmeasuredDimension::new(analyzer.name(), 1, *code)],
+        },
+    };
+    // No `_` arm: a new analyzer must decide whether it reads the frame.
+    let reads_frame = match analyzer {
+        A::Color | A::Dynamic | A::Image => true,
+        A::Layout | A::Typography | A::Elements => false,
+    };
+    let mut p = Provenance::new(Producer::vision_core(analyzer), evaluated_at, coverage);
+    if reads_frame {
+        if let Some(at) = frame.provenance().observed_at {
+            p = p.with_observed_at(at);
+        }
+    }
+    if let Some(c) = weakest_confidence(findings.iter().map(|f| f.confidence)) {
+        p = p.with_confidence(c);
+    }
+    if let Some(src) = attribution_source(snapshot) {
+        p = p.with_source(src);
+    }
+    p
+}
+
+fn assert_provenance(
+    results: &[qontinui_vision_core::AssertionResult],
+    frame: &Observation<AnalyzedFrameInfo>,
+    snapshot: Option<&qontinui_vision_core::ElementSnapshot>,
+    evaluated_at: chrono::DateTime<chrono::Utc>,
+) -> Provenance {
+    let mut by_code: Vec<(UnknownCode, u64)> = Vec::new();
+    let mut measured = 0u64;
+    for r in results {
+        if r.outcome == qontinui_vision_core::AssertionOutcome::Unknown {
+            // vision-core sets a code on every unknown outcome; a result that
+            // arrives without one is counted as `not_reported` rather than
+            // dropped, so the coverage sum still holds.
+            let code = r.code.unwrap_or(UnknownCode::NotReported);
+            match by_code.iter_mut().find(|(c, _)| *c == code) {
+                Some((_, n)) => *n += 1,
+                None => by_code.push((code, 1)),
+            }
+        } else {
+            measured += 1;
+        }
+    }
+    let coverage = ObservationCoverage {
+        considered: results.len() as u64,
+        measured,
+        unmeasured: by_code
+            .into_iter()
+            .map(|(code, n)| UnmeasuredDimension::new("assertion", n, code))
+            .collect(),
+    };
+    let mut p = Provenance::new(assertions_producer(), evaluated_at, coverage);
+    if let Some(at) = frame.provenance().observed_at {
+        p = p.with_observed_at(at);
+    }
+    if let Some(c) = weakest_confidence(results.iter().map(|r| r.confidence)) {
+        p = p.with_confidence(c);
+    }
+    if let Some(src) = attribution_source(snapshot) {
+        p = p.with_source(src);
+    }
+    p
+}
+
+/// `vision-core/assertions` at the linked vision-core version. The crate
+/// stamps its own version only through [`Producer::vision_core`], so the
+/// version is read from there rather than duplicated here.
+fn assertions_producer() -> Producer {
+    let version = Producer::vision_core(qontinui_vision_core::Analyzer::Layout).version;
+    Producer::new("vision-core/assertions", version)
 }
 
 #[derive(Debug, Deserialize)]
@@ -4667,7 +5508,7 @@ mod tests {
             qontinui_vision_core::Analyzer::Layout,
             result,
             None,
-            Some("Runner window not found".to_string()),
+            Some(CaptureUnknown::from("Runner window not found".to_string())),
             Some(&snapshot),
             chrono::Utc::now(),
         ))
@@ -4682,11 +5523,31 @@ mod tests {
             v["snapshotAttribution"]["snapshotId"], "ubs2_blocked",
             "the caller's snapshot id must reach the wire even under a Blocked verdict"
         );
-        assert!(
-            v.get("frame").is_none(),
-            "no frame was captured, so `frame` must be omitted; frameError says why"
+        assert_eq!(
+            v["frame"]["status"], "unknown",
+            "no frame was captured, so `frame` is an unknown observation: {v}"
         );
-        assert_eq!(v["frameError"], "Runner window not found");
+        assert_eq!(v["frame"]["unknown"]["code"], "producer_failed");
+        assert!(v["frame"]["unknown"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("Runner window not found")));
+        assert!(v["frame"].get("value").is_none());
+        assert!(v["frame"]["provenance"]["observedAt"].is_null());
+        assert!(
+            v.get("frameError").is_none(),
+            "the error-string key is gone"
+        );
+        assert_eq!(v["provenance"]["producer"]["id"], "vision-core/layout");
+        assert_eq!(v["provenance"]["coverage"]["measured"], 0);
+        assert_eq!(
+            v["provenance"]["coverage"]["unmeasured"][0]["code"],
+            "input_missing"
+        );
+        assert!(v["provenance"]["evaluatedAt"].is_string());
+        assert!(
+            v["provenance"]["observedAt"].is_null(),
+            "layout reads no frame, so the analysis has no sample time"
+        );
     }
 
     /// The analyze handler's frame projection must be the NAMED one. A
@@ -4720,11 +5581,21 @@ mod tests {
         ))
         .expect("serialize");
 
-        assert_eq!(v["frame"]["width"], 8);
-        assert_eq!(v["frame"]["scaleFactor"], 1.5);
-        assert_eq!(v["frame"]["kind"], "window");
-        assert_eq!(v["frame"]["captureBackend"], "Webview2CapturePreview");
-        assert!(v["frame"]["capturedAt"].is_string());
+        assert_eq!(v["frame"]["status"], "measured");
+        let fv = &v["frame"]["value"];
+        assert_eq!(fv["width"], 8);
+        assert_eq!(fv["scaleFactor"], 1.5);
+        assert_eq!(fv["kind"], "window");
+        assert_eq!(fv["captureBackend"], "Webview2CapturePreview");
+        assert!(fv["capturedAt"].is_string());
+        assert_eq!(
+            v["frame"]["provenance"]["observedAt"], fv["capturedAt"],
+            "the frame observation's observedAt IS the frame's capture time"
+        );
+        assert_eq!(
+            v["provenance"]["observedAt"], fv["capturedAt"],
+            "color reads the frame, so the analysis is dated by it"
+        );
         assert_eq!(v["snapshotAttribution"]["state"], "absent");
     }
 
@@ -4854,13 +5725,15 @@ mod tests {
         assert_eq!(with_snapshot["coverage"]["elements"], 1);
         assert_eq!(with_snapshot["coverage"]["withGeometry"], 1);
         assert!(with_snapshot["evaluatedAt"].is_string());
-        // NOTE: `allPassed` is `true` over an EMPTY assertion list, because
-        // `.all()` on an empty iterator is vacuously true. Pre-existing
-        // behaviour, unchanged here — but it is a vacuous pass on the one
-        // path that has no `AnalyzerVerdict` to qualify it, and it is
-        // asserted so the next reader sees it rather than rediscovering it
-        // from a green gate.
-        assert_eq!(with_snapshot["allPassed"], true);
+        // An EMPTY assertion list is `unknown`: nothing was evaluated, so
+        // nothing held. The two-state `allPassed` answered a vacuous `true`
+        // here (`.all()` over an empty iterator).
+        assert!(with_snapshot.get("allPassed").is_none());
+        assert_eq!(with_snapshot["outcome"], "unknown");
+        assert_eq!(
+            with_snapshot["outcomeCounts"],
+            serde_json::json!({"passed": 0, "failed": 0, "unknown": 0})
+        );
         assert_eq!(
             with_snapshot["snapshotAttribution"]["state"],
             "unattributed"
@@ -4909,11 +5782,16 @@ mod tests {
         ))
         .expect("serialize");
 
-        assert_eq!(v["frame"]["kind"], "device");
-        assert!(v["frame"]["capturedAt"].is_string());
+        assert_eq!(v["frame"]["status"], "measured");
+        assert_eq!(v["frame"]["value"]["kind"], "device");
+        assert!(v["frame"]["value"]["capturedAt"].is_string());
         assert!(
-            v["frame"].get("captureBackend").is_none(),
+            v["frame"]["value"].get("captureBackend").is_none(),
             "a device frame names no runner-window backend, on either route"
+        );
+        assert_eq!(
+            v["provenance"]["observedAt"], v["frame"]["value"]["capturedAt"],
+            "a captured frame dates the assert answer"
         );
     }
 
@@ -6492,6 +7370,741 @@ mod text_hidden_tests {
         .unwrap();
         for key in ["textHiddenFrame", "textHiddenFrameError", "textVisibility"] {
             assert!(plain.get(key).is_none(), "{key}: {plain}");
+        }
+    }
+}
+
+/// Plan `2026-09-20-ui-bridge-observations-distinguish-cannot-see-from-not-present-and-carry-provenance`,
+/// Phase 2: the four vision observation routes answer the `Observation`
+/// envelope. Each test here fails on the pre-change code (which had no
+/// envelope, answered a model failure as a 500, and carried no times).
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sample_time() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-09-30T10:00:00Z")
+            .expect("fixed time")
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn image(observed_at: chrono::DateTime<chrono::Utc>) -> CapturedImage {
+        let frame = Frame::from_rgba(
+            RgbaImage::new(2, 2),
+            FrameSource {
+                kind: qontinui_vision_core::FrameSourceKind::Synthetic,
+                scale_factor: 1.0,
+                captured_at: observed_at,
+                capture_backend: None,
+            },
+        );
+        let mut source = frame_source_projection(&frame);
+        source.insert("target".into(), Value::Null);
+        source.insert("crop".into(), Value::Null);
+        CapturedImage {
+            png: vec![0x89, b'P', b'N', b'G'],
+            observed_at,
+            source,
+        }
+    }
+
+    /// A chat-completions stub answering every call with `content`, counting
+    /// calls in `hits`.
+    async fn stub_model(content: &'static str, hits: Arc<AtomicUsize>) -> String {
+        let app: Router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "content": content } }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// An endpoint nothing listens on: bind an ephemeral port, then release it.
+    fn closed_port_endpoint() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = l.local_addr().expect("addr");
+        drop(l);
+        format!("http://{addr}")
+    }
+
+    async fn extract_against(endpoint: &str, min_conf: f64) -> Observation<ExtractValue> {
+        let client = OcrClient::new(endpoint, "paddleocr");
+        run_extract(&client, Ok(image(sample_time())), min_conf).await
+    }
+
+    fn envelope_wire<T: Serialize>(obs: &Observation<T>) -> serde_json::Value {
+        serde_json::to_value(ApiResponse::success(obs)).expect("serialize")["data"].clone()
+    }
+
+    /// Every provenance key is always present — `null` is a statement.
+    fn assert_full_provenance(v: &serde_json::Value) {
+        let p = v["provenance"]
+            .as_object()
+            .unwrap_or_else(|| panic!("provenance must be an object: {v}"));
+        let keys: std::collections::BTreeSet<&str> = p.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "cache",
+                "confidence",
+                "coverage",
+                "evaluatedAt",
+                "observedAt",
+                "producer",
+                "source"
+            ]
+            .into_iter()
+            .collect(),
+            "a provenance key was dropped or renamed: {v}"
+        );
+    }
+
+    /// The OCR endpoint is a closed port: `unknown{producer_failed}` with NO
+    /// `value` key, inside a success envelope (an unknown is an answer) —
+    /// where it used to be a 500 with prose.
+    #[tokio::test]
+    async fn closed_ocr_port_is_unknown_producer_failed_with_no_value() {
+        let obs = extract_against(&closed_port_endpoint(), 0.5).await;
+        let resp = serde_json::to_value(ApiResponse::success(&obs)).expect("serialize");
+        assert_eq!(resp["success"], true, "an unknown is an answer: {resp}");
+        let v = &resp["data"];
+        assert_eq!(v["status"], "unknown");
+        assert_eq!(v["unknown"]["code"], "producer_failed");
+        assert!(
+            v.get("value").is_none(),
+            "no `value` key on an unknown: {v}"
+        );
+        assert_eq!(v["provenance"]["producer"]["id"], EXTRACT_PRODUCER_ID);
+        assert_eq!(
+            v["provenance"]["observedAt"], "2026-09-30T10:00:00Z",
+            "the frame WAS sampled; only the model failed"
+        );
+        assert_full_provenance(v);
+    }
+
+    /// No text and "every block under the floor" were one wire shape
+    /// (`blocks: []`); they must now differ: `absent` vs
+    /// `unknown{below_confidence_floor}`.
+    #[tokio::test]
+    async fn extract_no_blocks_is_absent() {
+        let none = stub_model("[]", Arc::new(AtomicUsize::new(0))).await;
+        let absent = envelope_wire(&extract_against(&none, 0.5).await);
+        assert_eq!(absent["status"], "absent", "{absent}");
+        assert!(absent.get("value").is_none());
+        assert!(absent.get("unknown").is_none());
+        assert_eq!(
+            absent["provenance"]["coverage"],
+            serde_json::json!({"considered": 1, "measured": 1, "unmeasured": []}),
+            "absent rests on the one region the model read in full"
+        );
+        assert_full_provenance(&absent);
+    }
+
+    #[tokio::test]
+    async fn extract_all_blocks_below_min_confidence_is_unknown_below_confidence_floor() {
+        let low = stub_model(
+            r#"[{"bbox":{"x":0,"y":0,"w":10,"h":10},"text":"Save","confidence":0.1},
+                {"bbox":{"x":0,"y":20,"w":10,"h":10},"text":"Cancel","confidence":0.1}]"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let floor = envelope_wire(&extract_against(&low, 0.5).await);
+        assert_eq!(floor["status"], "unknown", "{floor}");
+        assert_eq!(floor["unknown"]["code"], "below_confidence_floor");
+        assert!(floor.get("value").is_none());
+        assert_eq!(
+            floor["provenance"]["coverage"],
+            serde_json::json!({
+                "considered": 2,
+                "measured": 0,
+                "unmeasured": [{"dimension": "text", "count": 2, "code": "below_confidence_floor"}]
+            })
+        );
+
+        // With the floor lowered, the same two blocks are measured and none
+        // is dropped — the unknown really was the floor's doing.
+        let lowered = envelope_wire(&extract_against(&low, 0.05).await);
+        assert_eq!(lowered["status"], "measured");
+        assert_eq!(lowered["value"]["dropped"]["belowConfidence"], 0);
+        assert_eq!(lowered["value"]["blocks"].as_array().map(Vec::len), Some(2));
+
+        // Partly under the floor: measured, degraded, and counted.
+        let mixed = stub_model(
+            r#"[{"bbox":{"x":0,"y":0,"w":10,"h":10},"text":"Save","confidence":0.9},
+                {"bbox":{"x":0,"y":20,"w":10,"h":10},"text":"Cancel","confidence":0.1}]"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let degraded = envelope_wire(&extract_against(&mixed, 0.5).await);
+        assert_eq!(degraded["status"], "measured");
+        assert_eq!(degraded["value"]["dropped"]["belowConfidence"], 1);
+        assert_eq!(degraded["value"]["aggregateText"], "Save");
+        assert_eq!(degraded["provenance"]["confidence"], 0.9);
+        assert_eq!(
+            degraded["provenance"]["coverage"]["unmeasured"][0]["count"],
+            1
+        );
+    }
+
+    /// A reply that is not the JSON the model was asked for is the MODEL's
+    /// failure, typed as such.
+    #[tokio::test]
+    async fn unparseable_ocr_reply_is_model_reply_unparseable() {
+        let endpoint = stub_model("not json", Arc::new(AtomicUsize::new(0))).await;
+        let v = envelope_wire(&extract_against(&endpoint, 0.5).await);
+        assert_eq!(v["status"], "unknown");
+        assert_eq!(v["unknown"]["code"], "model_reply_unparseable");
+        assert!(v.get("value").is_none());
+    }
+
+    /// A capture that was attempted and failed is `producer_failed` (the
+    /// detail names the capture), with no sample time — nothing was sampled.
+    #[tokio::test]
+    async fn extract_producer_failure_is_unknown_producer_failed() {
+        let client = OcrClient::new(closed_port_endpoint(), "paddleocr");
+        let v = envelope_wire(
+            &run_extract(
+                &client,
+                Err("Runner window not found".to_string().into()),
+                0.5,
+            )
+            .await,
+        );
+        assert_eq!(v["status"], "unknown");
+        assert_eq!(v["unknown"]["code"], "producer_failed");
+        assert!(v["unknown"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("frame capture failed")));
+        assert!(v["provenance"]["observedAt"].is_null());
+        assert!(v["provenance"]["evaluatedAt"].is_string());
+        assert_full_provenance(&v);
+    }
+
+    /// Frame-source failures are classified by VARIANT: an unreachable app is
+    /// `app_unreachable`, a failed capture `producer_failed`, and a target
+    /// that does not resolve keeps its typed non-2xx refusal on the model
+    /// routes (it is the request that is wrong).
+    #[test]
+    fn frame_source_failures_classify_by_variant() {
+        use super::super::vision_frame_source::FrameSourceError as E;
+        let unreachable = E::Unreachable {
+            message: "app 'x' did not answer".into(),
+            code: "APP_UNREACHABLE",
+            retryable: None,
+        };
+        match frame_source_failure(&unreachable) {
+            CaptureFailure::Unknown(u) => {
+                assert_eq!(u.code, UnknownCode::AppUnreachable);
+                assert!(u.detail.starts_with("APP_UNREACHABLE: "), "{}", u.detail);
+            }
+            CaptureFailure::Request(_) => panic!("an unreachable app is not a bad request"),
+        }
+        match frame_source_failure(&E::RunnerCapture("xcap: boom".into())) {
+            CaptureFailure::Unknown(u) => assert_eq!(u.code, UnknownCode::ProducerFailed),
+            CaptureFailure::Request(_) => panic!("a failed capture is not a bad request"),
+        }
+        match frame_source_failure(&E::UnknownTarget("phone".into())) {
+            CaptureFailure::Request((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            CaptureFailure::Unknown(_) => panic!("an unknown target is the caller's error"),
+        }
+        // On the soft-failing frame observation (analyze/assert) the same
+        // unknown target is a missing input, never `producer_failed`.
+        assert_eq!(
+            frame_source_unknown(&E::UnknownTarget("phone".into())).code,
+            UnknownCode::InputMissing
+        );
+    }
+
+    /// Every answer that LOOKED carries both times: `observedAt` (the frame's
+    /// capture time) and `evaluatedAt` (when the producer ran) — on extract
+    /// measured and absent, on describe, and on the analyze/assert frame.
+    #[tokio::test]
+    async fn every_successful_response_carries_observed_at_and_evaluated_at() {
+        let some = stub_model(
+            r#"[{"bbox":{"x":0,"y":0,"w":10,"h":10},"text":"Save","confidence":0.9}]"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let none = stub_model("[]", Arc::new(AtomicUsize::new(0))).await;
+        let prose = stub_model("A login form.", Arc::new(AtomicUsize::new(0))).await;
+        let answers = [
+            envelope_wire(&extract_against(&some, 0.5).await),
+            envelope_wire(&extract_against(&none, 0.5).await),
+            envelope_wire(
+                &run_describe(
+                    &VlmClient::new(prose, "vlm"),
+                    Ok(image(sample_time())),
+                    None,
+                    256,
+                )
+                .await,
+            ),
+        ];
+        for v in &answers {
+            assert_ne!(v["status"], "unknown", "{v}");
+            assert_eq!(v["provenance"]["observedAt"], "2026-09-30T10:00:00Z", "{v}");
+            let evaluated = v["provenance"]["evaluatedAt"]
+                .as_str()
+                .unwrap_or_else(|| panic!("evaluatedAt must be a string: {v}"));
+            let evaluated = chrono::DateTime::parse_from_rfc3339(evaluated).expect("rfc3339");
+            assert!(evaluated >= sample_time(), "evaluated after observed: {v}");
+            assert_full_provenance(v);
+        }
+
+        let frame = Frame::from_rgba(
+            RgbaImage::new(2, 2),
+            FrameSource {
+                kind: qontinui_vision_core::FrameSourceKind::Synthetic,
+                scale_factor: 1.0,
+                captured_at: sample_time(),
+                capture_backend: None,
+            },
+        );
+        let analyze = serde_json::to_value(AnalyzeResponse::of(
+            qontinui_vision_core::Analyzer::Color,
+            qontinui_vision_core::AnalyzerResult::checked(None, vec![]),
+            Some(&frame),
+            None,
+            None,
+            chrono::Utc::now(),
+        ))
+        .expect("serialize");
+        let assert = serde_json::to_value(AssertResponse::of(
+            vec![],
+            None,
+            Some(&frame),
+            None,
+            chrono::Utc::now(),
+        ))
+        .expect("serialize");
+        for v in [&analyze, &assert] {
+            assert_full_provenance(v);
+            assert_full_provenance(&v["frame"]);
+            assert_eq!(v["frame"]["status"], "measured", "{v}");
+            assert_eq!(
+                v["frame"]["provenance"]["observedAt"],
+                "2026-09-30T10:00:00Z"
+            );
+            assert_eq!(v["provenance"]["observedAt"], "2026-09-30T10:00:00Z");
+            assert!(v["provenance"]["evaluatedAt"].is_string());
+            assert!(v.get("frameError").is_none() && v.get("allPassed").is_none());
+        }
+    }
+
+    /// Two identical extract calls: the second is served from the cache, says
+    /// so, states WHEN it was stored, and keeps the FIRST call's `observedAt`
+    /// — the model is not called again.
+    #[tokio::test]
+    async fn cache_hit_reports_its_stored_age_and_the_original_observed_at() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let endpoint = stub_model(
+            r#"[{"bbox":{"x":0,"y":0,"w":10,"h":10},"text":"Save","confidence":0.9}]"#,
+            hits.clone(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache =
+            qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+        let key = qontinui_vision_core::sha256_of(b"v=2|extract|test");
+        let client = OcrClient::new(endpoint, "paddleocr");
+
+        let call = || async {
+            serve_cached_observation::<_, std::convert::Infallible, _, _>(
+                &cache,
+                &key,
+                false,
+                "vision/extract",
+                answer_is_cacheable,
+                || async {
+                    // A fresh sample time per call: a second call that re-ran
+                    // capture would carry a different observedAt.
+                    Ok(run_extract(&client, Ok(image(chrono::Utc::now())), 0.5).await)
+                },
+            )
+            .await
+            .expect("infallible")
+        };
+
+        let first = envelope_wire(&call().await);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let second = envelope_wire(&call().await);
+
+        assert_eq!(first["status"], "measured");
+        assert_eq!(
+            first["provenance"]["cache"],
+            serde_json::json!({"hit": false, "storedAt": null, "keyInputs": ["mutation_id", "request"]})
+        );
+        assert_eq!(second["provenance"]["cache"]["hit"], true);
+        let stored_at = second["provenance"]["cache"]["storedAt"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a hit states when its entry was stored: {second}"));
+        let stored_at = chrono::DateTime::parse_from_rfc3339(stored_at).expect("rfc3339");
+        let observed_at = chrono::DateTime::parse_from_rfc3339(
+            first["provenance"]["observedAt"]
+                .as_str()
+                .expect("observedAt"),
+        )
+        .expect("rfc3339");
+        assert!(stored_at >= observed_at, "stored after it was observed");
+        assert_eq!(
+            second["provenance"]["observedAt"], first["provenance"]["observedAt"],
+            "a hit carries the ORIGINAL observation time, not the time it was served"
+        );
+        assert_eq!(second["value"], first["value"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the model ran once");
+    }
+
+    /// An `unknown` is never cached: a failure to look must not keep being
+    /// served after its cause has gone.
+    #[tokio::test]
+    async fn an_unknown_answer_is_not_cached() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache =
+            qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+        let key = qontinui_vision_core::sha256_of(b"v=2|extract|unknown");
+        let client = OcrClient::new(closed_port_endpoint(), "paddleocr");
+        let _ = serve_cached_observation::<_, std::convert::Infallible, _, _>(
+            &cache,
+            &key,
+            false,
+            "vision/extract",
+            answer_is_cacheable,
+            || async { Ok(run_extract(&client, Ok(image(sample_time())), 0.5).await) },
+        )
+        .await;
+        assert_eq!(cache.stats().entries, 0);
+    }
+
+    /// Describe: prose-only is an `absent` twin, an invalid twin is
+    /// `unknown{model_reply_unparseable}` — the two used to be one omitted
+    /// key — and the caption stands in both. A model failure is
+    /// `producer_failed`.
+    #[tokio::test]
+    async fn describe_keeps_prose_only_and_invalid_twin_apart() {
+        let prose = stub_model("A login form.", Arc::new(AtomicUsize::new(0))).await;
+        let v = envelope_wire(
+            &run_describe(
+                &VlmClient::new(prose, "vlm"),
+                Ok(image(sample_time())),
+                None,
+                256,
+            )
+            .await,
+        );
+        assert_eq!(v["status"], "measured");
+        assert_eq!(v["value"]["description"], "A login form.");
+        assert_eq!(v["value"]["structured"]["status"], "absent");
+        assert!(v["provenance"]["source"]["tokens"].is_null());
+        assert_eq!(v["provenance"]["source"]["model"], "vlm");
+        assert_full_provenance(&v);
+        assert_full_provenance(&v["value"]["structured"]);
+
+        let invalid = stub_model(
+            r#"{"description":"d","structured":{"layout":"sidebar","confidence":0.8}}"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let v = envelope_wire(
+            &run_describe(
+                &VlmClient::new(invalid, "vlm"),
+                Ok(image(sample_time())),
+                None,
+                256,
+            )
+            .await,
+        );
+        assert_eq!(v["status"], "measured");
+        assert_eq!(v["value"]["structured"]["status"], "unknown");
+        assert_eq!(
+            v["value"]["structured"]["unknown"]["code"],
+            "model_reply_unparseable"
+        );
+
+        let failed = envelope_wire(
+            &run_describe(
+                &VlmClient::new(closed_port_endpoint(), "vlm"),
+                Ok(image(sample_time())),
+                None,
+                256,
+            )
+            .await,
+        );
+        assert_eq!(failed["status"], "unknown");
+        assert_eq!(failed["unknown"]["code"], "producer_failed");
+        assert_eq!(failed["provenance"]["producer"]["id"], DESCRIBE_PRODUCER_ID);
+    }
+
+    /// Anti-narrowing pins for the extract value: the exhaustive destructures
+    /// break the build when a field is ADDED; the exact key sets break the
+    /// test when one is DROPPED or renamed on the wire.
+    #[tokio::test]
+    async fn extract_value_reaches_the_wire_field_for_field() {
+        let endpoint = stub_model(
+            r#"[{"bbox":{"x":1,"y":2,"w":3,"h":4},"text":"Save","confidence":0.9}]"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let obs = extract_against(&endpoint, 0.5).await;
+        let ExtractValue {
+            blocks: _,
+            aggregate_text: _,
+            dropped: _,
+        } = obs.value().expect("measured");
+        let vision_ai::DroppedBlocks {
+            below_confidence: _,
+            empty_text: _,
+            deduplicated: _,
+        } = obs.value().expect("measured").dropped;
+        let v = envelope_wire(&obs);
+        let keys = |x: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            x.as_object()
+                .unwrap_or_else(|| panic!("object expected: {x}"))
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let set = |ks: &[&str]| -> std::collections::BTreeSet<String> {
+            ks.iter().map(|k| (*k).to_string()).collect()
+        };
+        assert_eq!(keys(&v), set(&["provenance", "status", "value"]));
+        assert_eq!(
+            keys(&v["value"]),
+            set(&["aggregateText", "blocks", "dropped"])
+        );
+        assert_eq!(
+            keys(&v["value"]["dropped"]),
+            set(&["belowConfidence", "deduplicated", "emptyText"])
+        );
+        assert_eq!(
+            keys(&v["provenance"]["source"]),
+            set(&[
+                "captureBackend",
+                "capturedAt",
+                "crop",
+                "height",
+                "kind",
+                "model",
+                "scaleFactor",
+                "target",
+                "width"
+            ])
+        );
+    }
+
+    /// The fixed outcome precedence failed > unknown > passed, and the
+    /// assertion coverage that names each unknown's code.
+    #[test]
+    fn assert_outcome_follows_failed_over_unknown_over_passed() {
+        use qontinui_vision_core::AssertionOutcome as O;
+        let r = |outcome: O| qontinui_vision_core::AssertionResult {
+            passed: outcome == O::Passed,
+            outcome,
+            code: (outcome == O::Unknown).then_some(UnknownCode::InputMissing),
+            detail: None,
+            assertion: qontinui_vision_core::Assertion::NoOverlap {
+                elements: ["a".to_string(), "b".to_string()],
+                tolerance_px: None,
+            },
+            confidence: None,
+        };
+        let wire = |rs: Vec<qontinui_vision_core::AssertionResult>| {
+            serde_json::to_value(AssertResponse::of(rs, None, None, None, sample_time()))
+                .expect("serialize")
+        };
+        let v = wire(vec![r(O::Passed), r(O::Unknown), r(O::Failed)]);
+        assert_eq!(v["outcome"], "failed");
+        assert_eq!(
+            v["outcomeCounts"],
+            serde_json::json!({"passed": 1, "failed": 1, "unknown": 1})
+        );
+        assert_eq!(
+            v["provenance"]["coverage"],
+            serde_json::json!({
+                "considered": 3,
+                "measured": 2,
+                "unmeasured": [{"dimension": "assertion", "count": 1, "code": "input_missing"}]
+            })
+        );
+        assert_eq!(v["provenance"]["producer"]["id"], "vision-core/assertions");
+        assert_eq!(
+            wire(vec![r(O::Passed), r(O::Unknown)])["outcome"],
+            "unknown"
+        );
+        assert_eq!(wire(vec![r(O::Passed), r(O::Passed)])["outcome"], "passed");
+        assert_eq!(wire(vec![])["outcome"], "unknown");
+    }
+    /// Describe through the cache, the way the handler calls it.
+    async fn describe_cached(
+        cache: &qontinui_vision_core::VisionCache,
+        key: &[u8; 32],
+        client: &VlmClient,
+    ) -> serde_json::Value {
+        envelope_wire(
+            &serve_cached_observation::<_, std::convert::Infallible, _, _>(
+                cache,
+                key,
+                false,
+                "vision/describe",
+                describe_is_cacheable,
+                || async {
+                    Ok(run_describe(client, Ok(image(chrono::Utc::now())), None, 256).await)
+                },
+            )
+            .await
+            .expect("infallible"),
+        )
+    }
+
+    /// A `measured` describe whose nested `structured` twin is `unknown` is a
+    /// partial failure to look: it must not be cached, or the botched twin
+    /// would be served for this key until the page mutates.
+    #[tokio::test]
+    async fn a_measured_describe_with_an_unknown_twin_is_not_cached() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let invalid = stub_model(
+            r#"{"description":"d","structured":{"layout":"sidebar","confidence":0.8}}"#,
+            hits.clone(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache =
+            qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+        let key = qontinui_vision_core::sha256_of(b"v=2|describe|invalid-twin");
+        let client = VlmClient::new(invalid, "vlm");
+
+        let first = describe_cached(&cache, &key, &client).await;
+        assert_eq!(first["status"], "measured");
+        assert_eq!(first["value"]["structured"]["status"], "unknown");
+        assert_eq!(cache.stats().entries, 0, "nothing stored: {first}");
+        let second = describe_cached(&cache, &key, &client).await;
+        assert_eq!(second["provenance"]["cache"]["hit"], false);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "the model ran again");
+    }
+
+    /// The describe cache path: a prose-only answer (twin `absent`) IS cached,
+    /// and the hit round-trips the nested observation with its stored age and
+    /// the original `observedAt`.
+    #[tokio::test]
+    async fn describe_cache_hit_round_trips_the_nested_structured_observation() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let prose = stub_model("A login form.", hits.clone()).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache =
+            qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+        let key = qontinui_vision_core::sha256_of(b"v=2|describe|prose");
+        let client = VlmClient::new(prose, "vlm");
+
+        let first = describe_cached(&cache, &key, &client).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let second = describe_cached(&cache, &key, &client).await;
+        assert_eq!(first["provenance"]["cache"]["hit"], false);
+        assert_eq!(second["provenance"]["cache"]["hit"], true);
+        assert!(second["provenance"]["cache"]["storedAt"].is_string());
+        assert_eq!(
+            second["provenance"]["observedAt"],
+            first["provenance"]["observedAt"]
+        );
+        assert_eq!(second["value"]["description"], "A login form.");
+        assert_eq!(second["value"]["structured"]["status"], "absent");
+        assert_eq!(second["value"], first["value"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the model ran once");
+    }
+
+    /// raw > 0, kept == 0, belowConfidence == 0 (every block was whitespace):
+    /// the model looked at its blocks in full and found no text — `absent`
+    /// over coverage `{considered: raw, measured: raw}`.
+    #[tokio::test]
+    async fn extract_whitespace_only_blocks_is_absent_over_the_raw_blocks() {
+        let blank = stub_model(
+            r#"[{"bbox":{"x":0,"y":0,"w":10,"h":10},"text":"   ","confidence":0.9},
+                {"bbox":{"x":0,"y":20,"w":10,"h":10},"text":"\n","confidence":0.1}]"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let v = envelope_wire(&extract_against(&blank, 0.5).await);
+        assert_eq!(v["status"], "absent", "{v}");
+        assert_eq!(
+            v["provenance"]["coverage"],
+            serde_json::json!({"considered": 2, "measured": 2, "unmeasured": []})
+        );
+    }
+
+    /// An invalid twin degrades the caption: the outer coverage names
+    /// `structured` as the unmeasured dimension, and the sum holds.
+    #[tokio::test]
+    async fn describe_invalid_twin_outer_coverage_names_structured_unmeasured() {
+        let invalid = stub_model(
+            r#"{"description":"d","structured":{"layout":"sidebar","confidence":0.8}}"#,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let v = envelope_wire(
+            &run_describe(
+                &VlmClient::new(invalid, "vlm"),
+                Ok(image(sample_time())),
+                None,
+                256,
+            )
+            .await,
+        );
+        assert_eq!(v["status"], "measured");
+        assert_eq!(
+            v["provenance"]["coverage"],
+            serde_json::json!({
+                "considered": 1,
+                "measured": 0,
+                "unmeasured": [{"dimension": "structured", "count": 1, "code": "model_reply_unparseable"}]
+            })
+        );
+        assert!(
+            v["provenance"]["confidence"].is_null(),
+            "an invalid twin's self-reported number is not stamped"
+        );
+    }
+    /// A VLM reply that is bare JSON `null` / boolean / number / array is no
+    /// caption: describe answers `unknown{model_reply_unparseable}` — never a
+    /// measured caption reading its literal text — and it is not cached.
+    #[tokio::test]
+    async fn a_non_object_non_string_json_reply_is_unparseable_and_not_cached() {
+        for reply in ["null", "true", "42", "[1, 2]"] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let endpoint = stub_model(reply, hits.clone()).await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cache =
+                qontinui_vision_core::VisionCache::new(dir.path(), 8 * 1024 * 1024).expect("cache");
+            let key = qontinui_vision_core::sha256_of(reply.as_bytes());
+            let client = VlmClient::new(endpoint, "vlm");
+
+            let first = describe_cached(&cache, &key, &client).await;
+            assert_eq!(first["status"], "unknown", "{reply}: {first}");
+            assert_eq!(
+                first["unknown"]["code"], "model_reply_unparseable",
+                "{reply}"
+            );
+            assert!(first.get("value").is_none(), "{reply}: {first}");
+            assert_eq!(cache.stats().entries, 0, "{reply}: nothing stored");
+            let second = describe_cached(&cache, &key, &client).await;
+            assert_eq!(second["provenance"]["cache"]["hit"], false, "{reply}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                2,
+                "{reply}: the model ran again"
+            );
         }
     }
 }
