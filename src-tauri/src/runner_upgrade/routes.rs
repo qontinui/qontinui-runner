@@ -338,6 +338,9 @@ pub async fn gather(
                 rehome,
                 listener_api,
                 systemd_unit,
+                secondary: crate::instance::is_secondary()
+                    || crate::instance::primary_port().is_some(),
+                own_pid: std::process::id(),
                 self_managed_fds,
                 pg_schema,
                 open_upgrades,
