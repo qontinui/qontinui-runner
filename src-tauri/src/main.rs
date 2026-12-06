@@ -5663,10 +5663,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // The config-dir repair below decides from the store as
                         // it stood BEFORE this evidence was read, and writes only
                         // while a record still matches that read.
+                        //
+                        // The terminal manager is re-read AFTER the store, so a
+                        // record the snapshot puts on a pane absent from that
+                        // read is on a pane that is really gone: the re-key may
+                        // evict it (a resumed pane over a dead pane's record).
                         let pre_evidence =
                             session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                                 &poll_lifecycle_store,
-                            );
+                            )
+                            .with_live_terminals(poll_tm.list().into_iter().map(|i| i.id));
                         let provider_rows =
                             session::reconcile::compute_provider_rows(&live_ptys, &look).await;
                         let actions = if needs_reconcile {
@@ -5784,7 +5790,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let pre_evidence =
                         session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                             &reconcile_lifecycle_store,
-                        );
+                        )
+                        .with_live_terminals(reconcile_tm.list().into_iter().map(|i| i.id));
                     let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
                     let boot_look =
                         crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;

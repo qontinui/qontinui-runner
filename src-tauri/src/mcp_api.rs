@@ -6596,6 +6596,13 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_retract_intent_attestation",
     "coord_secret_presence",
     "coord_send_message",
+    // The sender's read-back of the messages it sent (delivered_at /
+    // delivered_via / read_at / acked_at / blocked_reason per message): the
+    // messaging family's other sender-side read beside `coord_message_status`.
+    // Read-only, scoped by coord to the caller session it proves from the
+    // injected header; coord's own `send_message` answers name it as the way
+    // to confirm a delivery, so withheld here that advice answered -32601.
+    "coord_sent_messages",
     // Plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account
     // Phase 3: the cross-account session census read (coord grants it via
     // DEVICE_DEFAULT_TOOLS; this list only forwards).
@@ -18134,6 +18141,7 @@ mod coord_mcp_body_gate_tests {
             "coord_inbox",
             "coord_message_status",
             "coord_send_message",
+            "coord_sent_messages",
         ] {
             assert!(coord_mcp_tool_is_allowed(tool), "{tool} must forward");
             assert!(!coord_mcp_withholding_is_deliberate(tool));
