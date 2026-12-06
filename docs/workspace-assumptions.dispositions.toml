@@ -741,7 +741,7 @@ class = "os_bound_tooling"
 file = "src/terminal/migration_identity.rs"
 symbol = "key"
 disposition = "fallback_correct"
-note = "A helper nested in same_config_path's cfg(windows) block that folds case, separators and the \\\\?\\ / \\\\?\\UNC\\ verbatim prefixes before comparing. The enclosing fn has its own cfg(not(windows)) arm (plain, case-sensitive Path equality, so on a case-insensitive macOS volume a case-only difference compares unequal), so every target compares paths."
+note = "A helper nested in same_config_path's cfg(windows) block that folds case, separators and the \\\\?\\ / \\\\?\\UNC\\ verbatim prefixes before comparing. The enclosing fn has its own cfg(not(windows)) arm (Path equality, then for two existing paths device and inode identity, so a case-only spelling on a case-insensitive macOS volume or a symlink is the same dir), so every target compares paths and two spellings of one existing dir are one account everywhere."
 reviewed = [
     "cfg(windows)-only fn `key` has no cfg(not(windows)) sibling in this file",
 ]
