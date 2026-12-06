@@ -433,10 +433,13 @@ pub(crate) async fn launch(
         &crate::settings::get_claude_session_permission(),
     )?;
 
+    // A chosen account is a PIN for this spawn; `None` lets the spawn take its
+    // own pick.
+    let account_pin = account.map(crate::ai_provider::AccountChoice::Pinned);
     let (mut child, preconditions) = crate::agent_runtime::spawn_claude_child(
         &workdir_s,
         &prompt,
-        account.as_deref(),
+        account_pin.as_ref(),
         coord_mcp,
         &args,
         true,
@@ -674,7 +677,11 @@ mod tests {
             .expect("spawn");
         let (args, _) = spawn.split_once(".await").expect("spawn args");
         let args: Vec<&str> = args.split(',').map(str::trim).collect();
-        assert_eq!(args.get(2), Some(&"account.as_deref()"), "{args:?}");
+        assert_eq!(args.get(2), Some(&"account_pin.as_ref()"), "{args:?}");
+        assert!(
+            body.contains("account.map(crate::ai_provider::AccountChoice::Pinned)"),
+            "the chosen account is carried as a pin"
+        );
     }
 
     /// A3: through that gate, an operator's checkout whose `.claude/` the
