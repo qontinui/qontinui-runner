@@ -95,6 +95,7 @@ pub mod names {
     pub const ROLLBACK_GUARD: &str = "rollback_guard";
     pub const PG_SCHEMA: &str = "pg_schema";
     pub const NO_UPGRADE_IN_FLIGHT: &str = "no_upgrade_in_flight";
+    pub const PRIMARY_RUNNER: &str = "primary_runner";
 }
 
 /// How the successor will be started.
@@ -318,6 +319,13 @@ pub struct PreflightInputs<'a> {
     pub listener_api: Result<Option<String>, String>,
     /// This process's systemd user unit.
     pub systemd_unit: Option<String>,
+    /// This runner is a secondary instance (`QONTINUI_INSTANCE_NAME`,
+    /// `QONTINUI_INSTANCE_ROOT` or `QONTINUI_PRIMARY_PORT` set). A secondary
+    /// shares the primary's `current` link and, under systemd, the primary's
+    /// unit cgroup, so it may never upgrade.
+    pub secondary: bool,
+    /// `std::process::id()`, compared with the unit's `MainPID`.
+    pub own_pid: u32,
     /// Listener fds a self-managed handoff would pass
     /// ([`super::listener_fds::registered`]).
     pub self_managed_fds: usize,
@@ -361,6 +369,14 @@ pub fn evaluate(inputs: PreflightInputs<'_>, runner: &dyn CommandRunner) -> Pref
         Some(unit) => RestartPath::Systemd { unit: unit.clone() },
         None => RestartPath::SelfManaged,
     };
+
+    // ── Only the primary, as its unit's main process, may upgrade ─────────
+    checks.push(primary_runner(
+        &restart_path,
+        inputs.secondary,
+        inputs.own_pid,
+        runner,
+    ));
 
     // ── No other upgrade is open ───────────────────────────────────────────
     // A successor still in probation has its own guard armed; a second
@@ -988,6 +1004,46 @@ fn describe_api(api: &Result<Option<String>, String>) -> String {
     }
 }
 
+/// Only the PRIMARY runner may upgrade, and under systemd only as its unit's
+/// main process. A secondary runs from the primary's binary (so the same
+/// `current` link) and, spawned by the primary, inside the primary's unit
+/// cgroup: without this check its upgrade would repoint the primary's
+/// `current`, exit only itself (systemd restarts nothing), never be proven by
+/// a probation, and its guard would then `systemctl --user restart` the
+/// PRIMARY's unit, killing every session that runner holds.
+pub fn primary_runner(
+    path: &RestartPath,
+    secondary: bool,
+    own_pid: u32,
+    runner: &dyn CommandRunner,
+) -> Check {
+    use names::PRIMARY_RUNNER as N;
+    if secondary {
+        return Check::fail(
+            N,
+            "this runner is a secondary instance; only the primary runner may upgrade the shared build",
+        );
+    }
+    match path {
+        RestartPath::SelfManaged => Check::pass(N, "the primary runner, not under a systemd unit"),
+        RestartPath::Systemd { unit } => match sys::systemd_show(runner, unit, "MainPID") {
+            Err(e) => Check::unknown(N, e),
+            Ok(main) => match main.parse::<u32>() {
+                Ok(pid) if pid == own_pid => {
+                    Check::pass(N, format!("this process ({own_pid}) is {unit}'s MainPID"))
+                }
+                Ok(pid) => Check::fail(
+                    N,
+                    format!(
+                        "{unit}'s MainPID is {pid}, not this process ({own_pid}); restarting the unit would restart another runner"
+                    ),
+                ),
+                Err(_) => Check::unknown(N, format!("{unit}'s MainPID read as `{main}`")),
+            },
+        },
+    }
+}
+
 /// The successor will actually start from the candidate: under systemd the
 /// unit restarts on any exit (`Restart=always`), its `ExecStart` runs through
 /// the `current` link, and that link points at the serving build today.
@@ -1256,9 +1312,12 @@ pub(crate) mod tests {
                 f.layout.current_link.display()
             ),
         )
-        .ok("systemd-run", "--version", "systemd 257\n");
+        .ok("systemd-run", "--version", "systemd 257\n")
+        .ok("systemctl", "-p MainPID", "4242\n");
         r
     }
+
+    pub(crate) const TEST_PID: u32 = 4242;
 
     pub(crate) fn inputs<'a>(
         f: &'a Fixture,
@@ -1273,6 +1332,8 @@ pub(crate) mod tests {
             rehome: RehomeOutcome::NothingToRehome,
             listener_api: Ok(None),
             systemd_unit: Some("qontinui-runner.service".into()),
+            secondary: false,
+            own_pid: TEST_PID,
             self_managed_fds: 0,
             pg_schema: Ok("md5:abc/10".into()),
             open_upgrades: Ok(Vec::new()),
@@ -1296,7 +1357,7 @@ pub(crate) mod tests {
         let r = evaluate(inputs(&f, Ok(healthy_census())), &runner);
         assert!(r.ok, "{:#?}", r.checks);
         assert_eq!(r.verdict, "pass");
-        assert_eq!(r.checks.len(), 13);
+        assert_eq!(r.checks.len(), 14);
         assert!(r.checks.iter().all(|c| c.verdict == Verdict::Pass));
         assert_eq!(r.candidate_sha.as_deref(), CANDIDATE_SHA.get(..12));
         assert!(runner.called("merge-base --is-ancestor 4d524e71bcc3 9f00aa11bb22"));
@@ -1603,6 +1664,46 @@ pub(crate) mod tests {
                 Verdict::Pass
             );
         }
+    }
+
+    #[test]
+    fn only_the_primary_as_its_units_main_process_may_upgrade() {
+        let unit = RestartPath::Systemd {
+            unit: "qontinui-runner.service".into(),
+        };
+        let main_is_us = FakeRunner::default();
+        main_is_us.ok("systemctl", "-p MainPID", "4242\n");
+        assert_eq!(
+            primary_runner(&unit, false, TEST_PID, &main_is_us).verdict,
+            Verdict::Pass
+        );
+        // A secondary is refused before any unit read, on either path.
+        let none = FakeRunner::default();
+        assert_eq!(
+            primary_runner(&unit, true, TEST_PID, &none).verdict,
+            Verdict::Fail
+        );
+        assert_eq!(
+            primary_runner(&RestartPath::SelfManaged, true, TEST_PID, &none).verdict,
+            Verdict::Fail
+        );
+        assert!(!none.called("systemctl"));
+        // A process in the unit's cgroup that is not its MainPID (a child the
+        // primary spawned) is refused: restarting the unit restarts the primary.
+        let main_is_other = FakeRunner::default();
+        main_is_other.ok("systemctl", "-p MainPID", "1111\n");
+        let c = primary_runner(&unit, false, TEST_PID, &main_is_other);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("1111"));
+        // An unreadable MainPID is UNKNOWN, never a pass.
+        assert_eq!(
+            primary_runner(&unit, false, TEST_PID, &FakeRunner::default()).verdict,
+            Verdict::Unknown
+        );
+        assert_eq!(
+            primary_runner(&RestartPath::SelfManaged, false, TEST_PID, &none).verdict,
+            Verdict::Pass
+        );
     }
 
     #[cfg(unix)]
