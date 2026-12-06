@@ -2033,7 +2033,7 @@ pub(super) async fn fetch_pull(
         base.trim_end_matches('/'),
         device_id
     );
-    let client = reqwest::Client::builder()
+    let client = qontinui_runner_lib::outbound_net::client_builder()
         .timeout(timeout)
         .build()
         .map_err(|e| format!("build reclaim http client: {}", error_chain(&e)))?;
