@@ -276,7 +276,8 @@ observes = [
 ]
 
 [[targets]]
-# bot-owned-paths-selftest (unfiltered): the script's own test suite.
+# bot-owned-paths-selftest: the script's own test suite; its `paths:` filter
+# (pull_request only; push is unfiltered) is exactly this list.
 name = "bot-owned-paths-selftest"
 observes = [
   "scripts/ci/bot-owned-paths.sh",
