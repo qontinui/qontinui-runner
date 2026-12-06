@@ -250,6 +250,7 @@ fn assertion_2_event_broadcast_shape() {
         ],
         invoked_via: "http".into(),
         at_ms: invoked_at_ms,
+        app_id: "qontinui-runner".into(),
     })
     .expect("emit invoked");
 
@@ -263,6 +264,7 @@ fn assertion_2_event_broadcast_shape() {
         eval_error_count: 0,
         total_duration_ms: 12,
         at_ms: completed_at_ms,
+        app_id: "qontinui-runner".into(),
     })
     .expect("emit completed");
 
@@ -461,19 +463,38 @@ fn assertion_5_cli_coverage_emits_expected_keys() {
         panic!("coverage --format json must emit valid JSON: {e}\nstdout was:\n{stdout}")
     });
 
-    for key in ["pages_specced", "pages_observed", "coverage_pct"] {
-        let v = parsed
-            .get(key)
-            .unwrap_or_else(|| panic!("coverage JSON must include `{key}` key; got: {parsed}"));
-        // Per Phase C: if `state_discovery_artifacts` / `cached_specs` are
-        // absent on the dev DB, the binary returns the literal string
-        // "unavailable" rather than failing. Accept both shapes.
-        let is_number = v.is_number();
-        let is_unavailable = v.as_str() == Some("unavailable");
-        assert!(
-            is_number || is_unavailable,
-            "`{key}` must be a number or the string \"unavailable\"; got: {v}"
-        );
+    // The coverage JSON is keyed by app section (`(aggregate)` when no app is
+    // registered); the metrics live inside each section.
+    let sections = parsed
+        .as_object()
+        .unwrap_or_else(|| panic!("coverage JSON must be a per-app object map; got: {parsed}"));
+    assert!(
+        !sections.is_empty(),
+        "coverage JSON must carry at least one section; got: {parsed}"
+    );
+    for (app, section) in sections {
+        for key in ["pages_specced", "pages_observed", "coverage_pct"] {
+            let v = section.get(key).unwrap_or_else(|| {
+                panic!("coverage section `{app}` must include `{key}`; got: {section}")
+            });
+            // Per Phase C: if `state_discovery_artifacts` / `cached_specs`
+            // cannot answer on the dev DB, the binary returns the literal
+            // string "unavailable" with a `<key>_reason` rather than
+            // failing; `coverage_pct` is null when there is no ratio.
+            let is_number = v.is_number();
+            let is_unavailable = v.as_str() == Some("unavailable");
+            let is_null_ratio = key == "coverage_pct" && v.is_null();
+            assert!(
+                is_number || is_unavailable || is_null_ratio,
+                "`{app}.{key}` must be a number, \"unavailable\" or (for coverage_pct) null; got: {v}"
+            );
+            if is_unavailable {
+                assert!(
+                    section.get(format!("{key}_reason")).is_some(),
+                    "`{app}.{key}` is unavailable without a reason: {section}"
+                );
+            }
+        }
     }
 }
 

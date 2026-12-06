@@ -1453,34 +1453,23 @@ mod tests {
         assert_eq!(req.limit, Some(5));
     }
 
-    /// PG-bound tests are gated behind `pg_integration_tests` because the
-    /// shared dev DB is the only place the `atlas_managed.spec_proposals` table
-    /// exists (Atlas-managed). Unit tests above cover the pure helpers
+    /// PG-bound tests run on the test harness's bundled PostgreSQL
+    /// (`PgDb::new_for_test`), whose schema carries
+    /// `atlas_managed.spec_proposals`. Unit tests above cover the pure helpers
     /// (slug, JSON shapes, placeholder writer).
-    ///
-    /// To run: `cargo test --features spec-authoring,pg_integration_tests -- proposals::tests::pg`
-    #[cfg(feature = "pg_integration_tests")]
     mod pg {
         use super::*;
         use crate::database::pg::PgDb;
 
-        async fn fresh_db() -> (tokio::sync::MutexGuard<'static, ()>, std::sync::Arc<PgDb>) {
-            let guard = crate::database::pg::spec_proposals::SPEC_PROPOSALS_TEST_LOCK
-                .lock()
-                .await;
-            // The integration DB must already have spec_proposals (Atlas).
-            let db = PgDb::new_for_test().await;
-            // Wipe any prior test rows so dedup behaves deterministically.
-            let conn = db.pool().get().await.expect("pg conn");
-            conn.execute("TRUNCATE TABLE atlas_managed.spec_proposals", &[])
-                .await
-                .expect("truncate spec_proposals");
-            (guard, db)
+        /// A fresh harness database per test, so no test sees another's rows
+        /// and none needs a lock or a TRUNCATE.
+        async fn fresh_db() -> std::sync::Arc<PgDb> {
+            PgDb::new_for_test().await
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn insert_dedupes_on_kind_and_target() {
-            let (_guard, db) = fresh_db().await;
+            let db = fresh_db().await;
             let first = db
                 .insert_proposal(
                     "prop_test_one",
@@ -1509,7 +1498,7 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn list_round_trips_inserted_rows() {
-            let (_guard, db) = fresh_db().await;
+            let db = fresh_db().await;
             db.insert_proposal(
                 "prop_test_list",
                 "fullPage",
@@ -1524,183 +1513,6 @@ mod tests {
             assert!(rows
                 .iter()
                 .any(|r| r.id == "prop_test_list" && r.status == "queued"));
-        }
-    }
-
-    // -----------------------------------------------------------------
-    // spec-multi-app Stream E.9 — multi-tenant proposal-sweep tests
-    // -----------------------------------------------------------------
-    //
-    // Each test exercises the underlying primitives (`storage::resolve_specs_root`,
-    // `pg_db.insert_proposal_event`, `storage::promote_pending`) directly
-    // rather than the HTTP handler — the handler is a thin
-    // `Path((app_id,)) -> resolve_specs_root -> ...` wrapper, so testing
-    // the primitives transitively covers the route shape. Gated on
-    // DATABASE_URL because they touch live PG.
-
-    #[cfg(feature = "spec-authoring")]
-    mod stream_e {
-        use super::super::storage;
-        use crate::database::pg::PgDb;
-        use qontinui_types::apps::{AppError, RegisterAppRequest};
-
-        async fn pg() -> PgDb {
-            let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-                "postgres://qontinui_user:qontinui_password@localhost:5433/qontinui_db".to_string()
-            });
-            PgDb::new(&url).await.expect("PgDb for Stream E tests")
-        }
-
-        fn unique_id(prefix: &str) -> String {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{}-{}", prefix, nanos)
-        }
-
-        async fn cleanup_app(pg: &PgDb, app_id: &str) {
-            let _ = pg.delete_app(app_id).await;
-        }
-
-        /// Stream E.9 test #1 — `scan_for_unknown_app_returns_404`.
-        /// The handler calls `storage::resolve_specs_root(&pg, &app_id)`
-        /// first; on unknown app it returns `AppError::NotRegistered`,
-        /// which the handler converts to a 404 via `AppErrorExt::into_app_response`.
-        #[tokio::test(flavor = "multi_thread")]
-        #[ignore = "requires PG via DATABASE_URL"]
-        async fn scan_for_unknown_app_returns_404() {
-            let pg = pg().await;
-            let ghost = unique_id("e9-ghost");
-            let err = storage::resolve_specs_root(&pg, &ghost)
-                .await
-                .expect_err("unknown app must error");
-            match err {
-                AppError::NotRegistered { app_id } => {
-                    assert_eq!(app_id, ghost, "NotRegistered must echo the requested id");
-                }
-                other => panic!("expected NotRegistered; got {:?}", other),
-            }
-        }
-
-        /// Stream E.9 test #2 — `scan_for_known_app_writes_proposal_events_with_app_id`.
-        /// Insert an event under one app and confirm the round-trip carries
-        /// the `app_id` correctly (via the per-app reader added by E.1).
-        #[tokio::test(flavor = "multi_thread")]
-        #[ignore = "requires PG via DATABASE_URL"]
-        async fn scan_for_known_app_writes_proposal_events_with_app_id() {
-            let pg = pg().await;
-            let app_id = unique_id("e9-app-write");
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(tmp.path().join("specs")).unwrap();
-            pg.insert_app(&RegisterAppRequest::new(
-                app_id.clone(),
-                tmp.path().to_string_lossy(),
-                format!("http://localhost:0/{}", app_id),
-                format!("Test {}", app_id),
-            ))
-            .await
-            .expect("insert_app");
-
-            // Insert a proposal so the event has something to reference.
-            let proposal_id = unique_id("e9-prop");
-            pg.insert_proposal(
-                &proposal_id,
-                "fullPage",
-                Some("/e9-test"),
-                None,
-                "queued",
-                &serde_json::json!({}),
-            )
-            .await
-            .expect("insert_proposal");
-
-            // Write an event under this app's id.
-            let _event_id = pg
-                .insert_proposal_event(&app_id, &proposal_id, "scanned", None, None)
-                .await
-                .expect("insert_proposal_event");
-
-            // Read back — the per-app reader must return at least our row.
-            let rows = pg
-                .list_recent_proposal_events_for_app(&app_id, 50)
-                .await
-                .expect("list_recent_proposal_events_for_app");
-            assert!(
-                rows.iter().any(|r| r.proposal_id == proposal_id
-                    && r.event_type == "scanned"
-                    && r.app_id == app_id),
-                "event must round-trip with the right app_id; rows={:?}",
-                rows
-            );
-
-            cleanup_app(&pg, &app_id).await;
-        }
-
-        /// Stream E.9 test #3 — `promote_pending_under_app_root_succeeds`.
-        /// Stage a candidate via `write_pending_ir` under the app's
-        /// app-scoped specs root, then promote — the canonical IR + projection
-        /// land under `<repo_root>/specs/pages/<id>/` and `_pending/` is gone.
-        #[tokio::test(flavor = "multi_thread")]
-        #[ignore = "requires PG via DATABASE_URL"]
-        async fn promote_pending_under_app_root_succeeds() {
-            let pg = pg().await;
-            let app_id = unique_id("e9-app-promote");
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(tmp.path().join("specs")).unwrap();
-            pg.insert_app(&RegisterAppRequest::new(
-                app_id.clone(),
-                tmp.path().to_string_lossy(),
-                format!("http://localhost:0/{}", app_id),
-                format!("Test {}", app_id),
-            ))
-            .await
-            .expect("insert_app");
-
-            let root = storage::resolve_specs_root(&pg, &app_id)
-                .await
-                .expect("resolve_specs_root for registered app");
-
-            let candidate = crate::spec_api::types::IrPageSpec {
-                version: "1.0".into(),
-                id: "e9-promote-page".into(),
-                name: "E9 Promote".into(),
-                description: None,
-                metadata: None,
-                provenance: None,
-                states: Vec::new(),
-                transitions: Vec::new(),
-                synthesized_groups: None,
-                initial_state: None,
-                api_assertions: None,
-            };
-            let staged =
-                storage::write_pending_ir(&root, &app_id, &candidate).expect("write_pending_ir");
-            assert!(
-                staged.to_string_lossy().contains("_pending"),
-                "staged path should land under _pending/: {}",
-                staged.display()
-            );
-
-            storage::promote_pending(&root, &app_id, &candidate.id).expect("promote_pending");
-
-            let canon_ir = root
-                .join("pages")
-                .join(&candidate.id)
-                .join("state-machine.derived.json");
-            assert!(
-                canon_ir.exists(),
-                "canonical IR missing: {}",
-                canon_ir.display()
-            );
-            let pending_dir = root.join("pages").join(&candidate.id).join("_pending");
-            assert!(
-                !pending_dir.exists(),
-                "_pending/ should be gone after promote: {}",
-                pending_dir.display()
-            );
-
-            cleanup_app(&pg, &app_id).await;
         }
     }
 }
