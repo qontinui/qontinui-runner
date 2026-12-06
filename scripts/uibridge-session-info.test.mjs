@@ -121,6 +121,7 @@ import {
   buildFixtureTerminalRequest,
   classifyTerminalSpawn,
   compareBadgeElement,
+  isAncestorFromExit,
   killTargetRunner,
   layoutVerdict,
   openResidue,
@@ -386,7 +387,10 @@ node scripts/uibridge-session-info.test.mjs [flags]
   --oracle <path>       where T6 writes / T8 reads the pre-restart census.
   --ff-pr owner/repo#N  the known ff-landed PR for T11.
   --unknown-pr o/r#N    the known unevaluable-land-signal PR for T11b.
-  --repo-dir <path>     checkout used for T11's head-object precondition.
+  --repo-dir <path>     checkout used for T11's head-object precondition, and to
+                        establish whether the target build carries the badge's
+                        data-tenant-bound-membership (702177e69); without it an
+                        absent attribute reads UNKNOWN, never FAIL.
   --allow-git-fetch     let the T11 precondition run 'git fetch origin <base>'.
   --strict              exit 2 when any arm was SKIPPED (CI posture).
   --json <path>         also write the result table as JSON.
@@ -1875,6 +1879,7 @@ async function runSingleZoneBadgeArm(ctx, fixture) {
   } else {
     const cmp = compareBadgeElement(badge.element, expectation, tenancy, {
       build: ctx.build,
+      boundMembershipAttr: ctx.boundMembershipAttr,
       label: `zone ${zone} ${tenantBadgeElementId(zone)}`,
     });
     for (const f of cmp.findings) {
@@ -1953,6 +1958,7 @@ async function runMultiZoneBadgeArm(ctx, z, info) {
     }
     const cmp = compareBadgeElement(badge.element, expectation, tenancy, {
       build: ctx.build,
+      boundMembershipAttr: ctx.boundMembershipAttr,
       label: `zone ${zone.zoneIndex} ${tenantBadgeElementId(zone.zoneIndex)}`,
     });
     for (const f of cmp.findings) {
@@ -2614,6 +2620,35 @@ function powershell(args, { timeoutMs = 600_000 } = {}) {
     stdout: (r.stdout || "").trim(),
     stderr: (r.stderr || "").trim(),
     error: r.error ? String(r.error.message ?? r.error) : null,
+  };
+}
+
+/** The commit that gave the zone badge `data-tenant-bound-membership` (#2866). */
+const BOUND_MEMBERSHIP_COMMIT = "702177e69";
+
+/**
+ * Whether the target build carries `data-tenant-bound-membership`: `true` when
+ * `702177e69` is an ancestor of its `gitSha`, `false` when it is not, `null`
+ * (UNKNOWN) when that cannot be established — no `--repo-dir`, no `gitSha`, or
+ * an object the checkout lacks. `compareBadgeElement` fails an absent attribute
+ * only on `true`.
+ */
+function boundMembershipAttrFor(repoDir, gitSha) {
+  if (!repoDir) return { value: null, detail: "UNKNOWN (--repo-dir not given)" };
+  if (typeof gitSha !== "string" || !/^[0-9a-f]{7,40}$/i.test(gitSha))
+    return { value: null, detail: "UNKNOWN (/health served no gitSha)" };
+  const r = spawnSync(
+    "git",
+    ["-C", repoDir, "merge-base", "--is-ancestor", BOUND_MEMBERSHIP_COMMIT, gitSha],
+    { encoding: "utf8", timeout: 60_000, windowsHide: true },
+  );
+  const value = isAncestorFromExit(r.status);
+  if (value === true) return { value, detail: `yes (${gitSha} contains it)` };
+  if (value === false) return { value, detail: `no (${gitSha} predates it)` };
+  const why = (r.stderr || "").trim() || (r.error ? String(r.error.message ?? r.error) : "");
+  return {
+    value: null,
+    detail: `UNKNOWN (git merge-base exit ${r.status ?? "none"}${why ? `: ${why.slice(0, 160)}` : ""})`,
   };
 }
 
@@ -3527,10 +3562,18 @@ async function main() {
     `  runner build  ${buildId}${behind === undefined ? "" : ` (${behind} commits behind origin/main)`}`,
   );
   console.log(`  /health       ${health.status} in ${health.ms}ms`);
+  const membershipAttr = boundMembershipAttrFor(
+    opts.repoDir,
+    health.json?.data?.gitSha ?? health.json?.gitSha,
+  );
+  console.log(
+    `  badge bound-membership attr (${BOUND_MEMBERSHIP_COMMIT})  ${membershipAttr.detail}`,
+  );
 
   const ctx = {
     opts,
     build: String(buildId),
+    boundMembershipAttr: membershipAttr.value,
     gates: { empty: false, notSelfHosted: false },
     oracle: null,
     // Every terminal this run POSTed, and residue no cleanup could retire.

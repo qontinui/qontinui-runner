@@ -1463,6 +1463,64 @@ function readAttr(element, kebab) {
   return { present: false, value: undefined };
 }
 
+/** The `tenancy.display` statuses the runner's normalizer accepts. */
+const DISPLAY_STATUSES = ["resolved", "mismatch", "stamp_only", "unknown"];
+
+/**
+ * The `data-tenant-bound-membership` value the badge must carry for a RAW
+ * `tenancy.display` as `/control/sessions/info` serves it, or `null` when the
+ * attribute must be ABSENT. Pure.
+ *
+ * A restatement in plain `.mjs` of the runner's own normalization
+ * (`normalizeTenantDisplay`) and classification (`tenantBoundMembership`), both
+ * in `src/components/terminal/useSessionInfo.ts`, applied in the same order:
+ * - no display, or a status the normalizer rejects → absent;
+ * - a set that is not `measured` (a missing or malformed `bound` included) →
+ *   `set-unread`, whatever `actingInBoundSet` says;
+ * - a measured set with no string entries → `no-bound-tenants`, whatever
+ *   `actingInBoundSet` says;
+ * - a non-empty set and no display tenant (not a string, or blank after
+ *   trim) → absent;
+ * - `actingInBoundSet` `false` → `out`, `true` → `in`, anything else →
+ *   `unknown`.
+ * The lib's tests pin it against the same arms as `useSessionInfo.test.ts`'s
+ * `tenantBoundMembership` table, so the two stay one rule.
+ *
+ * @param {any} display the raw `tenancy.display`
+ * @returns {"in"|"out"|"unknown"|"no-bound-tenants"|"set-unread"|null}
+ */
+export function expectedBoundMembership(display) {
+  if (!display || typeof display !== "object") return null;
+  if (!DISPLAY_STATUSES.includes(display.status)) return null;
+  const bound =
+    display.bound && typeof display.bound === "object" && !Array.isArray(display.bound)
+      ? display.bound
+      : {};
+  if (bound.status !== "measured") return "set-unread";
+  const ids = Array.isArray(bound.tenantIds)
+    ? bound.tenantIds.filter((t) => typeof t === "string")
+    : [];
+  if (ids.length === 0) return "no-bound-tenants";
+  if (typeof display.tenantId !== "string" || display.tenantId.trim() === "") return null;
+  if (display.actingInBoundSet === false) return "out";
+  if (display.actingInBoundSet === true) return "in";
+  return "unknown";
+}
+
+/**
+ * `git merge-base --is-ancestor`'s exit status → `true` (ancestor), `false`
+ * (not an ancestor) or `null` (UNKNOWN: an error, a missing object, a timeout
+ * with no status). Pure; the oracle's `boundMembershipAttrFor` runs the git.
+ *
+ * @param {number|null|undefined} status
+ * @returns {boolean|null}
+ */
+export function isAncestorFromExit(status) {
+  if (status === 0) return true;
+  if (status === 1) return false;
+  return null;
+}
+
 /** The badge's full label: aria-label / title carry it; the visible text is a stem. */
 function badgeLabel(element) {
   for (const v of [
@@ -1493,6 +1551,17 @@ function badgeLabel(element) {
  *   which landed with qontinui-runner #2787, `a90c9cc3d`, carrying #2510). A
  *   badge without `data-tenant-display-status` is from a build that predates
  *   it: the acting comparison is UNKNOWN naming the build, never PASS.
+ * - membership — `data-tenant-bound-membership` equals
+ *   `expectedBoundMembership(tenancy.display)`, or is ABSENT when that is
+ *   `null` (qontinui-runner #2866, `702177e69`). A different value, or a value
+ *   where absence is expected, is a FAIL. An ABSENT attribute where a value is
+ *   expected is a FAIL, and an ABSENT attribute where absence is expected a
+ *   PASS, only when `opts.boundMembershipAttr` is `true` (the caller
+ *   established that the target build contains `702177e69`); otherwise —
+ *   `false`, `null` or not given, or a badge with no
+ *   `data-tenant-display-status` (a pre-#2787 build) — an absent attribute
+ *   is UNKNOWN naming the build: a build that never emits it proves nothing
+ *   by omitting it.
  *
  * An `unknown` expectation renders the whole arm UNKNOWN with its reason.
  * Overall: any FAIL → FAIL; else any UNKNOWN → UNKNOWN; else PASS.
@@ -1500,7 +1569,7 @@ function badgeLabel(element) {
  * @param {object|null} element the badge element (null when not registered)
  * @param {{expect:string, reason:string}} expectation
  * @param {any} tenancy
- * @param {{build?:string, label?:string}} [opts]
+ * @param {{build?:string, label?:string, boundMembershipAttr?:boolean|null}} [opts]
  */
 export function compareBadgeElement(element, expectation, tenancy, opts = {}) {
   const build = opts.build ?? "unknown";
@@ -1584,7 +1653,13 @@ export function compareBadgeElement(element, expectation, tenancy, opts = {}) {
     );
   } else {
     const actingAttr = readAttr(element, "data-tenant-acting");
-    const wantActing = display?.source === "row_stamp" ? null : (display?.tenantId ?? null);
+    // The runner trims the display id and reads a blank one as no tenant
+    // (`normalizeTenantDisplay`), so the expectation does too.
+    const actingId =
+      typeof display?.tenantId === "string" && display.tenantId.trim() !== ""
+        ? display.tenantId.trim()
+        : null;
+    const wantActing = display?.source === "row_stamp" ? null : actingId;
     if (wantActing === null) {
       if (actingAttr.present) {
         add(
@@ -1610,6 +1685,50 @@ export function compareBadgeElement(element, expectation, tenancy, opts = {}) {
         `${who}: data-tenant-acting='${actingAttr.value}', expected '${wantActing}'`,
       );
     }
+  }
+
+  const wantMembership = expectedBoundMembership(display);
+  const membership = readAttr(element, "data-tenant-bound-membership");
+  if (membership.present) {
+    if (wantMembership === null) {
+      add(
+        "membership",
+        "FAIL",
+        `${who}: data-tenant-bound-membership='${membership.value}' but must be ABSENT (no display, or no display tenant to place in a non-empty bound set)`,
+      );
+    } else if (membership.value === wantMembership) {
+      add("membership", "PASS", `${who}: data-tenant-bound-membership='${wantMembership}'`);
+    } else {
+      add(
+        "membership",
+        "FAIL",
+        `${who}: data-tenant-bound-membership='${membership.value}', backend display implies '${wantMembership}'`,
+      );
+    }
+  } else if (!status.present) {
+    add(
+      "membership",
+      "UNKNOWN",
+      `${who}: no data-tenant-display-status — runner build ${build} predates the badge display attributes (PR #2787), so data-tenant-bound-membership (expected ${wantMembership === null ? "ABSENT" : `'${wantMembership}'`}) cannot be compared`,
+    );
+  } else if (opts.boundMembershipAttr === true && wantMembership === null) {
+    add("membership", "PASS", `${who}: data-tenant-bound-membership absent, as expected`);
+  } else if (opts.boundMembershipAttr === true) {
+    add(
+      "membership",
+      "FAIL",
+      `${who}: data-tenant-bound-membership is absent, expected '${wantMembership}' (runner build ${build} contains 702177e69)`,
+    );
+  } else {
+    const why =
+      opts.boundMembershipAttr === false
+        ? "predates 702177e69 (qontinui-runner #2866)"
+        : "is not known to contain 702177e69 (qontinui-runner #2866)";
+    add(
+      "membership",
+      "UNKNOWN",
+      `${who}: data-tenant-bound-membership is absent (expected ${wantMembership === null ? "ABSENT" : `'${wantMembership}'`}), and runner build ${build} ${why}`,
+    );
   }
   return verdict();
 }
