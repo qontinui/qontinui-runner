@@ -308,10 +308,15 @@ pub(crate) mod test_support {
     }
 
     /// Byte ranges of the argument list of every `seam(` call in `body`, from
-    /// its `(` to the matching `)`. String and char literals are skipped while
-    /// matching, so a paren inside one cannot unbalance the count.
+    /// its `(` to the matching `)`. A turbofish (`seam::<..>(`) counts as the
+    /// same call. String and char literals are skipped while matching, so a
+    /// paren inside one cannot unbalance the count.
     fn seam_spans(body: &str, seam: &str) -> Vec<(usize, usize)> {
-        let re = regex::Regex::new(&format!(r"\b{}\s*\(", regex::escape(seam))).expect("seam re");
+        let re = regex::Regex::new(&format!(
+            r"\b{}\s*(?:::\s*<[^()]*>)?\s*\(",
+            regex::escape(seam)
+        ))
+        .expect("seam re");
         let bytes = body.as_bytes();
         let mut spans = Vec::new();
         for m in re.find_iter(body) {
@@ -464,9 +469,10 @@ mod tests {
     /// off-worker needs a cancel-aware design first, not a pin entry. None of
     /// these files uses the create seam at all, and no call sits inside any of
     /// the three blocking-pool seams' argument lists. A hand-off through a bound
-    /// closure or a helper that spawns internally is NOT caught by the nesting
-    /// check; the comments at the calls in `resume_door.rs` and
-    /// `account_migration.rs` are the guard there (respawn's call has none).
+    /// closure, a helper that spawns internally, or a renamed re-export from
+    /// another module is NOT caught by these checks; the comments at the calls
+    /// in `resume_door.rs` and `account_migration.rs` are the guard there
+    /// (respawn's call has none).
     ///
     /// Mutation check: wrap respawn's `spawn_resumed_pane` in
     /// `run_terminal_create_off_worker` (or `tokio::task::spawn_blocking`), and
@@ -487,9 +493,15 @@ mod tests {
             );
             // A substring ban, not `count_calls`: a turbofish call
             // (`run_terminal_create_off_worker::<..>(`) or a `use .. as` alias
-            // would slip past the `name(` regex.
+            // would slip past the `name(` regex. Comment lines are dropped
+            // first, so a guard comment that names the seam is not a hit.
+            let code = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
             assert!(
-                !src.contains("run_terminal_create_off_worker"),
+                !code.contains("run_terminal_create_off_worker"),
                 "{file} names the create seam; that breaks the resume cancel invariant"
             );
             for seam in [
@@ -660,6 +672,11 @@ mod tests {
         .await
         .expect_err("a panicked create must be an Err");
         assert!(err.failure.child_started, "{}", err.failure.message);
+        assert!(
+            err.failure.message.contains("did not complete"),
+            "{}",
+            err.failure.message
+        );
         assert!(err.isolated_ctx.is_none());
     }
 
