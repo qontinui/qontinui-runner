@@ -82,6 +82,19 @@
 //! rather than waited on. The cache is single-flight: a caller arriving while
 //! a measurement is in progress gets the previous reading instead of starting
 //! a second `nvidia-smi`.
+//!
+//! ## One runner for every `nvidia-smi` query
+//!
+//! [`nvidia_smi`] runs any query through the same candidate lookup, timeout,
+//! stdout cap and wedged-process guard as the inventory reading, and returns
+//! the raw stdout ([`SmiRun`]) for the caller to parse. `fleet::gpu_sample`
+//! (the dynamic per-GPU axes of the resource sample) is its other caller. A
+//! wedged child from EITHER caller is parked in the one [`ABANDONED`] list, so
+//! it blocks every later spawn from both until it exits — and, because
+//! [`host_gpus_for_capabilities`] reads the same list, while it lives the
+//! heartbeat withdraws its `gpu:*` capability tokens (`gpu:cuda`,
+//! `gpu:vram:N`). That is intended: a wedged driver is exactly when CUDA work
+//! would fail (see [`LAST_KNOWN_TTL`]), whichever query found it.
 
 use std::time::Duration;
 
@@ -128,8 +141,9 @@ pub(crate) enum NvidiaReading {
     Failed,
 }
 
-/// The driver's "no value" spellings.
-fn na(v: &str) -> bool {
+/// The driver's "no value" spellings. Shared with `fleet::gpu_sample`, so the
+/// inventory and the dynamic axes read `[N/A]` one way.
+pub(crate) fn na(v: &str) -> bool {
     let v = v.trim();
     v.is_empty()
         || v.eq_ignore_ascii_case("[N/A]")
@@ -359,43 +373,117 @@ pub(crate) fn capability_tokens(gpus: Option<&[Gpu]>) -> Vec<String> {
 /// call returns).
 const REAP_GRACE: Duration = Duration::from_secs(1);
 
-/// A killed `nvidia-smi` that did not exit within [`REAP_GRACE`] — kept so
-/// it can be reaped later, and so NO new one is started while it lives: a
-/// driver that wedged one call will wedge the next, and an unbounded pile of
-/// stuck processes is worse than an UNKNOWN reading.
-static ABANDONED: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+/// Every killed `nvidia-smi` that did not exit within [`REAP_GRACE`] — kept
+/// so each can be reaped later, and so NO new one is started while any lives:
+/// a driver that wedged one call will wedge the next, and an unbounded pile of
+/// stuck processes is worse than an UNKNOWN reading. A list, not one slot:
+/// the inventory and `fleet::gpu_sample` can each have a run in flight, and a
+/// second park must not drop the first child unreaped (which would also let a
+/// spawn through while it is still wedged).
+static ABANDONED: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
+
+/// The queries (`--query-…` arguments) that have timed out with no SUCCESSFUL
+/// (exit-0) run of them since. A query that is steadily slow but killable —
+/// the dynamic one runs every 30 s — then warns once when it starts timing
+/// out, not on every tick. Only an exit-0 run clears it, so the next timeout
+/// warns again; a non-zero exit in between does not, or a driver alternating
+/// timeouts and failures would warn every other tick.
+static TIMED_OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Record whether `query`'s run timed out; `true` when that is a CHANGE to
+/// timing out (the run that should warn). Fails closed to `true`: a
+/// poisoned lock never silences the warning.
+fn note_timed_out(query: &str, timed_out: bool) -> bool {
+    let Ok(mut g) = TIMED_OUT.lock() else {
+        return timed_out;
+    };
+    let was = g.iter().any(|q| q == query);
+    match (timed_out, was) {
+        (true, false) => {
+            g.push(query.to_owned());
+            true
+        }
+        (false, true) => {
+            g.retain(|q| q != query);
+            false
+        }
+        _ => false,
+    }
+}
 
 /// Whether an abandoned child is still alive (reaping it if it has exited).
 fn abandoned_still_alive() -> bool {
-    let Ok(mut g) = ABANDONED.lock() else {
+    abandoned_alive_in(&ABANDONED)
+}
+
+/// [`abandoned_still_alive`] over `slot`: reaps every child that has exited
+/// and answers whether any is still running. A poisoned lock is "alive"
+/// (fail closed: no new spawn).
+fn abandoned_alive_in(slot: &std::sync::Mutex<Vec<std::process::Child>>) -> bool {
+    let Ok(mut g) = slot.lock() else {
         return true;
     };
-    match g.as_mut().map(std::process::Child::try_wait) {
-        None => false,
-        Some(Ok(None)) => true,
-        Some(_) => {
-            *g = None;
-            false
-        }
-    }
+    g.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    !g.is_empty()
 }
 
 /// The most stdout a reading may have (16 rows need well under 8 KiB).
 const MAX_STDOUT: u64 = 64 * 1024;
 
-/// Run the query `cmd` under `timeout`. Polls `try_wait` (no thread, no task
-/// — same shape as `fleet::command_succeeds_within`). A wedged child is
-/// killed and, if it is still not reaped after [`REAP_GRACE`], parked in
-/// [`ABANDONED`] — never waited on without bound, and never joined by a
-/// second one. Output is read only after exit, so a child that fills its
-/// pipe simply times out.
-fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReading {
+/// What one `nvidia-smi` run produced, before any parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SmiRun {
+    /// Exited 0; its whole stdout (at most [`MAX_STDOUT`] bytes, UTF-8).
+    Stdout(String),
+    /// The binary is not installed (spawn → `NotFound`).
+    Absent,
+    /// Anything else: an earlier run still wedged, a spawn error, a non-zero
+    /// exit, a timeout, stdout over [`MAX_STDOUT`], or non-UTF-8 output.
+    Failed,
+}
+
+/// Run the query `cmd` under `timeout` and map its stdout through
+/// [`parse_nvidia_smi`].
+fn run_command(cmd: std::process::Command, timeout: Duration) -> NvidiaReading {
+    match run_raw(cmd, timeout) {
+        SmiRun::Stdout(s) => parse_nvidia_smi(&s),
+        SmiRun::Absent => NvidiaReading::Absent,
+        SmiRun::Failed => NvidiaReading::Failed,
+    }
+}
+
+/// [`run_raw_guarded`] under the process-wide [`ABANDONED`] guard — the only
+/// way production code runs `nvidia-smi`.
+fn run_raw(cmd: std::process::Command, timeout: Duration) -> SmiRun {
+    run_raw_guarded(cmd, timeout, &ABANDONED)
+}
+
+/// Run `cmd` under `timeout`. Polls `try_wait` (no thread, no task — same
+/// shape as `fleet::command_succeeds_within`). A wedged child is killed and,
+/// if it is still not reaped after [`REAP_GRACE`], parked in `abandoned` —
+/// never waited on without bound, and while it lives no new child is spawned
+/// through the same guard. Output is read only after exit, so a child that
+/// fills its pipe simply times out.
+fn run_raw_guarded(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    abandoned: &std::sync::Mutex<Vec<std::process::Child>>,
+) -> SmiRun {
     use std::io::Read;
-    if abandoned_still_alive() {
+    // Which query this is, for the log lines: the inventory and the sample's
+    // dynamic queries share this runner, and a wedge must say which one.
+    let query = cmd
+        .get_args()
+        .filter_map(|a| a.to_str())
+        .find(|a| a.starts_with("--query"))
+        .unwrap_or("(no --query argument)")
+        .to_owned();
+    if abandoned_alive_in(abandoned) {
         tracing::debug!(
-            "fleet::computer::gpu: an earlier nvidia-smi is still wedged — gpus UNKNOWN"
+            "fleet::computer::gpu: an earlier nvidia-smi is still wedged — \
+             {query} not run, reading UNKNOWN"
         );
-        return NvidiaReading::Failed;
+        return SmiRun::Failed;
     }
     let started = std::time::Instant::now();
     cmd.stdin(std::process::Stdio::null())
@@ -403,10 +491,12 @@ fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReadi
         .stderr(std::process::Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return NvidiaReading::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SmiRun::Absent,
         Err(e) => {
-            tracing::debug!("fleet::computer::gpu: nvidia-smi spawn failed ({e}) — gpus UNKNOWN");
-            return NvidiaReading::Failed;
+            tracing::debug!(
+                "fleet::computer::gpu: nvidia-smi {query} spawn failed ({e}) — reading UNKNOWN"
+            );
+            return SmiRun::Failed;
         }
     };
     let give_up = |mut child: std::process::Child| {
@@ -419,22 +509,25 @@ fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReadi
             std::thread::sleep(Duration::from_millis(20));
         }
         tracing::warn!(
-            "fleet::computer::gpu: nvidia-smi did not exit after kill — parked; \
-             no new measurement until it exits"
+            "fleet::computer::gpu: nvidia-smi {query} did not exit after kill — parked; \
+             no new nvidia-smi query of any kind until it exits"
         );
-        if let Ok(mut g) = ABANDONED.lock() {
-            *g = Some(child);
+        if let Ok(mut g) = abandoned.lock() {
+            g.push(child);
         }
     };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                if status.success() {
+                    note_timed_out(&query, false);
+                }
                 if !status.success() {
                     tracing::debug!(
-                        "fleet::computer::gpu: nvidia-smi exited {:?} — gpus UNKNOWN",
+                        "fleet::computer::gpu: nvidia-smi {query} exited {:?} — reading UNKNOWN",
                         status.code()
                     );
-                    return NvidiaReading::Failed;
+                    return SmiRun::Failed;
                 }
                 let mut buf = Vec::new();
                 let read = child
@@ -444,25 +537,33 @@ fn run_command(mut cmd: std::process::Command, timeout: Duration) -> NvidiaReadi
                 // More than MAX_STDOUT is not a reading we would publish whole,
                 // and a silent cut on a line boundary would parse as complete.
                 if !matches!(read, Some(Ok(_))) || buf.len() as u64 > MAX_STDOUT {
-                    return NvidiaReading::Failed;
+                    return SmiRun::Failed;
                 }
-                return match std::str::from_utf8(&buf) {
-                    Ok(s) => parse_nvidia_smi(s),
-                    Err(_) => NvidiaReading::Failed,
+                return match String::from_utf8(buf) {
+                    Ok(s) => SmiRun::Stdout(s),
+                    Err(_) => SmiRun::Failed,
                 };
             }
             Ok(None) if started.elapsed() >= timeout => {
-                tracing::warn!(
-                    "fleet::computer::gpu: nvidia-smi exceeded {}s — gpus UNKNOWN",
-                    timeout.as_secs()
-                );
+                if note_timed_out(&query, true) {
+                    tracing::warn!(
+                        "fleet::computer::gpu: nvidia-smi {query} exceeded {}s — reading \
+                         UNKNOWN until a run of it succeeds",
+                        timeout.as_secs()
+                    );
+                } else {
+                    tracing::debug!(
+                        "fleet::computer::gpu: nvidia-smi {query} exceeded {}s again",
+                        timeout.as_secs()
+                    );
+                }
                 give_up(child);
-                return NvidiaReading::Failed;
+                return SmiRun::Failed;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => {
                 give_up(child);
-                return NvidiaReading::Failed;
+                return SmiRun::Failed;
             }
         }
     }
@@ -473,6 +574,39 @@ fn run_nvidia_smi(program: &std::path::Path, timeout: Duration) -> NvidiaReading
     let mut cmd = crate::process_helpers::no_window(program);
     cmd.args(QUERY_ARGS);
     run_command(cmd, timeout)
+}
+
+/// Run `program` with `args`, returning its raw stdout.
+fn run_smi_args(program: &std::path::Path, args: &[&str], timeout: Duration) -> SmiRun {
+    let mut cmd = crate::process_helpers::no_window(program);
+    cmd.args(args);
+    run_raw(cmd, timeout)
+}
+
+/// Run `nvidia-smi <args>` through the first installed candidate
+/// ([`nvidia_smi_candidates`]) under [`NVIDIA_SMI_TIMEOUT`], the stdout cap
+/// and the shared wedged-process guard, and hand back the raw stdout for the
+/// caller to parse. Blocking: call it from a blocking thread, never from an
+/// async worker. Not cached — each call is one run.
+pub(crate) fn nvidia_smi(args: &[&str]) -> SmiRun {
+    nvidia_reading_with(&nvidia_smi_candidates(), std::path::Path::exists, |p| {
+        run_smi_args(p, args, NVIDIA_SMI_TIMEOUT)
+    })
+}
+
+/// One candidate's answer, where [`Self::ABSENT`] means "not installed here,
+/// try the next candidate". Lets [`nvidia_reading_with`] serve the parsed
+/// inventory reading and the raw [`SmiRun`] alike.
+trait CandidateAnswer: PartialEq {
+    const ABSENT: Self;
+}
+
+impl CandidateAnswer for NvidiaReading {
+    const ABSENT: Self = NvidiaReading::Absent;
+}
+
+impl CandidateAnswer for SmiRun {
+    const ABSENT: Self = SmiRun::Absent;
 }
 
 /// Where `nvidia-smi` is looked for, in order: PATH (`Command` appends
@@ -487,13 +621,14 @@ fn nvidia_smi_candidates() -> Vec<&'static std::path::Path> {
 }
 
 /// The reading from the first candidate that is installed: a candidate whose
-/// run says [`NvidiaReading::Absent`] falls through to the next one that
-/// `exists`; any other answer is final. PURE given its two callbacks.
-fn nvidia_reading_with(
+/// run says "absent" ([`NvidiaReading::Absent`] / [`SmiRun::Absent`]) falls
+/// through to the next one that `exists`; any other answer is final. PURE
+/// given its two callbacks.
+fn nvidia_reading_with<T: CandidateAnswer>(
     candidates: &[&std::path::Path],
     exists: impl Fn(&std::path::Path) -> bool,
-    run: impl Fn(&std::path::Path) -> NvidiaReading,
-) -> NvidiaReading {
+    run: impl Fn(&std::path::Path) -> T,
+) -> T {
     for (i, c) in candidates.iter().enumerate() {
         // The first candidate is a bare name resolved through PATH, so only
         // the absolute fallbacks are pre-checked.
@@ -501,11 +636,11 @@ fn nvidia_reading_with(
             continue;
         }
         let r = run(c);
-        if r != NvidiaReading::Absent {
+        if r != T::ABSENT {
             return r;
         }
     }
-    NvidiaReading::Absent
+    T::ABSENT
 }
 
 fn nvidia_reading() -> NvidiaReading {
@@ -1057,13 +1192,194 @@ mod tests {
             run_command(stub("echo 'No devices were found'; exit 6"), t),
             NvidiaReading::Failed
         );
-        // A wedged binary is killed at the timeout.
+        // A wedged binary is killed at the timeout — under a LOCAL guard (see
+        // `wedge_under_a_local_guard`).
+        wedge_under_a_local_guard();
+    }
+
+    /// A wedged binary is killed at the timeout. Run under a LOCAL guard: a
+    /// kill not reaped within `REAP_GRACE` parks the child, and parked in the
+    /// process-wide [`ABANDONED`] it would block every concurrent test's
+    /// query — the published-sample arming test's included — for up to 30 s.
+    #[cfg(unix)]
+    fn wedge_under_a_local_guard() {
+        let local = std::sync::Mutex::new(Vec::new());
         let started = std::time::Instant::now();
         assert_eq!(
-            run_command(stub("exec sleep 30"), Duration::from_millis(300)),
-            NvidiaReading::Failed
+            run_raw_guarded(stub("exec sleep 30"), Duration::from_millis(300), &local),
+            SmiRun::Failed
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+        for c in local.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// A steadily slow query warns once when it starts timing out, not every
+    /// tick; only a successful run re-arms the warning. Keyed per query.
+    #[test]
+    fn a_steady_timeout_warns_once_until_the_query_recovers() {
+        let q = "--query-test-only=steady-timeout";
+        let other = "--query-test-only=other";
+        assert!(note_timed_out(q, true), "the first timeout warns");
+        assert!(!note_timed_out(q, true), "a repeat does not");
+        assert!(note_timed_out(other, true), "another query is its own key");
+        assert!(!note_timed_out(q, false), "a recovery is not a warning");
+        assert!(note_timed_out(q, true), "after a recovery it warns again");
+        assert!(!note_timed_out(other, false));
+        assert!(!note_timed_out(q, false));
+    }
+
+    /// The change gate's WIRING in [`run_raw_guarded`]: a timed-out run records
+    /// its query, and an exit-0 run of the same query clears it. The extra
+    /// argument is `$0` to `sh -c`, which gives this stub a key of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_is_recorded_and_a_success_clears_it() {
+        let key = "--query-test-only=wiring";
+        let with_key = |body: &str| {
+            let mut c = stub(body);
+            c.arg(key);
+            c
+        };
+        let local = std::sync::Mutex::new(Vec::new());
+        assert_eq!(
+            run_raw_guarded(
+                with_key("exec sleep 30"),
+                Duration::from_millis(300),
+                &local
+            ),
+            SmiRun::Failed
+        );
+        for c in local.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(!abandoned_alive_in(&local));
+        assert!(!note_timed_out(key, true), "the timeout was recorded");
+        assert_eq!(
+            run_raw_guarded(with_key("printf ok"), Duration::from_secs(5), &local),
+            SmiRun::Stdout("ok".into())
+        );
+        assert!(note_timed_out(key, true), "the exit-0 run cleared it");
+        assert!(!note_timed_out(key, false));
+    }
+
+    /// The raw runner hands back stdout unparsed, so a query of ANY shape
+    /// (`fleet::gpu_sample`'s five-column one) gets the same bounds.
+    #[cfg(unix)]
+    #[test]
+    fn the_raw_runner_returns_stdout_and_maps_failures() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Duration::from_secs(5);
+        assert_eq!(
+            run_smi_args(&d.path().join("absent"), &["-q"], t),
+            SmiRun::Absent
+        );
+        assert_eq!(
+            run_raw(stub("printf '0, 3, 3561, 25.43, 45\\n'"), t),
+            SmiRun::Stdout("0, 3, 3561, 25.43, 45\n".into())
+        );
+        assert_eq!(run_raw(stub("exit 6"), t), SmiRun::Failed);
+        // Non-UTF-8 output is a failure.
+        assert_eq!(run_raw(stub("printf '\\377\\376'"), t), SmiRun::Failed);
+        wedge_under_a_local_guard();
+    }
+
+    /// While a parked child is alive, no new `nvidia-smi` is spawned through
+    /// the same guard; once it exits, it is reaped and spawning resumes. Run
+    /// against a LOCAL guard so a concurrent test is never blocked by it.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_live_child_blocks_every_later_spawn_until_it_exits() {
+        let d = tempfile::tempdir().unwrap();
+        let marker = d.path().join("spawned");
+        let body = format!("touch '{}'; printf ok", marker.display());
+        let guard = std::sync::Mutex::new(Vec::new());
+        // Whatever fails below, no `sleep 30` outlives the test: every child
+        // still in the guard is killed and reaped on the way out. A child the
+        // guard already reaped is gone from it, so no recycled pid is signalled.
+        struct KillAll<'a>(&'a std::sync::Mutex<Vec<std::process::Child>>);
+        impl Drop for KillAll<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                for c in g.iter_mut() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+        let _kill_all = KillAll(&guard);
+        // Two parked children — one per caller (inventory and dynamic axes).
+        for _ in 0..2 {
+            let parked = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("sleep spawns");
+            guard.lock().unwrap().push(parked);
+        }
+
+        let t = Duration::from_secs(5);
+        assert_eq!(run_raw_guarded(stub(&body), t, &guard), SmiRun::Failed);
+        assert!(
+            !marker.exists(),
+            "nothing may be spawned while one is wedged"
+        );
+        assert!(abandoned_alive_in(&guard));
+
+        // The first exits; the second still blocks.
+        {
+            let mut g = guard.lock().unwrap();
+            g[0].kill().expect("kill the first parked child");
+            let _ = g[0].wait();
+        }
+        assert!(abandoned_alive_in(&guard), "the second child still lives");
+        assert_eq!(guard.lock().unwrap().len(), 1, "the exited one is reaped");
+        assert_eq!(run_raw_guarded(stub(&body), t, &guard), SmiRun::Failed);
+        assert!(!marker.exists());
+
+        // The last exits: the next check reaps it and spawning resumes.
+        guard.lock().unwrap()[0]
+            .kill()
+            .expect("kill the parked child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while abandoned_alive_in(&guard) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!abandoned_alive_in(&guard), "an exited child is reaped");
+        assert!(guard.lock().unwrap().is_empty());
+        assert_eq!(
+            run_raw_guarded(stub(&body), t, &guard),
+            SmiRun::Stdout("ok".into())
+        );
+        assert!(marker.exists());
+    }
+
+    /// Both callers — the inventory ([`run_command`]) and every other query
+    /// ([`run_smi_args`], behind [`nvidia_smi`]) — run through [`run_raw`],
+    /// and only [`run_raw`] reaches the guarded runner, with the ONE
+    /// process-wide [`ABANDONED`] list. So a child either caller parked
+    /// blocks the other's next spawn. A lexical guard over the production
+    /// half of this file.
+    #[test]
+    fn every_nvidia_smi_run_goes_through_the_one_process_wide_guard() {
+        let src = include_str!("gpu.rs");
+        let prod = src.split_once("\n#[cfg(test)]").map_or(src, |(a, _)| a);
+        let body_of = |name: &str| -> &'static str {
+            let (_, rest) = prod
+                .split_once(&format!("fn {name}("))
+                .unwrap_or_else(|| panic!("{name} is defined"));
+            rest.split_once("\n}\n").map_or(rest, |(b, _)| b)
+        };
+        assert!(body_of("run_command").contains("run_raw(cmd, timeout)"));
+        assert!(body_of("run_smi_args").contains("run_raw(cmd, timeout)"));
+        assert!(body_of("run_raw").contains("run_raw_guarded(cmd, timeout, &ABANDONED)"));
+        assert!(body_of("nvidia_smi").contains("run_smi_args("));
+        // The guarded runner is reached from run_raw alone (its definition
+        // plus that one call), and nothing spawns from a second guard list.
+        assert_eq!(prod.matches("run_raw_guarded(").count(), 2);
+        assert_eq!(prod.matches("static ABANDONED").count(), 1);
     }
 
     /// A stub whose `sh` exits 0 at once while a background writer streams
