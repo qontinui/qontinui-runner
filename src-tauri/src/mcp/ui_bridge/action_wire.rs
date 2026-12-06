@@ -13,10 +13,13 @@
 //!
 //! Hops that use it: the batch endpoints, the GraphQL mutation, the SDK
 //! element route's IPC fallback, navigate-and-wait and the workflow step
-//! executor's `element_action` step.
+//! executor's `element_action` step. The component-action twin of this
+//! convention is [`step_component_action_payload`]: the one hop that builds the
+//! `execute_component_action` payload of a `/control/batch-execute` step.
 
 use serde_json::{json, Map, Value};
 
+use super::diagnostics::CanonicalCode;
 use super::request::{target_window_payload, TARGET_WINDOW_FIELD};
 
 /// Step keys that address the *step* rather than the action it carries.
@@ -229,6 +232,234 @@ pub(crate) fn step_action_payload(step: &Value) -> Result<Value, ActionMissing> 
     }
 
     element_action_payload(element_id, Value::Object(envelope))
+}
+
+/// The `componentAction` step grammar, worded as ui-bridge core words it
+/// (`CONTROL_BATCH_STEP_SHAPE`, `packages/ui-bridge/src/control/control-batch.ts`),
+/// so a refusal reads the same on either surface. A refused step's `error` and
+/// `failureDetails.expectedPayload` quote it, and so does the capabilities
+/// manifest. On this surface `requestId`, `timeoutMs` and `verifyEffect` are
+/// folded into `params`, which is exactly what "as on POST
+/// /control/component/:id/action/:actionId" means here: this runner's own route
+/// folds every flat key (see [`step_component_action_payload`]).
+pub(crate) const COMPONENT_ACTION_STEP_SHAPE: &str = concat!(
+    "{\"type\":\"componentAction\",\"componentId\":\"<componentId>\",\"actionId\":\"<actionId>\",\"params\":{…}} ",
+    "(also \"requestId\", \"timeoutMs\" and \"verifyEffect\" beside \"params\", as on ",
+    "POST /control/component/:id/action/:actionId)",
+);
+
+/// The raw code a refused step carries in `failureDetails.errorCode`, as
+/// ui-bridge core's `invalidAnswer` spells it. The step's own `code` is the
+/// canonical `UB-VALIDATION-ERROR` the shared inner-failure rule derives from it.
+pub(crate) const INVALID_STEP_ERROR_CODE: &str = "INVALID_REQUEST";
+
+/// Keys of a `componentAction` step that address the STEP, not the action it
+/// carries. Every other key is the body of the component-action route.
+const COMPONENT_STEP_KEYS: &[&str] = &["type", "label", "componentId", "actionId"];
+
+/// Keys a transport splices into a component-action request to route it. They
+/// are never action arguments: dropped from the step's flat keys and from the
+/// top level of an explicit `params`, as ui-bridge core's
+/// `componentActionInvocation` drops them.
+const COMPONENT_ROUTING_KEYS: &[&str] = &["tabId", "targetTabId", RESERVED_CALLER_KEY];
+
+/// The relay's reserved caller-identity key. Request data never carries it:
+/// it is stripped from `params` at any depth, objects and arrays both.
+const RESERVED_CALLER_KEY: &str = "__callerUserId";
+
+/// Nesting deeper than this is returned as it is, as core's `withoutReservedCaller`
+/// does: it bounds the walk of a pathologically deep body.
+const MAX_STRIP_DEPTH: usize = 64;
+
+/// Why a `componentAction` step cannot be dispatched: its `label` is not a
+/// string, its `componentId` or `actionId` is not a non-empty string, or its
+/// `params` is neither absent, `null` nor an object. The step fails AS THAT
+/// STEP, never the batch, and dispatches nothing.
+///
+/// Every problem is worded as ui-bridge core words it (`readStep` in
+/// `control-batch.ts`), in the same order and joined by `; `, so a body that
+/// fails on one surface names the same problems on the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComponentStepInvalid {
+    problems: Vec<String>,
+    /// The step's `componentId` when it is a string, else empty: core's
+    /// `failureDetails.elementId`.
+    component_id: String,
+}
+
+impl ComponentStepInvalid {
+    /// The refusal text for step `index`: what is wrong with it, then the
+    /// grammar. Worded as core words its own (`controlBatch step N refused: ….
+    /// Expected …`), naming this route instead of `controlBatch`.
+    pub(crate) fn message(&self, index: usize) -> String {
+        format!(
+            "batch-execute step {index} refused: {}. Expected {COMPONENT_ACTION_STEP_SHAPE}.",
+            self.problems.join("; ")
+        )
+    }
+
+    /// The step's answer: core's `invalidAnswer` shape (`failureDetails` with
+    /// the raw [`INVALID_STEP_ERROR_CODE`] and the grammar), plus the canonical
+    /// `code` at the top, which is where this runner's own typed refusals put
+    /// it. This runner's code reader cannot map the raw `INVALID_REQUEST`
+    /// (core's `INTERNAL_CODE_TO_CANONICAL` does), so the answer names the
+    /// canonical code itself.
+    pub(crate) fn response(&self, index: usize) -> Value {
+        let message = self.message(index);
+        json!({
+            "success": false,
+            "error": message,
+            "code": CanonicalCode::UbValidationError.as_str(),
+            "failureDetails": {
+                "errorCode": INVALID_STEP_ERROR_CODE,
+                "message": message,
+                "elementId": self.component_id,
+                "expectedPayload": COMPONENT_ACTION_STEP_SHAPE,
+            },
+        })
+    }
+}
+
+/// What a value is, never what it holds: a step can carry a typed secret.
+fn describe_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Why `value` cannot name a component or an action: absent, or not a non-empty
+/// string. An id is not trimmed: core accepts any non-empty string.
+fn id_problem(key: &str, value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) if !s.is_empty() => None,
+        None => Some(format!("\"{key}\" is missing")),
+        Some(Value::String(_)) => Some(format!(
+            "\"{key}\" must be a non-empty string, got an empty string"
+        )),
+        Some(other) => Some(format!(
+            "\"{key}\" must be a non-empty string, got {}",
+            describe_kind(other)
+        )),
+    }
+}
+
+/// `value` without any `__callerUserId` property, at any depth (objects and
+/// arrays both), as ui-bridge core's `withoutReservedCaller`.
+fn without_reserved_caller(value: Value, depth: usize) -> Value {
+    if depth > MAX_STRIP_DEPTH {
+        return value;
+    }
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| without_reserved_caller(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(key, _)| key != RESERVED_CALLER_KEY)
+                .map(|(key, item)| (key, without_reserved_caller(item, depth + 1)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Build the `execute_component_action` payload for one `componentAction` step
+/// of `/control/batch-execute`, or the refusal that fails the step.
+///
+/// The grammar is ui-bridge core's `controlBatch` step: the BODY of `POST
+/// /control/component/:id/action/:actionId` with the two ids beside it. Beside
+/// `type`, the optional string `label` (echoed on the step's result),
+/// `componentId` and `actionId`, every key is the route's body, and the
+/// request is read as the route reads it: flat keys fold into `params`, an
+/// explicit `params` object wins on a collision, and `tabId`, `targetTabId`
+/// and `__callerUserId` never become params (the first two are dropped from
+/// the step and from the top level of an explicit `params`, `__callerUserId`
+/// from `params` at any depth). The request always carries `params` (`{}`
+/// when the step names none). A `params` that is neither absent, `null` nor an
+/// object is refused, not dropped: a write must never run with fewer
+/// arguments than the caller sent.
+///
+/// The payload is exactly `{componentId, actionId, params}`, which is what the
+/// frontend's `execute_component_action` handler reads and what this runner's
+/// own `POST /ui-bridge/control/component/:id/action/:actionId` route sends.
+/// So `requestId`, `timeoutMs` and `verifyEffect` are action parameters on this
+/// surface, exactly as they are on that route: core hoists them onto the
+/// request, the runner's webview does not read them yet (plan
+/// `2026-11-11-ui-bridge-request-path-loses-fields-successor-runner-twins-and-non-recurrence`
+/// Phase 7 makes both hops forward the body whole). They must not be hoisted
+/// to the payload's top level either: the IPC envelope flattens its payload
+/// into `{requestId, type, ...payload}`, so a top-level `requestId` would
+/// replace the correlation id and the answer would never find its request.
+pub(crate) fn step_component_action_payload(step: &Value) -> Result<Value, ComponentStepInvalid> {
+    let component_id = step.get("componentId");
+    let action_id = step.get("actionId");
+
+    let problems: Vec<String> = match step.get("label") {
+        // A label that is not a string is refused before anything else is read.
+        Some(label) if !label.is_string() => vec![format!(
+            "\"label\" must be a string, got {}",
+            describe_kind(label)
+        )],
+        _ => [
+            id_problem("componentId", component_id),
+            id_problem("actionId", action_id),
+            match step.get("params") {
+                Some(params) if !params.is_null() && !params.is_object() => Some(format!(
+                    "\"params\" must be an object, got {}",
+                    describe_kind(params)
+                )),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    };
+    if !problems.is_empty() {
+        return Err(ComponentStepInvalid {
+            problems,
+            component_id: component_id
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+
+    // What remains once the step's own keys are set aside IS the route's body.
+    let mut params: Map<String, Value> = step
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            !COMPONENT_STEP_KEYS.contains(&key.as_str())
+                && key.as_str() != "params"
+                && !COMPONENT_ROUTING_KEYS.contains(&key.as_str())
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    // An explicit `params` wins over a flat key of the same name.
+    if let Some(Value::Object(explicit)) = step.get("params") {
+        params.extend(
+            explicit
+                .iter()
+                .filter(|(key, _)| !COMPONENT_ROUTING_KEYS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+
+    Ok(json!({
+        "componentId": component_id,
+        "actionId": action_id,
+        "params": without_reserved_caller(Value::Object(params), 0),
+    }))
 }
 
 /// The IPC payload for `POST /ui-bridge/sdk/element/{id}/action` when no SDK
@@ -1440,5 +1671,330 @@ mod control_element_route_tests {
             gate < first_ipc,
             "the action-name gate must run before the first IPC call"
         );
+    }
+}
+
+#[cfg(test)]
+mod component_action_step_tests {
+    //! The `componentAction` step of `/control/batch-execute` reads ui-bridge
+    //! core's `controlBatch` grammar: the body of the component-action route
+    //! with the two ids beside it. Each case follows core's `readStep`
+    //! (`packages/ui-bridge/src/control/control-batch.ts`), so a body means the
+    //! same on either surface.
+    use super::{
+        step_component_action_payload, ComponentStepInvalid, COMPONENT_ACTION_STEP_SHAPE,
+        INVALID_STEP_ERROR_CODE,
+    };
+    use serde_json::{json, Value};
+
+    fn payload(step: Value) -> Value {
+        step_component_action_payload(&step).expect("a step that names both ids is dispatched")
+    }
+
+    fn refusal(step: Value) -> ComponentStepInvalid {
+        step_component_action_payload(&step).expect_err("this step must be refused")
+    }
+
+    /// The problems a refusal names, as the text before the grammar.
+    fn problems_of(step: Value) -> String {
+        let message = refusal(step).message(0);
+        let body = message
+            .strip_prefix("batch-execute step 0 refused: ")
+            .expect("the refusal leads with which step of which route it is");
+        let end = body
+            .find(". Expected ")
+            .expect("the refusal quotes the grammar");
+        body.get(..end)
+            .expect("`find` returns a char boundary")
+            .to_string()
+    }
+
+    #[test]
+    fn a_step_is_the_route_body_with_the_two_ids_beside_it() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "label": "advance",
+            "componentId": "scene:city",
+            "actionId": "time.step",
+            "params": {"n": 3},
+        }));
+        assert_eq!(
+            p,
+            json!({"componentId": "scene:city", "actionId": "time.step", "params": {"n": 3}}),
+            "the step's own keys (type, label) are not params, and the payload is exactly \
+             what the webview handler and the route's IPC send read"
+        );
+    }
+
+    #[test]
+    fn flat_keys_merge_into_params_and_an_explicit_params_wins() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "componentId": "layout",
+            "actionId": "set",
+            "layoutId": "single",
+            "n": 1,
+            "params": {"n": 2},
+        }));
+        assert_eq!(p["params"], json!({"layoutId": "single", "n": 2}));
+    }
+
+    #[test]
+    fn the_request_always_carries_params() {
+        for params in [None, Some(Value::Null)] {
+            let mut step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+            if let Some(params) = params.clone() {
+                step["params"] = params;
+            }
+            assert_eq!(payload(step)["params"], json!({}), "{params:?}");
+        }
+    }
+
+    #[test]
+    fn routing_keys_are_never_params() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "componentId": "c",
+            "actionId": "a",
+            "tabId": "t",
+            "targetTabId": "u",
+            "__callerUserId": "someone",
+            "keep": true,
+            "params": {"tabId": "t2", "targetTabId": "u2", "__callerUserId": "other", "n": 1},
+        }));
+        assert_eq!(
+            p,
+            json!({"componentId": "c", "actionId": "a", "params": {"keep": true, "n": 1}}),
+            "a step carrying tabId reaches the webview without it, from the step and from `params`"
+        );
+    }
+
+    #[test]
+    fn a_nested_tab_id_is_an_argument_but_a_nested_caller_marker_is_not() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "componentId": "c",
+            "actionId": "a",
+            "params": {
+                "target": {"tabId": "kept", "__callerUserId": "x", "list": [{"__callerUserId": 1, "n": 2}]},
+                "ids": [{"__callerUserId": "y"}],
+            },
+        }));
+        assert_eq!(
+            p["params"],
+            json!({"target": {"tabId": "kept", "list": [{"n": 2}]}, "ids": [{}]}),
+            "the routing names are dropped at the top level only; `__callerUserId` at any depth, arrays included"
+        );
+    }
+
+    #[test]
+    fn a_flat_caller_marker_nested_in_a_flat_key_is_stripped_too() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "componentId": "c",
+            "actionId": "a",
+            "options": {"__callerUserId": "x", "deep": {"__callerUserId": "y", "n": 1}},
+        }));
+        assert_eq!(p["params"], json!({"options": {"deep": {"n": 1}}}));
+    }
+
+    #[test]
+    fn the_request_fields_fold_into_params_and_the_payload_root_stays_three_keys() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "componentId": "c",
+            "actionId": "a",
+            "requestId": "caller-id",
+            "timeoutMs": 5000,
+            "verifyEffect": true,
+            "params": {"n": 1},
+        }));
+        assert_eq!(
+            p["params"],
+            json!({"requestId": "caller-id", "timeoutMs": 5000, "verifyEffect": true, "n": 1}),
+            "as on this runner's own component-action route, which folds every flat key"
+        );
+        let mut keys: Vec<&str> = p
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["actionId", "componentId", "params"],
+            "the IPC envelope flattens the payload into `{{requestId, type, ...payload}}`: a \
+             `requestId` or `type` at the root would replace the correlation id or the request type"
+        );
+    }
+
+    #[test]
+    fn a_param_named_like_a_step_key_goes_under_params() {
+        let p = payload(json!({
+            "type": "componentAction",
+            "componentId": "c",
+            "actionId": "a",
+            "params": {"type": "x", "label": "y", "componentId": "z", "actionId": "w"},
+        }));
+        assert_eq!(
+            p["params"],
+            json!({"type": "x", "label": "y", "componentId": "z", "actionId": "w"})
+        );
+    }
+
+    #[test]
+    fn an_id_is_any_non_empty_string_and_is_not_trimmed() {
+        let p =
+            payload(json!({"type": "componentAction", "componentId": " c ", "actionId": " a "}));
+        assert_eq!(p["componentId"], json!(" c "));
+        assert_eq!(p["actionId"], json!(" a "));
+    }
+
+    #[test]
+    fn a_step_without_both_ids_is_refused_in_cores_words() {
+        let step = |component: Option<Value>, action: Option<Value>| {
+            let mut s = json!({"type": "componentAction"});
+            if let Some(c) = component {
+                s["componentId"] = c;
+            }
+            if let Some(a) = action {
+                s["actionId"] = a;
+            }
+            s
+        };
+        let cases = [
+            (step(None, Some(json!("a"))), "\"componentId\" is missing"),
+            (step(Some(json!("c")), None), "\"actionId\" is missing"),
+            (
+                step(Some(json!("")), Some(json!("a"))),
+                "\"componentId\" must be a non-empty string, got an empty string",
+            ),
+            (
+                step(Some(json!("c")), Some(json!(7))),
+                "\"actionId\" must be a non-empty string, got a number",
+            ),
+            (
+                step(Some(json!(null)), Some(json!("a"))),
+                "\"componentId\" must be a non-empty string, got null",
+            ),
+            (
+                step(Some(json!(true)), Some(json!("a"))),
+                "\"componentId\" must be a non-empty string, got a boolean",
+            ),
+            (
+                step(Some(json!("c")), Some(json!(["a"]))),
+                "\"actionId\" must be a non-empty string, got an array",
+            ),
+            (
+                step(Some(json!({"id": "c"})), Some(json!("a"))),
+                "\"componentId\" must be a non-empty string, got an object",
+            ),
+            (
+                step(None, None),
+                "\"componentId\" is missing; \"actionId\" is missing",
+            ),
+        ];
+        for (step, expected) in cases {
+            assert_eq!(problems_of(step.clone()), expected, "{step}");
+        }
+    }
+
+    #[test]
+    fn a_params_that_is_not_an_object_is_refused_not_dropped() {
+        for (params, kind) in [
+            (json!("n=3"), "a string"),
+            (json!(3), "a number"),
+            (json!(true), "a boolean"),
+            (json!([1, 2]), "an array"),
+        ] {
+            let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a", "params": params});
+            assert_eq!(
+                problems_of(step),
+                format!("\"params\" must be an object, got {kind}"),
+                "a write must never run with fewer arguments than the caller sent"
+            );
+        }
+    }
+
+    #[test]
+    fn the_problems_are_named_together_in_core_s_order() {
+        assert_eq!(
+            problems_of(json!({"type": "componentAction", "actionId": "", "params": [1]})),
+            "\"componentId\" is missing; \
+             \"actionId\" must be a non-empty string, got an empty string; \
+             \"params\" must be an object, got an array"
+        );
+    }
+
+    #[test]
+    fn a_label_is_a_string_or_the_step_is_refused() {
+        let ok = payload(
+            json!({"type": "componentAction", "componentId": "c", "actionId": "a", "label": "go"}),
+        );
+        assert_eq!(ok["params"], json!({}), "a label is not a param");
+        assert_eq!(
+            problems_of(
+                json!({"type": "componentAction", "componentId": "c", "actionId": "a", "label": 5})
+            ),
+            "\"label\" must be a string, got a number"
+        );
+        assert_eq!(
+            problems_of(json!({"type": "componentAction", "label": null})),
+            "\"label\" must be a string, got null",
+            "a label problem is the only one named, as in core"
+        );
+    }
+
+    #[test]
+    fn a_refused_step_answers_with_cores_invalid_answer_and_dispatches_nothing() {
+        let invalid = refusal(json!({"type": "componentAction", "componentId": "scene:city"}));
+        let answer = invalid.response(2);
+        assert_eq!(answer["success"], json!(false));
+        assert_eq!(answer["code"], json!("UB-VALIDATION-ERROR"));
+        assert_eq!(answer["error"], json!(invalid.message(2)));
+        assert_eq!(
+            answer["failureDetails"]["errorCode"],
+            json!(INVALID_STEP_ERROR_CODE)
+        );
+        assert_eq!(
+            answer["failureDetails"]["errorCode"],
+            json!("INVALID_REQUEST")
+        );
+        assert_eq!(answer["failureDetails"]["message"], answer["error"]);
+        assert_eq!(answer["failureDetails"]["elementId"], json!("scene:city"));
+        assert_eq!(
+            answer["failureDetails"]["expectedPayload"],
+            json!(COMPONENT_ACTION_STEP_SHAPE)
+        );
+        let message = invalid.message(2);
+        assert!(
+            message.starts_with("batch-execute step 2 refused: \"actionId\" is missing. Expected "),
+            "the message names the step, the problem and then the grammar: {message}"
+        );
+        assert!(
+            message.contains(COMPONENT_ACTION_STEP_SHAPE),
+            "the message quotes the grammar: {message}"
+        );
+        // `elementId` is the component only when it is a string.
+        let nameless =
+            refusal(json!({"type": "componentAction", "componentId": 5, "actionId": "a"}));
+        assert_eq!(
+            nameless.response(0)["failureDetails"]["elementId"],
+            json!("")
+        );
+    }
+
+    #[test]
+    fn the_step_grammar_quotes_the_form_core_quotes() {
+        for needle in [
+            r#"{"type":"componentAction","componentId":"<componentId>","actionId":"<actionId>","params":{…}}"#,
+            r#"(also "requestId", "timeoutMs" and "verifyEffect" beside "params", as on POST /control/component/:id/action/:actionId)"#,
+        ] {
+            assert!(
+                COMPONENT_ACTION_STEP_SHAPE.contains(needle),
+                "{needle} is not in {COMPONENT_ACTION_STEP_SHAPE}"
+            );
+        }
     }
 }

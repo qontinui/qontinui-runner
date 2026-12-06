@@ -174,7 +174,7 @@ If not using the Python client:
 | GET    | `/ui-bridge/control/element/:id/state`              | Get element state        |
 | POST   | `/ui-bridge/control/element/:id/action`             | Execute action           |
 | GET    | `/ui-bridge/control/components`                     | List all components      |
-| POST   | `/ui-bridge/control/component/:id/action/:actionId` | Execute component action |
+| POST   | `/ui-bridge/control/component/:id/action/:actionId` | Execute component action (the runner's own UI; a connected SDK app's route is under "Two surfaces" below) |
 | POST   | `/ui-bridge/control/find`                           | Find elements            |
 | POST   | `/ui-bridge/ai/find`                                | NL element lookup        |
 | GET    | `/ui-bridge/control/snapshot`                       | Get UI snapshot          |
@@ -189,6 +189,17 @@ If not using the Python client:
 `includeHidden` defaults to **true** on both routes: the runner seeds it beneath the caller's filters (the SDK executor itself treats an unset flag as false), so pass `false` to apply the visibility filter. An explicit `null` counts as unset on both routes; before the runner build containing that fix, `/control/find` forwarded the `null` and the SDK read it as false. Until the runner build containing that seed, `/control/discover` dropped every off-viewport and zero-rect element when the flag was unset, and its six-key payload never carried the extra filters listed above.
 
 `discover`/`find` and `/control/snapshot` are **different projections**, so their counts are not expected to match. `discover` is a live DOM scan (interactive selectors, plus registry content elements when `interactiveOnly` is false or `includeContent`/`contentOnly` is set, plus registry media when `includeMedia`/`mediaOnly` is set; `contentOnly` drops the selector scan), and it also returns **unregistered** nodes that `executeAction` can still resolve. `snapshot` is every registered element, with no visibility filter. The two also compute `state.visible` with different predicates: `discover` keeps `opacity:0` and marks off-viewport elements not visible, while `snapshot` marks `opacity:0` not visible and adds an occlusion hit-test. For the widest `discover`, send `{"interactive_only": false, "include_hidden": true, "includeMedia": true}`.
+
+### Two surfaces: the runner's own UI and a connected SDK app
+
+Every `/ui-bridge/control/*` route above acts on **the runner's own UI** (the Qontinui window itself); the one exception is a component route whose `:id` is the `appId` of a live WebSocket app, which goes to that app. An app that connected to the runner as a UI Bridge SDK app is a different target with its own registry, reached through **`/ui-bridge/sdk/*`**: its components and elements are unknown to the runner's own UI, so a control route answers not-found for their ids. Pick the family on purpose.
+
+- `POST /ui-bridge/sdk/component/:id/action/:actionId` — the connected app's component action. `?app_id=<id>` addresses one registered app instead of the active connection. With no app connected it answers `success: false`; it never falls back to the runner's own UI.
+- `POST /ui-bridge/sdk/element/:id/action` — the connected app's element action. With no app connected it falls back to the runner's own UI.
+- `GET /ui-bridge/sdk/snapshot` — the connected app's snapshot. With no app connected it answers from the runner's own UI, so the route alone does not tell you which one answered. `?app_id=` never falls back.
+- `POST /ui-bridge/sdk/control/batch` — a batch run by the connected app: `action`, `componentAction`, `wait` and `snapshot` steps, in an `actions` array (alias: `steps`). It never falls back to the runner's own UI, and an app on a ui-bridge build that predates a step kind fails that step as invalid.
+
+Only "no app connected" falls back (where a route falls back at all). A connected app that fails is reported as that failure (`failure_origin`, `code`) and the action is not retried on the runner's own UI.
 
 ### Choosing a wait / nav / batch primitive
 
@@ -211,7 +222,8 @@ Prefer these primitives over `sleep N && re-discover`; they all already exist. E
 
 **Batch** — use when a manual-test sequence would otherwise need 3+ round-trips:
 
-- `POST /ui-bridge/control/batch-execute` — mixed `action` / `wait` / `snapshot` steps, serial. Body `{ "actions": [...] }` (alias: `steps`), with `stop_on_error` (aliases: `stopOnError`, `stopOnFailure`) default `true`. A body carrying **neither** array key is a `400 steps_missing` — an empty batch is legal but has to be asked for (`{"actions": []}`), because silently succeeding on a key mismatch is what let this endpoint probe green while broken.
+- `POST /ui-bridge/control/batch-execute` — mixed `action` / `componentAction` / `wait` / `snapshot` steps, serial, on the runner's own UI. Body `{ "actions": [...] }` (alias: `steps`), with `stop_on_error` (aliases: `stopOnError`, `stopOnFailure`) default `true`. A body carrying **neither** array key is a `400 steps_missing` — an empty batch is legal but has to be asked for (`{"actions": []}`), because silently succeeding on a key mismatch is what let this endpoint probe green while broken.
+- A `componentAction` step is `{ "type": "componentAction", "componentId": "<id>", "actionId": "<actionId>", "params"?: {...} }` (plus an optional string `label`, echoed on its result): the body of `POST /ui-bridge/control/component/:id/action/:actionId` with the two ids moved into the step. A flat key beside `params` rides into `params`, and an explicit `params` key wins. `requestId`, `timeoutMs` and `verifyEffect` are action parameters here, exactly as on that route: the runner's own webview reads only `params`. `tabId`, `targetTabId` and `__callerUserId` are dropped, as the SDK server drops them. A step whose `componentId` or `actionId` is not a non-empty string, or whose `params` is neither absent, `null` nor an object, fails as THAT step with code `UB-VALIDATION-ERROR` (the grammar is quoted in its `error`) and dispatches nothing. The step's result is `{ index, type, label?, success, durationMs, data, error?, code? }`, `data` being the action's own answer; under `stop_on_error` the batch stops at the first failed step. A connected SDK app runs the same step through `POST /ui-bridge/sdk/control/batch`.
 - `POST /ui-bridge/control/batch` and `POST /ui-bridge/control/batch-actions` — pure action batches with timing and pre/post snapshot diff. `/control/batch` spells the same array `steps`.
 
 **Tauri invoke proxy** — drop the `page/evaluate + window.__TAURI_INTERNALS__.invoke(...)` boilerplate:
