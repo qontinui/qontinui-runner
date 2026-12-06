@@ -430,7 +430,8 @@ pub struct DescribeResponse {
     /// Closed-schema machine twin of `description` (plan §8 Phase 4).
     /// `None` when the VLM reply was prose-only or failed strict
     /// validation; `description` is still populated in that case
-    /// (graceful fallback, `UB-VLM-STRUCTURED-PARSE-FAIL` logged).
+    /// (graceful fallback). Only a twin that failed validation logs
+    /// `UB-VLM-STRUCTURED-PARSE-FAIL`; a prose-only reply logs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<vision_ai::VlmStructuredSummary>,
     pub tokens: Option<vision_ai::VlmTokens>,
@@ -1914,6 +1915,16 @@ async fn vision_describe_handler(
                 Json(api_error(format!("VLM call: {}", e))),
             )
         })?;
+    // A reply that carried no caption at all (a bare JSON null / number /
+    // array) is refused rather than answered and cached as `""`.
+    if vlm.description.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(api_error(
+                "VLM reply carried no caption (model_reply_unparseable)".to_string(),
+            )),
+        ));
+    }
     let resp = DescribeResponse {
         description: vlm.description,
         // Only a parsed twin is surfaced; prose-only and invalid twins keep
