@@ -2830,8 +2830,10 @@ pub(crate) struct SessionMigrationPlan {
 /// The refusals a migration answers before it touches anything: an unknown
 /// session, an unknown current account, a target that is not a configured
 /// `claude_config_dir`, no usable auto-picked target, or a target equal to the
-/// source. Side-effect free — the handoff is recorded by
-/// [`run_session_migration`].
+/// source. An auto-pick records its handoff as it picks
+/// (`pick_migration_target`); a refusal here withdraws it, and
+/// [`run_session_migration`] withdraws it on its own refusals. An explicit
+/// target is recorded only by [`run_session_migration`].
 pub(crate) fn plan_session_migration(
     store: &SessionLifecycleStore,
     claude_session_id: &str,
@@ -2840,6 +2842,10 @@ pub(crate) fn plan_session_migration(
     let record = store
         .get(claude_session_id)
         .ok_or_else(|| format!("unknown session: {claude_session_id}"))?;
+    // The record's own account. Which session the pane PROVABLY runs, and
+    // under which account, is resolved from the provider's live registry by
+    // [`run_session_migration`] (async — it takes a process look), which may
+    // correct both before anything is lifted or spawned.
     let src = record
         .config_dir
         .clone()
@@ -2858,7 +2864,14 @@ pub(crate) fn plan_session_migration(
             "no usable target account (every other account exhausted/cooled/unauthenticated)",
         )?,
     };
-    if dst == src {
+    if crate::terminal::account_migration::target_is_current_account(&dst, &src) {
+        // An auto-pick excludes `src` as a path (`pick_migration_target`), so
+        // this arm is reached by an explicit target; an auto-pick here would
+        // be a picker defect, and its recorded handoff is withdrawn all the
+        // same.
+        if !explicit_target {
+            crate::ai_provider::unrecord_handoff(&dst);
+        }
         return Err("target account equals the session's current account".to_string());
     }
     Ok(SessionMigrationPlan {
@@ -2893,11 +2906,86 @@ pub(crate) async fn run_session_migration(
 ) -> Result<CommandResponse, String> {
     let SessionMigrationPlan {
         record,
-        src,
+        src: planned_src,
         dst,
         explicit_target,
     } = plan;
-    let claude_session_id = record.claude_session_id.clone();
+    // Which session does the pane PROVABLY run, under which account? Resolved
+    // from the provider's live registry before anything is lifted or spawned
+    // (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions,
+    // Phase 3). The click NAMES a session id, so a pane provably running a
+    // different id is refused (naming both), and so is a session live — or
+    // possibly live — in another process; an identity that merely could not
+    // be established falls back to the record, since the click is the
+    // operator's own confirmation, and the response says so. Here rather than
+    // in [`plan_session_migration`] so both doors (the webview command and the
+    // invoke proxy) run it, and because it is async (a process look).
+    //
+    // An auto-picked `dst` is already in the handoff ledger
+    // (`pick_migration_target` records it): every refusal before the
+    // migration starts takes it back out, or the alternation would count a
+    // hop that never happened for `HANDOFF_WINDOW` (3 h).
+    let release_picked = |d: &str| {
+        if !explicit_target {
+            crate::ai_provider::unrecord_handoff(d);
+        }
+    };
+    let resolved = async {
+        let store = app
+            .try_state::<Arc<SessionLifecycleStore>>()
+            .ok_or("SessionLifecycleStore not managed")?
+            .inner()
+            .clone();
+        let subject = crate::terminal::account_migration::resolve_migration_subject(
+            app,
+            &store,
+            &record,
+            crate::terminal::migration_identity::MigrationTrigger::OperatorCommand,
+        )
+        .await
+        .map_err(|reason| format!("migration refused: {reason}"))?;
+        Ok::<_, String>((store, subject))
+    }
+    .await;
+    let (store, subject) = match resolved {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            release_picked(&dst);
+            return Err(e);
+        }
+    };
+    // The click is the confirmation: a `Rebound` correction is written now,
+    // before the migration re-reads the record by its id.
+    subject.commit_correction(&store);
+    let crate::terminal::account_migration::MigrationSubject {
+        record,
+        src_config_dir: src,
+        identity_note,
+        old_writer,
+        ..
+    } = subject;
+    // `dst` was planned against the record's account; the subject may name
+    // another one, so the same-account refusal is re-asked of the resolved
+    // `src` before anything is recorded.
+    if !crate::terminal::account_migration::target_is_current_account(&planned_src, &src) {
+        info!(
+            claude_session = %record.claude_session_id,
+            planned_src = %planned_src,
+            resolved_src = %src,
+            "migration: the provider registry names a different source account than the record"
+        );
+    }
+    // An auto-picked target that turns out to BE the resolved source (picked
+    // excluding the record's account, which the registry corrected) is
+    // re-picked excluding the resolved one; an explicit one is refused.
+    let dst = settle_migration_target(
+        dst,
+        explicit_target,
+        &src,
+        crate::terminal::account_migration::target_is_current_account,
+        crate::ai_provider::pick_migration_target,
+        crate::ai_provider::unrecord_handoff,
+    )?;
     // A picked target is already in the handoff ledger; an explicit one is not.
     if explicit_target {
         crate::ai_provider::record_handoff(&dst);
@@ -2909,7 +2997,7 @@ pub(crate) async fn run_session_migration(
     // (the new pane closed), unless the old pane is read to host no CLI — then
     // the new pane keeps the session.
     let outcome = crate::terminal::account_migration::migrate_session_off_runtime(
-        app, &record, &src, &dst, origin,
+        app, &record, &src, &dst, origin, old_writer,
     )
     .await
     .map_err(|e| {
@@ -2925,15 +3013,57 @@ pub(crate) async fn run_session_migration(
     Ok(CommandResponse {
         success: true,
         message: Some(format!(
-            "migrated session {claude_session_id} to {}",
-            outcome.to_config_dir
+            "migrated session {} to {} (identity {identity_note})",
+            record.claude_session_id, outcome.to_config_dir
         )),
         data: Some(serde_json::json!({
             "newTerminalId": outcome.new_terminal_id,
             "fromConfigDir": outcome.from_config_dir,
             "toConfigDir": outcome.to_config_dir,
+            "identity": identity_note,
         })),
     })
+}
+
+/// The migration's target once the source is RESOLVED (`src`, from the
+/// provider's registry), which may differ from the record's account the
+/// target was planned against ([`plan_session_migration`]).
+///
+/// A target that is not the resolved source stands. One that is: an explicit
+/// target is refused (the operator named the account the session already runs
+/// under); an auto-picked one — picked excluding the RECORD's account, and
+/// already in the handoff ledger — is withdrawn from the ledger (`unrecord`)
+/// and re-picked excluding the resolved source (`repick`, which records its
+/// own pick). A re-pick that finds nothing, or the resolved source again, is
+/// refused with its own pick withdrawn. On `Err` nothing of this call's is
+/// left in the ledger. Pure over its seams, for the test.
+fn settle_migration_target(
+    dst: String,
+    explicit_target: bool,
+    src: &str,
+    same_account: impl Fn(&str, &str) -> bool,
+    repick: impl FnOnce(&str) -> Option<String>,
+    mut unrecord: impl FnMut(&str),
+) -> Result<String, String> {
+    const SAME: &str = "target account equals the session's current account";
+    if !same_account(&dst, src) {
+        return Ok(dst);
+    }
+    if explicit_target {
+        return Err(SAME.to_string());
+    }
+    unrecord(&dst);
+    match repick(src) {
+        Some(d) if !same_account(&d, src) => Ok(d),
+        Some(d) => {
+            unrecord(&d);
+            Err(SAME.to_string())
+        }
+        None => Err(
+            "no usable target account (every other account exhausted/cooled/unauthenticated)"
+                .to_string(),
+        ),
+    }
 }
 
 /// Optional hint asking [`create_terminal_session_backend`] to durably record
@@ -4328,6 +4458,94 @@ mod tests {
     use crate::terminal::graceful_exit::PaneProcesses;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    /// A4 — the operator migration's target against the RESOLVED source. An
+    /// auto-picked target equal to it (the record said A, the registry says
+    /// B, and B was picked excluding A) is withdrawn from the handoff ledger
+    /// and re-picked excluding B; an explicit one is refused and nothing is
+    /// withdrawn (it was never recorded); a failed re-pick leaves nothing of
+    /// this call's in the ledger.
+    ///
+    /// Mutation checks: refusing instead of re-picking fails the first case;
+    /// dropping the `unrecord(&dst)` fails its ledger assertion; re-picking
+    /// excluding the original `dst` rather than `src` fails the `excluded`
+    /// assertion; skipping the second `unrecord` fails the last case.
+    #[test]
+    fn an_auto_picked_target_equal_to_the_resolved_source_is_re_picked() {
+        let same = |a: &str, b: &str| a == b;
+        // Not the source: stands, untouched.
+        let mut withdrawn = Vec::new();
+        assert_eq!(
+            settle_migration_target(
+                "C:/c".into(),
+                false,
+                "C:/b",
+                same,
+                |_| panic!("no re-pick"),
+                |d: &str| withdrawn.push(d.to_string()),
+            ),
+            Ok("C:/c".to_string())
+        );
+        assert!(withdrawn.is_empty());
+
+        // Auto-picked B == resolved B: withdrawn, re-picked excluding B.
+        let mut withdrawn = Vec::new();
+        let mut excluded = None;
+        assert_eq!(
+            settle_migration_target(
+                "C:/b".into(),
+                false,
+                "C:/b",
+                same,
+                |src: &str| {
+                    excluded = Some(src.to_string());
+                    Some("C:/c".to_string())
+                },
+                |d: &str| withdrawn.push(d.to_string()),
+            ),
+            Ok("C:/c".to_string())
+        );
+        assert_eq!(withdrawn, vec!["C:/b".to_string()]);
+        assert_eq!(excluded.as_deref(), Some("C:/b"));
+
+        // Explicit B == resolved B: refused, nothing withdrawn.
+        let mut withdrawn = Vec::new();
+        assert!(settle_migration_target(
+            "C:/b".into(),
+            true,
+            "C:/b",
+            same,
+            |_| panic!("no re-pick"),
+            |d: &str| withdrawn.push(d.to_string()),
+        )
+        .is_err());
+        assert!(withdrawn.is_empty());
+
+        // The re-pick finds nothing, or the source again: refused, and every
+        // pick of this call withdrawn.
+        let mut withdrawn = Vec::new();
+        assert!(settle_migration_target(
+            "C:/b".into(),
+            false,
+            "C:/b",
+            same,
+            |_| None,
+            |d: &str| withdrawn.push(d.to_string()),
+        )
+        .is_err());
+        assert_eq!(withdrawn, vec!["C:/b".to_string()]);
+        let mut withdrawn = Vec::new();
+        assert!(settle_migration_target(
+            "C:/b".into(),
+            false,
+            "C:/b",
+            same,
+            |_| Some("C:/b".to_string()),
+            |d: &str| withdrawn.push(d.to_string()),
+        )
+        .is_err());
+        assert_eq!(withdrawn, vec!["C:/b".to_string(), "C:/b".to_string()]);
+    }
 
     /// The live-session payload carries what the read could not see beside
     /// the rows — the keys `fetchLiveClaudeSessionRead`

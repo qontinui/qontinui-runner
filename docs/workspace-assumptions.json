@@ -874,6 +874,15 @@
     },
     {
       "class": "os_bound_tooling",
+      "file": "src/process_capture/process_tree.rs",
+      "symbol": "process_creation_filetime",
+      "excerpt": "cfg(windows)-only fn `process_creation_filetime` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The Windows-only OpenProcess/GetProcessTimes read that overlays exact creation FILETIMEs onto the PowerShell/WMI snapshot, called only from inside powershell_snapshot (itself cfg(windows)). Unix takes start times from /proc in the in-process walk and never reaches this fallback."
+    },
+    {
+      "class": "os_bound_tooling",
       "file": "src/process_helpers.rs",
       "symbol": "ChildTreeGuard::attach_raw",
       "excerpt": "cfg(windows)-only fn `attach_raw` has no cfg(not(windows)) sibling in this file",
@@ -1027,6 +1036,15 @@
       "excerpt": "matches!(base, \"claude\" | \"claude.exe\" | \"claude.cmd\" | \"claude.ps1\")",
       "count": 1,
       "disposition": "unreviewed"
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/terminal/migration_identity.rs",
+      "symbol": "key",
+      "excerpt": "cfg(windows)-only fn `key` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "A helper nested in same_config_path's cfg(windows) block that folds case, separators and the \\\\?\\ / \\\\?\\UNC\\ verbatim prefixes before comparing. The enclosing fn has its own cfg(not(windows)) arm (case-sensitive Path equality, deliberately text: on macOS Claude Code names a config dir's Keychain login after the CLAUDE_CONFIG_DIR string, so two spellings of one dir can be two logins; a case-only pair on a case-insensitive volume yields duplicate registry rows and the migration proceeds on its record, as off Windows it does whenever identity is unestablished), so every target compares paths."
     },
     {
       "class": "os_bound_tooling",

@@ -11135,6 +11135,8 @@ mod tests {
                 stale: false,
                 parent_map: HashMap::from([(1, vec![31524])]),
                 creation_times: HashMap::from([(31524, created)]),
+                // A win32 row is compared with the exact FILETIME.
+                creation_filetimes: HashMap::from([(31524, ft)]),
                 ..Default::default()
             };
             let live = vec![LivePty {
