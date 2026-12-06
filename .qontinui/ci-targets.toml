@@ -357,7 +357,11 @@ observes = [
   "python-bridge/**",
   "src-tauri/src/**",
   # pytest runs from python-bridge/ (working-directory), so its tests are
-  # python-bridge/tests/*, already under python-bridge/**.
+  # python-bridge/tests/*, already under python-bridge/**. The bridge-suite
+  # job also installs the qontinui, multistate and qontinui-schemas siblings
+  # (other repos, outside this map).
+  "scripts/ci/assert-venv-matches-lock.py",
+  "scripts/ci/test_assert_venv_matches_lock.py",
   ".github/workflows/python-executor-command-table.yml",
 ]
 
