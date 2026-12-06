@@ -910,47 +910,117 @@ mod tests {
     /// Availability-gated integration test: spawn the REAL Node helper and
     /// assert a resolved symbol lookup against the runner frontend project.
     /// Skips (passes) if `node` or the helper script is unavailable.
+    ///
+    /// Every `node` it runs does so inside an
+    /// [`crate::test_env::IsolatedAmbient`], held from before the first spawn
+    /// until after `shutdown`: a `node` under the test process is a JS-runtime
+    /// candidate to the registry read behind `PaneLook::take_fresh`, which
+    /// sweeps that pid's own inherited `CLAUDE_CONFIG_DIR`
+    /// (`session::npm_claude_fixture` says why that matters). The helper
+    /// script, the TS scope and `node`'s absolute path are resolved BEFORE the
+    /// sandbox: inside it `HOME` / `USERPROFILE` are empty (so a version
+    /// manager's `node` shim could not resolve its target). The env lock is
+    /// taken FIRST, so those reads are atomic against a sibling test's
+    /// ambient; `isolated_ambient` then nests under it.
+    ///
+    /// The helper script and the TS scope are THIS checkout's own
+    /// (`CARGO_MANIFEST_DIR` and its parent), never the workspace root's shared
+    /// primary checkout: a peer's install there must not decide this test, and
+    /// no settings door or `QONTINUI_ROOT` read is involved, so it neither
+    /// saves the real `settings.json` (the qontinui-runner#1769 class) nor
+    /// skips under CI's poisoned `QONTINUI_ROOT`. The bridge is shut down — its
+    /// child killed and reaped — on every non-panicking path, while the sandbox
+    /// is still held; a panic falls back to `kill_on_drop`.
     #[tokio::test]
     async fn live_symbol_lookup_when_node_present() {
-        let avail = check_availability();
-        let (node, script) = match avail {
-            HelperAvailability::Available { node, script } => (node, script),
-            HelperAvailability::Unavailable(reason) => {
-                eprintln!("skipping live test: {reason}");
+        let _env = crate::test_env::env_lock();
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = manifest_dir.join(node_bridge::helper_script_relpath());
+        if !script.exists() {
+            eprintln!(
+                "skipping live test: no helper script at {}",
+                script.display()
+            );
+            return;
+        }
+        let tsconfig = manifest_dir
+            .parent()
+            .expect("src-tauri has a parent")
+            .join("tsconfig.json");
+        if !tsconfig.exists() {
+            eprintln!("skipping live test: no {}", tsconfig.display());
+            return;
+        }
+        let scope = scope::Scope::ts(&tsconfig);
+        let node = match crate::automation_stack::which("node") {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => {
+                eprintln!("skipping live test: `node` is not on PATH");
                 return;
             }
         };
-        // Confirm `node` actually runs; otherwise skip.
-        let probe = tokio::process::Command::new(&node)
-            .arg("--version")
-            .output()
-            .await;
-        if probe.is_err() {
-            eprintln!("skipping live test: node not runnable");
-            return;
+
+        let _ambient = crate::test_env::isolated_ambient();
+        // Confirm `node` actually runs; otherwise skip. Bounded, so a wedged
+        // `node` cannot hold the env lock indefinitely (`kill_on_drop` ends it
+        // when the timeout drops the future).
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::process::Command::new(&node)
+                .arg("--version")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match probe {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                eprintln!(
+                    "skipping live test: {node} --version exited {} inside the sandbox \
+                     (HOME and USERPROFILE point at an empty dir there; if this is a \
+                     version-manager shim it cannot resolve its target)",
+                    out.status
+                );
+                return;
+            }
+            Ok(Err(e)) => {
+                eprintln!("skipping live test: {node} could not run: {e}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("skipping live test: {node} --version did not answer within 10s");
+                return;
+            }
         }
 
-        let scope = match scope::default_ts_scope() {
-            Some(s) => s,
-            None => {
-                eprintln!("skipping live test: no default TS scope");
+        let bridge = Arc::new(NodeBridge::new(node, script, scope.project.clone()));
+        let outcome = async {
+            bridge
+                .ensure_init()
+                .await
+                .map_err(|e| format!("init failed: {e}"))?;
+            // APP_VERSION is a real exported const in the frontend.
+            bridge
+                .symbol_lookup("APP_VERSION", None, None)
+                .await
+                .map_err(|e| format!("symbol_lookup failed after a warm init: {e}"))
+        }
+        .await;
+        // Unconditionally, while the sandbox is held: the helper is killed
+        // and reaped before `_ambient` restores the environment.
+        bridge.shutdown().await;
+        let resp = match outcome {
+            Ok(resp) => resp,
+            Err(e) if e.starts_with("init failed") => {
+                eprintln!("skipping live test: {e}");
                 return;
             }
+            Err(e) => panic!("{e}"),
         };
-        let bridge = Arc::new(NodeBridge::new(node, script, scope.project.clone()));
-        if let Err(e) = bridge.ensure_init().await {
-            eprintln!("skipping live test: init failed: {e}");
-            return;
-        }
-        // APP_VERSION is a real exported const in the frontend.
-        let resp = bridge
-            .symbol_lookup("APP_VERSION", None, None)
-            .await
-            .expect("symbol_lookup should succeed when warm");
         assert_eq!(resp.get("ok").and_then(|v| v.as_bool()), Some(true));
         // Either it resolves (exists:true) — the expected case — but at minimum
         // the response is well-formed with an `exists` boolean.
         assert!(resp.get("exists").and_then(|v| v.as_bool()).is_some());
-        bridge.shutdown().await;
+        eprintln!("live test ran: symbol_lookup answered {resp}");
     }
 }
