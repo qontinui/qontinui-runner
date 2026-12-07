@@ -60,7 +60,7 @@
 //! * **`canonical_converge` is kept when absent.** It is the one key whose
 //!   absence (or `null`) does not mean "the runner's default": it KEEPS the
 //!   grant this device already holds, while an explicit `true` grants and an
-//!   explicit `false` revokes. No producer states the key, so "absent = false"
+//!   explicit `false` revokes. Coord does not relay the key, so "absent = false"
 //!   made every web save — and, since the directive replays on connect, every
 //!   reconnect — revoke a grant the owner had set. Keeping cannot widen
 //!   anything: the kept value is one this device already holds (plan
@@ -136,7 +136,7 @@ pub(crate) struct CiSettingsDirective {
     ///
     /// This one field is the exception to "a directive states the whole
     /// desired config". That contract assumed every producer states the field,
-    /// and none does, so under "omitted = false" every routine save of the
+    /// and coord relays none, so under "omitted = false" every routine save of the
     /// machine's CI-node config from qontinui-web REVOKED a grant the owner
     /// had set, as a side effect of an unrelated edit — and the connect-time
     /// replay of the stored directive repeated that revoke on every reconnect.
@@ -493,7 +493,17 @@ fn apply(directive: CiSettingsDirective, source: DirectiveSource) -> ApplyOutcom
     let outcome = crate::settings::update_ci_node_settings(|ci| {
         let validated = match validate(&directive, ci) {
             Ok(s) => s,
-            Err(rejection) => return SettingsWrite::Skip(ApplyOutcome::Refused(rejection)),
+            // Unreachable while refusals ignore `current` (checked above);
+            // logged here so a future `current`-dependent rule cannot refuse
+            // silently, since the outcome arm below logs nothing for it.
+            Err(rejection) => {
+                warn!(
+                    "ci_node: REFUSED settings directive against the on-disk settings \
+                     (source={src}, directive_id={id}, machine_id={machine:?}): {}",
+                    rejection.reason()
+                );
+                return SettingsWrite::Skip(ApplyOutcome::Refused(rejection));
+            }
         };
         if let Some(skip) = decide(ci, &directive, source) {
             return SettingsWrite::Skip(skip);
