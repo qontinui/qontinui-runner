@@ -6,8 +6,10 @@
 //! workflow loop (`unified_workflow_executor::evaluate_verification`), which
 //! the plan deletes. Coord's spec-drift watcher
 //! (`spec_matcher_drift_watcher.rs`) and the runner's own readers
-//! (`bin/qontinui_specs.rs`, `commands/recap/step_builder.rs`,
-//! `mcp/task_run_queries.rs`) still read it, so an automation (non-loop) run
+//! (`commands/recap/step_builder.rs`, `mcp/task_run_queries.rs`) still read
+//! it (`bin/qontinui_specs.rs` queries the table too, but filters on a
+//! top-level `result_json.summary` key that neither the loop's rows nor
+//! these carry, so it does not count them), so an automation (non-loop) run
 //! that executes `spec_check` steps writes the row here instead.
 //!
 //! Row contract:
@@ -138,7 +140,8 @@ pub(crate) async fn record_spec_check_phase_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::step_executor::executor_types::StepExecutionConfig;
+    use crate::step_executor::executor::{completed_step_result, CompletedStep};
+    use crate::step_executor::executor_types::ExecutionStepConfig;
     use crate::step_executor::handlers::spec_check::matched_output_data;
     use qontinui_types::spec_check::{
         BridgeFingerprint, MatchOutcome, SpecCheckResult, SpecCheckSummary, ThresholdConfig,
@@ -201,32 +204,45 @@ mod tests {
         }
     }
 
+    /// A step result built the way `execute_steps_with_log_sources` builds
+    /// it — through the executor's own `completed_step_result`, so its
+    /// `output_data` retention decision is the one under test.
     fn step_result(
         index: usize,
         step_type: &str,
         success: bool,
         output_data: Option<Value>,
     ) -> StepExecutionResult {
-        StepExecutionResult {
-            step_index: index,
+        let step = ExecutionStepConfig {
+            id: Some(format!("step-{index}")),
+            name: Some(format!("{step_type} {index}")),
             step_type: step_type.to_string(),
-            step_name: format!("{step_type} {index}"),
-            step_id: Some(format!("step-{index}")),
-            success,
-            error: (!success).then(|| "failed".to_string()),
-            screenshot_path: None,
-            started_at: None,
-            ended_at: None,
-            duration_ms: 10,
-            config: StepExecutionConfig::default(),
-            verification_details: None,
-            output_data,
-            required: None,
-            resolved_inputs: None,
-            extracted_values: None,
-            failure_category: None,
-            interrupted: None,
-        }
+            ..Default::default()
+        };
+        completed_step_result(
+            index,
+            &step,
+            format!("{step_type} {index}"),
+            CompletedStep {
+                success,
+                error: (!success).then(|| "failed".to_string()),
+                screenshot_path: None,
+                output_data,
+                started_at: String::new(),
+                ended_at: String::new(),
+                duration_ms: 10,
+            },
+        )
+    }
+
+    #[test]
+    fn executor_keeps_output_data_only_for_spec_check_steps() {
+        let payload = json!({"spec_check_status": "ok", "page_id": "p"});
+        let kept = step_result(0, SPEC_CHECK_STEP_TYPE, true, Some(payload.clone()));
+        assert_eq!(kept.output_data, Some(payload));
+
+        let dropped = step_result(1, "ui_bridge", true, Some(json!({"body": "large"})));
+        assert_eq!(dropped.output_data, None);
     }
 
     /// Coord's reader, restated: `spec_matcher_drift_watcher::extract_outcomes`
