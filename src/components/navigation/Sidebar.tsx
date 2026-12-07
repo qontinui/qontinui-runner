@@ -875,11 +875,11 @@ function FlyoutSidebar({
   // leaves the subtree in the accessibility tree and in TAB ORDER, so a
   // keyboard user tabbing across the Terminal page landed on an invisible
   // "Close flyout" button — and the UI Bridge's auto-register scanner
-  // registered it as a live element: the visibility test in the pinned
-  // ui-bridge (0.65) reads only the element's OWN computed style and
-  // `opacity` does not inherit. Releases that carry the ancestor-opacity gate
-  // also refuse a control under an `opacity:0` ancestor on its paint-parent
-  // chain (`data-ui-bridge-persist="true"` bypasses that).
+  // registered it as a live element: the visibility test reads the
+  // element's own computed style, and, depending on the ui-bridge release and
+  // scan path, any `opacity:0` ancestor on its paint-parent chain, because
+  // `opacity` does not inherit as a computed value
+  // (`data-ui-bridge-persist="true"` bypasses the gate).
   //
   // `visibility` does inherit, so hiding the container hides the whole subtree
   // for hit-testing, focus order, the a11y tree and that scanner at once. It is
