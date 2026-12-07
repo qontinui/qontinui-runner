@@ -108,5 +108,9 @@
    ],
    "why": "an unreadable flag reads as off: the ended loop reads empty and the session closes inside the unknown window"
   }
- ]
+ ],
+ "widening": {
+  "reviewed_against": "architecture §2.4 keepalive row and §2.1 S; the 2.1.332 bundle's useScheduledTasks arming (CR-1)",
+  "evidence": "E-CR1 keep, keep2, keep4 (typed or flag-off declines arm nothing; mutations typed_tick_arms, no_flag_gate caught); E-CR1-synth-flag-unknown (cell #3, the now=35 step: the overdue close of a declining fired tick with the flag unreadable, which the reconstructed 0.1.0's ungated keepalive held)"
+ }
 }
