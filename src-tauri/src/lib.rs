@@ -69,6 +69,15 @@ pub mod profiles;
 pub mod journey_wire;
 pub mod relay_envelopes;
 pub mod runner_breadcrumb;
+// Inherited listening sockets (`sd_listen_fds(3)`: LISTEN_PID / LISTEN_FDS /
+// LISTEN_FDNAMES), the one `adopt_or_bind` the API listener goes through, and
+// the `/livez` liveness probe that replaces connect-only probes once a socket
+// unit can hold the port of a dead runner. In the LIB because it needs nothing
+// from the bin and a self-managed predecessor's encoding must be read by the
+// same parser (plan
+// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+// Phase 2).
+pub mod listeners;
 pub mod schema_export;
 pub mod tauri_event_payloads;
 
@@ -185,6 +194,11 @@ pub mod util {
     // `util/mod.rs` must NOT declare it (a second declaration is a second,
     // half-blind static).
     pub mod resource_exhaustion;
+    // Key-order-independent JSON canonicalisation. `agent-client-protocol`
+    // (the ACP lane) turns serde_json's `preserve_order` on for the whole build, so a
+    // `serde_json::Map` keeps insertion order; both crates sort through this
+    // one copy (the bin re-exports it).
+    pub mod json_canon;
 }
 
 // The allocation-failure breadcrumb (plan
@@ -319,6 +333,12 @@ pub mod native_executable;
 // `2026-08-30-runner-blocking-pool-exhaustion-and-wedge-diagnostics`). In the
 // LIB crate so both crates' `spawn_blocking` sites share ONE counter.
 pub mod wedge_diagnostics;
+
+// Runtime scheduling-lag probe (plan
+// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+// Phase 0). In the LIB crate so `/health` (bin) and the heartbeats read ONE
+// registry, and so its tests run under `--lib`.
+pub mod runtime_lag;
 
 // Panic supervisor for the long-lived background loops (plan
 // `2026-09-03-coord-row-get-panic-class-closed-by-lint-and-supervisor` Phase

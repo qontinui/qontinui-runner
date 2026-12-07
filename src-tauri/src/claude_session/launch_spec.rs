@@ -235,6 +235,9 @@ pub struct LaunchSpec {
     /// Caller-provided model ⇒ `--model <m>`; subsumes model overrides and any
     /// failover sniff. When set, drops any `--model` from the template.
     pub model: Option<String>,
+    /// Caller-provided reasoning effort ⇒ `--effort <e>`. When set, drops any
+    /// `--effort` / `--effort=<e>` from the template; unset keeps the template's.
+    pub effort: Option<String>,
     /// Display name ⇒ `--name <v>` (shown in the prompt box, `/resume` picker and
     /// terminal title). Passed through [`sanitize_session_name`]; a name that
     /// sanitises to nothing is omitted. When set, drops any `--name` / `-n` (and
@@ -525,6 +528,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                         .filter(|m| !m.is_empty())
                         .map(str::to_string)
                 }
+                // Effort is spec-owned when the caller supplies one, in either
+                // spelling, so two never ship (the CLI takes the last).
+                "--effort" if spec.effort.is_some() => {}
+                n if spec.effort.is_some() && n.starts_with("--effort=") => {}
                 // Name is spec-owned when the caller supplies one: drop the
                 // template's `--name` / `-n` (either spelling) so two never ship.
                 "--name" | "-n" if name.is_some() => {}
@@ -584,9 +591,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                     }
                 }
                 // Every other session choice — `--continue` / `-c` ("the most
-                // recent conversation in this cwd") and a bare `resume`
-                // token, i.e. the rest of the one token set
-                // `claude_env::claude_argv_chooses_session` — cannot stand
+                // recent conversation in this cwd"), and `--from-pr`,
+                // `--teleport` and `--cloud` (each resumes or attaches a
+                // session that is not the pin), i.e. the rest of the one token
+                // set `claude_env::claude_argv_chooses_session` — cannot stand
                 // beside the spec's `--session-id` / `--resume`: Claude Code
                 // refuses the pair ("--session-id with --continue or --resume
                 // also needs --fork-session", measured on 2.1.330), and were it
@@ -651,6 +659,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
     } else if let Some(model) = template_model {
         out.push("--model".to_string());
         out.push(model);
+    }
+    if let Some(effort) = &spec.effort {
+        out.push("--effort".to_string());
+        out.push(effort.clone());
     }
 
     // 3. Session — appended only when the template did not position it via
@@ -1442,12 +1454,10 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--continue"), "{argv:?}");
     }
 
-    /// The drop covers every spelling of a session choice in flag (or leading
-    /// subcommand) position, not only exact names: `-r <id>`, `--resume=<id>`,
-    /// `--session-id=<id>` and a leading `resume` subcommand in a template never
-    /// ride beside the spec's own id. (A bare `resume` that `parse_units` folds
-    /// in as the VALUE of a preceding flag is judged as that flag's value, not
-    /// as a session choice; that shape is not covered here.)
+    /// The drop covers every spelling of a session choice in flag position,
+    /// not only exact names: `-r <id>`, `--resume=<id>`, `--session-id=<id>`,
+    /// `--from-pr <n>`, `--teleport` and `--cloud=<x>` in a template never ride
+    /// beside the spec's own id.
     #[test]
     fn spec_owned_session_drops_every_spelling_of_a_template_session_choice() {
         const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
@@ -1457,7 +1467,9 @@ mod tests {
             "claude --resume=52e88829-c137-421d-893a-b45feac50a00 --verbose",
             "claude --session-id=52e88829-c137-421d-893a-b45feac50a00 --verbose",
             "claude --SESSION-ID=52e88829-c137-421d-893a-b45feac50a00 --verbose",
-            "claude resume --verbose",
+            "claude --from-pr 12 --verbose",
+            "claude --teleport --verbose",
+            "claude --cloud=52e88829-c137-421d-893a-b45feac50a00 --verbose",
         ] {
             let mut new_session = spec();
             new_session.session_id = Some(ID.to_string());
@@ -1475,9 +1487,12 @@ mod tests {
             assert!(
                 !argv.iter().any(|a| a.contains(OTHER)
                     || a == "-r"
-                    || a == "resume"
+                    || a == "12"
                     || a.to_ascii_lowercase().starts_with("--session-id=")
-                    || a.starts_with("--resume")),
+                    || a.starts_with("--resume")
+                    || a.starts_with("--from-pr")
+                    || a.starts_with("--teleport")
+                    || a.starts_with("--cloud")),
                 "{template}: {argv:?}"
             );
             assert!(
@@ -1535,8 +1550,10 @@ mod tests {
             format!("claude --resume {OTHER} --session-id {{sessionId}}"),
             format!("claude --session-id={{sessionId}} -r {OTHER}"),
             format!("claude --session-id {{sessionId}} --resume={OTHER}"),
-            // Two flags that BOTH carry the pin: one is kept, the one of the
-            // spec's kind (`--session-id` for the session_id spec here).
+            // Two flags that BOTH carry the pin: one is kept. Here the spec's
+            // kind and the first flag are both `--session-id`, so this row
+            // cannot tell keep-the-spec's-kind from keep-the-first;
+            // `of_two_pinned_session_flags_the_specs_kind_is_kept` does.
             "claude --session-id {sessionId} --resume {sessionId}".to_string(),
         ] {
             let mut s = spec();
@@ -1699,9 +1716,31 @@ mod tests {
         assert_eq!(argv.iter().filter(|a| *a == "--model").count(), 1);
     }
 
+    /// A spec effort renders exactly one `--effort`, dropping a template's in
+    /// either spelling; with no spec effort the template's stands.
+    #[test]
+    fn spec_effort_beats_a_template_effort_in_either_spelling() {
+        for template in ["claude --effort low", "claude --effort=low"] {
+            let s = LaunchSpec {
+                effort: Some("high".to_string()),
+                ..Default::default()
+            };
+            let argv = render_argv(&s, &tmpl(template), "claude");
+            assert_eq!(value_after(&argv, "--effort"), Some("high"));
+            assert_eq!(argv.iter().filter(|a| a.starts_with("--effort")).count(), 1);
+        }
+        let argv = render_argv(
+            &LaunchSpec::default(),
+            &tmpl("claude --effort low"),
+            "claude",
+        );
+        assert_eq!(value_after(&argv, "--effort"), Some("low"));
+    }
+
     /// The attached spelling is the template's model too: dropped under a spec
     /// model (never a second, last-wins `--model=`), kept as the model when
     /// the spec names none.
+
     #[test]
     fn spec_model_beats_an_attached_template_model() {
         let mut s = spec();

@@ -84,8 +84,6 @@ pub(crate) mod retire_abandoned;
 pub mod session_env;
 pub(crate) mod shared_branch_restore;
 pub(crate) mod sibling_store;
-#[cfg(test)]
-mod test_coord;
 
 /// Env var that controls the worktree-per-session spawn path. **Default ON**
 /// (Phase 2b); set to a falsy value (`0`/`false`/`no`) to opt a machine out.
@@ -1341,6 +1339,125 @@ struct CoordAllocatedWorktree {
     /// defaults, so an older coord's row reads `Unknown` / `None`.
     #[serde(flatten)]
     parent_sha_provenance: ParentShaProvenance,
+    /// Set when coord cut this worktree from an overlapping peer's OPEN PR
+    /// head instead of main (plan
+    /// `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1): the
+    /// base is then not on the default branch, so the locality fetch below
+    /// cannot bring it in and [`ensure_stacked_parent`] fetches
+    /// `refs/pull/<pr_number>/head` first. Coord sends it only to a caller that
+    /// declared `accepts_stacked_parent: true`. Absent on an older coord.
+    #[serde(default)]
+    stacked_on: Option<CoordStackedOn>,
+}
+
+/// `worktrees[].stacked_on` on coord's allocate response (coord
+/// `stack_parent::StackedOn`). The overlap paths that triggered the stack are
+/// logged by coord only — `POST /agents/allocate` is anonymous.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct CoordStackedOn {
+    pub(crate) repo: String,
+    pub(crate) pr_number: i64,
+    pub(crate) head_sha: String,
+    /// A fixed enum string coord emits (`overlaps_open_peer_pr` today).
+    #[serde(default)]
+    pub(crate) reason: String,
+}
+
+/// Why a stacked base could not be materialised. Never a fall-back to main:
+/// cutting the worktree from main instead would hand the session a base coord
+/// did not choose, and the stack edge coord recorded would then describe a
+/// branch that is not stacked at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackedParentUnavailable {
+    pub repo: String,
+    pub pr_number: i64,
+    pub parent_sha: String,
+    pub detail: String,
+}
+
+/// The refspec that brings a stacked base into the local object store, after
+/// checking the row is self-consistent. Pure, so the refusals are testable
+/// without a repo: a non-positive PR number, or a `stacked_on.head_sha` that is
+/// not the row's `parent_sha`, is refused rather than fetched and guessed at.
+pub(crate) fn stacked_parent_refspec(
+    stacked: &CoordStackedOn,
+    row_repo: &str,
+    parent_sha: &str,
+) -> Result<String, String> {
+    // Coord stacks only on a peer in the same repo; compare bare names (the
+    // row may be `name`, `stacked_on.repo` is `owner/name`), so a cross-repo
+    // row is refused before fetching an unrelated PR number from this origin.
+    let bare = |r: &str| {
+        let t = r.trim_end_matches('/');
+        t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase()
+    };
+    if bare(&stacked.repo) != bare(row_repo) {
+        return Err(format!(
+            "stacked_on names repo {} but the row is for {row_repo}",
+            stacked.repo
+        ));
+    }
+    if stacked.pr_number <= 0 {
+        return Err(format!(
+            "stacked_on names PR #{} — not a pull request number",
+            stacked.pr_number
+        ));
+    }
+    if !stacked.head_sha.eq_ignore_ascii_case(parent_sha) {
+        return Err(format!(
+            "stacked_on.head_sha {} disagrees with the row's parent_sha {parent_sha}",
+            stacked.head_sha
+        ));
+    }
+    Ok(format!("refs/pull/{}/head", stacked.pr_number))
+}
+
+/// For a row coord stacked on a peer PR head: fetch `refs/pull/<n>/head` into
+/// `canonical`, then require the parent commit to be present. A row with no
+/// `stacked_on` is a no-op. A failed fetch is not fatal by itself (the commit
+/// may already be local); the commit being absent afterwards is, and it is
+/// returned typed — never a silent fall-back to main.
+fn ensure_stacked_parent(
+    canonical: &Path,
+    w: &CoordAllocatedWorktree,
+) -> Result<(), AllocateError> {
+    let Some(stacked) = w.stacked_on.as_ref() else {
+        return Ok(());
+    };
+    let unavailable = |detail: String| {
+        AllocateError::StackedParentUnavailable(StackedParentUnavailable {
+            repo: w.repo.clone(),
+            pr_number: stacked.pr_number,
+            parent_sha: w.parent_sha.clone(),
+            detail,
+        })
+    };
+    let refspec = stacked_parent_refspec(stacked, &w.repo, &w.parent_sha).map_err(unavailable)?;
+    let fetch_err = match run_git_command(canonical, &["fetch", "origin", &refspec]) {
+        Ok(_) => None,
+        Err(e) => {
+            warn!(
+                "stacked base fetch failed: repo={} {refspec}: {e} (checking whether the \
+                 commit is already present)",
+                w.repo
+            );
+            Some(e)
+        }
+    };
+    let probe = format!("{}^{{commit}}", w.parent_sha);
+    match run_git_command(canonical, &["cat-file", "-e", &probe]) {
+        Ok(_) => {
+            info!(
+                "stacked base present: repo={} branch={} parent_sha={} peer={}#{} reason={}",
+                w.repo, w.branch, w.parent_sha, stacked.repo, stacked.pr_number, stacked.reason
+            );
+            Ok(())
+        }
+        Err(e) => Err(unavailable(match fetch_err {
+            Some(f) => format!("fetch of {refspec} failed ({f}); commit absent ({e})"),
+            None => format!("fetched {refspec} but the commit is absent ({e})"),
+        })),
+    }
 }
 
 /// One coord `sibling_notes` entry, made safe for a single log line. coord
@@ -1394,6 +1511,12 @@ pub enum AllocateError {
     /// treats it as "not yet" and stays queued (plan
     /// `2026-09-23-conductor-e2e-phase1-defects` Phase 1).
     Wait(WaitOutcome),
+    /// Coord stacked a row on a peer PR head (`stacked_on`) and that commit
+    /// could not be brought into the local repo. A distinct variant so the
+    /// failure names its cause (repo, PR, sha) in logs and refusal text; callers
+    /// today treat it like any other allocate error, and a retry goes back
+    /// through coord, so it is never a runner-side fall-back to main.
+    StackedParentUnavailable(StackedParentUnavailable),
     /// Anything else — config errors, transport failures, coord 5xx,
     /// `git worktree add` failures, etc.
     Other(String),
@@ -1416,6 +1539,12 @@ impl std::fmt::Display for AllocateError {
                 "wait: coord declined to materialize agent_id={} reason={:?} blocking={:?} \
                  retry_when={:?}",
                 w.agent_id, w.reason, w.blocking, w.retry_when
+            ),
+            AllocateError::StackedParentUnavailable(u) => write!(
+                f,
+                "stacked base unavailable: repo={} pr=#{} parent_sha={} ({}); not falling \
+                 back to main",
+                u.repo, u.pr_number, u.parent_sha, u.detail
             ),
             AllocateError::Other(s) => f.write_str(s),
         }
@@ -1629,6 +1758,14 @@ fn reanchor_by_agent_id(contents: &str, agent_id: &str, local_root: &str) -> Str
 /// Phase 2), because an override naming a store nobody filled fails every build
 /// in the allocation. An older coord ignores the unknown key.
 ///
+/// `accepts_stacked_parent` is ALWAYS `true` for the same reason: the same
+/// sole caller runs [`ensure_stacked_parent`] on every row before cutting it,
+/// fetching `refs/pull/<n>/head` when coord stacked the row on a peer PR and
+/// failing the allocation typed when that leaves the commit absent. Coord
+/// stacks a worktree on an overlapping peer's PR head ONLY for a caller that
+/// declares this (plan `2026-10-01-hub-conflicts-are-prevented-at-intent-time`
+/// Phase 1). An older coord ignores the unknown key.
+///
 /// `edit_siblings` is ALWAYS emitted, empty or not: the repos this session will
 /// EDIT, which coord must never redirect at the sibling store (plan
 /// `2026-10-10-a-session-cannot-declare-the-sibling-it-will-edit-so-the-store-override-hides-its-edits`
@@ -1651,6 +1788,7 @@ fn allocate_request_body(
         "declared_overlap_paths": declared_overlap_paths,
         "agent_session_id": agent_session_id,
         "accepts_shared_branch": true,
+        "accepts_stacked_parent": true,
         "materializes_sibling_store": true,
         "edit_siblings": edit_siblings,
     });
@@ -2798,6 +2936,9 @@ fn materialize_one_worktree(
             w.repo, default_branch
         ),
     }
+    // A stacked base is a peer PR head, not on the default branch: the fetch
+    // above cannot have brought it in.
+    ensure_stacked_parent(canonical, &w)?;
 
     // `git -C <canonical> worktree add <target> -b <branch> <parent_sha>`.
     // Plan §4.1 step 4 spelled this exact command.
@@ -2960,6 +3101,13 @@ fn checkout_shared_branches(
                 canonical.display()
             )));
         };
+        // A stacked base must be present before the switch; a missing one fails
+        // the allocation typed (after undoing earlier switches), never cuts the
+        // branch from whatever the checkout happens to hold.
+        if let Err(e) = ensure_stacked_parent(canonical, w) {
+            rollback(&switched);
+            return Err(e);
+        }
         // `created` comes from the switch itself (it ran `checkout -b`), never
         // from a separate probe: a failed probe must not read as "absent" and
         // license force-deleting a branch that already existed.
@@ -3639,6 +3787,10 @@ mod tests {
         // The lease-holding materializer is the only production caller, so it
         // opts in to coord's `shared_branch` placement (qontinui-coord #2059).
         assert_eq!(body["accepts_shared_branch"], true);
+        // The same caller fetches `refs/pull/<n>/head` for a stacked row, so it
+        // declares the capability coord stacks for (plan
+        // 2026-10-01-hub-conflicts-are-prevented-at-intent-time Phase 1).
+        assert_eq!(body["accepts_stacked_parent"], true);
         // Plan 2026-09-28 Phase 2 — coord emits the `.siblings` `paths`
         // override only to a caller that declares it fills the store.
         assert_eq!(body["materializes_sibling_store"], true);
@@ -4128,6 +4280,157 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
+    /// Plan `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1 (C):
+    /// coord's `stacked_on` wire shape deserializes, and a row without it (an
+    /// older coord, or a main-based row) reads `None`.
+    #[test]
+    fn a_stacked_row_carries_its_peer_and_a_plain_row_does_not() {
+        let rows = allocated_rows(serde_json::json!([
+            {"repo": "qontinui-coord", "branch": "b", "parent_sha": "abc123",
+             "worktree_path": "w", "status": "allocated",
+             "parent_sha_basis": "stacked", "parent_sha_freshness": "fresh",
+             "stacked_on": {"repo": "qontinui/qontinui-coord", "pr_number": 42,
+                            "head_sha": "abc123", "reason": "overlaps_open_peer_pr"}},
+            {"repo": "qontinui-coord", "branch": "c", "parent_sha": "def456",
+             "worktree_path": "w2", "status": "allocated"},
+        ]));
+        assert_eq!(
+            rows[0].stacked_on,
+            Some(CoordStackedOn {
+                repo: "qontinui/qontinui-coord".into(),
+                pr_number: 42,
+                head_sha: "abc123".into(),
+                reason: "overlaps_open_peer_pr".into(),
+            })
+        );
+        assert_eq!(
+            rows[0].parent_sha_provenance.parent_sha_basis.as_deref(),
+            Some("stacked")
+        );
+        assert_eq!(rows[1].stacked_on, None);
+    }
+
+    #[test]
+    fn a_stacked_refspec_is_the_pr_head_and_inconsistent_rows_are_refused() {
+        let ok = CoordStackedOn {
+            repo: "owner/r".into(),
+            pr_number: 7,
+            head_sha: "ABC".into(),
+            reason: String::new(),
+        };
+        assert_eq!(
+            stacked_parent_refspec(&ok, "r", "abc").as_deref(),
+            Ok("refs/pull/7/head")
+        );
+        let mismatched = CoordStackedOn {
+            head_sha: "other".into(),
+            ..ok.clone()
+        };
+        assert!(stacked_parent_refspec(&mismatched, "r", "abc")
+            .unwrap_err()
+            .contains("disagrees"));
+        let other_repo = CoordStackedOn {
+            repo: "owner/elsewhere".into(),
+            ..ok.clone()
+        };
+        assert!(stacked_parent_refspec(&other_repo, "r", "abc")
+            .unwrap_err()
+            .contains("row is for r"));
+        for n in [0, -3] {
+            let bad = CoordStackedOn {
+                pr_number: n,
+                ..ok.clone()
+            };
+            assert!(stacked_parent_refspec(&bad, "r", "abc").is_err(), "pr {n}");
+        }
+    }
+
+    /// The materializer fetches `refs/pull/<n>/head` for a stacked row, so a
+    /// base that is NOT on the default branch is present before `worktree add`;
+    /// when the PR ref does not bring the commit in, the allocation fails typed
+    /// instead of cutting the branch from anything else. A row with no
+    /// `stacked_on` is never fetched for.
+    #[test]
+    fn a_stacked_base_is_fetched_from_the_pr_ref_or_the_allocation_fails_typed() {
+        use std::process::Command;
+        let git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let (origin, clone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let o = origin.path();
+        git(o, &["init", "-q", "-b", "main"]);
+        git(o, &["config", "user.email", "t@example.com"]);
+        git(o, &["config", "user.name", "t"]);
+        git(o, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let c = clone.path().join("c");
+        git(
+            clone.path(),
+            &["clone", "-q", o.to_str().unwrap(), c.to_str().unwrap()],
+        );
+        // A peer's PR head: a commit only under refs/pull/9/head, never on main.
+        git(o, &["checkout", "-q", "-b", "peer"]);
+        git(o, &["commit", "-q", "--allow-empty", "-m", "peer work"]);
+        let peer_sha = git(o, &["rev-parse", "HEAD"]);
+        git(o, &["update-ref", "refs/pull/9/head", &peer_sha]);
+        git(o, &["checkout", "-q", "main"]);
+        git(o, &["branch", "-q", "-D", "peer"]);
+        let probe = format!("{peer_sha}^{{commit}}");
+        assert!(
+            run_git_command(&c, &["cat-file", "-e", &probe]).is_err(),
+            "fixture: the peer head must start absent from the clone"
+        );
+
+        let row = |pr: i64, sha: &str, stacked: bool| -> CoordAllocatedWorktree {
+            let mut v = serde_json::json!({
+                "repo": "r", "branch": "agent/x", "parent_sha": sha,
+                "worktree_path": "w", "status": "allocated"});
+            if stacked {
+                v["stacked_on"] = serde_json::json!({
+                    "repo": "o/r", "pr_number": pr, "head_sha": sha,
+                    "reason": "overlaps_open_peer_pr"});
+            }
+            serde_json::from_value(v).unwrap()
+        };
+
+        // Not stacked: a no-op, even for a commit the clone lacks.
+        ensure_stacked_parent(&c, &row(9, &peer_sha, false)).expect("plain row is a no-op");
+        assert!(run_git_command(&c, &["cat-file", "-e", &probe]).is_err());
+
+        // A PR ref that does not exist: typed failure, nothing fetched.
+        match ensure_stacked_parent(&c, &row(10, &peer_sha, true)) {
+            Err(AllocateError::StackedParentUnavailable(u)) => {
+                assert_eq!(u.pr_number, 10);
+                assert_eq!(u.parent_sha, peer_sha);
+                assert!(u.detail.contains("refs/pull/10/head"), "{}", u.detail);
+            }
+            other => panic!("expected StackedParentUnavailable, got {other:?}"),
+        }
+
+        // The real PR ref: fetched, present, and `worktree add` can cut it.
+        ensure_stacked_parent(&c, &row(9, &peer_sha, true)).expect("stacked base fetched");
+        run_git_command(&c, &["cat-file", "-e", &probe]).expect("peer head now present");
+        let wt = clone.path().join("wt");
+        git(
+            &c,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt.to_str().unwrap(),
+                "-b",
+                "agent/x",
+                &peer_sha,
+            ],
+        );
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), peer_sha);
+    }
+
     #[test]
     fn two_allocations_of_one_repo_claim_two_different_directories() {
         let _amb = crate::test_env::isolated_ambient();
@@ -4350,6 +4653,7 @@ mod tests {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let (w1, w2) = (row("r1", &sha1), row("r2", &sha2));
 
@@ -4406,6 +4710,7 @@ mod tests {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let (w1, w2) = (row("r1", &sha1), row("r2", &sha2));
 

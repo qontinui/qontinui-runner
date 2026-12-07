@@ -49,10 +49,13 @@ use tracing::{debug, info, warn};
 use qontinui_runner_lib::looping_agent::desired_state::{
     self, CoordDesiredState, DesiredSource, EffectiveDesired,
 };
+use qontinui_runner_lib::looping_agent::holder::{
+    self, HolderObservation, HolderViewsByKey, ObservationPlan, SlotHolderView,
+};
 use qontinui_runner_lib::looping_agent::idle::{
     snapshot_context_low, snapshot_looks_idle, snapshot_shows_dialog,
 };
-use qontinui_runner_lib::looping_agent::lease::{self, HeldSlot};
+use qontinui_runner_lib::looping_agent::lease::{self, HeldSlot, SlotHolder};
 use qontinui_runner_lib::looping_agent::playbook;
 use qontinui_runner_lib::looping_agent::policy::{
     self, Action, Liveness, SpawnReason, TabProbe, TickInput,
@@ -61,6 +64,8 @@ use qontinui_runner_lib::looping_agent::registry::{
     DesiredState, LoopingAgentDef, LoopingAgentRecord, LoopingAgentRegistry, MERGE_SHEPHERD_ID,
 };
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+
+use crate::claude_session::spawn_preconditions::SpawnStalledBody;
 
 /// Supervisor tick interval. Overridable via
 /// `QONTINUI_LOOPING_AGENT_TICK_MS` (floored at 500ms). 5s is well under any
@@ -277,11 +282,232 @@ static LAST_STUCK_IDLE_WARN: Mutex<Option<HashMap<String, i64>>> = Mutex::new(No
 /// Re-warn interval for a tab that is overdue for a nudge but not idle.
 const STUCK_IDLE_WARN_EVERY_MS: i64 = 10 * 60 * 1000;
 
+/// Latest holder observation per slot `resource_key` — the cache that bounds
+/// the `/coord/claims/by-resource` fallback to one read per lease TTL per key
+/// (`holder::holder_lookup_due`). Failed reads are cached too, so a down coord
+/// costs one retry per TTL rather than one per tick.
+///
+/// In-memory only, in the `HELD_SLOTS` idiom and for the same reason: coord is
+/// the authority, this is an informational memo. A restart re-observes on the
+/// next held tick.
+static SLOT_HOLDER_OBS: Mutex<Option<HashMap<String, HolderObservation>>> = Mutex::new(None);
+
+fn slot_holder_obs_for(resource_key: &str) -> Option<HolderObservation> {
+    let guard = SLOT_HOLDER_OBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(resource_key)).cloned()
+}
+
+fn set_slot_holder_obs(resource_key: &str, obs: HolderObservation) {
+    let mut guard = SLOT_HOLDER_OBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(resource_key.to_string(), obs);
+}
+
+/// Log a lost slot lease, naming who holds the slot now when the heartbeat
+/// said. Expired, stolen-by-a-peer, stolen-by-this-machine (another session
+/// on this box) and unknown-holder losses log apart. `context` is appended to
+/// the message (empty for the ordinary keep path).
+fn log_lost_lease(
+    agent_id: &str,
+    resource_key: &str,
+    machine_id: &uuid::Uuid,
+    outcome: &lease::HeartbeatOutcome,
+    context: &str,
+) {
+    let (holder, holder_session, what) = match outcome {
+        lease::HeartbeatOutcome::Stolen { holder: Some(h) } => (
+            h.machine_id.clone(),
+            h.session.clone().unwrap_or_else(|| "none".to_string()),
+            if h.machine_id.eq_ignore_ascii_case(&machine_id.to_string()) {
+                "slot lease lost (stolen) — another session on this machine owns this slot now"
+            } else {
+                "slot lease lost (stolen) — another runner owns this slot now"
+            },
+        ),
+        lease::HeartbeatOutcome::NotHeld => (
+            "none (expired)".to_string(),
+            "none".to_string(),
+            "slot lease lost (expired) — no runner holds it now",
+        ),
+        _ => (
+            "unknown".to_string(),
+            "unknown".to_string(),
+            "slot lease lost — its new holder is unknown",
+        ),
+    };
+    warn!(
+        agent = %agent_id,
+        %resource_key,
+        %holder,
+        %holder_session,
+        "looping_agent_supervisor: {what}{context}"
+    );
+}
+
+/// Drop a slot's cached observation when this runner takes or loses the slot:
+/// a holder observed before that is not evidence about the slot after it.
+fn forget_slot_holder_obs(resource_key: &str) {
+    let mut guard = SLOT_HOLDER_OBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(resource_key);
+    }
+}
+
+/// Observe who holds `resource_key` on the `Held` arm.
+///
+/// * The acquire reply named the holder → record it (`source = Acquire`).
+/// * Else, a fallback read is due (no observation yet, or the last one is at
+///   least one lease TTL old) → `GET /coord/claims/by-resource` and record
+///   `ByResource`, `NotHeldAtLookup` or `LookupFailed`.
+/// * Else, the reply named nobody and the prior name came from an EARLIER
+///   acquire reply → UNKNOWN (`acquire_unnamed`), never that earlier name: the
+///   holder may have turned over. No extra read, so the bound holds.
+/// * Else → reuse the prior observation.
+///
+/// The result is informational: it feeds a log line and the status surface,
+/// never the spawn decision. `tenant_id` is the tenant the key is built from.
+async fn observe_slot_holder(
+    resource_key: &str,
+    acquire_holder: Option<&SlotHolder>,
+    tenant_id: uuid::Uuid,
+) -> HolderObservation {
+    let now = std::time::Instant::now();
+    let ttl = holder::holder_observation_ttl();
+    let prior = slot_holder_obs_for(resource_key);
+    // The decision is `holder::plan_observation` (pure, tested there); this
+    // function keeps only the cache and the read.
+    let obs = match holder::plan_observation(acquire_holder, prior.as_ref(), now, ttl) {
+        ObservationPlan::Serve(o) => return o,
+        ObservationPlan::Record(o) => o,
+        ObservationPlan::Lookup => HolderObservation::from_lookup(
+            crate::looping_agent_coord::lookup_slot_holder(resource_key, tenant_id).await,
+            now,
+        ),
+    };
+    set_slot_holder_obs(resource_key, obs.clone());
+    obs
+}
+
+/// The last slot-holder view per agent: `agent_id -> SlotHolderView`, served
+/// as `LoopingAgentStatus.slotHolder`. With more than one held slot it is the
+/// LAST slot walked this tick.
+///
+/// Cleared whenever the agent is not currently looking at a held slot: on
+/// acquire, on a clean stop, on an `Unavailable` acquire, on an agent-registry
+/// refusal, and when the slot cannot be named (no role / tenant / session
+/// registry). So the field is `None` whenever this runner holds the slot, has
+/// not yet observed a Held, or could not look this tick — never a stale holder.
+static LAST_SLOT_HOLDER: Mutex<Option<HashMap<String, SlotHolderView>>> = Mutex::new(None);
+
+/// The last-LOGGED holder per agent per slot resource key — the INFO edge.
+/// Kept apart from `LAST_SLOT_HOLDER` because the edge must be per slot: a
+/// per-agent memo compared slot 1's holder against slot 0's and logged a
+/// "change" on every tick once two slots were held. Cleared only on acquire
+/// and clean stop (so the next Held logs again), NOT on a coord blip — a
+/// transient `Unavailable` must not re-log an unchanged holder.
+static LAST_LOGGED_HOLDER: Mutex<Option<HashMap<String, HolderViewsByKey>>> = Mutex::new(None);
+
+fn last_slot_holder_for(agent_id: &str) -> Option<SlotHolderView> {
+    let guard = LAST_SLOT_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(agent_id)).cloned()
+}
+
+/// Drop the agent's status view only (it is not looking at a held slot now).
+fn clear_slot_holder_status(agent_id: &str) {
+    let mut guard = LAST_SLOT_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(agent_id);
+    }
+}
+
+/// Drop the status view AND the INFO edge memo, so the next Held logs again.
+fn forget_slot_holder(agent_id: &str) {
+    clear_slot_holder_status(agent_id);
+    let mut guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(agent_id);
+    }
+}
+
+/// Record the agent's current slot-holder view, emitting ONE INFO line when
+/// this slot's holder changed (`holder::record_holder_view`, per resource key).
+fn note_slot_holder(agent_id: &str, view: SlotHolderView) {
+    let changed = {
+        let mut guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let per_key = guard
+            .get_or_insert_with(HashMap::new)
+            .entry(agent_id.to_string())
+            .or_default();
+        holder::record_holder_view(per_key, &view)
+    };
+    if changed {
+        let holder_machine = view.holder_label();
+        // No machine id means the holder is UNKNOWN, so its session is too.
+        let holder_session = view
+            .session
+            .as_deref()
+            .unwrap_or(if view.machine_id.is_some() {
+                "none"
+            } else {
+                "unknown"
+            });
+        match view.is_this_machine {
+            Some(true) => info!(
+                agent = %agent_id,
+                resource_key = %view.resource_key,
+                %holder_machine,
+                holder_session,
+                source = view.source,
+                this_machine = true,
+                "looping_agent_supervisor: slot held by another session on this machine (holder changed)"
+            ),
+            Some(false) => info!(
+                agent = %agent_id,
+                resource_key = %view.resource_key,
+                %holder_machine,
+                holder_session,
+                source = view.source,
+                this_machine = false,
+                "looping_agent_supervisor: slot held by another runner (holder changed)"
+            ),
+            None => info!(
+                agent = %agent_id,
+                resource_key = %view.resource_key,
+                %holder_machine,
+                holder_session,
+                source = view.source,
+                "looping_agent_supervisor: slot held by an unidentified holder (holder changed)"
+            ),
+        }
+    }
+    let mut guard = LAST_SLOT_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(agent_id.to_string(), view);
+}
+
 /// Last-logged effective posture per agent, so the posture line is
 /// edge-triggered rather than emitted every 5s tick (the same
 /// log-only-on-transition discipline `fleet_policy_poller` uses).
 #[allow(clippy::type_complexity)]
 static LAST_POSTURE: Mutex<Option<HashMap<String, (bool, u32, DesiredSource)>>> = Mutex::new(None);
+
+/// Launch observation memos (plan
+/// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+/// D6): `agent_id -> unix millis of the last transcript probe`, so a hung
+/// launch is swept for its transcript at most once per
+/// [`TRANSCRIPT_PROBE_INTERVAL_MS`] instead of on every 5 s tick.
+static LAST_TRANSCRIPT_PROBE: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+
+/// `agent_id -> claude_session_id` whose stalled launch has already been
+/// warned about, so the warning fires once per spawn, not once per tick.
+static STALL_WARNED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// How often a launch with no transcript yet is re-checked for one. The probe
+/// sweeps every Claude config dir on the machine, so it runs off the tick path
+/// and no more often than this.
+const TRANSCRIPT_PROBE_INTERVAL_MS: i64 = 30_000;
 
 /// Registry file path, port-namespaced like the session lifecycle store so a
 /// temp/secondary runner (9877+) never adopts — or double-spawns — the
@@ -795,6 +1021,10 @@ async fn supervise_one(
     let displaced =
         update_displacement(&rec.def.id, lease_tick.walk, &lease_obs, effective.running);
 
+    // D6: has this spawn actually started? Read from the transcript, never from
+    // our own bookkeeping, so a hung launch reports `spawn_stalled`.
+    let started_this_tick = observe_launch(app, registry, rec, live.is_some(), now_ms);
+
     // Observe idle/context-low on the live grid (on a closed lane this tick's
     // probe was already taken above). See [`probe_tab`].
     let GridProbe {
@@ -1038,6 +1268,20 @@ async fn supervise_one(
             }
         }
         Action::Spawn(reason) => {
+            if reason == SpawnReason::DeathRespawn
+                && !started_this_tick
+                && hold_respawn_of_unstarted_launch(rec, now_ms)
+            {
+                // `rec` is the tick-start snapshot: a sighting `observe_launch`
+                // applied THIS tick is not in it, so that launch did start.
+                warn!(
+                    agent = %rec.def.id,
+                    claude_session = rec.runtime.claude_session_id.as_deref().unwrap_or("<none>"),
+                    "looping_agent_supervisor: the tab died before its first transcript turn — \
+                     charged to the spawn backoff; respawning when it elapses"
+                );
+                return;
+            }
             // A registered tab whose process EXITED (coord finding `9089767f`):
             // close the frozen pane first so the respawn does not leave a dead
             // tab behind it, then decide whether the exit was a broken spawn.
@@ -1118,7 +1362,12 @@ async fn supervise_one(
                         "looping_agent_supervisor: nudged next cycle"
                     );
                     registry.update_runtime(&rec.def.id, |rt| {
-                        rt.cycles_since_relaunch = rt.cycles_since_relaunch.saturating_add(1);
+                        // No cycle is counted before the spawn's first
+                        // transcript turn (D6); `observe_launch` counts the
+                        // spawn's own cycle when that turn appears.
+                        if rt.first_turn_seen_at_ms.is_some() {
+                            rt.cycles_since_relaunch = rt.cycles_since_relaunch.saturating_add(1);
+                        }
                         rt.last_cycle_started_at_ms = Some(now_ms);
                     });
                 }
@@ -1386,9 +1635,11 @@ async fn reconcile_slot_lease(
     // cannot name the slot — so we cannot hold it, so we must not spawn.
     // (A tenant-less runner is unpaired; a role-less agent has no fleet slot.)
     let Some(role) = role_for_agent(&rec.def.playbook_ref) else {
+        clear_slot_holder_status(agent_id);
         return NOT_HELD;
     };
     let Some(tenant_id) = crate::fleet::resolve_tenant_id() else {
+        clear_slot_holder_status(agent_id);
         debug!(
             agent = %agent_id,
             "looping_agent_supervisor: no tenant binding — cannot claim a slot lease, not spawning"
@@ -1399,6 +1650,7 @@ async fn reconcile_slot_lease(
         .try_state::<Arc<crate::session::SessionRegistry>>()
         .map(|s| s.inner().machine_id())
     else {
+        clear_slot_holder_status(agent_id);
         return NOT_HELD;
     };
 
@@ -1408,6 +1660,8 @@ async fn reconcile_slot_lease(
     // -- Clean stop: release what we hold. --
     if !effective.running {
         clear_last_orphan_release(agent_id);
+        // A stopped agent observes no holder; the next Held logs at INFO again.
+        forget_slot_holder(agent_id);
         if let Some(slot) = clear_held_slot(agent_id) {
             info!(
                 agent = %agent_id,
@@ -1478,12 +1732,14 @@ async fn reconcile_slot_lease(
                 // the shepherd, and re-adopting would only hand it back a tick
                 // later. The now-unslotted tab is retired at idle by the action
                 // stage (`LeaseTick::LOST` carries `unslotted`).
-                warn!(
-                    agent = %agent_id,
-                    resource_key = %slot.resource_key,
-                    "looping_agent_supervisor: slot lease lost (stolen/expired) before the \
-                     lane-closed hand-over"
+                log_lost_lease(
+                    agent_id,
+                    &slot.resource_key,
+                    &machine_id,
+                    &outcome,
+                    " (before the lane-closed hand-over)",
                 );
+                forget_slot_holder_obs(&slot.resource_key);
                 clear_held_slot(agent_id);
                 return lease::LeaseTick::LOST;
             }
@@ -1502,12 +1758,8 @@ async fn reconcile_slot_lease(
                 // nobody does. Drop our memo and fall through to the acquire
                 // path — if a slot is genuinely free we take it, otherwise we do
                 // nothing this tick.
-                warn!(
-                    agent = %agent_id,
-                    resource_key = %slot.resource_key,
-                    "looping_agent_supervisor: slot lease lost (stolen/expired) — another runner \
-                     owns this slot now"
-                );
+                log_lost_lease(agent_id, &slot.resource_key, &machine_id, &outcome, "");
+                forget_slot_holder_obs(&slot.resource_key);
                 clear_held_slot(agent_id);
             }
         }
@@ -1527,6 +1779,7 @@ async fn reconcile_slot_lease(
         } else {
             "cannot spawn (agent-registry refusal, device drain, or spawn backoff)"
         };
+        clear_slot_holder_status(agent_id);
         debug!(
             agent = %agent_id,
             liveness = ?obs.liveness,
@@ -1551,6 +1804,7 @@ async fn reconcile_slot_lease(
                     %resource_key,
                     "looping_agent_supervisor: acquired slot lease — spawn permitted"
                 );
+                forget_slot_holder_obs(&resource_key);
                 set_held_slot(
                     agent_id,
                     HeldSlot {
@@ -1560,14 +1814,48 @@ async fn reconcile_slot_lease(
                         last_proven_alive_ms: obs.proven_alive.then_some(obs.now_ms),
                     },
                 );
+                forget_slot_holder(agent_id);
                 true
             }
-            lease::AcquireOutcome::Held { .. } => {
-                debug!(
-                    agent = %agent_id,
-                    %resource_key,
-                    "looping_agent_supervisor: slot held by another runner — trying the next"
+            lease::AcquireOutcome::Held { holder } => {
+                // FAIL-OPEN INVARIANT: the holder observation below is
+                // INFORMATIONAL ONLY. It is never passed to
+                // `lease::spawn_permitted` / `gate_action`, and it never changes
+                // this arm's control flow — a Held slot stays held and we fall
+                // through to "try the next slot" whatever the lookup says
+                // (named, not-held-at-lookup, or failed).
+                let obs = observe_slot_holder(&resource_key, holder.as_ref(), tenant_id).await;
+                let age_ms =
+                    i64::try_from(obs.observed_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+                let observed_at_unix_ms =
+                    chrono::Utc::now().timestamp_millis().saturating_sub(age_ms);
+                let view = SlotHolderView::from_observation(
+                    &resource_key,
+                    &obs,
+                    &machine_id.to_string(),
+                    observed_at_unix_ms,
                 );
+                match view.is_this_machine {
+                    Some(true) => debug!(
+                        agent = %agent_id,
+                        %resource_key,
+                        holder = %view.holder_label(),
+                        "looping_agent_supervisor: slot held by another session on this machine — trying the next"
+                    ),
+                    Some(false) => debug!(
+                        agent = %agent_id,
+                        %resource_key,
+                        holder = %view.holder_label(),
+                        "looping_agent_supervisor: slot held by another runner — trying the next"
+                    ),
+                    None => debug!(
+                        agent = %agent_id,
+                        %resource_key,
+                        holder = %view.holder_label(),
+                        "looping_agent_supervisor: slot held by an unidentified holder — trying the next"
+                    ),
+                }
+                note_slot_holder(agent_id, view);
                 false
             }
             lease::AcquireOutcome::Unavailable(e) => {
@@ -1579,6 +1867,7 @@ async fn reconcile_slot_lease(
                     error = %e,
                     "looping_agent_supervisor: slot acquire unavailable — not spawning"
                 );
+                clear_slot_holder_status(agent_id);
                 true
             }
             // `spawn_permitted` already covered Acquired.
@@ -1776,11 +2065,227 @@ fn clear_spawn_failures(agent_id: &str) {
     }
 }
 
+/// The transcript probe's last answer per agent: `agent_id -> (claude_session_id,
+/// probe started at, transcript found)`. Written by the off-tick probe ONLY;
+/// read and applied on the tick thread, which is the one writer of the
+/// registry (its persist is not serialized against a second writer).
+type ProbeResults = HashMap<String, (String, i64, bool)>;
+static TRANSCRIPT_PROBE_RESULT: Mutex<Option<ProbeResults>> = Mutex::new(None);
+
+/// `agent_id -> claude_session_id` whose death before its first transcript turn
+/// has already been charged to the spawn-failure backoff (see
+/// [`hold_respawn_of_unstarted_launch`]).
+static DEATH_NOTED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Observe whether the current spawn has written its first transcript turn,
+/// and report it `spawn_stalled` once when it has not within the grace window
+/// (plan `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+/// D6).
+///
+/// Runs on the tick thread. It first APPLIES the last probe's answer: a
+/// sighting is recorded durably (`first_turn_seen_at_ms`), counts the spawn's
+/// own cycle, and clears the spawn-failure streak, because only a session that
+/// actually started proves the spawn healthy. A miss is reported
+/// `spawn_stalled` only when the probe itself started after the grace window
+/// had passed, so a transcript that appears late in the window is not
+/// misreported. It then starts the next probe, off the tick path, at most once
+/// per [`TRANSCRIPT_PROBE_INTERVAL_MS`], and only while a live tab exists and
+/// the turn has not been seen.
+///
+/// Returns `true` when it applied a sighting THIS tick, which the tick-start
+/// snapshot the caller still holds does not reflect.
+fn observe_launch(
+    app: &tauri::AppHandle,
+    registry: &Arc<LoopingAgentRegistry>,
+    rec: &LoopingAgentRecord,
+    tab_live: bool,
+    now_ms: i64,
+) -> bool {
+    let rt = &rec.runtime;
+    let Some(csid) = rt.claude_session_id.clone() else {
+        return false;
+    };
+    if rt.last_spawn_at_ms.is_none() || rt.first_turn_seen_at_ms.is_some() {
+        return false;
+    }
+
+    let answer = {
+        let mut guard = TRANSCRIPT_PROBE_RESULT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .remove(&rec.def.id)
+            .filter(|(probed, _, _)| *probed == csid)
+    };
+    if let Some((_, probe_started_ms, found)) = answer {
+        if found {
+            registry.update_runtime(&rec.def.id, |rt| {
+                // Only for the spawn that was probed: a relaunch has a new id.
+                if rt.claude_session_id.as_deref() == Some(csid.as_str())
+                    && rt.first_turn_seen_at_ms.is_none()
+                {
+                    rt.first_turn_seen_at_ms = Some(now_ms);
+                    // The spawn prompt's own cycle, counted now that it ran.
+                    // `max`, not `+1`: an agent spawned by a build that still
+                    // counted it at spawn already holds it.
+                    rt.cycles_since_relaunch = rt.cycles_since_relaunch.max(1);
+                }
+            });
+            clear_spawn_failures(&rec.def.id);
+            info!(
+                agent = %rec.def.id,
+                claude_session = %csid,
+                "looping_agent_supervisor: first transcript turn observed — launch started"
+            );
+            return true;
+        }
+        // A launch whose tab is gone is dead, not stalled; the sighting above is
+        // still applied first, so a launch that started and then died is not
+        // charged as one that never started.
+        if !tab_live {
+            return false;
+        }
+        if policy::spawn_stalled(
+            probe_started_ms,
+            rt.last_spawn_at_ms,
+            rec.def.lifecycle_policy.spawn_grace_secs,
+            false,
+        ) {
+            let first_report = {
+                let mut guard = STALL_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+                let warned = guard.get_or_insert_with(HashMap::new);
+                warned.insert(rec.def.id.clone(), csid.clone()).as_deref() != Some(csid.as_str())
+            };
+            if first_report {
+                report_spawn_stalled(app, rec, &csid, now_ms);
+            }
+        }
+    }
+
+    if !tab_live {
+        return false;
+    }
+    {
+        let mut guard = LAST_TRANSCRIPT_PROBE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last = guard.get_or_insert_with(HashMap::new);
+        if let Some(t) = last.get(&rec.def.id) {
+            if now_ms.saturating_sub(*t) < TRANSCRIPT_PROBE_INTERVAL_MS {
+                return false;
+            }
+        }
+        last.insert(rec.def.id.clone(), now_ms);
+    }
+
+    // Also look in the config dir the session was pinned to, in case it is
+    // not one the machine-wide sweep finds — otherwise the sighting, and with
+    // it the backoff reset, would never come.
+    let also_in = app
+        .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+        .and_then(|s| s.inner().get(&csid))
+        .and_then(|l| l.config_dir)
+        .map(std::path::PathBuf::from);
+    let agent_id = rec.def.id.clone();
+    spawn_blocking_tracked(move || {
+        let found =
+            crate::terminal::transcript::find_transcript_by_session_id(also_in.as_deref(), &csid)
+                .is_some();
+        let mut guard = TRANSCRIPT_PROBE_RESULT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(agent_id, (csid, now_ms, found));
+    });
+    false
+}
+
+/// Report a looping-agent launch that has written no transcript turn inside
+/// its grace window, as the runner's existing `spawn_stalled` body. The
+/// `warn!` is the deliverable: a local structured line that answers "why did
+/// this launch hang?" on any box, with the trust precondition beside it.
+fn report_spawn_stalled(
+    app: &tauri::AppHandle,
+    rec: &LoopingAgentRecord,
+    claude_session_id: &str,
+    now_ms: i64,
+) {
+    let home = agent_home_dir(&rec.def.id);
+    // The lifecycle record carries the config dir the session was pinned to;
+    // `evaluate`'s `account` is a config-dir pin, so the record's display
+    // label is NOT passed as one.
+    let config_dir = app
+        .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+        .and_then(|s| s.inner().get(claude_session_id))
+        .and_then(|l| l.config_dir);
+    let pre = crate::claude_session::spawn_preconditions::SpawnPreconditions::evaluate(
+        &home.to_string_lossy(),
+        None,
+        config_dir.as_deref(),
+        "looping_agent_lifecycle_record",
+    );
+    let silent = std::time::Duration::from_millis(
+        u64::try_from(now_ms.saturating_sub(rec.runtime.last_spawn_at_ms.unwrap_or(now_ms)))
+            .unwrap_or(0),
+    );
+    let body = SpawnStalledBody::new(&pre, silent, None);
+    warn!(
+        agent = %rec.def.id,
+        claude_session = %claude_session_id,
+        phase = body.phase,
+        silent_secs = body.silent_secs,
+        cwd = %body.preconditions.cwd,
+        project_key = body.preconditions.project_key.as_deref().unwrap_or("<underivable>"),
+        account_config_dir = body.preconditions.account_config_dir.as_deref().unwrap_or("<ambient>"),
+        config_dir_source = %body.preconditions.config_dir_source,
+        trust = body.preconditions.trust.label(),
+        trust_detail = ?body.preconditions.trust,
+        "looping_agent_supervisor: spawn_stalled — no transcript turn within the spawn grace \
+         window; no cycle is counted until one appears (the tab may be waiting on a Claude \
+         Code dialog). Reported only."
+    );
+}
+
+/// Whether a death respawn must WAIT one backoff step first (D6).
+///
+/// A launch that died before its first transcript turn never started a
+/// session, so it is a spawn failure in all but name. Without this, an exited
+/// tab resolving `Dead` would be respawned on every 5 s tick by a `claude`
+/// that keeps dying at startup. The first time such a death is seen it is
+/// charged to the spawn-failure backoff (30 s doubling to 900 s) and the
+/// respawn is held; once the backoff lets the policy decide `DeathRespawn`
+/// again, the same death is not charged twice and the respawn proceeds. A
+/// launch that did start (`first_turn_seen_at_ms` set) respawns at once, as
+/// before.
+fn hold_respawn_of_unstarted_launch(rec: &LoopingAgentRecord, now_ms: i64) -> bool {
+    if rec.runtime.first_turn_seen_at_ms.is_some() {
+        return false;
+    }
+    let Some(csid) = rec.runtime.claude_session_id.as_deref() else {
+        return false;
+    };
+    let newly_noted = {
+        let mut guard = DEATH_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(rec.def.id.clone(), csid.to_string())
+            .as_deref()
+            != Some(csid)
+    };
+    if newly_noted {
+        note_spawn_failure(&rec.def.id, now_ms);
+    }
+    newly_noted
+}
+
 /// Spawn the agent's visible docked tab — a thin composition of the
 /// `run_continuation_terminal` recipe (see the module doc). On success,
 /// records the fresh terminal + pinned claude-session ids and resets the
-/// cycle counter (the spawn prompt runs cycle 1); on failure, notes the
-/// failure for the escalating backoff.
+/// cycle counter to 0 (the spawn's own cycle is counted at its first
+/// transcript turn, `observe_launch`); on failure, notes the failure for the
+/// escalating backoff.
 async fn do_spawn(
     app: &tauri::AppHandle,
     registry: &Arc<LoopingAgentRegistry>,
@@ -1830,14 +2335,19 @@ async fn do_spawn(
                 claude_session = %claude_session_id,
                 "looping_agent_supervisor: spawned visible looping-agent tab"
             );
-            // The failure streak is NOT cleared here: a spawn that returns Ok
-            // has not yet proven the `claude` stays up. `supervise_one` clears
-            // it once the tab is still running past its spawn grace.
+            // The failure streak is NOT cleared here: a PTY that started is not
+            // a session that started. `observe_launch` clears it at the first
+            // transcript turn (D6), so a `claude` that dies at startup keeps
+            // backing off instead of respawning every tick.
             registry.update_runtime(&def.id, |rt| {
                 rt.terminal_id = Some(terminal_id.clone());
                 rt.claude_session_id = Some(claude_session_id.clone());
-                // The spawn prompt itself starts cycle 1.
-                rt.cycles_since_relaunch = 1;
+                // No cycle is counted until the session's first transcript turn
+                // is observed (D6): a launch that hangs (on the trust prompt,
+                // say) must never read as progress. `observe_launch` counts it
+                // to 1 when that turn appears.
+                rt.cycles_since_relaunch = 0;
+                rt.first_turn_seen_at_ms = None;
                 rt.last_spawn_at_ms = Some(now_ms);
                 rt.last_cycle_started_at_ms = Some(now_ms);
                 if is_relaunch {
@@ -2077,6 +2587,7 @@ async fn spawn_looping_agent_terminal(
         crate::session::claude_hook::direct_spawn_settings_args(),
         &launch_cfg,
         None,
+        None,
     );
     // Withheld when an operator template adds a replacement prompt.
     let policy_delivery =
@@ -2202,6 +2713,14 @@ pub(crate) struct LoopingAgentStatus {
     /// when every slot is held by another runner: says WHY a live tab stopped
     /// being nudged. `None` when not displaced.
     pub displaced: Option<&'static str>,
+    /// The current spawn is past its grace window with no transcript turn —
+    /// the runner's `spawn_stalled` (D6). A hung launch reads this, never as
+    /// cycles.
+    pub spawn_stalled: bool,
+    /// Who holds the slot this runner last found held (`slotHolder`). `None`
+    /// whenever this runner holds the slot or has not yet observed a Held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_holder: Option<SlotHolderView>,
 }
 
 /// Assemble the live status for one record.
@@ -2225,6 +2744,13 @@ pub(crate) fn status_snapshot(
         displaced: last_displaced_for(&rec.def.id)
             .filter(|d| *d != lease::Displaced::NotDisplaced)
             .map(lease::Displaced::label),
+        spawn_stalled: policy::spawn_stalled(
+            chrono::Utc::now().timestamp_millis(),
+            rec.runtime.last_spawn_at_ms,
+            rec.def.lifecycle_policy.spawn_grace_secs,
+            rec.runtime.first_turn_seen_at_ms.is_some(),
+        ),
+        slot_holder: last_slot_holder_for(&rec.def.id),
     }
 }
 
@@ -2863,5 +3389,135 @@ mod drain_rewrite_tests {
         for action in ACTIONS {
             assert_eq!(drain_rewrite(action, &DrainGate::Allow), action);
         }
+    }
+}
+
+/// Plan `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+/// D6: a launch that never started is a spawn failure.
+#[cfg(test)]
+mod liveness_glue_tests {
+    use super::*;
+    use qontinui_runner_lib::looping_agent::registry::{
+        builtin_merge_shepherd, LoopingAgentRuntime,
+    };
+
+    fn record_on(terminal_id: &str) -> LoopingAgentRecord {
+        LoopingAgentRecord {
+            def: builtin_merge_shepherd("/tmp/merge-shepherd-journal.jsonl".to_string()),
+            runtime: LoopingAgentRuntime {
+                terminal_id: Some(terminal_id.to_string()),
+                claude_session_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_launch_that_died_before_its_first_turn_takes_one_backoff_step_before_respawning() {
+        // B2: an exited tab now resolves Dead, so a `claude` that dies at
+        // startup must not be respawned on every 5 s tick.
+        let agent = "test-unstarted-launch-backoff";
+        let mut rec = record_on("term-x");
+        rec.def.id = agent.to_string();
+        let now = 1_000_000;
+
+        assert!(
+            hold_respawn_of_unstarted_launch(&rec, now),
+            "the first sighting of an unstarted launch's death is held"
+        );
+        assert!(
+            !spawn_backoff_elapsed(agent, now + 1_000),
+            "and charged to the spawn backoff"
+        );
+        assert!(
+            !hold_respawn_of_unstarted_launch(&rec, now + 60_000),
+            "the same death is charged once: after the backoff the respawn proceeds"
+        );
+
+        // A launch that DID start respawns at once, and is never charged.
+        let mut started = record_on("term-y");
+        started.def.id = "test-started-launch-respawns".to_string();
+        started.runtime.first_turn_seen_at_ms = Some(now);
+        assert!(!hold_respawn_of_unstarted_launch(&started, now));
+        assert!(spawn_backoff_elapsed("test-started-launch-respawns", now));
+        clear_spawn_failures(agent);
+    }
+}
+
+/// Plan `2026-10-30-looping-agent-slot-holder-is-never-named`, Phase 3: the
+/// status payload's `slotHolder` key, as the Tauri commands serve it.
+///
+/// Bin-target test (`cargo test --bin qontinui-runner slot_holder`), not
+/// `--lib`: `LoopingAgentStatus` lives in the bin. The view's own key set is
+/// pinned under `--lib` by `holder::tests::slot_holder_view_serializes_camel_case`;
+/// this test pins only what the bin adds: the `slotHolder` key and its
+/// omission when `None`.
+#[cfg(test)]
+mod slot_holder_status_tests {
+    use super::*;
+    use qontinui_runner_lib::looping_agent::holder::HolderSource;
+    use qontinui_runner_lib::looping_agent::registry::{
+        builtin_merge_shepherd, LoopingAgentRuntime,
+    };
+
+    fn record() -> LoopingAgentRecord {
+        LoopingAgentRecord {
+            def: builtin_merge_shepherd("journal.jsonl".to_string()),
+            runtime: LoopingAgentRuntime::default(),
+        }
+    }
+
+    #[test]
+    fn status_serializes_slot_holder_camel_case_and_omits_it_when_none() {
+        let obs = HolderObservation {
+            holder: Some(SlotHolder {
+                machine_id: "3e7e4b04-75de-4efb-b718-c8ce8fcf7b17".to_string(),
+                session: None,
+            }),
+            source: HolderSource::Acquire,
+            observed_at: std::time::Instant::now(),
+        };
+        let view = SlotHolderView::from_observation(
+            "role:t:merge_shepherd:0",
+            &obs,
+            "own-machine",
+            1_793_000_000_000,
+        );
+        let status = LoopingAgentStatus {
+            record: record(),
+            tab_alive: false,
+            idle: None,
+            dialog: None,
+            displaced: None,
+            spawn_stalled: false,
+            slot_holder: Some(view),
+        };
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            v["slotHolder"],
+            serde_json::json!({
+                "resourceKey": "role:t:merge_shepherd:0",
+                "machineId": "3e7e4b04-75de-4efb-b718-c8ce8fcf7b17",
+                "session": null,
+                "source": "acquire",
+                "isThisMachine": false,
+                "observedAtUnixMs": 1_793_000_000_000_i64
+            })
+        );
+
+        let none = LoopingAgentStatus {
+            record: record(),
+            tab_alive: false,
+            idle: None,
+            dialog: None,
+            displaced: None,
+            spawn_stalled: false,
+            slot_holder: None,
+        };
+        let v = serde_json::to_value(&none).unwrap();
+        assert!(
+            v.get("slotHolder").is_none(),
+            "no observed holder must omit the key, not serialize null"
+        );
     }
 }
