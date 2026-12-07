@@ -1,4 +1,4 @@
-//! The Session Manager's two tab-level doors (plan
+//! The Session Manager's Close door (plan
 //! `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
 //! Phase 3):
 //!
@@ -9,8 +9,9 @@
 //!   There is NO fallback to `terminal_close` here — a refusal is reported to
 //!   the operator as "not closed: <reason>", and the separately confirmed
 //!   Force close is the frontend's own, distinct call to `terminal_close`.
-//! - `terminal_set_page` — **Move to page**, the Tauri twin of
-//!   `POST /terminals/{id}/move` over the same [`TerminalManager::set_page`].
+//!
+//! **Move to page** uses `commands::terminal::terminal_set_page`, the Tauri
+//! twin of `POST /terminals/{id}/move`; it is not duplicated here.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,29 +81,6 @@ pub async fn terminal_graceful_close(
     Ok(outcome)
 }
 
-/// A page id as `set_page` takes it: trimmed, and never empty.
-pub fn normalize_page_id(raw: &str) -> Result<String, String> {
-    let page_id = raw.trim();
-    if page_id.is_empty() {
-        return Err("pageId is required and must be non-empty".to_string());
-    }
-    Ok(page_id.to_string())
-}
-
-/// Move a terminal onto another Terminal page (`POST /terminals/{id}/move`'s
-/// twin). The manager emits `terminal-page-changed`, which every page's tab
-/// list already follows.
-#[tauri::command]
-pub fn terminal_set_page(
-    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
-    app_handle: tauri::AppHandle,
-    terminal_id: String,
-    page_id: String,
-) -> Result<(), String> {
-    let page_id = normalize_page_id(&page_id)?;
-    terminal_manager.set_page(&terminal_id, page_id, &app_handle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,13 +124,6 @@ mod tests {
         ] {
             assert!(!closed_the_tab(&open), "{open:?} must not read as closed");
         }
-    }
-
-    #[test]
-    fn page_id_is_trimmed_and_required() {
-        assert_eq!(normalize_page_id("  p1 ").unwrap(), "p1");
-        assert!(normalize_page_id("   ").is_err());
-        assert!(normalize_page_id("").is_err());
     }
 
     /// D7: the close door reaches a pane ONLY through `graceful_exit`. A plain

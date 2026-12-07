@@ -3648,10 +3648,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::transcript_search::transcript_search,
             commands::pr_ci_state::coord_pr_ci_states,
             // Plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search
-            // Phase 3: the Session Manager's Close (through graceful_exit only)
-            // and Move to page.
+            // Phase 3: the Session Manager's Close (through graceful_exit only).
+            // Move to page is `commands::terminal::terminal_set_page`.
             commands::session_close::terminal_graceful_close,
-            commands::session_close::terminal_set_page,
             commands::session_org::session_org_get,
             commands::session_org::session_org_apply,
             // Plan 2026-05-22-coord-native-session-coordination §D12 / Phase 4 —
