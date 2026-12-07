@@ -1097,7 +1097,7 @@ function TerminalPageInner({
     // useKeyboardShortcuts.
   } = useUIStateCx();
 
-  const { needsAccountRecords, restoreCompletePages, restoreDeferredPages } =
+  const { needsAccountRecords, restoreCompletePages, restoreDeferredPages, resumeWithheld } =
     useTerminalInitialization({
       pageId,
       authenticated: authStatus?.authenticated,
@@ -1916,6 +1916,7 @@ function TerminalPageInner({
                 tabs={tabs}
                 onRetryResume={handleRetryResume}
                 onDismissTerminalOnly={handleDismissTerminalOnly}
+                onResumeWithheld={resumeWithheld}
               />
 
               {/* "Since restart" (plan 2026-10-04-runner-session-roster-restore-
