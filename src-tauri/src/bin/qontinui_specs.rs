@@ -162,21 +162,6 @@ async fn main() -> ExitCode {
     }
 }
 
-/// The server's own message for a failed statement. `tokio_postgres::Error`
-/// displays a server-side failure as the bare words "db error", which names no
-/// cause; the `DbError` behind it carries the message, detail and hint.
-fn pg_msg(e: &tokio_postgres::Error) -> String {
-    match e.as_db_error() {
-        Some(db) => match (db.detail(), db.hint()) {
-            (Some(d), Some(h)) => format!("{} (detail: {d}; hint: {h})", db.message()),
-            (Some(d), None) => format!("{} (detail: {d})", db.message()),
-            (None, Some(h)) => format!("{} (hint: {h})", db.message()),
-            (None, None) => db.message().to_string(),
-        },
-        None => e.to_string(),
-    }
-}
-
 /// Validate a `--app <id>` filter against the registry. Returns Ok if the id
 /// is present in `project.apps`; otherwise returns a multi-line error string
 /// listing the valid ids so the user can correct the typo.
@@ -201,7 +186,7 @@ async fn validate_app_filter(client: &Client, app_id: &str) -> Result<(), String
             &[&app_id],
         )
         .await
-        .map_err(|e| format!("validate_app_filter: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("validate_app_filter: {}", e))?;
     if hit.get::<_, bool>(0) {
         return Ok(());
     }
@@ -209,7 +194,7 @@ async fn validate_app_filter(client: &Client, app_id: &str) -> Result<(), String
     let rows = client
         .query("SELECT app_id FROM project.apps ORDER BY app_id", &[])
         .await
-        .map_err(|e| format!("validate_app_filter list: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("validate_app_filter list: {}", e))?;
     let valid: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
     Err(format!(
         "--app '{}' is not registered. Valid app_ids: [{}]",
@@ -269,31 +254,12 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
     // the pre-multi-app shape.
     let scoped_label = args.app.as_deref();
 
-    // Probe required tables. The queries below read `pathname` and
-    // `captured_at` from `state_discovery_artifacts` and `page_id` from
-    // `cached_specs`. A table that is absent, or present without those
-    // columns, cannot answer — and the canonical schema is the second case:
-    // its `state_discovery_artifacts` holds one `artifact jsonb` per
-    // derivation (no per-page rows), and it has no `project.cached_specs`.
-    // An unanswerable metric is reported as `unavailable` WITH the reason,
-    // never as a number and never silently, so a caller can tell "this
-    // schema cannot say" from "zero pages".
-    let observed_reason = unanswerable_reason(
-        client,
-        "state_discovery_artifacts",
-        &["pathname", "captured_at"],
-        "it stores one `artifact` jsonb per derivation, not per-page observation rows",
-    )
-    .await?;
-    let specs_reason = unanswerable_reason(
-        client,
-        "cached_specs",
-        &["page_id"],
-        "it has no per-page spec rows",
-    )
-    .await?;
-    let observed_exists = observed_reason.is_none();
-    let specs_exists = specs_reason.is_none();
+    // Probe required tables — the plan's queries reference
+    // `state_discovery_artifacts` and `cached_specs`, both of which may not
+    // exist on every dev DB shape. Fall back gracefully so the CLI is still
+    // useful when only one side is populated.
+    let observed_exists = table_exists(client, "project", "state_discovery_artifacts").await?;
+    let specs_exists = table_exists(client, "project", "cached_specs").await?;
 
     let (pages_observed, backlog) = if observed_exists && specs_exists {
         let row = client
@@ -320,7 +286,7 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                 &[&days, &min_obs],
             )
             .await
-            .map_err(|e| format!("coverage observed query failed: {}", pg_msg(&e)))?;
+            .map_err(|e| format!("coverage observed query failed: {}", e))?;
         let count: i64 = row.get(0);
         let backlog: Option<Vec<String>> = row.try_get(1).ok();
         (Some(count), backlog.unwrap_or_default())
@@ -340,7 +306,7 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                 &[&days, &min_obs],
             )
             .await
-            .map_err(|e| format!("coverage observed-only query failed: {}", pg_msg(&e)))?;
+            .map_err(|e| format!("coverage observed-only query failed: {}", e))?;
         (Some(row.get::<_, i64>(0)), Vec::new())
     } else {
         (None, Vec::new())
@@ -353,7 +319,7 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                 &[],
             )
             .await
-            .map_err(|e| format!("coverage specced query failed: {}", pg_msg(&e)))?;
+            .map_err(|e| format!("coverage specced query failed: {}", e))?;
         Some(row.get(0))
     } else {
         None
@@ -361,13 +327,6 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
 
     let coverage_pct: Option<f64> = match (pages_specced, pages_observed) {
         (Some(s), Some(o)) if o > 0 => Some((s as f64 / o as f64) * 100.0),
-        _ => None,
-    };
-    // Both sides answered but there is nothing to divide by: say so, so a
-    // null ratio is not mistaken for an unanswerable schema. (When a side is
-    // unavailable, its own `*_reason` already explains the null.)
-    let coverage_reason: Option<&str> = match (pages_specced, pages_observed) {
-        (Some(_), Some(0)) => Some("no pages observed in window"),
         _ => None,
     };
 
@@ -411,15 +370,6 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
                     None => Value::Null,
                 },
             );
-            if let Some(reason) = coverage_reason {
-                obj.insert("coverage_pct_reason".to_string(), json!(reason));
-            }
-            if let Some(reason) = &specs_reason {
-                obj.insert("pages_specced_reason".to_string(), json!(reason));
-            }
-            if let Some(reason) = &observed_reason {
-                obj.insert("pages_observed_reason".to_string(), json!(reason));
-            }
             obj.insert("window_days".to_string(), json!(args.days));
             obj.insert("min_observations".to_string(), json!(args.min_observations));
             obj.insert("backlog".to_string(), json!(backlog));
@@ -440,24 +390,19 @@ async fn run_coverage(client: &Client, args: &CoverageArgs) -> Result<(), String
             args.days, args.min_observations
         );
         println!();
-        match (pages_specced, &specs_reason) {
-            (Some(n), _) => println!("  pages_specced:   {:>6}", n),
-            (None, reason) => println!(
-                "  pages_specced:   unavailable ({})",
-                reason.as_deref().unwrap_or("unknown")
+        match pages_specced {
+            Some(n) => println!("  pages_specced:   {:>6}", n),
+            None => println!("  pages_specced:   unavailable (project.cached_specs not present)"),
+        }
+        match pages_observed {
+            Some(n) => println!("  pages_observed:  {:>6}", n),
+            None => println!(
+                "  pages_observed:  unavailable (project.state_discovery_artifacts not present)"
             ),
         }
-        match (pages_observed, &observed_reason) {
-            (Some(n), _) => println!("  pages_observed:  {:>6}", n),
-            (None, reason) => println!(
-                "  pages_observed:  unavailable ({})",
-                reason.as_deref().unwrap_or("unknown")
-            ),
-        }
-        match (coverage_pct, coverage_reason) {
-            (Some(p), _) => println!("  coverage:        {:>5.1} %", p),
-            (None, Some(reason)) => println!("  coverage:        n/a ({})", reason),
-            (None, None) => println!("  coverage:        n/a"),
+        match coverage_pct {
+            Some(p) => println!("  coverage:        {:>5.1} %", p),
+            None => println!("  coverage:        n/a"),
         }
         if !backlog.is_empty() {
             println!();
@@ -552,7 +497,7 @@ async fn run_match_rate(client: &Client, args: &MatchRateArgs) -> Result<(), Str
                 &[&days, &page_id_filter, &min_rows],
             )
             .await
-            .map_err(|e| format!("match-rate by-state query failed: {}", pg_msg(&e)))?;
+            .map_err(|e| format!("match-rate by-state query failed: {}", e))?;
 
         let parsed: Vec<MatchRateStateRow> = rows
             .iter()
@@ -631,7 +576,7 @@ async fn run_match_rate(client: &Client, args: &MatchRateArgs) -> Result<(), Str
             &[&days, &page_id_filter, &min_rows],
         )
         .await
-        .map_err(|e| format!("match-rate per-page query failed: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("match-rate per-page query failed: {}", e))?;
 
     let parsed: Vec<MatchRatePageRow> = rows
         .iter()
@@ -914,7 +859,7 @@ async fn query_queue_counts(
             &[],
         )
         .await
-        .map_err(|e| format!("queue-counts query failed: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("queue-counts query failed: {}", e))?;
     let mut out = std::collections::HashMap::new();
     for r in &rows {
         out.insert(r.get::<_, String>(0), r.get::<_, i64>(1));
@@ -955,7 +900,7 @@ async fn query_recent_events(
             &[&app_filter],
         )
         .await
-        .map_err(|e| format!("recent-events query failed: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("recent-events query failed: {}", e))?;
     Ok(rows
         .iter()
         .map(|r| ProposalEventRow {
@@ -995,7 +940,7 @@ async fn count_proposal_events_in_window(
             &[&days, &event_type, &app_filter],
         )
         .await
-        .map_err(|e| format!("count_proposal_events_in_window failed: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("count_proposal_events_in_window failed: {}", e))?;
     Ok(row.get(0))
 }
 
@@ -1029,7 +974,7 @@ async fn query_drift_event_count(
             &[&days, &event_type, &app_filter],
         )
         .await
-        .map_err(|e| format!("drift event count query failed: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("drift event count query failed: {}", e))?;
     Ok(row.get(0))
 }
 
@@ -1048,60 +993,13 @@ async fn list_app_ids(client: &Client) -> Result<Vec<String>, String> {
     let rows = client
         .query("SELECT app_id FROM project.apps ORDER BY app_id", &[])
         .await
-        .map_err(|e| format!("list_app_ids: {}", pg_msg(&e)))?;
+        .map_err(|e| format!("list_app_ids: {}", e))?;
     Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
 // ============================================================================
 // Shared helpers
 // ============================================================================
-
-/// Whether `schema.table` carries every one of `columns`, read from `pg_catalog`
-/// for the same reason as [`table_exists`]: `information_schema` hides what the
-/// caller may not read.
-async fn columns_exist(
-    client: &Client,
-    schema: &str,
-    table: &str,
-    columns: &[&str],
-) -> Result<bool, String> {
-    let wanted: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
-    let row = client
-        .query_one(
-            "SELECT count(DISTINCT a.attname)::bigint = cardinality($3::text[]) \
-             FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p') \
-               AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY($3::text[])",
-            &[&schema, &table, &wanted],
-        )
-        .await
-        .map_err(|e| format!("columns_exist({}.{}) failed: {}", schema, table, pg_msg(&e)))?;
-    row.try_get(0)
-        .map_err(|e| format!("columns_exist({}.{}) failed: {}", schema, table, pg_msg(&e)))
-}
-
-/// Why `project.<table>` cannot answer a coverage query, or `None` when it can:
-/// the table is absent, or present without every column in `columns` (in
-/// which case `shape` says what the table holds instead).
-async fn unanswerable_reason(
-    client: &Client,
-    table: &str,
-    columns: &[&str],
-    shape: &str,
-) -> Result<Option<String>, String> {
-    if !table_exists(client, "project", table).await? {
-        return Ok(Some(format!("project.{table} is not present")));
-    }
-    if !columns_exist(client, "project", table, columns).await? {
-        return Ok(Some(format!(
-            "project.{table} has no {} column(s): {shape}",
-            columns.join("/")
-        )));
-    }
-    Ok(None)
-}
 
 /// Whether `schema.name` exists as a table, read from `pg_catalog` (which,
 /// unlike `information_schema`, lists relations the caller did not author).
@@ -1116,9 +1014,9 @@ async fn table_exists(client: &Client, schema: &str, name: &str) -> Result<bool,
             &[&schema, &name],
         )
         .await
-        .map_err(|e| format!("table_exists({}.{}) failed: {}", schema, name, pg_msg(&e)))?;
+        .map_err(|e| format!("table_exists({}.{}) failed: {}", schema, name, e))?;
     row.try_get(0)
-        .map_err(|e| format!("table_exists({}.{}) failed: {}", schema, name, pg_msg(&e)))
+        .map_err(|e| format!("table_exists({}.{}) failed: {}", schema, name, e))
 }
 
 fn round1(v: f64) -> f64 {
