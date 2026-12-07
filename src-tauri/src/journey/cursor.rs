@@ -979,7 +979,7 @@ mod tests {
                 TriggerTarget::Unresolved,
             ),
         ] {
-            let spec = ActionSpec::batch(&[first.clone()]).unwrap();
+            let spec = ActionSpec::batch(std::slice::from_ref(&first)).unwrap();
             assert_eq!(spec.target, expected, "{first}");
             assert_eq!(
                 spec.action_type, "batch:1",
