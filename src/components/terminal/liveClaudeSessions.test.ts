@@ -9,10 +9,14 @@ import {
   DERIVED_NAME_SOURCE,
   extractLiveSessions,
   extractLiveSessionsStrict,
+  fetchLiveClaudeHolders,
   fetchLiveClaudeSessionIds,
   fetchVisibleLiveClaudeSessionIds,
+  fetchLiveClaudeSessions,
   isOperatorNamed,
+  liveSessionIdSet,
   registryNamesBySessionId,
+  liveReadGaps,
   type LiveClaudeSession,
 } from "./liveClaudeSessions";
 import { resumeUnfinished } from "./unfinishedSessions";
@@ -193,6 +197,49 @@ describe("extractLiveSessionsStrict (liveness polarity)", () => {
     expect(extractLiveSessionsStrict([])).toEqual([]);
   });
 
+  it("carries the holding pane (terminalId / pageId) through both envelopes", () => {
+    const held = mk({ terminalId: "t-09ce90d9", pageId: "e7810bcf" });
+    for (const got of [
+      extractLiveSessionsStrict({ sessions: [held] }),
+      extractLiveSessionsStrict([held]),
+    ]) {
+      expect(got).toHaveLength(1);
+      expect(got![0].terminalId).toBe("t-09ce90d9");
+      expect(got![0].pageId).toBe("e7810bcf");
+      expect(got![0].sessionId).toBe(held.sessionId);
+    }
+  });
+
+  it("keeps a row with no pane keys as a LIVE row (pane unknown, not dead)", () => {
+    const got = extractLiveSessionsStrict({
+      sessions: [
+        mk({ sessionId: "in-pane", terminalId: "t-a", pageId: "p-1" }),
+        mk({ sessionId: "outside" }),
+      ],
+    });
+    expect(got).toHaveLength(2);
+    expect(got![1].sessionId).toBe("outside");
+    expect("terminalId" in got![1]).toBe(false);
+    expect("pageId" in got![1]).toBe(false);
+  });
+
+  it("drops a malformed pane key but keeps the row and its other fields", () => {
+    const raw = [
+      { ...mk({ sessionId: "empty" }), terminalId: "", pageId: "p-1" },
+      { ...mk({ sessionId: "nulls" }), terminalId: null, pageId: null },
+      { ...mk({ sessionId: "numbers" }), terminalId: 42, pageId: { id: "p" } },
+    ];
+    const got = extractLiveSessionsStrict({ sessions: raw })!;
+    expect(got.map((s) => s.sessionId)).toEqual(["empty", "nulls", "numbers"]);
+    expect("terminalId" in got[0]).toBe(false);
+    expect(got[0].pageId).toBe("p-1");
+    for (const s of got.slice(1)) {
+      expect("terminalId" in s).toBe(false);
+      expect("pageId" in s).toBe(false);
+      expect(s.pid).toBe(2804);
+    }
+  });
+
   it("maps any other shape to null (indeterminate), never []", () => {
     // A shape surprise flowing through the tolerant extractor becomes [] =
     // "definitively no live sessions" → the restore path forks everything.
@@ -202,6 +249,52 @@ describe("extractLiveSessionsStrict (liveness polarity)", () => {
     expect(extractLiveSessionsStrict({})).toBeNull();
     expect(extractLiveSessionsStrict({ session: [mk()] })).toBeNull(); // renamed key
     expect(extractLiveSessionsStrict({ sessions: "not-an-array" })).toBeNull();
+  });
+
+  // Review M2: one unreadable registry file of a LIVE process must not read
+  // as "not live" — the rows may be missing exactly the gated conversation.
+  it("an incomplete read (non-empty `unreadableRecords`) is null (UNKNOWN), never the partial rows", () => {
+    const partial = {
+      sessions: [mk({ sessionId: "readable" })],
+      unlistable: [],
+      unreadableRecords: ["C:/claude/.claude-paktis/sessions/9999.json (does not parse)"],
+    };
+    expect(extractLiveSessionsStrict(partial)).toBeNull();
+    // An unlistable sessions directory is just as unknown.
+    expect(
+      extractLiveSessionsStrict({
+        sessions: [],
+        unlistable: ["C:/claude/.claude-gmail/sessions (Permission denied)"],
+        unreadableRecords: [],
+      }),
+    ).toBeNull();
+    expect(liveReadGaps(partial)).toEqual(partial.unreadableRecords);
+  });
+
+  it("a complete read (empty gap lists) and a pre-key runner (no gap keys) are rows", () => {
+    expect(
+      extractLiveSessionsStrict({ sessions: [mk()], unlistable: [], unreadableRecords: [] }),
+    ).toHaveLength(1);
+    expect(extractLiveSessionsStrict({ sessions: [mk()] })).toHaveLength(1);
+    expect(liveReadGaps({ sessions: [mk()] })).toEqual([]);
+  });
+
+  it("a present but non-array gap key is a shape not understood (null)", () => {
+    expect(extractLiveSessionsStrict({ sessions: [mk()], unreadableRecords: {} })).toBeNull();
+    expect(extractLiveSessionsStrict({ sessions: [mk()], unlistable: null })).toBeNull();
+  });
+
+  it("the DISPLAY extractor still shows the rows the runner did read", () => {
+    // Every tolerant caller (the names poller) keeps its names when one file
+    // is unreadable — only liveness decisions read the incomplete read as UNKNOWN.
+    const partial = {
+      sessions: [mk({ sessionId: "readable" })],
+      unreadableRecords: ["C:/claude/.claude-paktis/sessions/9999.json (torn)"],
+    };
+    expect(extractLiveSessions(partial).map((s) => s.sessionId)).toEqual(["readable"]);
+    // A gap key not understood is a partial read, not a missing row list.
+    expect(extractLiveSessions({ sessions: [mk()], unreadableRecords: "bad" })).toHaveLength(1);
+    expect(extractLiveSessions({ session: [mk()] })).toEqual([]);
   });
 });
 
@@ -225,9 +318,29 @@ describe("fetchLiveClaudeSessionIds (P1 restore-idempotence liveness source)", (
       },
     });
     const ids = await fetchLiveClaudeSessionIds();
-    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live");
+    // Liveness only: the id projection skips the holder census (review W10).
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live", {
+      withHolders: false,
+    });
     expect(ids).not.toBeNull();
     expect([...ids!].sort()).toEqual(["dup", "solo"]);
+  });
+
+  it("counts a row with no holding pane as LIVE, exactly like one inside a pane", async () => {
+    // A claude outside every runner pane (or one whose pane is unknown) has no
+    // terminalId — it is still a live holder of its id.
+    mockInvoke.mockResolvedValueOnce({
+      success: true,
+      message: null,
+      data: {
+        sessions: [
+          mk({ sessionId: "in-pane", pid: 10, terminalId: "t-a", pageId: "p-1" }),
+          mk({ sessionId: "outside", pid: 11 }),
+        ],
+      },
+    });
+    const ids = await fetchLiveClaudeSessionIds();
+    expect([...ids!].sort()).toEqual(["in-pane", "outside"]);
   });
 
   it("returns an EMPTY set (not null) when no process is live", async () => {
@@ -262,6 +375,21 @@ describe("fetchLiveClaudeSessionIds (P1 restore-idempotence liveness source)", (
       success: true,
       message: null,
       data: { sessions: "not-an-array" },
+    });
+    expect(await fetchLiveClaudeSessionIds()).toBeNull();
+  });
+
+  it("returns null (indeterminate) when a live registry file could not be read (review M2)", async () => {
+    // The profile restore and the cold-restore drain gate on this set: a live
+    // process whose file the runner could not read must skip-unknown, never
+    // read as "not live" and respawn a second writer.
+    mockInvoke.mockResolvedValueOnce({
+      success: true,
+      message: null,
+      data: {
+        sessions: [mk({ sessionId: "readable" })],
+        unreadableRecords: ["C:/claude/.claude-paktis/sessions/9999.json (torn)"],
+      },
     });
     expect(await fetchLiveClaudeSessionIds()).toBeNull();
   });
@@ -361,5 +489,63 @@ describe("a partial live-registry read", () => {
 
     expect(verdicts.find((v) => v.id === "visible-live")?.verdict).toBe("skipped(already-running)");
     expect(posted).toEqual([["closed-elsewhere"]]);
+  });
+});
+
+describe("fetchLiveClaudeSessions (the rows the click gate reads)", () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+  });
+
+  it("returns every row, holding pane included, in registry order", async () => {
+    const rows = [
+      mk({ sessionId: "dup", pid: 10, terminalId: "t-a", pageId: "p-1" }),
+      mk({ sessionId: "dup", pid: 11 }),
+    ];
+    mockInvoke.mockResolvedValueOnce({ success: true, message: null, data: { sessions: rows } });
+    expect(await fetchLiveClaudeHolders()).toEqual(rows);
+    // The gate's read is the one that asks for the holder census (review W10).
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live", {
+      withHolders: true,
+    });
+  });
+
+  it("passes withHolders through as given", async () => {
+    mockInvoke.mockResolvedValue({ success: true, message: null, data: { sessions: [] } });
+    await fetchLiveClaudeSessions({ withHolders: false });
+    await fetchLiveClaudeSessions({ withHolders: true });
+    expect(mockInvoke.mock.calls.map((c) => c[1])).toEqual([
+      { withHolders: false },
+      { withHolders: true },
+    ]);
+  });
+
+  it("returns [] for a readable empty registry and null for an unreadable one", async () => {
+    mockInvoke.mockResolvedValueOnce({ success: true, message: null, data: { sessions: [] } });
+    expect(await fetchLiveClaudeHolders()).toEqual([]);
+    mockInvoke.mockRejectedValueOnce(new Error("ipc down"));
+    expect(await fetchLiveClaudeHolders()).toBeNull();
+    mockInvoke.mockResolvedValueOnce({ success: true, message: null, data: {} });
+    expect(await fetchLiveClaudeHolders()).toBeNull();
+    // Review M2: a live registry file the runner could not read.
+    mockInvoke.mockResolvedValueOnce({
+      success: true,
+      message: null,
+      data: {
+        sessions: [],
+        unlistable: [],
+        unreadableRecords: ["C:/claude/.claude-hotmail/sessions/9999.json (torn)"],
+      },
+    });
+    expect(await fetchLiveClaudeHolders()).toBeNull();
+  });
+
+  it("the id set is exactly the ids projection of the rows (one oracle)", async () => {
+    const rows = [mk({ sessionId: "a" }), mk({ sessionId: "b" }), mk({ sessionId: "a" })];
+    mockInvoke.mockResolvedValue({ success: true, message: null, data: { sessions: rows } });
+    const fromRows = liveSessionIdSet((await fetchLiveClaudeHolders())!);
+    const ids = await fetchLiveClaudeSessionIds();
+    expect([...ids!].sort()).toEqual([...fromRows].sort());
+    expect([...fromRows].sort()).toEqual(["a", "b"]);
   });
 });
