@@ -33,7 +33,13 @@ For each repository:
 
 1. **Detect the default branch** (handles `main` vs `master` per repo):
    ```bash
-   default=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+   # Read origin/HEAD UNSHORTENED. `--short` prints `remotes/origin/<b>`, not
+   # `origin/<b>`, whenever a tag or local branch named `origin/<b>` exists, so
+   # stripping `origin/` from it is not stable. Every ref read in this command
+   # spells `refs/remotes/origin/...` in full for the same reason: a bare
+   # `origin/main` resolves through refs/tags/ and refs/heads/ BEFORE
+   # refs/remotes/, so a same-named tag or branch silently answers instead.
+   default=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed -n 's|^refs/remotes/origin/||p')
    if [ -z "$default" ]; then
      # origin/HEAD isn't set on this clone. Sticky-fix it via `git remote
      # set-head origin --auto` (asks the remote what its default is and
@@ -48,13 +54,13 @@ For each repository:
      # current-vs-default comparison fail for every repo without an
      # explicit symref and misclassifies them as feature branches.
      git remote set-head origin --auto >/dev/null 2>&1
-     default=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+     default=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed -n 's|^refs/remotes/origin/||p')
    fi
    if [ -z "$default" ]; then
      # set-head failed (offline, weird remote). Fall back to whichever of
      # main/master actually exists locally.
-     if git rev-parse --verify --quiet origin/main >/dev/null; then default=main
-     elif git rev-parse --verify --quiet origin/master >/dev/null; then default=master
+     if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then default=main
+     elif git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null; then default=master
      else default=main  # last-resort fallback; downstream pull will surface the error
      fi
    fi
@@ -92,10 +98,10 @@ For each repository:
      3. Pop the stash. If pop conflicts on default, resolve via Phase 3. **Capture the pop's exit code explicitly — see "Stash-pop exit-code pitfall" below.**
      4. **Do NOT auto-delete the orphan branch.** Squash-merged PRs (the common case in this repo) produce orphan branches whose commits are *not* SHA-reachable from default, so a naive "fully merged?" check would refuse the delete; and a force-deleted-without-merge branch may carry real WIP. Instead, report it in Phase 4's "Orphan branches (auto-switched off; review for local-branch deletion)" with the exact commands the user can run to verify and delete:
         ```bash
-        gh pr list --head <orphan> --state merged   # was a PR merged?
-        git log --oneline origin/$default..<orphan> # commits NOT in default (often non-empty even if merged via squash)
-        git branch -d <orphan>                      # safe-delete (refuses if commits would be lost)
-        git branch -D <orphan>                      # force-delete (use only after verifying PR merged via squash)
+        gh pr list --head <orphan> --state merged                 # was a PR merged?
+        git log --oneline refs/remotes/origin/$default..<orphan>  # commits NOT in default (often non-empty even if merged via squash)
+        git branch -d <orphan>                                    # safe-delete (refuses if commits would be lost)
+        git branch -D <orphan>                                    # force-delete (use only after verifying PR merged via squash)
         ```
 
    **Case B — current branch is NOT the default branch (and not Case D).** Do NOT pull this branch.
@@ -103,8 +109,8 @@ For each repository:
    - If no PR, mark it **drifted feature branch** — pulling could create conflicts the user will want to resolve with full context the next time they pick up that branch.
    - Either way: skip the pull. Just compute drift counts:
      ```bash
-     branch_drift=$(git rev-list HEAD..origin/$current --count 2>/dev/null)
-     default_ahead=$(git rev-list HEAD..origin/$default --count 2>/dev/null)
+     branch_drift=$(git rev-list HEAD..refs/remotes/origin/$current --count 2>/dev/null)
+     default_ahead=$(git rev-list HEAD..refs/remotes/origin/$default --count 2>/dev/null)
      ```
    - Optionally fast-forward the default branch *ref* without checking it out, so the user's next switch-to-default is already up to date:
      ```bash
@@ -406,14 +412,14 @@ After processing all repositories, provide a summary:
 ### Orphan Branches (auto-switched off; review for local-branch deletion)
 - repo-name (was: <orphan-branch> → <default>) — upstream gone; switched + pulled <default> (X new commits); orphan branch retained locally pending review.
   - `gh pr list --head <orphan-branch> --state merged` → was a PR merged? If yes, branch content is on default (likely via squash) and the local branch is safe to delete with `git branch -D <orphan-branch>`.
-  - `git log --oneline origin/<default>..<orphan-branch>` → commits NOT directly in default (expected non-empty for squash-merged PRs even though content is merged).
+  - `git log --oneline refs/remotes/origin/<default>..<orphan-branch>` → commits NOT directly in default (expected non-empty for squash-merged PRs even though content is merged).
 
 ### Stale Orphan Branches (upstream GONE, not checked out — local cleanup candidates)
 Local branches whose upstream is gone but that aren't the currently-checked-out branch — typically the residue of "merge PR → branch auto-deletes on remote → operator stays on `main`". Pre-annotated with PR merge status so the operator can decide immediately; never auto-deleted.
 - repo-name: `<branch>` (upstream gone; PR #N merged — safe to force-delete)
   - `git branch -D <branch>`
 - repo-name: `<branch>` (upstream gone; no merged PR — investigate; may hold WIP)
-  - `git log --oneline origin/<default>..<branch>` — see what's there
+  - `git log --oneline refs/remotes/origin/<default>..<branch>` — see what's there
   - then `git branch -d <branch>` (safe-delete; refuses if commits would be lost) or `git branch -D <branch>` (force-delete; only after manual review)
 - repo-name: `<branch>` (upstream gone; merge status unverified — gh query failed)
   - Run `gh auth status` and retry. Note a healthy `gh auth status` does not clear this: the map query also fails on a rate limit, a 5xx, or a repo whose remote is not a GitHub host at all. Check the PR manually before deleting
@@ -427,9 +433,9 @@ A **distinct class**, rendered separately on purpose: `%(upstream:track)` is *em
 - repo-name: `<branch>` (never tracked; no remote counterpart on '<remote>'; PR #N merged)
   - Content landed (likely via squash); `git branch -D <branch>` after review
 - repo-name: `<branch>` (never tracked; remote counterpart still exists on '<remote>'; no merged PR — investigate; may hold WIP)
-  - **The most interesting row in this class**: a branch with a LIVE remote counterpart and no merged PR — pushed at some point, never proposed, and never tracked locally. `git log --oneline origin/<default>..<branch>` to see what is there, and check whether the remote branch is someone else's live work before touching either ref
+  - **The most interesting row in this class**: a branch with a LIVE remote counterpart and no merged PR — pushed at some point, never proposed, and never tracked locally. `git log --oneline refs/remotes/origin/<default>..<branch>` to see what is there, and check whether the remote branch is someone else's live work before touching either ref
 - repo-name: `<branch>` (never tracked; no remote counterpart on '<remote>'; no merged PR — investigate; may hold WIP)
-  - `git log --oneline origin/<default>..<branch>` — see what's there; this is the class most likely to hold unpushed work, since nothing ever pushed it
+  - `git log --oneline refs/remotes/origin/<default>..<branch>` — see what's there; this is the class most likely to hold unpushed work, since nothing ever pushed it
 - repo-name: `<branch>` (never tracked; <remote status>; merge status unverified — gh query failed)
   - As above — a healthy `gh auth status` does not clear it
 - repo-name: `<branch>` (never tracked; <remote status>; merge status unverified — merged-PR map truncated at N; older PRs missing)
