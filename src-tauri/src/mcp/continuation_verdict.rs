@@ -113,6 +113,9 @@ use uuid::Uuid;
 
 use crate::mcp::policy_tenant::{self, PolicyTarget};
 
+mod background;
+pub use background::BackgroundWork;
+
 // ===========================================================================
 // Flag + constants
 // ===========================================================================
@@ -899,6 +902,12 @@ pub struct VerdictResponse {
     /// block on continuation), when the built-in default was used (coord
     /// unreadable, or the tenant unknown), or when the row carries none.
     pub rules_version: Option<i64>,
+    /// The session's own background work at this Stop
+    /// ([`BackgroundWork::label`]): `pending:<n> oldest:<s>s` (the verdict
+    /// allowed for that reason), `none`, `unknown: <cause>` (read, but it
+    /// suppressed nothing), or `unread` when no block was in play, so it was
+    /// not worth reading.
+    pub background: String,
 }
 
 /// How a document version reads on a log line — the rules version here, and
@@ -1003,6 +1012,106 @@ fn deliver_compliance_nudge(
         tenant: tenant.0.clone(),
         tenant_reason: tenant.1.clone(),
         rules_version: None,
+        // The caller stamps the background reading it took.
+        background: "unread".to_string(),
+    })
+}
+
+/// Read the session's background work off the async executor (a whole
+/// transcript can be tens of MB). A panicked or cancelled read is UNKNOWN.
+async fn read_background(hook_input: &Value) -> BackgroundWork {
+    let input = hook_input.clone();
+    tokio::task::spawn_blocking(move || {
+        background::observe(
+            &input,
+            std::time::SystemTime::now(),
+            background::effective_cap(),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| BackgroundWork::Unknown(format!("background read task failed: {e}")))
+}
+
+/// [`BackgroundWork::label`], or `unread` when no block was in play.
+fn background_label(background: Option<&BackgroundWork>) -> String {
+    background.map_or_else(|| "unread".to_string(), BackgroundWork::label)
+}
+
+/// A test-only status source, so a route test can drive the continuation arm
+/// to a real block without coord. Thread-local, so parallel tests (each on
+/// its own `#[tokio::test]` current-thread runtime) cannot see each other's.
+mod test_seam {
+    use super::StatusFetch;
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static STATUS: std::cell::RefCell<Option<StatusFetch>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn status() -> Option<StatusFetch> {
+        #[cfg(test)]
+        {
+            STATUS.with(|s| s.borrow().clone())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+}
+
+/// The verdict for a Stop while the session's own background work is pending:
+/// `allow`, with the count and the oldest task's age in the reason, logged on
+/// the same one-line-per-Stop verdict line. `None` for every other reading —
+/// [`BackgroundWork::None`] and [`BackgroundWork::Unknown`] leave the verdict
+/// to the arms below, exactly as before this guard existed.
+fn background_allow(
+    session_key: &str,
+    mode: Mode,
+    stop_hook_active: bool,
+    background: &BackgroundWork,
+    tenant: &TenantLabel,
+) -> Option<VerdictResponse> {
+    let BackgroundWork::Pending {
+        count,
+        oldest_secs,
+        stale,
+    } = background
+    else {
+        return None;
+    };
+    let reason = format!("background work pending ({count}, oldest {oldest_secs}s)");
+    info!(
+        session = %session_key,
+        mode = mode.as_str(),
+        status = "unconsulted",
+        decision = "allow",
+        would_block = false,
+        stop_hook_active,
+        reason = %reason,
+        tenant = %tenant.0,
+        tenant_reason = tenant.1.as_deref().unwrap_or_default(),
+        rules_version = "none",
+        background = %background.label(),
+        background_pending = count,
+        background_oldest_secs = oldest_secs,
+        background_stale = %stale.join(","),
+        "continuation-verdict"
+    );
+    Some(VerdictResponse {
+        decision: "allow",
+        prompt: None,
+        mode: mode.as_str(),
+        reason,
+        would_block: false,
+        session: session_key.to_string(),
+        status_seen: "unconsulted".to_string(),
+        source: "continuation",
+        tenant: tenant.0.clone(),
+        tenant_reason: tenant.1.clone(),
+        rules_version: None,
+        background: background.label(),
     })
 }
 
@@ -1103,11 +1212,32 @@ pub async fn continuation_verdict(
     // whole call is inert until coord serves the config route.
     let compliance = crate::mcp::session_compliance::observe_turn_end(hook_input, &tenant).await;
 
+    let stop_hook_active = stop_hook_active_from(hook_input);
+
     // Fast path: dark flag ⇒ allow with ZERO continuation coord traffic (the
     // hook is provisioned fleet-wide, so this is the hot path until the ramp).
     if mode == Mode::Off {
-        if let Some(v) = deliver_compliance_nudge(session_key, compliance, mode, &tenant_label) {
-            return v;
+        let mut background_seen = None;
+        if compliance.is_some() {
+            // Only a compliance nudge could block here, so only then is the
+            // session's background work worth reading.
+            let background = read_background(hook_input).await;
+            if let Some(v) = background_allow(
+                session_key,
+                mode,
+                stop_hook_active,
+                &background,
+                &tenant_label,
+            ) {
+                return v;
+            }
+            if let Some(mut v) =
+                deliver_compliance_nudge(session_key, compliance, mode, &tenant_label)
+            {
+                v.background = background.label();
+                return v;
+            }
+            background_seen = Some(background);
         }
         debug!(
             session = %session_key,
@@ -1127,11 +1257,13 @@ pub async fn continuation_verdict(
             tenant: tenant_label.0,
             tenant_reason: tenant_label.1,
             rules_version: None,
+            background: background_label(background_seen.as_ref()),
         };
     }
 
-    let stop_hook_active = stop_hook_active_from(hook_input);
-    let status = if stop_hook_active {
+    let status = if let Some(status) = test_seam::status() {
+        status
+    } else if stop_hook_active {
         // The guard decides alone — don't spend a coord round-trip.
         StatusFetch::Unreachable("unconsulted (stop_hook_active)".to_string())
     } else {
@@ -1151,20 +1283,45 @@ pub async fn continuation_verdict(
     let cap = effective_cap();
     let cap_exhausted = cap_registry().would_exceed(session_key, now, cap);
 
-    let verdict = claim_or_downgrade(
-        cap_registry(),
-        session_key,
-        now,
-        cap,
-        decide(mode, stop_hook_active, &status, cap_exhausted),
-        || decide(mode, stop_hook_active, &status, true),
-    );
+    // The session's OWN background work (plan
+    // `2026-12-03-runner-stop-hook-blocks-while-the-sessions-own-subagent-is-running`).
+    // A session waiting on its own async subagent or background Bash task has
+    // ended its turn on purpose: its completion notification re-invokes it.
+    // Blocking that Stop — by the continuation arm OR the compliance nudge —
+    // is a false positive, so pending work allows before either arm claims a
+    // cap slot or delivers. It is read only when a block is in play (a
+    // tentative block, an observe-mode would-block, or a nudge on offer):
+    // the read can stream a whole transcript, and an allow needs none of it.
+    // Compliance observation above still ran. UNKNOWN suppresses nothing.
+    let tentative = decide(mode, stop_hook_active, &status, cap_exhausted);
+    let background =
+        if tentative.decision == "block" || tentative.would_block || compliance.is_some() {
+            let background = read_background(hook_input).await;
+            if let Some(v) = background_allow(
+                session_key,
+                mode,
+                stop_hook_active,
+                &background,
+                &tenant_label,
+            ) {
+                return v;
+            }
+            Some(background)
+        } else {
+            None
+        };
+
+    let verdict = claim_or_downgrade(cap_registry(), session_key, now, cap, tentative, || {
+        decide(mode, stop_hook_active, &status, true)
+    });
 
     // A continuation block already carries its own prompt — never stack a
     // second one onto the same turn. The compliance nudge is offered only
     // when the continuation arm allows the stop.
     if verdict.decision != "block" {
-        if let Some(v) = deliver_compliance_nudge(session_key, compliance, mode, &tenant_label) {
+        if let Some(mut v) = deliver_compliance_nudge(session_key, compliance, mode, &tenant_label)
+        {
+            v.background = background_label(background.as_ref());
             return v;
         }
     }
@@ -1194,6 +1351,8 @@ pub async fn continuation_verdict(
         tenant = %tenant_label.0,
         tenant_reason = tenant_label.1.as_deref().unwrap_or_default(),
         rules_version = %version_label(rules_version),
+        background = %background_label(background.as_ref()),
+        background_stale = %background.as_ref().map(|b| b.stale().join(",")).unwrap_or_default(),
         "continuation-verdict"
     );
 
@@ -1209,6 +1368,7 @@ pub async fn continuation_verdict(
         tenant: tenant_label.0,
         tenant_reason: tenant_label.1,
         rules_version,
+        background: background_label(background.as_ref()),
     }
 }
 

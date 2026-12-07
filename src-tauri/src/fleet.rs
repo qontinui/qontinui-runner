@@ -1491,7 +1491,7 @@ pub fn spawn_budget_republisher(role: MachineRole) {
                 hb.tick();
 
                 // Observation lane: best-effort, never retried, never fatal.
-                resource_sample::publish_once().await;
+                let _ = resource_sample::publish_once().await;
                 // Pressure-stop events the resource guard queued since the
                 // last tick (plan 2026-11-24-pressure-stops-record-box-stats-
                 // in-coord Phase 3): one batch, same gate, same cadence.

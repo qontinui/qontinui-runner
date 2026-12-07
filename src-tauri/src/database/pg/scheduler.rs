@@ -174,7 +174,14 @@ impl std::fmt::Display for ManagedUpsertError {
 /// The conditional update of the task carrying a managed key (see
 /// [`PgDb::upsert_managed_scheduled_task`]): every user-visible column plus
 /// `managed_version`, `managed_digest` and `timezone`, keyed on the managed
-/// key AND the `modified_at` the caller read. The key columns themselves are
+/// key AND the `modified_at` the caller read.
+///
+/// `condition_status` is written ONLY when `conditions` changes: the
+/// scheduler's condition-wait writer (`update_task_condition_status`) does not
+/// move `modified_at`, so the caller's snapshot can be stale by the time this
+/// runs, and an unchanged-conditions write keeps the row's CURRENT wait rather
+/// than replaying the snapshot (`SET` expressions read the row's OLD
+/// `conditions`). The key columns themselves are
 /// never rewritten; `id`, `created_at`, `last_run_id` and
 /// `consecutive_launch_failures` are left alone.
 const MANAGED_UPDATE_SQL: &str = r#"
@@ -194,7 +201,8 @@ const MANAGED_UPDATE_SQL: &str = r#"
         catch_up_grace_seconds = $13,
         launch_failure_backoff_seconds = $14,
         conditions = $15,
-        condition_status = $16,
+        condition_status = CASE WHEN conditions IS NOT DISTINCT FROM $15
+                                THEN condition_status ELSE $16 END,
         managed_version = $17,
         managed_digest = $18,
         timezone = $19
@@ -1738,6 +1746,24 @@ mod tests {
             "a read row is updated by a conditional UPDATE, never an INSERT fall-through"
         );
         assert!(upsert.contains("INVALID_COLUMN_REFERENCE"));
+    }
+
+    /// An unchanged `conditions` keeps the row's CURRENT `condition_status`
+    /// rather than the caller's snapshot (the wait writer does not move
+    /// `modified_at`, so the snapshot can be stale).
+    #[test]
+    fn the_managed_update_keeps_the_live_condition_status_when_conditions_are_unchanged() {
+        let sql = MANAGED_UPDATE_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            sql.contains(
+                "condition_status = CASE WHEN conditions IS NOT DISTINCT FROM $15 \
+                 THEN condition_status ELSE $16 END,"
+            ),
+            "{sql}"
+        );
     }
 
     /// The managed UPDATE writes every non-key managed column and timezone,
