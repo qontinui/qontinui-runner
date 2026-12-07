@@ -1811,8 +1811,8 @@ fn run_claude_session_inline(
                                         }
                                     }
                                     "instruction_clarification" | "workflow_step_rewrite" => {
-                                        use crate::workflow_generation::rules;
-                                        use crate::workflow_generation::step_type_knowledge;
+                                        use crate::generation_rules as rules;
+                                        use crate::step_registry::step_type_knowledge;
 
                                         // Check if this fix targets a specific step type
                                         if let Some(step_type) =
@@ -3083,7 +3083,9 @@ mod cli_session_pin_tests {
                 .find(start)
                 .unwrap_or_else(|| panic!("seam {start:?} not found"));
             let body = src.get(from..).expect("`find` returns a char boundary");
-            let rest = body.get(1..).expect("the seam starts with an ASCII space");
+            let rest = body
+                .get(1..)
+                .expect("each seam starts with a one-byte ASCII char");
             let end = ["pub fn ", "pub(crate) fn ", "fn "]
                 .iter()
                 .filter_map(|kind| rest.find(&format!("\n{indent}{kind}")))
