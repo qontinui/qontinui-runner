@@ -1021,6 +1021,59 @@ mod tests {
         assert_eq!(alone.declared_effect, Some(IrEffect::Destructive));
     }
 
+    /// The rule above, entered where the ledger worker enters it: a batch opened
+    /// on a component action closes into an edge whose trigger is fingerprinted
+    /// by that action and carries NO declared effect, although the snapshot the
+    /// batch was taken from declares one for it. The test builds the batch's spec
+    /// by hand (the shape a batch of component steps opens) and reaches the
+    /// trigger only through `Cursors::open_with_timeline`, which the worker calls
+    /// for every action, and `Cursors::observe`.
+    #[test]
+    fn a_batch_opened_on_a_declaring_component_action_closes_with_no_declared_effect() {
+        let now = t0();
+        let mut c = Cursors::default();
+        let mut idx = AffordanceIndex::default();
+        idx.component_actions.insert(
+            ("grid".to_string(), "purge".to_string()),
+            Affordance {
+                fingerprint: "component:grid:purge".into(),
+                role: None,
+                declared_effect: Some(IrEffect::Destructive),
+                navigation: false,
+            },
+        );
+        assert!(c
+            .observe(&key(), seen("home", &["idle"], "d1"), idx, now)
+            .is_none());
+
+        let mut spec = ActionSpec::component("grid", "purge");
+        spec.action_type = "batch:2".to_string();
+        spec.choke_point = ChokePoint::BatchAction;
+        assert!(c
+            .open_with_timeline(&key(), &spec, Provenance::default(), None, None, now)
+            .is_none());
+        let edge = c
+            .observe(
+                &key(),
+                seen("detail", &["open"], "d2"),
+                AffordanceIndex::default(),
+                now,
+            )
+            .expect("the snapshot closes the pending edge");
+
+        assert_eq!(
+            edge.trigger.target_fingerprint.as_deref(),
+            Some("component:grid:purge"),
+            "the batch is fingerprinted by its first step"
+        );
+        assert_eq!(
+            edge.trigger.declared_effect, None,
+            "the batch is more than the one action whose effect the snapshot declares"
+        );
+        assert_eq!(edge.trigger.choke_point, ChokePoint::BatchAction);
+        assert_eq!(edge.trigger.action_type, "batch:2");
+    }
+
     #[test]
     fn request_readers_never_read_values() {
         let (n, first) =
