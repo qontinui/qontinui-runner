@@ -440,12 +440,27 @@ if [ "$TOOL" = "claude" ] && [ -n "${QONTINUI_MCP_CONFIG:-}" ] \
 fi
 
 # Does the user's argv already choose a session? Then don't double-pin.
+# `resume` is not one: Claude Code has no `resume` subcommand, so it is a
+# prompt word. --from-pr, --teleport and --cloud are: they resume or attach a
+# session that is not the runner's pin. The VALUE of a single-value Claude Code
+# option is not a session choice (`--name --resume`, `--model -c`), so it is
+# skipped, even when it is `--` (commander's rule for a required value).
+# Optional-value and variadic options are not modelled: commander gives them
+# only tokens that are NOT options, and every session choice is an option, so
+# they cannot hide one. The choice line and the value line below are the Rust
+# CLAUDE_SESSION_CHOICE_FLAGS (+ _INLINE_PREFIXES, as `X=*`) and
+# CLAUDE_VALUE_FLAGS in src/claude_env.rs, and a test there pins them
+# together: keep each on ONE line, starting with --session-id| and --name|.
 user_chose_session=0
+skip_value=0
 for a in "$@"; do
+  if [ "$skip_value" = 1 ]; then skip_value=0; continue; fi
   case "$a" in
     --) break ;;
-    --session-id|--session-id=*|--resume|--resume=*|-r|resume|--continue|-c)
+    --session-id|--resume|-r|--continue|-c|--from-pr|--teleport|--cloud|--session-id=*|--resume=*|--from-pr=*|--teleport=*|--cloud=*)
       user_chose_session=1; break ;;
+    --name|-n|--model|--fallback-model|--permission-mode|--permission-prompt-tool|--append-system-prompt|--append-system-prompt-file|--system-prompt|--system-prompt-file|--output-format|--input-format|--settings|--setting-sources|--agent|--agents|--effort|--max-turns|--max-budget-usd|--json-schema|--plugin-dir|--autocompact|--debug-file|--environment|--permission-prompts|--plugin-url|--remote-control-session-name-prefix|--system-prompt-snapshot)
+      skip_value=1 ;;
   esac
 done
 

@@ -37,6 +37,7 @@ import { SuggestionChip } from "../suggestions";
 import { ZoneHoverActions } from "../ZoneHoverActions";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
 import { TenantBadge, tenantBadgeRendersWithoutSession } from "../TenantBadge";
+import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { ZonePromptsPanel } from "../ZonePromptsPanel";
 import { SessionReviewPanel, SessionReviewToggle } from "../SessionReviewPanel";
 import { reviewBadgeState } from "../sessionReviewView";
@@ -706,7 +707,9 @@ function ZoneCellInner({
               activity={hot.activity}
               zoneLabel={zoneLabel}
               onSetZoneLabel={setLabel}
-              onRestart={onRestartInZone ? () => onRestartInZone(zoneIdx) : undefined}
+              onRestart={
+                onRestartInZone && tab.remote == null ? () => onRestartInZone(zoneIdx) : undefined
+              }
               groupColor={zoneLabel ? labelColorMap?.[zoneLabel] : undefined}
               uptime={formatUptime(tab.createdAt)}
               lastCommand={commandHistories?.[tab.id]?.slice(-1)[0]?.command}
@@ -802,6 +805,10 @@ function ZoneCellInner({
                 zoneIndex={zoneIdx}
               />
               <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIdx} />
+              {/* The pending coord-message chip at parity with `ZoneLabel`:
+                  a one-terminal page has no ZoneLabel, so without it the
+                  layout most operators run never showed the badge. */}
+              {!tab.remote && <PendingMessagesBadge terminalId={tab.id} zoneIndex={zoneIdx} />}
               {promptsAvailable && (
                 <button
                   onClick={(e) => {
@@ -903,7 +910,9 @@ function ZoneCellInner({
               }}
               lastLines={lastLines}
               state={state}
-              onRestart={onRestartInZone ? () => onRestartInZone(zoneIdx) : undefined}
+              onRestart={
+                onRestartInZone && tab.remote == null ? () => onRestartInZone(zoneIdx) : undefined
+              }
               onExportZone={onExportZone ? (fmt) => onExportZone(zoneIdx, fmt) : undefined}
             />
           )}

@@ -173,6 +173,9 @@ use uuid::Uuid;
 
 use super::types::ApiState;
 
+pub mod pending_message_seam;
+use pending_message_seam::{open_bound_terminal_handler, seed_pending_message_handler};
+
 // =============================================================================
 // Test session storage
 // =============================================================================
@@ -1298,10 +1301,15 @@ async fn clear_injected_handler() -> Json<ClearSessionsResponse> {
     // later session-info read lying about its provenance. Teardown clears it
     // with the same one call that drops the injected fakes.
     crate::commands::session_info::set_forced_identity_evidence(None);
-    emit_injected_changed(
-        "clear",
-        cleared_count + cleared_errors + cleared_transcripts,
-    );
+    // The seam panes (`/open-bound-terminal`) and the injected coord messages
+    // (`/seed-pending-message`): each pane is closed with its record.
+    let (cleared_panes, cleared_messages) = pending_message_seam::clear_all();
+    // `cleared_count` is everything this one teardown removed — the seam
+    // panes and seeded messages included (it used to report the injected
+    // sessions alone, so a seam-only teardown read `0`).
+    let cleared_count =
+        cleared_count + cleared_errors + cleared_transcripts + cleared_panes + cleared_messages;
+    emit_injected_changed("clear", cleared_count);
     Json(ClearSessionsResponse {
         success: true,
         cleared_count,
@@ -1929,6 +1937,10 @@ pub struct ClearLifecycleResponse {
     /// replays its deltas over the empty snapshot on the next `open()` and
     /// resurrects the very rows the clear discarded.
     pub removed_wal: bool,
+    /// Whether a degraded-load marker existed beside the snapshot and was
+    /// deleted. Left behind, the next store opened at this path would start
+    /// DEGRADED and answer every session it does not hold UNKNOWN.
+    pub marker_removed: bool,
     pub path: String,
     /// Whether the RUNNING store adopted the clear (`reload_from_disk`).
     /// `false` means no store was registered in this process — the file was
@@ -2177,19 +2189,32 @@ fn list_lifecycle_open_records_in(store: &SessionLifecycleStore) -> Vec<OpenLife
 }
 
 /// Core clear logic, path-injectable so it's unit-testable without an
-/// `ApiState`. Removes the snapshot AND its sibling WAL.
+/// `ApiState`. Removes the snapshot, its sibling WAL, and any degraded-load
+/// marker beside it.
 ///
 /// Dropping the WAL is not optional: `SessionLifecycleStore::open` replays it
 /// OVER the snapshot, so a WAL surviving a "clear" resurrects every row the
 /// clear was asked to discard on the very next open — the same silent-loss
 /// shape [`seed_lifecycle_store_at`] already guards against, inverted.
 ///
-/// Returns `(snapshot_removed, wal_removed)`; a file that was already absent
-/// reports `false` rather than erroring, so a clear is idempotent.
-fn clear_lifecycle_store_at(path: &Path) -> Result<(bool, bool), (StatusCode, String)> {
+/// Returns `(snapshot_removed, wal_removed, marker_removed)`; a file that was
+/// already absent reports `false` rather than erroring, so a clear is
+/// idempotent.
+///
+/// The marker goes LAST, so a clear that fails part-way leaves it in place
+/// and the store keeps answering unheld sessions UNKNOWN — never a partly
+/// cleared store with no marker reading as clean.
+fn clear_lifecycle_store_at(path: &Path) -> Result<(bool, bool, bool), (StatusCode, String)> {
     let wal = crate::session::session_lifecycle_store::wal_path_for(path);
-    let mut removed = [false; 2];
-    for (slot, target) in [(0usize, path), (1usize, wal.as_path())] {
+    // A degraded-load marker left by an earlier load would keep the cleared
+    // store answering unheld sessions UNKNOWN; a clear starts from nothing.
+    let marker = crate::session::session_lifecycle_store::degraded_marker_path(path);
+    let mut removed = [false; 3];
+    for (slot, target) in [
+        (0usize, path),
+        (1usize, wal.as_path()),
+        (2usize, marker.as_path()),
+    ] {
         match std::fs::remove_file(target) {
             Ok(()) => removed[slot] = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2201,7 +2226,7 @@ fn clear_lifecycle_store_at(path: &Path) -> Result<(bool, bool), (StatusCode, St
             }
         }
     }
-    Ok((removed[0], removed[1]))
+    Ok((removed[0], removed[1], removed[2]))
 }
 
 async fn seed_lifecycle_store_handler(
@@ -2328,7 +2353,7 @@ async fn clear_lifecycle_store_handler(
     // (a port-named file is no longer the key) — clear the current instance's
     // own store, the only coherent meaning here.
     let path = crate::session::session_lifecycle_store::store_path();
-    let (removed, removed_wal) = match clear_lifecycle_store_at(&path) {
+    let (removed, removed_wal, marker_removed) = match clear_lifecycle_store_at(&path) {
         Ok(pair) => pair,
         Err((code, error)) => {
             return Err((
@@ -2380,6 +2405,7 @@ async fn clear_lifecycle_store_handler(
         success: true,
         removed,
         removed_wal,
+        marker_removed,
         path: path.display().to_string(),
         reloaded,
         in_memory_records,
@@ -3122,6 +3148,14 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/ui-bridge/test/append-transcript-record",
             post(append_transcript_record_handler),
         )
+        .route(
+            "/ui-bridge/test/open-bound-terminal",
+            post(open_bound_terminal_handler),
+        )
+        .route(
+            "/ui-bridge/test/seed-pending-message",
+            post(seed_pending_message_handler),
+        )
 }
 
 // =============================================================================
@@ -3301,6 +3335,8 @@ mod tests {
             "/ui-bridge/test/coord-mcp/seed-agent-token",
             "/ui-bridge/test/coord-mcp/agent-token/{agent_id}",
             "/ui-bridge/test/append-transcript-record",
+            "/ui-bridge/test/open-bound-terminal",
+            "/ui-bridge/test/seed-pending-message",
         ] {
             assert!(
                 src.contains(&format!("\"{route}\"")),
@@ -4436,7 +4472,7 @@ mod tests {
     #[tokio::test]
     async fn clear_injected_roundtrip() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = clear_sessions_handler().await;
+        let _ = clear_injected_handler().await;
 
         for id in ["ci-1", "ci-2"] {
             let _ = inject_session_handler(Json(InjectSessionRequest {
@@ -4459,6 +4495,31 @@ mod tests {
         assert!(resp.success);
         assert_eq!(resp.cleared_count, 2);
         assert!(injected_test_sessions().is_empty());
+    }
+
+    /// `clear-injected` counts the seam's panes and seeded messages in
+    /// `cleared_count`: an open-bound pane plus a seeded message clear as 2.
+    #[tokio::test]
+    async fn clear_injected_counts_seam_panes_and_seeded_messages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = clear_injected_handler().await;
+
+        pending_message_seam::register_test_pane("term-seam-count", "seam-count-sid");
+        let _ = pending_message_seam::seed_pending_message_handler(Json(
+            pending_message_seam::SeedPendingMessageRequest {
+                to_session: "seam-count-sid".to_string(),
+                message_id: Some("seam-count-msg".to_string()),
+                priority: None,
+                body: None,
+            },
+        ))
+        .await
+        .expect("seed should succeed");
+
+        let resp = clear_injected_handler().await;
+        assert!(resp.success);
+        assert!(resp.cleared_count >= 2, "got {}", resp.cleared_count);
+        assert_eq!(pending_message_seam::clear_all(), (0, 0), "nothing left");
     }
 
     /// A session with a back-dated `injected_at` beyond the TTL is evicted on
@@ -5153,7 +5214,7 @@ mod tests {
         );
         assert_eq!(list_lifecycle_open_in(&store).len(), 4);
 
-        let (removed, _removed_wal) = clear_lifecycle_store_at(&path).expect("clear");
+        let (removed, _removed_wal, _) = clear_lifecycle_store_at(&path).expect("clear");
         assert!(removed, "the snapshot existed and was deleted");
         // The half the handler used to skip. Without it the store still holds
         // all four and rewrites them on its next persist.
@@ -5227,13 +5288,41 @@ mod tests {
         }
         assert!(wal.exists(), "precondition: the write path left a WAL");
 
-        let (_removed, removed_wal) = clear_lifecycle_store_at(&path).expect("clear");
+        let (_removed, removed_wal, _) = clear_lifecycle_store_at(&path).expect("clear");
         assert!(removed_wal, "the clear must delete the WAL");
         assert!(!wal.exists());
         assert!(
             list_lifecycle_open_at(&path).is_empty(),
             "the next reader sees an empty store, not the WAL-replayed rows"
         );
+    }
+
+    /// The clear also drops a degraded-load marker: left behind, the next
+    /// store opened at the cleared path would start DEGRADED and answer every
+    /// session it does not hold UNKNOWN.
+    #[test]
+    fn clear_lifecycle_store_drops_the_degraded_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[]").unwrap();
+        let marker = crate::session::session_lifecycle_store::degraded_marker_path(&path);
+        assert!(
+            SessionLifecycleStore::open(&path)
+                .unwrap()
+                .is_load_degraded(),
+            "precondition: a degraded load"
+        );
+        assert!(
+            marker.exists(),
+            "precondition: the degraded load left a marker"
+        );
+
+        let (_, _, marker_removed) = clear_lifecycle_store_at(&path).expect("clear");
+        assert!(marker_removed, "the clear reports the marker it removed");
+        assert!(!marker.exists(), "the clear must delete the marker");
+        assert!(!SessionLifecycleStore::open(&path)
+            .unwrap()
+            .is_load_degraded());
     }
 
     /// The read-back must read the SAME store the runner is using. This is the

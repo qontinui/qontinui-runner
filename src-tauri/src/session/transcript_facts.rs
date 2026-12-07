@@ -452,6 +452,130 @@ pub fn facts_for_session(
     )
 }
 
+// ---------------------------------------------------------------------------
+// The unbalanced enqueue (lifecycle plan Phase 81)
+// ---------------------------------------------------------------------------
+
+/// Is input QUEUED for the session and not yet taken? Plan
+/// `2026-10-28-one-session-lifecycle-authority` Phase 81, the paste gate's
+/// "queued notice" conjunct: Claude Code holds queued input to submit itself
+/// on the next turn boundary, so a paste on top of it is a second, racing
+/// prompt.
+///
+/// **A stricter, unbalanced subset of the lifecycle kernel's rule**, kept
+/// separate until the kernel's transcript distiller lands:
+/// `session_lifecycle::evaluate::transcript` (`RecordKind::Queue { id,
+/// dequeue }`) reads a queued notice as an `enqueue` at or after the live
+/// process's start that no dequeue OF THE SAME ID has balanced. This reader
+/// sees no id on the raw line and balances nothing: an enqueue since the start
+/// is a queued notice, and any other queue operation is UNKNOWN. The kernel
+/// takes distilled records and has no reader of the raw transcript line, which
+/// is why this one exists.
+///
+/// **Accepted liveness cost.** Nothing returns this to `Ok(false)` within the
+/// process's life: once anything is enqueued after the start, the answer is
+/// `Ok(true)` (the CLI wrote nothing when it took the input) or `Err` (it
+/// wrote some other operation), so a single queued prompt shuts the paste arm
+/// for that pane until `claude` restarts. That is the fail-closed direction —
+/// the message stays pending and surfaced — and it lasts only until a fixture
+/// measures the balancing operation.
+///
+/// **What is measured, and what is not.** The only `queue-operation` shape in
+/// any fixture in this repo is `{"type":"queue-operation","operation":
+/// "enqueue","timestamp":…,"sessionId":…,"content":…}` (the limit-stop
+/// fixtures under `terminal/fixtures/limit_stop/`). It carries no id. So:
+/// - an `enqueue` at or after `since_ms` with no other queue record after the
+///   start is a queued notice — `Ok(true)`;
+/// - ANY other queue operation at or after `since_ms` (a dequeue, or whatever
+///   the CLI writes to take input off the queue) is unmeasured: how it
+///   balances an id-less enqueue is not known, so it is UNKNOWN — `Err`;
+/// - no queue record at or after `since_ms` is `Ok(false)`. A record older
+///   than the start belongs to an earlier process (the kernel's rule too).
+///
+/// `Err` is UNKNOWN, and the caller must refuse on it — also when a line of
+/// the tail is not a dated record ([`unread_lines`]), so a queue record
+/// written there would be invisible, and when the window is not the whole
+/// file and does not reach back to `since_ms`, so an older enqueue of this
+/// process may sit above it.
+///
+/// Pure.
+pub fn queued_input_outstanding(
+    tail: &str,
+    whole_file: bool,
+    since_ms: i64,
+) -> Result<bool, String> {
+    use serde_json::Value;
+    let unread = unread_lines(tail, whole_file);
+    if unread > 0 {
+        return Err(format!(
+            "{unread} line(s) of the transcript tail are not dated records"
+        ));
+    }
+    let mut floor: Option<i64> = None;
+    let mut enqueued = false;
+    for line in tail.lines() {
+        // Only a blank line or a window's partial first line fails to parse
+        // here: `unread_lines` refused every other one.
+        let Ok(e) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(at) = e
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.timestamp_millis())
+        else {
+            continue;
+        };
+        floor = Some(floor.map_or(at, |f| f.min(at)));
+        if e.get("type").and_then(Value::as_str) != Some("queue-operation") || at < since_ms {
+            continue;
+        }
+        match e.get("operation").and_then(Value::as_str) {
+            Some("enqueue") => enqueued = true,
+            other => {
+                return Err(format!(
+                    "a queue-operation record since the process start carries an operation no \
+                     fixture measures ({other:?}), so whether input is still queued is unknown"
+                ))
+            }
+        }
+    }
+    if !whole_file && floor.is_none_or(|f| f > since_ms) {
+        return Err(
+            "the transcript window does not reach back to the process start, so an older \
+             enqueue may sit above it"
+                .to_string(),
+        );
+    }
+    Ok(enqueued)
+}
+
+/// [`queued_input_outstanding`] over the transcript at `path`: the last
+/// [`TAIL_WIDE`] bytes, and the last [`TAIL_DEEP`] once when that window does
+/// not reach back to `since_ms`. `Err` (UNKNOWN) when the file cannot be read,
+/// or when neither window can answer.
+pub fn queued_input_outstanding_in(path: &Path, since_ms: i64) -> Result<bool, String> {
+    let mut last = String::new();
+    for window in [TAIL_WIDE, TAIL_DEEP] {
+        let len = std::fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .len();
+        let tail = read_tail_lossy(path, window)
+            .ok_or_else(|| format!("cannot read {}", path.display()))?;
+        // Stat again AFTER the read, as `read_facts` does: a file that grew
+        // past the window between the two calls was not read whole.
+        let len_after = std::fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .len();
+        match queued_input_outstanding(&tail, len.max(len_after) <= window, since_ms) {
+            Ok(outstanding) => return Ok(outstanding),
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,5 +1015,84 @@ mod tests {
         let only = find_copies(&[a], sid).unwrap();
         assert_eq!(only.len(), 1);
         assert!(newest_copy(only).unwrap().is_some());
+    }
+
+    // ---- the unbalanced enqueue (Phase 81) ----------------------------------
+
+    fn queue_op(op: &str, sec: i64) -> String {
+        serde_json::json!({"type": "queue-operation", "operation": op, "timestamp": at(sec)})
+            .to_string()
+    }
+
+    /// An enqueue at or after the process start is a queued notice; the same
+    /// transcript with the enqueue before the start is not — the mutation
+    /// partner: only the clock of one record moved.
+    #[test]
+    fn an_enqueue_since_the_start_is_a_queued_notice() {
+        let open = [said(5, "end_turn"), queue_op("enqueue", 20)];
+        assert_eq!(
+            queued_input_outstanding(&open.join("\n"), true, t(10)),
+            Ok(true)
+        );
+        assert_eq!(
+            queued_input_outstanding(&open.join("\n"), true, t(20)),
+            Ok(true)
+        );
+        assert_eq!(
+            queued_input_outstanding(&open.join("\n"), true, t(21)),
+            Ok(false)
+        );
+        let none = [said(5, "end_turn")];
+        assert_eq!(
+            queued_input_outstanding(&none.join("\n"), true, t(1)),
+            Ok(false)
+        );
+    }
+
+    /// No fixture measures how input leaves the queue, so any other queue
+    /// operation since the start is UNKNOWN — never read as balancing.
+    #[test]
+    fn an_unmeasured_queue_operation_since_the_start_is_unknown() {
+        for op in ["dequeue", "remove", "popAll", "splice"] {
+            let lines = [queue_op("enqueue", 20), queue_op(op, 30)];
+            assert!(
+                queued_input_outstanding(&lines.join("\n"), true, t(10)).is_err(),
+                "{op}"
+            );
+            // Before the start it belongs to an earlier process.
+            assert_eq!(
+                queued_input_outstanding(&lines.join("\n"), true, t(100)),
+                Ok(false),
+                "{op}"
+            );
+        }
+    }
+
+    /// Every way the reader cannot see the whole queue is UNKNOWN.
+    #[test]
+    fn an_unreadable_queue_is_unknown() {
+        let start = t(10);
+        let undated = serde_json::json!({"type": "queue-operation", "operation": "enqueue"});
+        assert!(queued_input_outstanding(&undated.to_string(), true, start).is_err());
+        // A window that does not reach back to the process start.
+        let window = format!("partial\"}}\n{}", queue_op("enqueue", 30));
+        assert!(queued_input_outstanding(&window, false, start).is_err());
+        // The same window reaching back to it answers.
+        let window = format!(
+            "partial\"}}\n{}\n{}",
+            said(5, "end_turn"),
+            queue_op("enqueue", 30)
+        );
+        assert_eq!(queued_input_outstanding(&window, false, start), Ok(true));
+    }
+
+    #[test]
+    fn the_file_reader_answers_and_a_missing_file_is_unknown() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "{}", said(5, "end_turn")).unwrap();
+        writeln!(f, "{}", queue_op("enqueue", 20)).unwrap();
+        f.flush().unwrap();
+        assert_eq!(queued_input_outstanding_in(f.path(), t(10)), Ok(true));
+        assert!(queued_input_outstanding_in(Path::new("/no/such/t.jsonl"), t(10)).is_err());
     }
 }

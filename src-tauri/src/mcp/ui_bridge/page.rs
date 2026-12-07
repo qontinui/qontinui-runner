@@ -88,6 +88,12 @@ pub struct NavigateAndWaitRequest {
     /// Overall timeout (ms) for the entire operation. Default: 8000ms.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Every other key of the body. It is forwarded as part of the action
+    /// envelope (`waitOptions`, `verifyEffect`, `captureAfter`, `requestId`,
+    /// `windowLabel`, ...), so a field the SDK's `ControlActionRequest` grows
+    /// later reaches the action without a change here.
+    #[serde(flatten)]
+    pub action_extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RequestHints for NavigateAndWaitRequest {
@@ -478,13 +484,15 @@ async fn ui_bridge_navigate_and_wait_handler_dispatch(
     let stable_dur = std::time::Duration::from_millis(req.wait_for_stable_ms);
 
     // 1. Execute the action
-    let action_payload = serde_json::json!({
-        "elementId": req.element_id,
-        "action": {
-            "action": req.action,
-            "params": req.params.unwrap_or(serde_json::json!({})),
-        }
-    });
+    let action_payload = match super::action_wire::navigate_and_wait_payload(
+        &req.element_id,
+        &req.action,
+        req.params.as_ref(),
+        &req.action_extra,
+    ) {
+        Ok(payload) => payload,
+        Err(missing) => return Err((StatusCode::BAD_REQUEST, Json(missing.error_response()))),
+    };
     match ui_bridge_request_sync(&state, "execute_action", action_payload).await {
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e)))),
         Ok(ref data) => {
@@ -522,7 +530,10 @@ async fn ui_bridge_navigate_and_wait_handler_dispatch(
         let count = match ui_bridge_request_sync(
             &state,
             "discover",
-            serde_json::json!({"interactive_only": false}),
+            super::action_wire::navigate_and_wait_window_payload(
+                serde_json::json!({"interactive_only": false}),
+                &req.action_extra,
+            ),
         )
         .await
         {
@@ -550,7 +561,15 @@ async fn ui_bridge_navigate_and_wait_handler_dispatch(
     }
 
     // 4. Return fresh snapshot
-    let snapshot = ui_bridge_request_sync(&state, "get_snapshot", serde_json::json!({})).await;
+    let snapshot = ui_bridge_request_sync(
+        &state,
+        "get_snapshot",
+        super::action_wire::navigate_and_wait_window_payload(
+            serde_json::json!({}),
+            &req.action_extra,
+        ),
+    )
+    .await;
 
     match snapshot {
         Ok(mut data) => {
@@ -882,6 +901,20 @@ const EVENT_LOOP_PROBE_CEILING: std::time::Duration = std::time::Duration::from_
 /// `get_main_window_label()` unconditionally, so **no supported door closed a
 /// pop-out** — `POST close-request` against a runner showing three pop-outs
 /// would close the main window instead.
+///
+/// # `{"handoff": "holders"}` — a restart that keeps holder panes alive
+///
+/// Plan `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+/// D1. The field asks for [`crate::terminal::CloseMode::Handoff`]: the
+/// teardown DETACHES every holder-backed terminal pane instead of killing it,
+/// so the next runner's boot sweep adopts it alive. An absent or unknown value
+/// is a normal close. The mode reaches `run_teardown` through the one-shot
+/// `AppState::pending_close_mode` slot, staged immediately before
+/// `window.close()` and cleared if that close fails, and taken by the
+/// `CloseRequested` worker. It only makes sense for the main window (`400` /
+/// `HANDOFF_LABEL_NOT_MAIN` with any other `label`), and a runner with no main
+/// window refuses it with `409` / `HANDOFF_REQUIRES_MAIN_WINDOW` (use
+/// force-close, which accepts the same field).
 pub async fn ui_bridge_page_close_request_handler(
     State(state): State<Arc<ApiState>>,
     body: Option<Json<serde_json::Value>>,
@@ -894,6 +927,23 @@ pub async fn ui_bridge_page_close_request_handler(
         .and_then(|Json(v)| v.get("label"))
         .and_then(|l| l.as_str())
         .map(str::to_string);
+    let close_mode = crate::terminal::CloseMode::from_request_body(body.as_ref().map(|Json(v)| v));
+    if let Some(refusal) = handoff_label_refusal(close_mode, requested.as_deref(), main_label) {
+        const CODE: &str = "HANDOFF_LABEL_NOT_MAIN";
+        let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
+            CODE,
+            StatusCode::BAD_REQUEST,
+            Some(&refusal),
+            Some(qontinui_types::refusal::NextAction::new(
+                qontinui_types::refusal::NextActionKind::FixRequest,
+            )),
+            None,
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::error_with_refusal(refusal, CODE, typed)),
+        ));
+    }
 
     // Route only labels that actually name something other than the main
     // window; `{"label": "main"}` is the documented no-op spelling of the
@@ -938,6 +988,28 @@ pub async fn ui_bridge_page_close_request_handler(
     info!("UI Bridge API: Close request (simulating X-button click)");
 
     let Some(window) = state.app_handle.get_webview_window(main_label) else {
+        // A handoff on a runner with no main window is refused with its OWN
+        // code: nothing here could carry the mode to a teardown (no window,
+        // no `CloseRequested`), and a generic 500 would read as a transient
+        // fault worth retrying.
+        if close_mode == crate::terminal::CloseMode::Handoff {
+            let detail = UiBridgeError {
+                code: UiBridgeErrorCode::WindowNotFound,
+                message: "A handoff close needs the main window: this runner has none \
+                          (headless), so no CloseRequested teardown can carry the handoff"
+                    .to_string(),
+                recovery: None,
+                context: Some(serde_json::json!({
+                    "code": "HANDOFF_REQUIRES_MAIN_WINDOW",
+                    "alternative": "POST /ui-bridge/control/page/force-close with \
+                                    {\"handoff\":\"holders\"} and the X-Qontinui-Force-Close header",
+                })),
+            };
+            return Err((
+                StatusCode::CONFLICT,
+                Json(api_error_detailed(detail.message.clone(), detail)),
+            ));
+        }
         // Checked BEFORE the liveness gate on purpose: with no main window
         // there is nothing to close and nothing to probe, and this route has
         // always answered 500 for it. A headless/server-mode runner must keep
@@ -960,16 +1032,49 @@ pub async fn ui_bridge_page_close_request_handler(
         ));
     }
 
+    // Staged immediately before the close and committed only once it was
+    // requested: a failed close drops the guard, which clears the slot, so a
+    // refused close leaves no mode behind for a later X click.
+    let armed = state.app_state.pending_close_mode.arm(close_mode);
     window.close().map_err(|e| {
         let msg = format!("Failed to close main window: {}", e);
         error!("{}", msg);
         (StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(msg)))
     })?;
+    armed.commit();
+    info!(?close_mode, "Close requested with close mode");
     Ok(Json(ApiResponse::success(serde_json::json!({
         "success": true,
         "label": main_label,
+        "closeMode": close_mode_wire(close_mode),
         "message": "Close requested; Tauri WindowEvent::CloseRequested handler should now fire"
     }))))
+}
+
+/// The wire spelling of a [`crate::terminal::CloseMode`] in a close door's reply.
+fn close_mode_wire(mode: crate::terminal::CloseMode) -> &'static str {
+    match mode {
+        crate::terminal::CloseMode::Kill => "kill",
+        crate::terminal::CloseMode::Handoff => "handoff",
+    }
+}
+
+/// Why a close request must be refused for asking a handoff of the wrong
+/// window: a handoff is a RESTART of the runner, so only the main window's
+/// close carries it. `None` when the request is fine. Pure, so the rule is
+/// tested without an HTTP stack.
+fn handoff_label_refusal(
+    mode: crate::terminal::CloseMode,
+    requested_label: Option<&str>,
+    main_label: &str,
+) -> Option<String> {
+    match (mode, requested_label) {
+        (crate::terminal::CloseMode::Handoff, Some(label)) if label != main_label => Some(format!(
+            "\"handoff\" applies to the main window's close (a runner restart); it cannot be \
+             combined with label {label:?}"
+        )),
+        _ => None,
+    }
 }
 
 /// Request body for `POST /ui-bridge/control/page/force-close`.
@@ -988,6 +1093,21 @@ pub struct ForceCloseRequest {
     /// callers should set it.
     #[serde(default)]
     pub reason: Option<String>,
+    /// `"holders"` asks for a handoff teardown, as on `close-request` (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+    /// D1); anything else, or absent, is a normal close.
+    #[serde(default)]
+    pub handoff: Option<String>,
+}
+
+impl ForceCloseRequest {
+    /// The [`crate::terminal::CloseMode`] this request asks for.
+    pub fn close_mode(&self) -> crate::terminal::CloseMode {
+        match self.handoff.as_deref() {
+            Some("holders") => crate::terminal::CloseMode::Handoff,
+            _ => crate::terminal::CloseMode::Kill,
+        }
+    }
 }
 
 /// Mandatory header on `POST /ui-bridge/control/page/force-close`.
@@ -1110,6 +1230,7 @@ pub async fn ui_bridge_page_force_close_handler(
     }
 
     let request = parse_force_close_body(&body);
+    let close_mode = request.close_mode();
     let reason = request
         .reason
         .unwrap_or_else(|| "operator force-close via /ui-bridge/control/page/force-close".into());
@@ -1124,12 +1245,14 @@ pub async fn ui_bridge_page_force_close_handler(
         state.app_handle.clone(),
         state.app_state.clone(),
         reason.clone(),
+        close_mode,
     );
 
     Ok(Json(ApiResponse::success(serde_json::json!({
         "success": true,
         "accepted": accepted,
         "reason": reason,
+        "closeMode": close_mode_wire(close_mode),
         "eventLoop": match verdict {
             EventLoopVerdict::Pumping => "pumping",
             EventLoopVerdict::Wedged(_) => "wedged",
@@ -4994,5 +5117,155 @@ mod allowed_actions_tests {
             data["allowedActions"],
             serde_json::json!(crate::mcp::ui_bridge::elements::SUPPORTED_ACTION_NAMES)
         );
+    }
+}
+
+#[cfg(test)]
+mod navigate_and_wait_wire_tests {
+    //! `POST /control/navigate-and-wait` forwards the body's action half whole.
+    //! Each test enters where the population does: the JSON body is
+    //! deserialized into the route's own request type, and the payload is built
+    //! by the function the handler calls.
+    use super::NavigateAndWaitRequest;
+    use crate::mcp::ui_bridge::action_wire::navigate_and_wait_payload;
+    use crate::mcp::ui_bridge::action_wire::test_support::{
+        assert_reached_ipc_payload, one_test_per_control_field, sample_value,
+    };
+    use serde_json::json;
+
+    fn payload_for_body(body: serde_json::Value) -> serde_json::Value {
+        let req: NavigateAndWaitRequest = serde_json::from_value(body).expect("valid body");
+        navigate_and_wait_payload(
+            &req.element_id,
+            &req.action,
+            req.params.as_ref(),
+            &req.action_extra,
+        )
+        .expect("action is named")
+    }
+
+    fn field_check(key: &str) {
+        match key {
+            "action" => {
+                let payload = payload_for_body(json!({"elementId": "e1", "action": "type"}));
+                assert_eq!(payload.pointer("/action/action"), Some(&json!("type")));
+            }
+            "params" => {
+                let payload =
+                    payload_for_body(json!({"elementId": "e1", "params": {"text": "hi"}}));
+                assert_eq!(
+                    payload.pointer("/action/params"),
+                    Some(&json!({"text": "hi"}))
+                );
+            }
+            other => {
+                let mut body = serde_json::Map::new();
+                body.insert("elementId".into(), json!("e1"));
+                body.insert(other.into(), sample_value(other));
+                let payload = payload_for_body(serde_json::Value::Object(body));
+                assert_reached_ipc_payload("navigate-and-wait", other, &payload);
+            }
+        }
+    }
+    one_test_per_control_field!(field_check);
+
+    #[test]
+    fn the_documented_click_default_stays_and_route_keys_stay_out_of_the_envelope() {
+        let payload = payload_for_body(json!({
+            "elementId": "e1",
+            "waitForStableMs": 111,
+            "timeoutMs": 222
+        }));
+        assert_eq!(payload["elementId"], json!("e1"));
+        assert_eq!(payload.pointer("/action/action"), Some(&json!("click")));
+        assert_eq!(payload.pointer("/action/params"), Some(&json!({})));
+        assert!(payload.pointer("/action/waitForStableMs").is_none());
+        assert!(payload.pointer("/action/timeoutMs").is_none());
+        assert!(payload.pointer("/action/elementId").is_none());
+    }
+}
+
+#[cfg(test)]
+mod navigate_and_wait_window_guard {
+    //! The handler's stability poll and final snapshot must read the window the
+    //! action ran in. The handler needs an `ApiState` with a Tauri app handle,
+    //! so this guards its source.
+    #[test]
+    fn follow_up_reads_go_through_the_window_payload_builder() {
+        const SRC: &str = include_str!("page.rs");
+        let start = SRC
+            .find("async fn ui_bridge_navigate_and_wait_handler_dispatch(")
+            .expect("handler present");
+        let rest = SRC.get(start..).expect("`find` returns a char boundary");
+        let end = rest.find("\n/// ").expect("next item");
+        let handler = rest.get(..end).expect("`find` returns a char boundary");
+        for (request_type, base_arg) in [
+            (
+                "\"discover\"",
+                "serde_json::json!({\"interactive_only\": false})",
+            ),
+            ("\"get_snapshot\"", "serde_json::json!({})"),
+        ] {
+            let sites: Vec<usize> = handler
+                .match_indices(request_type)
+                .map(|(at, _)| at)
+                .collect();
+            assert!(!sites.is_empty(), "{request_type} request not found");
+            for at in sites {
+                // The 400 bytes after the call site, backed off to the nearest
+                // char boundary (`truncate_str`) rather than widened to the
+                // rest of the handler, which would let a later call satisfy
+                // this one's assertions.
+                let call = crate::str_utils::truncate_str(
+                    handler
+                        .get(at..)
+                        .expect("`match_indices` returns a char boundary"),
+                    400,
+                );
+                assert!(
+                    call.contains("navigate_and_wait_window_payload("),
+                    "{request_type} is not window-targeted: {call}"
+                );
+                assert!(
+                    call.contains(base_arg),
+                    "{request_type}: wrong base payload: {call}"
+                );
+                assert!(
+                    call.contains("&req.action_extra"),
+                    "{request_type}: not given the request's own windowLabel source: {call}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod handoff_close_tests {
+    //! D1 of plan
+    //! `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`.
+    use super::{close_mode_wire, handoff_label_refusal, parse_force_close_body};
+    use crate::terminal::CloseMode;
+
+    #[test]
+    fn a_handoff_naming_a_pop_out_window_is_refused() {
+        assert!(handoff_label_refusal(CloseMode::Handoff, Some("term-1"), "main").is_some());
+        assert!(handoff_label_refusal(CloseMode::Handoff, Some("main"), "main").is_none());
+        assert!(handoff_label_refusal(CloseMode::Handoff, None, "main").is_none());
+        assert!(handoff_label_refusal(CloseMode::Kill, Some("term-1"), "main").is_none());
+    }
+
+    #[test]
+    fn force_close_accepts_the_same_handoff_field() {
+        assert_eq!(
+            parse_force_close_body(r#"{"handoff":"holders","reason":"restart"}"#).close_mode(),
+            CloseMode::Handoff
+        );
+        assert_eq!(
+            parse_force_close_body(r#"{"handoff":"x"}"#).close_mode(),
+            CloseMode::Kill
+        );
+        assert_eq!(parse_force_close_body("").close_mode(), CloseMode::Kill);
+        assert_eq!(close_mode_wire(CloseMode::Handoff), "handoff");
+        assert_eq!(close_mode_wire(CloseMode::Kill), "kill");
     }
 }

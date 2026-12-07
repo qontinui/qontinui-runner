@@ -7,10 +7,12 @@
 //!    (already minted by `qontinui_profile device init`).
 //! 2. Detects local resources (cpu_cores, memory_gb, disk_total_gb)
 //!    via `sysinfo`.
-//! 3. Derives the agent-side budget with [`derive_max_agents`] — the minimum
-//!    of a session-memory term and a CPU term, a mirror of coord's
-//!    `fleet::derive_agent_capacity` (coord stores its own derivation on
-//!    ingest, so this number is advisory).
+//! 3. Reads what this host's CI may take ([`CiReservation`]). The runner
+//!    publishes the hardware and that reservation, never an agent count of its
+//!    own: coord derives the legacy agent cap from them on ingest, and the
+//!    capacity model sizes sessions from them (plan
+//!    `2026-11-05-one-free-resource-model-places-sessions-builds-and-ci`
+//!    Phase 12 deleted the runner's mirror of coord's formula).
 //! 4. POSTs the budget columns it OWNS — not `role`, which the supervisor
 //!    owns; see [`DeviceBudgetRequest`] — to
 //!    `POST /coord/devices/{device_id}/budget` via coord HTTP. Phase 3
@@ -96,6 +98,20 @@ pub(crate) mod host_axes;
 /// ownership gate, exactly like [`resource_sample`].
 pub(crate) mod computer;
 
+/// The one door a runner report takes to `coord.device_status.details`:
+/// primary-only, a connected coord only, the paired device bearer, and never
+/// a `null` (plan `2026-11-27-devops-runner-database-degraded-is-invisible-to-coord`
+/// D2). Every NEW publisher of a coord runner-report key posts through it. The
+/// one exception is the older `coord_credential` publisher
+/// (`mcp/device_jwt_refresher.rs` `publish_coord_credential_status`), which
+/// posts on its own, ungated by the primary guard.
+pub(crate) mod status_report;
+
+/// The `runner_database` report: `/health`'s database block, published to
+/// coord every 60 s from the primary, so a runner running without its database
+/// is visible off the box (same plan, D1/D2).
+pub(crate) mod database_report;
+
 /// §3.2 declared role. Mirrors `qontinui-coord::fleet::MachineRole`.
 /// The runner publishes itself as `Agent`; the supervisor publishes
 /// as `Build`. Dev workstations collapse both onto one machine_id
@@ -123,53 +139,9 @@ pub struct Resources {
     pub disk_total_gb: u64,
 }
 
-// Per-session cost model — a MIRROR of qontinui-coord `crates/coord/src/fleet.rs`
-// (plan `2026-11-04-worktree-cap-charges-4gb-per-allocation-so-a-503gb-box-caps-at-124`).
-// coord is the authority: its budget ingest replaces a non-zero
-// `max_concurrent_agents` this runner publishes with coord's own derivation
-// from the same publish's `memory_gb` / `cpu_cores` / `ci_reserved_gib`, keeps
-// the last stored value when `ci_reserved_gib` is omitted, and stores an
-// explicit `0` (the Build role's) verbatim, so a drift here changes only this
-// runner's own log
-// line and `last_budget.json`, never a cap. The worked-example test below is the
-// same table coord pins; keep the two in step.
-
-/// MiB of RAM one interactive agent session is charged.
-const SESSION_COST_MEM_MIB: u32 = 512;
-/// Milli-cores one interactive session is charged.
-const SESSION_COST_CPU_MILLI: u32 = 200;
-/// GiB no session may eat into (OS, runner, proxies).
-const OS_RESERVE_GIB: u32 = 8;
-/// GiB one build slot is charged.
-const BUILD_MEM_GIB: u32 = 4;
-/// The derivation never answers below this.
-const MIN_DEVICE_AGENTS: u32 = 3;
-
-/// `min(memory_gb / 4, cpu_cores / 4)` — coord's `derive_max_builds`.
-fn derive_max_builds(memory_gb: u32, cpu_cores: u32) -> u32 {
-    (memory_gb / BUILD_MEM_GIB).min(cpu_cores / 4)
-}
-
-/// How many concurrent agent sessions this machine can carry:
-/// `max(MIN_DEVICE_AGENTS, min(mem_term, cpu_term))`, where
-/// `mem_term = (memory_gb − 8 − builds × 4 − ci_reserved_gib) / 0.5 GiB` and
-/// `cpu_term = (cpu_cores − max(2, ceil(cores / 10))) / 0.2`.
-pub fn derive_max_agents(memory_gb: u32, cpu_cores: u32, ci_reserved_gib: u32) -> u32 {
-    let build_reserve = derive_max_builds(memory_gb, cpu_cores).saturating_mul(BUILD_MEM_GIB);
-    let session_mem_gib = memory_gb
-        .saturating_sub(OS_RESERVE_GIB)
-        .saturating_sub(build_reserve)
-        .saturating_sub(ci_reserved_gib);
-    let mem_term = u64::from(session_mem_gib) * 1024 / u64::from(SESSION_COST_MEM_MIB);
-    let session_cores = cpu_cores.saturating_sub(cpu_cores.div_ceil(10).max(2));
-    let cpu_term = u64::from(session_cores) * 1000 / u64::from(SESSION_COST_CPU_MILLI);
-    let derived = mem_term.min(cpu_term).min(u64::from(u32::MAX)) as u32;
-    derived.max(MIN_DEVICE_AGENTS)
-}
-
 /// GiB one CI job slot is charged off Linux, where no cgroup bound can be read:
 /// the 16 GB size of the hosted runner the CI jobs are written for (coord's
-/// `fleet_placement::C1_SLOT_MEM_GIB`).
+/// `fleet_placement::costs::C1_SLOT_MEM_GIB` seed).
 const CI_JOB_MEM_GIB: u32 = 16;
 
 /// What this host's cgroup tree says CI may take.
@@ -761,7 +733,7 @@ fn last_budget_cache_path() -> Option<PathBuf> {
 /// | `role` | supervisor (publishes `build`) | **absent — see below** |
 /// | `max_concurrent_builds` | supervisor | **absent — see the capacity split below** |
 /// | `max_concurrent_ci_jobs` | runner | always sent |
-/// | `max_concurrent_agents` | **coord** (for a non-zero value it stores its own derivation from this payload's `memory_gb`/`cpu_cores`/`ci_reserved_gib`, or keeps the last stored value when `ci_reserved_gib` is absent; see the per-session cost-model note above `SESSION_COST_MEM_MIB`) | always sent: an advisory derived value for the Agent role, an explicit `0` (stored verbatim) for the Build role |
+/// | `max_concurrent_agents` | runner | omitted for the Agent role (coord derives it); an explicit `0` for the Build role |
 /// | `cpu_cores`, `memory_gb`, `disk_*` | neither — they describe the BOX | always sent by both |
 ///
 /// Scoped to THIS payload. `ci_runner_labels` is also supervisor-owned but
@@ -796,8 +768,9 @@ fn last_budget_cache_path() -> Option<PathBuf> {
 /// So the runner stops asserting `role` into the shared row. It is DELETED
 /// rather than made `Option`-always-`None`, because a field with one reachable
 /// value is dead weight that a future edit can silently re-arm. The local
-/// [`MachineRole`] argument stays — it still drives `derive_max_agents` — it
-/// simply no longer reaches the wire. Nothing in coord selects devices by
+/// [`MachineRole`] argument stays — it still decides whether the publish
+/// asserts `max_concurrent_agents = 0` (Build) or leaves the count to coord
+/// (Agent) — it simply no longer reaches the wire. Nothing in coord selects devices by
 /// `role = 'agent'` (verified against `qontinui-coord` `ca46b12d`: the only
 /// role predicates are `build_dispatcher`'s two `= 'build'` sites, and
 /// `FLEET_COLUMNS` renders a NULL role as `'unknown'` for display), so the
@@ -829,7 +802,14 @@ struct DeviceBudgetRequest {
     memory_gb: i32,
     disk_total_gb: i64,
     disk_reserved_gb: i64,
-    max_concurrent_agents: i32,
+    /// `Some(0)` for the Build role ("no agents here"); OMITTED for the Agent
+    /// role. coord derives the stored agent count from this publish's
+    /// `memory_gb`, `cpu_cores` and `ci_reserved_gib` whether or not a count is
+    /// sent, so the runner keeps no copy of coord's formula (plan
+    /// `2026-11-05-one-free-resource-model-places-sessions-builds-and-ci`
+    /// Phase 12; coord's half is `fleet::stored_max_concurrent_agents`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    max_concurrent_agents: Option<i32>,
     /// GiB of host memory this host's CI may take ([`published_ci_reserved_gib`]).
     /// coord derives the stored `max_concurrent_agents` from it, and OMITTED
     /// (an unbounded CI slice) means "unknown": coord then keeps its last
@@ -986,7 +966,8 @@ fn write_last_budget_cache(body: &DeviceBudgetRequest, device_id: &str) {
 /// that struct's ordering constraint — it has NOT landed yet). **It will not
 /// retire this guard.** COALESCE only protects a column a publisher
 /// OMITS; a secondary still sends real values for every column it believes it
-/// owns (`cpu_cores`, `max_concurrent_agents`, and — if `ci_node` is
+/// owns (`cpu_cores`, the `ci_reserved_gib` coord derives `max_concurrent_agents`
+/// from, and — if `ci_node` is
 /// enabled in its own instance settings — `max_concurrent_builds` too). The
 /// two defences are complementary: omission says "not my column", the guard
 /// says "not my row".
@@ -1043,6 +1024,15 @@ fn write_last_budget_cache(body: &DeviceBudgetRequest, device_id: &str) {
 ///   checkouts (the same governed set the census walks), so every instance on
 ///   the box observes identical drift and a secondary can only duplicate an
 ///   alarm already attributed to the machine.
+/// * the **runner reports** sent through [`status_report`]: the
+///   `POST /coord/status` keys that coord turns into alerts
+///   (`runner_database`, once coord Phase 2 lists it). A secondary's report
+///   would raise or clear an alert on the primary's device, so a secondary
+///   omits the key. It never posts a `null`, which coord reads as a
+///   deletion. NOT gated yet: `coord_credential`, also a
+///   runner-report key coord alerts on. Its publisher
+///   (`mcp/device_jwt_refresher.rs` `publish_coord_credential_status`)
+///   predates [`status_report`] and consults no guard.
 ///
 /// Deliberately ONE predicate rather than one per writer. The lesson of the
 /// outage it fixes is that a rule keyed in a single place gets missed by the
@@ -1077,7 +1067,8 @@ pub(crate) fn machine_state_publish_allowed(owns_shared_root_state: bool) -> boo
 /// own it stays silent, because under `COALESCE($n, column)` a value on the
 /// wire overwrites and a `0` is a write of zero — the 2026-07-28 mechanism.
 ///
-/// `role` is consumed here (it decides the agent cap) but deliberately never
+/// `role` is consumed here (Build asserts `max_concurrent_agents = 0`, Agent
+/// leaves the count to coord) but deliberately never
 /// reaches the payload — see [`DeviceBudgetRequest`] for why the supervisor
 /// owns that column.
 ///
@@ -1115,14 +1106,11 @@ fn build_budget_request(
         disk_total_gb: resources.disk_total_gb.min(i64::MAX as u64) as i64,
         disk_reserved_gb: disk_reserved_gb.min(i64::MAX as u64) as i64,
         max_concurrent_agents: match role {
-            // Advisory: coord stores its own derivation (and keeps its last
-            // stored value when `ci_reserved_gib` is omitted).
-            MachineRole::Agent => derive_max_agents(
-                resources.memory_gb,
-                resources.cpu_cores,
-                ci_reserved_gib.unwrap_or(0),
-            ) as i32,
-            MachineRole::Build => 0,
+            // coord derives the count from the sizes and `ci_reserved_gib`
+            // (and keeps its last stored value when the reservation is
+            // omitted), so the Agent role sends none.
+            MachineRole::Agent => None,
+            MachineRole::Build => Some(0),
         },
         ci_reserved_gib,
         // `ci.max_concurrent_builds` is the RUNNER-LOCAL settings key
@@ -1141,8 +1129,8 @@ fn build_budget_request(
 }
 
 /// Publish this runner's owned budget columns to `coord.devices` via `POST
-/// /coord/devices/{device_id}/budget`. The `role` argument shapes the agent
-/// cap but is NOT published — see [`DeviceBudgetRequest`].
+/// /coord/devices/{device_id}/budget`. The `role` argument decides whether
+/// the publish asserts `max_concurrent_agents = 0` but is NOT published — see [`DeviceBudgetRequest`].
 ///
 /// Best-effort: failures log a warning and return Ok(()) so they don't break
 /// startup.
@@ -1271,7 +1259,8 @@ async fn publish_budget_with(
                 body.cpu_cores,
                 body.memory_gb,
                 body.disk_total_gb,
-                body.max_concurrent_agents,
+                body.max_concurrent_agents
+                    .map_or_else(|| "(coord derives)".to_string(), |n| n.to_string()),
                 body.max_concurrent_ci_jobs
             );
             Ok(())
@@ -1486,12 +1475,19 @@ pub fn spawn_budget_republisher(role: MachineRole) {
             // same gated loop — no timer or gate of its own. Rebuilt per
             // supervised run; its durable state lives on disk.
             let mut reporter = computer::Reporter::new();
+            // The pressure-stop switch as SET, from this loop's first moment;
+            // `flush` re-reads it every tick and discards the queue when off.
+            crate::pressure_stop::refresh_enabled_from_settings();
             loop {
                 tokio::time::sleep(resource_sample::jittered_sleep(sample_secs)).await;
                 hb.tick();
 
                 // Observation lane: best-effort, never retried, never fatal.
-                resource_sample::publish_once().await;
+                let _ = resource_sample::publish_once().await;
+                // Pressure-stop events the resource guard queued since the
+                // last tick (plan 2026-11-24-pressure-stops-record-box-stats-
+                // in-coord Phase 3): one batch, same gate, same cadence.
+                crate::pressure_stop::flush().await;
                 reporter.tick().await;
 
                 // The CI node sizes its concurrency from coord's capacity
@@ -1969,9 +1965,19 @@ fn slow_host_probes() -> SlowHostProbes {
 /// [`heartbeat_capabilities`] only, so a caller asking for host facts (tests
 /// among them) can never start a live `gh` / `aws` probe.
 ///
-/// The image probe is an HTTP request on a cache miss, so this function
-/// BLOCKS: the heartbeat assembles its capability base
-/// ([`heartbeat_device_capabilities`], which reaches this) on the blocking pool.
+/// Plus `gpu:cuda` / `gpu:vram:<GiB>` when a CUDA-capable NVIDIA GPU is
+/// measured (plan `2026-09-30-the-fleet-machine-is-not-a-first-class-coord-entity-and-coord-has-no-resource-model`,
+/// amendment 2026-10-01 item 4), from the same cached reading the computer
+/// reporter publishes as `coord.computers.gpus`. While that reading is
+/// UNKNOWN the tokens keep the last known one for one more reading period
+/// (so a single slow `nvidia-smi` does not withdraw `gpu:cuda`), but never
+/// while an `nvidia-smi` is wedged; with nothing known, nothing is
+/// advertised.
+///
+/// The image probe is an HTTP request and the GPU probe a bounded
+/// `nvidia-smi` run on a cache miss, so this function BLOCKS: the heartbeat
+/// assembles its capability base ([`heartbeat_device_capabilities`], which
+/// reaches this) on the blocking pool.
 fn host_capabilities() -> Vec<String> {
     let mut caps = assemble_host_capabilities(
         current_os_label(),
@@ -1980,7 +1986,51 @@ fn host_capabilities() -> Vec<String> {
         host_mem_total_bytes(),
     );
     caps.extend(imagegen_probe::capability_tokens());
+    caps.extend(computer::gpu::capability_tokens(
+        computer::gpu::host_gpus_for_capabilities().as_deref(),
+    ));
+    caps.extend(acp_agent_capabilities(
+        &crate::settings::get_ai_settings().acp_agents,
+        |program| crate::acp_session::resolve_program(program).is_some(),
+    ));
     caps
+}
+
+/// Prefix of the ACP-agent capability token: one `acp:<id>` per `acp_agents`
+/// entry this runner can actually launch.
+///
+/// The spelling is frozen like [`WEBVIEW_RUNTIME_CAPABILITY`]: coord derives
+/// `required_capabilities += ["acp:<id>"]` from a continuation's
+/// `harness: {"acp": "<id>"}` and places it only on a device advertising that
+/// token, so a respelling silently un-places every ACP continuation, with
+/// nothing red on either side.
+pub const ACP_AGENT_CAPABILITY_PREFIX: &str = "acp:";
+
+/// `acp:<id>` for every `acp_agents` entry whose program `launchable` accepts
+/// (plan `2026-11-13-acp-client-lane-for-acp-native-clis`, Design decision 3).
+///
+/// Pure over the settings map and the probe, like [`build_host_capabilities`];
+/// kept out of that function only because it takes the whole map and the probe,
+/// which would change twelve unrelated call sites. An id that cannot be spelled
+/// as a capability token (empty, or carrying whitespace, `:` or a comma) is
+/// never advertised — it could not be asked for either, since coord splits
+/// `key:value` — and an entry whose program does not resolve is not advertised:
+/// a device that cannot launch the agent must not be placed work for it.
+fn acp_agent_capabilities(
+    agents: &std::collections::BTreeMap<String, crate::settings::AcpAgentSettings>,
+    launchable: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|(id, cfg)| {
+            !id.is_empty()
+                && !id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ':' || c == ',' || c.is_control())
+                && launchable(&cfg.program)
+        })
+        .map(|(id, _)| format!("{ACP_AGENT_CAPABILITY_PREFIX}{id}"))
+        .collect()
 }
 
 /// [`host_capabilities`] minus the image probe, from the probes' results:
@@ -3690,6 +3740,17 @@ struct HeartbeatPayload {
     /// block coord refuses is dropped without failing the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     github_user_budget: Option<crate::github_budget::UserBudgetReport>,
+    /// Is `app-rt` starved RIGHT NOW (`runtime_lag::app_runtime_starved()`)?
+    /// Plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3: this heartbeat runs on `fleet-hb-rt`, a runtime of its own, so
+    /// it is the one off-box path that can carry `true` WHILE `app-rt` is
+    /// starved (the relay heartbeat runs on `app-rt` and carries only the
+    /// post-hoc history). Omitted when UNKNOWN (probe not registered, or
+    /// `app-rt` never ticked). Additive: coord's `DeviceRegisterRequest`
+    /// ignores a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_runtime_starved: Option<bool>,
 }
 
 /// Suppress serializing the field when it's the default. Keeps the
@@ -3934,11 +3995,12 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
     //     turned CI-node mode off is unreachable by any CI filter.
     let ci = crate::settings::get_ci_node_settings();
     // The host probes block (a `docker version` fork, and on a cache miss a
-    // bounded `GET /v1/models` of the image upstream), so the capability base
-    // is assembled on the blocking pool rather than on this async task's
-    // worker. A join failure (a panicking probe) still advertises the CI tokens,
-    // the OS fact (the one host token that needs no probe) and the credential
-    // family from its non-blocking cache: `heartbeat_join_failure_capabilities`.
+    // bounded `GET /v1/models` of the image upstream or a bounded `nvidia-smi`
+    // run), so the capability base is assembled on the blocking pool rather
+    // than on this async task's worker. A join failure (a panicking probe)
+    // still advertises the CI tokens, the OS fact (the one host token that
+    // needs no probe) and the credential family from its non-blocking cache:
+    // `heartbeat_join_failure_capabilities`.
     let (ci_enabled, repo_allowlist) = (ci.enabled, ci.repo_allowlist.clone());
     let mut capabilities =
         spawn_blocking_tracked(move || heartbeat_device_capabilities(ci_enabled, &repo_allowlist))
@@ -3995,6 +4057,7 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
         main_sha,
         commits_behind,
         github_user_budget: crate::github_budget::user_budget_report(),
+        app_runtime_starved: qontinui_runner_lib::runtime_lag::app_runtime_starved(),
     };
     let url = format!("{base}/coord/devices/register");
 
@@ -4405,14 +4468,20 @@ const MAX_DIRTY_FILES_REPORTED: usize = 50;
 /// `.claude/commands/*`, so they report the nested path individually and the
 /// exclude applies; a scratch fixture does not, and must commit a placeholder
 /// under the parent to reproduce the real shape (see the roster test).
+///
+/// The three coord-mcp names are `coord_mcp`'s own constants, not retyped
+/// literals: `coord_mcp` writes those files and also excludes them where it
+/// writes them (`provision_exclude::exclude_workdir_artifacts`, for the repos
+/// and linked worktrees this publisher-cycle heal never reaches), so the two
+/// rosters cannot drift apart.
 const MANAGED_REPO_EXCLUDES: &[&str] = &[
-    ".mcp.json",
+    crate::coord_mcp::MCP_JSON_FILE,
     "agent-worktrees/",
     ".agent-worktrees/",
-    ".coord-mcp-status",
+    crate::coord_mcp::COORD_MCP_STATUS_FILE,
     // The breadcrumb's atomic-replace temp file (`coord_mcp::replace_breadcrumb`),
     // which a crash between its write and its rename would leave behind.
-    ".coord-mcp-status.tmp-*",
+    crate::coord_mcp::COORD_MCP_STATUS_TMP_GLOB,
     ".claude/worktrees/",
 ];
 
@@ -5789,6 +5858,13 @@ fn behind_default_compare_branch<'a>(branch: &str, default_branch: &'a str) -> O
     Some(default_branch)
 }
 
+/// True when `path` is the root of a git checkout: it carries its own `.git`,
+/// a directory (a primary) or a file (a linked worktree). A directory without
+/// one is NOT a checkout even when git would resolve it to an enclosing repo.
+fn is_checkout_root(path: &std::path::Path) -> bool {
+    path.join(".git").exists()
+}
+
 /// Capture the state of a single primary git tree at `repo_path`. Returns
 /// `None` when the directory isn't a git repo (no `.git/` dir). All
 /// `git` calls use `process_helpers::no_window("git")` so they go through the operator's
@@ -5798,8 +5874,7 @@ fn behind_default_compare_branch<'a>(branch: &str, default_branch: &'a str) -> O
     reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
 )]
 fn capture_tree(repo_path: &std::path::Path) -> Option<TreeStatePayload> {
-    let dot_git = repo_path.join(".git");
-    if !dot_git.exists() {
+    if !is_checkout_root(repo_path) {
         return None;
     }
 
@@ -7060,6 +7135,18 @@ pub async fn publish_tree_state() -> Result<(), String> {
         if !path.is_dir() {
             continue;
         }
+        // Only a checkout ROOT is a tree. A `qontinui-*` directory with no
+        // `.git` of its own (e.g. `qontinui-worktrees/`, a folder of agent
+        // worktrees) must be skipped BEFORE the fetch and the restore sweep
+        // below: git resolves it upward to whatever repository encloses the
+        // workspace, so the fetch wrote that repository's FETCH_HEAD every
+        // cycle and logged a WARN (measured on merytshost 2026-11-25, ~270
+        // times in one day; plan 2026-10-28-one-session-lifecycle-authority
+        // Phase 2, finding 369745f0). capture_tree already refused such a
+        // directory, but only after both had run.
+        if !is_checkout_root(&path) {
+            continue;
+        }
 
         // capture_tree shells out to ~7 synchronous git subprocesses per
         // repo — multi-second on big or index-locked worktrees, and this
@@ -8116,7 +8203,7 @@ mod tests {
     /// above the writers — so splitting on the attribute alone would silently
     /// truncate the scan to a prefix containing no call sites at all, and the
     /// pin would then pass or fail for reasons unrelated to the guard.
-    fn prod_part(src: &'static str) -> &'static str {
+    fn prod_part(src: &str) -> &str {
         src.split_once(
             "
 #[cfg(test)]
@@ -8154,11 +8241,13 @@ mod tests {",
         const GUARD: &str =
             "machine_state_publish_allowed(crate::instance::owns_shared_root_state())";
 
-        // (module, source, minimum guarded call sites, what they are)
+        // (module under src/, minimum guarded call sites, what they are). Each
+        // module is read at run time, as `every_phase4_entry_point_is_classified`
+        // reads its own, so a tree that lacks one fails THIS pin by name
+        // instead of failing the whole test build.
         let modules = [
             (
                 "fleet.rs",
-                include_str!("fleet.rs"),
                 5,
                 "the boot budget publish, the republisher, the heartbeat, and the tree \
                  publisher at BOTH its spawn and its write (`publish_tree_state`, which is \
@@ -8166,7 +8255,6 @@ mod tests {",
             ),
             (
                 "agent_worktree/census.rs",
-                include_str!("agent_worktree/census.rs"),
                 1,
                 "`runs_machine_census`, the module's one spelling of the rule. Its call \
                  sites — the periodic walk spawn, `ChunkPoster::resolve_dest` (the POST \
@@ -8176,23 +8264,37 @@ mod tests {",
             ),
             (
                 "agent_worktree/fs_backstop.rs",
-                include_str!("agent_worktree/fs_backstop.rs"),
                 1,
                 "the canonical-drift tick, which scans the shared canonical checkouts and \
                  POSTs device-keyed",
             ),
             (
                 "main.rs",
-                include_str!("main.rs"),
                 1,
                 "the plan adapter's `ScanReportGate`, handed to `spawn_if_configured` — the \
                  scan-root reading is one web row per device, so a secondary's report would \
                  flip the machine's row (the lib crate cannot call the guard itself)",
             ),
+            (
+                "fleet/database_report.rs",
+                2,
+                "the `runner_database` publisher's spawn and EVERY tick (`publish_once`): a \
+                 temp runner shares the primary's device_id, so its report would raise or \
+                 clear a database alert on the primary's device",
+            ),
+            (
+                "fleet/status_report.rs",
+                1,
+                "`post_runner_report`, the one door every runner-report key leaves through \
+                 (`POST /coord/status`)",
+            ),
         ];
 
-        for (name, src, want, what) in modules {
-            let found = squeezed(prod_part(src)).matches(GUARD).count();
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (name, want, what) in modules {
+            let src = std::fs::read_to_string(src_root.join(name))
+                .unwrap_or_else(|e| panic!("{name}: cannot read the module ({e})"));
+            let found = squeezed(prod_part(&src)).matches(GUARD).count();
             assert!(
                 found >= want,
                 "{name}: expected at least {want} guarded call site(s) — {what} — but found \
@@ -8297,6 +8399,9 @@ mod tests {",
             repo_allowlist: Vec::new(),
             min_free_disk_gb: 50,
             canonical_converge: false,
+            last_directive_id: None,
+            last_directive_requested_at: None,
+            local_edited_at: None,
         }
     }
 
@@ -8358,12 +8463,18 @@ mod tests {",
             "a disabled ci_node OWNS its CI slot count and must assert zero, \
              not omit it — omission would leave a stale non-zero standing: {json}"
         );
-        // The columns the runner DOES own must still be on the wire, or the
-        // fix inverts into the mirror-image outage.
+        // The agent count is coord's derivation from the sizes and the CI
+        // reservation below, so the Agent role sends none: an omitted field is
+        // what lets coord derive it, and a non-zero number here would be a
+        // second copy of coord's formula.
+        assert!(
+            json.get("max_concurrent_agents").is_none(),
+            "the Agent role leaves the agent count to coord: {json}"
+        );
         assert_eq!(
-            json.get("max_concurrent_agents").and_then(|v| v.as_i64()),
-            Some(derive_max_agents(32, 8, 0) as i64),
-            "the runner owns the agent cap and must keep publishing it"
+            json.get("ci_reserved_gib").and_then(|v| v.as_i64()),
+            Some(0),
+            "the CI reservation coord derives the agent count from must stay on the wire: {json}"
         );
         // Machine-resource fields describe the BOX, not this process — both
         // publishers mean the same thing by them, so there is nothing to
@@ -8409,6 +8520,21 @@ mod tests {",
                      {:?} into it is what hides this box from build_dispatcher: {json}",
                     role
                 );
+                // The agent count is now optional on the wire: the Agent role
+                // leaves it to coord's derivation, the Build role must still
+                // assert an explicit 0, or coord would derive a non-zero agent
+                // cap for a build box.
+                match role {
+                    MachineRole::Agent => assert!(
+                        json.get("max_concurrent_agents").is_none(),
+                        "the Agent role leaves max_concurrent_agents to coord: {json}"
+                    ),
+                    MachineRole::Build => assert_eq!(
+                        json.get("max_concurrent_agents"),
+                        Some(&serde_json::json!(0)),
+                        "the Build role must publish an explicit 0: {json}"
+                    ),
+                }
             }
         }
     }
@@ -8901,25 +9027,6 @@ mod tests {",
         UNKNOWN_TENANT_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The same worked-example table coord's `fleet.rs` pins
-    /// (`derive_agent_capacity_matches_plan_examples`).
-    #[test]
-    fn derive_max_agents_examples() {
-        for (name, mem, cores, ci, want) in [
-            ("nawa", 503, 128, 327, 80),
-            ("nilan", 503, 128, 231, 272),
-            ("merytshost", 368, 48, 200, 215),
-            ("64 GB desktop, 16 threads, no CI", 64, 16, 0, 70),
-            ("monster", 31, 8, 0, 30),
-            ("MSI", 31, 16, 0, 14),
-            ("16 GB laptop, 8 threads", 16, 8, 0, 3),
-            ("nomad", 15, 8, 0, 3),
-            ("empty", 0, 0, 0, 3),
-        ] {
-            assert_eq!(derive_max_agents(mem, cores, ci), want, "{name}");
-        }
-    }
-
     /// A cgroup v2 fixture. An empty `high` / `max` string leaves that file
     /// ABSENT, so a slice missing one (or both) bound files can be built.
     fn cgroup_fixture(slices: &[(&str, &str, &str)]) -> tempfile::TempDir {
@@ -9046,10 +9153,9 @@ mod tests {",
         assert_eq!(idle["max_concurrent_ci_jobs"].as_i64(), Some(12));
         // 48c/368 GiB's static partition is 12 slots: 12 × 16 GiB either way.
         assert_eq!(busy["ci_reserved_gib"].as_i64(), Some(192));
-        assert_eq!(busy["ci_reserved_gib"], idle["ci_reserved_gib"]);
         assert_eq!(
-            busy["max_concurrent_agents"], idle["max_concurrent_agents"],
-            "the agent cap must not move with the model's answer"
+            busy["ci_reserved_gib"], idle["ci_reserved_gib"],
+            "the reservation coord derives the agent cap from must not move with the model's answer"
         );
     }
 
@@ -9123,7 +9229,7 @@ mod tests {",
         };
         let known = mk(CiReservation::Bounded(327));
         assert_eq!(known["ci_reserved_gib"].as_i64(), Some(327));
-        assert_eq!(known["max_concurrent_agents"].as_i64(), Some(80));
+        assert!(known.get("max_concurrent_agents").is_none());
         assert!(mk(CiReservation::Unbounded)
             .get("ci_reserved_gib")
             .is_none());
@@ -9224,6 +9330,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9252,6 +9359,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget,
+            app_runtime_starved: None,
         };
         let absent = serde_json::to_value(payload(None)).unwrap();
         assert!(
@@ -9304,6 +9412,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9335,6 +9444,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9364,6 +9474,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9399,6 +9510,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9435,6 +9547,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body0 = serde_json::to_value(&p0).unwrap();
         assert!(
@@ -9510,6 +9623,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9551,6 +9665,7 @@ mod tests {",
             main_sha: Some("dc7aa9c5aaaabbbbccccddddeeeeffff00001111".into()),
             commits_behind: Some(4),
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9602,6 +9717,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9773,6 +9889,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         }
     }
 
@@ -10422,8 +10539,14 @@ mod tests {",
                 && heartbeat.iter().any(|c| c == CRED_GH_CAPABILITY),
             "anti-vacuity: heartbeat_capabilities must carry the seeded cred family, got {heartbeat:?}"
         );
-        let first = host_capabilities();
-        let second = host_capabilities();
+        // `gpu:*` tokens are excluded: the GPU reading is a shared,
+        // single-flight cache another test may be filling concurrently, so
+        // two calls can legitimately straddle its first measurement.
+        let non_gpu = |v: Vec<String>| -> Vec<String> {
+            v.into_iter().filter(|c| !c.starts_with("gpu:")).collect()
+        };
+        let first = non_gpu(host_capabilities());
+        let second = non_gpu(host_capabilities());
         assert!(
             !first
                 .iter()
@@ -10510,6 +10633,8 @@ mod tests {",
             "heartbeat_capabilities",
             "host_capabilities",
             "capability_tokens",
+            "host_gpus_for_capabilities",
+            "host_gpus_cached",
             "slow_host_probes",
             "claude_code_probe",
         ] {
@@ -11668,10 +11793,11 @@ Add-Content -LiteralPath $Out -Value $lines
 
     /// The heartbeat runs the host probes on the blocking pool, never inline
     /// on its async worker: `host_capabilities` blocks on a cache miss (a
-    /// `docker version` fork, the image probe's HTTP request), and the
-    /// heartbeat reaches it through `heartbeat_device_capabilities`. A source
-    /// contract, because a blocking call inline in an async fn compiles and
-    /// passes every behavioural test while it stalls a runtime worker.
+    /// `docker version` fork, the image probe's HTTP request, a bounded
+    /// `nvidia-smi` run), and the heartbeat reaches it through
+    /// `heartbeat_device_capabilities`. A source contract, because a blocking
+    /// call inline in an async fn compiles and passes every behavioural test
+    /// while it stalls a runtime worker.
     ///
     /// Only the PRODUCTION half of the file is scanned (cut at the test module
     /// header, via `prod_part`), so the string literals in this test can never
@@ -11681,8 +11807,9 @@ Add-Content -LiteralPath $Out -Value $lines
     /// `spawn_blocking_tracked(move || heartbeat_device_capabilities(..))`.
     /// With that call cut out, the rest must not call
     /// `heartbeat_device_capabilities`, `heartbeat_capabilities`,
-    /// `host_capabilities`, or the two blocking probes those wrap,
-    /// `slow_host_probes` and the image probe's `capability_tokens`. A name
+    /// `host_capabilities`, or the blocking probes those wrap,
+    /// `slow_host_probes`, the image probe's `capability_tokens` and the GPU
+    /// probe's `host_gpus_for_capabilities` / `host_gpus_cached`. A name
     /// counts as a call only where it is not the tail of a longer identifier
     /// ([`calls_fn`]), so the heartbeat's own `skill_capability_tokens(...)`
     /// is not mistaken for the image probe, while `imagegen_probe::capability_tokens(`
@@ -11717,6 +11844,8 @@ Add-Content -LiteralPath $Out -Value $lines
             "heartbeat_capabilities",
             "host_capabilities",
             "capability_tokens",
+            "host_gpus_for_capabilities",
+            "host_gpus_cached",
             "slow_host_probes",
             "claude_code_probe",
         ] {
@@ -13406,5 +13535,96 @@ mod binding_set_resolution_tests {
             None,
             "the legacy slot is empty: Device would send the heartbeat anonymously"
         );
+    }
+}
+
+#[cfg(test)]
+mod checkout_root_tests {
+    #[test]
+    fn is_checkout_root_requires_the_directorys_own_dot_git() {
+        let base = tempfile::tempdir().expect("tempdir");
+        // Pins the predicate only (not the walk's ordering): an ancestor's .git
+        // must NOT make a child directory a checkout root.
+        std::fs::create_dir(base.path().join(".git")).unwrap();
+        let folder = base.path().join("qontinui-worktrees");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(
+            !super::is_checkout_root(&folder),
+            "a folder inside a repo is not a checkout root"
+        );
+        assert!(super::capture_tree(&folder).is_none());
+
+        let primary = base.path().join("qontinui-primary");
+        std::fs::create_dir_all(primary.join(".git")).unwrap();
+        assert!(
+            super::is_checkout_root(&primary),
+            "a .git directory marks a primary"
+        );
+
+        let linked = base.path().join("qontinui-linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../.git/worktrees/x").unwrap();
+        assert!(
+            super::is_checkout_root(&linked),
+            "a .git file marks a linked worktree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod acp_agent_capability_tests {
+    use super::*;
+    use crate::settings::AcpAgentSettings;
+    use std::collections::BTreeMap;
+
+    fn agent(program: &str) -> AcpAgentSettings {
+        AcpAgentSettings {
+            program: program.to_string(),
+            args: vec!["--acp".to_string()],
+            env_account_var: None,
+        }
+    }
+
+    #[test]
+    fn a_token_is_advertised_only_for_a_program_that_resolves() {
+        let agents = BTreeMap::from([
+            ("gemini".to_string(), agent("gemini")),
+            ("opencode".to_string(), agent("opencode-not-installed")),
+        ]);
+        let caps = acp_agent_capabilities(&agents, |p| p == "gemini");
+        assert_eq!(caps, vec!["acp:gemini".to_string()]);
+        // Anti-vacuity: with everything resolvable, both appear.
+        let all = acp_agent_capabilities(&agents, |_| true);
+        assert_eq!(
+            all,
+            vec!["acp:gemini".to_string(), "acp:opencode".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_acp_agents_advertises_nothing() {
+        assert!(acp_agent_capabilities(&BTreeMap::new(), |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_a_capability_token_is_never_advertised() {
+        let agents = BTreeMap::from([
+            ("has space".to_string(), agent("x")),
+            ("has:colon".to_string(), agent("x")),
+            ("a,b".to_string(), agent("x")),
+            (String::new(), agent("x")),
+            ("fine-1.0_x".to_string(), agent("x")),
+        ]);
+        assert_eq!(
+            acp_agent_capabilities(&agents, |_| true),
+            vec!["acp:fine-1.0_x".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_prefix_spelling_is_frozen() {
+        // Coord derives `required_capabilities` from the continuation's
+        // `harness` using this exact prefix.
+        assert_eq!(ACP_AGENT_CAPABILITY_PREFIX, "acp:");
     }
 }
