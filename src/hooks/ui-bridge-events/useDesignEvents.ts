@@ -58,6 +58,21 @@ function collectDesignData(
   return result;
 }
 
+/** Envelope keys the relay stamps beside the flattened request body. */
+const ENVELOPE_KEYS = new Set(["requestId", "type", "windowLabel", "params"]);
+
+/**
+ * The `design_run_audit` request body as the SDK's `designAuditOf` parses it:
+ * the flattened payload minus the envelope, over any nested `params`.
+ */
+export function designAuditRequestOf(payload: UIBridgeRequestPayload): Record<string, unknown> {
+  const body: Record<string, unknown> = { ...(payload.params ?? {}) };
+  for (const [key, value] of Object.entries(payload)) {
+    if (!ENVELOPE_KEYS.has(key) && value !== undefined) body[key] = value;
+  }
+  return body;
+}
+
 /**
  * Handles: design_get_snapshot, design_get_element_styles, design_get_state_styles,
  *          design_get_responsive, design_run_audit, design_load_style_guide,
@@ -238,14 +253,13 @@ export function useDesignEvents(
 
         case "design_run_audit": {
           // Answered by the SDK's shared audit (the same one the web and
-          // native transports run), so the report carries `mode`,
-          // `heuristicCoverage` and `notMeasured` like theirs. The request
-          // body is handed over untouched; the loaded guide is the fallback.
-          const auditRequest = {
-            ...(payload.params ?? {}),
-            ...(payload.elementIds ? { elementIds: payload.elementIds } : {}),
-            ...(payload.guide ? { guide: payload.guide } : {}),
-          };
+          // native transports run), so the report carries `mode` and
+          // `heuristicCoverage` like theirs. The relay flattens the HTTP body
+          // onto the payload, so every body field (`limit`, `includePassed`,
+          // `maxResults`, `rootFontSizePx`, `elementIds`, `guide`, ...) is
+          // handed over; only the envelope keys are stripped. Top-level
+          // fields win over a nested `params`. The loaded guide is the fallback.
+          const auditRequest = designAuditRequestOf(payload);
           try {
             const report = designAuditOf(
               currentBridge.elements,

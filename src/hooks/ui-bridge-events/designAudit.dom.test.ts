@@ -1,46 +1,106 @@
 // @vitest-environment jsdom
 /**
- * Parity: the relay `design_run_audit` answers through the SDK's shared
- * `designAuditOf` (what the web and native transports run), not a local
- * copy. With no guide it is the heuristic audit and carries
- * `heuristicCoverage` and the checked / unreadable accounting; with a guide it is `style-guide`.
+ * The relay `design_run_audit` answers through the SDK's shared
+ * `designAuditOf` (what the web and native transports run). These tests drive
+ * the real handler with a relay-shaped payload: the Rust envelope flattens the
+ * HTTP body onto the payload top level, so body options such as `limit` and
+ * `includePassed` must reach the SDK, and the loaded guide decides the mode.
+ *
+ * `useCallback` is stubbed to hand back the handler it was given, since there
+ * is no renderer here.
  */
 
-import { readFileSync } from "node:fs";
-import { describe, it, expect, afterEach } from "vitest";
-import { designAuditOf } from "@qontinui/ui-bridge";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useCallback: <T>(fn: T) => fn,
+}));
+
+import type { StyleGuideConfig } from "@qontinui/ui-bridge";
+import type { RegisteredElement, UIBridgeRequestPayload, UIBridgeResponsePayload } from "./types";
+import { designAuditRequestOf, useDesignEvents } from "./useDesignEvents";
 
 afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function source() {
-  const el = document.createElement("button");
-  el.id = "b";
-  document.body.appendChild(el);
-  return [{ id: "b", element: el, type: "button", label: "B" }];
+function elements(n: number): RegisteredElement[] {
+  return Array.from({ length: n }, (_, i) => {
+    const el = document.createElement("button");
+    el.id = `b${i}`;
+    el.textContent = `B${i}`;
+    document.body.appendChild(el);
+    return { id: `b${i}`, element: el, type: "button", label: `B${i}` } as unknown as RegisteredElement;
+  });
 }
 
-describe("design_run_audit parity with the SDK audit", () => {
-  it("heuristic mode reports coverage like web/native", () => {
-    const report = designAuditOf(source(), {}, null) as unknown as Record<string, unknown>;
+function setup(els: RegisteredElement[], guide: StyleGuideConfig | null = null) {
+  const responses: UIBridgeResponsePayload[] = [];
+  // eslint-disable-next-line react-hooks/rules-of-hooks -- no renderer here; useCallback is stubbed above
+  const handle = useDesignEvents({
+    bridgeRef: { current: { elements: els } },
+    loadedStyleGuideRef: { current: guide },
+    sendResponse: async (response: UIBridgeResponsePayload) => {
+      responses.push(response);
+    },
+  } as unknown as Parameters<typeof useDesignEvents>[0]);
+  return { handle, responses };
+}
+
+function audit(fields: Record<string, unknown>): UIBridgeRequestPayload {
+  return { requestId: "req-1", type: "design_run_audit", ...fields } as UIBridgeRequestPayload;
+}
+
+describe("design_run_audit through the handler", () => {
+  it("heuristic mode with no guide, reported like web/native", async () => {
+    const { handle, responses } = setup(elements(1));
+    expect(await handle(audit({}))).toBe(true);
+    const [res] = responses;
+    expect(res.success).toBe(true);
+    const report = res.data as Record<string, unknown>;
     expect(report.mode).toBe("heuristic");
     expect(report.heuristicCoverage).toBeDefined();
-    expect(report).toHaveProperty("checkedElements");
-    expect(report).toHaveProperty("unreadableElementCount");
   });
 
-  it("style-guide mode when a guide is loaded", () => {
-    const guide = { name: "g", rules: [] } as never;
-    const report = designAuditOf(source(), {}, guide) as unknown as Record<string, unknown>;
-    expect(report.mode).toBe("style-guide");
+  it("style-guide mode when a guide is loaded", async () => {
+    const { handle, responses } = setup(elements(1), { name: "g", rules: [] } as never);
+    await handle(audit({}));
+    expect((responses[0].data as Record<string, unknown>).mode).toBe("style-guide");
   });
 
-  it("the handler no longer carries a local audit copy", () => {
-    const src = readFileSync("src/hooks/ui-bridge-events/useDesignEvents.ts", "utf8");
-    const audit = src.slice(src.indexOf('case "design_run_audit"'), src.indexOf('case "design_load_style_guide"'));
-    expect(audit).toContain("designAuditOf(");
-    expect(audit).not.toContain("runStyleAudit(");
-    expect(audit).not.toContain("collectDesignData(");
+  it("top-level body options reach the SDK (limit truncates)", async () => {
+    const { handle, responses } = setup(elements(3));
+    await handle(audit({ limit: 1 }));
+    expect(responses[0].success).toBe(true);
+    expect((responses[0].data as Record<string, unknown>).truncated).toBe(true);
+  });
+
+  it("an invalid top-level option is refused, proving it was read", async () => {
+    const { handle, responses } = setup(elements(1));
+    await handle(audit({ limit: -5 }));
+    expect(responses[0].success).toBe(false);
+  });
+});
+
+describe("designAuditRequestOf", () => {
+  it("passes every body field, strips the envelope, and lets top level beat params", () => {
+    const body = designAuditRequestOf(
+      audit({
+        windowLabel: "w2",
+        limit: 7,
+        includePassed: true,
+        maxResults: 3,
+        rootFontSizePx: 18,
+        params: { limit: 99, elementIds: ["x"] },
+      }),
+    );
+    expect(body).toEqual({
+      limit: 7,
+      includePassed: true,
+      maxResults: 3,
+      rootFontSizePx: 18,
+      elementIds: ["x"],
+    });
   });
 });

@@ -83,9 +83,11 @@ pub async fn ui_bridge_design_responsive_handler(
     wrap_ipc_result(ui_bridge_request_sync(&state, "design_get_responsive", body).await)
 }
 
-/// Run a style audit against a loaded or provided style guide.
+/// Run the SDK's design audit: against the provided or loaded style guide,
+/// or the heuristic audit when neither exists. The body is flattened onto the
+/// IPC payload, and the frontend hands every body field to `designAuditOf`.
 ///
-/// On inner-error responses (e.g. no style guide loaded), `wrap_ipc_result`
+/// On inner-error responses (e.g. an invalid `limit` or `elementIds`), `wrap_ipc_result`
 /// flattens the two-tier `{success:true, data:{success:false}}` envelope
 /// into a flat HTTP 400 with `{success:false, error:"..."}`. The happy path
 /// is unchanged: HTTP 200 with `{success:true, data:<audit report>}`. This
