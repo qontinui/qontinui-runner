@@ -591,9 +591,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                     }
                 }
                 // Every other session choice — `--continue` / `-c` ("the most
-                // recent conversation in this cwd") and a bare `resume`
-                // token, i.e. the rest of the one token set
-                // `claude_env::claude_argv_chooses_session` — cannot stand
+                // recent conversation in this cwd"), and `--from-pr`,
+                // `--teleport` and `--cloud` (each resumes or attaches a
+                // session that is not the pin), i.e. the rest of the one token
+                // set `claude_env::claude_argv_chooses_session` — cannot stand
                 // beside the spec's `--session-id` / `--resume`: Claude Code
                 // refuses the pair ("--session-id with --continue or --resume
                 // also needs --fork-session", measured on 2.1.330), and were it
@@ -1453,12 +1454,10 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--continue"), "{argv:?}");
     }
 
-    /// The drop covers every spelling of a session choice in flag (or leading
-    /// subcommand) position, not only exact names: `-r <id>`, `--resume=<id>`,
-    /// `--session-id=<id>` and a leading `resume` subcommand in a template never
-    /// ride beside the spec's own id. (A bare `resume` that `parse_units` folds
-    /// in as the VALUE of a preceding flag is judged as that flag's value, not
-    /// as a session choice; that shape is not covered here.)
+    /// The drop covers every spelling of a session choice in flag position,
+    /// not only exact names: `-r <id>`, `--resume=<id>`, `--session-id=<id>`,
+    /// `--from-pr <n>`, `--teleport` and `--cloud=<x>` in a template never ride
+    /// beside the spec's own id.
     #[test]
     fn spec_owned_session_drops_every_spelling_of_a_template_session_choice() {
         const ID: &str = "7b97f1e8-35c0-4bec-992d-63e5a3dc55d7";
@@ -1468,7 +1467,9 @@ mod tests {
             "claude --resume=52e88829-c137-421d-893a-b45feac50a00 --verbose",
             "claude --session-id=52e88829-c137-421d-893a-b45feac50a00 --verbose",
             "claude --SESSION-ID=52e88829-c137-421d-893a-b45feac50a00 --verbose",
-            "claude resume --verbose",
+            "claude --from-pr 12 --verbose",
+            "claude --teleport --verbose",
+            "claude --cloud=52e88829-c137-421d-893a-b45feac50a00 --verbose",
         ] {
             let mut new_session = spec();
             new_session.session_id = Some(ID.to_string());
@@ -1486,9 +1487,12 @@ mod tests {
             assert!(
                 !argv.iter().any(|a| a.contains(OTHER)
                     || a == "-r"
-                    || a == "resume"
+                    || a == "12"
                     || a.to_ascii_lowercase().starts_with("--session-id=")
-                    || a.starts_with("--resume")),
+                    || a.starts_with("--resume")
+                    || a.starts_with("--from-pr")
+                    || a.starts_with("--teleport")
+                    || a.starts_with("--cloud")),
                 "{template}: {argv:?}"
             );
             assert!(
@@ -1546,8 +1550,10 @@ mod tests {
             format!("claude --resume {OTHER} --session-id {{sessionId}}"),
             format!("claude --session-id={{sessionId}} -r {OTHER}"),
             format!("claude --session-id {{sessionId}} --resume={OTHER}"),
-            // Two flags that BOTH carry the pin: one is kept, the one of the
-            // spec's kind (`--session-id` for the session_id spec here).
+            // Two flags that BOTH carry the pin: one is kept. Here the spec's
+            // kind and the first flag are both `--session-id`, so this row
+            // cannot tell keep-the-spec's-kind from keep-the-first;
+            // `of_two_pinned_session_flags_the_specs_kind_is_kept` does.
             "claude --session-id {sessionId} --resume {sessionId}".to_string(),
         ] {
             let mut s = spec();

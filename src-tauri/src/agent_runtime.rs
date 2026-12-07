@@ -83,7 +83,14 @@ use crate::capability_manifest::{self, ProvisionReport};
 /// `launch_effort` / `launch_settings`) and how this runner applies it — plan
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` D6.
 mod launch_frame;
+mod pending_launches;
 use launch_frame::{AppliedLaunch, LaunchFrame, LaunchSeam};
+// The ACP arm of the headless continuation (plan
+// `2026-11-13-acp-client-lane-for-acp-native-clis`): request parsing, refusal,
+// skill inlining and the continuation verdict live beside this file so the
+// 23k-line runtime only carries the dispatch.
+mod acp_continuation;
+use acp_continuation::{deserialize_lenient_harness, HarnessRequest};
 
 // =============================================================================
 // Wire shapes (mirror of qontinui-coord/src/agents_spawn.rs)
@@ -173,6 +180,11 @@ pub struct LaunchPayload {
     /// [`LaunchFrame::resolve`], which drops any value outside the vocabularies.
     #[serde(flatten)]
     pub launch: LaunchFrame,
+    /// Same key and semantics as [`GateContinuationPayload::harness`], for the
+    /// `/agents/spawn` door: `{"acp": "<agent id>"}` runs the spawn under an ACP
+    /// agent.
+    #[serde(default, deserialize_with = "deserialize_lenient_harness")]
+    pub harness: Option<HarnessRequest>,
 }
 
 impl LaunchPayload {
@@ -382,6 +394,23 @@ pub struct GateContinuationPayload {
     /// [`LaunchFrame::resolve`], which drops any value outside the vocabularies.
     #[serde(flatten)]
     pub launch: LaunchFrame,
+    /// The harness this continuation asks to run under: `{"acp": "<agent id>"}`
+    /// runs the HEADLESS arm under that ACP agent (`acp_agents` setting) instead
+    /// of `claude -p`. Absent = Claude, which is every coord that predates the
+    /// key.
+    ///
+    /// **Without this field an older runner drops the key silently** — this
+    /// struct has no `deny_unknown_fields` — and would run Claude where an ACP
+    /// agent was asked for. That hole is closed on the placement side instead:
+    /// coord implies `required_capabilities += ["acp:<id>"]` from the same
+    /// key, and a runner too old to read it advertises no `acp:*` token, so it
+    /// is never placed.
+    ///
+    /// Lenient in ONE direction only: an unreadable value is carried as
+    /// [`HarnessRequest::Unreadable`] and REFUSED (`spawn_failed:
+    /// harness_unreadable: ...`), never read as "no harness".
+    #[serde(default, deserialize_with = "deserialize_lenient_harness")]
+    pub harness: Option<HarnessRequest>,
 }
 
 /// The typed half of coord's re-delivery annotation. See
@@ -1138,9 +1167,11 @@ fn agent_log_path(agent_id: uuid::Uuid) -> Option<PathBuf> {
 /// `coord_url` — the shipped end-user configuration — the gate passed, then
 /// this returned `None`, the subscriber loop exited `Ok(())`, and
 /// `spawn_supervised_forever` read that as a restart. The result was a
-/// permanent 5s→300s respawn loop with agent-spawn delivery dead (there is no
-/// poll backstop for `events.agent.spawn_requested`) while the logs claimed
-/// the runtime was up. The gate and the resolver must read the same fact.
+/// permanent 5s→300s respawn loop with agent-spawn push delivery dead while the
+/// logs claimed the runtime was up. (A launch published in that state is now
+/// recovered by the `pending-launches` replay, [`pending_launches`], on the
+/// backstop tick; the push path still has to come back for the fast path.) The
+/// gate and the resolver must read the same fact.
 ///
 /// [`connected_coord_base`] hands back the coord HTTP base with any `/ws`
 /// suffix already stripped by `profiles::coord_ws_to_http` (so the shipped
@@ -1568,7 +1599,8 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 20;
 /// once replay backstop for Fix (c)'s lost-frame defect: the WS is the fast
 /// path, the poll is the catch-up. Dedup against the process-wide
 /// [`dispatched_gate_ids`] set keeps a frame delivered by BOTH paths from
-/// double-spawning.
+/// double-spawning. The same pass replays coord-dispatched AGENT launches
+/// ([`pending_launches`]), deduped by `agent_id` at [`deliver_launch`].
 async fn connect_and_pump(
     ws_url: &str,
     device_id: uuid::Uuid,
@@ -1722,7 +1754,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
                 }
             } else {
                 match parse_envelope_payload(&value) {
-                    Some(payload) => spawn_run_task(payload),
+                    Some(payload) => spawn_live_launch(payload),
                     None => {
                         warn!(
                         "agent_runtime: spawn envelope on {channel} had no parseable payload/body"
@@ -1758,7 +1790,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
         if payload.target_device_id != device_id {
             return Ok(());
         }
-        spawn_run_task(payload);
+        spawn_live_launch(payload);
     }
     Ok(())
 }
@@ -1919,12 +1951,18 @@ impl Drop for LaunchStop {
 ///
 /// The duplicate check and the insert happen under ONE hold of the
 /// [`agent_stops`] lock, so two deliveries of the same agent_id cannot both
-/// register. `None` means the agent_id is already live on this runner (coord
-/// re-dispatches on reconnect): the caller must not start it and must not
-/// report it, because the original run is alive. The entry lives exactly as
-/// long as the returned guard, which outlives the launch's admitted slot — so
-/// an agent_id holding a slot always holds an entry, and this check alone is
-/// the launch path's duplicate gate.
+/// register. `None` means the agent_id is already registered on this runner
+/// (coord re-dispatches on reconnect, and the `pending-launches` replay
+/// re-lists a row until its `consumed` lands): the caller must not start it
+/// and must not report it, because the original delivery owns it.
+///
+/// The entry is held from delivery until the run task has fully settled what
+/// it owes coord: a refusal's `spawn-failed` report (delivered or spooled), and
+/// for a launch that started, its `consumed` ack (delivered, refused, or
+/// spooled). So a second delivery can never slip in between a launch's end and
+/// its report reaching coord or the spool; after the entry is released, a
+/// spooled `consumed` bars the agent ([`deliver_launch`]) and a spooled refusal
+/// is withdrawn by any later admission of it.
 fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
     let mut stops = lock_recover(agent_stops(), "agent_stops");
     if stops.contains_key(&agent_id) {
@@ -1938,6 +1976,324 @@ fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
         token,
         cancel,
     })
+}
+
+/// What this process knows about one ADMITTED launch, from admission until its
+/// run task ends: whether its agent process has started (the only state in
+/// which `consumed` may be sent), and whether that ack has been SETTLED —
+/// delivered, refused by coord, spooled, or lost with no store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AdmittedLaunch {
+    started: bool,
+    ack_settled: bool,
+}
+
+/// The launches this process has ADMITTED and whose run task has not yet
+/// ended. A refused, load-deferred or drain-stopped launch is never recorded.
+///
+/// Bounded (review findings A2, A4, A5): an entry is removed in exactly one
+/// place, [`note_launch_run_ended`], when the run task ends — whatever became
+/// of the ack, and whether or not the launch ever started — while the launch's
+/// stop entry is still held. Nothing else removes one, so no late ack answer
+/// can reopen a window. Past the run's end, the duty to bar a re-launch belongs
+/// to coord's closed ledger row or, until it is closed, to the spooled ack.
+#[allow(clippy::type_complexity)]
+fn admitted_launches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>> {
+    static ADMITTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>>,
+    > = std::sync::OnceLock::new();
+    ADMITTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record that `agent_id` was admitted. Called while the launch's stop entry
+/// is held (see [`register_launch_stop`]).
+fn note_launch_admitted(agent_id: uuid::Uuid) {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .entry(agent_id)
+        .or_default();
+}
+
+/// Apply `update` to an admitted entry. No-op for an id not recorded.
+fn update_admitted(agent_id: uuid::Uuid, update: impl FnOnce(&mut AdmittedLaunch)) {
+    if let Some(entry) = lock_recover(admitted_launches(), "admitted_launches").get_mut(&agent_id) {
+        update(entry);
+    }
+}
+
+/// The admitted launch's agent process has spawned for the first time.
+fn note_launch_started(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.started = true);
+}
+
+/// The started launch's `consumed` ack has settled, whatever the outcome.
+fn note_launch_ack_settled(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.ack_settled = true);
+}
+
+/// Has the admitted `agent_id` started? `false` for an id not recorded.
+fn launch_has_started(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .get(&agent_id)
+        .is_some_and(|e| e.started)
+}
+
+/// Is an ack still owed and unsettled for `agent_id` — started, not settled?
+fn launch_ack_pending(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .get(&agent_id)
+        .is_some_and(|e| e.started && !e.ack_settled)
+}
+
+/// The admitted launch's run task is done: remove its entry (and any
+/// supersession mark). The ONLY removal (see [`admitted_launches`]); called
+/// while the stop entry is still held.
+fn note_launch_run_ended(agent_id: uuid::Uuid) {
+    let mut admitted = lock_recover(admitted_launches(), "admitted_launches");
+    let ended = admitted.remove(&agent_id);
+    lock_recover(superseded_launches(), "superseded_launches").remove(&agent_id);
+    drop(admitted);
+    if ended.is_some_and(|e| e.started) {
+        note_launch_recently_ended(agent_id, std::time::Instant::now());
+    }
+}
+
+/// How long a STARTED launch whose run has ended stays barred from a fresh
+/// delivery ([`deliver_launch`]). Covers the window in which coord may still
+/// list or re-publish it — an ack still in the drain, a ledger row not yet
+/// read as closed — without holding the id forever.
+const RECENT_END_BAR: Duration = Duration::from_secs(600);
+
+/// Started launches whose run ended within [`RECENT_END_BAR`], with when.
+fn recently_ended_launches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>> {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    RECENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Is an end at `ended_at` still inside the bar at `now`?
+fn recent_end_bars(ended_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(ended_at) < RECENT_END_BAR
+}
+
+/// Record a started launch's run end, pruning ends already past the bar.
+fn note_launch_recently_ended(agent_id: uuid::Uuid, now: std::time::Instant) {
+    let mut recent = lock_recover(recently_ended_launches(), "recently_ended_launches");
+    recent.retain(|_, ended_at| recent_end_bars(*ended_at, now));
+    recent.insert(agent_id, now);
+}
+
+/// Did `agent_id` start and end its run on this runner within the bar?
+fn launch_recently_ended(agent_id: uuid::Uuid) -> bool {
+    let now = std::time::Instant::now();
+    lock_recover(recently_ended_launches(), "recently_ended_launches")
+        .get(&agent_id)
+        .is_some_and(|ended_at| recent_end_bars(*ended_at, now))
+}
+
+/// Launches coord SUPERSEDED while this runner was starting them late (it had
+/// read them as not started and revoked their tokens). Held until the run
+/// task ends, so the run's stop path and tree cleanup read it.
+fn superseded_launches() -> &'static std::sync::Mutex<std::collections::HashSet<uuid::Uuid>> {
+    static SUPERSEDED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
+    > = std::sync::OnceLock::new();
+    SUPERSEDED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// coord superseded `agent_id`'s launch (`why` names the answer that said so:
+/// `spawn-complete`'s 409 or `consumed`'s `already_refused`). Mark it, log it,
+/// and stop the agent through the coord-stop path: its stop token is
+/// cancelled, so the run loop kills the child and does not restart, and the
+/// launch's trees are then removed as for a refused launch.
+///
+/// Acts ONLY while the launch is admitted — between its admission and the end
+/// of its run task, the span its registration is held for — so the mark is
+/// never permanent and never cancels a later registration of the same id. The
+/// admitted lock is held across the mark and the stop request, so this cannot
+/// interleave with [`note_launch_run_ended`]. Returns whether it acted.
+fn note_launch_superseded(agent_id: uuid::Uuid, why: &str) -> bool {
+    let admitted = lock_recover(admitted_launches(), "admitted_launches");
+    if !admitted.contains_key(&agent_id) {
+        info!(
+            "agent_runtime: agent_id={agent_id}: coord closed the launch ({why}), but it is not admitted on this runner — nothing to stop"
+        );
+        return false;
+    }
+    lock_recover(superseded_launches(), "superseded_launches").insert(agent_id);
+    let running_here = request_agent_stop(agent_id);
+    drop(admitted);
+    warn!(
+        "agent_runtime: agent_id={agent_id} SUPERSEDED by coord ({why}) — it read the launch as not started and revoked its tokens; stopping the agent (running_here={running_here})"
+    );
+    true
+}
+
+/// The drain's hook for a SPOOLED `consumed` ack that coord answered
+/// `already_refused`: stop the agent only when this process holds a live
+/// registration for it (an admitted launch whose run task has not ended).
+/// An ack spooled by an earlier process, or whose run already ended, has no
+/// agent here to stop and is dropped. Returns whether it acted.
+pub(crate) fn on_spooled_ack_superseded(agent_id: uuid::Uuid) -> bool {
+    let registered = lock_recover(agent_stops(), "agent_stops").contains_key(&agent_id);
+    registered
+        && note_launch_superseded(agent_id, "a spooled consumed ack answered already_refused")
+}
+
+/// The stop reason a launch coord closed carries, wherever its run loop sees
+/// the stop.
+const COORD_CLOSED_LAUNCH_REASON: &str =
+    "coord had closed this launch (superseded, refused or reclaimed)";
+
+/// Did coord supersede `agent_id`'s launch during its current run?
+fn launch_was_superseded(agent_id: uuid::Uuid) -> bool {
+    lock_recover(superseded_launches(), "superseded_launches").contains(&agent_id)
+}
+
+/// Is `agent_id` recorded as admitted (its run task not yet ended)?
+#[cfg(test)]
+fn launch_was_admitted(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches").contains_key(&agent_id)
+}
+
+/// How long a run task that has ended waits for its started launch's
+/// `consumed` ack to settle before releasing its stop entry. The settle is
+/// bounded by three 5 s POSTs and 6 s of backoff, so this only waits out an
+/// ack still in flight from a run that ended within seconds of starting.
+const LAUNCH_ACK_SETTLE_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait (bounded by `limit`) until `agent_id` owes no unsettled ack. Polls the
+/// admitted entry; returns at once for a launch that never started.
+async fn await_launch_ack_settled(agent_id: uuid::Uuid, limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    while launch_ack_pending(agent_id) {
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                "agent_runtime: agent_id={agent_id}'s consumed ack had not settled {}s after its run ended; releasing the launch anyway",
+                limit.as_secs()
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Which delivery carried a coord agent launch to [`spawn_run_task`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchDelivery {
+    /// The `events.agent.spawn_requested.<device_id>` WS frame.
+    LiveFrame,
+    /// A `GET /coord/agents/pending-launches` row ([`pending_launches`]).
+    PendingReplay,
+}
+
+impl LaunchDelivery {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LiveFrame => "live frame",
+            Self::PendingReplay => "pending-launches replay",
+        }
+    }
+}
+
+/// What [`deliver_launch`] did with one delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchDeliveryOutcome {
+    /// Registered and handed to `start`: this delivery owns the launch.
+    Started,
+    /// Another delivery of the same agent_id is registered and has not
+    /// started its agent (being authorized, held by the drain, materialising,
+    /// or settling a refusal report). Left untouched, and owed no ack.
+    InFlight,
+    /// Another delivery of the same agent_id is registered and its agent
+    /// process has started. Not launched again; the caller re-sends `consumed`.
+    Running,
+    /// A `consumed` ack for this agent_id is waiting in the spool: it started
+    /// on this device (in this process or before a restart) and coord has not
+    /// yet been told. Not launched again.
+    AckSpooled,
+    /// This agent_id started and ended its run on this runner within
+    /// [`RECENT_END_BAR`]. Not launched again, and owed no ack.
+    RecentlyEnded,
+}
+
+/// The ONE dedupe seam both deliveries of a coord agent launch go through.
+/// `ack_spooled` is whether the spool holds an undelivered `consumed` for this
+/// agent (read by the caller: once per pass for the replay, per frame for the
+/// live path). Only when it does not, and the agent_id registers
+/// ([`register_launch_stop`]), is the payload handed to `start`. A live frame
+/// and a replayed `pending-launches` row for one agent_id therefore launch
+/// once, whichever arrives first, however close together, and across a
+/// restart while the ack is spooled. Synchronous and free of I/O, so the dedupe
+/// is tested exactly as both paths run it.
+///
+/// Both bars — `ack_spooled` and the recent-end bar — are applied only AFTER
+/// the registration succeeds, and a delivery they bar drops it again. A run
+/// task records its end, and settles (and if need be spools) its ack, while it
+/// still holds its registration, so a delivery that registers after that
+/// release always sees the record. `ack_spooled` may come from a snapshot taken
+/// earlier in the pass; an ack spooled after that snapshot belongs to a launch
+/// that started, which the recent-end bar (read here, after registering)
+/// covers for [`RECENT_END_BAR`].
+fn deliver_launch<S>(
+    payload: LaunchPayload,
+    delivery: LaunchDelivery,
+    ack_spooled: bool,
+    start: S,
+) -> LaunchDeliveryOutcome
+where
+    S: FnOnce(LaunchPayload, LaunchStop),
+{
+    let agent_id = payload.agent_id;
+    match register_launch_stop(agent_id) {
+        // Registered first, then barred: both bars are read while THIS
+        // delivery holds the registration, so neither can race a run task that
+        // records its end (or spools its ack) and then drops its own
+        // registration — a run releases only after both are recorded.
+        Some(registration) if ack_spooled => {
+            drop(registration);
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} already started on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::AckSpooled
+        }
+        Some(registration) if launch_recently_ended(agent_id) => {
+            drop(registration);
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} started and ended on this runner within the last {}s — not launched again",
+                delivery.label(),
+                RECENT_END_BAR.as_secs()
+            );
+            LaunchDeliveryOutcome::RecentlyEnded
+        }
+        Some(registration) => {
+            info!(
+                "agent_runtime: spawn-request received agent_id={} worktrees={} via {}",
+                agent_id,
+                payload.worktrees.len(),
+                delivery.label()
+            );
+            start(payload, registration);
+            LaunchDeliveryOutcome::Started
+        }
+        None if launch_has_started(agent_id) => {
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is already running on this runner — not launched again",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::Running
+        }
+        None => {
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is a duplicate delivery of a launch already registered on this runner — ignored, original left untouched",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::InFlight
+        }
+    }
 }
 
 /// Per-agent teardown owed once a launch has been ADMITTED (it may have
@@ -2051,26 +2407,40 @@ where
     }
 }
 
-fn spawn_run_task(payload: LaunchPayload) {
+fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery, ack_spooled: bool) {
+    // A DUPLICATE delivery of a launch this runner already holds is refused in
+    // [`deliver_launch`], atomically with the stop registration: a second
+    // insert would overwrite the live run's stop token and make it
+    // unstoppable. It is NOT reported as spawn-failed: the original delivery
+    // owns the launch, and a failure post would tell coord otherwise. A
+    // delivery of a launch whose agent is RUNNING re-sends `consumed`, so a
+    // lost ack is healed by the next replay pass rather than re-listed.
     let agent_id = payload.agent_id;
-    info!(
-        "agent_runtime: spawn-request received agent_id={} worktrees={}",
-        agent_id,
-        payload.worktrees.len()
-    );
-    // A DUPLICATE delivery of a launch this runner is already running (coord
-    // re-dispatches on reconnect) is refused HERE, atomically with the stop
-    // registration: a second insert would overwrite the live run's stop token
-    // and make it unstoppable. It is NOT reported as spawn-failed: the original
-    // run is alive, and a failure post would tell coord otherwise.
-    let Some(stop_registration) = register_launch_stop(agent_id) else {
-        info!(
-            "agent_runtime: coord spawn-request agent_id={agent_id} is a duplicate delivery \
-             of a launch already live or finishing on this runner — ignored, original run \
-             left untouched"
-        );
-        return;
-    };
+    let outcome = deliver_launch(payload, delivery, ack_spooled, start_launch_task);
+    if outcome == LaunchDeliveryOutcome::Running {
+        // One live attempt and no spool: the start already settled (and, if it
+        // had to, spooled) this ack; this only shortcuts a lost one.
+        tokio::spawn(async move {
+            if pending_launches::post_launch_consumed(agent_id).await == ConsumedAnswer::Superseded
+            {
+                note_launch_superseded(agent_id, "consumed answered already_refused");
+            }
+        });
+    }
+}
+
+/// A live `spawn_requested` frame's launch: reads the spool for this one agent
+/// (live frames are rare enough to read it per frame), then the shared seam.
+fn spawn_live_launch(payload: LaunchPayload) {
+    let spooled = pending_launches::spooled_ack_agents_now();
+    let ack_spooled = spooled.contains(&payload.agent_id);
+    spawn_run_task(payload, LaunchDelivery::LiveFrame, ack_spooled);
+}
+
+/// The run task for a launch [`deliver_launch`] registered: authorize (holding
+/// through a drain), admit under machine load, ack `consumed`, run.
+fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
+    let agent_id = payload.agent_id;
     let stop = stop_registration.cancel.clone();
     tokio::spawn(async move {
         // Owned by the task: its drop removes the stop entry on every exit
@@ -2141,8 +2511,9 @@ fn spawn_run_task(payload: LaunchPayload) {
                 authz.reason().unwrap_or("no reason recorded")
             );
             warn!("agent_runtime: coord spawn-request agent_id={agent_id} NOT launched — {reason}");
-            drop(stop_registration);
-            // Report a TERMINAL outcome to coord. `run_agent_subprocess` is the
+            // Report a TERMINAL outcome to coord, and only THEN release the
+            // registration: until the report is delivered or spooled a second
+            // delivery of this agent reads `InFlight` rather than racing it. `run_agent_subprocess` is the
             // only thing that posts spawn_complete/spawn_failed, so returning
             // silently would leave coord's agent row in `spawning` forever and
             // re-dispatch the same request on every reconnect — an endless
@@ -2151,6 +2522,7 @@ fn spawn_run_task(payload: LaunchPayload) {
             // it, and here is why". (A LOAD refusal, below, is not standing and
             // is reported differently.)
             report_spawn_failed(agent_id, &reason, None, 0, None).await;
+            drop(stop_registration);
             return;
         }
         // Machine-load backstop (plan
@@ -2181,10 +2553,31 @@ fn spawn_run_task(payload: LaunchPayload) {
                 "agent_runtime: coord spawn-request agent_id={agent_id} deferred under \
                  machine load, NOT launched — {reason}"
             );
-            drop(stop_registration);
+            // Settled (delivered or spooled) BEFORE the registration is
+            // released, so a second delivery cannot start between the two;
+            // a later admission withdraws the spooled report.
             report_launch_deferral(agent_id, &reason).await;
+            drop(stop_registration);
             return;
         }
+        // ADMITTED. Recorded while the stop entry is still held, so no later
+        // delivery of this agent_id — live frame or replay — launches it again
+        // in this process (`register_launch_stop`). Any refusal of this agent
+        // spooled earlier (a `deferred_load:` report still in the outbox) is
+        // withdrawn: it is superseded, and replaying it now would tell coord a
+        // running agent never started (review finding A2).
+        //
+        // The `consumed` ack is NOT sent here. Admission is not a start: the
+        // worktree materialisation inside `run_agent_subprocess` is where most
+        // launches fail (12 of 21 in Phase 0, coord finding
+        // cb6af09b-4c16-4e75-85b5-aff1474b9e77), that failure must reach coord
+        // as `spawn-failed`, and coord ignores a `spawn-failed` that arrives
+        // after `consumed`. The ack
+        // is sent from `run_agent_subprocess` once the agent process has
+        // actually spawned ([`ack_launch_started`]).
+        note_launch_admitted(agent_id);
+        let spool = crate::session::closeout_spool::global();
+        withdraw_spooled_refusals(agent_id, spool.as_deref());
         // Armed from admission on: `run_agent_subprocess` may register a proxy
         // nonce, a live agent token and daemons, and a panic inside it must not
         // leak them. See [`AgentRunTeardown`].
@@ -2199,8 +2592,171 @@ fn spawn_run_task(payload: LaunchPayload) {
         // registering; otherwise it could strip a newer run's token, nonces and
         // daemons.
         drop(teardown);
+        // Still under the stop entry: a started launch's `consumed` ack must
+        // settle (delivered, refused or spooled) before the registration goes,
+        // then the admitted entry is removed — its only removal.
+        await_launch_ack_settled(agent_id, LAUNCH_ACK_SETTLE_WAIT).await;
+        note_launch_run_ended(agent_id);
         drop(stop_registration);
     });
+}
+
+/// Settle the launch-ledger `consumed` ack for a launch that has STARTED: its
+/// worktrees are materialised and its agent process has spawned (the point the
+/// `spawn-complete` report also marks). Bounded retry, then the durable spool
+/// ([`settle_launch_consumed`]); whatever the outcome, the admitted entry is
+/// marked settled so the run task's end can release the launch.
+///
+/// Only ever called from `run_agent_subprocess` on the first successful spawn —
+/// never at admission. coord treats `consumed` as final and ignores a later
+/// `spawn-failed`, so an ack sent before the start would swallow a
+/// materialisation failure (a worktree `add` refused with `invalid reference`
+/// was 12 of 21 launch failures in the plan's Phase 0 — coord finding
+/// `cb6af09b-4c16-4e75-85b5-aff1474b9e77`, from coord CloudWatch
+/// 2026-11-16..30), which must instead reach coord as `spawn-failed`.
+async fn ack_launch_started(agent_id: uuid::Uuid) {
+    note_launch_started(agent_id);
+    let spool = crate::session::closeout_spool::global();
+    let ack = settle_launch_consumed(
+        agent_id,
+        LAUNCH_CONSUMED_ATTEMPTS,
+        launch_deferral_retry_delay,
+        || pending_launches::post_launch_consumed(agent_id),
+        spool.as_deref(),
+    )
+    .await;
+    debug!("agent_runtime: agent_id={agent_id} consumed ack settled: {ack:?}");
+    on_ack_settled(agent_id, ack);
+}
+
+/// Record a settled ack, and stop the agent when coord answered that it had
+/// already superseded the launch.
+fn on_ack_settled(agent_id: uuid::Uuid, ack: LaunchAckSettlement) {
+    if ack == LaunchAckSettlement::Superseded {
+        note_launch_superseded(agent_id, "consumed answered already_refused");
+    }
+    note_launch_ack_settled(agent_id);
+}
+
+/// Live attempts for a started launch's `consumed` ack before it is spooled.
+/// The same bound (and 2 s / 4 s backoff) as a launch deferral report: at most
+/// three 5 s POSTs and 6 s of backoff, off the spawn path.
+const LAUNCH_CONSUMED_ATTEMPTS: u32 = 3;
+
+/// One `consumed` POST's answer
+/// ([`pending_launches::post_launch_consumed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumedAnswer {
+    /// 2xx: the ledger row is closed.
+    Delivered,
+    /// 2xx `already_refused`: coord superseded the launch. Not a delivery.
+    Superseded,
+    /// 404/409/422, or 403 naming `not_target_device`: coord's verdict on the
+    /// ack.
+    Rejected,
+    /// Anything else: retry, then spool.
+    Undelivered,
+}
+
+/// What finally became of an admitted launch's `consumed` ack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAckSettlement {
+    /// coord took it (2xx): the ledger row is closed.
+    Delivered,
+    /// coord answered `already_refused`: it superseded this launch. Never
+    /// retried, never spooled, never counted as delivered; the agent is
+    /// stopped ([`note_launch_superseded`]).
+    Superseded,
+    /// coord refused it — a 404 (a coord predating the ledger has no route),
+    /// 409, 422, or a 403 naming `not_target_device`. Its verdict; never
+    /// spooled.
+    Rejected,
+    /// Undelivered after every live attempt and written to the session outbox;
+    /// the `CoordSync` drain delivers it, and until then it bars a re-launch
+    /// across a restart.
+    Spooled,
+    /// Undelivered and no durable store (no spool installed, or its write
+    /// failed). Logged at warn.
+    Lost,
+}
+
+/// Post the `consumed` ack up to `attempts` times (retrying only the
+/// undelivered class), then settle it: still UNDELIVERED → spooled
+/// ([`crate::session::launch_consumed_spool`]). Never a single fire-and-forget
+/// POST: an ack that is neither delivered nor durably kept is what lets a
+/// restarted runner launch the same agent again.
+async fn settle_launch_consumed<P, Fut>(
+    agent_id: uuid::Uuid,
+    attempts: u32,
+    retry_delay: fn(u32) -> Duration,
+    mut post: P,
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+) -> LaunchAckSettlement
+where
+    P: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ConsumedAnswer>,
+{
+    let mut outcome = ConsumedAnswer::Undelivered;
+    for attempt in 0..attempts {
+        outcome = post().await;
+        if outcome != ConsumedAnswer::Undelivered {
+            break;
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(retry_delay(attempt)).await;
+        }
+    }
+    match outcome {
+        ConsumedAnswer::Delivered => LaunchAckSettlement::Delivered,
+        ConsumedAnswer::Superseded => LaunchAckSettlement::Superseded,
+        ConsumedAnswer::Rejected => LaunchAckSettlement::Rejected,
+        ConsumedAnswer::Undelivered => {
+            let Some(spool) = spool else {
+                warn!(
+                    "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) and NO durable spool is installed — a runner restart before coord hears it may re-launch this agent"
+                );
+                return LaunchAckSettlement::Lost;
+            };
+            match crate::session::launch_consumed_spool::spool_launch_consumed(spool, agent_id) {
+                Ok(spooled) => {
+                    warn!(
+                        "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) — spooled to the session outbox (lane {}, seq {}); the coord drain delivers it",
+                        spooled.session_id, spooled.seq
+                    );
+                    LaunchAckSettlement::Spooled
+                }
+                Err(e) => {
+                    warn!(
+                        "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) and the outbox spool FAILED ({e}) — a runner restart before coord hears it may re-launch this agent"
+                    );
+                    LaunchAckSettlement::Lost
+                }
+            }
+        }
+    }
+}
+
+/// Withdraw any spooled `spawn-failed` report for an agent being admitted
+/// ([`crate::session::spawn_report_spool::withdraw_spawn_failed`]). Best
+/// effort: a failed withdraw is logged and the stale report may still reach
+/// coord. coord's rule that `refused_at` is stamped only while `consumed_at` is
+/// unset helps only if this launch's `consumed` lands first.
+fn withdraw_spooled_refusals(
+    agent_id: uuid::Uuid,
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+) {
+    let Some(spool) = spool else {
+        return;
+    };
+    match crate::session::spawn_report_spool::withdraw_spawn_failed(spool, agent_id) {
+        Ok(0) => {}
+        Ok(n) => info!(
+            "agent_runtime: agent_id={agent_id} admitted — withdrew {n} spooled spawn-failed report(s) it supersedes"
+        ),
+        Err(e) => warn!(
+            "agent_runtime: agent_id={agent_id} admitted, but withdrawing its spooled spawn-failed report(s) failed ({e})"
+        ),
+    }
 }
 
 // =============================================================================
@@ -5062,8 +5618,9 @@ impl WorkExit {
     /// Classify the waiter's facts. A requested close wins over the code — a
     /// killed child exits non-zero, and reading that as a crash would re-deliver
     /// work its operator (or its runner's shutdown and durable restore) ended
-    /// on purpose. The close verdict is the waiter's own
-    /// (`mark_exited_was_runner_initiated`). `pane_io` reports the process's
+    /// on purpose. The close verdict is the waiter's own (the `CloseIntent`
+    /// a runner-initiated close records before its kill, read in
+    /// `terminal::session::Waiter::settled`). `pane_io` reports the process's
     /// real exit status (a signal death reads as 1 on unix, with no signal
     /// attribution), so exit 130 — the conventional interrupted-by-user status
     /// — is read as a deliberate end. A misread costs a retry, never a double.
@@ -6310,8 +6867,9 @@ impl ReplayTrigger {
     }
 }
 
-/// One pass over the pending lists: the gate-continuation list, then the
-/// work-unit dispatches. The only place either poll is called; every caller goes
+/// One pass over the pending lists: the gate-continuation list, the work-unit
+/// dispatches, then the agent launches ([`pending_launches`]). The only place
+/// any of the three polls is called; every caller goes
 /// through [`request_pending_replay`], except the backstop's wedge arm.
 ///
 /// Each poll, and each row inside one, notes a step on [`PENDING_REPLAY`], so
@@ -6321,6 +6879,8 @@ async fn pending_list_pass(device_id: uuid::Uuid) {
     poll_pending_continuations(device_id).await;
     PENDING_REPLAY.note_progress();
     poll_pending_unit_dispatches(device_id).await;
+    PENDING_REPLAY.note_progress();
+    pending_launches::poll_pending_launches(device_id).await;
 }
 
 /// How long a trigger waits for the pass it asked for, and how long the
@@ -6393,8 +6953,18 @@ async fn fetch_pending_list<T: serde::de::DeserializeOwned>(
     url: &str,
     timeout: Duration,
 ) -> Result<T, PendingListFetchError> {
-    let resp = client
-        .get(url)
+    fetch_pending_request(client.get(url), timeout).await
+}
+
+/// [`fetch_pending_list`] over a caller-built GET, for a pending list whose
+/// route needs a credential the anonymous sibling routes do not
+/// ([`pending_launches`] attaches the device JWT). Same bound, same read/parse
+/// split.
+async fn fetch_pending_request<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<T, PendingListFetchError> {
+    let resp = request
         .timeout(timeout)
         .send()
         .await
@@ -7795,6 +8365,63 @@ async fn run_gate_continuation_inner(
         }
     }
 
+    // Step 2b: which harness this continuation runs under. Resolved AFTER the
+    // claim (a refusal below is a recorded `spawn_failed`, and an outcome can
+    // only be posted against a claimed gate) and BEFORE the worktree acquire, so
+    // a refusal costs no tree. No `harness` key = Claude, untouched. An unknown
+    // or unlaunchable agent id, an unreadable `harness`, or an ACP harness on a
+    // terminal presentation is REFUSED — never a spawn of the wrong harness.
+    let acp_agent = {
+        let harness = payload.harness.clone();
+        let presentation = payload.presentation;
+        let resolved = spawn_blocking_tracked(move || {
+            acp_continuation::resolve_harness_request(
+                harness.as_ref(),
+                presentation,
+                &crate::settings::get_ai_settings().acp_agents,
+                crate::acp_session::resolve_program,
+            )
+        })
+        .await;
+        match resolved {
+            Ok(Ok(agent)) => agent,
+            Ok(Err(refusal)) => {
+                let detail = refusal.detail();
+                warn!(
+                    "agent_runtime: gate-continuation refused: {detail} (anchor_key={:?})",
+                    payload.anchor_key
+                );
+                if let ConsumeTarget::Gate(gate_id, _) = consume_target {
+                    post_spawn_outcome(
+                        gate_id,
+                        device_id,
+                        ContinuationOutcome::SpawnFailed,
+                        Some(first_line(&detail)),
+                        None,
+                    )
+                    .await;
+                }
+                return Err(anyhow::anyhow!(detail));
+            }
+            Err(join) => {
+                // The resolver panicked or the pool is gone: UNKNOWN, so refuse
+                // rather than guess a harness.
+                let detail = format!("harness_unresolvable: {join}");
+                if let ConsumeTarget::Gate(gate_id, _) = consume_target {
+                    post_spawn_outcome(
+                        gate_id,
+                        device_id,
+                        ContinuationOutcome::SpawnFailed,
+                        Some(first_line(&detail)),
+                        None,
+                    )
+                    .await;
+                }
+                return Err(anyhow::anyhow!(detail));
+            }
+        }
+    };
+
     // Step 3: acquire a device-local worktree (+ claim heartbeat). The `ctx`
     // owns the claim heartbeat task. For the HEADLESS path it stays bound here
     // so its heartbeat runs for the whole subprocess and the claim releases on
@@ -7889,6 +8516,9 @@ async fn run_gate_continuation_inner(
     // STARTED and had already exited by its start verdict, whose exit path is
     // fired below only after `spawned` is posted.
     let mut exited_terminal: Option<String> = None;
+    // Set when the ACP arm already posted `spawned` (at session start) and its
+    // own verdict: Step 4 must not post a second `spawned` over it.
+    let mut acp_arm_reported = false;
     let result: anyhow::Result<Option<uuid::Uuid>> = match payload.presentation {
         Presentation::Terminal => {
             info!("agent_runtime: gate-continuation presentation=terminal agent_id={agent_id}");
@@ -7927,21 +8557,61 @@ async fn run_gate_continuation_inner(
                 &workdir,
                 no_worktree_cause.as_deref(),
             );
-            // Known lag, accepted: the headless fn returns only after the child
-            // EXITS, so on this presentation the `spawned` outcome — and the
-            // session id with it — reaches coord at exit rather than at spawn.
-            // Headless continuations are rare and the binding is still correct,
-            // just late; when `spawned` is posted is deliberately unchanged.
-            let res = run_continuation_headless(
-                agent_id,
-                &workdir,
-                &headless_prompt,
-                reservation,
-                pinned_session_id,
-                ctx,
-                &payload.launch,
-            )
-            .await;
+            // The gate this continuation reports its outcome against: a real
+            // gate row only (a work-unit dispatch has none).
+            let gate_identity = reportable_gate_id(&payload).map(|gate_id| {
+                crate::commands::terminal::GateIdentity {
+                    gate_id,
+                    consuming_device_id: device_id,
+                }
+            });
+            let harness = match acp_agent.as_ref() {
+                None => HeadlessHarness::ClaudeCli,
+                Some(agent) => acp_continuation::select_headless_harness(
+                    Some(agent),
+                    &workdir,
+                    acp_continuation::acp_launch_env(agent, gate_identity).await,
+                ),
+            };
+            let res = match harness {
+                // Known lag, accepted: the headless fn returns only after the
+                // child EXITS, so on this presentation the `spawned` outcome —
+                // and the session id with it — reaches coord at exit rather
+                // than at spawn. Headless continuations are rare and the
+                // binding is still correct, just late; when `spawned` is posted
+                // is deliberately unchanged.
+                HeadlessHarness::ClaudeCli => {
+                    run_continuation_headless(
+                        agent_id,
+                        &workdir,
+                        &headless_prompt,
+                        reservation,
+                        pinned_session_id,
+                        ctx,
+                        &payload.launch,
+                    )
+                    .await
+                }
+                // The ACP arm posts `spawned` itself at SESSION START (an ACP
+                // agent does not exit at `end_turn`, so "at exit" would be
+                // never) and its own verdict at the end.
+                HeadlessHarness::Acp(launch) => {
+                    acp_continuation::run_continuation_acp(
+                        acp_continuation::AcpArm {
+                            agent_id,
+                            workdir: workdir.clone(),
+                            prompt: headless_prompt.clone(),
+                            acp_id: acp_agent.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
+                            launch,
+                            gate: gate_identity,
+                        },
+                        reservation,
+                        ctx,
+                    )
+                    .await
+                }
+            };
+            acp_arm_reported = matches!(res, Ok(HeadlessExit::Acp));
             presentation_bindable_session(PresentationResult::Headless(res), pinned_session_id)
         }
     };
@@ -7959,6 +8629,9 @@ async fn run_gate_continuation_inner(
 
     // Step 4: ack (best-effort) from the actual result, per consume target.
     match consume_target {
+        // The ACP arm posted `spawned` at session start and its own verdict at
+        // the end; posting `spawned` again over a `work_unreported` is refused.
+        ConsumeTarget::Gate(_, _) if acp_arm_reported => {}
         ConsumeTarget::Gate(gate_id, _) => {
             let resolution = spawn_resolution_outcome(&result);
             post_spawn_outcome(
@@ -8069,13 +8742,17 @@ enum HeadlessExit {
     /// A non-zero exit — the child did not exit cleanly; it still counts as
     /// `spawned`, but its id is NOT bound on coord.
     NonZero,
+    /// The run was an ACP agent's (`HeadlessHarness`). The arm posted `spawned`
+    /// at session start and its own verdict at the end, so Step 4 posts nothing,
+    /// and there is no Claude session id to bind: the agent minted its own.
+    Acp,
 }
 
 /// The session id the `spawned` outcome may bind for a headless child.
 fn headless_bindable_session(exit: HeadlessExit, pinned: uuid::Uuid) -> Option<uuid::Uuid> {
     match exit {
         HeadlessExit::Clean => Some(pinned),
-        HeadlessExit::NonZero => None,
+        HeadlessExit::NonZero | HeadlessExit::Acp => None,
     }
 }
 
@@ -10160,6 +10837,23 @@ fn headless_continuation_bound_port(resolve: impl FnOnce() -> Option<u16>) -> Op
     port
 }
 
+/// Which harness a HEADLESS gate continuation runs under, chosen in the headless
+/// arm of `run_gate_continuation_inner` beside [`spawn_claude_child`].
+///
+/// `ClaudeCli` is the default, so behaviour is unchanged unless a continuation
+/// asked for an ACP agent (`harness: {"acp": "<id>"}`). An `Acp` harness paired
+/// with `Presentation::Terminal` is refused before it ever gets here
+/// ([`acp_continuation::resolve_harness_request`]).
+///
+/// Phase 4 of plan `2026-11-13-acp-client-lane-for-acp-native-clis` folds this
+/// into `CliProfile.structured_lane` once runner PR #1990 lands.
+enum HeadlessHarness {
+    /// `claude -p` as a tokio child ([`run_continuation_headless`]).
+    ClaudeCli,
+    /// An ACP-native agent CLI over stdio ([`acp_continuation::run_continuation_acp`]).
+    Acp(crate::acp_session::AcpLaunch),
+}
+
 /// Run a gate continuation as a headless `claude` child (the existing
 /// subprocess flow), posting `spawn-complete` on first successful spawn and
 /// `spawn-failed` on a non-zero / failed exit. Mirrors the agent-spawn path's
@@ -10872,6 +11566,35 @@ async fn run_agent_subprocess(
     }
     let pinned_config_dir = pinned_account.as_ref().map(|a| a.config_dir.clone());
 
+    // Step 0a: the harness this spawn asks for (`{"acp": "<id>"}`), refused
+    // here — before any credential mint or worktree — when this device cannot
+    // run it. Never a silent Claude fallback. An agent spawn is always headless.
+    let acp_agent = {
+        let harness = payload.harness.clone();
+        let resolved = spawn_blocking_tracked(move || {
+            acp_continuation::resolve_harness_request(
+                harness.as_ref(),
+                Presentation::Headless,
+                &crate::settings::get_ai_settings().acp_agents,
+                crate::acp_session::resolve_program,
+            )
+        })
+        .await;
+        let refusal = match resolved {
+            Ok(Ok(agent)) => Ok(agent),
+            Ok(Err(refusal)) => Err(refusal.detail()),
+            Err(join) => Err(format!("harness_unresolvable: {join}")),
+        };
+        match refusal {
+            Ok(agent) => agent,
+            Err(detail) => {
+                warn!("agent_runtime: agent_id={agent_id} NOT launched — {detail}");
+                report_spawn_failed(agent_id, &detail, None, 0, primary_push_ref.as_deref()).await;
+                return Err(anyhow::anyhow!(detail));
+            }
+        }
+    };
+
     // Step 0b: mint this agent's credential against coord's credential door —
     // BEFORE materializing anything, so a refused credential costs no
     // worktrees, and before the token slot below is registered, so nothing
@@ -11160,7 +11883,45 @@ async fn run_agent_subprocess(
         // Stop requested during a restart back-off (or before the first spawn):
         // bail without (re)spawning.
         if stop.is_cancelled() {
-            final_reason = Some("stopped by operator before (re)spawn".to_string());
+            final_reason = Some(if launch_was_superseded(payload.agent_id) {
+                COORD_CLOSED_LAUNCH_REASON.to_string()
+            } else {
+                "stopped by operator before (re)spawn".to_string()
+            });
+            // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
+            break;
+        }
+        // An ACP spawn runs ONCE under the ACP arm: no Claude session pin, no
+        // restart loop (a partially-run agent session is not safely replayable).
+        if let Some(agent) = acp_agent.as_ref() {
+            match acp_continuation::run_agent_spawn_acp(
+                payload.agent_id,
+                &primary_wt,
+                &payload.initial_prompt,
+                agent,
+                coord_mcp,
+                primary_push_ref.as_deref(),
+                &stop,
+            )
+            .await
+            {
+                acp_continuation::AcpSpawnEnd::Clean => {
+                    child_ever_started = true;
+                    final_exit_code = Some(0);
+                }
+                acp_continuation::AcpSpawnEnd::Stopped => {
+                    child_ever_started = true;
+                    final_reason =
+                        Some("stopped by operator (events.agent.stop_requested)".to_string());
+                }
+                acp_continuation::AcpSpawnEnd::Failed {
+                    reason,
+                    child_started,
+                } => {
+                    child_ever_started |= child_started;
+                    final_reason = Some(reason);
+                }
+            }
             // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             break;
         }
@@ -11183,6 +11944,14 @@ async fn run_agent_subprocess(
         .await
         {
             Ok((mut child, preconditions)) => {
+                // The launch has STARTED — worktrees materialised, agent
+                // process spawned — for the first time: settle coord's
+                // launch-ledger `consumed` ack now, and never earlier (see
+                // [`ack_launch_started`]). Detached, so the child's stdout pump
+                // is never held behind the ack's bounded retry.
+                if !child_ever_started {
+                    tokio::spawn(ack_launch_started(payload.agent_id));
+                }
                 child_ever_started = true;
                 let pid = child.id().map(|p| p as i64);
                 // Exempt this headless child from the session-tracking health
@@ -11202,8 +11971,21 @@ async fn run_agent_subprocess(
                     tokio::spawn(report_session_launched(payload.agent_id, session));
                 }
                 if restarts == 0 {
-                    report_spawn_complete(payload.agent_id, pid, None, primary_push_ref.as_deref())
-                        .await;
+                    let superseded = report_spawn_complete(
+                        payload.agent_id,
+                        pid,
+                        None,
+                        primary_push_ref.as_deref(),
+                    )
+                    .await;
+                    if superseded {
+                        // Cancels `stop`: the select below kills the child and
+                        // breaks without a restart, as for a coord stop.
+                        note_launch_superseded(
+                            payload.agent_id,
+                            "spawn-complete answered 409 superseded",
+                        );
+                    }
                 } else {
                     info!(
                         "agent_runtime: restart {restarts} succeeded agent_id={}",
@@ -11238,8 +12020,11 @@ async fn run_agent_subprocess(
                         if let Some(p) = health_pid {
                             crate::session::tracking_health::unregister_headless_claude_pid(p);
                         }
-                        final_reason =
-                            Some("stopped by operator (events.agent.stop_requested)".to_string());
+                        final_reason = Some(if launch_was_superseded(payload.agent_id) {
+                            COORD_CLOSED_LAUNCH_REASON.to_string()
+                        } else {
+                            "stopped by operator (events.agent.stop_requested)".to_string()
+                        });
                         // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
                         break;
                     }
@@ -11323,7 +12108,12 @@ async fn run_agent_subprocess(
     // holding nothing but the runner's provisioning.
     remove_unspawned_launch_trees(
         payload.agent_id,
-        launch_trees_to_remove(added_trees, child_ever_started),
+        // A superseded launch's trees are removed as a refused launch's are
+        // (the remover still keeps any tree with a commit or dirty work).
+        launch_trees_to_remove(
+            added_trees,
+            child_ever_started && !launch_was_superseded(payload.agent_id),
+        ),
         false,
         final_reason,
     )
@@ -13103,14 +13893,19 @@ fn continuation_dispatch_allocation(
         .filter(|id| *id != own_agent_id)
 }
 
+/// Returns `true` only when coord answered `409 {"error":"superseded"}`: it had
+/// already read this launch as not started, superseded it and revoked its
+/// tokens ([`spawn_complete_superseded`]). The coord-launch caller then stops
+/// the agent ([`note_launch_superseded`]); the gate-continuation callers have
+/// no launch ledger row and ignore it.
 async fn report_spawn_complete(
     agent_id: uuid::Uuid,
     pid: Option<i64>,
     note: Option<&str>,
     push_ref: Option<&str>,
-) {
+) -> bool {
     let Some(base) = connected_coord_base() else {
-        return;
+        return false;
     };
     let (phase, pr_context) = if spawn_outcome_enrichment_enabled() {
         (
@@ -13128,7 +13923,7 @@ async fn report_spawn_complete(
     };
     let url = format!("{base}/agents/{agent_id}/spawn-complete");
     let Some(client) = crate::coord_http::coord_client() else {
-        return;
+        return false;
     };
     // coord-tenant-scope(session-noop): agent_id is a parameter; spawn-complete only flips agent_worktrees.status by agent_id, persists no tenant and takes no auth extractor. Nothing to thread. Terminal.
     match crate::auth::attach_device_auth(client.post(&url))
@@ -13139,15 +13934,28 @@ async fn report_spawn_complete(
     {
         Ok(resp) if resp.status().is_success() => {
             info!("agent_runtime: spawn-complete posted agent_id={agent_id}");
+            false
         }
         Ok(resp) => {
-            warn!(
-                "agent_runtime: spawn-complete POST agent_id={agent_id} returned {}",
-                resp.status()
-            );
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!("agent_runtime: spawn-complete POST agent_id={agent_id} returned {status}");
+            spawn_complete_superseded(status.as_u16(), &body)
         }
-        Err(e) => warn!("agent_runtime: spawn-complete POST agent_id={agent_id} failed: {e:#}"),
+        Err(e) => {
+            warn!("agent_runtime: spawn-complete POST agent_id={agent_id} failed: {e:#}");
+            false
+        }
     }
+}
+
+/// Is this `spawn-complete` answer coord's supersession of the launch —
+/// exactly `409` with `{"error":"superseded"}`? Any other 409 (or body) is not.
+fn spawn_complete_superseded(status: u16, body: &str) -> bool {
+    status == 409
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|v| v.get("error").and_then(|e| e.as_str()) == Some("superseded"))
 }
 
 /// Report a spawn that produced **no output at all** inside the bounded window,
@@ -13618,6 +14426,101 @@ fn spool_undelivered_report(
 
 #[cfg(test)]
 mod tests {
+    /// ARMING TEST (plan
+    /// 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
+    /// Phase 1.3): a launch coord lists on `GET /coord/agents/pending-launches`
+    /// is LAUNCHED by the runner's pending-list pass — the one entry every
+    /// replay trigger (WS connect, backstop tick, runtime-ready,
+    /// capacity-freed) reaches. Entered exactly where the population enters:
+    /// `request_pending_replay` (the WS-connect trigger, through the
+    /// coalescer), against a local stand-in for coord that serves one
+    /// pending launch row for this device. The launch registers its stop token
+    /// the moment the pass hands it to the launch seam, so a stop request for
+    /// the listed agent finds it. Without the replay the pass never asks for
+    /// pending launches, nothing registers, and the stop finds no agent.
+    #[tokio::test]
+    async fn a_pending_launch_row_is_launched_by_the_pending_list_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let amb = crate::test_env::isolated_ambient();
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let row = serde_json::json!({
+            "pending": [{
+                "agent_id": agent,
+                "payload": {
+                    "agent_id": agent,
+                    "target_device_id": device,
+                    "worktrees": [],
+                    "jwt": "",
+                    "jwt_exp": 0,
+                    "initial_prompt": "arming probe",
+                    "claim_token": format!("agent:{agent}"),
+                },
+            }],
+            "total": 1,
+        })
+        .to_string();
+
+        // A stand-in coord: the pending-launches route serves the row, every
+        // other pending list is empty, and any report is accepted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let launches_served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = launches_served.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let row = row.clone();
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = if target.starts_with("/coord/agents/pending-launches") {
+                        served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        row
+                    } else if target.starts_with("/coord/agents/pending-") {
+                        r#"{"pending":[],"total":0}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        std::env::set_var("COORD_HTTP_URL", format!("http://{addr}"));
+
+        // The WS-connect trigger, through the one coalescer every trigger uses;
+        // wait (bounded) for the pass it asked for to finish.
+        request_pending_replay(
+            device,
+            ReplayTrigger::Connect,
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(60), PENDING_REPLAY.idle())
+            .await
+            .expect("the replay settled");
+
+        let registered = request_agent_stop(agent);
+        let served = launches_served.load(std::sync::atomic::Ordering::SeqCst);
+        drop(amb);
+        assert!(
+            registered,
+            "the pending launch row was not launched by the pass (pending-launches served {served} time(s))"
+        );
+    }
+
     /// Serve one HTTP response, `head` then `tail` after `gap`, on an ephemeral
     /// port, and return its URL.
     async fn serve_in_two_parts(
@@ -13834,9 +14737,21 @@ mod tests {
                 "{poll} notes a step per row: {loop_body}"
             );
         }
+        assert_eq!(
+            pass.matches("PENDING_REPLAY.note_progress();").count(),
+            2,
+            "pending_list_pass notes a step between each of its three polls: {pass}"
+        );
+        // The agent-launch poll lives in its own module; it runs only inside
+        // the pass (its per-row step is pinned in that module's tests).
         assert!(
-            pass.contains("PENDING_REPLAY.note_progress();"),
-            "pending_list_pass notes a step between its polls: {pass}"
+            pass.contains("pending_launches::poll_pending_launches(device_id).await"),
+            "the agent-launch replay runs inside pending_list_pass: {pass}"
+        );
+        assert_eq!(
+            calls("poll_pending_launches"),
+            1,
+            "poll_pending_launches is called outside pending_list_pass"
         );
         assert_eq!(
             calls("pending_list_pass"),
@@ -15767,6 +16682,7 @@ mod tests {
             correlation_topic: Some("my-coordination-topic".to_string()),
             account: None,
             launch: LaunchFrame::default(),
+            harness: None,
         };
         let serialized = serde_json::to_value(serde_json::json!({
             "channel": format!("events.agent.spawn_requested.{}", payload.target_device_id),
@@ -19573,6 +20489,7 @@ mod tests {
             retry: None,
             allocation: None,
             launch: LaunchFrame::default(),
+            harness: None,
         };
         let workdir = std::env::temp_dir().to_string_lossy().to_string();
         let res = run_continuation_terminal(
@@ -23793,6 +24710,7 @@ mod tests {
                 retry: None,
                 allocation: None,
                 launch: LaunchFrame::default(),
+                harness: None,
             }
         }
         let gate = uuid::Uuid::now_v7();
@@ -24563,7 +25481,7 @@ mod tests {
                 "evaluate_continuation_guard_live",
                 body_of("fn evaluate_continuation_guard_live("),
             ),
-            ("spawn_run_task", body_of("fn spawn_run_task(")),
+            ("start_launch_task", body_of("fn start_launch_task(")),
         ] {
             assert!(
                 body.contains("crate::resource_guard::AdmissionReading::live"),

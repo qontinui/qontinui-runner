@@ -690,6 +690,16 @@ reviewed = [
     "\"pwsh\",",
 ]
 
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/mcp/test_fixtures/pending_message_seam.rs"
+symbol = "pane_command"
+disposition = "dev_only_surface"
+note = "The debug-build test seam's bare-shell pane (POST /ui-bridge/test/open-bound-terminal): cmd.exe on Windows, sh elsewhere — a cfg!(windows) branch with a non-Windows sibling, compiled only under debug_assertions / the test-fixtures feature."
+reviewed = [
+    "\"cmd.exe\".to_string(),",
+]
+
 # Plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap
 # Phase 5: the PowerShell/WMI process-table reads became the FALLBACK behind the
 # in-process provider (src/process_capture/process_table.rs), whose platform
