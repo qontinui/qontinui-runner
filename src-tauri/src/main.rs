@@ -137,6 +137,8 @@ mod egress; // Plan 2026-10-10-spec-front-end-phase-9-generic-boundary Phase 7 �
 mod runner_close_sites;
 #[cfg(test)]
 mod runner_spawn_sites;
+#[cfg(test)]
+mod spawn_key_guard;
 // `embedded_pg` lives in the LIB crate as of P4 (lib-side consumers need it).
 // Re-bound here as `pub(crate)` so every existing `crate::embedded_pg::...`
 // path in this binary - including mcp_api.rs's /health reporting - keeps
@@ -286,6 +288,7 @@ mod scheduler_probe;
 mod scheduler_remote_agent;
 mod scheduler_script;
 mod scheduler_service;
+mod scheduler_start_recheck;
 mod schema_registry;
 mod screen;
 mod sd_notify; // Plan 2026-10-19 ci-node Phase 2b — systemd READY/WATCHDOG, readiness-gated
@@ -313,6 +316,7 @@ mod model_gateway;
 // the very top of `main()` so early-init crashes (DB connect, Tauri builder,
 // axum router construction) write a `runner-panic.log` the supervisor can
 // pick up. Must come before any module that panics during static init.
+mod generation_rules;
 mod skills;
 mod slash_commands;
 /// The synchronous steps of a session spawn (the PTY create, the session-cwd
@@ -1808,6 +1812,19 @@ fn main() {
     // `outbound_net::log_startup_posture` in `run_app`.
     qontinui_runner_lib::outbound_net::apply_profile_environment_at_startup();
 
+    // Take every listening socket handed to this process through the
+    // `sd_listen_fds(3)` protocol (a systemd socket unit, or a predecessor's
+    // handoff) and REMOVE `LISTEN_PID` / `LISTEN_FDS` / `LISTEN_FDNAMES`, so no
+    // child believes the fds are its own; each taken fd is marked
+    // close-on-exec. HERE, beside the other environment writes, because
+    // removing a variable is sound only while no other thread exists. Nothing
+    // is validated or served yet, and nothing is logged (logging does not
+    // exist); `run_app` logs the outcome and starts answering an adopted API
+    // listener. Plan
+    // `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+    // Phase 2.
+    qontinui_runner_lib::listeners::adopt_inherited_at_startup();
+
     // Install the startup-panic hook FIRST, before any other setup. Panics
     // during early init (database connection, Tauri builder, axum router
     // construction) would otherwise vanish — the process exits with code 1
@@ -1901,6 +1918,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // N, source, mallopt's return code. An attempt, not proof; the health
     // monitor's `allocator` line carries the arena count that shows it holds.
     qontinui_runner_lib::malloc_tuning::log_startup_attempt();
+
+    // What `main` took from LISTEN_FDS before logging existed, then — when an
+    // `api` listener was inherited — start answering it NOW, on the dedicated
+    // API runtime, with 503 RUNNER_BOOTING until `mcp_api::start_server`
+    // installs the router. Under a socket unit every connect made while this
+    // process boots is already queued on that socket; accepting it this early
+    // turns a silent wait into an answer. A plain launch inherits nothing and
+    // this is a no-op, so the normal boot path is unchanged.
+    qontinui_runner_lib::listeners::log_startup_adoption();
+    mcp_api::start_early_api_if_inherited();
 
     // Best-effort live crash writer for the CATCHABLE subset (Windows
     // deliverable structured exceptions). The panic hooks above already write
@@ -2695,8 +2722,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // Plan 2026-05-22-coord-native-session-coordination Phase 2 — the unified
     // Session primitive's PTY/Claude-CLI transports reach this manager via
     // `app.state::<Arc<TerminalManager>>()` inside `.setup(...)` so it stays
-    // shared with the legacy `terminal_*` Tauri commands until Phase 9
-    // collapses both paths.
+    // shared with the `terminal_*` Tauri commands — by design, since those
+    // became coord-native in place (`commands/terminal/coord_wiring.rs`).
     let terminal_manager = Arc::new(terminal::TerminalManager::new());
 
     // Create shared AppState for both Tauri and MCP API
@@ -2790,6 +2817,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         prehydration_cache: Arc::new(
             crate::unified_workflow_executor::prehydration::PrehydrationCache::new(),
         ),
+        pending_close_mode: crate::terminal::PendingCloseMode::default(),
     });
     let mcp_app_state = shared_app_state.clone();
     let mcp_rag_state = rag_state.clone();
@@ -5843,9 +5871,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     automation_stack::run_periodic().await;
                 });
 
-                // Plan §Phase 3/7/10 — start the coord-sync background loops
-                // (drain, heartbeat, Phase 7 handoff receiver, Phase 10
-                // cutover-flag poll). `.setup()` runs synchronously with no
+                // Plan §Phase 3/7 — start the coord-sync background loops
+                // (drain, heartbeat, Phase 7 handoff receiver, remote attach
+                // and create polls). `.setup()` runs synchronously with no
                 // ambient Tokio reactor, so these helpers' internal
                 // `tokio::spawn` panics ("there is no reactor running, must be
                 // called from the context of a Tokio 1.x runtime"). Wrap the
@@ -5856,15 +5884,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 //   Phase 7 receiver subscribes to coord's `/ws` Redis fan-out
                 //   (`qontinui.sessions.*`) + a one-shot on-(re)connect catch-up
                 //   GET, materializing each handoff_request as a child session.
-                //   Phase 10 flag-poll always spawns and re-reads the
-                //   machine.json `active_tenant_id` every tick (unpinned →
-                //   it asks coord nothing), so a tenant switch is followed
-                //   without a restart; dual-write stays off until that
-                //   tenant's `session_coordination_enabled` flips.
-                //   Multi-tenant (Phase 8b) disposition: the flag-poll is a
-                //   DEVICE-scoped surface — it polls the PINNED tenant's
-                //   policy and presents that tenant's own device-JWT slot
-                //   (`tenant_policy_scope`).
                 let loop_registry = registry.clone();
                 tauri::async_runtime::spawn(async move {
                     let _drain = loop_registry.coord_sync().start_drain_task();
@@ -5885,7 +5904,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     // Phase 3b).
                     let _create_poll =
                         session::create::start_poll_task(loop_registry.clone());
-                    let _flag_poll = loop_registry.coord_sync().start_flag_poll_task();
                 });
                 app.manage(registry);
                 // The AppHandle (set above) and the SessionRegistry (just
@@ -7386,6 +7404,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // of WIP-ref capture and silently lose stashed work.
                 let worker_app_handle = window.app_handle().clone();
                 let worker_app_state = app_state.inner().clone();
+                // Taken HERE, once per main-window `CloseRequested`: the
+                // close-request door stages a handoff just before its
+                // `window.close()`, and taking it empties the slot, so a
+                // later X click can never inherit it. No staged mode (the
+                // window X) is `Kill` (plan
+                // `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1).
+                let close_mode = worker_app_state.pending_close_mode.take();
+                debug_lifecycle::log_lifecycle(
+                    "SHUTDOWN",
+                    &format!("Close mode for this teardown: {close_mode:?}"),
+                );
                 std::thread::spawn(move || {
                     // ── ONE teardown per process, across BOTH doors ──
                     //
@@ -7438,6 +7467,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         &worker_app_handle,
                         &worker_app_state,
                         &budget,
+                        close_mode,
                     );
 
                     // ── Explicit exit request, anchored to WORKER COMPLETION ──

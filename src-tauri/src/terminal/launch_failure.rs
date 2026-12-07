@@ -398,6 +398,9 @@ fn closed_session(outcome: &CloseOutcome) -> Option<&str> {
         // respawn replays it later through its own close, whose outcome is
         // the one that says what closed.
         | CloseOutcome::HeldInFlight { .. }
+        // A handed-off terminal's process lives on in its PTY holder: the
+        // close was refused, nothing closed.
+        | CloseOutcome::TerminalHandedOff { .. }
         | CloseOutcome::NotFound { .. } => None,
     }
 }
@@ -561,6 +564,11 @@ mod tests {
         let native =
             f("status=127 waited=0 error=PermissionDenied settings=true user_session_id=false");
         assert!(native.settings && !native.user_chose_session);
+        // The .cmd shim's extra `capture_failed=` token is skipped too.
+        let cmd = f(
+            "user_session_id=true settings=true mcp_config=false pinned=true capture_failed=true",
+        );
+        assert!(cmd.settings && cmd.user_chose_session);
         let none = f("waited=10 stub=true");
         assert!(!none.settings && !none.user_chose_session);
         let near_miss = f("settingsx=true settings=TRUE user_session_id=1 user_session_id_=true");
