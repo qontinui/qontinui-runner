@@ -949,7 +949,7 @@ impl StepExecutor {
                 None,
             );
 
-            let (success, error, screenshot_path, _output_data) =
+            let (success, error, screenshot_path, output_data) =
                 self.execute_single_step(step).await;
 
             let final_screenshot = screenshot_path;
@@ -1056,7 +1056,10 @@ impl StepExecutor {
                     ui_bridge_action: step.ui_bridge_action.clone(),
                 },
                 verification_details: None,
-                output_data: None,
+                // Carried so a run's results expose what each handler
+                // reported — `spec_check_phase_result` builds the
+                // `workflow_verification_phase_results` row from it.
+                output_data,
                 required: step.required,
                 resolved_inputs: None,
                 extracted_values: None,
