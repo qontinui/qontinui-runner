@@ -660,7 +660,12 @@ fn read_from(cell: &Mutex<Option<PublishedReadiness>>, now: Instant) -> Readines
 /// reported but never feeds `safe_to_restart`.
 pub fn census_verdict(report: &TrackingHealthReport, now_ms: i64) -> RestartReadiness {
     restart_readiness::build_verdict(
-        Some(restart_readiness::terminal_plane_from(report, &[], now_ms)),
+        Some(restart_readiness::terminal_plane_from(
+            report,
+            &[],
+            &std::collections::HashMap::new(),
+            now_ms,
+        )),
         Some(restart_readiness::headless_plane_from(report)),
         Some(restart_readiness::holder_plane_from(report)),
         Some(restart_readiness::ai_plane_from(
