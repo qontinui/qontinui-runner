@@ -211,6 +211,7 @@ export function RemoteTabEndAction({ tab }: { tab: TerminalTab }) {
           setOpen(true);
         }}
         data-ui-bridge-id={remoteTabEndId(tab.id)}
+        data-ui-bridge-persist="true"
         className="p-1 rounded text-[#565f89] hover:text-[#e0af68] hover:bg-[#e0af68]/10 transition-colors"
         title={`End this session on ${deviceLabel} (graceful /exit, confirmed first). Close only detaches.`}
         aria-label="End on remote session"
