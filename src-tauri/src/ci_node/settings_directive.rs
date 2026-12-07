@@ -57,6 +57,16 @@
 //!   has hit `os error 112` for real.
 //! * **`enabled` is not special-cased.** A directive that fails validation
 //!   turns nothing on — the previous settings stand, untouched.
+//! * **`canonical_converge` is kept when absent.** It is the one key whose
+//!   absence (or `null`) does not mean "the runner's default": it KEEPS the
+//!   grant this device already holds, while an explicit `true` grants and an
+//!   explicit `false` revokes. No producer states the key, so "absent = false"
+//!   made every web save — and, since the directive replays on connect, every
+//!   reconnect — revoke a grant the owner had set. Keeping cannot widen
+//!   anything: the kept value is one this device already holds (plan
+//!   `2026-11-28-a-coord-relayed-ci-node-directive-revokes-the-canonical-convergence-grant`,
+//!   D1). The applied log line says which happened: `canonical_converge=<v>
+//!   (kept|set)`.
 //!
 //! # When the change takes effect
 //!
@@ -73,6 +83,9 @@
 //!   fleet heartbeat/budget POST, not instantly.
 //! * `enabled` — consulted by `admission::submit` per dispatch, so DISABLING is
 //!   effective immediately for admission purposes.
+//! * `canonical_converge` — read by the executor's canonical gate per dispatch,
+//!   so a grant or revoke governs the **next dispatch**; a build already past
+//!   that gate is not affected. A directive without the key changes nothing.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
@@ -96,8 +109,11 @@ const MIN_FREE_DISK_GB_MAX: u64 = 100_000;
 
 /// Wire shape of the settings directive. Unknown keys are tolerated (coord also
 /// sends `machine_id` / `requested_at`, which are correlation aids, not
-/// settings); every settings key defaults to the RUNNER'S OWN default so a lean
-/// or truncated payload can only narrow what this device will do.
+/// settings). Every settings key defaults to the RUNNER'S OWN default, except
+/// `canonical_converge`, whose absence keeps the device's current grant (plan
+/// `2026-11-28-a-coord-relayed-ci-node-directive-revokes-the-canonical-convergence-grant`,
+/// D1). So a lean or truncated payload can narrow what this device will do, or
+/// keep it, but never widen it.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CiSettingsDirective {
     #[serde(default)]
@@ -114,14 +130,22 @@ pub(crate) struct CiSettingsDirective {
     pub min_free_disk_gb: u64,
     /// May a dispatch converge this box's global toolchains toward canonical?
     ///
-    /// `#[serde(default)]` = FALSE, and that default is the contract with a
-    /// web build that predates this field: a directive that does not mention
-    /// it turns convergence OFF rather than leaving whatever was there. That
-    /// is the same direction every other field here runs — a directive states
-    /// the whole desired config, so an omitted grant is an absent grant, never
-    /// an inherited one.
+    /// `None` (the key absent, or `null`) KEEPS the grant this device already
+    /// holds; `Some(true)` grants and `Some(false)` revokes. [`validate`]
+    /// resolves `None` against the on-disk settings it is handed.
+    ///
+    /// This one field is the exception to "a directive states the whole
+    /// desired config". That contract assumed every producer states the field,
+    /// and none does, so under "omitted = false" every routine save of the
+    /// machine's CI-node config from qontinui-web REVOKED a grant the owner
+    /// had set, as a side effect of an unrelated edit — and the connect-time
+    /// replay of the stored directive repeated that revoke on every reconnect.
+    /// Keeping on absence cannot widen anything, because the kept value is one
+    /// this device already holds. A remote `Some(true)` is accepted (plan D2):
+    /// the same directive already sets `enabled` and `repo_allowlist`, which
+    /// are at least as powerful.
     #[serde(default)]
-    pub canonical_converge: bool,
+    pub canonical_converge: Option<bool>,
     /// The web `devenv_machines.id` this config was saved against. Logged only
     /// — it is a correlation aid for the owner reading runner logs next to the
     /// dashboard, and grants nothing.
@@ -244,11 +268,17 @@ fn entry_charset_ok(entry: &str) -> bool {
     segment_ok(first) && second.map(segment_ok).unwrap_or(true)
 }
 
-/// PURE validation: directive → the `CiNodeSettings` that would be persisted,
-/// or the first rejection. No filesystem, no globals — this is the unit under
-/// test, and it is the function that actually protects the machine.
+/// PURE validation: directive + the device's `current` CI-node settings → the
+/// `CiNodeSettings` that would be persisted, or the first rejection. No
+/// filesystem, no globals — this is the unit under test, and it is the
+/// function that actually protects the machine.
+///
+/// `current` is read only to resolve a field the directive leaves to the
+/// device (today `canonical_converge`, when the key is absent); every other
+/// settings field comes from the directive alone.
 pub(crate) fn validate(
     directive: &CiSettingsDirective,
+    current: &CiNodeSettings,
 ) -> Result<CiNodeSettings, DirectiveRejection> {
     if let Some(n) = directive.max_concurrent_builds {
         if !(MAX_CONCURRENT_BUILDS_MIN..=MAX_CONCURRENT_BUILDS_MAX).contains(&n) {
@@ -298,11 +328,14 @@ pub(crate) fn validate(
         max_concurrent_builds: directive.max_concurrent_builds,
         repo_allowlist: allowlist,
         min_free_disk_gb: directive.min_free_disk_gb,
-        // No range to check — it is a boolean grant. What it needs instead is
-        // for the ABSENT case to land on false, which the serde default above
-        // guarantees, and for it to be un-settable from a repo, which it is:
-        // this struct is only ever built from an owner-authored directive.
-        canonical_converge: directive.canonical_converge,
+        // No range to check — it is a boolean grant. An ABSENT key keeps the
+        // grant this device already holds (D1), so a directive that does not
+        // mention it can neither revoke one nor invent one; only an explicit
+        // value changes it. It stays un-settable from a repo: this struct is
+        // only ever built from an owner-authored directive.
+        canonical_converge: directive
+            .canonical_converge
+            .unwrap_or(current.canonical_converge),
         // Bookkeeping is the writer's, not the gate's: `validate` decides only
         // the settings fields. `apply` fills these from the directive and the
         // on-disk document inside the compare-and-write.
@@ -442,31 +475,30 @@ fn apply(directive: CiSettingsDirective, source: DirectiveSource) -> ApplyOutcom
         .requested_at
         .map_or_else(|| "none".to_string(), |t| t.to_rfc3339());
     let src = source.label();
-    let validated = match validate(&directive) {
-        Ok(s) => s,
-        Err(rejection) => {
-            warn!(
-                "ci_node: REFUSED settings directive (source={src}, directive_id={id}, \
-                 machine_id={machine:?}): {}",
-                rejection.reason()
-            );
-            return ApplyOutcome::Refused(rejection);
-        }
-    };
-
-    let summary = format!(
-        "enabled={} repos={} concurrency={} min_free_disk_gb={}",
-        validated.enabled,
-        validated.repo_allowlist.len(),
-        validated
-            .max_concurrent_builds
-            .map_or_else(|| "suggested".to_string(), |n| n.to_string()),
-        validated.min_free_disk_gb,
-    );
+    // A refusal never depends on what the device holds, so it is decided
+    // first, before the settings file is read or locked — as it always was.
+    if let Err(rejection) = validate(&directive, &CiNodeSettings::default()) {
+        warn!(
+            "ci_node: REFUSED settings directive (source={src}, directive_id={id}, \
+             machine_id={machine:?}): {}",
+            rejection.reason()
+        );
+        return ApplyOutcome::Refused(rejection);
+    }
+    // The settings themselves are resolved INSIDE the compare-and-write,
+    // against the RAW on-disk section about to be replaced, so an omitted
+    // `canonical_converge` keeps exactly the grant persisted at the moment of
+    // the write — not a value read earlier, or the env-overlaid view.
+    let mut summary = String::new();
     let outcome = crate::settings::update_ci_node_settings(|ci| {
+        let validated = match validate(&directive, ci) {
+            Ok(s) => s,
+            Err(rejection) => return SettingsWrite::Skip(ApplyOutcome::Refused(rejection)),
+        };
         if let Some(skip) = decide(ci, &directive, source) {
             return SettingsWrite::Skip(skip);
         }
+        summary = applied_summary(&validated, &directive);
         // The high-water mark only moves forward. A live frame from a coord
         // that predates the store (no id) — or one whose `requested_at` is
         // absent — still applies (`decide`), but must not erase or rewind the
@@ -518,9 +550,32 @@ fn apply(directive: CiSettingsDirective, source: DirectiveSource) -> ApplyOutcom
              (source={src}, directive_id={id}, machine_id={machine:?}): {e} \
              — previous settings still in force"
         ),
+        // Logged where it was decided, above; the closure re-validates only
+        // to resolve the kept grant and cannot refuse what passed there.
         ApplyOutcome::Refused(_) => {}
     }
     outcome
+}
+
+/// The body of `apply`'s "applied" log line. The owner's only evidence of an
+/// apply is `runner-tauri.log`, so the convergence grant says whether the
+/// directive SET it or the device KEPT its own.
+fn applied_summary(settings: &CiNodeSettings, directive: &CiSettingsDirective) -> String {
+    format!(
+        "enabled={} repos={} concurrency={} min_free_disk_gb={} canonical_converge={} ({})",
+        settings.enabled,
+        settings.repo_allowlist.len(),
+        settings
+            .max_concurrent_builds
+            .map_or_else(|| "suggested".to_string(), |n| n.to_string()),
+        settings.min_free_disk_gb,
+        settings.canonical_converge,
+        if directive.canonical_converge.is_some() {
+            "set"
+        } else {
+            "kept"
+        },
+    )
 }
 
 #[cfg(test)]
@@ -533,45 +588,89 @@ mod tests {
             max_concurrent_builds: Some(2),
             repo_allowlist: vec!["qontinui/qontinui-runner".to_string()],
             min_free_disk_gb: 20,
-            canonical_converge: false,
+            canonical_converge: None,
             machine_id: None,
             directive_id: None,
             requested_at: None,
         }
     }
 
-    /// A directive from a web build that predates the field turns convergence
-    /// OFF, and that is the contract rather than an accident: the grant lets a
-    /// repo's manifest drive rustup/volta/pyenv on the owner's machine, so it
-    /// has to be stated to exist. Deserialized from JSON on purpose — the
-    /// serde default is the thing under test, not the struct literal.
-    #[test]
-    fn an_omitted_convergence_grant_is_no_grant() {
-        let raw = serde_json::json!({
-            "enabled": true,
-            "max_concurrent_builds": 1,
-            "repo_allowlist": ["qontinui/qontinui-runner"],
-            "min_free_disk_gb": 20,
-        });
-        let d: CiSettingsDirective =
-            serde_json::from_value(raw).expect("a directive without the field must still parse");
-        assert!(!d.canonical_converge);
-        let settings = validate(&d).expect("otherwise valid");
-        assert!(
-            !settings.canonical_converge,
-            "an absent grant must never persist as a granted one"
-        );
+    /// The device's persisted CI-node settings, differing from the shipped
+    /// default only in whether convergence is granted.
+    fn current(canonical_converge: bool) -> CiNodeSettings {
+        CiNodeSettings {
+            canonical_converge,
+            ..CiNodeSettings::default()
+        }
     }
 
-    /// …and an explicit grant survives validation, or the owner's web toggle
-    /// would be a no-op.
+    /// A directive that does not name the key — what every producer sends
+    /// today — KEEPS the device's grant in both directions (D1). Deserialized
+    /// from JSON on purpose: the serde default is the thing under test, not
+    /// the struct literal. `null` reads the same as absent.
     #[test]
-    fn an_explicit_convergence_grant_is_carried_through() {
-        let d = CiSettingsDirective {
-            canonical_converge: true,
+    fn an_omitted_convergence_grant_keeps_the_devices_own() {
+        for raw in [
+            serde_json::json!({
+                "enabled": true,
+                "max_concurrent_builds": 1,
+                "repo_allowlist": ["qontinui/qontinui-runner"],
+                "min_free_disk_gb": 20,
+            }),
+            serde_json::json!({
+                "enabled": true,
+                "repo_allowlist": ["qontinui/qontinui-runner"],
+                "min_free_disk_gb": 20,
+                "canonical_converge": null,
+            }),
+        ] {
+            let d: CiSettingsDirective = serde_json::from_value(raw)
+                .expect("a directive without the field must still parse");
+            assert_eq!(d.canonical_converge, None);
+            for held in [true, false] {
+                assert_eq!(
+                    validate(&d, &current(held))
+                        .expect("otherwise valid")
+                        .canonical_converge,
+                    held,
+                    "an unstated grant must neither revoke nor invent one"
+                );
+            }
+        }
+    }
+
+    /// An explicit value is the owner's statement and wins over what the
+    /// device holds, in both directions — or the web toggle would be a no-op,
+    /// and a revoke could never stick.
+    #[test]
+    fn an_explicit_convergence_grant_or_revoke_is_carried_through() {
+        for (stated, held) in [(true, false), (false, true), (true, true), (false, false)] {
+            let d = CiSettingsDirective {
+                canonical_converge: Some(stated),
+                ..directive()
+            };
+            assert_eq!(
+                validate(&d, &current(held))
+                    .expect("otherwise valid")
+                    .canonical_converge,
+                stated
+            );
+        }
+    }
+
+    /// The applied log line names whether the grant was kept or set: the
+    /// owner's only evidence of an apply is the runner log.
+    #[test]
+    fn the_applied_summary_says_kept_or_set() {
+        let kept = directive();
+        let settings = validate(&kept, &current(true)).unwrap();
+        assert!(applied_summary(&settings, &kept).ends_with("canonical_converge=true (kept)"));
+        let set = CiSettingsDirective {
+            canonical_converge: Some(false),
             ..directive()
         };
-        assert!(validate(&d).expect("otherwise valid").canonical_converge);
+        let settings = validate(&set, &current(true)).unwrap();
+        assert!(applied_summary(&settings, &set).ends_with("canonical_converge=false (set)"));
     }
 
     /// The pinned wire contract coord publishes, including the two correlation
@@ -589,7 +688,12 @@ mod tests {
         .expect("coord's pinned payload must parse");
         assert!(d.enabled);
         assert_eq!(d.max_concurrent_builds, Some(3));
-        assert_eq!(validate(&d).unwrap().max_concurrent_builds, Some(3));
+        assert_eq!(
+            validate(&d, &CiNodeSettings::default())
+                .unwrap()
+                .max_concurrent_builds,
+            Some(3)
+        );
         assert_eq!(d.repo_allowlist.len(), 2);
         assert_eq!(d.min_free_disk_gb, 25);
         assert_eq!(
@@ -617,7 +721,10 @@ mod tests {
         assert_eq!(d.min_free_disk_gb, 20);
 
         // And the resulting settings equal the shipped inert default exactly.
-        assert_eq!(validate(&d).unwrap(), CiNodeSettings::default());
+        assert_eq!(
+            validate(&d, &CiNodeSettings::default()).unwrap(),
+            CiNodeSettings::default()
+        );
     }
 
     /// THE allowlist boundary: no wildcard, in any spelling, from any surface.
@@ -639,7 +746,7 @@ mod tests {
             let mut d = directive();
             d.repo_allowlist = vec![bad.to_string()];
             assert_eq!(
-                validate(&d).unwrap_err(),
+                validate(&d, &CiNodeSettings::default()).unwrap_err(),
                 DirectiveRejection::Wildcard(bad.to_string()),
                 "{bad:?} must be refused as a wildcard"
             );
@@ -657,7 +764,7 @@ mod tests {
             "qontinui/qontinui-coord".to_string(),
         ];
         assert!(matches!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::Wildcard(_)
         ));
     }
@@ -669,16 +776,21 @@ mod tests {
         let mut d = directive();
         d.min_free_disk_gb = 0;
         assert_eq!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::DiskGuardDisabled
         );
 
         d.min_free_disk_gb = 1;
-        assert_eq!(validate(&d).unwrap().min_free_disk_gb, 1);
+        assert_eq!(
+            validate(&d, &CiNodeSettings::default())
+                .unwrap()
+                .min_free_disk_gb,
+            1
+        );
 
         d.min_free_disk_gb = MIN_FREE_DISK_GB_MAX + 1;
         assert_eq!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::DiskFloorOutOfRange(MIN_FREE_DISK_GB_MAX + 1)
         );
     }
@@ -688,18 +800,23 @@ mod tests {
         let mut d = directive();
         d.max_concurrent_builds = Some(0);
         assert_eq!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::ConcurrencyOutOfRange(0)
         );
         d.max_concurrent_builds = Some(MAX_CONCURRENT_BUILDS_MAX + 1);
         assert_eq!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::ConcurrencyOutOfRange(MAX_CONCURRENT_BUILDS_MAX + 1)
         );
         d.max_concurrent_builds = Some(MAX_CONCURRENT_BUILDS_MAX);
-        assert!(validate(&d).is_ok());
+        assert!(validate(&d, &CiNodeSettings::default()).is_ok());
         d.max_concurrent_builds = None;
-        assert_eq!(validate(&d).unwrap().max_concurrent_builds, None);
+        assert_eq!(
+            validate(&d, &CiNodeSettings::default())
+                .unwrap()
+                .max_concurrent_builds,
+            None
+        );
     }
 
     /// Plan 2026-09-22-ci-capacity-...: a directive can say "use the host
@@ -713,13 +830,23 @@ mod tests {
         assert_eq!(parse(serde_json::json!({})).max_concurrent_builds, None);
         let null = parse(serde_json::json!({"max_concurrent_builds": null}));
         assert_eq!(null.max_concurrent_builds, None);
-        assert_eq!(validate(&null).unwrap().max_concurrent_builds, None);
+        assert_eq!(
+            validate(&null, &CiNodeSettings::default())
+                .unwrap()
+                .max_concurrent_builds,
+            None
+        );
         let three = parse(serde_json::json!({"max_concurrent_builds": 3}));
-        assert_eq!(validate(&three).unwrap().max_concurrent_builds, Some(3));
+        assert_eq!(
+            validate(&three, &CiNodeSettings::default())
+                .unwrap()
+                .max_concurrent_builds,
+            Some(3)
+        );
         for bad in [0u32, 65] {
             let d = parse(serde_json::json!({"max_concurrent_builds": bad}));
             assert_eq!(
-                validate(&d).unwrap_err(),
+                validate(&d, &CiNodeSettings::default()).unwrap_err(),
                 DirectiveRejection::ConcurrencyOutOfRange(bad)
             );
         }
@@ -740,7 +867,7 @@ mod tests {
             d.repo_allowlist = vec![bad.to_string()];
             assert!(
                 matches!(
-                    validate(&d).unwrap_err(),
+                    validate(&d, &CiNodeSettings::default()).unwrap_err(),
                     DirectiveRejection::MalformedEntry(_)
                 ),
                 "{bad:?} must be refused as malformed"
@@ -749,11 +876,14 @@ mod tests {
 
         let mut d = directive();
         d.repo_allowlist = vec!["   ".to_string()];
-        assert_eq!(validate(&d).unwrap_err(), DirectiveRejection::EmptyEntry);
+        assert_eq!(
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
+            DirectiveRejection::EmptyEntry
+        );
 
         d.repo_allowlist = vec!["x".repeat(MAX_ALLOWLIST_ENTRY_LEN + 1)];
         assert_eq!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::EntryTooLong(MAX_ALLOWLIST_ENTRY_LEN + 1)
         );
 
@@ -761,7 +891,7 @@ mod tests {
             .map(|i| format!("r{i}"))
             .collect();
         assert_eq!(
-            validate(&d).unwrap_err(),
+            validate(&d, &CiNodeSettings::default()).unwrap_err(),
             DirectiveRejection::TooManyEntries(MAX_ALLOWLIST_ENTRIES + 1)
         );
     }
@@ -777,7 +907,7 @@ mod tests {
             "qontinui-coord".to_string(),
             "qontinui/qontinui-runner".to_string(),
         ];
-        let settings = validate(&d).unwrap();
+        let settings = validate(&d, &CiNodeSettings::default()).unwrap();
         assert_eq!(
             settings.repo_allowlist,
             vec!["qontinui/qontinui-runner", "qontinui-coord"]
@@ -805,7 +935,7 @@ mod tests {
         d.enabled = true;
         d.repo_allowlist = vec!["*".to_string()];
         assert!(
-            validate(&d).is_err(),
+            validate(&d, &CiNodeSettings::default()).is_err(),
             "no CiNodeSettings may be produced from a wildcard directive"
         );
     }
@@ -1021,6 +1151,42 @@ mod tests {
         assert_eq!(ci.last_directive_requested_at, recorded.requested_at);
         let older = identified(Uuid::now_v7(), "2026-11-22T10:00:03Z", false, "a/older");
         assert_eq!(apply_fetched(older), ApplyOutcome::Superseded);
+    }
+
+    /// End to end through the writer: a directive that omits the key keeps
+    /// the grant PERSISTED on disk, both ways, while an explicit revoke sticks
+    /// and an omitted key after it does not restore the old grant. Each apply
+    /// is a new directive, as the connect-time replay of a web save would be.
+    #[test]
+    fn an_applied_directive_keeps_the_persisted_grant_unless_it_states_one() {
+        let amb = crate::test_env::isolated_ambient();
+        for held in [true, false] {
+            amb.write_settings_json(&format!(
+                r#"{{"ci_node":{{"enabled":true,"repo_allowlist":["seed/repo"],"min_free_disk_gb":33,"canonical_converge":{held}}}}}"#
+            ));
+            let d = identified(Uuid::now_v7(), "2026-11-22T10:00:00Z", true, "a/one");
+            assert_eq!(d.canonical_converge, None);
+            assert_eq!(apply_live(d), ApplyOutcome::Applied);
+            let ci = on_disk();
+            assert_eq!(ci.repo_allowlist, vec!["a/one"], "the directive applied");
+            assert_eq!(ci.canonical_converge, held, "an unstated grant is kept");
+        }
+
+        let grant = CiSettingsDirective {
+            canonical_converge: Some(true),
+            ..identified(Uuid::now_v7(), "2026-11-22T10:00:02Z", true, "a/one")
+        };
+        assert_eq!(apply_live(grant), ApplyOutcome::Applied);
+        assert!(on_disk().canonical_converge, "an explicit grant is set");
+        let revoke = CiSettingsDirective {
+            canonical_converge: Some(false),
+            ..identified(Uuid::now_v7(), "2026-11-22T10:00:03Z", true, "a/one")
+        };
+        assert_eq!(apply_live(revoke), ApplyOutcome::Applied);
+        assert!(!on_disk().canonical_converge, "an explicit revoke sticks");
+        let silent = identified(Uuid::now_v7(), "2026-11-22T10:00:04Z", true, "a/one");
+        assert_eq!(apply_fetched(silent), ApplyOutcome::Applied);
+        assert!(!on_disk().canonical_converge, "…and stays revoked");
     }
 
     /// The new wire keys parse, and a malformed value reads as absent rather
