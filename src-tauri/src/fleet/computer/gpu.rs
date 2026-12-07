@@ -1480,7 +1480,7 @@ mod tests {
                 let mut g = ABANDONED
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(mut c) = g.take() {
+                for mut c in g.drain(..) {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
@@ -1493,8 +1493,8 @@ mod tests {
             .unwrap();
         {
             let mut g = ABANDONED.lock().unwrap();
-            assert!(g.is_none(), "a child was already parked");
-            *g = Some(parked);
+            assert!(g.is_empty(), "a child was already parked");
+            g.push(parked);
         }
         // While the parked child lives: UNKNOWN, and no second process.
         assert_eq!(
@@ -1506,7 +1506,7 @@ mod tests {
             "a new nvidia-smi was started beside a parked one"
         );
         // Once it exits it is reaped, and measuring resumes.
-        let _ = ABANDONED.lock().unwrap().as_mut().unwrap().kill();
+        let _ = ABANDONED.lock().unwrap()[0].kill();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while abandoned_still_alive() {
             assert!(
@@ -1515,7 +1515,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(ABANDONED.lock().unwrap().is_none());
+        assert!(ABANDONED.lock().unwrap().is_empty());
         assert_eq!(
             run_command(measure(), Duration::from_secs(5)),
             NvidiaReading::Gpus(vec![nv("Example GPU", 8188, "999.10", Some("8.6"))])
