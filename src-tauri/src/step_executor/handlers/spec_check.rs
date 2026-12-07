@@ -200,10 +200,22 @@ pub(crate) fn matched_output_data(
     result: &qontinui_types::spec_check::SpecCheckResult,
     policy_eval: Option<&qontinui_types::spec_check::PolicyEvaluation>,
 ) -> serde_json::Value {
+    // `SpecCheckResult` serializes camelCase (`summary.matchOutcome`), but
+    // coord's drift watcher reads `summary.match_outcome`. Keep the camelCase
+    // body for existing consumers and add the snake_case key coord reads.
+    let mut result_json = serde_json::to_value(result).unwrap_or(serde_json::Value::Null);
+    if let Some(summary) = result_json
+        .get_mut("summary")
+        .and_then(|s| s.as_object_mut())
+    {
+        if let Some(outcome) = summary.get("matchOutcome").cloned() {
+            summary.insert("match_outcome".to_string(), outcome);
+        }
+    }
     json!({
         "spec_check_status": "ok",
         "page_id": page_id,
-        "spec_check_result": result,
+        "spec_check_result": result_json,
         "policy_evaluation": policy_eval,
     })
 }
