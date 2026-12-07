@@ -22,7 +22,8 @@ client = UIBridgeClient(
 # - Android device or emulator: http://localhost:8087, after
 #   `adb forward tcp:8087 tcp:8087` on this host (on ui-bridge-native
 #   >= 0.11.0, only if the app's server adapter passes the socket's
-#   `remoteAddress`)
+#   `remoteAddress`; qontinui-mobile's does from master 070ff4d, which
+#   reaches phones with the first Play release after versionCode 98)
 # - iOS simulator:       http://localhost:8087
 # - A phone's LAN IP (http://<device-ip>:8087): from @qontinui/ui-bridge-native
 #   0.11.0, an unsigned off-device caller reaches only GET /ui-bridge/health
