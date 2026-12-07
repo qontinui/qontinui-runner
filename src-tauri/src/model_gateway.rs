@@ -2078,6 +2078,7 @@ mod wiring_tests {
             true,
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert!(err.contains("model gateway"), "{err}");

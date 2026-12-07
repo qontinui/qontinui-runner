@@ -2638,6 +2638,7 @@ mod tests {
 
     fn store_rec(id: &str) -> crate::session::session_lifecycle_store::TerminalSessionRecord {
         crate::session::session_lifecycle_store::TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: id.to_string(),
             config_dir: Some("C:/claude/.claude-x".to_string()),
             working_dir: Some("C:/repo".to_string()),

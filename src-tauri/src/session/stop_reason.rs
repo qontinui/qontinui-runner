@@ -491,6 +491,7 @@ mod tests {
 
     fn rec(state: &str, close_reason: Option<&str>) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: "sess-1".to_string(),
             config_dir: None,
             working_dir: Some("/repo".to_string()),
