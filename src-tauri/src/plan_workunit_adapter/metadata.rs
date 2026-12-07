@@ -830,8 +830,8 @@ mod tests {
                             matches!(
                                 key.absent_rule,
                                 AbsentRule::SetByArchiveScan | AbsentRule::DeleteWhenAbsent
-                            ),
-                            "archive patch emits non-header key `{k}`"
+                            ) || CLAIM_KEYS.contains(&key.name),
+                            "archive patch emits non-header, non-claim key `{k}`"
                         );
                     }
                 }
@@ -942,6 +942,11 @@ mod tests {
         if let Some(area) = &u.area {
             m["area"] = Value::String(area.clone());
         }
+        // Not in the frozen arms: the file's delivery claim postdates them. Both
+        // keys are always sent, so they are passed through for T5 to compare
+        // every OTHER key exactly.
+        m["file_status"] = Value::String(u.status.clone());
+        m["file_pr_refs"] = serde_json::json!(u.pr_refs);
         // Not in the frozen arms: `repos` postdates them. Passed through so a
         // unit that declares repos compares exactly on every OTHER key, and
         // T5 still runs over the roster's `repos` dimension.
