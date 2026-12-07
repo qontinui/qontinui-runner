@@ -17,7 +17,7 @@ use crate::commands::rag::RAGState;
 use crate::commands::AppState;
 use crate::config_storage::ConfigStorage;
 use crate::doctor::DoctorHandle;
-use crate::reflection::graph_engine::KnowledgeGraph;
+use crate::memory::graph::graph_engine::KnowledgeGraph;
 
 /// Cached result of the last successful UI Bridge discover call.
 ///
@@ -146,7 +146,7 @@ impl Drop for BoundPortRestore {
 
 /// The ONE address the runner's HTTP API listens on: the IPv4 loopback.
 ///
-/// `mcp_api::try_bind_port` binds exactly this address, and every URL the
+/// `mcp_api::serve::api_addr` names exactly this address, and every URL the
 /// runner builds for its own API (or a sibling runner's) names it through
 /// [`runner_loopback_base`] — so the address a self-call dials IS the address
 /// the listener binds, and the two cannot drift apart.

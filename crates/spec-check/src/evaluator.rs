@@ -206,6 +206,10 @@ pub fn evaluate_batch(snapshot: &UIBridgeSnapshot, specs: &[IrPageSpec]) -> Vec<
 // Core orchestration
 // ===========================================================================
 
+// `.into()` on `spec_content_hash` is a no-op against the pinned qontinui-types
+// (`String`) and a real wrap against `Option<String>`; keep it so the crate
+// builds against both.
+#[allow(clippy::useless_conversion)]
 fn evaluate_with_indexed(
     indexed: &IndexedSnapshot,
     spec: &IrPageSpec,
@@ -231,7 +235,9 @@ fn evaluate_with_indexed(
         result_schema_version: RESULT_SCHEMA_VERSION,
         snapshot_id: SENTINEL_SNAPSHOT_ID.to_string(),
         snapshot_sha256: None,
-        spec_content_hash,
+        // `.into()` so this compiles against qontinui-types where the field
+        // is `String` and where it is `Option<String>`.
+        spec_content_hash: spec_content_hash.into(),
         spec_version: spec.version.clone(),
         page_id: spec.id.clone(),
         state_results,
@@ -508,6 +514,18 @@ fn f32_desc(a: f32, b: f32) -> Ordering {
 
 #[cfg(test)]
 mod tests {
+    /// The serialized hash, whichever of `String` / `Option<String>` the
+    /// field is in this qontinui-types revision.
+    fn hash_field(result: &SpecCheckResult) -> String {
+        let v = serde_json::to_value(result).unwrap();
+        v.as_object()
+            .and_then(|o| {
+                o.iter()
+                    .find(|(k, _)| k.to_lowercase().replace('_', "") == "speccontenthash")
+            })
+            .and_then(|(_, v)| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
     use super::*;
     use qontinui_types::ir::{IrAssertion, IrAssertionTarget};
     use qontinui_types::ui_bridge::{
@@ -685,6 +703,7 @@ mod tests {
         assert_eq!(result.summary.match_outcome, MatchOutcome::FullMatch);
         assert_eq!(result.summary.overall_match_rate, 1.0);
         assert!(result.summary.recommended_state.is_some());
+        let hash = hash_field(&result);
         let rec = result.summary.recommended_state.unwrap();
         assert_eq!(rec.state_id, "s1");
 
@@ -693,7 +712,7 @@ mod tests {
         assert_eq!(result.bridge_fingerprint.element_count, 1);
 
         // spec_content_hash format.
-        assert!(result.spec_content_hash.starts_with("sha256-"));
+        assert!(hash.starts_with("sha256-"));
 
         // evaluated_at format (ISO-8601 with .sssZ suffix).
         assert!(result.evaluated_at.ends_with('Z'));

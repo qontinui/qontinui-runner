@@ -6,7 +6,7 @@
 //! 2026-06-04-session-automation-injection-engine-design.md` §0/F1 +
 //! `2026-06-04-session-automation-phase0-checklist.md` §3 (R1–R6).
 //!
-//! ## Why a dedicated registrar (not `SessionRegistry::register_external`)
+//! ## Why a dedicated registrar (not `SessionRegistry::register_external_with_lineage`)
 //!
 //! The operator's authenticated AI sessions live in
 //! [`crate::claude_session::manager::SessionManager`], keyed by `task_run_id`
@@ -26,7 +26,7 @@
 //!    `send_user_message`). An idle session therefore ages to `stale`, which is
 //!    the entire point of Phase 0.
 //!
-//! 2. **`register_external` has no usable inject transport (P0.4).** It backs
+//! 2. **`register_external_with_lineage` has no usable inject transport (P0.4).** It backs
 //!    the mirror with the no-op `ExternalTransport` — `write_input` does
 //!    nothing. Inject (Phase 1) must route to the live `ClaudeSession` via
 //!    `SessionManager.get(task_run_id)`. So coord stores the durable
@@ -54,10 +54,9 @@
 //! ## Gating (P0.3)
 //!
 //! Registration is gated on `QONTINUI_SESSION_AUTOMATION_REGISTER` (default
-//! **ON**) — **independent** of the dormant per-tenant
-//! `session_coordination_enabled` dual-write burn-in. Coupling the automation
-//! foundation to that unrelated rollout knob would make Phase 0 inert in prod
-//! (the flag is dormant). Setting the env to `0`/`false`/`off` disables
+//! **ON**) — its own kill switch, coupled to no per-tenant rollout flag (the
+//! Phase-10 cutover flag it was once contrasted with was deleted as never
+//! wired). Setting the env to `0`/`false`/`off` disables
 //! registration cleanly (a kill switch); the AI session itself is never
 //! affected — every coord write here is best-effort and swallows errors.
 
@@ -1594,9 +1593,15 @@ impl AiCoordRegistrar {
     /// sessions ever get, so an idle session ages to `stale` at coord's
     /// threshold. No-op (silently) if the session was never registered or the
     /// gate is off.
-    pub fn heartbeat_on_interaction(&self, task_run_id: &str) {
+    ///
+    /// Returns whether a `Heartbeat` row was RECORDED in the outbox: `false`
+    /// when the key has no binding (never registered, or evicted since the
+    /// caller looked) or the outbox write failed. Queued is all it can say —
+    /// whether coord then applies the row is decided downstream. Callers that
+    /// only need the side effect may ignore it.
+    pub fn heartbeat_on_interaction(&self, task_run_id: &str) -> bool {
         let Some(session_id) = self.session_id_for(task_run_id) else {
-            return;
+            return false;
         };
         let payload = self.stamp_tenant(
             session_id,
@@ -1612,11 +1617,13 @@ impl AiCoordRegistrar {
                 "ai_coord_register: outbox Heartbeat write failed for {} (best-effort): {}",
                 task_run_id, e
             );
+            false
         } else {
             debug!(
                 "ai_coord_register: interaction heartbeat for {} (coord {})",
                 task_run_id, session_id
             );
+            true
         }
     }
 
@@ -2885,6 +2892,34 @@ mod tests {
     }
 
     const OWNING_TENANT: Uuid = Uuid::from_u128(0xc231d9da_0ca8_4fe4_bd81_0e3d6c20339a);
+
+    /// `heartbeat_on_interaction` reports whether it RECORDED a Heartbeat row:
+    /// `false` for an unbound key and for a failed outbox write, `true` only
+    /// when the row was written. The session tailer counts sidechain
+    /// heartbeats on this answer.
+    #[test]
+    fn heartbeat_on_interaction_reports_whether_it_recorded_a_row() {
+        let _env = env_lock();
+        std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+        let (reg, dir) = registrar();
+        assert!(!reg.heartbeat_on_interaction("never-registered"));
+
+        let trid = Uuid::new_v4().to_string();
+        reg.register_session(&trid, "heartbeat return", None)
+            .unwrap();
+        assert!(
+            reg.heartbeat_on_interaction(&trid),
+            "a written row is recorded"
+        );
+
+        let outbox_path = dir.path().join("outbox.jsonl");
+        std::fs::remove_file(&outbox_path).unwrap();
+        std::fs::create_dir(&outbox_path).unwrap();
+        assert!(
+            !reg.heartbeat_on_interaction(&trid),
+            "a failed outbox write records nothing"
+        );
+    }
 
     #[test]
     fn every_row_of_a_session_carries_its_owning_tenant() {

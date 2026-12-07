@@ -379,6 +379,20 @@ observes = [
 ]
 
 [[targets]]
+# pre-commit-hook-tests (job `hook-tests`): runs every remaining
+# .pre-commit-hooks/*-test.sh suite (those gen-events-hook-suites does not),
+# reading that workflow's suite loop for the exclusion list. Whole tree:
+# crate-inputs-test's real-repo arm asserts on every file src-tauri/src
+# embeds (`include_str!` / `include_dir!`), including frontend sources,
+# specs and docs outside the workflow's `paths:` filter (its own header says
+# so; that is why it also runs on a daily cron), and other suites read the
+# real tree. Not bounded below `**` by reading.
+name = "pre-commit-hook-tests:hook-tests"
+observes = [
+  "**",
+]
+
+[[targets]]
 # qontinui-types-drift: generate_types.sh cargo-builds export_schemas, i.e.
 # the whole src-tauri package (no vite build).
 name = "qontinui-types-drift:check-drift"
@@ -462,6 +476,15 @@ name = "checkout-sibling-tests"
 observes = [
   "scripts/tests/test_checkout_sibling_resolve.sh",
   ".github/workflows/checkout-sibling-tests.yml",
+]
+
+[[targets]]
+name = "declare-setup-death-tests"
+observes = [
+  ".github/scripts/declare-setup-death.sh",
+  "scripts/tests/test_declare_setup_death.sh",
+  ".github/workflows/declare-setup-death-tests.yml",
+  ".github/workflows/clippy-tiers.yml",
 ]
 
 [[targets]]

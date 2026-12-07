@@ -688,6 +688,7 @@ fn the_verdict_response_carries_the_tenant_and_the_rules_version() {
         tenant: tenant_n(0xB2).to_string(),
         tenant_reason: None,
         rules_version: Some(4),
+        background: "none".to_string(),
     };
     let wire = serde_json::to_value(&v).unwrap();
     assert_eq!(wire["tenant"], json!(tenant_n(0xB2).to_string()));
@@ -867,4 +868,270 @@ fn one_exhausted_nudge_class_does_not_suppress_the_other() {
         "the reason must name the class, so two budgets never read as one: {}",
         second.reason
     );
+}
+
+// ── Pending background work (plan 2026-12-03-runner-stop-hook-blocks-…) ──
+
+mod background_work {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    /// A session transcript with an (initially empty) sidecar beside it, laid
+    /// out exactly as Claude Code 2.1.334 lays it out.
+    struct Session {
+        _dir: tempfile::TempDir,
+        transcript: PathBuf,
+    }
+
+    impl Session {
+        fn new(lines: &[Value]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let transcript = dir.path().join("sess-1.jsonl");
+            let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(&transcript, body).unwrap();
+            Self {
+                _dir: dir,
+                transcript,
+            }
+        }
+
+        fn subagents(&self) -> PathBuf {
+            let d = self.transcript.with_file_name("sess-1").join("subagents");
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        fn meta(&self, id: &str, meta: Value) -> PathBuf {
+            let p = self.subagents().join(format!("agent-{id}.meta.json"));
+            std::fs::write(&p, meta.to_string()).unwrap();
+            p
+        }
+
+        fn hook_input(&self) -> Value {
+            json!({ "transcript_path": self.transcript.to_string_lossy() })
+        }
+
+        fn observe(&self) -> BackgroundWork {
+            background::observe(
+                &self.hook_input(),
+                SystemTime::now(),
+                background::DEFAULT_CAP,
+            )
+        }
+    }
+
+    fn running_meta() -> Value {
+        json!({"agentType": "general-purpose", "requestShape": "background"})
+    }
+
+    fn age(path: &Path, secs: u64) {
+        let t = SystemTime::now() - Duration::from_secs(secs);
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(t)).unwrap();
+    }
+
+    fn bash_launch(id: &str, at: &str) -> Value {
+        json!({"type": "user", "timestamp": at,
+               "toolUseResult": {"stdout": "", "backgroundTaskId": id}})
+    }
+
+    fn bash_done(id: &str) -> Value {
+        json!({"type": "queue-operation", "operation": "enqueue",
+               "content": format!("<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>")})
+    }
+
+    fn rfc3339_ago(secs: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339()
+    }
+
+    /// (a) A background subagent with no `finished` key is pending.
+    #[test]
+    fn a_running_background_subagent_is_pending() {
+        let s = Session::new(&[]);
+        s.meta("x", running_meta());
+        match s.observe() {
+            BackgroundWork::Pending { count, stale, .. } => {
+                assert_eq!(count, 1);
+                assert!(stale.is_empty());
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+    }
+
+    /// (b) The same meta with `finished: true` is done, and a foreground
+    /// subagent (which holds the turn open) never counts.
+    #[test]
+    fn a_finished_or_foreground_subagent_is_not_pending() {
+        let s = Session::new(&[]);
+        s.meta("x", json!({"requestShape": "background", "finished": true}));
+        s.meta("y", json!({"requestShape": "foreground"}));
+        assert_eq!(s.observe(), BackgroundWork::None { stale: vec![] });
+    }
+
+    /// (c) A pending task older than the cap is ignored and named — and it
+    /// does not stop a fresh one from counting.
+    #[test]
+    fn a_task_older_than_the_cap_is_ignored_and_named() {
+        let s = Session::new(&[]);
+        let old = s.meta("old", running_meta());
+        age(&old, background::DEFAULT_CAP.as_secs() + 60);
+        assert_eq!(
+            s.observe(),
+            BackgroundWork::None {
+                stale: vec!["agent:old".to_string()]
+            }
+        );
+        s.meta("fresh", running_meta());
+        match s.observe() {
+            BackgroundWork::Pending { count, stale, .. } => {
+                assert_eq!(count, 1, "only the fresh task counts");
+                assert_eq!(stale, vec!["agent:old".to_string()]);
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+    }
+
+    /// (d) An unreadable or unrecognised sidecar is UNKNOWN, never pending.
+    #[test]
+    fn an_unreadable_sidecar_is_unknown() {
+        let s = Session::new(&[]);
+        std::fs::write(s.subagents().join("agent-bad.meta.json"), "{not json").unwrap();
+        assert!(matches!(s.observe(), BackgroundWork::Unknown(_)));
+
+        let s = Session::new(&[]);
+        s.meta("z", json!({"agentType": "x"}));
+        let BackgroundWork::Unknown(why) = s.observe() else {
+            panic!("a meta with no requestShape is an unrecognised schema");
+        };
+        assert!(why.contains("requestShape"), "{why}");
+
+        assert!(matches!(
+            background::observe(&json!({}), SystemTime::now(), background::DEFAULT_CAP),
+            BackgroundWork::Unknown(_)
+        ));
+    }
+
+    /// No sidecar and no background launch: a measured zero.
+    #[test]
+    fn a_session_with_no_background_work_reads_none() {
+        let s = Session::new(&[json!({"type": "user", "message": {"content": "hi"}})]);
+        assert_eq!(s.observe(), BackgroundWork::None { stale: vec![] });
+    }
+
+    /// Background Bash: pending until its task-notification is recorded; a
+    /// notification merely QUOTED in other text does not count.
+    #[test]
+    fn a_background_bash_task_is_pending_until_its_notification() {
+        let launch = bash_launch("b92y9jiy6", &rfc3339_ago(30));
+        let quoted = json!({"type": "user", "message": {"content":
+            "see <task-notification>\n<task-id>b92y9jiy6</task-id>"}});
+        let s = Session::new(&[launch.clone(), quoted]);
+        let seen = s.observe();
+        assert!(
+            matches!(seen, BackgroundWork::Pending { count: 1, .. }),
+            "{seen:?}"
+        );
+        let s = Session::new(&[launch.clone(), bash_done("b92y9jiy6")]);
+        assert_eq!(s.observe(), BackgroundWork::None { stale: vec![] });
+        // The attachment spelling counts too.
+        let attached = json!({"type": "attachment", "attachment": {"type": "queued_command",
+            "prompt": "<task-notification>\n<task-id>b92y9jiy6</task-id>"}});
+        let s = Session::new(&[launch, attached]);
+        assert_eq!(s.observe(), BackgroundWork::None { stale: vec![] });
+    }
+
+    #[test]
+    fn a_stale_bash_task_is_ignored() {
+        let s = Session::new(&[bash_launch("old", &rfc3339_ago(3 * 3600))]);
+        assert_eq!(
+            s.observe(),
+            BackgroundWork::None {
+                stale: vec!["bash:old".to_string()]
+            }
+        );
+    }
+
+    /// A pending task wins over an unrelated unreadable file: one unknown
+    /// meta does not switch the guard off for the whole session.
+    #[test]
+    fn a_pending_task_wins_over_an_unreadable_file() {
+        let s = Session::new(&[]);
+        std::fs::write(s.subagents().join("agent-bad.meta.json"), "{not json").unwrap();
+        s.meta("x", running_meta());
+        assert!(matches!(
+            s.observe(),
+            BackgroundWork::Pending { count: 1, .. }
+        ));
+    }
+
+    /// A subagent and a Bash task both pending count together.
+    #[test]
+    fn subagents_and_bash_tasks_count_together() {
+        let s = Session::new(&[bash_launch("b1", &rfc3339_ago(10))]);
+        s.meta("x", running_meta());
+        assert!(matches!(
+            s.observe(),
+            BackgroundWork::Pending { count: 2, .. }
+        ));
+    }
+
+    /// Drive the route with the continuation arm forced to a real block
+    /// (status `working`, mode `on`), so the guard is shown turning a block
+    /// into an allow — not an allow that was coming anyway.
+    async fn verdict(s: &Session, key: &str) -> VerdictResponse {
+        test_seam::STATUS.with(|st| *st.borrow_mut() = Some(reachable(Some("working"))));
+        let v = continuation_verdict("cv-bg-term", key, &s.hook_input(), Mode::On).await;
+        test_seam::STATUS.with(|st| *st.borrow_mut() = None);
+        v
+    }
+
+    /// The guard, entered where the Stop hook enters: the same Stop that
+    /// blocks with no background work is allowed while the session's own
+    /// subagent runs, and blocks again once it has finished.
+    #[tokio::test]
+    async fn the_verdict_route_turns_a_block_into_an_allow_while_a_subagent_runs() {
+        let key = "cv-bg-sess-block";
+        let s = Session::new(&[]);
+        s.meta("x", running_meta());
+        let v = verdict(&s, key).await;
+        assert_eq!(v.decision, "allow", "{v:?}");
+        assert!(!v.would_block, "{v:?}");
+        assert!(
+            v.reason.starts_with("background work pending (1, oldest "),
+            "{}",
+            v.reason
+        );
+        assert!(v.background.starts_with("pending:1"), "{}", v.background);
+
+        s.meta("x", json!({"requestShape": "background", "finished": true}));
+        let v = verdict(&s, key).await;
+        assert_eq!(
+            v.decision, "block",
+            "the guard steps aside once it has finished: {v:?}"
+        );
+        assert_eq!(v.background, "none");
+    }
+
+    /// An unreadable signal suppresses nothing: the block stands, and the
+    /// response names the cause.
+    #[tokio::test]
+    async fn an_unknown_reading_leaves_the_block_standing() {
+        let s = Session::new(&[]);
+        std::fs::write(s.subagents().join("agent-bad.meta.json"), "{not json").unwrap();
+        let v = verdict(&s, "cv-bg-sess-unknown").await;
+        assert_eq!(v.decision, "block", "{v:?}");
+        assert!(v.background.starts_with("unknown: "), "{}", v.background);
+    }
+
+    /// A Stop nothing could block reads no transcript at all.
+    #[tokio::test]
+    async fn an_allow_with_nothing_to_block_reads_nothing() {
+        let s = Session::new(&[]);
+        s.meta("x", running_meta());
+        let v =
+            continuation_verdict("cv-bg-term", "cv-bg-sess-off", &s.hook_input(), Mode::Off).await;
+        assert_eq!(v.decision, "allow");
+        assert_eq!(v.reason, "flag off");
+        assert_eq!(v.background, "unread");
+    }
 }
