@@ -270,7 +270,8 @@ jobs:
       # complete-orphaned-check-runs.sh's markers, on any bump.
       #
       # Fetched by version AND sha256 rather than through
-      # reviewdog/action-setup, which takes a version only and checks no digest
+      # reviewdog/action-setup, which checks only the checksums.txt fetched from the
+      # same release as the asset -- no digest pinned in this repo
       # (plan 2026-12-07-ci-scanners-and-host-sccache-pins-move-under-the-fetch-pin-manifest,
       # Phase 2). The sha256 is the release asset's own digest; on a bump take
       # the new one from that release's checksums.txt, never from a copy. The
