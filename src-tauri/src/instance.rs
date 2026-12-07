@@ -768,15 +768,23 @@ mod tests {
     /// loop itself binds real sockets.
     #[test]
     fn the_mcp_api_bind_loop_takes_its_ports_from_api_ports_to_try() {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/mcp_api.rs"))
-            .expect("mcp_api.rs is readable");
+        // The whole `mcp_api` module (root plus `mcp_api/**`): the bind loop
+        // lives in `mcp_api/serve.rs` since the split, and a scan of the root
+        // alone could no longer see a regression there. PRODUCTION text only:
+        // a test that drives the bind loop with an explicit port list (the
+        // listener-adoption tests in `serve.rs`) is not a fallback in the loop.
+        let src: String = crate::mcp_api::production_files(&crate::mcp_api::mcp_api_source_files())
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            src.contains("let ports_to_try = crate::instance::api_ports_to_try(port);"),
+            src.contains("&crate::instance::api_ports_to_try(port),"),
             "the bind loop no longer asks instance::api_ports_to_try for its ports"
         );
         assert!(
             !src.contains("[port, port + 1, port + 2]"),
-            "an inline fallback port list is back in mcp_api.rs"
+            "an inline fallback port list is back in the mcp_api module"
         );
     }
 

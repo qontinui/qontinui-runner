@@ -67,7 +67,8 @@ import {
   type RefObject,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useWindowAssignments, ownedTabs, MAIN_WINDOW_LABEL } from "./WindowAssignmentsContext";
+import { useWindowAssignments, ownedTabs } from "./WindowAssignmentsContext";
+import { MAIN_WINDOW_LABEL } from "@/lib/windowLabel";
 import {
   subscribeTerminalOutputStream,
   subscribeTerminalActivityStream,
@@ -76,6 +77,7 @@ import { publishRoster, releaseRoster } from "../terminalVisibilityTiers";
 
 import { useTerminalManager } from "../useTerminalManager";
 import { useZoneLayout } from "../useZoneLayout";
+import { mayRestoreIntoZone } from "../pendingCloseReducer";
 import { type TerminalInstanceHandle } from "../TerminalInstance";
 import { TerminalBridgeProxies } from "../TerminalBridgeProxies";
 import { type ZoneSessionInfo } from "../zoneProfileStorage";
@@ -318,7 +320,47 @@ const PageSessionScope = memo(function PageSessionScope({
     for (const t of tabs) if (t.claudeSessionId) keys.set(t.id, t.claudeSessionId);
     return keys;
   }, [tabs]);
-  const zoneLayout = useZoneLayout(tabIds, pageId, myWindowLabel, liveTabIds, sessionKeyByTab);
+  // `initialized` holds auto-trim until the restore has settled: before then a
+  // falling tab count is the restore drain, not a close.
+  const zoneLayout = useZoneLayout(
+    tabIds,
+    pageId,
+    myWindowLabel,
+    liveTabIds,
+    sessionKeyByTab,
+    terminalManager.initialized,
+  );
+
+  // Closing a tab is undoable for a while (`pendingCloseReducer.ts`), and the
+  // undo must put the tab back in the ZONE it held — which only this scope
+  // knows, since the zone layout sits on top of the manager's tab list. The
+  // zone is read at close time, from the committed assignments.
+  const { closeTerminal: managerCloseTerminal } = terminalManager;
+  const { assignTabToZone } = zoneLayout;
+  const zoneAssignmentsRef = useRef(zoneLayout.assignments);
+  useEffect(() => {
+    zoneAssignmentsRef.current = zoneLayout.assignments;
+  }, [zoneLayout.assignments]);
+  const closeTerminalInZone = useCallback<typeof managerCloseTerminal>(
+    (id, options = {}) => {
+      const zone = Object.entries(zoneAssignmentsRef.current).find(([, tabId]) => tabId === id);
+      const zoneIndex = zone ? Number(zone[0]) : null;
+      // Undo reclaims the zone only if it is still empty
+      // (`mayRestoreIntoZone`); otherwise the layout's auto-assign places the
+      // restored tab — in an empty zone if there is one, else unzoned (the
+      // "N more" chip), never by displacing another session.
+      const restoreZone = () => {
+        if (zoneIndex === null) return;
+        const occupant = zoneAssignmentsRef.current[zoneIndex] ?? null;
+        if (mayRestoreIntoZone(occupant)) assignTabToZone(zoneIndex, id);
+      };
+      return managerCloseTerminal(id, {
+        ...options,
+        restoreZone: options.restoreZone ?? (zoneIndex === null ? undefined : restoreZone),
+      });
+    },
+    [managerCloseTerminal, assignTabToZone],
+  );
 
   // Page-namespaced zone labels / notes / pins / tags. Moved into the scope
   // (from ZoneMetadataProvider) so each page owns its own labels regardless of
@@ -326,7 +368,13 @@ const PageSessionScope = memo(function PageSessionScope({
   // apply saved cosmetics to the right page. `ZoneMetadataProvider` re-exposes
   // this exact reference to the page tree, so downstream consumers are
   // unchanged.
-  const labelsAndTags = useZoneLabelsAndTags(zoneLayout.layoutId, zoneLayout.assignments, pageId);
+  const labelsAndTags = useZoneLabelsAndTags(
+    zoneLayout.layoutId,
+    zoneLayout.assignments,
+    pageId,
+    zoneLayout.layoutSwitch,
+    tabIds,
+  );
 
   // Sync focused zone → active tab.
   useEffect(() => {
@@ -892,6 +940,7 @@ const PageSessionScope = memo(function PageSessionScope({
       // window-scoped versions so this window renders/creates only its tabs.
       tabs,
       createTerminal: createTerminalForWindow,
+      closeTerminal: closeTerminalInZone,
       pageId,
       zoneLayout,
       terminalRefs,
@@ -926,6 +975,7 @@ const PageSessionScope = memo(function PageSessionScope({
       terminalManager,
       tabs,
       createTerminalForWindow,
+      closeTerminalInZone,
       pageId,
       zoneLayout,
       labelsAndTags,

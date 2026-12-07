@@ -4,8 +4,7 @@
 //! This is one of the most heavily used tables (126+ callers for reflection_fixes).
 
 use super::PgDb;
-use crate::reflection::types::{CreateReflectionFixInput, ReflectionFix};
-use crate::str_utils::truncate_str;
+use crate::reflection::types::{CreateReflectionFixInput, FixEffectiveness, ReflectionFix};
 use tracing::{debug, info, warn};
 
 #[expect(
@@ -51,6 +50,20 @@ const SELECT_ALL_COLUMNS: &str = r#"
     reasoning, alternatives_considered,
     reflection_scope, project_path, applicability_context
 "#;
+
+/// [`SELECT_ALL_COLUMNS`] with every column qualified by `alias`. Required in
+/// any query that joins `task_runs`, which has its own `id`, `status` and
+/// `created_at`: left bare, those names are ambiguous and Postgres rejects the
+/// whole statement.
+fn prefixed_select_columns(alias: &str) -> String {
+    SELECT_ALL_COLUMNS
+        .split(',')
+        .map(str::trim)
+        .filter(|col| !col.is_empty())
+        .map(|col| format!("{alias}.{col}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Compute a content hash for deduplication of reflection fixes.
 fn compute_content_hash(
@@ -119,8 +132,12 @@ impl PgDb {
         }
 
         let id = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
 
+        // `applied_at` / `created_at` are `timestamptz`, stamped by `NOW()` in
+        // SQL. postgres-types binds a Rust `String` only to a text-family
+        // parameter, so the RFC 3339 string bound here before was refused by
+        // the driver and the INSERT never ran on a database built from
+        // `schema.pg.sql.generated`.
         conn.execute(
             r#"INSERT INTO reflection_fixes (
                 id, source_task_run_id, reflection_task_run_id,
@@ -129,7 +146,7 @@ impl PgDb {
                 old_value, new_value, confidence, content_hash,
                 status, applied_at, created_at, source_agent,
                 reasoning, alternatives_considered
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'applied', $13, $13, $14, $15, $16)"#,
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'applied', NOW(), NOW(), $13, $14, $15)"#,
             &[
                 &id as &(dyn tokio_postgres::types::ToSql + Sync),
                 &input.source_task_run_id,
@@ -143,7 +160,6 @@ impl PgDb {
                 &input.new_value as &(dyn tokio_postgres::types::ToSql + Sync),
                 &input.confidence,
                 &content_hash,
-                &now,
                 &input.source_agent as &(dyn tokio_postgres::types::ToSql + Sync),
                 &input.reasoning as &(dyn tokio_postgres::types::ToSql + Sync),
                 &input.alternatives_considered as &(dyn tokio_postgres::types::ToSql + Sync),
@@ -284,7 +300,12 @@ impl PgDb {
         Ok(())
     }
 
-    /// Update the effectiveness evaluation of a reflection fix.
+    /// Update the effectiveness evaluation of a reflection fix — the hand-set
+    /// door behind `PUT /reflection-fixes/:id/effectiveness`.
+    ///
+    /// `evaluated_at` is `timestamptz`, stamped by `NOW()` in SQL: the RFC 3339
+    /// `String` bound here before is refused by postgres-types, so the UPDATE
+    /// never ran on a database built from `schema.pg.sql.generated`.
     pub async fn update_fix_effectiveness(
         &self,
         id: &str,
@@ -297,17 +318,14 @@ impl PgDb {
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
 
-        let now = chrono::Utc::now().to_rfc3339();
-
         let affected = conn
             .execute(
                 r#"UPDATE reflection_fixes
-                   SET effectiveness = $1, effectiveness_evidence = $2, evaluated_at = $3
-                   WHERE id = $4"#,
+                   SET effectiveness = $1, effectiveness_evidence = $2, evaluated_at = NOW()
+                   WHERE id = $3"#,
                 &[
                     &effectiveness as &(dyn tokio_postgres::types::ToSql + Sync),
                     &evidence as &(dyn tokio_postgres::types::ToSql + Sync),
-                    &now,
                     &id,
                 ],
             )
@@ -337,25 +355,11 @@ impl PgDb {
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
 
-        let prefixed = SELECT_ALL_COLUMNS
-            .split(',')
-            .map(|col| {
-                let col = col.trim();
-                if col.is_empty() {
-                    String::new()
-                } else {
-                    format!("rf.{}", col)
-                }
-            })
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
-
         let mut sql = format!(
             r#"SELECT {} FROM reflection_fixes rf
                INNER JOIN task_runs tr ON rf.source_task_run_id = tr.id
                WHERE tr.workflow_name = $1"#,
-            prefixed
+            prefixed_select_columns("rf")
         );
 
         if status_filter.is_some() {
@@ -445,19 +449,19 @@ impl PgDb {
             .map_err(|e| format!("PG pool error: {}", e))?;
 
         let id = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
 
+        // `applied_at` is `timestamptz`, stamped by `NOW()` in SQL — a bound
+        // RFC 3339 `String` is refused by postgres-types before the INSERT runs.
         conn.execute(
             r#"INSERT INTO fix_applications
                (id, fix_id, task_run_id, error_signature_hash, outcome, applied_at)
-               VALUES ($1, $2, $3, $4, $5, $6)"#,
+               VALUES ($1, $2, $3, $4, $5, NOW())"#,
             &[
                 &id as &(dyn tokio_postgres::types::ToSql + Sync),
                 &fix_id,
                 &task_run_id,
                 &error_signature_hash as &(dyn tokio_postgres::types::ToSql + Sync),
                 &outcome,
-                &now,
             ],
         )
         .await
@@ -488,25 +492,11 @@ impl PgDb {
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
 
-        let prefixed = SELECT_ALL_COLUMNS
-            .split(',')
-            .map(|col| {
-                let col = col.trim();
-                if col.is_empty() {
-                    String::new()
-                } else {
-                    format!("rf.{}", col)
-                }
-            })
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
-
         let mut sql = format!(
             r#"SELECT {} FROM reflection_fixes rf
                INNER JOIN task_runs tr ON rf.source_task_run_id = tr.id
                WHERE tr.workflow_name = $1"#,
-            prefixed
+            prefixed_select_columns("rf")
         );
 
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
@@ -611,41 +601,39 @@ impl PgDb {
         let fixes = self
             .get_fixes_by_workflow_name_filtered(workflow_name, None, None)
             .await?;
-        let total = fixes.len() as u32;
-
-        let mut effective = 0u32;
-        let mut ineffective = 0u32;
-        let mut regression = 0u32;
-        let mut inconclusive = 0u32;
-        let mut unevaluated = 0u32;
-
-        for fix in &fixes {
-            match fix.effectiveness.as_deref() {
-                Some("effective") => effective += 1,
-                Some("ineffective") => ineffective += 1,
-                Some("caused_regression") => regression += 1,
-                Some("inconclusive") => inconclusive += 1,
-                None => unevaluated += 1,
-                _ => unevaluated += 1,
-            }
-        }
-
-        let evaluated = effective + ineffective + regression;
-        let effectiveness_rate = if evaluated > 0 {
-            effective as f64 / evaluated as f64
-        } else {
-            0.0
+        let counts = {
+            let conn = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| format!("PG pool error: {}", e))?;
+            let row = conn
+                .query_one(
+                    &format!(
+                        "SELECT {} FROM reflection_fixes \
+                         WHERE source_task_run_id IN \
+                               (SELECT id FROM task_runs WHERE workflow_name = $1)",
+                        crate::reflection::fix_verdicts::COUNT_COLUMNS
+                    ),
+                    &[&workflow_name],
+                )
+                .await
+                .map_err(|e| crate::database::pg::pg_err("PG get_effectiveness_report", &e))?;
+            crate::reflection::fix_verdicts::FixVerdictCounts::from_row(&row, 0)?
+        };
+        let count = |n: i64| -> Result<u32, String> {
+            u32::try_from(n).map_err(|_| format!("fix count {n} does not fit a u32"))
         };
 
         Ok(crate::reflection::types::EffectivenessReport {
             workflow_name: workflow_name.to_string(),
-            total_fixes: total,
-            effective_count: effective,
-            ineffective_count: ineffective,
-            regression_count: regression,
-            inconclusive_count: inconclusive,
-            unevaluated_count: unevaluated,
-            effectiveness_rate,
+            total_fixes: count(counts.total())?,
+            effective_count: count(counts.effective)?,
+            ineffective_count: count(counts.ineffective)?,
+            regression_count: count(counts.caused_regression)?,
+            inconclusive_count: count(counts.inconclusive)?,
+            unevaluated_count: count(counts.unjudged)?,
+            effectiveness_rate: counts.effective_rate(),
             fixes,
         })
     }
@@ -942,169 +930,232 @@ impl PgDb {
             effective_fixes,
         })
     }
+}
 
-    /// PG equivalent of prediction::compute_change_velocity
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn compute_change_velocity(
-        &self,
-        component_path: &str,
-        window_size: u32,
-    ) -> Result<f64, String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-        let window_i64 = window_size as i64;
+// ============================================================================
+// Fix effectiveness — Reflection judges a fix only after the fix was exposed
+// (plan 2026-11-06-a-product-workflow-verification-with-nothing-to-check-never-reports-passed,
+// Phase 4, design decision A2-D3).
+//
+// The evaluator this replaced stamped a fix `effective` whenever its count of
+// later findings read zero, and read a FAILED count as zero (`.unwrap_or(0)`).
+// Measured 2026-11-07 on a database loaded from `schema.pg.sql.generated`, it
+// never reached that count: its pending-fix read selected the bare
+// `SELECT_ALL_COLUMNS` through a join to `task_runs` and failed with
+// `column reference "id" is ambiguous`; and the count itself bound the fix's
+// `created_at::TEXT` copy (a `String`) to `tr.completed_at > $2`, a
+// `timestamptz` parameter postgres-types refuses before the query runs.
+// ============================================================================
 
-        let fix_count: i64 = conn
-            .query_one(
-                r#"SELECT COUNT(*)
-                   FROM reflection_fixes
-                   WHERE target_component = $1
-                     AND applied_at >= (
-                         SELECT COALESCE(MIN(applied_at), '1970-01-01')
-                         FROM (
-                             SELECT DISTINCT applied_at FROM reflection_fixes
-                             WHERE target_component = $1
-                             ORDER BY applied_at DESC
-                             LIMIT $2
-                         ) sub
-                     )"#,
-                &[&component_path, &window_i64],
-            )
-            .await
-            .map(|r| r.get(0))
-            .unwrap_or(0);
+/// Completed runs of a fix's workflow after `applied_at` that a fix must have
+/// been exposed to before it is judged at all. With fewer, `effectiveness`
+/// stays NULL (unevaluated) — never `effective`.
+const MIN_LATER_RUNS_FOR_EFFECTIVENESS: i64 = 3;
 
-        Ok(fix_count as f64 / window_size as f64)
+/// A signature first seen after `applied_at` is a regression the fix caused
+/// once it appears in at least this many later runs.
+const MIN_LATER_RUNS_FOR_REGRESSION: i64 = 2;
+
+/// What the evaluator observed about one fix: every count taken in SQL
+/// ([`FIX_EXPOSURE_SQL`]) over `task_runs.completed_at > reflection_fixes.applied_at`,
+/// joined to the fix row by its text id. That compares two `timestamptz`
+/// columns; this module reads `applied_at` / `created_at` only as `TEXT`
+/// copies (`SELECT_ALL_COLUMNS`), which must never be bound back as a
+/// timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FixExposure {
+    /// Completed runs of the fix's workflow after the fix was applied.
+    later_runs: i64,
+    /// The fix names the finding it addressed (`source_finding_id` is set).
+    has_source_finding: bool,
+    /// That finding resolves to a `signature_hash`, so a recurrence is observable.
+    source_signature_known: bool,
+    /// Later runs whose findings carry the source finding's signature again.
+    recurrences: i64,
+    /// The most later runs that any ONE signature unseen up to `applied_at`
+    /// (the source signature aside) appeared in.
+    new_signature_peak_runs: i64,
+}
+
+/// A2-D3. `None` is "not judged": the fix stays unevaluated.
+///
+/// The rows are tested in the decision's order, so exposure comes first: a fix
+/// with fewer than [`MIN_LATER_RUNS_FOR_EFFECTIVENESS`] later runs is not
+/// judged even when it has no finding or its finding already recurred. A fix
+/// whose recurrence cannot be observed — no source finding, or one with no
+/// signature — is `inconclusive`: zero recurrences of something nobody can see
+/// recur is not evidence the fix worked.
+fn decide_fix_effectiveness(exposure: &FixExposure) -> Option<FixEffectiveness> {
+    if exposure.later_runs < MIN_LATER_RUNS_FOR_EFFECTIVENESS {
+        return None;
     }
+    if !exposure.has_source_finding || !exposure.source_signature_known {
+        return Some(FixEffectiveness::Inconclusive);
+    }
+    if exposure.recurrences > 0 {
+        return Some(FixEffectiveness::Ineffective);
+    }
+    if exposure.new_signature_peak_runs >= MIN_LATER_RUNS_FOR_REGRESSION {
+        return Some(FixEffectiveness::CausedRegression);
+    }
+    Some(FixEffectiveness::Effective)
+}
 
-    /// PG equivalent of prediction::score_knowledge_relevance
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn score_knowledge_relevance(
-        &self,
-        workflow_name: &str,
-        limit: u32,
-    ) -> Result<Vec<crate::reflection::prediction::ScoredKnowledge>, String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-
-        let rows = conn
-            .query(
-                r#"SELECT tk.id, tk.content, tk.category, tk.last_validated_at,
-                          tk.reflection_fix_id, tk.created_at
-                   FROM task_knowledge tk
-                   INNER JOIN task_runs tr ON tr.id = tk.task_run_id
-                   WHERE tr.workflow_name = $1
-                     AND (tk.is_resolved = false OR tk.is_resolved IS NULL)
-                     AND tk.category IN ('recurring_pattern', 'context', 'finding', 'root_cause',
-                                         'project_environment', 'project_architecture',
-                                         'project_test_pattern', 'project_recurring_issue')
-                   ORDER BY tk.created_at DESC
-                   LIMIT 50"#,
-                &[&workflow_name],
-            )
-            .await
-            .map_err(|e| crate::database::pg::pg_err("PG score_knowledge", &e))?;
-
-        let now = chrono::Utc::now();
-        let mut scored: Vec<crate::reflection::prediction::ScoredKnowledge> = Vec::new();
-
-        for row in &rows {
-            let id: String = row.get(0);
-            let content: String = row.get(1);
-            let category: String = row.get(2);
-            let last_validated_at: Option<String> = row.get(3);
-            let reflection_fix_id: Option<String> = row.get(4);
-            let created_at: String = row.get(5);
-
-            // Effectiveness weight from linked fix
-            let effectiveness_weight = if let Some(ref fix_id) = reflection_fix_id {
-                let eff: Option<String> = conn
-                    .query_one(
-                        "SELECT effectiveness FROM reflection_fixes WHERE id = $1",
-                        &[&fix_id],
-                    )
-                    .await
-                    .ok()
-                    .and_then(|r| r.get(0));
-
-                match eff.as_deref() {
-                    Some("effective") => 1.0,
-                    Some("ineffective") | Some("caused_regression") => 0.0,
-                    Some("inconclusive") => 0.5,
-                    _ => 0.5,
-                }
-            } else {
-                0.7
-            };
-
-            // Recency weight
-            let reference_date = last_validated_at.as_deref().unwrap_or(&created_at);
-            let days_old = chrono::DateTime::parse_from_rfc3339(reference_date)
-                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_days() as f64)
-                .unwrap_or(30.0);
-            let recency_weight = 1.0 / (1.0 + days_old * 0.1);
-
-            // Velocity factor from linked fix's target_component
-            let velocity_factor = if let Some(ref fix_id) = reflection_fix_id {
-                let comp: Option<String> = conn
-                    .query_one(
-                        "SELECT target_component FROM reflection_fixes WHERE id = $1",
-                        &[&fix_id],
-                    )
-                    .await
-                    .ok()
-                    .and_then(|r| r.get(0));
-
-                if let Some(comp) = comp {
-                    let velocity = self.compute_change_velocity(&comp, 5).await.unwrap_or(0.0);
-                    1.0 / (1.0 + velocity)
-                } else {
-                    1.0
-                }
-            } else {
-                1.0
-            };
-
-            let relevance_score = effectiveness_weight * recency_weight * velocity_factor;
-
-            scored.push(crate::reflection::prediction::ScoredKnowledge {
-                knowledge_id: id,
-                content,
-                category,
-                relevance_score,
-                effectiveness_weight,
-                recency_weight,
-                velocity_factor,
-            });
+/// One pending fix's verdict from its exposure READ: A2-D3 including its
+/// failed-read row. An unreadable exposure is NO verdict — warn, write
+/// nothing, the fix stays unevaluated — and never a zero count read as
+/// `effective`. That covers a connection lost mid-loop too. An outage is
+/// recognized only at the evaluator's one pool checkout, which already
+/// propagates it; every exposure read then runs on that held connection, and
+/// a failed query on it reads the same whether or not the connection is gone
+/// (qontinui-runner#2385's `or_else_unless_unavailable` decides by the same
+/// token, so it would not change this path). Telling the two apart would
+/// mean classifying the `tokio_postgres::Error` (for example `is_closed()`)
+/// before `pg_err` turns it into a string. The fix stays pending and the next
+/// evaluation judges it. `Some` carries the verdict and the evidence JSON it
+/// rests on.
+fn judge_fix_exposure_read(
+    fix_id: &str,
+    read: Result<FixExposure, String>,
+) -> Option<(FixEffectiveness, String)> {
+    let exposure = match read {
+        Ok(exposure) => exposure,
+        Err(e) => {
+            warn!(
+                fix_id,
+                error = %e,
+                "reflection fix exposure unreadable — no verdict written; the fix stays unevaluated"
+            );
+            return None;
         }
+    };
+    decide_fix_effectiveness(&exposure)
+        .map(|verdict| (verdict, verdict_evidence_json(&exposure, verdict)))
+}
 
-        scored.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        scored.truncate(limit as usize);
-        Ok(scored)
-    }
+/// The counts a verdict rests on, written to `effectiveness_evidence`. Every
+/// verdict this evaluator writes carries it, so a NULL evidence beside a
+/// verdict marks one nothing judged on exposure (the evaluator this replaced
+/// wrote none).
+fn verdict_evidence_json(exposure: &FixExposure, verdict: FixEffectiveness) -> String {
+    serde_json::json!({
+        "verdict": verdict.as_str(),
+        "window": "task_runs.completed_at > reflection_fixes.applied_at",
+        "later_runs": exposure.later_runs,
+        "min_later_runs": MIN_LATER_RUNS_FOR_EFFECTIVENESS,
+        "source_finding": exposure.has_source_finding,
+        "source_signature_known": exposure.source_signature_known,
+        "recurrences": exposure.recurrences,
+        "new_signature_peak_runs": exposure.new_signature_peak_runs,
+        "min_later_runs_for_regression": MIN_LATER_RUNS_FOR_REGRESSION,
+    })
+    .to_string()
+}
 
-    /// PG equivalent of effectiveness::evaluate_pending_fixes
-    /// Returns a simplified list of evaluated fixes.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
+/// The evaluator's first statement: the scoped, idempotent re-queue. Within
+/// the evaluated workflow (`$1`) it withdraws every `effective` (`$2`) stamp
+/// that nothing judged on exposure:
+///
+/// * `effectiveness_evidence IS NULL` — this evaluator writes evidence with
+///   every verdict, and Phase 4's re-measure (2026-11-07) found the evaluator
+///   it replaced judged nothing: its count never ran (see the section note).
+///   This is the scope the re-measure selected.
+/// * no observable source finding, or fewer than `$3`
+///   ([`MIN_LATER_RUNS_FOR_EFFECTIVENESS`]) completed runs after `applied_at` —
+///   A2-D3's own scope, which also withdraws an `effective` set by hand
+///   (`PUT /reflection-fixes/:id/effectiveness`) without that exposure.
+///
+/// It does not withdraw this evaluator's own verdicts while their exposure
+/// stands: those carry evidence and are written `effective` only with it.
+/// One can still go back to unevaluated if its source finding is deleted
+/// (`source_finding_id` is `ON DELETE SET NULL`), which leaves no observable
+/// finding. A re-queued row's evidence goes with its verdict.
+const REQUEUE_UNEXPOSED_EFFECTIVE_SQL: &str = r#"
+    UPDATE reflection_fixes rf
+       SET effectiveness = NULL, effectiveness_evidence = NULL, evaluated_at = NULL
+      FROM task_runs src
+     WHERE src.id = rf.source_task_run_id
+       AND src.workflow_name = $1
+       AND rf.effectiveness = $2
+       AND (rf.effectiveness_evidence IS NULL
+            OR NOT EXISTS (SELECT 1
+                             FROM task_run_findings f
+                            WHERE f.id = rf.source_finding_id
+                              AND f.signature_hash IS NOT NULL)
+            OR (SELECT COUNT(*)
+                  FROM task_runs later
+                 WHERE later.workflow_name = src.workflow_name
+                   AND later.id <> rf.source_task_run_id
+                   AND later.completed_at > rf.applied_at) < $3)
+"#;
+
+/// One fix's [`FixExposure`], joined to the fix row by its text id (`$1`).
+/// "Later" is `completed_at > rf.applied_at` and "before" is
+/// `completed_at <= rf.applied_at`, over runs of the fix's own workflow; a run
+/// that never completed is neither, and the fix's own source run is never a
+/// later run (a manual trigger can apply a fix before that run completes). A
+/// new signature is one no finding of a run completed by `applied_at`, nor of
+/// the source run itself, carried.
+const FIX_EXPOSURE_SQL: &str = r#"
+    WITH fix AS (
+        SELECT rf.applied_at,
+               rf.source_task_run_id AS source_run_id,
+               src.workflow_name,
+               rf.source_finding_id IS NOT NULL AS has_source_finding,
+               (SELECT f.signature_hash
+                  FROM task_run_findings f
+                 WHERE f.id = rf.source_finding_id) AS source_signature
+          FROM reflection_fixes rf
+          JOIN task_runs src ON src.id = rf.source_task_run_id
+         WHERE rf.id = $1
+    ),
+    later_runs AS (
+        SELECT tr.id
+          FROM task_runs tr, fix
+         WHERE tr.workflow_name = fix.workflow_name
+           AND tr.id <> fix.source_run_id
+           AND tr.completed_at > fix.applied_at
+    ),
+    new_signature_runs AS (
+        SELECT trf.signature_hash, COUNT(DISTINCT trf.task_run_id) AS runs
+          FROM task_run_findings trf
+          JOIN later_runs lr ON lr.id = trf.task_run_id
+         CROSS JOIN fix
+         WHERE trf.signature_hash IS NOT NULL
+           AND trf.signature_hash IS DISTINCT FROM fix.source_signature
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM task_run_findings prior
+                 JOIN task_runs pr ON pr.id = prior.task_run_id
+                WHERE pr.workflow_name = fix.workflow_name
+                  AND (pr.completed_at <= fix.applied_at OR pr.id = fix.source_run_id)
+                  AND prior.signature_hash = trf.signature_hash)
+         GROUP BY trf.signature_hash
+    )
+    SELECT (SELECT COUNT(*) FROM later_runs) AS later_runs,
+           fix.has_source_finding,
+           fix.source_signature IS NOT NULL AS source_signature_known,
+           (SELECT COUNT(DISTINCT trf.task_run_id)
+              FROM task_run_findings trf
+              JOIN later_runs lr ON lr.id = trf.task_run_id
+             WHERE fix.source_signature IS NOT NULL
+               AND trf.signature_hash = fix.source_signature) AS recurrences,
+           COALESCE((SELECT MAX(runs) FROM new_signature_runs), 0) AS new_signature_peak_runs
+      FROM fix
+"#;
+
+impl PgDb {
+    /// Judge the applied, unevaluated fixes of `workflow_name`, and return ONLY
+    /// the rows this call wrote, each carrying the effectiveness it wrote —
+    /// `POST /reflection/evaluate` counts exactly these.
+    ///
+    /// It first runs the scoped re-queue ([`REQUEUE_UNEXPOSED_EFFECTIVE_SQL`]).
+    /// It then counts each pending fix's exposure in SQL ([`FIX_EXPOSURE_SQL`])
+    /// and judges it by [`decide_fix_effectiveness`]: a fix with fewer than
+    /// [`MIN_LATER_RUNS_FOR_EFFECTIVENESS`] later runs stays unevaluated, and
+    /// an unreadable exposure writes nothing ([`judge_fix_exposure_read`]). A
+    /// verdict is written with the counts it rests on as
+    /// `effectiveness_evidence`, and `evaluated_at = NOW()` in SQL.
     pub async fn evaluate_pending_fixes(
         &self,
         workflow_name: &str,
@@ -1115,169 +1166,112 @@ impl PgDb {
             .await
             .map_err(|e| format!("PG pool: {}", e))?;
 
-        // Get applied fixes that haven't been evaluated yet
-        let rows = conn
-            .query(
-                &format!(
-                    "SELECT {} FROM reflection_fixes rf \
-                     INNER JOIN task_runs tr ON tr.id = rf.source_task_run_id \
-                     WHERE tr.workflow_name = $1 \
-                       AND rf.status = 'applied' \
-                       AND rf.effectiveness IS NULL \
-                     ORDER BY rf.created_at DESC \
-                     LIMIT 100",
-                    SELECT_ALL_COLUMNS
-                ),
-                &[&workflow_name],
+        let requeued = conn
+            .execute(
+                REQUEUE_UNEXPOSED_EFFECTIVE_SQL,
+                &[
+                    &workflow_name,
+                    &FixEffectiveness::Effective.as_str(),
+                    &MIN_LATER_RUNS_FOR_EFFECTIVENESS,
+                ],
             )
             .await
-            .map_err(|e| crate::database::pg::pg_err("PG evaluate_pending", &e))?;
+            .map_err(|e| crate::database::pg::pg_err("PG requeue unexposed effective fixes", &e))?;
 
-        let fixes: Vec<ReflectionFix> = rows.iter().map(row_to_fix).collect();
+        // Every column `rf.`-qualified: a bare SELECT_ALL_COLUMNS through this
+        // join is ambiguous (`id`, `status`, `created_at`). Oldest exposure
+        // first: an unexposed fix now STAYS pending, so newest-first would let
+        // a hundred recent unexposed fixes keep an older, exposed one out of
+        // the LIMIT for good.
+        let pending_sql = format!(
+            "SELECT {} FROM reflection_fixes rf \
+             INNER JOIN task_runs tr ON tr.id = rf.source_task_run_id \
+             WHERE tr.workflow_name = $1 \
+               AND rf.status = 'applied' \
+               AND rf.effectiveness IS NULL \
+             ORDER BY rf.applied_at ASC, rf.id ASC \
+             LIMIT 100",
+            prefixed_select_columns("rf")
+        );
+        let pending: Vec<ReflectionFix> = conn
+            .query(&pending_sql, &[&workflow_name])
+            .await
+            .map_err(|e| crate::database::pg::pg_err("PG evaluate_pending", &e))?
+            .iter()
+            .map(row_to_fix)
+            .collect();
 
-        // For each fix, try to evaluate effectiveness based on subsequent runs
-        for fix in &fixes {
-            let subsequent_findings: i64 = conn
-                .query_one(
-                    r#"SELECT COUNT(*)
-                       FROM task_run_findings trf
-                       INNER JOIN task_runs tr ON tr.id = trf.task_run_id
-                       WHERE tr.workflow_name = $1
-                         AND tr.completed_at > $2
-                         AND trf.signature_hash = (
-                             SELECT trf2.signature_hash
-                             FROM task_run_findings trf2
-                             WHERE trf2.id = $3
-                         )"#,
-                    &[&workflow_name, &fix.created_at, &fix.source_finding_id],
-                )
-                .await
-                .map(|r| r.get(0))
-                .unwrap_or(0);
-
-            let effectiveness = if subsequent_findings == 0 {
-                "effective"
-            } else {
-                "ineffective"
+        let write_sql = format!(
+            "UPDATE reflection_fixes \
+             SET effectiveness = $1, effectiveness_evidence = $2, evaluated_at = NOW() \
+             WHERE id = $3 AND effectiveness IS NULL \
+             RETURNING {}",
+            SELECT_ALL_COLUMNS
+        );
+        let mut written = Vec::new();
+        for fix in &pending {
+            let read = Self::read_fix_exposure(&conn, &fix.id).await;
+            let Some((verdict, evidence)) = judge_fix_exposure_read(&fix.id, read) else {
+                continue;
             };
-
-            let _ = conn
-                .execute(
-                    r#"UPDATE reflection_fixes
-                       SET effectiveness = $1, evaluated_at = NOW()
-                       WHERE id = $2 AND effectiveness IS NULL"#,
-                    &[&effectiveness, &fix.id],
-                )
-                .await;
-        }
-
-        Ok(fixes)
-    }
-
-    /// PG equivalent of cross_run_learning::post_run_analysis (simplified)
-    /// Returns (patterns_detected, rules_disabled, fixes_auto_applied)
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn post_run_analysis(
-        &self,
-        workflow_name: &str,
-        _task_run_id: &str,
-    ) -> Result<(u32, u32, u32), String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-
-        // Detect recurring findings (simplified: count finding signatures with 3+ occurrences)
-        let patterns: i64 = conn
-            .query_one(
-                r#"SELECT COUNT(DISTINCT trf.signature_hash)
-                   FROM task_run_findings trf
-                   INNER JOIN task_runs tr ON tr.id = trf.task_run_id
-                   WHERE tr.workflow_name = $1
-                     AND trf.signature_hash IS NOT NULL
-                   GROUP BY trf.signature_hash
-                   HAVING COUNT(*) >= 3"#,
-                &[&workflow_name],
-            )
-            .await
-            .map(|r| r.get(0))
-            .unwrap_or(0);
-
-        // Count patterns from cross_run_patterns table
-        let pattern_count: i64 = conn
-            .query_one(
-                "SELECT COUNT(*) FROM cross_run_patterns WHERE workflow_name = $1 AND is_active = true",
-                &[&workflow_name],
-            )
-            .await
-            .map(|r| r.get(0))
-            .unwrap_or(patterns);
-
-        Ok((pattern_count as u32, 0, 0))
-    }
-
-    /// PG equivalent of fuzzy_matching::find_similar_errors (text-only, ILIKE based)
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn find_similar_errors(
-        &self,
-        error_description: &str,
-        min_similarity: f64,
-        limit: usize,
-    ) -> Result<Vec<crate::reflection::fuzzy_matching::SimilarError>, String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-
-        // Use ILIKE for basic text matching since PG trigram extension may not be installed
-        let search_term = format!("%{}%", truncate_str(error_description, 50));
-        let limit_i64 = (limit * 2) as i64; // fetch more, then filter by similarity
-
-        let rows = conn
-            .query(
-                r#"SELECT id, signature_hash, message
-                   FROM error_events
-                   WHERE message ILIKE $1
-                     AND status != 'resolved'
-                   ORDER BY last_seen_at DESC
-                   LIMIT $2"#,
-                &[&search_term, &limit_i64],
-            )
-            .await
-            .map_err(|e| crate::database::pg::pg_err("PG find_similar_errors", &e))?;
-
-        let mut results = Vec::new();
-        for row in &rows {
-            let id: String = row.get(0);
-            let sig: String = row.get(1);
-            let msg: String = row.get(2);
-            let sim =
-                crate::reflection::fuzzy_matching::trigram_similarity(error_description, &msg);
-            if sim >= min_similarity {
-                results.push(crate::reflection::fuzzy_matching::SimilarError {
-                    error_id: id,
-                    signature_hash: sig,
-                    message: msg,
-                    similarity: sim,
-                });
+            match conn
+                .query_opt(&write_sql, &[&verdict.as_str(), &evidence, &fix.id])
+                .await
+            {
+                Ok(Some(row)) => written.push(row_to_fix(&row)),
+                // Another evaluation wrote this fix first: not this call's row.
+                Ok(None) => debug!(
+                    fix_id = %fix.id,
+                    "reflection fix judged elsewhere first; this verdict was not written"
+                ),
+                Err(e) => warn!(
+                    fix_id = %fix.id,
+                    error = %crate::database::pg::pg_err("PG write fix effectiveness", &e),
+                    "reflection fix verdict not written; the fix stays unevaluated"
+                ),
             }
         }
 
-        results.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(limit);
-        Ok(results)
+        info!(
+            workflow_name,
+            requeued,
+            pending = pending.len(),
+            written = written.len(),
+            "reflection fix effectiveness evaluated"
+        );
+        Ok(written)
+    }
+
+    /// [`FIX_EXPOSURE_SQL`] for one fix. `Err` when the read fails, or when the
+    /// fix or its source run is gone.
+    async fn read_fix_exposure(
+        conn: &tokio_postgres::Client,
+        fix_id: &str,
+    ) -> Result<FixExposure, String> {
+        let row = conn
+            .query_opt(FIX_EXPOSURE_SQL, &[&fix_id])
+            .await
+            .map_err(|e| crate::database::pg::pg_err("PG fix exposure", &e))?
+            .ok_or_else(|| format!("PG fix exposure: fix {fix_id} or its source run is gone"))?;
+        let column =
+            |name: &str, e: tokio_postgres::Error| format!("PG fix exposure: column {name}: {e}");
+        Ok(FixExposure {
+            later_runs: row
+                .try_get("later_runs")
+                .map_err(|e| column("later_runs", e))?,
+            has_source_finding: row
+                .try_get("has_source_finding")
+                .map_err(|e| column("has_source_finding", e))?,
+            source_signature_known: row
+                .try_get("source_signature_known")
+                .map_err(|e| column("source_signature_known", e))?,
+            recurrences: row
+                .try_get("recurrences")
+                .map_err(|e| column("recurrences", e))?,
+            new_signature_peak_runs: row
+                .try_get("new_signature_peak_runs")
+                .map_err(|e| column("new_signature_peak_runs", e))?,
+        })
     }
 
     // ========================================================================
@@ -1682,14 +1676,18 @@ impl PgDb {
             .map_err(|e| format!("PG pool: {}", e))?;
 
         let id = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
 
+        // The table's own column names, every NOT NULL column supplied, `i32`
+        // for its `integer` columns, and `snapshot_at` stamped by `NOW()` in
+        // SQL: postgres-types refuses a Rust `String` bound to a `timestamptz`
+        // and an `i64` bound to an `integer`, so the INSERT this replaced
+        // (`score`, `created_at`, no `effective_fixes`) never ran.
         conn.execute(
             r#"INSERT INTO convergence_snapshots
-               (id, workflow_name, project_path, scope, score,
+               (id, workflow_name, project_path, scope, convergence_score,
                 consecutive_clean_runs, novelty_score, effective_fix_rate,
-                change_velocity, total_fixes, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+                change_velocity, total_fixes, effective_fixes, snapshot_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())"#,
             &[
                 &id as &(dyn tokio_postgres::types::ToSql + Sync),
                 &workflow_name as &(dyn tokio_postgres::types::ToSql + Sync),
@@ -1701,8 +1699,8 @@ impl PgDb {
                 &metrics.novelty_score as &(dyn tokio_postgres::types::ToSql + Sync),
                 &metrics.effective_fix_rate as &(dyn tokio_postgres::types::ToSql + Sync),
                 &metrics.change_velocity as &(dyn tokio_postgres::types::ToSql + Sync),
-                &(metrics.total_fixes as i64) as &(dyn tokio_postgres::types::ToSql + Sync),
-                &now as &(dyn tokio_postgres::types::ToSql + Sync),
+                &(metrics.total_fixes as i32) as &(dyn tokio_postgres::types::ToSql + Sync),
+                &(metrics.effective_fixes as i32) as &(dyn tokio_postgres::types::ToSql + Sync),
             ],
         )
         .await
@@ -2433,12 +2431,12 @@ impl PgDb {
         let cutoff = parse_time_cutoff_static(time_range);
         let rows = if let Some(ref c) = cutoff {
             conn.query(
-                "SELECT snapshot_at, convergence_score, fix_effective_rate, change_velocity, total_fixes FROM convergence_snapshots WHERE workflow_name = $1 AND snapshot_at > $2 ORDER BY snapshot_at ASC",
+                "SELECT snapshot_at::TEXT AS snapshot_at_text, convergence_score, effective_fix_rate, change_velocity, total_fixes FROM convergence_snapshots WHERE workflow_name = $1 AND snapshot_at > $2::TEXT::timestamptz ORDER BY snapshot_at ASC",
                 &[&workflow_name, c],
             ).await
         } else {
             conn.query(
-                "SELECT snapshot_at, convergence_score, fix_effective_rate, change_velocity, total_fixes FROM convergence_snapshots WHERE workflow_name = $1 ORDER BY snapshot_at ASC",
+                "SELECT snapshot_at::TEXT AS snapshot_at_text, convergence_score, effective_fix_rate, change_velocity, total_fixes FROM convergence_snapshots WHERE workflow_name = $1 ORDER BY snapshot_at ASC",
                 &[&workflow_name],
             ).await
         }.map_err(|e| crate::database::pg::pg_err("PG get_workflow_trends", &e))?;
@@ -2500,12 +2498,12 @@ impl PgDb {
         let cutoff = parse_time_cutoff_static(time_range);
         let rows = if let Some(ref c) = cutoff {
             conn.query(
-                "SELECT snapshot_at, health_score, fix_count FROM component_health_snapshots WHERE workflow_name = $1 AND component_path = $2 AND snapshot_at > $3 ORDER BY snapshot_at ASC",
+                "SELECT snapshot_at::TEXT AS snapshot_at_text, health_score, fix_count FROM component_health_snapshots WHERE workflow_name = $1 AND component_path = $2 AND snapshot_at > $3::TEXT::timestamptz ORDER BY snapshot_at ASC",
                 &[&workflow_name, &norm_path, c],
             ).await
         } else {
             conn.query(
-                "SELECT snapshot_at, health_score, fix_count FROM component_health_snapshots WHERE workflow_name = $1 AND component_path = $2 ORDER BY snapshot_at ASC",
+                "SELECT snapshot_at::TEXT AS snapshot_at_text, health_score, fix_count FROM component_health_snapshots WHERE workflow_name = $1 AND component_path = $2 ORDER BY snapshot_at ASC",
                 &[&workflow_name, &norm_path],
             ).await
         }.map_err(|e| crate::database::pg::pg_err("PG get_component_trend", &e))?;
@@ -2532,10 +2530,6 @@ impl PgDb {
     }
 
     /// Get time-bucketed effectiveness rate from reflection_fixes.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn get_effectiveness_over_time(
         &self,
         workflow_name: &str,
@@ -2555,14 +2549,14 @@ impl PgDb {
         };
         let base_query = format!(
             r#"SELECT DATE_TRUNC('{}', created_at::timestamp)::TEXT as bucket,
-                      COUNT(*) as total,
-                      SUM(CASE WHEN effectiveness = 'effective' THEN 1 ELSE 0 END) as effective
+                      {}
                FROM reflection_fixes
                WHERE source_task_run_id IN (SELECT id FROM task_runs WHERE workflow_name = $1)
                {} GROUP BY bucket ORDER BY bucket ASC"#,
             date_trunc,
+            crate::reflection::fix_verdicts::COUNT_COLUMNS,
             if cutoff.is_some() {
-                "AND created_at > $2"
+                "AND created_at > $2::TEXT::timestamptz"
             } else {
                 ""
             }
@@ -2573,24 +2567,24 @@ impl PgDb {
             conn.query(&base_query, &[&workflow_name]).await
         }
         .map_err(|e| crate::database::pg::pg_err("PG get_effectiveness_over_time", &e))?;
+        let count = |n: i64| -> Result<u32, String> {
+            u32::try_from(n).map_err(|_| format!("fix count {n} does not fit a u32"))
+        };
         let mut eb = Vec::new();
         for row in &rows {
-            let bucket_label: String = row.get(0);
-            let total: i64 = row.get(1);
-            let effective: i64 = row.get(2);
-            let ineffective = total - effective;
-            let rate = if total > 0 {
-                effective as f64 / total as f64
-            } else {
-                0.0
-            };
+            let bucket_label: String = row
+                .try_get(0)
+                .map_err(|e| format!("effectiveness bucket label: {e}"))?;
+            let counts = crate::reflection::fix_verdicts::FixVerdictCounts::from_row(row, 1)?;
             eb.push(crate::reflection::trends::EffectivenessBucket {
                 bucket: bucket_label,
-                total: total as u32,
-                effective: effective as u32,
-                ineffective: ineffective as u32,
-                regression: 0,
-                effectiveness_rate: rate,
+                total: count(counts.total())?,
+                effective: count(counts.effective)?,
+                ineffective: count(counts.ineffective)?,
+                regression: count(counts.caused_regression)?,
+                inconclusive: count(counts.inconclusive)?,
+                unjudged: count(counts.unjudged)?,
+                effectiveness_rate: counts.effective_rate(),
             });
         }
         Ok(crate::reflection::trends::EffectivenessOverTime {
@@ -2617,3 +2611,18 @@ fn parse_time_cutoff_static(time_range: Option<&str>) -> Option<String> {
     };
     Some((now - duration).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
+
+mod knowledge_ranker;
+pub(crate) use knowledge_ranker::require_window;
+
+#[cfg(test)]
+mod decision_tests;
+
+#[cfg(test)]
+mod ranker_tests;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod verdict_tests;

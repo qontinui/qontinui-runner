@@ -31,25 +31,48 @@
  * Coexists with `SuggestionChip` (Phase 4) in the same corner — both
  * render at `z-30`. When a chip is present its rule was specifically
  * authored to be the more relevant signal (error, stuck-needs-input,
- * layout-mismatch), so the chip visually dominates that moment. Hover
- * actions are still discoverable by mousing into the cell; they sit
- * just below the chip's pixels via document order. Phase 9 retire of
- * the per-tab badge cluster will tighten this layout further.
+ * layout-mismatch). At the same z-index this cluster renders after the
+ * chip (`ZoneCell`), so it paints over the chip's pixels while revealed.
+ * Phase 9 retire of the per-tab badge cluster will tighten this layout
+ * further.
  */
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   AppWindow,
+  ArrowDownToLine,
   Download,
+  FileDiff,
+  Filter,
   Maximize2,
+  MessageSquare,
   Minimize2,
   MoreHorizontal,
+  Pin,
   RefreshCw,
   Tag,
   X,
 } from "lucide-react";
 
 import { useTerminalSession, useTransitionEffects, useZoneMetadata } from "./contexts";
+import { REMOTE_RESTART_REFUSAL } from "./remoteParity";
+
+/**
+ * The action roster of this cluster — one id per top-level button, rendered as
+ * `data-zone-action`. The local-vs-remote parity matrix (`remoteParity.ts`) is
+ * pinned against it (`remoteParity.test.ts`). Overflow-menu and popover
+ * entries carry `data-zone-submenu` instead: they duplicate a roster action.
+ */
+export const ZONE_HOVER_ACTIONS = {
+  maximize: "zone.maximize",
+  restart: "zone.restart",
+  label: "zone.label",
+  export: "zone.export",
+  sendToWindow: "zone.send-to-window",
+  close: "zone.close",
+} as const;
+
+export type ZoneHoverActionId = (typeof ZONE_HOVER_ACTIONS)[keyof typeof ZONE_HOVER_ACTIONS];
 import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import { useTerminalWindowActions, type RunnerWindowRecord } from "./useTerminalWindowActions";
 import { RemoteTabEndAction } from "./RemoteSessionEndFlow";
@@ -59,6 +82,28 @@ import {
   ZONE_HOVER_FULL_ONLY_CLASS,
   ZONE_HOVER_FULL_ONLY_REMOTE_CLASS,
 } from "./zone-grid/headerReserve";
+
+/**
+ * The `ZoneLabel` row toggles that hide in the narrowest zones
+ * (`ZONE_HEADER_TOGGLE_CLASS`), for the overflow menu to carry. Omitted when the
+ * zone shows no `ZoneLabel` (a compact card, the solo strip); a handler left out
+ * means the row has no such toggle either.
+ */
+export interface ZoneHeaderMenuActions {
+  isPinned?: boolean;
+  onTogglePin?: () => void;
+  filterActive?: boolean;
+  onToggleFilter?: () => void;
+  promptsVisible?: boolean;
+  onTogglePrompts?: () => void;
+  /**
+   * Stays on the row at every width, but it is the rightmost toggle left there,
+   * so it is the first to reach under the cluster; this keeps a route to it.
+   */
+  reviewOpen?: boolean;
+  onToggleReview?: () => void;
+  onScrollToBottom?: () => void;
+}
 
 interface ZoneHoverActionsProps {
   zoneIdx: number;
@@ -77,6 +122,7 @@ interface ZoneHoverActionsProps {
    * maximized view's title bar) instead of the hover-revealed top-right overlay.
    */
   inline?: boolean;
+  headerActions?: ZoneHeaderMenuActions;
 }
 
 /**
@@ -115,14 +161,28 @@ export const HEADER_FIXED_ITEMS_PX = {
 } as const;
 
 /**
+ * Width-holding row items a LOCAL tab adds (a remote tab's row has none of
+ * them): `pendingMessages`, the `PendingMessagesBadge` chip — `px-1` (8) +
+ * `w-2.5` icon (10) + `gap-0.5` (2) + the `text-[8px]` mono count or `?`
+ * (budgeted two digits, 10). It is absent while the pane has nothing pending,
+ * so the budget is the row with it present.
+ */
+export const HEADER_LOCAL_FIXED_ITEMS_PX = {
+  pendingMessages: 30,
+} as const;
+
+/**
  * The row items that truncate, with the width each keeps once truncated: its
  * horizontal padding or margin (`nonDurable` and `reviewBadge` `px-1`,
- * `totalOutput` `ml-1`). Each still takes a row gap.
+ * `totalOutput` `ml-1`), or its icon (`tenantBadge`, `min-w-[18px]`, only on a
+ * multi-tenant device, but the collapse width is one number for every device).
+ * Each still takes a row gap.
  */
 export const HEADER_TRUNCATING_FLOORS_PX = {
   name: 0,
   position: 0,
   nonDurable: 8,
+  tenantBadge: 18,
   totalOutput: 4,
   reviewBadge: 8,
   cwd: 0,
@@ -153,14 +213,13 @@ export const HEADER_ROW_GAP_PX = 6;
  * hover reserve; `headerReserve.ts` adds those to get the width below which the
  * hover cluster collapses.
  *
- * `remote` adds a remote tab's `RemoteTabControls` items.
- *
- * Not budgeted: `TenantBadge` (multi-tenant devices only), whose width follows
- * unbounded text.
+ * `remote` adds a remote tab's `RemoteTabControls` items in place of the
+ * local-only ones.
  */
 export function headerControlsMinPx(remote = false): number {
   const widths: number[] = [
     ...Object.values(HEADER_FIXED_ITEMS_PX),
+    ...(remote ? [] : Object.values(HEADER_LOCAL_FIXED_ITEMS_PX)),
     ...Object.values(HEADER_TRUNCATING_FLOORS_PX),
     ...(remote ? Object.values(HEADER_REMOTE_FLOORS_PX) : []),
   ];
@@ -182,6 +241,7 @@ export function ZoneHoverActions({
   labelZone,
   onExportZone,
   inline,
+  headerActions,
 }: ZoneHoverActionsProps) {
   const session = useTerminalSession();
   const { zoneLayout, closeTerminal, sessionStates, tabs } = session;
@@ -196,7 +256,12 @@ export function ZoneHoverActions({
   // nothing there, so it is not offered.
   const canMaximize = zoneLayout.workMode !== "tmux";
   const state = tabId ? (sessionStates[tabId] ?? "idle") : "idle";
-  const canRestart = !!tabId && (state === "completed" || state === "error");
+  // A remote tab is never restartable from here: a restart spawns a LOCAL
+  // terminal and retires the tab (see `restartInZone`), which for a remote pane
+  // only detaches it. `handleRestartInZone` refuses it too; this greys the
+  // button and says why.
+  const isRemote = !!tabId && tabs.some((t) => t.id === tabId && t.remote != null);
+  const canRestart = !!tabId && !isRemote && (state === "completed" || state === "error");
   const hasTab = !!tabId;
   // Set only for a tab mirroring a session on ANOTHER device — it gets the
   // "End on remote session" action beside close.
@@ -319,6 +384,16 @@ export function ZoneHoverActions({
     if (!items || items.length === 0) return;
     items[focusOnOpen.current === "first" ? 0 : items.length - 1]?.focus();
   }, [showOverflowMenu]);
+
+  // The cluster hides when the pointer leaves the cell, so the menu closes with
+  // it: left open and focused, Enter or Space would run an item nobody can see.
+  useEffect(() => {
+    if (!showOverflowMenu) return;
+    const cell = overflowRef.current?.closest<HTMLElement>(".group");
+    if (!cell) return;
+    cell.addEventListener("mouseleave", closeOverflow);
+    return () => cell.removeEventListener("mouseleave", closeOverflow);
+  }, [showOverflowMenu, closeOverflow]);
 
   const refreshWindows = useCallback(() => {
     // Refresh the target list each open — pop-outs may have come/gone.
@@ -446,6 +521,13 @@ export function ZoneHoverActions({
       if (disabled) return;
       action(e);
       closeOverflow();
+      // From the keyboard (`detail` 0), the focused item is about to be hidden,
+      // which would drop focus to the page, so hand it back to the button; a
+      // surface that takes focus (the label popover, the filter bar) then takes
+      // it from there. Never after a mouse click: a user who clicks an action and
+      // goes on typing would be typing into this button, and Space or Enter
+      // would open the menu and run its first item.
+      if (e.detail === 0) overflowButtonRef.current?.focus();
     };
 
   const toggleMenuExpand =
@@ -465,6 +547,12 @@ export function ZoneHoverActions({
   // focus move on, Up / Down / Home / End move between items.
   const handleOverflowKeyDown = (e: React.KeyboardEvent) => {
     const fromButton = e.target === overflowButtonRef.current;
+    // Only a fresh Enter acts. A held one would otherwise run the first item of
+    // the menu it just opened, then reopen the menu from the button, and so on.
+    if (e.key === "Enter" && e.repeat) {
+      e.preventDefault();
+      return;
+    }
     if (!showOverflowMenu) {
       if (fromButton && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
         e.preventDefault();
@@ -516,11 +604,12 @@ export function ZoneHoverActions({
       // clicks on the terminal underneath; hover flips it back so
       // buttons are clickable once visible. Enter delay lives on the
       // group-hover variant only — exit transition fires immediately
-      // for a snappy "mouse left" feel.
+      // for a snappy "mouse left" feel. Keyboard focus reveals it too, so
+      // Tab never lands on an invisible button or opens an invisible menu.
       className={
         inline
           ? "relative shrink-0"
-          : "absolute top-1 right-1 z-30 opacity-0 pointer-events-none transition-opacity duration-200 group-hover:opacity-100 group-hover:pointer-events-auto group-hover:delay-150"
+          : "absolute top-1 right-1 z-30 opacity-0 pointer-events-none transition-opacity duration-200 group-hover:opacity-100 group-hover:pointer-events-auto group-hover:delay-150 has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto"
       }
       // Inline (maximized header): keep clicks/double-clicks from reaching the
       // header, whose double-click restores the zone.
@@ -534,6 +623,7 @@ export function ZoneHoverActions({
         {canMaximize && (
           <button
             type="button"
+            data-zone-action={ZONE_HOVER_ACTIONS.maximize}
             onClick={handleMaximize}
             className={`p-1 rounded text-[#565f89] hover:text-[#c0caf5] hover:bg-[#2a2d3d]/60 transition-colors${fullOnly}`}
             title={isMaximized ? "Restore zone (Ctrl+Shift+F)" : "Maximize zone (Ctrl+Shift+F)"}
@@ -546,6 +636,7 @@ export function ZoneHoverActions({
         {/* Restart — visually gated */}
         <button
           type="button"
+          data-zone-action={ZONE_HOVER_ACTIONS.restart}
           onClick={handleRestart}
           disabled={!canRestart}
           className={`p-1 rounded transition-colors ${
@@ -554,9 +645,11 @@ export function ZoneHoverActions({
               : "text-[#414868] cursor-not-allowed"
           }${fullOnly}`}
           title={
-            canRestart
-              ? "Restart session (Ctrl+Shift+R)"
-              : `Restart available only when session is completed or errored (currently: ${state})`
+            isRemote
+              ? REMOTE_RESTART_REFUSAL
+              : canRestart
+                ? "Restart session (Ctrl+Shift+R)"
+                : `Restart available only when session is completed or errored (currently: ${state})`
           }
           aria-label="Restart session"
           aria-disabled={!canRestart}
@@ -568,6 +661,7 @@ export function ZoneHoverActions({
         {labelZone !== null && (
           <button
             type="button"
+            data-zone-action={ZONE_HOVER_ACTIONS.label}
             onClick={openLabel}
             className={`p-1 rounded transition-colors ${
               showLabelInput
@@ -586,6 +680,7 @@ export function ZoneHoverActions({
         <div className={`relative${fullOnly}`} ref={exportRef}>
           <button
             type="button"
+            data-zone-action={ZONE_HOVER_ACTIONS.export}
             onClick={openExportMenu}
             disabled={!onExportZone}
             className={`p-1 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -605,6 +700,7 @@ export function ZoneHoverActions({
                 <button
                   key={format}
                   type="button"
+                  data-zone-submenu="overflow-or-popover"
                   onClick={(e) => handleExport(e, format)}
                   className="block w-full text-left px-2 py-1 text-[10px] text-[#a9b1d6] hover:bg-[#2a2d3d] hover:text-[#c0caf5] transition-colors"
                 >
@@ -619,6 +715,7 @@ export function ZoneHoverActions({
         <div className={`relative${fullOnly}`} ref={windowMenuRef}>
           <button
             type="button"
+            data-zone-action={ZONE_HOVER_ACTIONS.sendToWindow}
             onClick={openWindowMenu}
             disabled={!hasTab}
             className={`p-1 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -636,6 +733,7 @@ export function ZoneHoverActions({
             <div className="absolute top-full right-0 mt-1 w-40 bg-[#1a1b26] border border-[#2a2d3d] rounded shadow-xl z-50 overflow-hidden">
               <button
                 type="button"
+                data-zone-submenu="overflow-or-popover"
                 onClick={handlePopOutNew}
                 className="block w-full text-left px-2 py-1 text-[10px] text-[#a9b1d6] hover:bg-[#2a2d3d] hover:text-[#c0caf5] transition-colors"
               >
@@ -647,6 +745,7 @@ export function ZoneHoverActions({
                   <button
                     key={w.label}
                     type="button"
+                    data-zone-submenu="overflow-or-popover"
                     onClick={(e) => handleMoveTo(e, w.label)}
                     className="block w-full text-left px-2 py-1 text-[10px] text-[#a9b1d6] hover:bg-[#2a2d3d] hover:text-[#c0caf5] transition-colors"
                   >
@@ -671,6 +770,7 @@ export function ZoneHoverActions({
             <button
               ref={overflowButtonRef}
               type="button"
+              data-zone-submenu="overflow-or-popover"
               onClick={toggleOverflowMenu}
               className={`p-1 rounded transition-colors ${
                 showOverflowMenu
@@ -690,13 +790,18 @@ export function ZoneHoverActions({
               id={overflowMenuId}
               role="menu"
               aria-label="Zone actions"
+              // `max-w`: it opens leftward from beside Close (and a remote End),
+              // up to 53 px in from the cell's right edge, so with a 5 px margin
+              // it fits the narrowest zones rather than losing its left end to
+              // the cell's `overflow-hidden`.
               hidden={!showOverflowMenu}
-              className="absolute top-full right-0 mt-1 w-48 bg-[#1a1b26] border border-[#2a2d3d] rounded shadow-xl z-50 overflow-x-hidden overflow-y-auto py-0.5"
+              className="absolute top-full right-0 mt-1 w-48 max-w-[calc(100cqw-58px)] bg-[#1a1b26] border border-[#2a2d3d] rounded shadow-xl z-50 overflow-x-hidden overflow-y-auto py-0.5"
               style={menuMaxHeight !== null ? { maxHeight: `${menuMaxHeight}px` } : undefined}
             >
               {canMaximize && (
                 <button
                   type="button"
+                  data-zone-submenu="overflow-or-popover"
                   role="menuitem"
                   onClick={fromOverflow(handleMaximize)}
                   className={OVERFLOW_ITEM_CLASS}
@@ -714,14 +819,17 @@ export function ZoneHoverActions({
               )}
               <button
                 type="button"
+                data-zone-submenu="overflow-or-popover"
                 role="menuitem"
                 onClick={fromOverflow(handleRestart, !canRestart)}
                 aria-disabled={!canRestart}
                 className={OVERFLOW_ITEM_CLASS}
                 title={
-                  canRestart
-                    ? "Restart session (Ctrl+Shift+R)"
-                    : `Available only when the session is completed or errored (currently: ${state})`
+                  isRemote
+                    ? REMOTE_RESTART_REFUSAL
+                    : canRestart
+                      ? "Restart session (Ctrl+Shift+R)"
+                      : `Available only when the session is completed or errored (currently: ${state})`
                 }
               >
                 <RefreshCw className="w-3 h-3 shrink-0" aria-hidden />
@@ -730,6 +838,7 @@ export function ZoneHoverActions({
               {labelZone !== null && (
                 <button
                   type="button"
+                  data-zone-submenu="overflow-or-popover"
                   role="menuitem"
                   onClick={fromOverflow(openLabel)}
                   className={OVERFLOW_ITEM_CLASS}
@@ -740,6 +849,7 @@ export function ZoneHoverActions({
               )}
               <button
                 type="button"
+                data-zone-submenu="overflow-or-popover"
                 role="menuitem"
                 onClick={toggleMenuExpand("export", !!onExportZone)}
                 aria-disabled={!onExportZone}
@@ -756,6 +866,7 @@ export function ZoneHoverActions({
                     <button
                       key={format}
                       type="button"
+                      data-zone-submenu="overflow-or-popover"
                       role="menuitem"
                       onClick={fromOverflow((e) => handleExport(e, format))}
                       className={OVERFLOW_SUBITEM_CLASS}
@@ -767,6 +878,7 @@ export function ZoneHoverActions({
               )}
               <button
                 type="button"
+                data-zone-submenu="overflow-or-popover"
                 role="menuitem"
                 onClick={toggleMenuExpand("window", hasTab)}
                 aria-disabled={!hasTab}
@@ -781,6 +893,7 @@ export function ZoneHoverActions({
                 <div role="group" aria-label="Windows">
                   <button
                     type="button"
+                    data-zone-submenu="overflow-or-popover"
                     role="menuitem"
                     onClick={fromOverflow(handlePopOutNew)}
                     className={OVERFLOW_SUBITEM_CLASS}
@@ -793,6 +906,7 @@ export function ZoneHoverActions({
                       <button
                         key={w.label}
                         type="button"
+                        data-zone-submenu="overflow-or-popover"
                         role="menuitem"
                         onClick={fromOverflow((e) => handleMoveTo(e, w.label))}
                         className={OVERFLOW_SUBITEM_CLASS}
@@ -800,6 +914,70 @@ export function ZoneHoverActions({
                         {w.label === "main" ? "Main window" : w.label}
                       </button>
                     ))}
+                </div>
+              )}
+              {headerActions && (
+                <div role="group" aria-label="Zone header">
+                  {headerActions.onTogglePin && (
+                    <button
+                      type="button"
+                      data-zone-submenu="overflow-or-popover"
+                      role="menuitem"
+                      onClick={fromOverflow(headerActions.onTogglePin)}
+                      className={OVERFLOW_ITEM_CLASS}
+                    >
+                      <Pin className="w-3 h-3 shrink-0" aria-hidden />
+                      {headerActions.isPinned ? "Unpin zone" : "Pin zone"}
+                    </button>
+                  )}
+                  {headerActions.onToggleFilter && (
+                    <button
+                      type="button"
+                      data-zone-submenu="overflow-or-popover"
+                      role="menuitem"
+                      onClick={fromOverflow(headerActions.onToggleFilter)}
+                      className={OVERFLOW_ITEM_CLASS}
+                    >
+                      <Filter className="w-3 h-3 shrink-0" aria-hidden />
+                      {headerActions.filterActive ? "Filter output (active)" : "Filter output"}
+                    </button>
+                  )}
+                  {headerActions.onTogglePrompts && (
+                    <button
+                      type="button"
+                      data-zone-submenu="overflow-or-popover"
+                      role="menuitem"
+                      onClick={fromOverflow(headerActions.onTogglePrompts)}
+                      className={OVERFLOW_ITEM_CLASS}
+                    >
+                      <MessageSquare className="w-3 h-3 shrink-0" aria-hidden />
+                      {headerActions.promptsVisible ? "Hide my prompts" : "Show my prompts"}
+                    </button>
+                  )}
+                  {headerActions.onToggleReview && (
+                    <button
+                      type="button"
+                      data-zone-submenu="overflow-or-popover"
+                      role="menuitem"
+                      onClick={fromOverflow(headerActions.onToggleReview)}
+                      className={OVERFLOW_ITEM_CLASS}
+                    >
+                      <FileDiff className="w-3 h-3 shrink-0" aria-hidden />
+                      {headerActions.reviewOpen ? "Hide session review" : "Review session changes"}
+                    </button>
+                  )}
+                  {headerActions.onScrollToBottom && (
+                    <button
+                      type="button"
+                      data-zone-submenu="overflow-or-popover"
+                      role="menuitem"
+                      onClick={fromOverflow(headerActions.onScrollToBottom)}
+                      className={OVERFLOW_ITEM_CLASS}
+                    >
+                      <ArrowDownToLine className="w-3 h-3 shrink-0" aria-hidden />
+                      Scroll to bottom
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -818,6 +996,7 @@ export function ZoneHoverActions({
             stamp is always on a visible button. */}
         <button
           type="button"
+          data-zone-action={ZONE_HOVER_ACTIONS.close}
           onClick={handleClose}
           disabled={!hasTab}
           {...(hasTab && tabId ? { "data-ui-bridge-id": `terminal.close-session-${tabId}` } : {})}
@@ -833,7 +1012,7 @@ export function ZoneHoverActions({
       {showLabelInput && (
         <div
           ref={labelPopoverRef}
-          className="absolute top-full right-0 mt-1 w-44 bg-[#1a1b26] border border-[#2a2d3d] rounded shadow-xl p-2 z-50"
+          className="absolute top-full right-0 mt-1 w-44 max-w-[calc(100cqw-8px)] bg-[#1a1b26] border border-[#2a2d3d] rounded shadow-xl p-2 z-50"
         >
           <input
             ref={labelInputRef}
@@ -843,7 +1022,8 @@ export function ZoneHoverActions({
             onMouseDown={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               e.stopPropagation();
-              if (e.key === "Enter") {
+              // A held Enter that opened this from the menu is not a submit.
+              if (e.key === "Enter" && !e.repeat) {
                 if (labelZone !== null) labelsAndTags.setZoneLabel(labelZone, labelDraft.trim());
                 setShowLabelInput(false);
               } else if (e.key === "Escape") {

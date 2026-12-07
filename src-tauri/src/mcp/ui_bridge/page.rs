@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, EventTarget};
 use tracing::{debug, error, info, warn};
 
-use super::types::{RecoveryHint, UiBridgeError, UiBridgeErrorCode};
+use super::types::{UiBridgeError, UiBridgeErrorCode};
 use crate::mcp::envelope::{RequestHints, UiBridgeJson};
 use crate::mcp::types::{api_error, api_error_detailed, ApiResponse, ApiState};
 
@@ -88,6 +88,12 @@ pub struct NavigateAndWaitRequest {
     /// Overall timeout (ms) for the entire operation. Default: 8000ms.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Every other key of the body. It is forwarded as part of the action
+    /// envelope (`waitOptions`, `verifyEffect`, `captureAfter`, `requestId`,
+    /// `windowLabel`, ...), so a field the SDK's `ControlActionRequest` grows
+    /// later reaches the action without a change here.
+    #[serde(flatten)]
+    pub action_extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RequestHints for NavigateAndWaitRequest {
@@ -102,12 +108,7 @@ impl RequestHints for NavigateAndWaitRequest {
     }
     fn shape_error_data() -> Option<serde_json::Value> {
         Some(serde_json::json!({
-            "allowedActions": [
-                "click", "doubleClick", "double_click", "double", "right", "middle",
-                "type", "sendKeys", "clear", "select", "focus", "blur", "hover",
-                "scroll", "scrollIntoView", "scroll_into_view", "check", "uncheck",
-                "toggle", "drag", "setValue", "submit", "reset", "autocomplete"
-            ]
+            "allowedActions": crate::mcp::ui_bridge::elements::SUPPORTED_ACTION_NAMES
         }))
     }
 }
@@ -194,10 +195,11 @@ pub struct PageEvaluateRequest {
     /// success envelope carrying no data.
     #[serde(default)]
     pub await_promise: bool,
-    /// EXPLICIT opt-in. When true, the frontend evaluate handler relaxes
-    /// only the four network-related blocks (fetch / XMLHttpRequest /
-    /// sendBeacon / WebSocket) so test assertions can hit runner APIs
-    /// directly. Structural code-injection blocks stay in force regardless.
+    /// EXPLICIT opt-in. When true, the evaluate gate relaxes only the four
+    /// network-related blocks (fetch / XMLHttpRequest / sendBeacon /
+    /// WebSocket) so test assertions can hit runner APIs directly — in the
+    /// frontend evaluate handler and in the direct-eval fallback alike.
+    /// Structural code-injection blocks stay in force regardless.
     #[serde(default)]
     pub allow_network_requests: Option<bool>,
     /// Optional target pop-out window (`{ "windowLabel": "term-1" }`),
@@ -482,13 +484,15 @@ async fn ui_bridge_navigate_and_wait_handler_dispatch(
     let stable_dur = std::time::Duration::from_millis(req.wait_for_stable_ms);
 
     // 1. Execute the action
-    let action_payload = serde_json::json!({
-        "elementId": req.element_id,
-        "action": {
-            "action": req.action,
-            "params": req.params.unwrap_or(serde_json::json!({})),
-        }
-    });
+    let action_payload = match super::action_wire::navigate_and_wait_payload(
+        &req.element_id,
+        &req.action,
+        req.params.as_ref(),
+        &req.action_extra,
+    ) {
+        Ok(payload) => payload,
+        Err(missing) => return Err((StatusCode::BAD_REQUEST, Json(missing.error_response()))),
+    };
     match ui_bridge_request_sync(&state, "execute_action", action_payload).await {
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e)))),
         Ok(ref data) => {
@@ -526,7 +530,10 @@ async fn ui_bridge_navigate_and_wait_handler_dispatch(
         let count = match ui_bridge_request_sync(
             &state,
             "discover",
-            serde_json::json!({"interactive_only": false}),
+            super::action_wire::navigate_and_wait_window_payload(
+                serde_json::json!({"interactive_only": false}),
+                &req.action_extra,
+            ),
         )
         .await
         {
@@ -554,7 +561,15 @@ async fn ui_bridge_navigate_and_wait_handler_dispatch(
     }
 
     // 4. Return fresh snapshot
-    let snapshot = ui_bridge_request_sync(&state, "get_snapshot", serde_json::json!({})).await;
+    let snapshot = ui_bridge_request_sync(
+        &state,
+        "get_snapshot",
+        super::action_wire::navigate_and_wait_window_payload(
+            serde_json::json!({}),
+            &req.action_extra,
+        ),
+    )
+    .await;
 
     match snapshot {
         Ok(mut data) => {
@@ -886,6 +901,20 @@ const EVENT_LOOP_PROBE_CEILING: std::time::Duration = std::time::Duration::from_
 /// `get_main_window_label()` unconditionally, so **no supported door closed a
 /// pop-out** — `POST close-request` against a runner showing three pop-outs
 /// would close the main window instead.
+///
+/// # `{"handoff": "holders"}` — a restart that keeps holder panes alive
+///
+/// Plan `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+/// D1. The field asks for [`crate::terminal::CloseMode::Handoff`]: the
+/// teardown DETACHES every holder-backed terminal pane instead of killing it,
+/// so the next runner's boot sweep adopts it alive. An absent or unknown value
+/// is a normal close. The mode reaches `run_teardown` through the one-shot
+/// `AppState::pending_close_mode` slot, staged immediately before
+/// `window.close()` and cleared if that close fails, and taken by the
+/// `CloseRequested` worker. It only makes sense for the main window (`400` /
+/// `HANDOFF_LABEL_NOT_MAIN` with any other `label`), and a runner with no main
+/// window refuses it with `409` / `HANDOFF_REQUIRES_MAIN_WINDOW` (use
+/// force-close, which accepts the same field).
 pub async fn ui_bridge_page_close_request_handler(
     State(state): State<Arc<ApiState>>,
     body: Option<Json<serde_json::Value>>,
@@ -898,6 +927,23 @@ pub async fn ui_bridge_page_close_request_handler(
         .and_then(|Json(v)| v.get("label"))
         .and_then(|l| l.as_str())
         .map(str::to_string);
+    let close_mode = crate::terminal::CloseMode::from_request_body(body.as_ref().map(|Json(v)| v));
+    if let Some(refusal) = handoff_label_refusal(close_mode, requested.as_deref(), main_label) {
+        const CODE: &str = "HANDOFF_LABEL_NOT_MAIN";
+        let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
+            CODE,
+            StatusCode::BAD_REQUEST,
+            Some(&refusal),
+            Some(qontinui_types::refusal::NextAction::new(
+                qontinui_types::refusal::NextActionKind::FixRequest,
+            )),
+            None,
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::error_with_refusal(refusal, CODE, typed)),
+        ));
+    }
 
     // Route only labels that actually name something other than the main
     // window; `{"label": "main"}` is the documented no-op spelling of the
@@ -942,6 +988,28 @@ pub async fn ui_bridge_page_close_request_handler(
     info!("UI Bridge API: Close request (simulating X-button click)");
 
     let Some(window) = state.app_handle.get_webview_window(main_label) else {
+        // A handoff on a runner with no main window is refused with its OWN
+        // code: nothing here could carry the mode to a teardown (no window,
+        // no `CloseRequested`), and a generic 500 would read as a transient
+        // fault worth retrying.
+        if close_mode == crate::terminal::CloseMode::Handoff {
+            let detail = UiBridgeError {
+                code: UiBridgeErrorCode::WindowNotFound,
+                message: "A handoff close needs the main window: this runner has none \
+                          (headless), so no CloseRequested teardown can carry the handoff"
+                    .to_string(),
+                recovery: None,
+                context: Some(serde_json::json!({
+                    "code": "HANDOFF_REQUIRES_MAIN_WINDOW",
+                    "alternative": "POST /ui-bridge/control/page/force-close with \
+                                    {\"handoff\":\"holders\"} and the X-Qontinui-Force-Close header",
+                })),
+            };
+            return Err((
+                StatusCode::CONFLICT,
+                Json(api_error_detailed(detail.message.clone(), detail)),
+            ));
+        }
         // Checked BEFORE the liveness gate on purpose: with no main window
         // there is nothing to close and nothing to probe, and this route has
         // always answered 500 for it. A headless/server-mode runner must keep
@@ -964,16 +1032,49 @@ pub async fn ui_bridge_page_close_request_handler(
         ));
     }
 
+    // Staged immediately before the close and committed only once it was
+    // requested: a failed close drops the guard, which clears the slot, so a
+    // refused close leaves no mode behind for a later X click.
+    let armed = state.app_state.pending_close_mode.arm(close_mode);
     window.close().map_err(|e| {
         let msg = format!("Failed to close main window: {}", e);
         error!("{}", msg);
         (StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(msg)))
     })?;
+    armed.commit();
+    info!(?close_mode, "Close requested with close mode");
     Ok(Json(ApiResponse::success(serde_json::json!({
         "success": true,
         "label": main_label,
+        "closeMode": close_mode_wire(close_mode),
         "message": "Close requested; Tauri WindowEvent::CloseRequested handler should now fire"
     }))))
+}
+
+/// The wire spelling of a [`crate::terminal::CloseMode`] in a close door's reply.
+fn close_mode_wire(mode: crate::terminal::CloseMode) -> &'static str {
+    match mode {
+        crate::terminal::CloseMode::Kill => "kill",
+        crate::terminal::CloseMode::Handoff => "handoff",
+    }
+}
+
+/// Why a close request must be refused for asking a handoff of the wrong
+/// window: a handoff is a RESTART of the runner, so only the main window's
+/// close carries it. `None` when the request is fine. Pure, so the rule is
+/// tested without an HTTP stack.
+fn handoff_label_refusal(
+    mode: crate::terminal::CloseMode,
+    requested_label: Option<&str>,
+    main_label: &str,
+) -> Option<String> {
+    match (mode, requested_label) {
+        (crate::terminal::CloseMode::Handoff, Some(label)) if label != main_label => Some(format!(
+            "\"handoff\" applies to the main window's close (a runner restart); it cannot be \
+             combined with label {label:?}"
+        )),
+        _ => None,
+    }
 }
 
 /// Request body for `POST /ui-bridge/control/page/force-close`.
@@ -992,6 +1093,21 @@ pub struct ForceCloseRequest {
     /// callers should set it.
     #[serde(default)]
     pub reason: Option<String>,
+    /// `"holders"` asks for a handoff teardown, as on `close-request` (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+    /// D1); anything else, or absent, is a normal close.
+    #[serde(default)]
+    pub handoff: Option<String>,
+}
+
+impl ForceCloseRequest {
+    /// The [`crate::terminal::CloseMode`] this request asks for.
+    pub fn close_mode(&self) -> crate::terminal::CloseMode {
+        match self.handoff.as_deref() {
+            Some("holders") => crate::terminal::CloseMode::Handoff,
+            _ => crate::terminal::CloseMode::Kill,
+        }
+    }
 }
 
 /// Mandatory header on `POST /ui-bridge/control/page/force-close`.
@@ -1114,6 +1230,7 @@ pub async fn ui_bridge_page_force_close_handler(
     }
 
     let request = parse_force_close_body(&body);
+    let close_mode = request.close_mode();
     let reason = request
         .reason
         .unwrap_or_else(|| "operator force-close via /ui-bridge/control/page/force-close".into());
@@ -1128,12 +1245,14 @@ pub async fn ui_bridge_page_force_close_handler(
         state.app_handle.clone(),
         state.app_state.clone(),
         reason.clone(),
+        close_mode,
     );
 
     Ok(Json(ApiResponse::success(serde_json::json!({
         "success": true,
         "accepted": accepted,
         "reason": reason,
+        "closeMode": close_mode_wire(close_mode),
         "eventLoop": match verdict {
             EventLoopVerdict::Pumping => "pumping",
             EventLoopVerdict::Wedged(_) => "wedged",
@@ -1289,7 +1408,9 @@ pub(crate) fn navigate_rejection_response(
     let detail = UiBridgeError {
         code: UiBridgeErrorCode::InvalidRequest,
         message,
-        recovery: Some(RecoveryHint::Unrecoverable),
+        recovery: Some(qontinui_types::refusal::NextAction::new(
+            qontinui_types::refusal::NextActionKind::FixRequest,
+        )),
         context: Some(context),
     };
     let message = detail.message.clone();
@@ -1845,14 +1966,10 @@ async fn page_evaluate_inner(
                 // (useUIBridgeEvaluateHandler / usePageEvents) emits a
                 // distinctive "Expression rejected: contains prohibited
                 // pattern (<regex.source>)" message when the static
-                // blocklist matches. Surface a workaround `hint` so callers
-                // can recover without scraping the regex source.
-                let hint = static_guard_hint(&error_msg);
-                let mut body = api_error(format!("JS evaluation error: {}", error_msg));
-                if let Some(h) = hint {
-                    body.hint = Some(serde_json::Value::String(h));
-                }
-                return Err((StatusCode::BAD_REQUEST, Json(body)));
+                // blocklist matches. `evaluation_error` surfaces a recovery
+                // `hint` so callers can recover without scraping the regex
+                // source.
+                return Err(evaluation_error(&error_msg));
             }
             Ok(Json(ApiResponse::success(data)))
         }
@@ -1886,47 +2003,279 @@ async fn page_evaluate_inner(
                 ipc_err
             );
 
-            match direct_webview_evaluate_with_result(
-                &state,
-                &expression,
-                timeout_ms,
-                await_promise,
+            let state_ref = &state;
+            let expression_ref = expression.as_str();
+            direct_eval_fallback(
+                expression_ref,
+                allow_network_requests,
+                &ipc_err,
+                move || {
+                    direct_webview_evaluate_with_result(
+                        state_ref,
+                        expression_ref,
+                        timeout_ms,
+                        await_promise,
+                    )
+                },
             )
             .await
-            {
-                Ok(result) => {
-                    // Direct-eval fallback: build the {value, type} shape
-                    // here, since this path never reached the frontend
-                    // handler that would otherwise produce it. `result` is a
-                    // JSON-encoded string (direct_webview_evaluate_with_result
-                    // sends the serialised value back over HTTP) — parse it
-                    // before classifying so null/objects/arrays get the
-                    // correct discriminator. The fallback must not report a
-                    // DIFFERENT envelope than the tagged path: a caller can't
-                    // tell which one served it.
-                    let parsed: serde_json::Value = serde_json::from_str(&result)
-                        .unwrap_or_else(|_| serde_json::Value::String(result.clone()));
-                    let (value, type_name) = classify_direct_eval_value(parsed);
-                    Ok(Json(ApiResponse::success(serde_json::json!({
-                        "value": value,
-                        "type": type_name,
-                        "source": "direct_eval",
-                    }))))
+        }
+    }
+}
+
+/// The `.source` of every pattern in the frontend evaluate gate
+/// (`src/hooks/ui-bridge-events/utils.ts`): `PAGE_EVALUATE_STRUCTURAL_PATTERNS`,
+/// which every evaluate enforces. Kept in the gate's order, so the first match
+/// here is the pattern the gate itself would name. The tests read the list back
+/// out of `utils.ts` and fail when the two differ.
+const EVALUATE_STRUCTURAL_PATTERN_SOURCES: [&str; 14] = [
+    r"\bimport\s*\(",
+    r"\brequire\s*\(",
+    r"\b__proto__\b",
+    r"\bconstructor\s*\[",
+    r"\beval\s*\(",
+    r"\bnew\s+Function\b",
+    r"\bdocument\.cookie\b",
+    r"\bwindow\.open\b",
+    r"\bwindow\.location\.(assign|replace|reload)\b",
+    r"\bwindow\.location\s*=",
+    r"\blocation\.(assign|replace|reload)\b",
+    r"\bhistory\.go\s*\(\s*0?\s*\)",
+    r#"\blocation\s*=\s*["'`]"#,
+    r"\bcrypto\.subtle\b",
+];
+
+/// The `.source` of every pattern in `PAGE_EVALUATE_NETWORK_PATTERNS`, the
+/// ones a request lifts with `allowNetworkRequests: true`, in the gate's
+/// order. Pinned to `utils.ts` by the same test.
+const EVALUATE_NETWORK_PATTERN_SOURCES: [&str; 4] = [
+    r"\bfetch\s*\(",
+    r"\bXMLHttpRequest\b",
+    r"\bnavigator\.sendBeacon\b",
+    r"\bWebSocket\b",
+];
+
+/// Both gate lists compiled, structural first as the gate checks them, each
+/// with whether `allowNetworkRequests` lifts it. Every source is a constant
+/// that the tests compile one by one, so the panic below cannot fire in a
+/// build whose tests pass.
+static EVALUATE_GATE: std::sync::LazyLock<Vec<(&'static str, bool, regex::Regex)>> =
+    std::sync::LazyLock::new(|| {
+        let structural = EVALUATE_STRUCTURAL_PATTERN_SOURCES
+            .iter()
+            .map(|source| (*source, false));
+        let network = EVALUATE_NETWORK_PATTERN_SOURCES
+            .iter()
+            .map(|source| (*source, true));
+        structural
+            .chain(network)
+            .map(|(source, lifted)| {
+                let pattern = compile_js_regex_source(source).unwrap_or_else(|e| panic!("{e}"));
+                (source, lifted, pattern)
+            })
+            .collect()
+    });
+
+/// Every code point JS's `\s` matches, written as the members of a Rust
+/// character class: ECMAScript WhiteSpace (TAB, VT, FF, SPACE, NBSP, U+FEFF
+/// and every `Zs` code point) and LineTerminator (LF, CR, U+2028, U+2029),
+/// the 25 code points V8 reports for `/\s/`. Rust's `\s` is Unicode
+/// `White_Space` instead, which lacks U+FEFF and adds U+0085, so the
+/// translation never emits it.
+const JS_WHITESPACE_CLASS_MEMBERS: &str = concat!(
+    r"\t\n\x0B\x0C\r\x20\x{A0}\x{1680}\x{2000}-\x{200A}",
+    r"\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}",
+);
+
+/// Compile a flag-free JS regex `.source`, which every gate pattern is, into a
+/// Rust regex that matches exactly what the JS one matches.
+///
+/// Two escapes the gate uses mean something else in Rust and are translated:
+/// JS `\b` is an ASCII word boundary (Rust's is Unicode-aware), and JS `\s` is
+/// [`JS_WHITESPACE_CLASS_MEMBERS`]. `\t`, `\n`, `\v`, `\f`, `\r`, an escaped
+/// ASCII punctuation character other than `<` and `>`, and every unescaped
+/// character not named below mean the same in both engines and pass through.
+/// Anything else whose Rust meaning differs is refused with an `Err` naming
+/// it, so a pattern added to the gate with one fails the tests instead of
+/// matching differently here than in the frontend: any other escape (`\w`,
+/// `\d`, `\S`, `\B`, `\<`, `\p`, …), `\b` inside a class (a backspace in JS),
+/// an unescaped `.` (JS's also stops at CR, U+2028 and U+2029), a brace, a
+/// `(?` group other than `(?:`, inside a class a `[`, a doubled `&`, `-` or
+/// `~` (set operators in Rust), a leading `]` (an empty class in JS) or a `-`
+/// next to `\s` (JS reads `[\t-\s]` as three atoms, the translation would
+/// read a range), a negated class `[^`, and any non-ASCII character. The last
+/// two because JS without the `u` flag matches UTF-16 code units and Rust
+/// whole characters, so they differ on astral input: `/a[^b][^b]c/` matches
+/// "a", U+1F600, "c" in JS and not in Rust.
+fn compile_js_regex_source(source: &str) -> Result<regex::Regex, String> {
+    let unsupported = |what: &str| {
+        format!(
+            "evaluate gate pattern `{source}` uses {what}, whose JS meaning \
+             compile_js_regex_source does not reproduce"
+        )
+    };
+    let chars: Vec<char> = source.chars().collect();
+    let mut rust = String::with_capacity(source.len() + 64);
+    let mut in_class = false;
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if !c.is_ascii() {
+            return Err(unsupported(&format!("the non-ASCII character `{c}`")));
+        }
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+        let next = chars.get(i + 1).copied();
+        match c {
+            '\\' => {
+                match next {
+                    Some('b') if !in_class => rust.push_str(r"(?-u:\b)"),
+                    Some('s')
+                        if in_class && (prev == Some('-') || chars.get(i + 2) == Some(&'-')) =>
+                    {
+                        return Err(unsupported("a `-` next to `\\s` inside a class"));
+                    }
+                    Some('s') if in_class => rust.push_str(JS_WHITESPACE_CLASS_MEMBERS),
+                    Some('s') => {
+                        rust.push('[');
+                        rust.push_str(JS_WHITESPACE_CLASS_MEMBERS);
+                        rust.push(']');
+                    }
+                    Some(escaped @ ('t' | 'n' | 'v' | 'f' | 'r')) => {
+                        rust.push('\\');
+                        rust.push(escaped);
+                    }
+                    Some(escaped)
+                        if escaped.is_ascii_punctuation() && !matches!(escaped, '<' | '>') =>
+                    {
+                        rust.push('\\');
+                        rust.push(escaped);
+                    }
+                    Some(escaped) if in_class => {
+                        return Err(unsupported(&format!(
+                            "the escape `\\{escaped}` inside a class"
+                        )));
+                    }
+                    Some(escaped) => {
+                        return Err(unsupported(&format!("the escape `\\{escaped}`")));
+                    }
+                    None => return Err(unsupported("a trailing backslash")),
                 }
-                Err(direct_err) => {
-                    error!(
-                        "UI Bridge API: Both IPC and direct eval failed. IPC: {}, Direct: {}",
-                        ipc_err, direct_err
-                    );
-                    Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(api_error(format!(
-                            "IPC: {}. Direct eval: {}",
-                            ipc_err, direct_err
-                        ))),
-                    ))
-                }
+                i += 2;
+                continue;
             }
+            '[' if in_class => return Err(unsupported("a `[` inside a class")),
+            '[' => {
+                in_class = true;
+                rust.push('[');
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    return Err(unsupported("a negated class `[^`"));
+                }
+                if chars.get(i) == Some(&']') {
+                    return Err(unsupported("a class that opens with `]`"));
+                }
+                continue;
+            }
+            ']' if in_class => in_class = false,
+            '&' | '-' | '~' if in_class && next == Some(c) => {
+                return Err(unsupported(&format!("`{c}{c}` inside a class")));
+            }
+            '.' if !in_class => return Err(unsupported("an unescaped `.`")),
+            '{' | '}' if !in_class => return Err(unsupported(&format!("a `{c}`"))),
+            '(' if !in_class && next == Some('?') && chars.get(i + 2) != Some(&':') => {
+                return Err(unsupported("a `(?` group other than `(?:`"));
+            }
+            _ => {}
+        }
+        rust.push(c);
+        i += 1;
+    }
+    regex::Regex::new(&rust)
+        .map_err(|e| format!("evaluate gate pattern `{source}` does not compile as `{rust}`: {e}"))
+}
+
+/// Rust twin of the frontend's `checkEvaluateBlocklist`: the `.source` of the
+/// first gate pattern `expression` matches, in the gate's own order, or `None`
+/// when the gate would let it run. `allow_network_requests` lifts the network
+/// patterns and nothing else, as it does there.
+fn evaluate_gate_match(expression: &str, allow_network_requests: bool) -> Option<&'static str> {
+    EVALUATE_GATE
+        .iter()
+        .filter(|(_, lifted, _)| !(allow_network_requests && *lifted))
+        .find(|(_, _, pattern)| pattern.is_match(expression))
+        .map(|(source, _, _)| *source)
+}
+
+/// The error answer for an evaluation the page refused or failed: the message
+/// under a `JS evaluation error:` prefix, plus the recovery `hint` when the
+/// failure is a static-guard rejection. The frontend gate's refusal and the
+/// direct-eval fallback's refusal both come through here, so a caller cannot
+/// tell which path refused.
+fn evaluation_error(error_msg: &str) -> (StatusCode, Json<ApiResponse<()>>) {
+    let mut body = api_error(format!("JS evaluation error: {}", error_msg));
+    body.hint = static_guard_hint(error_msg).map(serde_json::Value::String);
+    (StatusCode::BAD_REQUEST, Json(body))
+}
+
+/// The main-window direct-eval fallback of [`page_evaluate_inner`], behind the
+/// evaluate gate. The direct eval hands the caller's expression to a bare
+/// `eval()` that the frontend gate never sees, so without this check every
+/// guarded expression was handed to an unguarded `eval()` whenever the IPC
+/// call failed. Whether that eval then runs depends on the page's CSP: the
+/// bundled `script-src 'self'` refused it on WebKitGTK, measured 2026-09-23
+/// (plan 2026-08-30-every-runner-credential-door-goes-through-one-csp-forbidden-eval,
+/// lines 596-600), and it is unmeasured on WebView2. An expression the gate
+/// refuses gets the frontend's own refusal, and `run` (the direct WebView eval
+/// in production) is never called for it.
+async fn direct_eval_fallback<F, Fut>(
+    expression: &str,
+    allow_network_requests: bool,
+    ipc_err: &str,
+    run: F,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    if let Some(source) = evaluate_gate_match(expression, allow_network_requests) {
+        info!(
+            "UI Bridge API: direct-eval fallback refused an expression the evaluate gate blocks ({})",
+            source
+        );
+        return Err(evaluation_error(&format!(
+            "Expression rejected: contains prohibited pattern ({source})"
+        )));
+    }
+    match run().await {
+        Ok(result) => {
+            // Direct-eval fallback: build the {value, type} shape here, since
+            // this path never reached the frontend handler that would
+            // otherwise produce it. `result` is a JSON-encoded string
+            // (direct_webview_evaluate_with_result sends the serialised value
+            // back over HTTP) — parse it before classifying so
+            // null/objects/arrays get the correct discriminator. The fallback
+            // must not report a DIFFERENT envelope than the tagged path: a
+            // caller can't tell which one served it.
+            let parsed: serde_json::Value = serde_json::from_str(&result)
+                .unwrap_or_else(|_| serde_json::Value::String(result.clone()));
+            let (value, type_name) = classify_direct_eval_value(parsed);
+            Ok(Json(ApiResponse::success(serde_json::json!({
+                "value": value,
+                "type": type_name,
+                "source": "direct_eval",
+            }))))
+        }
+        Err(direct_err) => {
+            error!(
+                "UI Bridge API: Both IPC and direct eval failed. IPC: {}, Direct: {}",
+                ipc_err, direct_err
+            );
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(api_error(format!(
+                    "IPC: {}. Direct eval: {}",
+                    ipc_err, direct_err
+                ))),
+            ))
         }
     }
 }
@@ -1944,9 +2293,9 @@ fn classify_direct_eval_value(result: serde_json::Value) -> (serde_json::Value, 
 }
 
 /// Map a frontend "Expression rejected: contains prohibited pattern (...)"
-/// error to a human-readable workaround `hint` string. The hint is emitted
+/// error to a human-readable recovery `hint` string. The hint is emitted
 /// as a sibling of the error message in the HTTP response so callers can
-/// recover from `fetch(`-style guards without parsing the regex source.
+/// recover from a guard rejection without parsing the regex source.
 ///
 /// Returns `None` when the message isn't a static-guard rejection — leaves
 /// the response un-hinted in that case.
@@ -1954,23 +2303,36 @@ fn static_guard_hint(error_msg: &str) -> Option<String> {
     if !error_msg.contains("Expression rejected: contains prohibited pattern") {
         return None;
     }
-    // The fetch() rejection is the most-frequently-tripped guard for AI
-    // agents (they reach for it as the simplest "make a request"
-    // primitive). Give it a targeted hint that points at the
-    // `window['fet'+'ch']` workaround AND the preferred alternatives so
-    // agents don't keep rediscovering them by trial and error.
-    if error_msg.contains("\\bfetch") {
+    // A network rejection is the most-frequently-tripped guard for AI agents
+    // (they reach for fetch() as the simplest "make a request" primitive), so
+    // every network pattern gets one targeted hint. The hint names only the
+    // sanctioned routes — the `allowNetworkRequests: true` opt-in, the
+    // network-stub routes and the UI itself — and never a way around the
+    // guard. The guard is a static pattern match, so any spelling it does not
+    // match gets past it: a hint that names one turns the refusal into the
+    // instructions for defeating it. And a request an agent issues through
+    // page/evaluate is not the user's path, so a pass earned that way is
+    // never user evidence (plan
+    // 2026-11-06-a-ui-action-counts-as-user-evidence-only-when-a-user-could-have-performed-it,
+    // B-D4). ui-bridge `docs-site/docs/api/runner-features.md` quotes this
+    // text verbatim; change both together. Both gate paths put the matched
+    // pattern's source between parentheses in the message.
+    if EVALUATE_NETWORK_PATTERN_SOURCES
+        .iter()
+        .any(|source| error_msg.contains(&format!("({source})")))
+    {
         return Some(
-            "Use window['fet'+'ch'] to bypass the static guard if you need raw fetch \
-             — but prefer /control/network/stubs for stubbing or evaluate-with-await \
-             for one-shot calls."
+            "Network calls are blocked in page/evaluate unless the request sets \
+             allowNetworkRequests: true. To stub a response, POST /control/network/stubs \
+             and confirm it with verify-stub; to exercise a real request, trigger it \
+             through the UI. An agent-issued page/evaluate is never user evidence."
                 .to_string(),
         );
     }
-    // Generic catch-all for the other prohibited patterns
-    // (XMLHttpRequest, sendBeacon, WebSocket, eval, new Function,
+    // Generic catch-all for the structural patterns, which no request flag
+    // lifts (`PAGE_EVALUATE_STRUCTURAL_PATTERNS`: eval, new Function,
     // import(), require(), __proto__, document.cookie, window.open,
-    // location.assign / replace, crypto.subtle, ...).
+    // location.assign / replace / reload, crypto.subtle, ...).
     Some(
         "Static-guard match. If this is necessary, see /control/network/stubs \
          or open an issue to widen the allowlist."
@@ -1980,20 +2342,144 @@ fn static_guard_hint(error_msg: &str) -> Option<String> {
 
 #[cfg(test)]
 mod static_guard_hint_tests {
-    use super::static_guard_hint;
+    use super::{
+        compile_js_regex_source, direct_eval_fallback, evaluate_gate_match, static_guard_hint,
+        EVALUATE_NETWORK_PATTERN_SOURCES, EVALUATE_STRUCTURAL_PATTERN_SOURCES,
+    };
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// The frontend gate whose rejections `static_guard_hint` answers. It is
+    /// the other side of this boundary, so it is read at compile time rather
+    /// than copied, and the routing test below runs the gate's own lists.
+    const EVALUATE_GATE_TS: &str = include_str!("../../../../src/hooks/ui-bridge-events/utils.ts");
+
+    /// Every spelling of the dodge: string-built or bracket lookups of
+    /// `fetch` that the static pattern does not match.
+    const DODGES: [&str; 4] = ["fet'+'ch", "fet\"+\"ch", "window['fet", "window[\"fet"];
+
+    /// The message the frontend gate throws for the pattern whose `.source`
+    /// is `source` (`rejectIfDangerous` in `src/hooks/useUIBridgeEvaluateHandler.ts`).
+    fn rejection(source: &str) -> String {
+        format!("Expression rejected: contains prohibited pattern ({source})")
+    }
+
+    /// The `.source` of every regex literal in the gate's exported `RegExp[]`
+    /// array `name`, which holds one `/<source>/, // comment` per line.
+    fn gate_pattern_sources(name: &str) -> Vec<String> {
+        let (_, after) = EVALUATE_GATE_TS
+            .split_once(&format!("export const {name}: readonly RegExp[] = ["))
+            .unwrap_or_else(|| panic!("utils.ts no longer declares {name}"));
+        let (body, _) = after
+            .split_once("];")
+            .unwrap_or_else(|| panic!("{name} is not closed by `];`"));
+        body.lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('/') && !line.starts_with("//"))
+            .map(|line| {
+                let literal = line.split_once(", //").map_or(line, |(literal, _)| literal);
+                literal
+                    .trim_end_matches(',')
+                    .strip_prefix('/')
+                    .and_then(|rest| rest.strip_suffix('/'))
+                    .unwrap_or_else(|| {
+                        panic!("{name} entry is not a flag-free regex literal: {line}")
+                    })
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The fetch rejection's hint names the sanctioned routes — the
+    /// `allowNetworkRequests: true` opt-in and the network-stub routes — and
+    /// no way around the guard. The message is the exact one the frontend
+    /// gate throws (`rejectIfDangerous` in `src/hooks/useUIBridgeEvaluateHandler.ts`
+    /// interpolates the matched pattern's `.source`). Putting back the old
+    /// hint, which taught a string-built lookup of `fetch`, turns this red.
     #[test]
-    fn fetch_rejection_emits_targeted_hint() {
+    fn fetch_rejection_never_teaches_a_bypass() {
         let msg = "Expression rejected: contains prohibited pattern (\\bfetch\\s*\\()";
         let hint = static_guard_hint(msg).expect("fetch rejection must produce a hint");
         assert!(
-            hint.contains("window['fet'+'ch']"),
-            "fetch hint must point at the bracket-access workaround, got: {hint}"
+            hint.contains("allowNetworkRequests: true"),
+            "fetch hint must name the allowNetworkRequests opt-in, got: {hint}"
         );
         assert!(
             hint.contains("/control/network/stubs"),
-            "fetch hint must mention stubs as the preferred alternative, got: {hint}"
+            "fetch hint must name the network-stub routes, got: {hint}"
         );
+        for dodge in DODGES {
+            assert!(
+                !hint.contains(dodge),
+                "fetch hint must never teach a way around the static guard \
+                 (found {dodge:?}), got: {hint}"
+            );
+        }
+    }
+
+    /// `allowNetworkRequests: true` lifts every network pattern, so each
+    /// network rejection gets the hint the fetch rejection gets, byte for
+    /// byte (the ui-bridge docs quote one text). The sources are spelled out
+    /// as the gate's `PAGE_EVALUATE_NETWORK_PATTERNS` writes them.
+    #[test]
+    fn every_network_rejection_gets_the_network_hint() {
+        let fetch_hint = static_guard_hint(&rejection("\\bfetch\\s*\\("))
+            .expect("fetch rejection must produce a hint");
+        for source in [
+            "\\bXMLHttpRequest\\b",
+            "\\bnavigator\\.sendBeacon\\b",
+            "\\bWebSocket\\b",
+        ] {
+            let hint = static_guard_hint(&rejection(source))
+                .expect("network rejection must produce a hint");
+            assert!(
+                hint.contains("allowNetworkRequests: true"),
+                "a {source} rejection must name the opt-in that lifts it, got: {hint}"
+            );
+            assert_eq!(
+                hint, fetch_hint,
+                "a {source} rejection must get the same network hint as fetch"
+            );
+        }
+    }
+
+    /// The routing follows the gate's two lists as the shipped file declares
+    /// them: every network pattern gets the network hint, and every
+    /// structural pattern gets the generic hint and is never offered the
+    /// opt-in, which does not lift it. A pattern added to either list
+    /// without a route here turns this red, and the non-empty checks stop a
+    /// parse that found nothing from passing vacuously.
+    #[test]
+    fn hint_routing_follows_the_gates_pattern_lists() {
+        let network = gate_pattern_sources("PAGE_EVALUATE_NETWORK_PATTERNS");
+        let structural = gate_pattern_sources("PAGE_EVALUATE_STRUCTURAL_PATTERNS");
+        assert!(
+            !network.is_empty(),
+            "no network pattern parsed from utils.ts"
+        );
+        assert!(
+            !structural.is_empty(),
+            "no structural pattern parsed from utils.ts"
+        );
+        let fetch_hint = static_guard_hint(&rejection("\\bfetch\\s*\\("))
+            .expect("fetch rejection must produce a hint");
+        for source in &network {
+            let hint = static_guard_hint(&rejection(source))
+                .expect("network rejection must produce a hint");
+            assert_eq!(
+                hint, fetch_hint,
+                "network pattern {source} must get the network hint"
+            );
+        }
+        for source in &structural {
+            let hint = static_guard_hint(&rejection(source))
+                .expect("structural rejection must produce a hint");
+            assert!(
+                hint.contains("Static-guard match") && !hint.contains("allowNetworkRequests"),
+                "structural pattern {source} must get the generic hint, without the \
+                 network opt-in, got: {hint}"
+            );
+        }
     }
 
     #[test]
@@ -2002,13 +2488,24 @@ mod static_guard_hint_tests {
         let hint = static_guard_hint(msg).expect("eval rejection must produce a hint");
         assert!(
             hint.contains("Static-guard match"),
-            "non-fetch rejection must use the generic hint, got: {hint}"
+            "non-network rejection must use the generic hint, got: {hint}"
         );
-        // The generic hint must NOT leak the fetch-specific guidance.
+        // The generic hint must NOT leak the network guidance: `eval(` is a
+        // structural pattern that `allowNetworkRequests` never lifts
+        // (`PAGE_EVALUATE_STRUCTURAL_PATTERNS` in
+        // `src/hooks/ui-bridge-events/utils.ts`), so offering the opt-in here
+        // would send the caller down a path that cannot work.
         assert!(
-            !hint.contains("window['fet'+'ch']"),
-            "generic hint must not include the fetch-specific workaround, got: {hint}"
+            !hint.contains("allowNetworkRequests"),
+            "generic hint must not offer the network opt-in for a structural pattern, got: {hint}"
         );
+        for dodge in DODGES {
+            assert!(
+                !hint.contains(dodge),
+                "generic hint must never teach a way around the static guard \
+                 (found {dodge:?}), got: {hint}"
+            );
+        }
     }
 
     #[test]
@@ -2019,6 +2516,288 @@ mod static_guard_hint_tests {
         assert!(static_guard_hint("ReferenceError: foo is not defined").is_none());
         assert!(static_guard_hint("TypeError: undefined").is_none());
         assert!(static_guard_hint("").is_none());
+    }
+
+    /// The gate the direct-eval fallback enforces is the frontend's gate,
+    /// pattern for pattern and in order: a pattern added, removed, edited or
+    /// reordered on either side turns this red.
+    #[test]
+    fn the_fallback_gate_lists_match_the_frontend_gate() {
+        assert_eq!(
+            gate_pattern_sources("PAGE_EVALUATE_STRUCTURAL_PATTERNS"),
+            EVALUATE_STRUCTURAL_PATTERN_SOURCES,
+            "the Rust structural list must be utils.ts's PAGE_EVALUATE_STRUCTURAL_PATTERNS"
+        );
+        assert_eq!(
+            gate_pattern_sources("PAGE_EVALUATE_NETWORK_PATTERNS"),
+            EVALUATE_NETWORK_PATTERN_SOURCES,
+            "the Rust network list must be utils.ts's PAGE_EVALUATE_NETWORK_PATTERNS"
+        );
+    }
+
+    /// The Rust gate answers what the frontend's `checkEvaluateBlocklist`
+    /// answers: the first match in the gate's order, the network patterns
+    /// lifted by the opt-in and nothing else, JS's ASCII `\b` (so `é` before
+    /// `fetch` is a boundary, as in JS) and JS's `\s`, which takes U+FEFF and
+    /// not U+0085 (Rust's own `\s` is the reverse). Every expected value is
+    /// what the gate's lists answer in V8 (node v24.19.0).
+    #[test]
+    fn the_fallback_gate_matches_like_the_frontend_gate() {
+        let fetch = r"\bfetch\s*\(";
+        let eval = r"\beval\s*\(";
+        for (expression, allow_network_requests, expected) in [
+            ("fetch\u{85}('/x')", false, None),
+            ("history.go(\u{85})", false, None),
+            ("fetch('/api/x')", false, Some(fetch)),
+            ("fetch('/api/x')", true, None),
+            ("new XMLHttpRequest()", false, Some(r"\bXMLHttpRequest\b")),
+            (
+                "navigator.sendBeacon('/x', d)",
+                false,
+                Some(r"\bnavigator\.sendBeacon\b"),
+            ),
+            ("new WebSocket('ws://x')", true, None),
+            ("eval('1')", true, Some(eval)),
+            ("eval(fetch('/x'))", false, Some(eval)),
+            (
+                "location = 'https://x'",
+                false,
+                Some(r#"\blocation\s*=\s*["'`]"#),
+            ),
+            ("history.go()", false, Some(r"\bhistory\.go\s*\(\s*0?\s*\)")),
+            ("document.title", false, None),
+            ("prefetch(1)", false, None),
+            ("\u{e9}fetch(1)", false, Some(fetch)),
+            ("fetch\u{feff}('/x')", false, Some(fetch)),
+        ] {
+            assert_eq!(
+                evaluate_gate_match(expression, allow_network_requests),
+                expected,
+                "{expression:?} with allowNetworkRequests={allow_network_requests}"
+            );
+        }
+    }
+
+    /// JS's `\s` translates to exactly the code points JS's `\s` matches,
+    /// checked over every code point for the escape and for its in-class
+    /// form: the 25 V8 reports for `/\s/` (node v24.19.0), with U+FEFF and
+    /// without U+0085, where Rust's own `\s` differs both ways.
+    #[test]
+    fn the_translated_whitespace_is_exactly_js_whitespace() {
+        const JS_WHITESPACE: [u32; 25] = [
+            0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003,
+            0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F,
+            0x3000, 0xFEFF,
+        ];
+        for source in [r"^\s$", r"^[\s]$"] {
+            let whitespace = compile_js_regex_source(source)
+                .unwrap_or_else(|e| panic!("the whitespace class must compile: {e}"));
+            let mut buf = [0u8; 4];
+            let matched: Vec<u32> = (0..=0x10FFFF_u32)
+                .filter_map(char::from_u32)
+                .filter(|c| whitespace.is_match(c.encode_utf8(&mut buf)))
+                .map(u32::from)
+                .collect();
+            assert_eq!(
+                matched, JS_WHITESPACE,
+                "{source} must match exactly the code points JS's \\s matches"
+            );
+        }
+    }
+
+    /// Every gate pattern compiles through the translator, and the translator
+    /// refuses each construct whose Rust meaning differs from its JS one and
+    /// that it does not translate, rather than passing it through. A pattern
+    /// added to the gate that uses one therefore turns this red instead of
+    /// matching one way in the frontend and another on the fallback. The
+    /// refusal list holds one instance of each refused construct, and a
+    /// failure names every one that compiled, not just the first.
+    #[test]
+    fn the_translator_compiles_the_gate_and_refuses_what_it_cannot_reproduce() {
+        for source in EVALUATE_STRUCTURAL_PATTERN_SOURCES
+            .iter()
+            .chain(EVALUATE_NETWORK_PATTERN_SOURCES.iter())
+        {
+            if let Err(e) = compile_js_regex_source(source) {
+                panic!("gate pattern {source} must compile: {e}");
+            }
+        }
+        for source in [
+            r"\(\)\.\[\]\/",
+            r"\t\n\v\f\r",
+            r#"["'`]"#,
+            r"(?:a|b)",
+            r"[a-z]",
+        ] {
+            if let Err(e) = compile_js_regex_source(source) {
+                panic!("{source} means the same in both engines and must compile: {e}");
+            }
+        }
+        let compiled: Vec<&str> = [
+            r"\w",
+            r"\W",
+            r"\d",
+            r"\D",
+            r"\S",
+            r"\B",
+            r"\<",
+            r"\>",
+            r"\p{L}",
+            r"\1",
+            r"\é",
+            r"[\b]",
+            "a\\",
+            r"a.b",
+            r"a{2}",
+            r"(?i:a)",
+            r"(?=a)",
+            r"[[a]]",
+            r"[a&&b]",
+            r"[a--b]",
+            r"[a~~b]",
+            r"[]a]",
+            r"[^]a]",
+            r"[^a]",
+            "a\u{1F600}c",
+            r"[\t-\s]",
+            r"[\s-]",
+        ]
+        .into_iter()
+        .filter(|source| compile_js_regex_source(source).is_ok())
+        .collect();
+        assert!(
+            compiled.is_empty(),
+            "each of these must be refused, its Rust meaning differs from its JS one: {compiled:?}"
+        );
+    }
+
+    /// `source` without its top-level `#[cfg(test)] mod … { … }` blocks. Each
+    /// opens at column 0 and, formatted by rustfmt, closes at the first line
+    /// after it that is a lone `}`.
+    fn strip_test_modules(source: &str) -> String {
+        let mut production = String::with_capacity(source.len());
+        let mut rest = source;
+        while let Some((before, after)) = rest.split_once("#[cfg(test)]\nmod ") {
+            production.push_str(before);
+            rest = after.split_once("\n}\n").map_or("", |(_, tail)| tail);
+        }
+        production.push_str(rest);
+        production
+    }
+
+    /// The direct WebView eval is reached only through its gate. Outside its
+    /// test modules this file calls it exactly twice, in the closure
+    /// `page_evaluate_inner` hands `direct_eval_fallback` and in set-tab's
+    /// runner-built script, and `page_evaluate_inner`'s IPC-error branch
+    /// reaches it only inside its `direct_eval_fallback` call. Reverting that
+    /// branch to a direct call, or adding another direct call to this file,
+    /// turns this red. The needles are built with `concat!`, so this test's
+    /// own text never matches them.
+    #[test]
+    fn the_direct_eval_is_reached_only_through_the_gated_fallback() {
+        const PAGE_RS: &str = include_str!("page.rs");
+        const DIRECT_EVAL: &str = concat!("direct_webview_evaluate_", "with_result(");
+        const GATED_FALLBACK: &str = concat!("direct_eval_", "fallback(");
+        assert_eq!(
+            strip_test_modules(PAGE_RS).matches(DIRECT_EVAL).count(),
+            2,
+            "outside its test modules page.rs must call the direct eval exactly twice: \
+             the closure page_evaluate_inner hands direct_eval_fallback, and set-tab"
+        );
+        let (_, inner) = PAGE_RS
+            .split_once(concat!("async fn page_evaluate_", "inner("))
+            .expect("page.rs no longer defines page_evaluate_inner");
+        let inner = inner.split_once("\n}\n").map_or(inner, |(body, _)| body);
+        let (_, ipc_error_branch) = inner
+            .split_once("Err(ipc_err) =>")
+            .expect("page_evaluate_inner no longer has an `Err(ipc_err) =>` branch");
+        let fallback_at = ipc_error_branch
+            .find(GATED_FALLBACK)
+            .expect("page_evaluate_inner's IPC-error branch must call direct_eval_fallback");
+        assert!(
+            ipc_error_branch
+                .find(DIRECT_EVAL)
+                .is_none_or(|direct_at| direct_at > fallback_at),
+            "page_evaluate_inner's IPC-error branch must reach the direct eval only inside \
+             its direct_eval_fallback call"
+        );
+    }
+
+    /// The direct-eval fallback refuses what the gate refuses, with the
+    /// frontend's own message and hint, and never runs it. `run` stands in for
+    /// the direct WebView eval and records whether it was called.
+    #[tokio::test]
+    async fn the_direct_eval_fallback_refuses_a_guarded_expression_without_running_it() {
+        let ran = AtomicBool::new(false);
+        let ran_ref = &ran;
+        let outcome = direct_eval_fallback(
+            "fetch('/api/x')",
+            false,
+            "IPC timed out",
+            move || async move {
+                ran_ref.store(true, Ordering::SeqCst);
+                Ok("1".to_string())
+            },
+        )
+        .await;
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a refused expression must never reach the direct eval"
+        );
+        let (status, axum::Json(body)) = match outcome {
+            Ok(_) => panic!("a guarded expression must be refused on the fallback"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body.error.as_deref(),
+            Some(
+                "JS evaluation error: Expression rejected: contains prohibited pattern \
+                 (\\bfetch\\s*\\()"
+            ),
+            "the fallback must refuse with the frontend gate's own message"
+        );
+        let hint = static_guard_hint(&rejection("\\bfetch\\s*\\(")).expect("the network hint");
+        assert_eq!(
+            body.hint,
+            Some(serde_json::Value::String(hint)),
+            "the fallback's refusal must carry the frontend refusal's hint"
+        );
+    }
+
+    /// What the gate lets through still runs on the fallback: an unguarded
+    /// expression, and a network call the request opted into. A structural
+    /// pattern stays refused even with the opt-in.
+    #[tokio::test]
+    async fn the_direct_eval_fallback_runs_what_the_gate_allows() {
+        for (expression, allow_network_requests, runs) in [
+            ("document.title", false, true),
+            ("fetch('/api/x')", true, true),
+            ("eval('1')", true, false),
+        ] {
+            let ran = AtomicBool::new(false);
+            let ran_ref = &ran;
+            let outcome = direct_eval_fallback(
+                expression,
+                allow_network_requests,
+                "IPC timed out",
+                move || async move {
+                    ran_ref.store(true, Ordering::SeqCst);
+                    Ok("\"ok\"".to_string())
+                },
+            )
+            .await;
+            assert_eq!(
+                ran.load(Ordering::SeqCst),
+                runs,
+                "{expression:?} with allowNetworkRequests={allow_network_requests}: ran"
+            );
+            assert_eq!(
+                outcome.is_ok(),
+                runs,
+                "{expression:?} with allowNetworkRequests={allow_network_requests}: answered Ok"
+            );
+        }
     }
 }
 
@@ -2525,7 +3304,7 @@ async fn ui_bridge_tab_activate_handler_dispatch(
                     error_detail: Some(detail),
                     hint: None,
                     code: None,
-                    suggestions: None,
+                    refusal: None,
                 }),
             ));
         }
@@ -2547,7 +3326,7 @@ async fn ui_bridge_tab_activate_handler_dispatch(
                     error_detail: None,
                     hint: None,
                     code: None,
-                    suggestions: None,
+                    refusal: None,
                 }),
             ))
         }
@@ -3782,7 +4561,7 @@ mod page_evaluate_tagging_tests {
         );
         assert_eq!(
             body["error_detail"]["recovery"],
-            serde_json::json!("UNRECOVERABLE")
+            serde_json::json!({"kind": "fix_request"})
         );
     }
 
@@ -4322,5 +5101,171 @@ mod set_tab_readback_tests {
             parse_set_tab_readback(r#"{"pageIdChain":"x"}"#),
             SetTabReadback::default()
         );
+    }
+}
+
+#[cfg(test)]
+mod allowed_actions_tests {
+    use super::*;
+
+    /// The shape-error `allowedActions` list is derived from the route's own
+    /// allowlist, so it cannot drift from what `is_builtin_action` accepts.
+    #[test]
+    fn navigate_and_wait_allowed_actions_equal_supported_action_names() {
+        let data = NavigateAndWaitRequest::shape_error_data().expect("data");
+        assert_eq!(
+            data["allowedActions"],
+            serde_json::json!(crate::mcp::ui_bridge::elements::SUPPORTED_ACTION_NAMES)
+        );
+    }
+}
+
+#[cfg(test)]
+mod navigate_and_wait_wire_tests {
+    //! `POST /control/navigate-and-wait` forwards the body's action half whole.
+    //! Each test enters where the population does: the JSON body is
+    //! deserialized into the route's own request type, and the payload is built
+    //! by the function the handler calls.
+    use super::NavigateAndWaitRequest;
+    use crate::mcp::ui_bridge::action_wire::navigate_and_wait_payload;
+    use crate::mcp::ui_bridge::action_wire::test_support::{
+        assert_reached_ipc_payload, one_test_per_control_field, sample_value,
+    };
+    use serde_json::json;
+
+    fn payload_for_body(body: serde_json::Value) -> serde_json::Value {
+        let req: NavigateAndWaitRequest = serde_json::from_value(body).expect("valid body");
+        navigate_and_wait_payload(
+            &req.element_id,
+            &req.action,
+            req.params.as_ref(),
+            &req.action_extra,
+        )
+        .expect("action is named")
+    }
+
+    fn field_check(key: &str) {
+        match key {
+            "action" => {
+                let payload = payload_for_body(json!({"elementId": "e1", "action": "type"}));
+                assert_eq!(payload.pointer("/action/action"), Some(&json!("type")));
+            }
+            "params" => {
+                let payload =
+                    payload_for_body(json!({"elementId": "e1", "params": {"text": "hi"}}));
+                assert_eq!(
+                    payload.pointer("/action/params"),
+                    Some(&json!({"text": "hi"}))
+                );
+            }
+            other => {
+                let mut body = serde_json::Map::new();
+                body.insert("elementId".into(), json!("e1"));
+                body.insert(other.into(), sample_value(other));
+                let payload = payload_for_body(serde_json::Value::Object(body));
+                assert_reached_ipc_payload("navigate-and-wait", other, &payload);
+            }
+        }
+    }
+    one_test_per_control_field!(field_check);
+
+    #[test]
+    fn the_documented_click_default_stays_and_route_keys_stay_out_of_the_envelope() {
+        let payload = payload_for_body(json!({
+            "elementId": "e1",
+            "waitForStableMs": 111,
+            "timeoutMs": 222
+        }));
+        assert_eq!(payload["elementId"], json!("e1"));
+        assert_eq!(payload.pointer("/action/action"), Some(&json!("click")));
+        assert_eq!(payload.pointer("/action/params"), Some(&json!({})));
+        assert!(payload.pointer("/action/waitForStableMs").is_none());
+        assert!(payload.pointer("/action/timeoutMs").is_none());
+        assert!(payload.pointer("/action/elementId").is_none());
+    }
+}
+
+#[cfg(test)]
+mod navigate_and_wait_window_guard {
+    //! The handler's stability poll and final snapshot must read the window the
+    //! action ran in. The handler needs an `ApiState` with a Tauri app handle,
+    //! so this guards its source.
+    #[test]
+    fn follow_up_reads_go_through_the_window_payload_builder() {
+        const SRC: &str = include_str!("page.rs");
+        let start = SRC
+            .find("async fn ui_bridge_navigate_and_wait_handler_dispatch(")
+            .expect("handler present");
+        let rest = SRC.get(start..).expect("`find` returns a char boundary");
+        let end = rest.find("\n/// ").expect("next item");
+        let handler = rest.get(..end).expect("`find` returns a char boundary");
+        for (request_type, base_arg) in [
+            (
+                "\"discover\"",
+                "serde_json::json!({\"interactive_only\": false})",
+            ),
+            ("\"get_snapshot\"", "serde_json::json!({})"),
+        ] {
+            let sites: Vec<usize> = handler
+                .match_indices(request_type)
+                .map(|(at, _)| at)
+                .collect();
+            assert!(!sites.is_empty(), "{request_type} request not found");
+            for at in sites {
+                // The 400 bytes after the call site, backed off to the nearest
+                // char boundary (`truncate_str`) rather than widened to the
+                // rest of the handler, which would let a later call satisfy
+                // this one's assertions.
+                let call = crate::str_utils::truncate_str(
+                    handler
+                        .get(at..)
+                        .expect("`match_indices` returns a char boundary"),
+                    400,
+                );
+                assert!(
+                    call.contains("navigate_and_wait_window_payload("),
+                    "{request_type} is not window-targeted: {call}"
+                );
+                assert!(
+                    call.contains(base_arg),
+                    "{request_type}: wrong base payload: {call}"
+                );
+                assert!(
+                    call.contains("&req.action_extra"),
+                    "{request_type}: not given the request's own windowLabel source: {call}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod handoff_close_tests {
+    //! D1 of plan
+    //! `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`.
+    use super::{close_mode_wire, handoff_label_refusal, parse_force_close_body};
+    use crate::terminal::CloseMode;
+
+    #[test]
+    fn a_handoff_naming_a_pop_out_window_is_refused() {
+        assert!(handoff_label_refusal(CloseMode::Handoff, Some("term-1"), "main").is_some());
+        assert!(handoff_label_refusal(CloseMode::Handoff, Some("main"), "main").is_none());
+        assert!(handoff_label_refusal(CloseMode::Handoff, None, "main").is_none());
+        assert!(handoff_label_refusal(CloseMode::Kill, Some("term-1"), "main").is_none());
+    }
+
+    #[test]
+    fn force_close_accepts_the_same_handoff_field() {
+        assert_eq!(
+            parse_force_close_body(r#"{"handoff":"holders","reason":"restart"}"#).close_mode(),
+            CloseMode::Handoff
+        );
+        assert_eq!(
+            parse_force_close_body(r#"{"handoff":"x"}"#).close_mode(),
+            CloseMode::Kill
+        );
+        assert_eq!(parse_force_close_body("").close_mode(), CloseMode::Kill);
+        assert_eq!(close_mode_wire(CloseMode::Handoff), "handoff");
+        assert_eq!(close_mode_wire(CloseMode::Kill), "kill");
     }
 }

@@ -23,6 +23,7 @@ pub mod agent_worktrees;
 pub mod ai_generation;
 pub mod ai_network_probe;
 pub mod ai_session;
+mod ai_session_media;
 pub mod ai_wait_for;
 pub mod api_requests;
 pub mod api_spec_verify;
@@ -64,10 +65,12 @@ pub mod decision_trail_api;
 pub mod development_intelligence;
 pub mod device_jwt_refresher;
 pub mod discovery;
+pub mod wrapper_manifest;
 // `GET /disk/reclaimable` — the runner-local disk-reclaim preview (INV-D1:
 // answers with a build in flight, never gated on the deletion gates).
 pub mod disk_reclaim;
 pub mod dom_capture;
+pub mod element_state_projection;
 pub mod entity_profiles_api;
 pub mod envelope;
 #[cfg(debug_assertions)]
@@ -78,6 +81,7 @@ pub mod extraction;
 pub mod file_browser;
 pub mod file_registry;
 pub mod findings_api;
+pub mod fleet_capacity_api;
 pub mod fleet_policy_poller;
 pub mod generation_rules_api;
 pub mod generator_eval;
@@ -101,6 +105,7 @@ pub mod mcp_servers;
 pub mod memory_consolidation_api;
 pub mod meta_optimizer_api;
 pub mod misc;
+pub mod model_gateway_read;
 pub mod models;
 pub mod monitors;
 pub mod observations_api;
@@ -117,6 +122,7 @@ pub mod plan_library;
 pub mod playwright;
 pub mod playwright_collection;
 pub mod policy_context;
+pub mod policy_tenant; // whose policy a session is briefed under (plan 2026-11-13-runner-policy-injection-uses-the-device-default-tenant-not-the-sessions)
 pub mod prm_export;
 pub mod probe_executor;
 pub mod processes;
@@ -130,6 +136,7 @@ pub mod queue;
 pub mod rag;
 pub mod recordings;
 pub mod reflection_api;
+pub mod refusal_envelope;
 pub mod relay_binding; // UI Bridge relay registrant principal binding (plan 2026-09-17-ui-bridge-relay-registration-is-unauthenticated)
 pub mod relay_path_policy; // The closed allowlist of local API paths `backend_relay`'s `http_request` arm may reach (review round 2 finding 1; inverted to an allowlist in round 4)
 pub mod relay_routable;
@@ -142,10 +149,15 @@ pub mod reviews;
 pub mod saved_api_requests;
 pub mod scheduler;
 pub mod sdk_client;
+pub mod sdk_http;
 // The connect handshake's door tests (coord finding c89c2766), in a file of
 // their own so a whole-file revert of sdk_client.rs keeps them.
 #[cfg(test)]
 mod sdk_connect_door_tests;
+// Device pairing at the same doors, with a stand-in phone that gates its routes as
+// ui-bridge-native's pairing does.
+#[cfg(test)]
+mod device_pairing_door_tests;
 pub mod sdk_terminal_buffer;
 pub mod security_audit;
 pub mod server;
@@ -170,6 +182,7 @@ pub mod step_type_metadata_api;
 pub mod steward;
 pub mod streaming;
 pub mod subagent_api;
+pub mod task_run_full_state;
 pub mod task_run_inspection;
 pub mod task_run_queries;
 pub mod task_run_structured_output;
@@ -178,6 +191,7 @@ pub mod task_runs;
 pub mod task_supervisor;
 pub mod tauri_proxy;
 pub mod tenant; // GET/PUT /tenant/active — headless door to the device tenant pin
+pub mod terminal_layout; // GET /terminal-layout — per-tab session snapshot, relayed as a read (plan 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days)
 pub mod terminals;
 pub mod testing;
 // Phase 5.1 of the UI Bridge discoverability/effectiveness plan:
@@ -188,7 +202,6 @@ pub mod testing;
 #[cfg(any(debug_assertions, feature = "test-fixtures"))]
 pub mod test_fixtures;
 pub mod token_analytics;
-pub mod trace_verification;
 pub mod transport;
 pub mod triggers;
 pub mod tunnel_api;

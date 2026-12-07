@@ -87,6 +87,20 @@ use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+/// The PostgreSQL every Postgres-backed test in the runner's test binaries
+/// runs against: one bundled cluster per test process, booted from a cached
+/// ready data directory, with a fresh database per test. See the module doc.
+///
+/// A child of this module so it reuses the schema rendering and transform, the
+/// port picker and the `postmaster.pid` name without widening them — it builds
+/// and starts its clusters itself, not through [`bootstrap`] — and compiled
+/// outside `cfg(test)` so one harness serves the lib's tests, the bin's tests
+/// and `tests/*.rs` alike (a `cfg(test)` module compiles into one crate's test
+/// binary only). Hidden: it is test infrastructure, not part of the runner's
+/// product surface.
+#[doc(hidden)]
+pub mod test_harness;
+
 /// Holds the running managed instance for the process lifetime so it is not
 /// dropped early (which would stop the server); stopped explicitly on exit via
 /// [`stop_on_exit`].
@@ -685,6 +699,134 @@ fn release_without_stopping(handle: PostgreSQL) {
     std::mem::forget(handle);
 }
 
+/// The major version of the initialized cluster in `data_dir`, read from the
+/// `PG_VERSION` file `initdb` writes; `None` when the cluster is not
+/// initialized or the file does not parse.
+fn read_cluster_major(data_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(data_dir.join("PG_VERSION"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Every release already extracted under `install_root` (`pg-install/<X.Y.Z>/bin`).
+fn installed_releases(install_root: &Path) -> Vec<postgresql_embedded::Version> {
+    let Ok(entries) = std::fs::read_dir(install_root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("bin").is_dir())
+        .filter_map(|e| postgresql_embedded::Version::parse(&e.file_name().to_string_lossy()).ok())
+        .collect()
+}
+
+/// Which release must serve a cluster of major `cluster_major`, given the
+/// bundled requirement and the releases already installed.
+///
+/// `Ok(None)`: the bundled release is the cluster's major (the normal case).
+/// `Ok(Some(req))`: it is not, and `req` pins the newest installed release of
+/// the cluster's major. `Err`: it is not, and no such release is installed.
+///
+/// A server of another major cannot open the cluster at all: PG 19's `pg_ctl`
+/// reads a PG 18 control file as "control file appears to be corrupt", and its
+/// `postgres` rejects settings the older `postgresql.conf` holds. On
+/// 2026-11-24 a build whose `POSTGRESQL_VERSION` pin was not applied bundled
+/// PG 19.0.0; it extracted that release next to the cluster's 18.6.0 and booted
+/// the runner on device bcf4751a without its database for over a day. A major
+/// upgrade needs `pg_upgrade`, which this module does not do. So the runner
+/// prefers the matching release that is still on disk, and otherwise refuses
+/// before it extracts or starts anything.
+fn cluster_compatible_requirement(
+    cluster_major: u64,
+    bundled: &postgresql_embedded::VersionReq,
+    installed: &[postgresql_embedded::Version],
+) -> Result<Option<postgresql_embedded::VersionReq>, String> {
+    let Some(bundled_major) = bundled.comparators.first().map(|c| c.major) else {
+        return Ok(None);
+    };
+    if bundled_major == cluster_major {
+        return Ok(None);
+    }
+    let best = installed
+        .iter()
+        .filter(|v| v.major == cluster_major)
+        .max()
+        .ok_or_else(|| {
+            format!(
+                "the embedded cluster is PostgreSQL {cluster_major}, but this runner bundles \
+                 PostgreSQL {bundled} and no PostgreSQL {cluster_major} release is installed. \
+                 A server of another major version cannot open the cluster, and a major \
+                 upgrade needs pg_upgrade. Run a runner build that bundles PostgreSQL \
+                 {cluster_major} (POSTGRESQL_VERSION in .cargo/config.toml)"
+            )
+        })?;
+    postgresql_embedded::VersionReq::parse(&format!("={best}"))
+        .map(Some)
+        .map_err(|e| format!("cannot pin installed PostgreSQL {best}: {e}"))
+}
+
+/// The `POSTGRESQL_VERSION` pin this crate was COMPILED under. Cargo's `[env]`
+/// reaches rustc as well as build scripts, so this is the pin the build asked
+/// `postgresql_embedded` for.
+const BUILD_POSTGRES_PIN: Option<&str> = option_env!("POSTGRESQL_VERSION");
+
+/// Compare the release the binary actually embeds with the pin it was built
+/// under. They can differ even when the build-time guard in `build.rs` passed:
+/// the crate's build script keeps an archive already in a warm OUT_DIR.
+///
+/// `Err` only when a FRESH cluster would be initialized by a release of
+/// another major than the pin. That would create a cluster no correctly pinned
+/// build can open. An existing cluster is protected by
+/// [`select_cluster_compatible_install`] instead, so a mismatch there is only a
+/// warning (`Ok(Some)`).
+fn embedded_release_verdict(
+    pin: Option<&str>,
+    embedded: &postgresql_embedded::VersionReq,
+    cluster_initialized: bool,
+) -> Result<Option<String>, String> {
+    let embedded_str = embedded.to_string();
+    let Some(pin) = pin.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(Some(format!(
+            "this runner was built without a POSTGRESQL_VERSION pin; it embeds PostgreSQL {embedded_str}"
+        )));
+    };
+    if pin == embedded_str {
+        return Ok(None);
+    }
+    let pin_major = postgresql_embedded::VersionReq::parse(pin)
+        .ok()
+        .and_then(|r| r.comparators.first().map(|c| c.major));
+    let embedded_major = embedded.comparators.first().map(|c| c.major);
+    if !cluster_initialized && pin_major.is_some() && pin_major != embedded_major {
+        return Err(format!(
+            "this runner embeds PostgreSQL {embedded_str} but was built under the pin {pin}; \
+             refusing to initialize a new cluster with another major. Rebuild after running \
+             `node scripts/ci/purge-stale-bundled-postgres.mjs <target-dir>`"
+        ));
+    }
+    Ok(Some(format!(
+        "this runner embeds PostgreSQL {embedded_str} but was built under the pin {pin} \
+         (a stale postgresql_embedded OUT_DIR)"
+    )))
+}
+
+/// [`cluster_compatible_requirement`] applied to `settings`' data and install dirs.
+/// An uninitialized data dir has no major yet, so it takes the bundled release.
+fn select_cluster_compatible_install(
+    settings: &Settings,
+) -> Result<Option<postgresql_embedded::VersionReq>, String> {
+    let Some(major) = read_cluster_major(&settings.data_dir) else {
+        return Ok(None);
+    };
+    cluster_compatible_requirement(
+        major,
+        &settings.version,
+        &installed_releases(&settings.installation_dir),
+    )
+}
+
 /// Boot a managed PostgreSQL under `data_root`, provision the cluster on first
 /// run, ensure `db_name` exists, and return the running handle + connection URL.
 ///
@@ -709,9 +851,13 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
         password_file: data_root.join("pg-pass"),
         host: "127.0.0.1".to_string(),
         temporary: false, // persist the cluster across launches
-        // The crate's default per-command timeout (initdb / pg_ctl) is 5s,
-        // which flakes under CI contention and on slow end-user disks — first
-        // initdb on a cold machine can legitimately take tens of seconds.
+        // Read only by `postgresql_embedded`'s `tokio` feature, which the
+        // runner does not enable: without it the crate runs initdb and pg_ctl
+        // to completion with no timeout of its own (pg_ctl's `--wait` gives up
+        // after its own 60 s, or `PGCTLTIMEOUT`; initdb has no bound), so this
+        // bounds nothing today. It is 60 s rather than the crate's 5 s default
+        // for the day that feature is on: a first initdb on a cold machine can
+        // take tens of seconds.
         timeout: Some(std::time::Duration::from_secs(60)),
         ..Settings::default()
     };
@@ -830,6 +976,29 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
                 ));
             }
         }
+    }
+
+    // Never start a server of a different MAJOR than the cluster on disk, and
+    // never initialize a new cluster with a release the build pin did not ask
+    // for. See [`embedded_release_verdict`] and [`select_cluster_compatible_install`].
+    if let Some(warning) = embedded_release_verdict(
+        BUILD_POSTGRES_PIN,
+        &settings.version,
+        read_cluster_major(&settings.data_dir).is_some() || cluster_initialized,
+    )? {
+        tracing::warn!("embedded Postgres: {warning}");
+    }
+    if let Some(req) = select_cluster_compatible_install(&settings)? {
+        tracing::warn!(
+            "embedded Postgres: this binary bundles PostgreSQL {} but the cluster at {} \
+             is major {}; using the already-installed release {req} instead",
+            settings.version,
+            settings.data_dir.display(),
+            read_cluster_major(&settings.data_dir)
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+        );
+        settings.version = req;
     }
 
     // Build the URL before `settings` is moved into `PostgreSQL::new`. The port
@@ -960,11 +1129,61 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
     })
 }
 
+/// The canonical schema dump (`schema.pg.sql.generated`, a `pg_dump`-style dump
+/// of the full canonical schema), embedded at compile time.
+///
+/// One copy serves the bundled cluster's schema apply ([`canonical_schema_sql`])
+/// and the test harness, which keys its template cache on the rendered SQL and
+/// pins its table count against this file's `CREATE TABLE` lines — so the count
+/// is read from the file rather than written down here, where it went stale.
+const CANONICAL_SCHEMA: &str = include_str!("../schema.pg.sql.generated");
+
+/// How [`canonical_schema_sql`] renders the dump's `public.vector(N)` columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VectorColumns {
+    /// A server that ships no pgvector — the bundled one. The two transforms
+    /// documented on [`apply_canonical_schema`] apply.
+    Bytea,
+    /// A server that ships pgvector (an external test server opted into
+    /// through the harness's `QONTINUI_TEST_PG_URL`): the dump's own column
+    /// types and indexes, with the extension created first. This is the one
+    /// shape the transform cannot emulate, and the reason that opt-in exists.
+    Native,
+}
+
+/// The canonical schema as ONE SQL batch for a fresh database.
+///
+/// Both renderings make every `CREATE SCHEMA` idempotent — the dump emits
+/// `CREATE SCHEMA public;`, which errors on a fresh database where `public`
+/// already exists — and create pgcrypto first. pgcrypto is a STANDARD contrib
+/// extension shipped with Postgres (unlike pgvector); the schema uses
+/// `public.gen_random_bytes()` / `digest()` in column DEFAULTs, which must exist
+/// before the CREATE TABLEs, and the dump does not emit the extension (the
+/// dev/CI Postgres already has it). [`VectorColumns`] decides the rest.
+fn canonical_schema_sql(vectors: VectorColumns) -> String {
+    let idempotent = CANONICAL_SCHEMA.replace("CREATE SCHEMA ", "CREATE SCHEMA IF NOT EXISTS ");
+    match vectors {
+        VectorColumns::Bytea => {
+            let body: String = idempotent
+                .replace("public.vector(384)", "bytea")
+                .replace("public.vector(512)", "bytea")
+                .lines()
+                .filter(|l| !l.contains("ivfflat") && !l.contains("public.vector_cosine_ops"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n{body}")
+        }
+        VectorColumns::Native => format!(
+            "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n\
+             CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n{idempotent}"
+        ),
+    }
+}
+
 /// Apply the bundled canonical schema to a freshly-created embedded database.
 ///
-/// The schema (`schema.pg.sql.generated`, a `pg_dump`-style dump of the full
-/// 362-table canonical schema) is embedded at compile time. Two transforms make
-/// it apply to a **pgvector-free** Postgres:
+/// The schema is [`CANONICAL_SCHEMA`]. Two transforms make it apply to a
+/// **pgvector-free** Postgres ([`VectorColumns::Bytea`]):
 ///
 ///   1. `public.vector(N)` column types → `bytea`. The runner stores every
 ///      embedding as `bytea` and computes cosine similarity in Rust
@@ -982,37 +1201,28 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
 /// Applied whenever [`schema_applied`] reports the schema missing (fresh
 /// database, or a prior apply that crashed/rolled back).
 async fn apply_canonical_schema(url: &str) -> Result<(), String> {
-    const SCHEMA: &str = include_str!("../schema.pg.sql.generated");
-    let body: String = SCHEMA
-        .replace("public.vector(384)", "bytea")
-        .replace("public.vector(512)", "bytea")
-        // The dump emits `CREATE SCHEMA public;`, which errors on a fresh
-        // database (the `public` schema already exists). Make every schema
-        // creation idempotent so the one-shot apply cannot trip on it.
-        .replace("CREATE SCHEMA ", "CREATE SCHEMA IF NOT EXISTS ")
-        .lines()
-        .filter(|l| !l.contains("ivfflat") && !l.contains("public.vector_cosine_ops"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    apply_schema_sql(
+        url,
+        &canonical_schema_sql(VectorColumns::Bytea),
+        "embedded PG",
+    )
+    .await
+}
 
-    // pgcrypto is a STANDARD contrib extension shipped with Postgres (unlike
-    // pgvector). The schema uses `public.gen_random_bytes()` / `digest()` in
-    // column DEFAULTs, which must exist before the CREATE TABLEs. The dump
-    // doesn't emit the extension (the dev/CI Postgres already has it), so
-    // provision it into `public` for the fresh embedded cluster.
-    let transformed =
-        format!("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n{body}");
-
+/// Run `sql` against the database at `url` as one batch (one implicit
+/// transaction, so a failed apply leaves nothing behind), reporting the
+/// server's own diagnosis on failure. `target` names the server in messages.
+async fn apply_schema_sql(url: &str, sql: &str, target: &str) -> Result<(), String> {
     let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
         .await
-        .map_err(|e| format!("connect to embedded PG for schema apply failed: {e}"))?;
+        .map_err(|e| format!("connect to {target} for schema apply failed: {e}"))?;
     let conn_task = tokio::spawn(async move {
         if let Err(e) = connection.await {
-            tracing::warn!("embedded PG schema-apply connection closed with error: {e}");
+            tracing::warn!("schema-apply connection closed with error: {e}");
         }
     });
 
-    let result = client.batch_execute(&transformed).await.map_err(|e| {
+    let result = client.batch_execute(sql).await.map_err(|e| {
         let detail = e
             .as_db_error()
             .map(|db| {
@@ -1029,7 +1239,7 @@ async fn apply_canonical_schema(url: &str) -> Result<(), String> {
                 )
             })
             .unwrap_or_else(|| e.to_string());
-        format!("applying canonical schema to embedded PG failed: {detail}")
+        format!("applying canonical schema to {target} failed: {detail}")
     });
 
     drop(client); // closes the connection so the driver task can finish
@@ -1167,7 +1377,7 @@ mod tests {
     // ---- Bundled PostgreSQL release pin ----
 
     /// The exact requirement `POSTGRESQL_VERSION = "=X.Y.Z"` declares in
-    /// `src-tauri/.cargo/config.toml`, or `None` when no such line exists.
+    /// the repo-root `.cargo/config.toml`, or `None` when no such line exists.
     fn pinned_postgres_requirement(config_toml: &str) -> Option<&str> {
         config_toml.lines().find_map(|line| {
             let value = line
@@ -1191,8 +1401,8 @@ mod tests {
     /// release the pin no longer names.
     #[test]
     fn bundled_postgres_is_the_pinned_release() {
-        let pin = pinned_postgres_requirement(include_str!("../.cargo/config.toml"))
-            .expect("src-tauri/.cargo/config.toml must pin POSTGRESQL_VERSION = \"=X.Y.Z\"");
+        let pin = pinned_postgres_requirement(include_str!("../../.cargo/config.toml"))
+            .expect("the repo-root .cargo/config.toml must pin POSTGRESQL_VERSION = \"=X.Y.Z\"");
         assert!(
             pin.starts_with('=') && pin.matches('.').count() == 2,
             "POSTGRESQL_VERSION must be an exact `=X.Y.Z` requirement, got {pin:?}"
@@ -1204,6 +1414,104 @@ mod tests {
              POSTGRESQL_VERSION is set in the build environment (it overrides the \
              [env] pin), or a stale postgresql_embedded OUT_DIR survived a pin change: \
              run `node scripts/ci/purge-stale-bundled-postgres.mjs <target-dir>` and rebuild"
+        );
+    }
+
+    fn req(s: &str) -> postgresql_embedded::VersionReq {
+        postgresql_embedded::VersionReq::parse(s).unwrap()
+    }
+
+    fn ver(s: &str) -> postgresql_embedded::Version {
+        postgresql_embedded::Version::parse(s).unwrap()
+    }
+
+    /// The 2026-11-24 bcf4751a shape: the binary bundles 19.0.0, the cluster
+    /// is 18, and 18.6.0 is still extracted beside it. The runner must serve
+    /// the cluster with 18.6.0, never start 19 against it.
+    #[test]
+    fn a_cluster_of_another_major_is_served_by_its_installed_release() {
+        let picked = cluster_compatible_requirement(
+            18,
+            &req("=19.0.0"),
+            &[ver("19.0.0"), ver("18.5.0"), ver("18.6.0")],
+        )
+        .unwrap();
+        assert_eq!(picked, Some(req("=18.6.0")));
+    }
+
+    #[test]
+    fn a_cluster_of_another_major_with_no_matching_release_is_refused() {
+        let err =
+            cluster_compatible_requirement(18, &req("=19.0.0"), &[ver("19.0.0")]).unwrap_err();
+        assert!(err.contains("PostgreSQL 18"), "{err}");
+        assert!(err.contains("pg_upgrade"), "{err}");
+    }
+
+    #[test]
+    fn a_stale_embedded_release_of_another_major_never_initializes_a_cluster() {
+        assert!(embedded_release_verdict(Some("=18.6.0"), &req("=19.0.0"), false).is_err());
+        // An existing cluster is the major guard's job: warn only.
+        assert!(matches!(
+            embedded_release_verdict(Some("=18.6.0"), &req("=19.0.0"), true),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            embedded_release_verdict(Some("=18.6.0"), &req("=18.5.0"), false),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            embedded_release_verdict(None, &req("=19.0.0"), false),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            embedded_release_verdict(Some("=18.6.0"), &req("=18.6.0"), false),
+            Ok(None)
+        );
+    }
+
+    /// This build's compile-time pin is the one the repo-root config declares.
+    #[test]
+    fn the_compiled_pin_is_the_root_config_pin() {
+        assert_eq!(
+            BUILD_POSTGRES_PIN,
+            pinned_postgres_requirement(include_str!("../../.cargo/config.toml"))
+        );
+    }
+
+    #[test]
+    fn a_cluster_of_the_bundled_major_keeps_the_bundled_release() {
+        assert_eq!(
+            cluster_compatible_requirement(18, &req("=18.6.0"), &[ver("18.5.0")]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_cluster_major_and_installed_releases_are_read_from_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("pg-data");
+        let install = root.path().join("pg-install");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(install.join("18.6.0/bin")).unwrap();
+        std::fs::create_dir_all(install.join("19.0.0/bin")).unwrap();
+        // A dir with no bin/ is a half-extracted release, not an install.
+        std::fs::create_dir_all(install.join("17.0.0")).unwrap();
+        assert_eq!(read_cluster_major(&data), None);
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        assert_eq!(read_cluster_major(&data), Some(18));
+        let mut found = installed_releases(&install);
+        found.sort();
+        assert_eq!(found, vec![ver("18.6.0"), ver("19.0.0")]);
+
+        let settings = Settings {
+            installation_dir: install,
+            data_dir: data,
+            version: req("=19.0.0"),
+            ..Settings::default()
+        };
+        assert_eq!(
+            select_cluster_compatible_install(&settings).unwrap(),
+            Some(req("=18.6.0"))
         );
     }
 
@@ -1222,6 +1530,76 @@ mod tests {
         assert_eq!(
             pinned_postgres_requirement("[env]\nSCCACHE_SERVER_PORT = \"4230\"\n"),
             None
+        );
+    }
+
+    // ---- The two schema renderings ----
+
+    fn create_table_lines(sql: &str) -> usize {
+        sql.lines()
+            .filter(|line| line.starts_with("CREATE TABLE "))
+            .count()
+    }
+
+    /// The bundled server's rendering holds no pgvector construct, creates
+    /// pgcrypto before anything uses it, makes every `CREATE SCHEMA`
+    /// idempotent — and drops no table on the way.
+    #[test]
+    fn the_bytea_rendering_holds_no_pgvector_and_drops_no_table() {
+        let sql = canonical_schema_sql(VectorColumns::Bytea);
+        assert!(
+            sql.starts_with("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n"),
+            "pgcrypto must come first: column DEFAULTs call its functions"
+        );
+        for pgvector_only in [
+            "public.vector(",
+            "public.vector_cosine_ops",
+            "USING ivfflat",
+            "USING hnsw",
+            "CREATE EXTENSION IF NOT EXISTS vector",
+        ] {
+            assert!(
+                !sql.contains(pgvector_only),
+                "the bytea rendering still holds {pgvector_only:?}"
+            );
+        }
+        assert!(
+            !sql.contains("CREATE SCHEMA public;"),
+            "every CREATE SCHEMA must be idempotent on a fresh database"
+        );
+        assert_eq!(
+            create_table_lines(&sql),
+            create_table_lines(CANONICAL_SCHEMA),
+            "the transform dropped a CREATE TABLE"
+        );
+    }
+
+    /// The pgvector rendering keeps the dump's own vector columns and indexes
+    /// and creates the extension before them.
+    #[test]
+    fn the_native_rendering_keeps_the_dumps_vector_columns() {
+        let sql = canonical_schema_sql(VectorColumns::Native);
+        let extension = sql
+            .find("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;")
+            .expect("the native rendering creates pgvector");
+        let first_vector = sql
+            .find("public.vector(")
+            .expect("the dump declares vector columns");
+        assert!(
+            extension < first_vector,
+            "pgvector must exist before a column uses it"
+        );
+        assert_eq!(
+            sql.matches("public.vector(").count(),
+            CANONICAL_SCHEMA.matches("public.vector(").count()
+        );
+        assert_eq!(
+            sql.matches("public.vector_cosine_ops").count(),
+            CANONICAL_SCHEMA.matches("public.vector_cosine_ops").count()
+        );
+        assert_eq!(
+            create_table_lines(&sql),
+            create_table_lines(CANONICAL_SCHEMA)
         );
     }
 

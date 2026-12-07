@@ -551,9 +551,8 @@ pub async fn resume_task_run(
     request: ResumeTaskRunRequest,
     origin: crate::coord_drain_state::SpawnOrigin,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    use crate::unified_workflow_executor::{
-        extract_workflow_id_from_task_id, LoopConfig, LoopController,
-    };
+    use crate::step_executor::extract_workflow_id_from_task_id;
+    use crate::unified_workflow_executor::{LoopConfig, LoopController};
 
     info!("Resume task run request: {}", id);
 
@@ -658,7 +657,7 @@ pub async fn resume_task_run(
     let total_stages = normalized_stages.len();
 
     // Convert each stage to StageConfig
-    let stages: Vec<crate::unified_workflow_executor::StageConfig> = normalized_stages
+    let stages: Vec<crate::step_executor::StageConfig> = normalized_stages
         .iter()
         .enumerate()
         .map(|(idx, stage)| {
@@ -1987,7 +1986,7 @@ fn dev_logs_dir_in(root: &std::path::Path) -> std::path::PathBuf {
 pub async fn migrate_task_run_logs(
     State(state): State<Arc<ApiState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiResponse<()>>)> {
     use tracing::info;
 
     info!("Migrating JSONL logs for task run: {}", id);
@@ -1998,17 +1997,25 @@ pub async fn migrate_task_run_logs(
         .pg_db
         .get_task_run(&id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Task run not found: {}", id)))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::error(e)),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::error(format!("Task run not found: {}", id))),
+            )
+        })?;
 
-    // Get the dev-logs directory path
-    let workspace_root = crate::workspace_paths::workspace_root().ok_or_else(|| {
+    // Get the dev-logs directory path. An unresolved root is the shared typed
+    // refusal (code `workspace_root_unresolved`), not a re-worded 500.
+    let workspace_root = crate::workspace_paths::require_workspace_root().map_err(|why| {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to resolve .dev-logs path: no Qontinui workspace root resolved. \
-             Set $QONTINUI_ROOT (or the `paths.workspace_root` setting) to the \
-             directory holding the repo checkouts."
-                .to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ApiResponse::workspace_root_unresolved(&why)),
         )
     })?;
     let dev_logs_dir = dev_logs_dir_in(&workspace_root);
@@ -2018,7 +2025,9 @@ pub async fn migrate_task_run_logs(
     let _dev_logs_dir = dev_logs_dir;
     Err((
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Log migration to PostgreSQL is not yet implemented".to_string(),
+        Json(ApiResponse::error(
+            "Log migration to PostgreSQL is not yet implemented",
+        )),
     ))
 }
 
@@ -2075,7 +2084,7 @@ pub async fn send_message_to_session(
     };
 
     // Build session context so the output event is associated with this task run
-    let session_ctx = AiSessionContext::setup(&id, "Ad-hoc Chat");
+    let session_ctx = AiSessionContext::for_session(&id, "Ad-hoc Chat");
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         emit_ai_output(
             &state.app_handle,
@@ -2410,7 +2419,7 @@ pub async fn create_ai_session(
         .to_string();
 
     // Create session context so output is properly captured and associated
-    let session_ctx = AiSessionContext::setup(&task_run_id, &req.task_name);
+    let session_ctx = AiSessionContext::for_session(&task_run_id, &req.task_name);
 
     // Spawn the Claude session
     match crate::claude_session::ClaudeSession::spawn(
@@ -3133,6 +3142,7 @@ pub async fn resume_breakpoint_snapshot(
 // ============================================================================
 // End Task Run HTTP API Handlers
 pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
+    use super::task_run_full_state::{get_full_workflow_state, get_task_output};
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/task-runs", get(list_task_runs).post(create_task_run))

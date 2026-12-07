@@ -150,6 +150,26 @@ pub fn export_all_schemas() -> Value {
     add!("NextTaskInfo", qs::NextTaskInfo);
     add!("CreateScheduledTaskRequest", qs::CreateScheduledTaskRequest);
     add!("UpdateScheduledTaskRequest", qs::UpdateScheduledTaskRequest);
+    // Recurring agents declared in coord and reconciled by the runner (plan
+    // 2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner,
+    // qontinui-schemas#276 / #283): the managed key a ScheduledTask carries,
+    // and the wire types of coord's device read and the status report.
+    add!("ManagedBy", qs::ManagedBy);
+    add!("RecurringAgentDispatchRole", qs::RecurringAgentDispatchRole);
+    add!("RecurringAgentOs", qs::RecurringAgentOs);
+    add!("RecurringAgentTarget", qs::RecurringAgentTarget);
+    add!(
+        "RecurringAgentExcludedValue",
+        qs::RecurringAgentExcludedValue
+    );
+    add!("RecurringAgentParamKind", qs::RecurringAgentParamKind);
+    add!("RecurringAgentParamDef", qs::RecurringAgentParamDef);
+    add!("RecurringAgentParamSchema", qs::RecurringAgentParamSchema);
+    add!("RecurringAgentSpec", qs::RecurringAgentSpec);
+    add!("RecurringAgentState", qs::RecurringAgentState);
+    add!("RecurringAgentOverride", qs::RecurringAgentOverride);
+    add!("RecurringAgentStatus", qs::RecurringAgentStatus);
+    add!("RecurringAgentStatusReport", qs::RecurringAgentStatusReport);
 
     // ── qontinui-types: workflow frame ──
     add!("RoutingRule", qw::RoutingRule);
@@ -502,6 +522,10 @@ pub fn export_all_schemas() -> Value {
     add!("TerminalInfo", qtm::TerminalInfo);
     add!("TerminalOutputEvent", qtm::TerminalOutputEvent);
     add!("TerminalExitEvent", qtm::TerminalExitEvent);
+    add!("TerminalLayout", qtm::TerminalLayout);
+    add!("TerminalLayoutRunner", qtm::TerminalLayoutRunner);
+    add!("TerminalLayoutPage", qtm::TerminalLayoutPage);
+    add!("TerminalLayoutSession", qtm::TerminalLayoutSession);
 
     // ── runner-local: findings (Tauri `finding_detected` / `finding_resolved`
     // payloads). Distinct from `qontinui_types::verification::Finding`
@@ -654,21 +678,11 @@ pub fn export_all_schemas() -> Value {
     add!("DomainAssignment", qv::DomainAssignment);
     add!("WorkerStatus", qv::WorkerStatus);
     add!("WorkerInstance", qv::WorkerInstance);
-    add!("WorkerCoordinationMessage", qv::WorkerCoordinationMessage);
-    add!("DomainVerificationResult", qv::DomainVerificationResult);
     add!("WorkerSignal", qv::WorkerSignal);
     add!("Finding", qv::Finding);
     add!("Confidence", qv::Confidence);
-    add!("VerificationResult", qv::VerificationResult);
-    add!(
-        "IterationVerificationResults",
-        qv::IterationVerificationResults
-    );
-    add!("VerificationAgentContext", qv::VerificationAgentContext);
-    add!("ExtendIterationsRequest", qv::ExtendIterationsRequest);
     add!("CriterionOverride", qv::CriterionOverride);
     add!("OverrideCollection", qv::OverrideCollection);
-    add!("TaskCompletionResult", qv::TaskCompletionResult);
     add!("StageTransition", qv::StageTransition);
 
     // ── qontinui-types: spec_check (Plan 01 foundation) ──
@@ -980,7 +994,12 @@ pub fn export_all_schemas() -> Value {
     // single reference site. (1) ──
     add!("ImageSlotSpec", qis::ImageSlotSpec);
 
-    Value::Object(m)
+    // Sorted recursively: schemars stores a schema as a `serde_json::Value`,
+    // and with `preserve_order` on (pulled in by `agent-client-protocol`)
+    // properties and `$defs` would follow declaration order, rewriting every
+    // generated TS/Python file in qontinui-schemas. Sorting restores the
+    // alphabetical order the checked-in generated types were built from.
+    crate::util::json_canon::sort_keys(Value::Object(m))
 }
 
 #[cfg(test)]
@@ -1080,8 +1099,69 @@ mod tests {
         // RequirementFrontmatter, InterfaceMappingFrontmatter, StoryFrontmatter,
         // SpecAcceptanceCriterion, SourceCitation, SourceCitationKind,
         // ExternalRef, TemplateRef, MappingRow, SpecLanguage) = 611.
-        // The codegen's "Processing N top-level types" line should read 611 here.
-        assert_eq!(obj.len(), 611, "Expected 611 schema entries");
+        // + the 13 recurring-agent types (ManagedBy, RecurringAgentDispatchRole,
+        // RecurringAgentOs, RecurringAgentTarget, RecurringAgentExcludedValue,
+        // RecurringAgentParamKind,
+        // RecurringAgentParamDef, RecurringAgentParamSchema, RecurringAgentSpec,
+        // RecurringAgentState, RecurringAgentOverride, RecurringAgentStatus,
+        // RecurringAgentStatusReport — plan
+        // 2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner
+        // Phase 4a) = 624.
+        // - the 4 orchestrator verifier result types (DomainVerificationResult,
+        // VerificationResult, IterationVerificationResults,
+        // TaskCompletionResult — deleted with the unreachable orchestrator
+        // verifier that alone filled them, plan
+        // 2026-11-06-a-product-workflow-verification-with-nothing-to-check-never-reports-passed
+        // Phase 6) = 620.
+        // - VerificationAgentContext (its only producer, the orchestrator
+        // verifier's context builder, went with the types above; coord
+        // finding 7c536351) = 619.
+        // + the 4 terminal-layout types (TerminalLayout, TerminalLayoutRunner,
+        // TerminalLayoutPage, TerminalLayoutSession — the GET /terminal-layout
+        // body, plan
+        // 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days
+        // Phase 1) = 623.
+        // - WorkerCoordinationMessage and ExtendIterationsRequest (no producer
+        // and no consumer; deleted from qontinui-types, plan
+        // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
+        // Phase 9) = 621.
+        // The codegen's "Processing N top-level types" line should read 621 here.
+        assert_eq!(obj.len(), 621, "Expected 621 schema entries");
+        // Nothing in the product fills these any more, so registering one
+        // again would export a DTO that has no producer.
+        for removed in [
+            "DomainVerificationResult",
+            "VerificationResult",
+            "IterationVerificationResults",
+            "TaskCompletionResult",
+            "VerificationAgentContext",
+            "WorkerCoordinationMessage",
+            "ExtendIterationsRequest",
+        ] {
+            assert!(
+                !obj.contains_key(removed),
+                "{removed} has no producer and must not be exported"
+            );
+        }
+        for layout in [
+            "TerminalLayout",
+            "TerminalLayoutRunner",
+            "TerminalLayoutPage",
+            "TerminalLayoutSession",
+        ] {
+            assert!(obj.contains_key(layout), "Missing {layout} schema");
+        }
+        for recurring in [
+            "ManagedBy",
+            "RecurringAgentTarget",
+            "RecurringAgentExcludedValue",
+            "RecurringAgentParamSchema",
+            "RecurringAgentSpec",
+            "RecurringAgentStatus",
+            "RecurringAgentStatusReport",
+        ] {
+            assert!(obj.contains_key(recurring), "Missing {recurring} schema");
+        }
         for journey in [
             "JourneyNode",
             "JourneyTrigger",
@@ -1150,5 +1230,33 @@ mod tests {
             schema_str.contains("ExecutorEvent") || schema_str.contains("event_type"),
             "AppEvent schema should reference its variants"
         );
+    }
+
+    /// Every object in the export iterates in sorted key order, whatever
+    /// serde_json's `preserve_order` says. The checked-in generated TS/Python
+    /// types in qontinui-schemas are built from this output, so a key order
+    /// that followed field declaration order would rewrite nearly every file.
+    #[test]
+    fn test_export_keys_are_sorted_recursively() {
+        fn assert_sorted(v: &Value, path: &str) {
+            match v {
+                Value::Object(m) => {
+                    let keys: Vec<&String> = m.keys().collect();
+                    let mut sorted = keys.clone();
+                    sorted.sort();
+                    assert_eq!(keys, sorted, "unsorted keys at {path}");
+                    for (k, child) in m {
+                        assert_sorted(child, &format!("{path}/{k}"));
+                    }
+                }
+                Value::Array(a) => {
+                    for (i, child) in a.iter().enumerate() {
+                        assert_sorted(child, &format!("{path}[{i}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_sorted(&export_all_schemas(), "");
     }
 }

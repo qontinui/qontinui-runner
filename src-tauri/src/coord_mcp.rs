@@ -251,7 +251,7 @@ pub(crate) struct NonceBinding {
     /// Its one job is to give [`device_nonce_snapshot`]'s bound a total,
     /// oldest-first eviction order. Before that bound existed, the persisted
     /// device set had exactly one production reaper —
-    /// [`release_workdir_on_session_close`], on the last open record for a
+    /// [`release_workdir_proxy_nonces`], on the last open record for a
     /// workdir closing — **and it returns early on the `qontinui-root`
     /// workdir**. Nothing else reached it: `revoke_proxy_nonce` has no
     /// production caller, `evict_proxy_nonces_for_workdir` fires only on
@@ -684,8 +684,9 @@ fn loopback_handshake_key() -> Option<&'static str> {
 /// Constant-time byte equality. Deliberately NOT `==`: a short-circuiting
 /// comparison on a secret leaks its prefix through timing, and this route is
 /// reachable by any local process, so the oracle is genuinely available.
-/// Backed by `subtle`, already a dependency.
-fn secret_eq(a: &[u8], b: &[u8]) -> bool {
+/// Backed by `subtle`, already a dependency. Shared: the transcript-bind door's
+/// key and terminal-proof checks use it too.
+pub(crate) fn secret_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     // `ct_eq` requires equal lengths; the length itself is not a secret (the
     // key is a fixed-width hex string), so comparing it first is safe and is
@@ -1890,6 +1891,15 @@ struct NonceRevocation {
     snapshot: Option<HashMap<String, NonceBinding>>,
 }
 
+/// What [`NonceState::release_workdir`] removed: every live binding for the
+/// workdir (any class) and every graced key whose workdir matched, plus the
+/// survivors to persist when anything was removed.
+struct WorkdirRelease {
+    revoked: Vec<(String, NonceBinding)>,
+    graced: Vec<(String, GracedNonce)>,
+    snapshot: Option<HashMap<String, NonceBinding>>,
+}
+
 /// What [`NonceState::evict_workdir`] removed, split by how each class dies.
 struct WorkdirEviction {
     snapshot: HashMap<String, NonceBinding>,
@@ -2149,15 +2159,7 @@ impl NonceRegistry {
     }
 
     /// [`NonceState::release_workdir`] under the lock.
-    #[allow(clippy::type_complexity)]
-    fn release_workdir(
-        &self,
-        workdir: &str,
-        cause: &str,
-    ) -> (
-        Vec<(String, NonceBinding)>,
-        Option<HashMap<String, NonceBinding>>,
-    ) {
+    fn release_workdir(&self, workdir: &str, cause: &str) -> WorkdirRelease {
         self.state().release_workdir(workdir, cause)
     }
 
@@ -2807,20 +2809,17 @@ impl NonceState {
         (revoked, self.live.clone())
     }
 
-    /// Remove every binding for `workdir` on session close and tombstone them.
-    /// Returns the removed pairs (the terminal id rides along so the caller's
-    /// forensics line can carry the Phase 4 join key — the binding is gone the
-    /// moment `retain` returns) and, when anything was removed, the survivors
-    /// to persist.
-    #[allow(clippy::type_complexity)]
-    fn release_workdir(
-        &mut self,
-        workdir: &str,
-        cause: &str,
-    ) -> (
-        Vec<(String, NonceBinding)>,
-        Option<HashMap<String, NonceBinding>>,
-    ) {
+    /// Revoke every credential for `workdir` — see
+    /// [`release_workdir_proxy_nonces`]. Removes every live binding for the
+    /// workdir (every class) AND every graced key whose workdir matches, and
+    /// tombstones both as `Revoked`, in ONE critical section: revocation is
+    /// total, so no reader can find one of the workdir's keys still graced
+    /// after its live siblings are gone. The live pairs carry the terminal id
+    /// so the caller's forensics line can carry the Phase 4 join key (the
+    /// binding is gone the moment `retain` returns); the snapshot of survivors
+    /// is present when anything was removed, graced included, because the
+    /// persisted store mirrors the grace map too.
+    fn release_workdir(&mut self, workdir: &str, cause: &str) -> WorkdirRelease {
         let mut revoked: Vec<(String, NonceBinding)> = Vec::new();
         self.live.retain(|n, b| {
             if b.workdir == workdir {
@@ -2830,8 +2829,35 @@ impl NonceState {
             true
         });
         self.tombstone_all(&revoked, TombstoneKind::Revoked, false, cause);
-        let snapshot = (!revoked.is_empty()).then(|| self.live.clone());
-        (revoked, snapshot)
+        let mut graced: Vec<(String, GracedNonce)> = Vec::new();
+        self.graced.retain(|n, g| {
+            if g.workdir == workdir {
+                graced.push((n.clone(), g.clone()));
+                return false;
+            }
+            true
+        });
+        let now = std::time::SystemTime::now();
+        for (nonce, g) in &graced {
+            self.tombstone(
+                nonce,
+                NonceTombstone {
+                    workdir: g.workdir.clone(),
+                    terminal_id: g.terminal_id.clone(),
+                    principal: "device",
+                    kind: TombstoneKind::Revoked,
+                    evicted_at: now,
+                    grace_until: None,
+                    cause: cause.to_string(),
+                },
+            );
+        }
+        let snapshot = (!revoked.is_empty() || !graced.is_empty()).then(|| self.live.clone());
+        WorkdirRelease {
+            revoked,
+            graced,
+            snapshot,
+        }
     }
 
     /// Register an on-disk nonce for `workdir`, evicting the workdir's prior
@@ -3366,6 +3392,50 @@ fn rotation_log_test_dir() -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).expect("create rotation forensics test dir");
     *slot = Some(dir.clone());
     dir
+}
+
+/// The COMPLETE-line prefix of the rotation log at `path`.
+///
+/// The log is the one process-wide JSONL that [`rotation_log_test_dir`]
+/// shares. Concurrent tests append to it while others read it. Each line is a
+/// single `write_all` ending in its newline, but a reader does not take the
+/// writers' lock, so a read can land mid-append and see a peer's last line
+/// before all of it is written. That produced `EOF while parsing a string` on
+/// qontinui-runner#2791's CI. The cut can also fall inside a multi-byte UTF-8
+/// character (cause texts carry em dashes), and then `read_to_string` itself
+/// fails. So this reads BYTES, keeps everything through the last newline, and
+/// decodes that prefix strictly. Writers are serialized and append in order,
+/// so only the tail can be torn, and every byte before the last newline is a
+/// finished line.
+///
+/// An absent file is the empty log (nothing emitted yet). Any other read
+/// error, or a complete prefix that is not UTF-8, panics: this narrows WHAT is
+/// read, never what is tolerated.
+#[cfg(test)]
+fn rotation_log_complete_text(path: &std::path::Path) -> String {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+        Err(e) => panic!("read rotation log {}: {e}", path.display()),
+    };
+    let complete = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(&bytes[..0], |end| &bytes[..=end]);
+    String::from_utf8(complete.to_vec())
+        .unwrap_or_else(|e| panic!("complete rotation-log prefix is not UTF-8: {e}"))
+}
+
+/// Every line of `text` (a [`rotation_log_complete_text`] read), parsed
+/// strictly: a line that is not JSON is a failure, never skipped.
+#[cfg(test)]
+fn rotation_log_complete_events(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .unwrap_or_else(|e| panic!("complete rotation-log line is not JSON ({e}): {l}"))
+        })
+        .collect()
 }
 
 /// Where the rotation log lives: the same dev-logs dir every other JSONL
@@ -4132,10 +4202,13 @@ pub(crate) fn spawn_log_proxy_upstream_unreachable(
 /// is otherwise evicted only by a re-mint for its own `(workdir, terminal_id)`
 /// slot — and terminal ids are per-PTY, so that slot is never reused.
 ///
-/// The one production reaper is [`release_workdir_on_session_close`], via
+/// The one production reaper is [`release_workdir_proxy_nonces`], via
 /// `session_lifecycle_store::record_close`: when the LAST open record for a
-/// workdir closes it drops every nonce bound to that workdir and mirrors the
-/// shrunken set. That is real coverage and this doc used to deny it. What it
+/// workdir closes it drops every nonce bound to that workdir (graced keys
+/// included) and mirrors the shrunken set. The same fn also runs when a
+/// never-spawned agent tree is removed (`agent_worktree::remove_unspawned`),
+/// which covers only trees that never reached a session. That is real
+/// coverage and this doc used to deny it. What it
 /// does NOT cover is the accumulator that actually matters:
 ///
 /// * **the `qontinui-root` workdir, which that reaper returns early on by
@@ -4244,7 +4317,7 @@ fn device_nonce_snapshot(
 ///
 /// **The bound is against CUMULATIVE terminal spawns, not the concurrent
 /// working set.** One production path does reap the persisted set —
-/// [`release_workdir_on_session_close`], on the last open record for a workdir
+/// [`release_workdir_proxy_nonces`], on the last open record for a workdir
 /// closing — but it returns early on the `qontinui-root` workdir by design, and
 /// never runs for a session that dies without a `record_close`. Root is where
 /// the most terminals are spawned and every one takes its own per-PTY
@@ -4638,15 +4711,19 @@ impl AgentLivenessTally {
 }
 
 /// Classify each agent binding the last census held against the live process
-/// table. Pure over its inputs — a synthetic [`ProcessSnapshot`] exercises every
-/// arm without a real process, the same testability posture as
+/// table. Pure over its inputs — a synthetic look
+/// ([`crate::terminal::graceful_exit::PaneLook`]) exercises every arm without a
+/// real process, the same testability posture as
 /// [`crate::session::tracking_health::evaluate`], whose primitives this REUSES
-/// rather than reimplementing.
+/// rather than reimplementing. A `claude` is a pid whose image is `claude` or
+/// one Claude Code's session registry names, whatever its image, so an
+/// npm-installed one (`node … cli.js`) counts; a pid the registry cannot
+/// settle is UNDECIDED, and an undecided reading is never `dead`.
 ///
 /// ## The two probes, and what each can actually prove
 ///
 /// 1. **Survivor probe (class-level, a true OS signal).**
-///    `claude_pids_in_inclusive_subtree(census.pid, …)` rooted at the PREVIOUS
+///    `look.claude_reading(census.pid)` rooted at the PREVIOUS
 ///    runner's pid. On Windows an orphan keeps its now-dangling
 ///    `ParentProcessId`, so a claude child that outlived the runner is still
 ///    reachable from that root. Survivors are filtered to processes created no
@@ -4656,7 +4733,7 @@ impl AgentLivenessTally {
 ///    precisely the question that separates "agent sessions die with the runner"
 ///    from "they survive and go quiet after the first 401".
 /// 2. **Terminal join (per-binding attribution).** `terminal_id` → this boot's
-///    live PTY pid → `claude_present_in_inclusive_subtree`, with the runner's
+///    live PTY pid → [`PaneLook::claude_present`](crate::terminal::graceful_exit::PaneLook::claude_present), with the runner's
 ///    OWN boot time as the reuse reference (never a per-record timestamp — see
 ///    that function's doc comment for the regression that rule came from). This
 ///    is the only key that can pin a surviving process to a SPECIFIC binding.
@@ -4670,20 +4747,18 @@ impl AgentLivenessTally {
 /// evidence genuinely covers every binding at once.
 fn classify_agent_binding_liveness(
     census: &LastAgentCensus,
-    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+    look: &crate::terminal::graceful_exit::PaneLook,
     terminal_pids: &HashMap<String, u32>,
     boot_unix_millis: i64,
 ) -> AgentLivenessTally {
-    use crate::process_capture::process_tree::{
-        claude_pids_in_inclusive_subtree, claude_present_in_inclusive_subtree,
-    };
-
+    let snapshot = look.snapshot();
     let n = census.entries.len();
     // An empty parent map means "could not read the process table", not "no
     // processes" — the same posture as the tracking-health tick and
     // `live_pids_from_snapshot`, both of which refuse to answer rather than
-    // answer zero.
-    if snapshot.parent_map.is_empty() {
+    // answer zero. A `stale` table (the last good one) is not a live read
+    // either.
+    if snapshot.is_unknown() {
         return AgentLivenessTally::all_unknown(n, "process_table_unavailable");
     }
     // The rows must account for the count the line declared. A partially
@@ -4730,18 +4805,26 @@ fn classify_agent_binding_liveness(
     // second-granular, so keying on the census ts excluded every real survivor
     // — `survivors` was always empty, every binding fell to `dead`, and the
     // detector could never fire for the live session it was built to catch.
-    // The same `PID_REUSE_SKEW_MS` slack `claude_present_in_inclusive_subtree`
-    // uses covers the seconds-vs-millis rounding.
+    // The same `PID_REUSE_SKEW_MS` slack `PaneLook::claude_present` uses
+    // covers the seconds-vs-millis rounding.
     let boot_cutoff_unix = boot_unix_millis
         .saturating_add(crate::process_capture::process_tree::PID_REUSE_SKEW_MS)
         / 1000;
-    let survivors: Vec<u32> = claude_pids_in_inclusive_subtree(census.pid, snapshot)
-        .into_iter()
-        // An unresolvable creation time (`0` — a WMI / `/proc` miss) passes on
-        // purpose: counting it as a survivor pushes bindings toward `unknown`
-        // instead of toward `dead`, which is the conservative direction.
-        .filter(|p| snapshot.creation_times.get(p).copied().unwrap_or(0) <= boot_cutoff_unix)
-        .collect();
+    // An unresolvable creation time (`0` — a WMI / `/proc` miss) passes on
+    // purpose: counting it as a survivor pushes bindings toward `unknown`
+    // instead of toward `dead`, which is the conservative direction.
+    let predates_boot =
+        |p: &u32| snapshot.creation_times.get(p).copied().unwrap_or(0) <= boot_cutoff_unix;
+    // An UNREAD subtree, or one holding a pre-boot pid the session registry
+    // could not settle, may hold a survivor: `dead` is then not provable, so
+    // `survivors_undecided` keeps every unattributed binding at `unknown`.
+    let (survivors, survivors_undecided): (Vec<u32>, bool) = match look.claude_reading(census.pid) {
+        Ok(reading) => (
+            reading.live.into_iter().filter(predates_boot).collect(),
+            reading.undecided.iter().any(|(pid, _)| predates_boot(pid)),
+        ),
+        Err(_) => (Vec::new(), true),
+    };
 
     let mut tally = AgentLivenessTally {
         agent_bindings: n,
@@ -4752,15 +4835,19 @@ fn classify_agent_binding_liveness(
         signal: "prev_runner_subtree+terminal_join",
     };
     for e in &census.entries {
+        // `None` here is UNDECIDED (the terminal's subtree holds no proven
+        // `claude` but a pid the session registry could not settle).
         let attributed = e
             .terminal_id
             .as_deref()
             .and_then(|t| terminal_pids.get(t))
-            .map(|&pid| claude_present_in_inclusive_subtree(pid, snapshot, boot_unix_millis))
-            .unwrap_or(false);
-        if attributed {
+            .map(|&pid| look.claude_present(pid, boot_unix_millis))
+            .unwrap_or(Some(false));
+        if attributed == Some(true) {
             tally.alive += 1;
-        } else if survivors.is_empty() {
+        } else if attributed.is_none() {
+            tally.unknown += 1;
+        } else if survivors.is_empty() && !survivors_undecided {
             // Nothing whatsoever outlived the previous runner, so this binding's
             // session did not either. This is the arm that confirms OQ3.
             tally.dead += 1;
@@ -4933,8 +5020,20 @@ pub(crate) async fn log_agent_binding_liveness_at_boot(
         // over them could mean anything.
         AgentLivenessTally::all_unknown(census.declared_len(), "census_rows_undecodable")
     } else {
-        let snapshot = crate::process_capture::process_tree::snapshot_process_table_public().await;
-        classify_agent_binding_liveness(&census, &snapshot, &terminal_pids, boot_unix_millis)
+        // The previous runner's subtree (where a survivor would sit) and every
+        // terminal a binding could be joined on, read with Claude Code's
+        // session registry so an npm-installed survivor is counted.
+        let roots: Vec<u32> = std::iter::once(census.pid)
+            .chain(
+                census
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.terminal_id.as_deref())
+                    .filter_map(|t| terminal_pids.get(t).copied()),
+            )
+            .collect();
+        let look = crate::terminal::graceful_exit::PaneLook::take(&roots).await;
+        classify_agent_binding_liveness(&census, &look, &terminal_pids, boot_unix_millis)
     };
 
     log_rotation_event_with(
@@ -5693,7 +5792,7 @@ fn restore_proxy_nonces_from(store: &crate::secure_storage::SecureStorage) -> No
 /// `2026-09-10-spawn-tenant-never-reaches-the-session-coord-credential` P1) —
 /// see [`mint_and_register_nonce`] for what it freezes. The caller has already
 /// validated it ([`validate_spawn_tenant`]); `None` keeps the machine pin.
-fn register_proxy_nonce(
+pub(crate) fn register_proxy_nonce(
     workdir: &str,
     terminal_id: Option<&str>,
     session_tenant: Option<Uuid>,
@@ -6105,8 +6204,26 @@ pub(crate) fn workdir_for_nonce(nonce: &str) -> Option<String> {
 /// The runner TERMINAL a registered proxy nonce was provisioned for
 /// ([`NonceBinding::terminal_id`]). `None` for an empty, unregistered, or
 /// no-longer-valid nonce ([`live_binding`]) — and also for a live binding that
-/// legitimately has no terminal (restored, adopted, mint-route, in-cwd
-/// `.mcp.json`, agent).
+/// legitimately has no terminal (adopted, mint-route, in-cwd `.mcp.json`,
+/// agent).
+///
+/// A RESTORED binding is NOT terminal-less: the persisted store carries the
+/// terminal, so a key restored at boot names the terminal it was minted for.
+/// Two cases follow:
+///
+/// - The terminal was an in-process PTY. It died with the previous runner
+///   process, so no live host carries that id, and a match against a live host
+///   misses.
+/// - The terminal is a holder pane this process ADOPTED. `adopt_holder_pane`
+///   (`terminal/manager.rs`) rebuilds the session under the SAME terminal id,
+///   so the restored key names a live host and matches it.
+///   `POST /sessions/transcript-bind` therefore admits that pane's own restored
+///   key under its first arm (a key minted for the hosting terminal). That is
+///   correct: the key was delivered to the very `claude` process the holder kept
+///   alive.
+///
+/// Either way the `Some` names the terminal the key was minted for, and never
+/// any other terminal.
 ///
 /// This is the **deterministic** leg of session-fabric Phase 0 caller
 /// self-identification: `nonce → terminal_id → the OPEN lifecycle record with
@@ -6858,7 +6975,12 @@ pub(crate) fn repo_unsettled_refusal(
 /// Does this device hold credentials for more than one tenant? An UNREADABLE
 /// store answers `true`: the conservative arm for a guard whose failure mode is
 /// a cross-tenant answer, and the refusal it produces is retryable.
-fn device_is_multi_bound() -> bool {
+///
+/// Also the SessionStart policy injection's "multi-bound" input
+/// ([`crate::mcp::policy_tenant::policy_tenant_decision`]), so the injection and
+/// the proxy's own row-1d guard agree on which devices can be answered by the
+/// wrong tenant.
+pub(crate) fn device_is_multi_bound() -> bool {
     crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new())
         .set()
         .map(|held| held.len() > 1)
@@ -7315,6 +7437,58 @@ pub(crate) async fn session_bearer_and_tenant_or_refuse(
         })
         .await,
     )
+}
+
+/// What [`terminal_session_bearer_and_tenant`] found for one terminal.
+///
+/// Deliberately not `Debug`: [`Self::Answered`] carries a bearer token, and a
+/// `{:?}` of this value would put it in a log line.
+pub(crate) enum TerminalSessionTenant {
+    /// The terminal's session holds a nonce, and this is exactly what
+    /// [`session_bearer_and_tenant_or_refuse`] answered for it: the tenant the
+    /// session's own coord-mcp calls select (`None` = the default slot) and
+    /// that slot's bearer, or the proxy's refusal.
+    Answered(Result<(Option<Uuid>, Option<String>), ProxyRefusal>),
+    /// No nonce names the terminal's session, so the proxy has nothing to
+    /// decide for it. The reason is the session-tenancy census vocabulary
+    /// (`no_session_nonce` | `coord_mcp_delivery_unrecorded`).
+    NoNonce(&'static str),
+}
+
+/// The coord-mcp proxy's (tenant, bearer) decision for the session hosted in
+/// `terminal_id` — one minimal composition of [`session_nonce`] (the key the
+/// identity seam gave this terminal, or its cwd's `.mcp.json` key) and
+/// [`session_bearer_and_tenant_or_refuse`] (plan
+/// `2026-11-13-runner-policy-injection-uses-the-device-default-tenant-not-the-sessions`
+/// Design §1).
+///
+/// It adds no resolver: the answer is the one [`decide_session_tenant`] gives
+/// every coord-mcp call this session makes, so a reader using it (the
+/// SessionStart policy injection) acts as the tenant the session itself acts
+/// as. It goes through the AWAITING door on purpose — SessionStart is the
+/// session's FIRST call, and the read-only census paths
+/// ([`session_tenant_decision`], [`session_credential_tenant`]) do not wait
+/// for the repo expectation, so they would answer a repo-steered session from
+/// the machine rows.
+///
+/// A cwd `.mcp.json` that holds no runner nonce is [`TerminalSessionTenant::NoNonce`],
+/// not a decision for `None`: deciding for no nonce reads only the machine
+/// rows, which is the device default rather than this session.
+pub(crate) async fn terminal_session_bearer_and_tenant(
+    terminal_id: &str,
+    workdir: Option<&str>,
+) -> TerminalSessionTenant {
+    match session_nonce(terminal_id, workdir) {
+        SessionNonce::Nonce(Some(nonce)) => {
+            TerminalSessionTenant::Answered(session_bearer_and_tenant_or_refuse(Some(nonce)).await)
+        }
+        SessionNonce::Nonce(None) | SessionNonce::NoNonce => {
+            TerminalSessionTenant::NoNonce("no_session_nonce")
+        }
+        SessionNonce::DeliveryUnrecorded => {
+            TerminalSessionTenant::NoNonce("coord_mcp_delivery_unrecorded")
+        }
+    }
 }
 
 /// The join-result half of [`session_bearer_and_tenant_or_refuse`], pure so the
@@ -9118,19 +9292,51 @@ pub(crate) mod teardown_poison_tests {
     }
 }
 
-/// Session-close credential release for a DEVICE session's workdir: revoke the
-/// workdir's registered nonce(s) and reap the app-data
-/// `session-restore/coord-mcp` config file that carried the nonce. The caller
-/// is responsible for the "last session in this workdir" check (two tabs can
-/// share a workdir); this fn additionally refuses to touch the long-lived
-/// `qontinui-root` ROOT config, whose nonce serves every root-launched session
-/// and is healed at boot, not per-session.
+#[cfg(test)]
+mod release_workdir_proxy_nonces_tests;
+
+/// Test-only: mint a persistent DEVICE proxy nonce for `workdir` exactly as a
+/// runner spawn does (a second mint for the same workdir supersedes the first
+/// into grace) — for callers of [`release_workdir_proxy_nonces`] outside this
+/// module that must prove what it revokes.
+#[cfg(test)]
+pub(crate) fn register_device_proxy_nonce_for_test(workdir: &str) -> String {
+    register_proxy_nonce(workdir, None, None)
+}
+
+/// Test-only: drop every trace of `nonce` from the process-global registry —
+/// live, graced and tombstoned — so a test outside this module leaves the
+/// shared maps as it found them.
+#[cfg(test)]
+pub(crate) fn forget_proxy_nonce_for_test(nonce: &str) {
+    let registry = NonceRegistry::global();
+    registry.test_live().remove(nonce);
+    registry.test_graced().remove(nonce);
+    registry.test_tombstones().remove(nonce);
+}
+
+/// The `cause` [`release_workdir_proxy_nonces`] records when the last open
+/// session for a workdir closes.
+pub(crate) const RELEASE_CAUSE_SESSION_CLOSE: &str =
+    "session close (last open session for this workdir)";
+
+/// Total, immediate revoke of every coord-mcp proxy credential bound to
+/// `workdir`, for a workdir that will never be re-provisioned: revoke the
+/// workdir's live nonce(s) of EVERY class (device, ephemeral, agent) AND any
+/// graced (superseded) key whose workdir matches, then reap the app-data
+/// `session-restore/coord-mcp` config files that carried them. `cause` lands
+/// in each tombstone, each `revoke` forensics line and the summary log.
 ///
-/// Any graced predecessor of the revoked nonce is left to expire on its own
-/// [`NONCE_GRACE_TTL`] (≤90s, DEVICE-only, process-local) — the grace registry
-/// is keyed only by nonce, and a superseded nonce riding grace is already
-/// evicted from the live map.
-pub(crate) fn release_workdir_on_session_close(workdir: &str) {
+/// Two callers: session close (`session_lifecycle_store::record_close`, cause
+/// [`RELEASE_CAUSE_SESSION_CLOSE`]), which owns the "last session in this
+/// workdir" check (two tabs can share a workdir); and the removal of a
+/// never-spawned tree (`agent_worktree::remove_unspawned`), whose nonce no
+/// session will ever present again. Unlike [`evict_proxy_nonces_for_workdir`],
+/// nothing rides grace: grace exists for runner-initiated re-provisions, and
+/// neither caller's workdir is re-provisioned. This fn refuses to touch the
+/// long-lived `qontinui-root` ROOT config, whose nonce serves every
+/// root-launched session and is healed at boot, not per-session.
+pub(crate) fn release_workdir_proxy_nonces(workdir: &str, cause: &str) {
     if workdir.trim().is_empty() {
         return;
     }
@@ -9151,11 +9357,12 @@ pub(crate) fn release_workdir_on_session_close(workdir: &str) {
     // Phase 4 join key — the binding is gone from the map the moment the
     // removal returns, so a later `terminal_id_for_nonce` would find nothing
     // and report every session-close revoke as unknown.
-    let (revoked_bindings, snapshot) = NonceRegistry::global().release_workdir(
-        workdir,
-        "session close (last open session for this workdir)",
-    );
-    let revoked = revoked_bindings.len();
+    let WorkdirRelease {
+        revoked: revoked_bindings,
+        graced: revoked_graced,
+        snapshot,
+    } = NonceRegistry::global().release_workdir(workdir, cause);
+    let revoked = revoked_bindings.len() + revoked_graced.len();
     // Rotation forensics: session close is the LARGEST revoke path in
     // production, and until now the only one that emitted nothing. Plan
     // 2026-08-20 Phase 3 gave `revoke_proxy_nonce` and
@@ -9172,20 +9379,30 @@ pub(crate) fn release_workdir_on_session_close(workdir: &str) {
     //
     // Emitted AFTER the map lock is released (the emitter does file I/O) and
     // BEFORE the persist, matching `revoke_agent_proxy_nonces`' discipline.
-    for (nonce, b) in &revoked_bindings {
+    let live_cause =
+        format!("{cause} (live registry, and the shrunken set is mirrored to the encrypted store)");
+    let graced_cause = format!("{cause} (grace registry — revocation is total)");
+    let revoked_lines = revoked_bindings
+        .iter()
+        .map(|(nonce, b)| (nonce, &b.terminal_id, &live_cause))
+        .chain(
+            revoked_graced
+                .iter()
+                .map(|(nonce, g)| (nonce, &g.terminal_id, &graced_cause)),
+        );
+    for (nonce, terminal_id, line_cause) in revoked_lines {
         log_rotation_event_with(
             "revoke",
             workdir,
             nonce,
-            "session close (last open session for this workdir; live registry, \
-             and the shrunken set is mirrored to the encrypted store)",
+            line_cause,
             &[(
                 "terminal_id",
                 serde_json::Value::from(
                     // Same spelling as the `reject` line's field: a
                     // terminal-less binding is the string "none", never JSON
                     // null, so the two lines join on one shape.
-                    b.terminal_id.clone().unwrap_or_else(|| "none".to_string()),
+                    terminal_id.clone().unwrap_or_else(|| "none".to_string()),
                 ),
             )],
         );
@@ -9193,6 +9410,7 @@ pub(crate) fn release_workdir_on_session_close(workdir: &str) {
     let revoked_nonces: Vec<String> = revoked_bindings
         .into_iter()
         .map(|(nonce, _)| nonce)
+        .chain(revoked_graced.into_iter().map(|(nonce, _)| nonce))
         .collect();
     if let Some(snapshot) = snapshot {
         persist_proxy_nonces(&snapshot);
@@ -9217,7 +9435,7 @@ pub(crate) fn release_workdir_on_session_close(workdir: &str) {
         &revoked_nonces,
     );
     if revoked > 0 {
-        info!("coord_mcp: session close revoked {revoked} proxy nonce(s) for {workdir}");
+        info!("coord_mcp: {cause}: revoked {revoked} proxy nonce(s) for {workdir}");
     }
 }
 
@@ -9225,7 +9443,7 @@ pub(crate) fn release_workdir_on_session_close(workdir: &str) {
 /// `revoked`. Injectable `dir` so tests never touch the real app-data path.
 ///
 /// Nonce-keyed rather than name-keyed on purpose — see the call site in
-/// [`release_workdir_on_session_close`]: per-TERMINAL config filenames are
+/// [`release_workdir_proxy_nonces`]: per-TERMINAL config filenames are
 /// derived from the terminal id, which that entry point does not have, so
 /// recomputing a name would reap only the workdir-derived file. Returns the
 /// number of files removed. Best-effort throughout: an unreadable dir, an
@@ -9261,22 +9479,35 @@ fn reap_configs_for_revoked_nonces(dir: &Path, revoked: &[String]) -> usize {
     removed
 }
 
-/// True iff something is LISTENING on `127.0.0.1:port` (a short connect probe).
-/// Used by the session-restore reaper to distinguish "another live runner's
-/// config" (keep) from "a dead runner's leftover" (reap).
+/// How long the session-restore reaper waits for a sibling runner's `/livez`.
+/// Generous on purpose: a false "dead" reaps a LIVE sibling's credential file,
+/// while a true "dead" only costs this wait once per port per reap pass.
+const SIBLING_LIVEZ_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// True unless `127.0.0.1:port` is positively not a runner: the connect fails,
+/// or something other than a runner answers (`LivezVerdict::may_be_alive` —
+/// serving, booting with `503 RUNNER_BOOTING`, or silent). Used by the session-restore reaper to
+/// distinguish "another live runner's config" (keep) from "a dead runner's
+/// leftover" (reap).
+///
+/// Not a TCP connect: under a socket unit the port stays bound while the runner
+/// behind it is dead, and the kernel completes the handshake from the backlog,
+/// so a connect-only probe could not tell a runner from an unrelated HTTP
+/// server. A port that accepts the connect and stays SILENT is still kept
+/// (`LivezVerdict::may_be_alive`): a live runner too loaded to answer in the
+/// budget looks the same, and the runner that owns a socket-unit port reaps its
+/// own leftovers when it comes back (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+/// D1).
 fn loopback_port_alive(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(400),
-    )
-    .is_ok()
+    qontinui_runner_lib::listeners::loopback_runner_alive(port, SIBLING_LIVEZ_BUDGET)
 }
 
 /// Reap stale `~/.qontinui/runner/session-restore/coord-mcp/*.json` configs
 /// (credential-hygiene Task 5): these files each carry a live proxy nonce and
 /// were historically never deleted. Called on runner start (after the nonce
 /// restore, so the registered set is authoritative) and — per-file — on
-/// session close ([`release_workdir_on_session_close`]). Returns the number of
+/// session close ([`release_workdir_proxy_nonces`]). Returns the number of
 /// files removed. Decision per file:
 ///
 /// - unparseable / not the proxy shape → reap (not a working credential file);
@@ -9286,7 +9517,18 @@ fn loopback_port_alive(port: u16) -> bool {
 ///   shares this per-user dir and owns its own nonces), reap if dead.
 pub(crate) fn reap_stale_session_restore_configs(bound_port: u16) -> usize {
     let dir = crate::session::claude_hook::session_restore_dir().join("coord-mcp");
-    reap_stale_session_restore_configs_in(&dir, bound_port, &loopback_port_alive)
+    // One `/livez` per port per pass: several configs usually name the same
+    // sibling, and a dead one costs the whole probe budget each time it is asked.
+    let seen = std::cell::RefCell::new(std::collections::HashMap::<u16, bool>::new());
+    let port_alive = |port: u16| -> bool {
+        if let Some(&alive) = seen.borrow().get(&port) {
+            return alive;
+        }
+        let alive = loopback_port_alive(port);
+        seen.borrow_mut().insert(port, alive);
+        alive
+    };
+    reap_stale_session_restore_configs_in(&dir, bound_port, &port_alive)
 }
 
 /// Injectable core of [`reap_stale_session_restore_configs`]: the directory
@@ -10010,9 +10252,11 @@ pub(crate) enum StdioShimGate {
 /// and a config checkout. `Probe` runs the REAL selftest path against a
 /// caller-supplied script, uncached — that is how the refused-selftest arms
 /// (missing interpreter, non-zero exit, timeout) are exercised for real.
+/// Crate-visible so a door's tests elsewhere (`mcp::sessions`) can drive the
+/// stdio document every observed session presents.
 #[cfg(test)]
 #[derive(Debug, Clone)]
-enum StdioShimGateOverride {
+pub(crate) enum StdioShimGateOverride {
     Fixed(StdioShimGate),
     Probe {
         shim: std::path::PathBuf,
@@ -10031,11 +10275,11 @@ thread_local! {
 /// tests never see each other's gate, and cleared on drop (panic path
 /// included).
 #[cfg(test)]
-struct StdioShimGateGuard;
+pub(crate) struct StdioShimGateGuard;
 
 #[cfg(test)]
 impl StdioShimGateGuard {
-    fn install(gate: StdioShimGateOverride) -> Self {
+    pub(crate) fn install(gate: StdioShimGateOverride) -> Self {
         STDIO_SHIM_GATE_OVERRIDE.with(|c| *c.borrow_mut() = Some(gate));
         StdioShimGateGuard
     }
@@ -10072,7 +10316,7 @@ pub(crate) fn stdio_shim_gate() -> StdioShimGate {
                 shim,
                 interpreters,
                 budget,
-            } => probe_stdio_shim(Some(shim), &interpreters, budget),
+            } => probe_stdio_shim(Ok(shim), &interpreters, budget),
         };
     }
     if switch.is_none() && cfg!(test) {
@@ -10175,14 +10419,15 @@ fn probe_stdio_shim_and_store() -> StdioShimGate {
 
 /// `<qontinui-root>/qontinui-claude-config/scripts/coord-mcp-shim.py`, resolved
 /// the way the runner resolves that repo everywhere else (the workspace root),
-/// or `None` when no root resolves. Existence is the probe's business.
-fn resolve_stdio_shim_path() -> Option<std::path::PathBuf> {
-    Some(
-        qontinui_root_dir()?
-            .join("qontinui-claude-config")
-            .join("scripts")
-            .join(COORD_MCP_STDIO_SHIM_FILE),
-    )
+/// or the typed `WorkspaceRootUnresolved` when no root resolves. Existence is
+/// the probe's business.
+fn resolve_stdio_shim_path(
+) -> Result<std::path::PathBuf, qontinui_types::paths::WorkspaceRootUnresolved> {
+    Ok(crate::workspace_paths::runner_workspace_root()
+        .require()?
+        .join("qontinui-claude-config")
+        .join("scripts")
+        .join(COORD_MCP_STDIO_SHIM_FILE))
 }
 
 /// The uncached probe: the shim must exist, and `<interpreter> <shim>
@@ -10190,15 +10435,18 @@ fn resolve_stdio_shim_path() -> Option<std::path::PathBuf> {
 /// manages it. Every failure is a [`StdioShimGate::Refused`] naming what was
 /// tried, never an error — the builder's fail-open contract.
 fn probe_stdio_shim(
-    shim: Option<std::path::PathBuf>,
+    shim: Result<std::path::PathBuf, qontinui_types::paths::WorkspaceRootUnresolved>,
     interpreters: &[std::path::PathBuf],
     budget: std::time::Duration,
 ) -> StdioShimGate {
-    let Some(shim) = shim else {
-        return StdioShimGate::Refused(format!(
-            "no workspace root resolved, so <root>/qontinui-claude-config/scripts/\
-             {COORD_MCP_STDIO_SHIM_FILE} cannot be located"
-        ));
+    let shim = match shim {
+        Ok(shim) => shim,
+        Err(unresolved) => {
+            return StdioShimGate::Refused(format!(
+                "{unresolved} <root>/qontinui-claude-config/scripts/\
+                 {COORD_MCP_STDIO_SHIM_FILE} cannot be located without it"
+            ))
+        }
     };
     if !shim.is_file() {
         return StdioShimGate::Refused(format!("shim absent at {}", shim.display()));
@@ -10449,25 +10697,42 @@ fn proxy_config_json_for(
     agent_marked: bool,
 ) -> serde_json::Value {
     let http = http_proxy_config_json(bound_port, nonce, agent_marked);
+    stdio_shim_document(&http, nonce, identity).unwrap_or(http)
+}
+
+/// The stdio-shim form of the `.mcp.json` document whose http form is `http`,
+/// or `None` when the stdio arm cannot be taken (gate closed, kill switch,
+/// credential file unwritable — each fails OPEN to the http document, which is
+/// the caller's `unwrap_or`).
+///
+/// Writes the nonce's credential file BEFORE emitting a document that names it.
+/// Split out of [`proxy_config_json_for`] so the ACP lane renders the stdio
+/// entry for a nonce already on disk through THIS function rather than a second
+/// renderer ([`acp_mcp_entry`]).
+fn stdio_shim_document(
+    http: &serde_json::Value,
+    nonce: &str,
+    identity: ProxyConfigIdentity<'_>,
+) -> Option<serde_json::Value> {
     let (interpreter, shim) = match stdio_shim_gate() {
         StdioShimGate::Open { interpreter, shim } => (interpreter, shim),
-        StdioShimGate::TestDefault => return http,
+        StdioShimGate::TestDefault => return None,
         StdioShimGate::KillSwitch => {
             info!(
                 "coord_mcp: {COORD_MCP_STDIO_SHIM_ENV}=0 — emitting the http proxy document \
                  for {} (stdio shim disabled by preference, not by fault)",
                 identity.workdir
             );
-            return http;
+            return None;
         }
         StdioShimGate::Refused(reason) => {
             note_stdio_fall_open(identity.workdir, nonce, &reason);
-            return http;
+            return None;
         }
     };
     let entry = &http["mcpServers"]["coord-mcp"];
     match write_stdio_shim_credential(identity, &entry["url"], &entry["headers"]) {
-        Ok(credential) => serde_json::json!({
+        Ok(credential) => Some(serde_json::json!({
             "mcpServers": {
                 "coord-mcp": {
                     "type": "stdio",
@@ -10479,15 +10744,93 @@ fn proxy_config_json_for(
                     ],
                 }
             }
-        }),
+        })),
         Err(e) => {
             note_stdio_fall_open(
                 identity.workdir,
                 nonce,
                 &format!("credential file write failed: {e}"),
             );
-            http
+            None
         }
+    }
+}
+
+/// The coord-mcp server an ACP agent is handed on `session/new`, read back from
+/// the `<workdir>/.mcp.json` the provisioner wrote (or the workdir already
+/// declared — [`CoordMcpDelivery::WorkdirDeclared`]). There is ONE renderer: the
+/// document the Claude path reads is the document this converts, so the two
+/// lanes cannot drift.
+///
+/// ACP makes stdio mandatory and HTTP optional (`mcpCapabilities.http`). A
+/// stdio entry is handed over as is (the shim re-reads its credential file per
+/// call, so it survives nonce rotation). An http entry goes over HTTP only when
+/// the agent advertises it; otherwise it is re-rendered as the stdio shim for
+/// the SAME nonce through [`stdio_shim_document`], and `None` when that is not
+/// possible — the session then runs without coord-mcp, which the caller records.
+pub(crate) fn acp_mcp_entry(
+    workdir: &str,
+    agent_http: bool,
+    identity: ProxyConfigIdentity<'_>,
+) -> Option<crate::acp_session::McpEntry> {
+    let raw = std::fs::read_to_string(Path::new(workdir).join(".mcp.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    acp_mcp_entry_from_doc(&doc, agent_http, identity)
+}
+
+/// Pure core of [`acp_mcp_entry`] over an already-read document.
+pub(crate) fn acp_mcp_entry_from_doc(
+    doc: &serde_json::Value,
+    agent_http: bool,
+    identity: ProxyConfigIdentity<'_>,
+) -> Option<crate::acp_session::McpEntry> {
+    use crate::acp_session::McpEntry;
+    const NAME: &str = "coord-mcp";
+    fn pairs(v: Option<&serde_json::Value>) -> Vec<(String, String)> {
+        v.and_then(serde_json::Value::as_object)
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn stdio(entry: &serde_json::Value) -> Option<McpEntry> {
+        Some(McpEntry::Stdio {
+            name: NAME.to_string(),
+            command: entry.get("command")?.as_str()?.into(),
+            args: entry
+                .get("args")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            env: pairs(entry.get("env")),
+        })
+    }
+    let entry = doc.pointer("/mcpServers/coord-mcp")?;
+    match entry.get("type").and_then(serde_json::Value::as_str) {
+        Some("stdio") => stdio(entry),
+        // `type` is optional for a url entry in the config dialects in the wild.
+        Some("http") | None => {
+            let url = entry.get("url")?.as_str()?.to_string();
+            if agent_http {
+                return Some(McpEntry::Http {
+                    name: NAME.to_string(),
+                    url,
+                    headers: pairs(entry.get("headers")),
+                });
+            }
+            let nonce =
+                crate::coord_mcp_config::proxy_nonce_from_header_object(entry.get("headers")?)?;
+            let rendered = stdio_shim_document(doc, &nonce, identity)?;
+            stdio(rendered.pointer("/mcpServers/coord-mcp")?)
+        }
+        Some(_) => None,
     }
 }
 
@@ -10592,6 +10935,13 @@ fn coord_mcp_agent_proxy_config_json(
 /// provisions nothing now leaves [`write_unprovisioned_breadcrumb`] naming the
 /// reason, so the absent-file case narrows to "healthy or not yet probed".
 pub(crate) const COORD_MCP_STATUS_FILE: &str = ".coord-mcp-status";
+
+/// Filename of the session config [`write_mcp_json`] writes INTO a workdir.
+/// One name for its writer and for the two exclude rosters that keep it out of
+/// `git status`: `fleet::MANAGED_REPO_EXCLUDES` (the primaries the tree
+/// publisher walks) and `provision_exclude::exclude_workdir_artifacts` (every
+/// repository the runner writes it into).
+pub(crate) const MCP_JSON_FILE: &str = ".mcp.json";
 
 /// Env var the runner injects at spawn carrying the absolute path of a
 /// runner-owned coord-mcp `--mcp-config` file (the DEVICE loopback-proxy shape).
@@ -10740,9 +11090,68 @@ pub(crate) fn write_degraded_breadcrumb(
     );
     let line2 = breadcrumb_stamp_json(workdir, verdict, port);
     let path = Path::new(workdir).join(COORD_MCP_STATUS_FILE);
-    if let Err(e) = std::fs::write(&path, format!("{line1}\n{line2}\n")) {
+    if let Err(e) = replace_breadcrumb(&path, &format!("{line1}\n{line2}\n")) {
         warn!("coord_mcp: failed to write degraded breadcrumb in {workdir}: {e}");
     }
+}
+
+/// Name prefix of the breadcrumb's atomic-replace temp file. Its readers are
+/// the rosters that must recognise a crash-left temp file:
+/// `fleet::MANAGED_REPO_EXCLUDES` and
+/// `provision_exclude::exclude_workdir_artifacts` (both through
+/// [`COORD_MCP_STATUS_TMP_GLOB`]) and `agent_worktree::dirty::is_scaffolding_path`.
+pub(crate) const COORD_MCP_STATUS_TMP_PREFIX: &str = ".coord-mcp-status.tmp-";
+
+/// The exclude glob matching every [`breadcrumb_tmp_name`]: exactly
+/// [`COORD_MCP_STATUS_TMP_PREFIX`] then `*`. Spelled as a literal only because
+/// a `const` slice element (`fleet::MANAGED_REPO_EXCLUDES`) cannot be built by
+/// `format!`; `the_tmp_glob_is_the_tmp_prefix_then_a_star` pins the two together.
+pub(crate) const COORD_MCP_STATUS_TMP_GLOB: &str = ".coord-mcp-status.tmp-*";
+
+/// A fresh, unique temp-file name for [`replace_breadcrumb`]: the prefix, then
+/// this process's id and a v7 uuid, so concurrent writers never share one.
+pub(crate) fn breadcrumb_tmp_name() -> String {
+    format!(
+        "{COORD_MCP_STATUS_TMP_PREFIX}{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// Replace the breadcrumb at `path` with `body` ATOMICALLY: write a sibling
+/// temp file, then rename it over the breadcrumb. `std::fs::write` truncates
+/// before it writes, so a reader racing a rewrite (the probe re-stamping it,
+/// `/gate`, `/coord-revive`) could read an EMPTY file, which no reader can
+/// tell from a breadcrumb with no cause. On Windows a reader holding the old
+/// file open blocks the rename only if it opened WITHOUT `FILE_SHARE_DELETE`
+/// (Rust's own readers share delete; a .NET or CRT reader may not); the write
+/// then fails and is logged, leaving the previous breadcrumb in place. A temp
+/// file a crash leaves behind is excluded by the runner's managed excludes
+/// (`fleet::MANAGED_REPO_EXCLUDES`) and is runner scaffolding to reclaim
+/// (`agent_worktree::dirty::is_scaffolding_path`), so it neither shows in a
+/// walked repo's `git status` nor pins an agent worktree unreclaimable.
+///
+/// Every breadcrumb writer reaches the file through here, so this is also
+/// where the breadcrumb and its temp glob are excluded in the repository that
+/// holds `path` ([`crate::provision_exclude::exclude_workdir_artifacts`]),
+/// including repos the tree publisher never walks and linked worktrees. That
+/// runs BEFORE the temp write: the `.tmp-*` line exists for a crash between
+/// the write and the rename, and a call after the rename would leave exactly
+/// that residue unexcluded on a repo's first breadcrumb. Best-effort, and
+/// silent outside a work tree.
+fn replace_breadcrumb(path: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(workdir) = path.parent() {
+        crate::provision_exclude::exclude_workdir_artifacts(
+            "coord_mcp breadcrumb",
+            workdir,
+            &[COORD_MCP_STATUS_FILE, COORD_MCP_STATUS_TMP_GLOB],
+        );
+    }
+    let tmp = path.with_file_name(breadcrumb_tmp_name());
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Write the NEVER-PROVISIONED breadcrumb (Phase 4): this spawn gave the session
@@ -10767,7 +11176,7 @@ pub(crate) fn write_unprovisioned_breadcrumb(workdir: &str, reason: &str) {
 /// a write failure only logs — losing the breadcrumb must never fail a spawn.
 fn write_status_breadcrumb(workdir: &str, line: &str) {
     let path = Path::new(workdir).join(COORD_MCP_STATUS_FILE);
-    if let Err(e) = std::fs::write(&path, format!("{line}\n")) {
+    if let Err(e) = replace_breadcrumb(&path, &format!("{line}\n")) {
         warn!("coord_mcp: failed to write status breadcrumb in {workdir}: {e}");
     }
 }
@@ -11190,23 +11599,36 @@ pub(crate) fn probe_and_breadcrumb_proxy_with_policy(
 ///
 /// KEPT deliberately (credential-hygiene Task 9 review, 2026-07-17): the
 /// app-data `--mcp-config` delivery (`provision_coord_mcp_config_file`) is the
-/// newer shape, but the in-workdir file has a hard consumer that cannot take
-/// `--mcp-config`: **`qontinui-pr`** (`src/bin/qontinui_cli.rs`,
-/// `find_session_mcp_config`) discovers the per-session proxy nonce + issuing
-/// runner port EXCLUSIVELY by a `.mcp.json` walk-up from cwd — it is a
-/// standalone CLI invoked ad hoc inside the session, with no launch seam to
-/// hand it a config path (only the PORT has an env override,
-/// `QONTINUI_RUNNER_API_PORT`; the nonce deliberately travels with the port in
-/// the same file so they can never cross runners). Headless agent spawns and
-/// the boot root/session reconcile also provision through this writer. The
+/// newer shape, and **`qontinui-pr`** (`src/bin/qontinui_cli.rs`,
+/// `discover_session_mcp_config`) now reads it FIRST: a session whose spawn
+/// exported [`MCP_CONFIG_ENV`] (`QONTINUI_MCP_CONFIG`) authenticates with the
+/// nonce + issuing-runner port from that file, and a set-but-missing or
+/// credential-less file is an error rather than a fall-through. The CLI falls
+/// back to a `.mcp.json` walk-up from cwd (`find_session_mcp_config`) ONLY when
+/// the variable is unset or empty — so this in-workdir file is still what
+/// `qontinui-pr` finds in a session spawned WITHOUT that export, which is why
+/// it is not deleted yet. Its readers include `qontinui-pr` in those sessions,
+/// the vendored coord-revive skill's L1/L2 doors and `call`/`tools` verbs, and
+/// a `claude` launched there without `--mcp-config`. Headless agent spawns
+/// and the boot root/session reconcile are other WRITERS through this
+/// function (plan
+/// `2026-11-21-sessions-spawn-takes-the-parent-mcp-json-and-acts-as-the-default-tenant`
+/// Phase 2 moves the direct-exec paths onto the env delivery). The nonce
+/// travels with the port in the same file on both arms, so they can never
+/// cross runners; `QONTINUI_RUNNER_API_PORT` overrides only the port. The
 /// compensating hardening: the write is owner-only (Task 6), so a leftover
 /// file is at least never world-readable.
 ///
 /// Returns whether the write SUCCEEDED. Most callers ignore it (a failed write
 /// already warns, and there is no recovery), but the boot self-heal reports the
 /// rewrite in its own forensics line and must not assert one that never landed.
+///
+/// A successful write also excludes the file from the enclosing repository's
+/// `git status` ([`crate::provision_exclude::exclude_workdir_artifacts`]), so a
+/// runner-written config never reads as untracked work, in a repo the tree
+/// publisher does not walk or a linked worktree as much as in a walked primary.
 fn write_mcp_json(primary_wt: &str, mcp_config: &serde_json::Value) -> bool {
-    let mcp_path = Path::new(primary_wt).join(".mcp.json");
+    let mcp_path = Path::new(primary_wt).join(MCP_JSON_FILE);
     match crate::fs_perms::write_owner_only(
         &mcp_path,
         serde_json::to_string_pretty(mcp_config)
@@ -11218,6 +11640,11 @@ fn write_mcp_json(primary_wt: &str, mcp_config: &serde_json::Value) -> bool {
             // parent is a repo working-tree root that other tooling and the
             // operator must keep using, so it is deliberately left alone.
             info!("coord_mcp: wrote .mcp.json for coord-mcp in {}", primary_wt);
+            crate::provision_exclude::exclude_workdir_artifacts(
+                "coord_mcp .mcp.json",
+                Path::new(primary_wt),
+                &[MCP_JSON_FILE],
+            );
             // Rotation forensics (Phase 4/R6): every write of this file is a
             // client-visible rotation candidate — record which key it now
             // carries. Extraction is infallible-by-shape (the single writer
@@ -11467,6 +11894,16 @@ fn provision_coord_mcp_with_jwt(
                      device nonce on the bound port :{port} — reused (no mint, no \
                      eviction; header shape upgraded={rewritten})"
                 );
+                // The reused file is runner-owned too, and may predate the
+                // exclude: keep it out of `git status`. A rewrite already went
+                // through `write_mcp_json`, which excluded it.
+                if !rewritten {
+                    crate::provision_exclude::exclude_workdir_artifacts(
+                        "coord_mcp .mcp.json",
+                        Path::new(workdir),
+                        &[MCP_JSON_FILE],
+                    );
+                }
                 log_rotation_event_with(
                     "reuse",
                     workdir,
@@ -12569,6 +13006,46 @@ fn session_nonce(terminal_id: &str, workdir: Option<&str>) -> SessionNonce {
     }
 }
 
+/// The key that IS the credential of the session in `terminal_id`, as a string —
+/// a thin view over the one resolver the tenancy census reads ([`session_nonce`]):
+/// the newest live per-terminal DEVICE key minted for the terminal, else, ONLY
+/// when the seam recorded that the terminal's cwd declares coord-mcp
+/// ([`CoordMcpDelivery::WorkdirDeclared`]), the key in `<workdir>/.mcp.json`
+/// (stdio shape included), whatever its principal. Read by the
+/// `POST /sessions/transcript-bind` ownership check (plan
+/// `2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce`).
+///
+/// `Err` names why no key can be named, in the census's words where they
+/// overlap ([`repo_expectation_from_session_nonce`]); each is UNKNOWN, never
+/// "no credential":
+/// - `coord_mcp_delivery_unrecorded` — this process never recorded a delivery
+///   for the terminal (a previous process's terminal, or an adopted pane whose
+///   restored binding carries no terminal id);
+/// - `no_session_nonce` — the seam delivered the terminal no key, or delivered
+///   the cwd's file but no `workdir` was given to read it from;
+/// - `no_runner_nonce_in_cwd_file` — the cwd's `.mcp.json` holds no runner key
+///   now;
+/// - `nonce_not_live` — a key was found but is not a live binding in this
+///   process (revoked, expired, or another runner's).
+///
+/// `workdir` must be the hosting lifecycle record's cwd, never request input:
+/// the file it names is the credential's source.
+pub(crate) fn terminal_session_credential(
+    terminal_id: &str,
+    workdir: Option<&str>,
+) -> Result<String, &'static str> {
+    match session_nonce(terminal_id, workdir) {
+        // Both arms are checked live here, not only the per-terminal one:
+        // the cwd file can outlive its key (revoked, expired, another
+        // runner's), and a door comparing against a dead key would admit it.
+        SessionNonce::Nonce(Some(nonce)) if live_binding(&nonce).is_some() => Ok(nonce),
+        SessionNonce::Nonce(Some(_)) => Err("nonce_not_live"),
+        SessionNonce::Nonce(None) => Err("no_runner_nonce_in_cwd_file"),
+        SessionNonce::NoNonce => Err("no_session_nonce"),
+        SessionNonce::DeliveryUnrecorded => Err("coord_mcp_delivery_unrecorded"),
+    }
+}
+
 /// What the session in `terminal_id` expects its coord answers to come from,
 /// and the latest verdict its answers reached — the fourth tenancy leg
 /// (`SessionTenancy.repoExpected`, plan
@@ -12746,7 +13223,9 @@ impl std::fmt::Display for SpawnTenantRefusal {
                     "{code}: {} declares a coord-mcp server, which this session would use \
                      instead of a credential for tenant {tenant}, and its key {resolves} — \
                      refusing the spawn. Spawn it in a directory whose .mcp.json declares no \
-                     coord-mcp (an isolated worktree via intent_repo does this), or without a tenant",
+                     coord-mcp or one keyed to tenant {tenant} (a freshly allocated worktree via \
+                     intent_repo gets such a key; one reused from an earlier session may keep \
+                     that session's), or without a tenant",
                     declared_file.display()
                 )
             }
@@ -12835,7 +13314,8 @@ pub(crate) fn check_workdir_declared_tenant(
 /// [`TerminalSession::spawn`]'s identity seam is the authority — it is where the
 /// credential is minted, and where the cwd-declared arm can be judged against
 /// the FINAL cwd. But by then `acquire_for_terminal` has already allocated a
-/// worktree and taken a claim, and a refusal there would leak both. Membership
+/// worktree and taken a claim. A refusal there releases the claim (the
+/// context's `Drop` does, best-effort) but leaves the worktree on disk. Membership
 /// does not depend on the cwd, so it is checked here first, the way
 /// `resource_guard::precheck_spawn` fronts the seam's resource gate.
 pub(crate) fn precheck_spawn_tenant(spawn_tenant: Option<Uuid>) -> Result<(), String> {
@@ -13937,6 +14417,15 @@ fn reconcile_root_config_at(root_dir: &Path, bound_port: u16) -> RootReconcileAc
             let rewritten =
                 needs_upgrade && rewrite_config_preserving_nonce(&root, bound_port, &nonce);
             adopt_on_disk_nonce(&root, &nonce, rewritten, minted_at);
+            // A rewrite went through `write_mcp_json`, which excluded the file;
+            // an adopted file left as it was may predate the exclude.
+            if !rewritten {
+                crate::provision_exclude::exclude_workdir_artifacts(
+                    "coord_mcp .mcp.json",
+                    root_dir,
+                    &[MCP_JSON_FILE],
+                );
+            }
             info!(
                 "coord_mcp: boot self-heal ADOPTED on-disk root nonce for {root} \
                  (port :{bound_port} unchanged; nonce preserved verbatim; header shape \
@@ -14222,7 +14711,19 @@ where
             }
         }
         match action {
-            ReconcileAction::Leave => continue,
+            ReconcileAction::Leave => {
+                // A proxy-shaped config is runner-written (device or agent) and
+                // may predate the workdir-artifact exclude: give it its line.
+                // Any other shape may be the operator's own file — left alone.
+                if current_proxy_port.is_some() {
+                    crate::provision_exclude::exclude_workdir_artifacts(
+                        "coord_mcp .mcp.json",
+                        Path::new(&workdir),
+                        &[MCP_JSON_FILE],
+                    );
+                }
+                continue;
+            }
             ReconcileAction::AdoptNonce => {
                 // NO `coord_mcp_safe_to_write` guard, and none is possible.
                 //
@@ -14259,6 +14760,14 @@ where
                 // A legacy-shaped config gets its upgrade on a LATER boot, once
                 // this adoption has made its nonce registered.
                 adopt_on_disk_nonce(&workdir, &nonce, false, config_mtime_or_epoch(&config_path));
+                // The adopted file is runner-written and may predate the
+                // workdir-artifact exclude (it is left byte-identical, so no
+                // `write_mcp_json` ran to exclude it).
+                crate::provision_exclude::exclude_workdir_artifacts(
+                    "coord_mcp .mcp.json",
+                    Path::new(&workdir),
+                    &[MCP_JSON_FILE],
+                );
                 counts.adopted += 1;
                 info!(
                     "coord_mcp: boot reconcile ADOPTED the on-disk nonce of session \
@@ -14507,18 +15016,19 @@ pub(crate) fn workdir_census_key(path: &str) -> String {
 /// lifecycle record, open or closed. Both are normalized here, so callers pass
 /// the raw record strings.
 ///
-/// Returns `None` when no workspace root resolves — a statement of UNKNOWN, not
-/// of an empty disk, and the boot summary must say so rather than print zeros.
+/// Returns the typed `WorkspaceRootUnresolved` when no workspace root resolves —
+/// a statement of UNKNOWN, not of an empty disk, and the boot summary must say
+/// so (rendering that error) rather than print zeros.
 pub(crate) fn census_on_disk_mcp_configs<'a, O, A>(
     open_workdirs: O,
     all_workdirs: A,
-) -> Option<OnDiskConfigCensus>
+) -> Result<OnDiskConfigCensus, qontinui_types::paths::WorkspaceRootUnresolved>
 where
     O: IntoIterator<Item = &'a str>,
     A: IntoIterator<Item = &'a str>,
 {
-    let root = crate::workspace_paths::workspace_root()?;
-    Some(census_on_disk_mcp_configs_at(
+    let root = crate::workspace_paths::runner_workspace_root().require()?;
+    Ok(census_on_disk_mcp_configs_at(
         &root,
         open_workdirs,
         all_workdirs,
@@ -16335,6 +16845,101 @@ mod tests {
         assert_eq!(stdio_shim_gate(), StdioShimGate::TestDefault);
     }
 
+    // ---- ACP lane: the one renderer, converted to an ACP `McpServer` --------
+
+    fn acp_http_doc(nonce: &str) -> serde_json::Value {
+        http_proxy_config_json(23999, nonce, false)
+    }
+
+    /// An http entry goes over HTTP, headers verbatim, only when the agent
+    /// advertises it.
+    #[test]
+    fn acp_mcp_entry_hands_an_advertising_agent_the_http_entry_verbatim() {
+        let doc = acp_http_doc("n-http");
+        let entry = acp_mcp_entry_from_doc(&doc, true, ProxyConfigIdentity::device("/w", None))
+            .expect("an http entry converts");
+        match entry {
+            crate::acp_session::McpEntry::Http { name, url, headers } => {
+                assert_eq!(name, "coord-mcp");
+                assert_eq!(url, "http://127.0.0.1:23999/coord-mcp");
+                assert!(
+                    headers.contains(&("Authorization".to_string(), "Bearer n-http".to_string())),
+                    "the nonce header must ride: {headers:?}"
+                );
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+    }
+
+    /// An http entry on an agent WITHOUT http MCP is re-rendered as the stdio
+    /// shim for the SAME nonce, through the one stdio renderer — and the
+    /// credential file it names carries that nonce.
+    #[test]
+    fn acp_mcp_entry_rerenders_http_as_the_stdio_shim_for_an_agent_without_http() {
+        let (_amb, _gate, interpreter, shim) = open_stdio_gate_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path().to_string_lossy().to_string();
+        let doc = acp_http_doc("n-rerender");
+        let entry = acp_mcp_entry_from_doc(&doc, false, ProxyConfigIdentity::device(&wd, None))
+            .expect("stdio is mandatory in ACP, so an http-only agent still gets coord-mcp");
+        let crate::acp_session::McpEntry::Stdio { command, args, .. } = entry else {
+            panic!("expected stdio");
+        };
+        assert_eq!(command, interpreter);
+        assert_eq!(args[0], shim.to_string_lossy());
+        assert_eq!(args[1], COORD_MCP_STDIO_SHIM_CREDENTIAL_FLAG);
+        let cred: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&args[2]).unwrap()).unwrap();
+        assert_eq!(cred["headers"]["Authorization"], "Bearer n-rerender");
+    }
+
+    /// A stdio entry (what the provisioner writes when the shim is open) passes
+    /// through unchanged, whatever the agent advertises.
+    #[test]
+    fn acp_mcp_entry_passes_a_stdio_entry_through() {
+        let doc = serde_json::json!({"mcpServers": {"coord-mcp": {
+            "type": "stdio", "command": "/usr/bin/python3",
+            "args": ["/s/coord-mcp-shim.py", "--credential", "/c.json"]
+        }}});
+        for http in [false, true] {
+            let e = acp_mcp_entry_from_doc(&doc, http, ProxyConfigIdentity::device("/w", None))
+                .unwrap();
+            assert_eq!(
+                e,
+                crate::acp_session::McpEntry::Stdio {
+                    name: "coord-mcp".into(),
+                    command: "/usr/bin/python3".into(),
+                    args: vec![
+                        "/s/coord-mcp-shim.py".into(),
+                        "--credential".into(),
+                        "/c.json".into()
+                    ],
+                    env: vec![],
+                }
+            );
+        }
+    }
+
+    /// No coord-mcp entry, or an unreadable one, is `None`: the session runs
+    /// without coord-mcp and the caller records that it did.
+    #[test]
+    fn acp_mcp_entry_is_none_without_a_usable_entry() {
+        let id = ProxyConfigIdentity::device("/w", None);
+        assert!(acp_mcp_entry_from_doc(&serde_json::json!({}), true, id).is_none());
+        assert!(acp_mcp_entry_from_doc(
+            &serde_json::json!({"mcpServers": {"coord-mcp": {"type": "sse", "url": "x"}}}),
+            true,
+            id
+        )
+        .is_none());
+        // http without http support and with the stdio arm closed: none, never a
+        // silently-http entry.
+        let _lock = env_lock();
+        let _g =
+            StdioShimGateGuard::install(StdioShimGateOverride::Fixed(StdioShimGate::KillSwitch));
+        assert!(acp_mcp_entry_from_doc(&acp_http_doc("n"), false, id).is_none());
+    }
+
     /// The DEVICE path under the stdio arm: the document names the interpreter,
     /// the shim and the runner-owned credential file — and NOTHING else (no
     /// url, no headers, no nonce anywhere in the workdir). The credential file
@@ -17695,10 +18300,9 @@ mod tests {
             "reuse registers nothing: still exactly one live binding for the cwd"
         );
 
-        let raw = std::fs::read_to_string(log_dir.join(ROTATION_LOG_FILE)).unwrap();
-        let mine: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        let raw = rotation_log_complete_text(&log_dir.join(ROTATION_LOG_FILE));
+        let mine: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["workdir"] == wd.as_str())
             .collect();
         let count = |event: &str| mine.iter().filter(|v| v["event"] == event).count();
@@ -18215,10 +18819,9 @@ mod tests {
             live_binding(&live).is_some(),
             "no rotation: the same binding is still live"
         );
-        let raw = std::fs::read_to_string(log_dir.join(ROTATION_LOG_FILE)).unwrap();
-        let mine: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        let raw = rotation_log_complete_text(&log_dir.join(ROTATION_LOG_FILE));
+        let mine: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["workdir"] == wd.as_str())
             .collect();
         assert_eq!(
@@ -18312,10 +18915,9 @@ mod tests {
         let _second = register_proxy_nonce(&wd, Some(term.as_str()), None); // same slot → evicts `first`
         let _bare = register_proxy_nonce(&wd, None, None); // terminal-less slot → evicts nothing
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let mine: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let mine: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["workdir"] == wd.as_str())
             .collect();
         let mints: Vec<&serde_json::Value> = mine.iter().filter(|v| v["event"] == "mint").collect();
@@ -20753,10 +21355,9 @@ mod tests {
         // adjacent `write` line keeps the stream reconstructable, but only for
         // a reader who already distrusts the cause.
         let root_str = root.to_string_lossy().to_string();
-        let log = std::fs::read_to_string(rot_dir.join(ROTATION_LOG_FILE)).unwrap();
-        let adopt_causes: Vec<String> = log
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let log = rotation_log_complete_text(&rot_dir.join(ROTATION_LOG_FILE));
+        let adopt_causes: Vec<String> = rotation_log_complete_events(&log)
+            .into_iter()
             .filter(|v| v["workdir"] == root_str.as_str() && v["event"] == "adopt")
             .map(|v| v["cause"].as_str().unwrap_or_default().to_string())
             .collect();
@@ -20968,10 +21569,9 @@ mod tests {
             ),
         );
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let mine: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON per line"))
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let mine: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["workdir"] == wd.as_str() || v["workdir"] == wt_str.as_str())
             .collect();
 
@@ -21031,10 +21631,9 @@ mod tests {
         log_proxy_nonce_rejected(Some(&live), "bound but gated (401)");
         log_proxy_nonce_rejected(Some(&stranger), "unregistered (401)");
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let rejects: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON per line"))
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let rejects: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["event"] == "reject")
             .filter(|v| {
                 v["key_prefix"] == rotation_key_prefix(&live).as_str()
@@ -21097,10 +21696,10 @@ mod tests {
         log_proxy_nonce_rejected(Some(&agent_nonce), "agent slot gone (401)");
         log_proxy_nonce_rejected(Some(&stranger), "unregistered (401)");
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
         let line_for = |n: &str| {
-            raw.lines()
-                .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON per line"))
+            rotation_log_complete_events(&raw)
+                .into_iter()
                 .filter(|v| v["event"] == "reject")
                 .find(|v| v["key_prefix"] == rotation_key_prefix(n).as_str())
                 .unwrap_or_else(|| panic!("a reject line for {}", rotation_key_prefix(n)))
@@ -21142,6 +21741,48 @@ mod tests {
         }
     }
 
+    /// A read that lands mid-append sees a peer's last line before all of it is
+    /// written: cut anywhere, including inside a multi-byte character. The
+    /// fragment is not a line and is dropped; an absent log is empty; every
+    /// complete line is still parsed strictly.
+    #[test]
+    fn rotation_log_complete_text_drops_only_a_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("rot-tail-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(ROTATION_LOG_FILE);
+
+        assert_eq!(rotation_log_complete_text(&f), "", "absent log reads empty");
+
+        // A tail cut inside a string, as on qontinui-runner#2791's CI.
+        std::fs::write(
+            &f,
+            "{\"event\":\"mint\"}\n{\"event\":\"evict\"}\n{\"event\":\"wri",
+        )
+        .unwrap();
+        let events = rotation_log_complete_events(&rotation_log_complete_text(&f));
+        assert_eq!(events.len(), 2, "the unterminated tail is not a line");
+        assert_eq!(events[0]["event"], "mint");
+        assert_eq!(events[1]["event"], "evict");
+
+        // A tail cut after the first byte of a 3-byte em dash.
+        let mut torn = b"{\"event\":\"mint\"}\n{\"cause\":\"a ".to_vec();
+        torn.push("\u{2014}".as_bytes()[0]);
+        std::fs::write(&f, &torn).unwrap();
+        assert_eq!(rotation_log_complete_text(&f), "{\"event\":\"mint\"}\n");
+
+        // A lone fragment is no line at all.
+        std::fs::write(&f, "{\"event\":\"mi").unwrap();
+        assert_eq!(rotation_log_complete_text(&f), "");
+
+        // A COMPLETE line that is not JSON is still a failure, never skipped.
+        let corrupt = std::panic::catch_unwind(|| {
+            rotation_log_complete_events("{\"event\":\"mint\"}\nnot json\n")
+        });
+        assert!(corrupt.is_err(), "a complete non-JSON line must fail");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Phase 3: the boot restore must leave a `restore` line with honest counts
     /// — on EVERY arm, the empty one included. A `restored: 0` line is the loud
     /// signal that the persisted set was dropped (the shape a store-schema
@@ -21160,16 +21801,14 @@ mod tests {
         // owns — see `restore_forensics_lock`.
         let _serial = restore_forensics_lock();
         let dir = rotation_log_test_dir();
-        let before = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE))
-            .map(|s| s.lines().count())
-            .unwrap_or(0);
+        let before =
+            rotation_log_complete_events(&rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE)))
+                .len();
 
         let restores_since = || -> Vec<serde_json::Value> {
-            std::fs::read_to_string(dir.join(ROTATION_LOG_FILE))
-                .unwrap()
-                .lines()
+            rotation_log_complete_events(&rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE)))
+                .into_iter()
                 .skip(before)
-                .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON per line"))
                 .filter(|v| v["event"] == "restore")
                 .collect()
         };
@@ -21302,10 +21941,9 @@ mod tests {
         let agent_nonce = register_agent_proxy_nonce(&awd, agent_id);
         revoke_agent_proxy_nonces(agent_id);
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let revokes: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON per line"))
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let revokes: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["event"] == "revoke")
             .filter(|v| v["workdir"] == wd.as_str() || v["workdir"] == awd.as_str())
             .collect();
@@ -21353,12 +21991,11 @@ mod tests {
         let shared = register_proxy_nonce(&wd, None, None);
         let per_terminal = register_proxy_nonce(&wd, Some("terminal-rot-close"), None);
 
-        release_workdir_on_session_close(&wd);
+        release_workdir_proxy_nonces(&wd, RELEASE_CAUSE_SESSION_CLOSE);
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let revokes: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON per line"))
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let revokes: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["event"] == "revoke" && v["workdir"] == wd.as_str())
             .collect();
         assert_eq!(
@@ -21518,7 +22155,7 @@ mod tests {
     /// this entry point cannot recompute (it has no terminal id) and which a
     /// name-keyed reap therefore missed.
     #[test]
-    fn release_workdir_on_session_close_revokes_and_reaps() {
+    fn release_workdir_proxy_nonces_on_session_close_revokes_and_reaps() {
         let _amb = crate::test_env::isolated_ambient();
         let cfg_body = |nonce: &str| {
             format!(
@@ -21540,7 +22177,7 @@ mod tests {
         std::fs::write(&cfg, cfg_body(&current)).unwrap();
         std::fs::write(&cfg_terminal, cfg_body(&per_terminal)).unwrap();
 
-        release_workdir_on_session_close(&wd);
+        release_workdir_proxy_nonces(&wd, RELEASE_CAUSE_SESSION_CLOSE);
 
         assert!(
             !proxy_nonce_is_valid(&current),
@@ -21616,9 +22253,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The reaper's REAL liveness probe asks `/livez`, not a TCP connect
+    /// (plan 2026-11-24-runner-upgrades-itself-daily-..., D1): a port that
+    /// accepts the connect and answers as something OTHER than a runner has
+    /// its config reaped — the connect-only probe this replaced kept it —
+    /// while a sibling answering `/livez` (or booting with
+    /// `503 RUNNER_BOOTING`) keeps its own. A port that accepts the connect
+    /// and stays SILENT is kept too (`LivezVerdict::may_be_alive`): a live
+    /// runner too loaded to answer looks the same, and the owner of a
+    /// socket-unit port reaps its own leftovers when it comes back.
+    #[test]
+    fn reaper_liveness_is_a_livez_answer_not_a_connect() {
+        use std::io::{Read, Write};
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = std::env::temp_dir().join(format!("coord-mcp-livez-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_body = |port: u16| {
+            format!(
+                r#"{{"mcpServers":{{"coord-mcp":{{"type":"http","url":"http://127.0.0.1:{port}/coord-mcp","headers":{{"X-Coord-Mcp-Proxy-Key":"sibling"}}}}}}}}"#
+            )
+        };
+
+        // Holds the port, completes handshakes from the backlog, never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", silent_port)).is_ok());
+
+        // A sibling runner that answers /livez (one served, one booting).
+        let serve_once = |response: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).unwrap();
+                s.write_all(response.as_bytes()).unwrap();
+            });
+            (port, h)
+        };
+        let (live_port, live_h) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let (booting_port, booting_h) = serve_once(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\n{\"success\":false,\"code\":\"RUNNER_BOOTING\"}",
+        );
+        // Accepts the connect and answers HTTP, but not as a runner.
+        let (other_port, other_h) =
+            serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        let quiet = dir.join("silent.json");
+        std::fs::write(&quiet, cfg_body(silent_port)).unwrap();
+        let live = dir.join("live.json");
+        std::fs::write(&live, cfg_body(live_port)).unwrap();
+        let booting = dir.join("booting.json");
+        std::fs::write(&booting, cfg_body(booting_port)).unwrap();
+        let other = dir.join("other.json");
+        std::fs::write(&other, cfg_body(other_port)).unwrap();
+
+        let reaped = reap_stale_session_restore_configs_in(&dir, 9876, &loopback_port_alive);
+        live_h.join().unwrap();
+        booting_h.join().unwrap();
+        other_h.join().unwrap();
+
+        assert_eq!(reaped, 1, "only the non-runner port's config is reaped");
+        assert!(!other.exists(), "a connect-only liveness kept this");
+        assert!(live.exists());
+        assert!(booting.exists(), "a booting sibling is alive");
+        assert!(quiet.exists(), "a silent port may be a loaded live runner");
+        drop(silent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Session close must reap the config file of EVERY nonce it revoked —
     /// including per-TERMINAL ones, whose filename is derived from the terminal
-    /// id that `release_workdir_on_session_close` does not have. This is the
+    /// id that `release_workdir_proxy_nonces` does not have. This is the
     /// regression guard for the name-keyed reap that per-terminal nonces broke:
     /// a name-based lookup finds only the workdir-derived file and silently
     /// leaves every terminal-keyed sibling on disk.
@@ -21900,10 +22607,9 @@ mod phase2_proxy_header_shape_tests {
             &coord_mcp_proxy_config_json(9876, &nonce, ProxyConfigIdentity::device(&wt_str, None)),
         );
 
-        let raw = std::fs::read_to_string(log_dir.join(ROTATION_LOG_FILE)).unwrap();
-        let writes: Vec<serde_json::Value> = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let raw = rotation_log_complete_text(&log_dir.join(ROTATION_LOG_FILE));
+        let writes: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["workdir"] == wt_str.as_str() && v["event"] == "write")
             .collect();
         assert_eq!(writes.len(), 1, "one write line for this workdir");
@@ -22170,10 +22876,9 @@ mod agent_binding_census_tests {
         let wd = format!("D:/census-wt-{}", uuid::Uuid::now_v7());
         let _nonce = register_agent_proxy_nonce(&wd, agent_id);
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let row = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let row = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["event"] == "agent_binding_census")
             .filter_map(|v| {
                 v["bindings"]
@@ -22196,9 +22901,8 @@ mod agent_binding_census_tests {
         assert!(row["minted_at_unix"].as_u64().unwrap_or(0) > 0);
 
         // The line is aggregate: no key material, and the count is present.
-        let line = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let line = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["event"] == "agent_binding_census")
             .find(|v| {
                 v["bindings"].as_array().is_some_and(|b| {
@@ -22265,10 +22969,9 @@ mod agent_binding_census_tests {
             "operation timed out",
         );
 
-        let raw = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap();
-        let mine: Vec<serde_json::Value> = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let raw = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let mine: Vec<serde_json::Value> = rotation_log_complete_events(&raw)
+            .into_iter()
             .filter(|v| v["event"] == "upstream-unreachable")
             .filter(|v| v["workdir"] == wd.as_str() || v["workdir"] == wd2.as_str())
             .collect();
@@ -22411,6 +23114,7 @@ mod agent_binding_census_tests {
         created: &[(u32, i64)],
     ) -> crate::process_capture::process_tree::ProcessSnapshot {
         let mut snap = crate::process_capture::process_tree::ProcessSnapshot::default();
+        snap.stale = false; // a live read
         for (parent, child) in edges {
             snap.parent_map.entry(*parent).or_default().push(*child);
         }
@@ -22457,7 +23161,12 @@ mod agent_binding_census_tests {
         let snap = census_snapshot(&[(1, 100), (100, 200)], &[], &[(200, 500)]);
         let census = census_with(100, 1000, vec![census_entry(None), census_entry(None)]);
 
-        let t = classify_agent_binding_liveness(&census, &snap, &HashMap::new(), 2_000_000);
+        let t = classify_agent_binding_liveness(
+            &census,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            2_000_000,
+        );
         assert_eq!(t.survivors, 0);
         assert_eq!((t.alive, t.dead, t.unknown), (0, 2, 0));
         assert_eq!(t.agent_bindings, 2);
@@ -22473,7 +23182,12 @@ mod agent_binding_census_tests {
         let snap = census_snapshot(&[(1, 100), (100, 200)], &[200], &[(200, 500)]);
         let census = census_with(100, 1000, vec![census_entry(None)]);
 
-        let t = classify_agent_binding_liveness(&census, &snap, &HashMap::new(), 2_000_000);
+        let t = classify_agent_binding_liveness(
+            &census,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            2_000_000,
+        );
         assert_eq!(t.survivors, 1, "a claude child outlived the dead runner");
         assert_eq!((t.alive, t.dead, t.unknown), (0, 0, 1));
     }
@@ -22491,9 +23205,67 @@ mod agent_binding_census_tests {
         let census = census_with(100, 1000, vec![census_entry(Some("term-live"))]);
         let terminals = HashMap::from([("term-live".to_string(), 300u32)]);
 
-        let t = classify_agent_binding_liveness(&census, &snap, &terminals, 1_000_000);
+        let t = classify_agent_binding_liveness(
+            &census,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &terminals,
+            1_000_000,
+        );
         assert_eq!((t.alive, t.dead, t.unknown), (1, 0, 0));
         assert_eq!(t.signal, "prev_runner_subtree+terminal_join");
+    }
+
+    /// An npm-installed `claude` (`node … cli.js`) the session registry names
+    /// is a live claude to the terminal join. Partner: drop the witness and
+    /// the same terminal reads claude-free, the binding `dead`. Unsettled, the
+    /// binding is `unknown` — never `dead`.
+    #[test]
+    fn an_npm_claude_binding_is_alive_and_an_unsettled_one_is_unknown() {
+        use crate::terminal::graceful_exit::{PaneLook, RegistryWitness};
+        // 300 is this boot's PTY; 301 is an npm `claude` under it.
+        let mut snap = census_snapshot(
+            &[(1, 100), (1, 300), (300, 301)],
+            &[],
+            &[(300, 1_500), (301, 1_600)],
+        );
+        snap.names.insert(301, "node".to_string());
+        let census = census_with(100, 1000, vec![census_entry(Some("term-npm"))]);
+        let terminals = HashMap::from([("term-npm".to_string(), 300u32)]);
+        let tally = |w: RegistryWitness| {
+            let t = classify_agent_binding_liveness(
+                &census,
+                &PaneLook::over_whole_table(snap.clone(), w),
+                &terminals,
+                1_000_000,
+            );
+            (t.alive, t.dead, t.unknown)
+        };
+        assert_eq!(tally(RegistryWitness::naming(&[301])), (1, 0, 0));
+        assert_eq!(tally(RegistryWitness::naming(&[])), (0, 1, 0));
+        assert_eq!(tally(RegistryWitness::unreadable("test")), (0, 0, 1));
+    }
+
+    /// A pre-boot `node` under the previous runner that the registry cannot
+    /// settle may be a survivor, so an unattributed binding is `unknown`, not
+    /// `dead`. Partner: a complete read that names nothing proves `dead`.
+    #[test]
+    fn an_unsettled_survivor_keeps_unattributed_bindings_unknown() {
+        use crate::terminal::graceful_exit::{PaneLook, RegistryWitness};
+        let mut snap = census_snapshot(&[(1, 100), (100, 200)], &[], &[(200, 500)]);
+        snap.names.insert(200, "node".to_string());
+        let census = census_with(100, 1000, vec![census_entry(None)]);
+        let tally = |w: RegistryWitness| {
+            let t = classify_agent_binding_liveness(
+                &census,
+                &PaneLook::over_whole_table(snap.clone(), w),
+                &HashMap::new(),
+                2_000_000,
+            );
+            (t.survivors, t.alive, t.dead, t.unknown)
+        };
+        assert_eq!(tally(RegistryWitness::unreadable("test")), (0, 0, 0, 1));
+        assert_eq!(tally(RegistryWitness::naming(&[200])), (1, 0, 0, 1));
+        assert_eq!(tally(RegistryWitness::naming(&[])), (0, 0, 1, 0));
     }
 
     /// Every arm where the ORACLE could not run reports UNKNOWN for every
@@ -22509,7 +23281,7 @@ mod agent_binding_census_tests {
         let empty = crate::process_capture::process_tree::ProcessSnapshot::default();
         let t = classify_agent_binding_liveness(
             &census_with(100, 1000, entries.clone()),
-            &empty,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&empty),
             &HashMap::new(),
             0,
         );
@@ -22521,14 +23293,19 @@ mod agent_binding_census_tests {
         // 2 — unparseable census timestamp: the PID-reuse guard is gone.
         let mut bad_ts = census_with(100, 1000, entries.clone());
         bad_ts.ts_unix = None;
-        let t = classify_agent_binding_liveness(&bad_ts, &snap, &HashMap::new(), 0);
+        let t = classify_agent_binding_liveness(
+            &bad_ts,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            0,
+        );
         assert_eq!(t.unknown, 3);
         assert_eq!(t.signal, "census_timestamp_unparseable");
 
         // 3 — no emitting pid on the census line: nothing to root the probe at.
         let t = classify_agent_binding_liveness(
             &census_with(0, 1000, entries.clone()),
-            &snap,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
             &HashMap::new(),
             0,
         );
@@ -22545,7 +23322,7 @@ mod agent_binding_census_tests {
         );
         let t = classify_agent_binding_liveness(
             &census_with(100, 1000, entries),
-            &recycled,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&recycled),
             &HashMap::new(),
             0,
         );
@@ -22572,7 +23349,12 @@ mod agent_binding_census_tests {
         let snap = census_snapshot(&[(1, 100), (100, 200)], &[200], &[(200, 1_500)]);
         let census = census_with(100, 1000, vec![census_entry(None)]);
 
-        let t = classify_agent_binding_liveness(&census, &snap, &HashMap::new(), 3_000_000);
+        let t = classify_agent_binding_liveness(
+            &census,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            3_000_000,
+        );
         assert_eq!(
             t.survivors, 1,
             "a claude spawned after its own census line is the NORMAL case — \
@@ -22593,7 +23375,12 @@ mod agent_binding_census_tests {
         let snap = census_snapshot(&[(1, 100), (100, 200)], &[200], &[(200, 4_000)]);
         let census = census_with(100, 1000, vec![census_entry(None)]);
 
-        let t = classify_agent_binding_liveness(&census, &snap, &HashMap::new(), 3_000_000);
+        let t = classify_agent_binding_liveness(
+            &census,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            3_000_000,
+        );
         assert_eq!(t.survivors, 0);
         assert_eq!((t.alive, t.dead, t.unknown), (0, 1, 0));
     }
@@ -22610,7 +23397,12 @@ mod agent_binding_census_tests {
         let snap = census_snapshot(&[(1, 100), (100, 200)], &[200], &[(100, 500), (200, 1_500)]);
         let census = census_with(100, 1000, vec![census_entry(None), census_entry(None)]);
 
-        let t = classify_agent_binding_liveness(&census, &snap, &HashMap::new(), 3_000_000);
+        let t = classify_agent_binding_liveness(
+            &census,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            3_000_000,
+        );
         assert_eq!(
             (t.alive, t.dead, t.unknown),
             (0, 0, 2),
@@ -22635,7 +23427,12 @@ mod agent_binding_census_tests {
         let mut partial = census_with(100, 1000, vec![census_entry(None)]);
         partial.declared_bindings = Some(3);
         assert!(!partial.rows_decodable());
-        let t = classify_agent_binding_liveness(&partial, &snap, &HashMap::new(), 3_000_000);
+        let t = classify_agent_binding_liveness(
+            &partial,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            3_000_000,
+        );
         assert_eq!(t.signal, "census_rows_undecodable");
         assert_eq!(
             (t.agent_bindings, t.alive, t.dead, t.unknown),
@@ -22647,7 +23444,12 @@ mod agent_binding_census_tests {
         let mut no_rows = census_with(100, 1000, vec![]);
         no_rows.rows_present = false;
         assert!(!no_rows.rows_decodable());
-        let t = classify_agent_binding_liveness(&no_rows, &snap, &HashMap::new(), 3_000_000);
+        let t = classify_agent_binding_liveness(
+            &no_rows,
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+            &HashMap::new(),
+            3_000_000,
+        );
         assert_eq!(t.signal, "census_rows_undecodable");
 
         // And the honest zero still reads as a zero.
@@ -23201,7 +24003,7 @@ mod reject_row_workdir_sentinel_tests {
         assert!(!proxy_nonce_is_valid(&dead));
 
         // Leave the process-global maps as we found them.
-        release_workdir_on_session_close(&wd);
+        release_workdir_proxy_nonces(&wd, RELEASE_CAUSE_SESSION_CLOSE);
         NonceRegistry::global().test_graced().remove(&old);
         NonceRegistry::global().test_tombstones().remove(&old);
         let _ = std::fs::remove_dir_all(&store_dir);
@@ -23779,6 +24581,26 @@ pub(crate) mod doctor {
         let binding_store_unknown = binding_store.is_unknown();
         let binding_store_failed = binding_store.failed();
 
+        // Phase 7 (plan 2026-09-20): what the refresher did about each
+        // binding gap — the per-binding seed attempt and its outcome, and
+        // whether the operator was asked. Scoped to the account exactly as the
+        // UI's `get_binding_gap_asks` is, so it never crosses an account switch.
+        let binding_gap_lapses = {
+            let tenant_slots = am
+                .try_list_tenant_device_jwt_tenants()
+                .map_err(|e| format!("{e:#}"));
+            let legacy_present = am
+                .get_access_token()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false);
+            crate::mcp::device_jwt_refresher::binding_gap_lapses_for_doctor(
+                crate::mcp::device_jwt_refresher::binding_gap_ask_path().as_deref(),
+                legacy_present,
+                tenant_slots.as_deref().map_err(String::clone),
+                qontinui_runner_lib::pair::read_paired_user_id_from_disk(),
+            )
+        };
+
         let (verdict, layer, detail) = verdict_for(
             &selected,
             &legacy,
@@ -23807,6 +24629,10 @@ pub(crate) mod doctor {
             "binding_store": binding_store,
             "binding_store_failed": binding_store_failed,
             "binding_store_unknown": binding_store_unknown,
+            // `{"lapses": [...]}` or `{"unknown": "<why>"}` — the latter is
+            // NOT "no lapses". A `seed_not_bound: true` lapse opens no ask and
+            // is visible here only.
+            "binding_gap_lapses": binding_gap_lapses,
             "slot_health": crate::mcp::device_jwt_refresher::tenant_slot_health()
                 .map(|h| serde_json::json!({
                     "observed_at_unix": h.observed_at_unix,
@@ -25406,14 +26232,25 @@ mod runner_credential_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut saw_probe_write = false;
         while std::time::Instant::now() < deadline {
-            let text =
-                std::fs::read_to_string(&crumb).expect("breadcrumb is written SYNCHRONOUSLY");
+            // The file exists from the synchronous write onward, but the probe
+            // replaces it by rename; on Windows a read that lands inside that
+            // replace can fail (access denied) or see nothing. That is the
+            // reader racing the writer, not a defect, so a failed read is
+            // retried. A read that SUCCEEDS must still hold the credential
+            // verdict.
+            let Ok(text) = std::fs::read_to_string(&crumb) else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
             assert!(
                 text.contains(BREADCRUMB_VERDICT_RUNNER_CREDENTIAL_EXPIRED),
                 "the breadcrumb must never become a stale-nonce story: {text}"
             );
             let line2 = text.lines().nth(1).unwrap_or_default();
-            let stamp: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+            let Ok(stamp) = serde_json::from_str::<serde_json::Value>(line2.trim()) else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
             if stamp["port"].as_u64() == Some(port as u64) {
                 saw_probe_write = true;
                 break;
@@ -25767,10 +26604,9 @@ mod runner_credential_tests {
         log_proxy_runner_credential_rejected(Some(&nonce), "runner_credential_dark — local");
         log_proxy_upstream_rejected(Some(&nonce), 401, "coord rejected the injected bearer");
 
-        let log = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap_or_default();
-        let layers: Vec<String> = log
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let log = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let layers: Vec<String> = rotation_log_complete_events(&log)
+            .into_iter()
             .filter(|v| {
                 v["key_prefix"] == rotation_key_prefix(&nonce) && v["event"] == "upstream-reject"
             })
@@ -25795,10 +26631,9 @@ mod runner_credential_tests {
             Some(&nonce),
             "runner_credential_unrefreshable — refused locally",
         );
-        let log = std::fs::read_to_string(dir.join(ROTATION_LOG_FILE)).unwrap_or_default();
-        let row = log
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        let log = rotation_log_complete_text(&dir.join(ROTATION_LOG_FILE));
+        let row = rotation_log_complete_events(&log)
+            .into_iter()
             .find(|v| {
                 v["key_prefix"] == rotation_key_prefix(&nonce) && v["event"] == "upstream-reject"
             })
@@ -26260,6 +27095,13 @@ mod spawn_tenant_credential_tests {
     fn the_tenancy_report_names_a_row_credential_divergence_and_an_unknown() {
         use crate::commands::session_info::{project_tenancy, TENANCY_RESOLVED, TENANCY_UNKNOWN};
         let amb = crate::test_env::isolated_ambient();
+        // The UNKNOWN half needs a device JWT with no tenant claim, and
+        // `AuthManager::get_access_token` falls back to the OS keychain, which
+        // the fixture does not isolate: on a paired dev box that slot holds the
+        // operator's real token, whose tenant then resolves instead of the
+        // refusal. CI already runs with the keychain off; so does this test.
+        // Restored on drop: the key is in `ambient::AMBIENT_ENV_KEYS`.
+        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_active_tenant_id(tenant_a());
         let (wd, term) = (workdir(&amb, "report"), terminal());
         let _ = provision_coord_mcp_config_file(&wd, Some(&term), None, Some(PORT))
@@ -26560,6 +27402,173 @@ mod spawn_tenant_credential_tests {
             session_credential_tenant(&unprovisioned, Some(&wd)),
             CredentialTenantRead::NoNonce,
             "a terminal the seam did not hand the cwd file must not report that file's key"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // `terminal_session_credential` — the key the transcript-bind door compares
+    // a presented shared key against (plan
+    // 2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce,
+    // Phase 2 item 2). Every case goes through the real seam:
+    // `write_coord_mcp_proxy_config` + `deliver_terminal_coord_mcp`.
+    // -----------------------------------------------------------------------
+
+    /// A cwd that declares coord-mcp: the seam injects nothing, and the
+    /// terminal's credential is the key in the cwd's `.mcp.json` — a
+    /// terminal-less key every session of that cwd shares.
+    fn declared_cwd_credential_is_the_files_key(
+        amb: &crate::test_env::IsolatedAmbient,
+        stdio: bool,
+    ) {
+        let (wd, term) = (workdir(amb, "cred-declared"), terminal());
+        write_coord_mcp_proxy_config(&wd, PORT, None);
+        let mcp = Path::new(&wd).join(".mcp.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert_eq!(
+            crate::coord_mcp_config::config_doc_is_stdio_shim(&doc),
+            stdio,
+            "the document this test reads is not the shape it names: {doc}"
+        );
+        let file_key = read_proxy_nonce(&mcp).expect("a cwd key");
+
+        let delivered = deliver_terminal_coord_mcp(&wd, &term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::WorkdirDeclared);
+        assert_eq!(
+            terminal_session_credential(&term, Some(&wd)),
+            Ok(file_key.clone())
+        );
+        assert_eq!(
+            terminal_id_for_nonce(&file_key),
+            None,
+            "the cwd key names no terminal — the shape the door's third arm admits"
+        );
+    }
+
+    #[test]
+    fn a_declared_cwds_terminal_credential_is_the_files_key() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        declared_cwd_credential_is_the_files_key(&amb, false);
+    }
+
+    /// The same through the STDIO document — the shape of every observed case
+    /// (a `coord-mcp-shim.py --credential <abs>` entry), whose key the runner
+    /// reads only through the credential file the entry names. The gate is
+    /// forced open and the document asserted stdio, so this cannot pass on the
+    /// http arm `cfg(test)` defaults to.
+    #[test]
+    fn a_declared_cwds_terminal_credential_is_the_files_key_in_the_stdio_shape() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        let _gate =
+            StdioShimGateGuard::install(StdioShimGateOverride::Fixed(StdioShimGate::Open {
+                interpreter: amb.dir().join("fake-python"),
+                shim: amb
+                    .dir()
+                    .join("fake-scripts")
+                    .join(COORD_MCP_STDIO_SHIM_FILE),
+            }));
+        declared_cwd_credential_is_the_files_key(&amb, true);
+    }
+
+    /// A cwd that declares nothing: the seam mints a per-terminal key, and that
+    /// key — not any cwd file — is the terminal's credential.
+    #[test]
+    fn an_undeclared_cwds_terminal_credential_is_the_per_terminal_key() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        let (wd, term) = (workdir(&amb, "cred-undeclared"), terminal());
+
+        let delivered = deliver_terminal_coord_mcp(&wd, &term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::Provisioned);
+        let path = delivered
+            .config_path
+            .expect("a bound port provisions a file");
+        let terminal_key = read_proxy_nonce(&path).expect("the per-terminal key");
+        assert_eq!(
+            terminal_session_credential(&term, Some(&wd)),
+            Ok(terminal_key.clone())
+        );
+        assert_eq!(
+            terminal_id_for_nonce(&terminal_key).as_deref(),
+            Some(term.as_str())
+        );
+    }
+
+    /// Every arm that cannot name a key says why, and none of them falls back
+    /// to "some key": a terminal this process never recorded, one the seam
+    /// gave nothing, a declared cwd read with no workdir, and a declared cwd
+    /// whose file holds no runner key.
+    #[test]
+    fn a_terminal_credential_that_cannot_be_named_is_a_typed_unknown() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_active_tenant_id(tenant_a());
+        let wd = workdir(&amb, "cred-unknown");
+        write_coord_mcp_proxy_config(&wd, PORT, None);
+
+        assert_eq!(
+            terminal_session_credential(&terminal(), Some(&wd)),
+            Err("coord_mcp_delivery_unrecorded")
+        );
+
+        let unprovisioned = terminal();
+        let plain = workdir(&amb, "cred-unknown-plain");
+        let delivered = deliver_terminal_coord_mcp(&plain, &unprovisioned, None, None).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::Unprovisioned);
+        assert_eq!(
+            terminal_session_credential(&unprovisioned, Some(&wd)),
+            Err("no_session_nonce")
+        );
+
+        let declared = terminal();
+        deliver_terminal_coord_mcp(&wd, &declared, None, Some(PORT)).unwrap();
+        assert_eq!(
+            terminal_session_credential(&declared, None),
+            Err("no_session_nonce"),
+            "a declared delivery with no workdir to read cannot name the file's key"
+        );
+
+        // A coord-mcp entry that is not the runner's proxy: declared, keyless.
+        let foreign = workdir(&amb, "cred-unknown-foreign");
+        std::fs::write(
+            Path::new(&foreign).join(".mcp.json"),
+            r#"{"mcpServers":{"coord-mcp":{"type":"http","url":"https://coord.example/mcp"}}}"#,
+        )
+        .unwrap();
+        let foreign_term = terminal();
+        let delivered =
+            deliver_terminal_coord_mcp(&foreign, &foreign_term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::WorkdirDeclared);
+        assert_eq!(
+            terminal_session_credential(&foreign_term, Some(&foreign)),
+            Err("no_runner_nonce_in_cwd_file")
+        );
+
+        // A runner-shaped key that this process holds no live binding for.
+        let stale = workdir(&amb, "cred-unknown-stale");
+        write_coord_mcp_proxy_config(&stale, PORT, None);
+        let stale_mcp = Path::new(&stale).join(".mcp.json");
+        let live_key = read_proxy_nonce(&stale_mcp).expect("a cwd key");
+        let dead_key = "f".repeat(live_key.len());
+        assert_ne!(live_key, dead_key);
+        let body = std::fs::read_to_string(&stale_mcp).unwrap();
+        assert!(
+            body.contains(&live_key),
+            "the key is inline in the http document"
+        );
+        std::fs::write(&stale_mcp, body.replace(&live_key, &dead_key)).unwrap();
+        assert_eq!(
+            read_proxy_nonce(&stale_mcp).as_deref(),
+            Some(dead_key.as_str())
+        );
+        let stale_term = terminal();
+        let delivered = deliver_terminal_coord_mcp(&stale, &stale_term, None, Some(PORT)).unwrap();
+        assert_eq!(delivered.delivery, CoordMcpDelivery::WorkdirDeclared);
+        assert_eq!(
+            terminal_session_credential(&stale_term, Some(&stale)),
+            Err("nonce_not_live"),
+            "a key in the cwd file that no live binding backs is not the credential"
         );
     }
 
@@ -26906,5 +27915,290 @@ mod spawn_tenant_credential_tests {
         assert!(spawn_tenant_credential_enabled_from(Some("")));
         assert!(!spawn_tenant_credential_enabled_from(Some("0")));
         assert!(!spawn_tenant_credential_enabled_from(Some(" 0 ")));
+    }
+}
+
+/// The coord-mcp workdir artifacts are excluded where they are WRITTEN (plan
+/// `2026-11-21-the-coord-mcp-breadcrumb-dirties-every-tree-of-a-repo-the-runner-does-not-walk`).
+/// Every test here enters through the population's own writer — the probe's
+/// breadcrumb write, the agent and device `.mcp.json` writers — never through
+/// `provision_exclude::exclude_workdir_artifacts` directly, so dropping a call
+/// site turns its test red. The helper's own rules are pinned in
+/// `provision_exclude::tests`.
+#[cfg(test)]
+mod workdir_artifact_exclude_tests {
+    use super::*;
+    use crate::provision_exclude::test_support::{
+        block_entries, exclude_lines, linked_worktree, porcelain,
+    };
+    use crate::provision_exclude::WORKDIR_ARTIFACT_EXCLUDE_MARKER;
+    use crate::provision_guard::test_support::assert_not_in_any_repo;
+
+    #[test]
+    fn the_tmp_glob_is_the_tmp_prefix_then_a_star() {
+        assert_eq!(
+            COORD_MCP_STATUS_TMP_GLOB,
+            format!("{COORD_MCP_STATUS_TMP_PREFIX}*")
+        );
+        let tmp_name = breadcrumb_tmp_name();
+        assert!(
+            tmp_name.starts_with(COORD_MCP_STATUS_TMP_PREFIX),
+            "{tmp_name}"
+        );
+    }
+
+    /// Plan tests 1 and 2. A probe that fails at provisioning time writes the
+    /// breadcrumb into a LINKED worktree of a repo the publisher never walked
+    /// (its exclude is empty): the worktree still reads clean, even with a
+    /// crash-left temp file beside the breadcrumb, because the COMMON dir's
+    /// `info/exclude` now carries both names under the workdir marker. A second
+    /// write appends nothing.
+    ///
+    /// Mutants this must turn red: the call in `replace_breadcrumb` dropped;
+    /// the glob routed through `escape_pattern` (`.tmp-\*` matches no file).
+    #[test]
+    fn a_probe_breadcrumb_in_a_linked_worktree_leaves_it_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let (main, wt) = linked_worktree(tmp.path());
+        // Block-scoped: `git init`'s stock template seeds info/exclude with
+        // comment lines, so the file itself need not be empty.
+        assert!(
+            block_entries(&exclude_lines(&main), WORKDIR_ARTIFACT_EXCLUDE_MARKER).is_empty(),
+            "the fixture starts unexcluded"
+        );
+        let wd = wt.to_string_lossy().to_string();
+
+        apply_probe_verdict(
+            &wd,
+            9876,
+            &ProbeVerdict::ConnectRefused,
+            BreadcrumbWritePolicy::MayCreate,
+        );
+        assert!(
+            wt.join(COORD_MCP_STATUS_FILE).is_file(),
+            "the breadcrumb is written"
+        );
+        std::fs::write(wt.join(".coord-mcp-status.tmp-1-x"), "crash residue\n").unwrap();
+
+        assert_eq!(porcelain(&wt), "", "the linked worktree reads clean");
+        let lines = exclude_lines(&main);
+        assert_eq!(
+            block_entries(&lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER),
+            vec![
+                "/.coord-mcp-status".to_string(),
+                "/.coord-mcp-status.tmp-*".to_string()
+            ],
+            "{lines:?}"
+        );
+
+        let exclude = main.join(".git").join("info").join("exclude");
+        let before = std::fs::read_to_string(&exclude).unwrap();
+        apply_probe_verdict(
+            &wd,
+            9876,
+            &ProbeVerdict::Timeout,
+            BreadcrumbWritePolicy::MayCreate,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            before,
+            "a second breadcrumb write appends nothing"
+        );
+    }
+
+    /// Plan test 6. A breadcrumb in a directory that is in no repository is
+    /// written as before; nothing git-shaped is created, nothing panics, and
+    /// the exclude step logs no `warn!` (it would otherwise warn on every
+    /// 5-minute refresh of a non-repo workdir's breadcrumb).
+    #[test]
+    fn a_probe_breadcrumb_in_a_non_repo_workdir_writes_no_exclude_and_no_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let wd = tmp.path().to_string_lossy().to_string();
+
+        let ((), logs) = crate::resource_guard::capture_logs(|| {
+            apply_probe_verdict(
+                &wd,
+                9876,
+                &ProbeVerdict::ConnectRefused,
+                BreadcrumbWritePolicy::MayCreate,
+            )
+        });
+
+        assert!(tmp.path().join(COORD_MCP_STATUS_FILE).is_file());
+        let entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![COORD_MCP_STATUS_FILE.to_string()],
+            "only the breadcrumb: no .git, no info/exclude, no temp file"
+        );
+        assert!(
+            !logs.lines().any(|l| l.contains("WARN")),
+            "a non-repo workdir is normal and must not warn: {logs}"
+        );
+    }
+
+    /// Plan test 3. The AGENT writer puts `.mcp.json` into an untracked linked
+    /// worktree, and that worktree reads clean: `/.mcp.json` sits under the
+    /// workdir marker in the common exclude.
+    ///
+    /// Mutant this must turn red: the call in `write_mcp_json`'s `Ok` arm
+    /// dropped.
+    #[test]
+    fn the_agent_mcp_json_writer_excludes_its_file() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let (main, wt) = linked_worktree(tmp.path());
+        let wd = wt.to_string_lossy().to_string();
+
+        write_coord_mcp_agent_proxy_config(&wd, 31339, uuid::Uuid::new_v4());
+
+        assert!(wt.join(MCP_JSON_FILE).is_file(), "the config is written");
+        let lines = exclude_lines(&main);
+        assert_eq!(
+            block_entries(&lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER),
+            vec!["/.mcp.json".to_string()],
+            "{lines:?}"
+        );
+        assert_eq!(porcelain(&wt), "", "the linked worktree reads clean");
+    }
+
+    /// The provisioning REUSE arm keeps a runner-owned `.mcp.json` already on
+    /// disk out of `git status` too, though it writes nothing: a config that
+    /// predates the exclude gets its line on the next spawn that reuses it.
+    ///
+    /// Mutant this must turn red: the call in the reuse arm dropped.
+    #[test]
+    fn a_reused_device_mcp_json_is_excluded_without_a_rewrite() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let amb = crate::test_env::isolated_ambient();
+        let dev = format!(
+            "h.{}.s",
+            URL_SAFE_NO_PAD.encode(br#"{"sub_type":"device"}"#)
+        );
+        let root = amb
+            .dir()
+            .join(format!("coord-mcp-reuse-excl-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_not_in_any_repo(&root);
+        let (main, wt) = linked_worktree(&root);
+        let wd = wt.to_string_lossy().to_string();
+        let exclude = main.join(".git").join("info").join("exclude");
+
+        // First spawn mints and writes the config.
+        provision_coord_mcp_with_jwt(&wd, &dev, Some(19877), None);
+        let first = std::fs::read_to_string(wt.join(MCP_JSON_FILE)).unwrap();
+
+        // A config that predates the exclude: drop its line (under the lock,
+        // since the first spawn's detached probe may be writing its own).
+        {
+            let _excl = crate::fleet::info_exclude_lock();
+            let text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            let kept: String = text
+                .lines()
+                .filter(|l| *l != "/.mcp.json")
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&exclude, kept).unwrap();
+        }
+
+        // Second spawn into the same cwd reuses the live nonce.
+        provision_coord_mcp_with_jwt(&wd, &dev, Some(19877), None);
+        assert_eq!(
+            std::fs::read_to_string(wt.join(MCP_JSON_FILE)).unwrap(),
+            first,
+            "the reuse arm, not a rewrite: the config is byte-identical"
+        );
+        let lines = exclude_lines(&main);
+        assert!(
+            block_entries(&lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER)
+                .contains(&"/.mcp.json".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !porcelain(&wt).contains(MCP_JSON_FILE),
+            "the reused config does not read as untracked: {}",
+            porcelain(&wt)
+        );
+    }
+
+    /// The boot/session reconcile keeps a runner-written `.mcp.json` it does
+    /// not rewrite out of `git status` too: the `AdoptNonce` arm (an
+    /// unregistered nonce on the bound port, file left byte-identical) and the
+    /// `Leave` arm for a proxy-shaped config (the healthy case) both give it
+    /// its line.
+    ///
+    /// Mutants this must turn red: either reconcile call dropped.
+    #[test]
+    fn the_session_reconcile_excludes_an_adopted_or_left_proxy_config() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        assert_not_in_any_repo(tmp.path());
+        let (main, wt) = linked_worktree(tmp.path());
+        let wd = wt.to_string_lossy().to_string();
+        let exclude = main.join(".git").join("info").join("exclude");
+        let mcp_line = |lines: &[String]| {
+            block_entries(lines, WORKDIR_ARTIFACT_EXCLUDE_MARKER)
+                .contains(&"/.mcp.json".to_string())
+        };
+        // A config an OLDER runner wrote: current shape, a nonce this process
+        // never registered, and no exclude line (written by hand, not through
+        // `write_mcp_json`).
+        let nonce = format!("reconcile-excl-{}", uuid::Uuid::now_v7().simple());
+        let cfg = coord_mcp_proxy_config_json(9876, &nonce, ProxyConfigIdentity::device(&wd, None));
+        std::fs::write(
+            wt.join(MCP_JSON_FILE),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(!proxy_nonce_is_valid(&nonce), "precondition: unregistered");
+        assert!(
+            !mcp_line(&exclude_lines(&main)),
+            "precondition: no line yet"
+        );
+
+        let counts = reconcile_session_configs(vec![wd.clone()], 9876);
+        assert_eq!(counts.adopted, 1, "{counts:?}");
+        assert!(
+            mcp_line(&exclude_lines(&main)),
+            "{:?}",
+            exclude_lines(&main)
+        );
+        assert!(
+            !porcelain(&wt).contains(MCP_JSON_FILE),
+            "{}",
+            porcelain(&wt)
+        );
+
+        // Now registered and healthy: the next pass takes `Leave`. Drop the
+        // line first, as a config that predates the exclude would lack it.
+        {
+            let _excl = crate::fleet::info_exclude_lock();
+            let text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            let kept: String = text
+                .lines()
+                .filter(|l| *l != "/.mcp.json")
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&exclude, kept).unwrap();
+        }
+        let counts = reconcile_session_configs(vec![wd.clone()], 9876);
+        assert_eq!(
+            (counts.adopted, counts.rewritten, counts.upgraded),
+            (0, 0, 0),
+            "the healthy config is LEFT: {counts:?}"
+        );
+        assert!(
+            mcp_line(&exclude_lines(&main)),
+            "{:?}",
+            exclude_lines(&main)
+        );
+
+        NonceRegistry::global().test_live().remove(&nonce);
     }
 }

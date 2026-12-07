@@ -51,6 +51,12 @@ pub enum Action {
     /// Close the live tab's PTY and respawn fresh (same registry row, fresh
     /// `--session-id`, prompt = "read your journal and continue").
     Relaunch(RelaunchReason),
+    /// Close the live tab of an agent that holds no slot while every slot is
+    /// held by a live peer. Produced ONLY by
+    /// [`crate::looping_agent::lease::displacement_action`] — [`decide`] never
+    /// returns it (plan `2026-11-05-looping-agent-slot-lease-tracks-tab-liveness`,
+    /// D5).
+    Retire,
 }
 
 /// Everything [`decide`] needs, pre-observed by the impure glue.
@@ -83,7 +89,8 @@ pub struct TickInput {
     pub context_low: bool,
     /// `cadence_secs` have passed since the last cycle START.
     pub cadence_elapsed: bool,
-    /// Cycles run since the last fresh spawn (spawn counts as cycle 1).
+    /// Cycles run since the last fresh spawn (the spawn's own cycle counts
+    /// from its first transcript turn).
     pub cycles_since_relaunch: u32,
     /// `lifecycle_policy.relaunch_every_cycles` (a 0 is clamped to 1).
     pub relaunch_every_cycles: u32,
@@ -168,6 +175,34 @@ pub fn spawn_grace_elapsed(now_ms: i64, last_spawn_at_ms: Option<i64>, grace_sec
         None => true,
         Some(t) => now_ms.saturating_sub(t) >= (grace_secs as i64).saturating_mul(1000),
     }
+}
+
+/// Whether the current spawn is `spawn_stalled`: spawned, past its grace window,
+/// and still without a single transcript turn.
+///
+/// `spawn_stalled` is the runner's existing name for a spawn that produced
+/// nothing (`claude_session::spawn_preconditions`, `SpawnStalledBody`, wired for
+/// headless gate continuations); a looping agent's launch reuses it rather than
+/// coining a second state. Plan
+/// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+/// D6: a launch that hung on Claude Code's trust prompt still read as 2 cycles,
+/// because the supervisor counted its own spawn and nudges as cycles while the
+/// turn-ending observer logged `transcript_missing`. Cycles are now counted only
+/// from the first transcript turn, and a launch with none after
+/// `spawn_grace_secs` is reported stalled.
+///
+/// `first_turn_seen` is whether the current spawn's transcript has been
+/// observed; the glue records the first sighting durably and clears it on every
+/// spawn/relaunch.
+pub fn spawn_stalled(
+    now_ms: i64,
+    last_spawn_at_ms: Option<i64>,
+    spawn_grace_secs: u64,
+    first_turn_seen: bool,
+) -> bool {
+    last_spawn_at_ms.is_some()
+        && !first_turn_seen
+        && spawn_grace_elapsed(now_ms, last_spawn_at_ms, spawn_grace_secs)
 }
 
 /// How the glue's liveness resolution reads for one agent this tick.
@@ -486,6 +521,35 @@ mod tests {
         assert_eq!(resolve_liveness(Absent, false, Running), Liveness::Dead);
     }
 
+    /// `Retire` comes only from the lease layer's displacement rewrite: an
+    /// exhaustive sweep over the boolean axes of [`TickInput`] never yields it.
+    #[test]
+    fn decide_never_produces_retire() {
+        for bits in 0u32..(1 << 9) {
+            let b = |n: u32| bits & (1 << n) != 0;
+            let i = TickInput {
+                enabled: b(0),
+                desired_running: b(1),
+                tab_alive: b(2),
+                ever_spawned: b(3),
+                spawn_backoff_elapsed: b(4),
+                spawn_grace_elapsed: b(5),
+                idle: b(6),
+                context_low: b(7),
+                cadence_elapsed: b(8),
+                ..base()
+            };
+            for (cycles, k) in [(0, 0), (1, 8), (8, 8), (99, 8)] {
+                let i = TickInput {
+                    cycles_since_relaunch: cycles,
+                    relaunch_every_cycles: k,
+                    ..i
+                };
+                assert_ne!(decide(&i), Action::Retire, "{i:?}");
+            }
+        }
+    }
+
     /// Coord finding `9089767f`: a registered tab whose `claude` exited must
     /// read as dead, never as live — on the direct path, on the lifecycle
     /// path, and even while the lifecycle record still says `open` (the record
@@ -517,5 +581,25 @@ mod tests {
             ..base()
         };
         assert_eq!(decide(&i), Action::Spawn(SpawnReason::DeathRespawn));
+    }
+
+    #[test]
+    fn a_launch_with_no_transcript_after_the_grace_window_is_spawn_stalled() {
+        // D6: spawned at t=0 with a 90 s grace and no transcript yet.
+        assert!(
+            !spawn_stalled(0, None, 90, false),
+            "nothing spawned, nothing stalled"
+        );
+        assert!(
+            !spawn_stalled(89_999, Some(0), 90, false),
+            "still inside the grace window"
+        );
+        assert!(
+            spawn_stalled(90_000, Some(0), 90, false),
+            "no transcript once the grace window has passed is a hung launch, not progress"
+        );
+        // The first transcript turn ends the question either way.
+        assert!(!spawn_stalled(10_000, Some(0), 90, true));
+        assert!(!spawn_stalled(9_000_000, Some(0), 90, true));
     }
 }

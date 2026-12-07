@@ -709,9 +709,11 @@ pub(crate) struct CoordCredentialBag {
     pub exp: Option<i64>,
     /// How old this report may get before a reader must stop trusting it:
     /// [`COORD_CREDENTIAL_STALE_AFTER_PASSES`] × [`REFRESH_CHECK_INTERVAL`], in
-    /// seconds. Coord's status upsert replaces `details` wholesale and stamps
-    /// `updated_at`, so the row's age IS this bag's age — and a runner that went
-    /// offline while `ok: true` would otherwise read `live` forever. Declared
+    /// seconds. Coord's status upsert MERGES `details` per top-level key and
+    /// stamps each key it receives into `_coord_received_at`, so this bag's
+    /// age is that stamp, not the row's `updated_at` (which any other poster
+    /// advances) — and a runner that went offline while `ok: true` would
+    /// otherwise read `live` forever. Declared
     /// here, beside the cadence it is derived from, so the console keeps no
     /// constant of its own (the fleet-health `sample_stale_after_secs` pattern).
     pub stale_after_secs: u64,
@@ -793,7 +795,7 @@ fn slot_jwt_is_expired_or_absent(auth_manager: &crate::auth::AuthManager) -> boo
 /// the runner:
 ///   - coord base: `COORD_HTTP_URL` env → active profile (`coord_base_url`),
 ///   - device_id: `QONTINUI_MACHINE_ID` env → `machine.json::device_id`,
-///   - tenant_id: `resolve_active_tenant_id()` (machine.json::active_tenant_id),
+///   - tenant_id: `tenant_pin::resolve_tenant_pin().pinned()` (machine.json::active_tenant_id),
 ///     falling back to the outgoing device-JWT's `tenant_id` claim.
 ///
 /// A publish failure ONLY `warn!`s — it must never break the refresher loop
@@ -831,14 +833,16 @@ async fn publish_coord_credential_status(
     // the wire (coord's StatusUpsert.tenant_id is Option), but we send it
     // when known so the row is tenant-scoped — the explicit-tenant_id
     // publisher posture D2 site 16b/Phase 8 item 7 asks for.
-    let tenant_id = crate::session::dual_write::resolve_active_tenant_id().or_else(|| {
-        auth_manager
-            .get_access_token()
-            .ok()
-            .as_deref()
-            .and_then(qontinui_runner_lib::pair::tenant_id_from_oauth_claim)
-            .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
-    });
+    let tenant_id = crate::session::tenant_pin::resolve_tenant_pin()
+        .pinned()
+        .or_else(|| {
+            auth_manager
+                .get_access_token()
+                .ok()
+                .as_deref()
+                .and_then(qontinui_runner_lib::pair::tenant_id_from_oauth_claim)
+                .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        });
 
     let (base, _coord_base_source) = crate::coord_mcp::coord_base_url_with_source();
     let url = format!("{base}/coord/status");
@@ -867,7 +871,7 @@ async fn publish_coord_credential_status(
     // Tenant-scoped: when `tenant_id` made it onto the body the status row is
     // written under that tenant, so the bearer comes from that tenant's slot.
     // Safe on this surface because the tenant IS the device default
-    // (`resolve_active_tenant_id`, falling back to the JWT's own claim), so the
+    // (`tenant_pin::resolve_tenant_pin().pinned()`, falling back to the JWT's own claim), so the
     // two agree by construction — which is exactly why the absent case is
     // `TenantScope::Device` and not `Unresolved`: nothing failed to resolve, so
     // the D2 degrade must not arm on a device-status publish. A non-default
@@ -1131,7 +1135,7 @@ pub(crate) async fn try_refresh_once(
     //      forwarding a hint ("coord is the authority on tenant_id"),
     //   3. `machine_tenant` — `~/.qontinui/machine.json::active_tenant_id`,
     //      resolved by the CALLER (the refresher loop passes
-    //      `session::dual_write::resolve_active_tenant_id()`; tests inject
+    //      `session::tenant_pin::resolve_tenant_pin().pinned()`; tests inject
     //      `Some`/`None` directly so they stay hermetic on any host).
     // Only if ALL THREE are absent/malformed do we keep the existing JWT.
     let outgoing_jwt = auth_manager.get_access_token().ok();
@@ -1442,11 +1446,17 @@ pub(crate) async fn attempt_pair_mint(
     //
     // D3: gated on the SPECIFIC bail reasons this fallback answers — NOT a
     // blanket "anything but Healthy". `BailTenantMismatch` is deliberately
-    // excluded: coord already minted for the wrong tenant once this tick, and
-    // a dmk exchange mints from the SAME `coord.devices.tenant_id` column that
-    // wrong mint may have just overwritten, so falling through here would
-    // repeat the incident rather than recover from it. `BailNeedsSignIn` is
-    // included: the exchange needs no user, which is exactly the case it is.
+    // excluded as a caution: coord already minted for the wrong tenant once
+    // this tick. The two mints take their tenant from different places — the
+    // pair-cli mint from the request or the operator's home tenant, the dmk
+    // exchange from `coord.devices.tenant_id` — so the exchange is not certain
+    // to repeat the mistake, but a tick that just saw one wrong-tenant mint
+    // stops rather than try a second door. The exchange would refuse a
+    // mismatched mint anyway (`expected_tenant`, see
+    // [`try_device_machine_key_exchange`]). Before qontinui-coord#3457 the
+    // wrong pair-cli mint could also overwrite that column; it no longer moves
+    // an already-paired device's home. `BailNeedsSignIn` is included: the
+    // exchange needs no user, which is exactly the case it is.
     let mut dmk_jwt = None;
     if matches!(
         progress,
@@ -2919,23 +2929,29 @@ pub(crate) fn binding_gaps() -> BindingGapReport {
 //
 // Phase 4 as first written had an "Arm A": when a stored Cognito refresh
 // token was in window, run `pair-cli` headlessly with the GAP's tenant id.
-// It was removed before it shipped, because coord's pairing write
-// (`record_pairing`, shared by `pair-cli` and `pair-complete`) does two
-// things no refresher may do on its own:
+// It was removed before it shipped. Coord's pairing write (`record_pairing`,
+// shared by `pair-cli` and `pair-complete`) UPSERTS `coord.tenant_devices`, so
+// a coord-side unbind would be silently reversed by the next pass that still
+// believed the binding. No refresher may do that on its own, so this module
+// never runs it for a NON-default bound tenant's slot. Its one pre-existing
+// `pair-cli` call is the default tenant's own refresh in [`try_refresh_once`],
+// which re-binds that tenant in the same way; the per-tenant seed is kept off
+// that path.
 //
-// 1. it rewrites `coord.devices.tenant_id` to the requested tenant — the
-//    device's HOME pointer, which `machine-credential/exchange` mints for —
-//    so seeding non-default tenant B would make the default tenant's own
-//    recovery mint B and be refused as `TenantMismatch`;
-// 2. it UPSERTS `coord.tenant_devices`, so a coord-side unbind would be
-//    silently reversed by the next pass that still believed the binding.
+// When the arm was removed the write also rewrote `coord.devices.tenant_id`,
+// the device's HOME pointer, which `machine-credential/exchange` mints for.
+// qontinui-coord#3457 stopped that for a device that is already paired: the
+// home moves only when the caller names one, or on a never-paired row. That
+// half of the reason no longer holds; the UPSERT alone keeps this rule for
+// the non-default slots.
 //
 // The safe headless seed is a coord door that mints for an EXISTING binding
-// without touching either (the plan's Phase 6), consumed here by Phase 7.
-// Phase 7 consumes that door ([`seed_tenant_slot`]): ONCE per tenant per
-// lapse, attempt recorded BEFORE the call, falling back to ONE durable ask
-// per tenant per lapse when it does not put a slot there (and to NO ask when
-// coord answers `not_bound`). Coord finding
+// without creating one (the plan's Phase 6), consumed here by Phase 7.
+// Phase 7 consumes that door ([`seed_tenant_slot`]): once per tenant per
+// lapse, re-armed with a backoff only when an attempt ends TRANSIENTLY
+// ([`SeedOutcome::is_transient`]), every attempt recorded BEFORE the call,
+// falling back to ONE durable ask per tenant per lapse when it does not put a
+// slot there (and to NO ask when coord answers `not_bound`). Coord finding
 // `f2dce2cb-b7a8-473b-b1bf-f5631954427b` records the
 // decision and how to reverse it — do not reverse it by calling `pair-cli`.
 //
@@ -2943,10 +2959,13 @@ pub(crate) fn binding_gaps() -> BindingGapReport {
 //
 // Tauri `emit` has no replay and nothing guarantees a listener at emit time,
 // so an ask that exists only as an event is spent on nobody. The persisted
-// lapse record (`binding_gap_asks.json`) IS the ask: it carries the reason,
-// [`open_binding_gap_asks`] serves it to the UI by pull
-// (`get_binding_gap_asks`), and [`AUTONOMY_BINDING_GAP_EVENT`] is only a
-// nudge to re-read.
+// lapse record (`binding_gap_asks.json`, a [`GapAskRecord`] per tenant in an
+// open lapse) IS the ask: [`open_binding_gap_asks`] serves the opened asks
+// that still hold to the UI by pull (`get_binding_gap_asks`), and
+// [`AUTONOMY_BINDING_GAP_EVENT`] is only a nudge to re-read. Of the ask's
+// reason, the record holds only the seed attempt's outcome sentence, when
+// there was one. [`binding_gap_ask_reason`] builds the reason from today's
+// [`BINDING_GAP_ASK_REASON`] and that sentence each time the ask is served.
 //
 // ## And never on UNKNOWN, nor on a sidecar too stale to act on
 //
@@ -2966,19 +2985,42 @@ pub(crate) fn binding_gaps() -> BindingGapReport {
 pub const AUTONOMY_BINDING_GAP_EVENT: &str = "autonomy-binding-gap";
 
 /// Why the operator is asked rather than the runner seeding the slot itself.
-/// Stored on the record and shown verbatim.
+/// Shown verbatim, with the seed attempt's outcome appended by
+/// [`binding_gap_ask_reason`].
 pub(crate) const BINDING_GAP_ASK_REASON: &str = "this tenant's credential was not seeded \
-     automatically, and the runner never runs coord's pairing door (pair-cli) unattended: it \
-     also re-points this device's home tenant and re-creates the binding";
+     automatically, and the runner never runs coord's pairing door (pair-cli) unattended: a \
+     pairing re-creates the binding even if an operator removed it";
 
-/// What the heal command also does, stated on every ask. Pairing goes
-/// through coord's `record_pairing`, which makes the paired tenant this
-/// device's home (`coord.devices.tenant_id`), and qontinui-web rotates the
-/// device's single machine key to it.
-pub(crate) const BINDING_GAP_PAIR_CAVEAT: &str = "pairing also makes this tenant the \
-     device's home tenant in coord and rotates its machine key to it — that is how \
-     pairing works; coord's per-binding seed door (tried first, once per lapse) is the \
-     path that does neither, and it did not put a credential in this slot";
+/// What the heal command does and does not move, stated on every ask so nobody
+/// declines the heal for a side effect it no longer has. Since
+/// qontinui-coord#3457 a pairing leaves an already-paired device's home
+/// (`coord.devices.tenant_id`) alone unless the caller names one, and the
+/// `qontinui_profile device pair --tenant-id` command the ask offers names
+/// none. That command, with no `--auth-token`, pairs through the browser flow
+/// (web's `pair-confirm`), which mints no machine key at all; with
+/// `--auth-token` it goes through web's `pair-cli`, whose auto-mint keeps a key
+/// that is usable for more than `SELF_MINT_RENEWAL_WINDOW` (7 days).
+pub(crate) const BINDING_GAP_PAIR_CAVEAT: &str = "pairing binds this tenant to this device; \
+     for a device that is already paired it leaves the home tenant alone and keeps a \
+     machine key with more than a week left. Coord's per-binding seed door is the \
+     automatic path, and this slot still has no credential from it";
+
+/// The ask's operator-facing reason: today's [`BINDING_GAP_ASK_REASON`],
+/// plus what this lapse's seed attempt came to when there was one. Built each
+/// time the ask is shown rather than stored, so correcting
+/// [`BINDING_GAP_ASK_REASON`] corrects asks that are already open. The
+/// `seed_outcome` sentence is stored on the record, so it keeps the wording of
+/// the build that ran the seed.
+pub(crate) fn binding_gap_ask_reason(seed_outcome: &str) -> String {
+    if seed_outcome.is_empty() {
+        BINDING_GAP_ASK_REASON.to_string()
+    } else {
+        format!(
+            "{BINDING_GAP_ASK_REASON}; automatic seed through coord's per-binding \
+             door: {seed_outcome}"
+        )
+    }
+}
 
 /// One tenant's state within the CURRENT lapse — the record that makes
 /// "exactly once" survive a restart, and the ask the UI reads back.
@@ -2987,9 +3029,13 @@ pub(crate) const BINDING_GAP_PAIR_CAVEAT: &str = "pairing also makes this tenant
 /// opens when a MEASURED, act-grade report first names the tenant and closes
 /// when a MEASURED report stops naming it. An `Unknown` report closes nothing.
 ///
-/// Unknown fields are ignored on read, so a record written by the pre-review
-/// build (which also carried `mint_attempted`) still loads.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Unknown fields are ignored on read, so a record written by an older build
+/// (which also carried `mint_attempted`, or a stored `reason`) still loads.
+/// The full reason is not stored: [`binding_gap_ask_reason`] builds it when
+/// the ask is shown, so an ask opened by an older build shows today's
+/// [`BINDING_GAP_ASK_REASON`], followed by its stored `seed_outcome` when it
+/// has one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GapAskRecord {
     /// True once the ask for this tenant in this lapse has been RECORDED —
     /// which, since the record is what the UI reads, is the same as asked.
@@ -2998,17 +3044,14 @@ pub(crate) struct GapAskRecord {
     /// Unix seconds when this lapse was first observed.
     #[serde(default)]
     pub first_seen: i64,
-    /// The operator-facing reason, stored so the pull path can render the
-    /// ask without re-deriving it.
-    #[serde(default)]
-    pub reason: String,
     /// True once the Phase 7 seed attempt for this tenant in this lapse has
     /// been RECORDED — written BEFORE the network call, so a crash mid-call
-    /// or a refusal can never produce a second attempt in the same lapse.
+    /// or a terminal refusal can never produce a second attempt in the same
+    /// lapse. A transient outcome re-arms it through `seed_retry_after`.
     #[serde(default)]
     pub seed_attempted: bool,
     /// What the seed attempt came to, in operator words; empty until the
-    /// attempt concludes. Folded into the ask's `reason` when it falls back.
+    /// attempt concludes. [`binding_gap_ask_reason`] folds it into the ask.
     #[serde(default)]
     pub seed_outcome: String,
     /// True when coord's seed door answered `403 not_bound`: coord says this
@@ -3019,6 +3062,102 @@ pub(crate) struct GapAskRecord {
     /// closes on its own once the sidecar stops naming the tenant.
     #[serde(default)]
     pub seed_not_bound: bool,
+    /// Set when the last seed attempt ended TRANSIENTLY
+    /// ([`SeedOutcome::is_transient`]): the seed is re-armed and becomes due
+    /// again on the first pass at or after this unix second. `None` means no
+    /// re-attempt is armed — the first attempt has not concluded yet, it
+    /// succeeded, or it ended terminally. Coord finding
+    /// `f080c7b9-b438-4873-83da-85ad876d3225`: a `NoPresenter` used to consume
+    /// the seed for the whole lapse, and the slot stayed empty after a
+    /// presenter came back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_retry_after: Option<i64>,
+    /// Consecutive transient seed failures in this lapse that REACHED for coord
+    /// (a `NoPresenter` makes no request and is not counted, so a long wait for
+    /// a presenter does not inflate the backoff of the first real failure);
+    /// drives the backoff and is reset by a non-transient outcome. `None`
+    /// means the record was written by a build that predates the retry (see
+    /// [`legacy_seed_outcome_is_transient`]), which is the one case where a
+    /// re-arm is inferred from the stored outcome text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_transient_failures: Option<u32>,
+}
+
+/// Hand-written so that a record built in code is new-shape
+/// (`seed_transient_failures: Some(0)`): `None` there means "written by a
+/// pre-retry build" and must only ever come from deserializing such a file.
+impl Default for GapAskRecord {
+    fn default() -> Self {
+        Self {
+            notified: false,
+            first_seen: 0,
+            seed_attempted: false,
+            seed_outcome: String::new(),
+            seed_not_bound: false,
+            seed_retry_after: None,
+            seed_transient_failures: Some(0),
+        }
+    }
+}
+
+impl GapAskRecord {
+    /// Is a RE-attempt of the seed due at `now`? Never for a `not_bound`
+    /// lapse, never before the first attempt was made, and never while the
+    /// backoff runs.
+    fn seed_retry_due(&self, now: i64) -> bool {
+        if self.seed_not_bound || !self.seed_attempted {
+            return false;
+        }
+        match self.seed_retry_after {
+            Some(at) => now >= at,
+            None => {
+                self.seed_transient_failures.is_none()
+                    && legacy_seed_outcome_is_transient(&self.seed_outcome)
+            }
+        }
+    }
+}
+
+/// A record written by a build that predates the transient re-arm stores only
+/// the outcome TEXT. Re-arm it once when that text is one only a transient
+/// outcome produces, so a box already stuck in the f080c7b9 state heals after
+/// upgrade. Anything else (a terminal refusal, an empty or unknown text) stays
+/// consumed, the conservative direction.
+///
+/// Accepted bound: the stored text of a RE-attempt that crashed mid-call is
+/// the previous transient outcome, so if a pre-retry build then rewrites the
+/// file (dropping `seed_transient_failures`) the next upgrade re-arms it once.
+/// That is at most one extra request per downgrade/upgrade cycle.
+fn legacy_seed_outcome_is_transient(outcome: &str) -> bool {
+    outcome == SeedOutcome::NoPresenter.describe()
+        || outcome.starts_with("request failed: ")
+        || outcome.starts_with("unusable response: ")
+        || outcome.starts_with("credential store write failed: ")
+        || outcome.starts_with("refused (HTTP 5")
+        || outcome.starts_with("refused (HTTP 401")
+        || outcome.starts_with("refused (HTTP 408")
+        || outcome.starts_with("refused (HTTP 429")
+}
+
+/// Base of the transient-seed backoff: the first re-attempt after a network
+/// failure waits one refresher interval.
+pub(crate) const SEED_RETRY_BASE_SECS: i64 = 300;
+/// Ceiling of the transient-seed backoff.
+pub(crate) const SEED_RETRY_MAX_SECS: i64 = 6 * 3600;
+
+/// How long after the `failures`-th consecutive transient failure the seed is
+/// re-armed. `NoPresenter` re-arms for the very next pass: no request is made
+/// without a presenter, so a re-check costs a local store read and must not
+/// delay the seed once a presenter is usable again. Everything else that
+/// reached (or tried to reach) coord backs off exponentially, capped.
+pub(crate) fn seed_retry_backoff_secs(outcome: &SeedOutcome, failures: u32) -> i64 {
+    if matches!(outcome, SeedOutcome::NoPresenter) {
+        return 0;
+    }
+    let shift = failures.saturating_sub(1).min(16);
+    SEED_RETRY_BASE_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(SEED_RETRY_MAX_SECS)
 }
 
 /// The on-disk lapse record, keyed by stringified tenant UUID.
@@ -3049,10 +3188,11 @@ impl GapAskState {
             .or_insert(GapAskRecord {
                 notified: false,
                 first_seen: now,
-                reason: String::new(),
                 seed_attempted: false,
                 seed_outcome: String::new(),
                 seed_not_bound: false,
+                seed_retry_after: None,
+                seed_transient_failures: Some(0),
             })
     }
 
@@ -3174,7 +3314,9 @@ pub(crate) fn binding_gap_ask_payload(
         "command": format!("qontinui_profile device pair --tenant-id {tenant}"),
         // Said, not hidden: the heal is the SAME coord pairing write the
         // runner refuses to run unattended, so a human running it should know
-        // what it moves. The plan's Phase 6 door removes this caveat.
+        // what it moves and what it leaves alone. Phase 7's seed door is tried
+        // first when this runner can present a credential for it; this ask is
+        // the fallback when no credential reached the slot that way.
         "caveat": BINDING_GAP_PAIR_CAVEAT,
         "first_seen": first_seen,
     })
@@ -3220,16 +3362,150 @@ pub(crate) fn open_binding_gap_asks(
             .filter(|(_, r)| r.notified)
             .filter_map(|(k, r)| {
                 let tenant = uuid::Uuid::parse_str(k).ok()?;
-                let reason = if r.reason.is_empty() {
-                    BINDING_GAP_ASK_REASON
-                } else {
-                    r.reason.as_str()
-                };
-                (bound.contains(&tenant) && !slots.contains(&tenant))
-                    .then(|| binding_gap_ask_payload(&tenant, reason, r.first_seen))
+                (bound.contains(&tenant) && !slots.contains(&tenant)).then(|| {
+                    let reason = binding_gap_ask_reason(&r.seed_outcome);
+                    binding_gap_ask_payload(&tenant, &reason, r.first_seen)
+                })
             })
             .collect(),
     )
+}
+
+const NO_ACCOUNT_REASON: &str = "no signed-in, paired account to scope the lapse record to";
+
+/// The per-tenant lapse records — Phase 7's seed attempt and the Phase 4 ask —
+/// for the `/coord-mcp/doctor` report, so an agent can see WHY a bound tenant
+/// still has no slot without the desktop UI.
+///
+/// The UI's [`open_binding_gap_asks`] serves only OPENED asks, which leaves two
+/// states visible nowhere but a log line: a seed attempt still awaiting its
+/// fallback pass, and a `403 not_bound` answer, which deliberately opens no
+/// ask for the rest of the lapse. This read covers both.
+///
+/// Unlike [`load_gap_ask_state`], it does not fail soft. An unresolvable path,
+/// an unreadable file or a malformed record is `{"unknown": "<why>"}`, never an
+/// empty list. An ABSENT file is a real empty list, because no lapse has ever
+/// been recorded. A record written for another account is withheld as
+/// `{"unknown": ...}`: asks never cross an account switch, and neither do their
+/// diagnostics.
+pub(crate) fn binding_gap_lapses_report(
+    path: Option<&std::path::Path>,
+    account: Option<&str>,
+) -> serde_json::Value {
+    lapses_report_scoped(path, Ok(account))
+}
+
+/// [`binding_gap_lapses_report`] with an account that may itself be UNKNOWN.
+/// `Err(why)` is used only where the account matters, at the scoping step. A
+/// missing path, an absent file and a bad file still answer exactly as they do
+/// with a known account.
+fn lapses_report_scoped(
+    path: Option<&std::path::Path>,
+    account: Result<Option<&str>, &str>,
+) -> serde_json::Value {
+    let account = match account {
+        Ok(a) => a,
+        Err(why) => {
+            // Defer: validate the file first, then report `why` instead of
+            // a scope decision this read cannot make.
+            return match lapses_report_scoped(path, Ok(None)) {
+                v if v.get("unknown").is_some_and(|u| u == NO_ACCOUNT_REASON) => {
+                    serde_json::json!({ "unknown": why })
+                }
+                v => v,
+            };
+        }
+    };
+    let Some(path) = path else {
+        return serde_json::json!({"unknown": "the lapse record's path does not resolve"});
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return serde_json::json!({"lapses": []});
+        }
+        Err(e) => {
+            return serde_json::json!({"unknown": format!("lapse record unreadable: {e}")});
+        }
+    };
+    let state: GapAskState = match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            return serde_json::json!({"unknown": format!("lapse record malformed: {e}")});
+        }
+    };
+    // Scope BEFORE reading the tenants, so even an empty answer is only ever
+    // given to the account the record belongs to.
+    match (account, state.account.as_deref()) {
+        (Some(current), Some(owner)) if current == owner => {}
+        (None, _) => {
+            return serde_json::json!({ "unknown": NO_ACCOUNT_REASON });
+        }
+        (Some(_), None) if state.tenants.is_empty() => {
+            return serde_json::json!({"lapses": []});
+        }
+        (Some(_), None) => {
+            return serde_json::json!({
+                "unknown": "the lapse record names no owning account"
+            });
+        }
+        _ => {
+            return serde_json::json!({
+                "unknown": "the lapse record belongs to another account"
+            });
+        }
+    }
+    let lapses: Vec<serde_json::Value> = state
+        .tenants
+        .iter()
+        .map(|(tenant, r)| {
+            serde_json::json!({
+                "tenant_id": tenant,
+                "first_seen": r.first_seen,
+                "seed_attempted": r.seed_attempted,
+                "seed_outcome": (!r.seed_outcome.is_empty()).then(|| r.seed_outcome.clone()),
+                "seed_not_bound": r.seed_not_bound,
+                "seed_retry_after": r.seed_retry_after,
+                "asked": r.notified,
+            })
+        })
+        .collect();
+    serde_json::json!({"lapses": lapses})
+}
+
+/// The doctor's door onto [`binding_gap_lapses_report`]: resolve the account
+/// exactly as `get_binding_gap_asks` does, but keep an UNREADABLE tenant slot
+/// store distinct from a signed-out box.
+///
+/// [`binding_gap_ask_account`] takes the slot list as an `Option`, so a store
+/// that failed to enumerate looks the same as "no slots". With no legacy slot
+/// either, the account then resolves to `None`, and the report would say
+/// nobody is signed in. That is a false reason, because the box may hold
+/// per-tenant slots that this read could not see. That case is reported here
+/// as the store failure it is, and only at the step where the account is
+/// needed. An absent record is still a real `[]`, and a missing path or a bad
+/// record still gives its own reason, since none of those depend on who is
+/// signed in.
+pub(crate) fn binding_gap_lapses_for_doctor(
+    path: Option<&std::path::Path>,
+    legacy_slot_present: bool,
+    tenant_slots: Result<&[uuid::Uuid], String>,
+    paired_user: Option<String>,
+) -> serde_json::Value {
+    let slots = match tenant_slots {
+        Ok(s) => Some(s),
+        Err(e) if !legacy_slot_present => {
+            let why = format!(
+                "the tenant slot store is unreadable, so whether an account is signed in is UNKNOWN: {e}"
+            );
+            return lapses_report_scoped(path, Err(&why));
+        }
+        // A legacy slot alone signs the box in, so the store failure cannot
+        // change which account the record is scoped to.
+        Err(_) => None,
+    };
+    let account = binding_gap_ask_account(legacy_slot_present, slots, paired_user);
+    binding_gap_lapses_report(path, account.as_deref())
 }
 
 /// Forget the evidence behind every ask — for a full sign-out or a
@@ -3284,9 +3560,11 @@ pub(crate) enum GapAction {
     /// Already asked in this lapse.
     Silent(uuid::Uuid),
     /// Phase 7: the seed attempt for this tenant is due. The attempt is
-    /// already RECORDED (`seed_attempted`) by the time this is returned, and
-    /// no ask has been opened — the ask is the fallback, on the next pass,
-    /// if the attempt does not put a slot there.
+    /// already RECORDED (`seed_attempted`) by the time this is returned. On a
+    /// lapse's FIRST attempt no ask has been opened — the ask is the fallback,
+    /// on the next pass, if the attempt does not put a slot there. A
+    /// RE-attempt (armed by a transient outcome) may come with the lapse's
+    /// one ask in the same pass, or after it.
     SeedDue(uuid::Uuid),
     /// A MEASURED report stopped naming this tenant: the lapse closed and its
     /// record was cleared. `slot_now_held` says whether the reason is that a
@@ -3332,6 +3610,29 @@ pub(crate) fn plan_gap_actions_at(
     now: i64,
     seed_enabled: bool,
 ) -> Vec<GapAction> {
+    plan_gap_actions_with(
+        &mut |p, s| save_gap_ask_state(p, s),
+        state_path,
+        ask_report,
+        tenant_slots,
+        account,
+        now,
+        seed_enabled,
+    )
+}
+
+/// [`plan_gap_actions_at`] with the record writer injected, so the gate can
+/// fail the attempt-recording write alone and check what the pass's final
+/// write then puts on disk.
+fn plan_gap_actions_with(
+    save: &mut dyn FnMut(&std::path::Path, &GapAskState) -> bool,
+    state_path: &std::path::Path,
+    ask_report: &BindingGapReport,
+    tenant_slots: Option<&[uuid::Uuid]>,
+    account: Option<&str>,
+    now: i64,
+    seed_enabled: bool,
+) -> Vec<GapAction> {
     // No signed-in, paired account (see [`binding_gap_ask_account`]): there is
     // nobody to ask on behalf of, and the record is left exactly as it is.
     let Some(account) = account.map(str::trim).filter(|a| !a.is_empty()) else {
@@ -3362,18 +3663,21 @@ pub(crate) fn plan_gap_actions_at(
         })
         .collect();
 
-    // Phase 7: the seed attempt comes first, once per tenant per lapse. The
-    // attempt is PERSISTED here, before any `SeedDue` is returned: a record
-    // that cannot be written would re-arm the seed on every pass (one coord
-    // mint per pass), so on a failed write no seed is due and the tenant goes
-    // straight to the ask, which is harmless to repeat.
+    // Phase 7: the seed attempt comes first, once per tenant per lapse, plus
+    // a RE-attempt whenever the previous one ended transiently and its backoff
+    // has run (`seed_retry_after`). Each attempt is PERSISTED here, before any
+    // `SeedDue` is returned, and consumes the re-arm: a record that cannot be
+    // written would re-arm the seed on every pass (one coord mint per pass),
+    // so on a failed write no seed is due and the tenant goes straight to the
+    // ask, which is harmless to repeat. A crash mid-call leaves no re-arm, so
+    // it never produces a further attempt.
     //
     // A lapse already ASKED with no seed on record (`notified` without
     // `seed_attempted`) stays silent until it closes; the next lapse seeds.
     // A pre-Phase-7 build writes that shape, and so does a pass whose seed
     // write failed but whose ask write then landed: that lapse forgoes its
     // seed, the conservative direction.
-    let due: Vec<uuid::Uuid> = if seed_enabled {
+    let first_due: Vec<uuid::Uuid> = if seed_enabled {
         gaps.iter()
             .copied()
             .filter(|t| {
@@ -3385,55 +3689,81 @@ pub(crate) fn plan_gap_actions_at(
     } else {
         Vec::new()
     };
+    let retry_due: Vec<uuid::Uuid> = if seed_enabled {
+        gaps.iter()
+            .copied()
+            .filter(|t| state.record(t).is_some_and(|r| r.seed_retry_due(now)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let due: Vec<uuid::Uuid> = first_due.iter().chain(&retry_due).copied().collect();
     let seeds_recorded = !due.is_empty() && {
+        let before: Vec<(uuid::Uuid, Option<GapAskRecord>)> =
+            due.iter().map(|t| (*t, state.record(t).cloned())).collect();
         for t in &due {
-            state.entry(t, now).seed_attempted = true;
+            let rec = state.entry(t, now);
+            rec.seed_attempted = true;
+            rec.seed_retry_after = None;
+            // A legacy record re-armed from its outcome text counts as one
+            // transient failure, and is new-shape from here on.
+            rec.seed_transient_failures = Some(rec.seed_transient_failures.unwrap_or(1));
         }
-        let saved = save_gap_ask_state(state_path, &state) && {
+        let saved = save(state_path, &state) && {
             let back = load_gap_ask_state(state_path);
-            due.iter()
-                .all(|t| back.record(t).is_some_and(|r| r.seed_attempted))
+            due.iter().all(|t| {
+                back.record(t)
+                    .is_some_and(|r| r.seed_attempted && r.seed_retry_after.is_none())
+            })
         };
         if !saved {
             warn!(
                 "device_jwt_refresher: the binding-gap lapse record could not be written, so \
                  no seed is attempted this pass (an unrecorded attempt would repeat every pass)"
             );
-            for t in &due {
-                state.entry(t, now).seed_attempted = false;
+            for (t, prev) in before {
+                match prev {
+                    Some(r) => {
+                        state.tenants.insert(t.to_string(), r);
+                    }
+                    None => {
+                        state.entry(&t, now).seed_attempted = false;
+                    }
+                }
             }
         }
         saved
     };
 
     for tenant in gaps {
-        if state.record(&tenant).is_some_and(|r| r.notified) {
-            actions.push(GapAction::Silent(tenant));
-            continue;
-        }
-        if seeds_recorded && due.contains(&tenant) {
+        let seed_due = seeds_recorded && due.contains(&tenant);
+        if seed_due {
             actions.push(GapAction::SeedDue(tenant));
+            // The FIRST attempt withholds the ask until it has concluded. A
+            // re-attempt does not: the ask opens once, on the pass after the
+            // first failure, whether or not a retry is armed.
+            if first_due.contains(&tenant) {
+                continue;
+            }
+        }
+        if state.record(&tenant).is_some_and(|r| r.notified) {
+            if !seed_due {
+                actions.push(GapAction::Silent(tenant));
+            }
             continue;
         }
         // Coord's door said the binding is gone: asking a human to pair would
         // re-create it. Stay silent for the rest of this lapse.
         if state.record(&tenant).is_some_and(|r| r.seed_not_bound) {
-            actions.push(GapAction::Silent(tenant));
+            if !seed_due {
+                actions.push(GapAction::Silent(tenant));
+            }
             continue;
         }
         let (first_seen, reason) = {
             let rec = state.entry(&tenant, now);
             rec.notified = true;
-            rec.reason = if rec.seed_outcome.is_empty() {
-                BINDING_GAP_ASK_REASON.to_string()
-            } else {
-                format!(
-                    "{BINDING_GAP_ASK_REASON}; automatic seed through coord's per-binding \
-                     door: {}",
-                    rec.seed_outcome
-                )
-            };
-            (rec.first_seen, rec.reason.clone())
+            (rec.first_seen, binding_gap_ask_reason(&rec.seed_outcome))
         };
         warn!(
             "device_jwt_refresher: asking the operator ONCE to pair bound tenant {tenant} \
@@ -3445,7 +3775,7 @@ pub(crate) fn plan_gap_actions_at(
         });
     }
 
-    let _ = save_gap_ask_state(state_path, &state);
+    let _ = save(state_path, &state);
     actions
 }
 
@@ -3574,13 +3904,16 @@ fn settle_binding_gap_actions(
 // seed Phase 4 removed `pair-cli` for being unable to do safely.
 //
 // Rules this arm keeps:
-//   * once per tenant per lapse — the attempt is persisted by
-//     [`plan_gap_actions_at`] BEFORE [`seed_tenant_slot`] is called;
-//   * every non-success is a fall-back to the ask, never a retry: coord's
-//     `403 not_bound` / `403 presenter_not_device_owner` / `403 …` /
-//     `400` same-tenant / `409 binding_has_no_pairing_user` / `503`, a
-//     transport failure and an unusable body all end in
-//     [`SeedOutcome::describe`] text on the ask record;
+//   * every attempt is persisted by [`plan_gap_actions_at`] BEFORE
+//     [`seed_tenant_slot`] is called, and one call is one request;
+//   * every non-success falls back to the ask (opened once per lapse, and
+//     never for `403 not_bound`), with [`SeedOutcome::describe`] text on it;
+//   * a TERMINAL outcome ([`SeedOutcome::is_transient`] false — any 403,
+//     400, 404, 409, other 4xx, or a tenant mismatch) consumes the seed for
+//     the lapse; a TRANSIENT one (no presenter, transport, unusable body,
+//     store failure, 5xx / 401 / 408 / 429) re-arms it after
+//     [`seed_retry_backoff_secs`] — coord finding
+//     `f080c7b9-b438-4873-83da-85ad876d3225`;
 //   * the write is per-tenant and refuses a cross-tenant claim
 //     ([`crate::auth::AuthManager::store_tenant_device_jwt_expecting`]);
 //   * no `pair-cli`, no `machine-credential/exchange`, no Cognito bearer.
@@ -3613,6 +3946,36 @@ pub(crate) enum SeedOutcome {
 impl SeedOutcome {
     pub(crate) fn succeeded(&self) -> bool {
         matches!(self, SeedOutcome::Seeded | SeedOutcome::SlotAlreadyHeld)
+    }
+
+    /// Could a later attempt of the same seed succeed without anyone acting?
+    /// True re-arms the seed after [`seed_retry_backoff_secs`]; false consumes
+    /// it for the lapse (one ask, no further requests).
+    ///
+    /// * `NoPresenter` — the presenter slot may be refreshed later.
+    /// * `Transport`, 5xx, 408, 429 — coord or the path was unavailable.
+    /// * 401 — coord rejected the presenter credential, which the refresher
+    ///   replaces on its own; the backoff bounds the cost meanwhile.
+    /// * `BadResponse` — a 2xx with no usable token: a coord fault, nothing
+    ///   stored, so a backed-off re-attempt is safe.
+    /// * `PersistFailed` — the local store failed to read or write; a later
+    ///   pass may find it working. The backoff bounds the discarded mints.
+    ///
+    /// Terminal: every other refusal — any 403 (`not_bound`,
+    /// `presenter_not_device_owner`, `binding_user_not_device_owner`, …),
+    /// 400s, 404, 409 — and `TenantMismatch`, which repeating would not fix.
+    pub(crate) fn is_transient(&self) -> bool {
+        match self {
+            SeedOutcome::Seeded | SeedOutcome::SlotAlreadyHeld => false,
+            SeedOutcome::NoPresenter
+            | SeedOutcome::Transport(_)
+            | SeedOutcome::BadResponse(_)
+            | SeedOutcome::PersistFailed(_) => true,
+            SeedOutcome::Refused { status, .. } => {
+                *status >= 500 || matches!(*status, 401 | 408 | 429)
+            }
+            SeedOutcome::TenantMismatch { .. } => false,
+        }
     }
 
     /// Coord answered `403 not_bound`: the device is not bound to the tenant.
@@ -3823,16 +4186,35 @@ pub(crate) async fn seed_tenant_slot(
 }
 
 /// Persist what a seed attempt came to on the tenant's lapse record, so the
-/// fallback ask can say why. Best-effort; touches no other field.
+/// fallback ask can say why, and re-arm the seed when the outcome was
+/// transient ([`SeedOutcome::is_transient`]). Best-effort: a failed write
+/// leaves no re-arm, the conservative direction. Touches no ask field.
 pub(crate) fn record_seed_outcome_at(
     path: &std::path::Path,
     tenant: &uuid::Uuid,
     outcome: &SeedOutcome,
+    now: i64,
 ) {
     let mut state = load_gap_ask_state(path);
     if let Some(rec) = state.tenants.get_mut(&tenant.to_string()) {
         rec.seed_outcome = outcome.describe();
         rec.seed_not_bound = outcome.is_not_bound();
+        let prior = rec.seed_transient_failures.unwrap_or(0);
+        if outcome.is_transient() {
+            // A missing presenter made no request, so it does not lengthen
+            // the backoff of the next real failure.
+            let failures = if matches!(outcome, SeedOutcome::NoPresenter) {
+                prior
+            } else {
+                prior.saturating_add(1)
+            };
+            rec.seed_transient_failures = Some(failures);
+            rec.seed_retry_after =
+                Some(now.saturating_add(seed_retry_backoff_secs(outcome, failures)));
+        } else {
+            rec.seed_transient_failures = Some(0);
+            rec.seed_retry_after = None;
+        }
         let _ = save_gap_ask_state(path, &state);
     }
 }
@@ -3846,6 +4228,7 @@ async fn run_due_seeds(
     device_id: &str,
     actions: &[GapAction],
     state_path: Option<&std::path::Path>,
+    now: i64,
 ) -> Vec<(uuid::Uuid, SeedOutcome)> {
     let mut results = Vec::new();
     for action in actions {
@@ -3860,16 +4243,35 @@ async fn run_due_seeds(
                  per-binding door ({})",
                 outcome.describe()
             );
+        } else if outcome.is_transient() {
+            // A missing presenter is re-checked every pass; say so once per
+            // streak rather than every five minutes.
+            let repeat_no_presenter = matches!(outcome, SeedOutcome::NoPresenter)
+                && state_path
+                    .map(load_gap_ask_state)
+                    .and_then(|s| s.record(tenant).map(|r| r.seed_outcome.clone()))
+                    .is_some_and(|prev| prev == SeedOutcome::NoPresenter.describe());
+            let msg = format!(
+                "device_jwt_refresher: seeding bound tenant {tenant} through coord's \
+                 per-binding door did not succeed — {}; the outcome is transient, so the \
+                 seed is re-armed (the operator ask, if not yet open, follows on the next pass)",
+                outcome.describe()
+            );
+            if repeat_no_presenter {
+                debug!("{msg}");
+            } else {
+                warn!("{msg}");
+            }
         } else {
             warn!(
                 "device_jwt_refresher: seeding bound tenant {tenant} through coord's \
-                 per-binding door did not succeed — {}; the operator ask follows on the \
-                 next pass (no retry this lapse)",
+                 per-binding door did not succeed — {}; the refusal is terminal, so the \
+                 operator ask follows on the next pass (no retry this lapse)",
                 outcome.describe()
             );
         }
         if let Some(path) = state_path {
-            record_seed_outcome_at(path, tenant, &outcome);
+            record_seed_outcome_at(path, tenant, &outcome, now);
         }
         results.push((*tenant, outcome));
     }
@@ -4578,11 +4980,14 @@ pub struct CoordCredentialStatus {
     pub pinned_tenant: bool,
     /// The state-specific WHY the sentence ([`Self::composed_reason`] or the
     /// posture's fixed [`CoordCredentialPosture::message`]) cannot carry, or
-    /// `None`. Set in two shapes: on `Dark(NoDefaultBinding)`, the heal's
+    /// `None`. Set in four shapes: on `Dark(NoDefaultBinding)`, the heal's
     /// refusal reason, which names the guard that refused — so a state that
-    /// outlives one tick says which guard, as the plan asks; and on an
+    /// outlives one tick says which guard, as the plan asks; on an
     /// ANSWERING posture, the note that no default binding exists while the
-    /// legacy slot still serves unpinned sessions (review finding 3).
+    /// legacy slot still serves unpinned sessions (review finding 3); and,
+    /// when no arm set one, [`recovery_detail`]'s text — the missing
+    /// recoveries on `unrefreshable`, and on an answering posture the warning
+    /// that no automatic recovery is left.
     pub detail: Option<String>,
 }
 
@@ -4992,7 +5397,13 @@ pub(crate) fn derive_and_publish_posture(
     pins: PosturePinInputs,
     now: i64,
 ) -> Option<PostureTransition> {
-    derive_and_publish_posture_with(observations, pins, &default_binding_verdict(), now)
+    derive_and_publish_posture_core(
+        observations,
+        pins,
+        &default_binding_verdict(),
+        &recovery_inventory(),
+        now,
+    )
 }
 
 /// [`derive_and_publish_posture`] with the default-binding verdict supplied
@@ -5001,6 +5412,24 @@ pub(crate) fn derive_and_publish_posture_with(
     observations: &[SlotObservation],
     pins: PosturePinInputs,
     default_binding: &DefaultBindingVerdict,
+    now: i64,
+) -> Option<PostureTransition> {
+    derive_and_publish_posture_core(
+        observations,
+        pins,
+        default_binding,
+        &RecoveryInventory::UNKNOWN,
+        now,
+    )
+}
+
+/// [`derive_and_publish_posture_with`] with the [`RecoveryInventory`] supplied
+/// too: the inventory fills `detail` when no arm set one ([`recovery_detail`]).
+pub(crate) fn derive_and_publish_posture_core(
+    observations: &[SlotObservation],
+    pins: PosturePinInputs,
+    default_binding: &DefaultBindingVerdict,
+    inventory: &RecoveryInventory,
     now: i64,
 ) -> Option<PostureTransition> {
     /// One entry in the `worst` fold, carrying everything the publish needs.
@@ -5111,6 +5540,11 @@ pub(crate) fn derive_and_publish_posture_with(
             // cause.
             if c.detail.is_none() && c.posture.can_answer() {
                 c.detail = binding_note.clone();
+            }
+            // What recovery is missing (P2.1 on `unrefreshable`; P2.3 as a
+            // warning on an answering posture), when nothing above said more.
+            if c.detail.is_none() {
+                c.detail = recovery_detail(c.posture, inventory);
             }
             c
         });
@@ -5256,7 +5690,12 @@ fn derive_and_publish_legacy_posture(
     pins: PosturePinInputs,
     app: Option<&tauri::AppHandle>,
 ) {
-    let obs = legacy_slot_observation(auth_manager.probe_access_token());
+    let read = auth_manager.probe_access_token();
+    // A runner holding no credential at all (never paired, a guest tier) has
+    // nothing an outage can take away, so it is not warned about one.
+    let holds_credential = matches!(read, crate::secure_storage::StoredTokenRead::Present(_));
+    record_recovery_inventory(RecoveryInventory::read(auth_manager), holds_credential);
+    let obs = legacy_slot_observation(read);
     if let Some(transition) =
         derive_and_publish_posture(&[obs], pins, chrono::Utc::now().timestamp())
     {
@@ -5461,6 +5900,10 @@ pub(crate) async fn refresh_tenant_slots(
     if tenants.is_empty() {
         return outcomes;
     }
+    // Before either posture publish below reads it, so the boot publish
+    // already carries a missing-recovery warning (P2.3).
+    // Tenant slots exist, so this runner holds (or held) a credential.
+    record_recovery_inventory(RecoveryInventory::read(auth_manager), true);
     let mut health: Vec<TenantSlotHealthRow> = Vec::with_capacity(tenants.len());
     // Phase 1 of the coord-credential-posture plan: what each slot HELD when
     // this pass looked at it — `(tenant, exp, present, unknown)`, pushed
@@ -5758,6 +6201,133 @@ pub(crate) async fn refresh_tenant_slots(
     outcomes
 }
 
+/// The refusal a failed `machine-credential/exchange` names, read from web's
+/// 4xx body.
+///
+/// Since qontinui-web#2156 web keeps its own `code` (`coord_mint_rejected` when
+/// coord refused the mint) and adds coord's refusal as `coord_code` and
+/// `coord_reason`. Web's deployed error handler spreads those `detail` fields
+/// to the TOP level of the body. A FastAPI app without that handler nests them
+/// under `detail`. Both shapes are read, the top level first.
+///
+/// Only a code-shaped value (`[a-z][a-z0-9_]{0,63}`) is kept, so an upstream
+/// sentence or a proxy's HTML page never reaches the log as a code.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ExchangeRefusal {
+    /// Web's own refusal code (`coord_mint_rejected`, `device_credential_revoked`,
+    /// ...), from `code`, else from `error`.
+    pub(crate) code: Option<String>,
+    /// Coord's refusal code, when web relayed one (`owner_not_member`, ...).
+    pub(crate) coord_code: Option<String>,
+    /// Coord's refusal reason, when web relayed one (`no_membership`, ...).
+    pub(crate) coord_reason: Option<String>,
+}
+
+/// A body larger than this is not a refusal envelope; it is not parsed.
+const EXCHANGE_REFUSAL_BODY_MAX: usize = 16 * 1024;
+
+fn is_refusal_code(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Read an [`ExchangeRefusal`] from a failed exchange's body. A body that is
+/// not JSON, too large, or carries no code-shaped field yields the default
+/// (every field `None`), never an error.
+pub(crate) fn parse_exchange_refusal(body: &str) -> ExchangeRefusal {
+    if body.len() > EXCHANGE_REFUSAL_BODY_MAX {
+        return ExchangeRefusal::default();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ExchangeRefusal::default();
+    };
+    let objects: Vec<&serde_json::Map<String, serde_json::Value>> = [
+        value.as_object(),
+        value.get("detail").and_then(|d| d.as_object()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let field = |name: &str| {
+        objects.iter().find_map(|o| {
+            o.get(name)
+                .and_then(|v| v.as_str())
+                .filter(|v| is_refusal_code(v))
+                .map(str::to_owned)
+        })
+    };
+    ExchangeRefusal {
+        // `error` carries the same code on every web refusal; a body whose
+        // `detail` was a plain string (a 503) has only `error`.
+        code: field("code").or_else(|| field("error")),
+        coord_code: field("coord_code"),
+        coord_reason: field("coord_reason"),
+    }
+}
+
+/// The log line for a failed exchange: `(is_warning, message)`.
+///
+/// `owner_not_member` is a WARNING with its remedy, because it cannot be
+/// repaired from this device: coord refuses to mint for a device whose owner
+/// is no longer a member of its tenant. Every other refusal is INFO, as
+/// before, with whichever codes the body named.
+pub(crate) fn exchange_refusal_log(
+    status: reqwest::StatusCode,
+    refusal: &ExchangeRefusal,
+) -> (bool, String) {
+    let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_owned());
+    if refusal.coord_code.as_deref() == Some("owner_not_member") {
+        (
+            true,
+            format!(
+                "device_jwt_refresher: dmk exchange got HTTP {status} (code={}, \
+                 coord_code=owner_not_member, coord_reason={}) — the device owner is no \
+                 longer a member of this device's tenant; a tenant admin must restore that \
+                 membership (existing JWT preserved)",
+                shown(&refusal.code),
+                shown(&refusal.coord_reason),
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "device_jwt_refresher: dmk exchange got HTTP {status} (code={}, coord_code={}, \
+                 coord_reason={}) — no recovery this path (existing JWT preserved)",
+                shown(&refusal.code),
+                shown(&refusal.coord_code),
+                shown(&refusal.coord_reason),
+            ),
+        )
+    }
+}
+
+/// Read a failed exchange's body, at most [`EXCHANGE_REFUSAL_BODY_MAX`] + 1
+/// bytes, so a misbehaving upstream cannot make the runner buffer an
+/// unbounded body. An over-cap or unreadable body comes back as `""`, which
+/// [`parse_exchange_refusal`] reads as no refusal codes.
+async fn read_exchange_refusal_body(mut resp: reqwest::Response) -> String {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > EXCHANGE_REFUSAL_BODY_MAX as u64)
+    {
+        return String::new();
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        buf.extend_from_slice(&chunk);
+        if buf.len() > EXCHANGE_REFUSAL_BODY_MAX {
+            return String::new();
+        }
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
 /// `POST {web_base}/api/v1/devices/{device_id}/machine-credential/exchange`
 /// (header `X-Device-Machine-Key: <dmk_>`, no body). This is what lets a
 /// runner offline longer than BOTH the device-JWT TTL (so 4a self-refresh is
@@ -5837,12 +6407,15 @@ pub(crate) async fn try_device_machine_key_exchange(
     if !resp.status().is_success() {
         // 401/403 (revoked/expired/mismatch), 503 (web COORD_ADMIN_SECRET
         // unset), anything else → no recovery this path. REPLACE-not-REVOKE:
-        // the existing JWT is left untouched.
-        info!(
-            "device_jwt_refresher: dmk exchange got HTTP {} — no recovery this path \
-             (existing JWT preserved)",
-            resp.status()
-        );
+        // the existing JWT is left untouched. The body names WHICH refusal it
+        // was (web's `code`, and coord's `coord_code` / `coord_reason` when
+        // coord refused the mint), and the remedies differ, so log them.
+        let status = resp.status();
+        let refusal = parse_exchange_refusal(&read_exchange_refusal_body(resp).await);
+        match exchange_refusal_log(status, &refusal) {
+            (true, line) => warn!("{line}"),
+            (false, line) => info!("{line}"),
+        }
         return None;
     }
     let body: DeviceRefreshResponse = match resp.json().await {
@@ -6152,6 +6725,168 @@ pub(crate) fn unpaired_bail_progress(verdict: &DefaultBindingVerdict) -> PairPro
 static DEFAULT_BINDING_VERDICT: std::sync::Mutex<Option<DefaultBindingVerdict>> =
     std::sync::Mutex::new(None);
 
+// ============================================================================
+// Recovery inventory — which no-human recoveries this runner holds.
+// ============================================================================
+
+/// `/health` `coordCredential.detail` token: no Cognito session is stored, so
+/// the refresher cannot re-mint a device JWT through `pair-cli`.
+pub(crate) const MISSING_COGNITO_SESSION: &str = "no_cognito_session";
+/// `/health` `coordCredential.detail` token: no device machine key (`dmk_`) is
+/// stored, so the cold-start exchange cannot run.
+pub(crate) const MISSING_DEVICE_MACHINE_KEY: &str = "no_device_machine_key";
+/// Which automatic (no-human) recoveries this runner holds, read from secure
+/// storage at the start of each slot pass. `None` on a field is UNKNOWN: the
+/// store could not be read. An UNKNOWN never produces a token.
+///
+/// Whether a browser can be opened is deliberately NOT probed here: a launcher
+/// on PATH does not prove a browser will open (on a display with no registered
+/// browser it fails anyway), so the signal is the launch result itself, which
+/// the pending sign-in records (`cognito::pending_sign_in`).
+///
+/// Plan 2026-11-15-headless-runner-recovers-its-coord-credential-without-a-human,
+/// P2.1 (the tokens on `unrefreshable`) and P2.3 (the warning while the
+/// credential still answers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RecoveryInventory {
+    pub cognito_session: Option<bool>,
+    pub device_machine_key: Option<bool>,
+}
+
+impl RecoveryInventory {
+    /// Nothing known: what a process that has not run a slot pass reports.
+    pub(crate) const UNKNOWN: RecoveryInventory = RecoveryInventory {
+        cognito_session: None,
+        device_machine_key: None,
+    };
+
+    /// Read the inventory from `auth_manager`'s store.
+    pub(crate) fn read(auth_manager: &crate::auth::AuthManager) -> Self {
+        // One store load: an unreadable store is UNKNOWN for both, never absent.
+        match auth_manager.recovery_holdings() {
+            Ok((cognito_session, device_machine_key)) => Self {
+                cognito_session: Some(cognito_session),
+                device_machine_key: Some(device_machine_key),
+            },
+            Err(_) => Self::UNKNOWN,
+        }
+    }
+
+    /// The tokens naming each recovery this runner is KNOWN to lack, in a
+    /// fixed order. Empty when nothing is known to be missing.
+    pub(crate) fn missing(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.cognito_session == Some(false) {
+            out.push(MISSING_COGNITO_SESSION);
+        }
+        if self.device_machine_key == Some(false) {
+            out.push(MISSING_DEVICE_MACHINE_KEY);
+        }
+        out
+    }
+
+    /// `true` when BOTH automatic recoveries are known to be absent: once the
+    /// device JWT expires, only a human sign-in brings the credential back.
+    pub(crate) fn needs_a_human_after_expiry(&self) -> bool {
+        self.cognito_session == Some(false) && self.device_machine_key == Some(false)
+    }
+}
+
+/// The `detail` for a posture, from the recovery inventory, when no arm set
+/// one. On `unrefreshable` it names every recovery known to be missing (P2.1);
+/// on an ANSWERING posture it warns only when both automatic recoveries are
+/// absent, so the operator hears it before the outage rather than during it
+/// (P2.3). Every other posture, and an inventory with nothing known missing,
+/// gets `None`.
+pub(crate) fn recovery_detail(
+    posture: CoordCredentialPosture,
+    inventory: &RecoveryInventory,
+) -> Option<String> {
+    let missing = inventory.missing();
+    if missing.is_empty() {
+        return None;
+    }
+    let tokens = missing.join(", ");
+    if posture == CoordCredentialPosture::Unrefreshable {
+        return Some(format!("missing recoveries: {tokens}"));
+    }
+    if posture.can_answer() && inventory.needs_a_human_after_expiry() {
+        return Some(format!(
+            "missing recoveries: {tokens} — the next outage longer than the device-JWT \
+             lifetime (~4 h) needs a human sign-in"
+        ));
+    }
+    None
+}
+
+/// The recorded inventory. Process-wide in a build; per THREAD under test, so
+/// one test's pass cannot colour another test's posture. The cost of that
+/// split: a `multi_thread` tokio test that records on one worker and publishes
+/// from another reads UNKNOWN where production would read the recorded value,
+/// so a test of the recorded path must stay on one thread (`#[tokio::test]`'s
+/// default current-thread runtime) or call `derive_and_publish_posture_core`.
+#[cfg(not(test))]
+static RECOVERY_INVENTORY: std::sync::Mutex<Option<(RecoveryInventory, bool)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static RECOVERY_INVENTORY: std::cell::Cell<Option<(RecoveryInventory, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Swap the recorded `(inventory, holds_credential)`, returning the previous pair.
+fn replace_recovery_inventory(
+    inventory: (RecoveryInventory, bool),
+) -> Option<(RecoveryInventory, bool)> {
+    #[cfg(not(test))]
+    {
+        RECOVERY_INVENTORY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(inventory)
+    }
+    #[cfg(test)]
+    {
+        RECOVERY_INVENTORY.with(|cell| cell.replace(Some(inventory)))
+    }
+}
+
+/// The inventory the latest slot pass recorded, or
+/// [`RecoveryInventory::UNKNOWN`] before the first.
+pub(crate) fn recovery_inventory() -> RecoveryInventory {
+    #[cfg(not(test))]
+    let recorded = *RECOVERY_INVENTORY.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    let recorded = RECOVERY_INVENTORY.with(std::cell::Cell::get);
+    recorded.map_or(RecoveryInventory::UNKNOWN, |(inventory, _)| inventory)
+}
+
+/// Record `inventory`, logging a warning when a runner that holds a credential
+/// first shows, or newly shows, that no automatic recovery is left (P2.3: a
+/// boot-time warning, not only an outage-time error). The dedupe is on the
+/// PAIR, so a runner first seen unpaired that then pairs with no recovery is
+/// still warned. Returns whether it warned.
+pub(crate) fn record_recovery_inventory(
+    inventory: RecoveryInventory,
+    holds_credential: bool,
+) -> bool {
+    let previous = replace_recovery_inventory((inventory, holds_credential));
+    if previous == Some((inventory, holds_credential)) {
+        return false;
+    }
+    let warn_now = holds_credential && inventory.needs_a_human_after_expiry();
+    if warn_now {
+        warn!(
+            "device_jwt_refresher: this runner holds neither a Cognito session nor a device \
+             machine key ({}); the next outage longer than the device-JWT lifetime (~4 h) \
+             needs a human sign-in",
+            inventory.missing().join(", ")
+        );
+    }
+    warn_now
+}
+
 /// The most recent MEASURED verdict, or `Unknown` before any tick measured one.
 /// Read by [`derive_and_publish_posture`].
 pub(crate) fn default_binding_verdict() -> DefaultBindingVerdict {
@@ -6196,6 +6931,9 @@ pub(crate) fn publish_default_binding_verdict(verdict: DefaultBindingVerdict) {
 async fn heal_vanished_binding_store() {
     let verdict = match spawn_blocking_tracked(|| {
         let heal = qontinui_runner_lib::pair::heal_vanished_paired_user();
+        if heal.wrote() {
+            crate::commands::web_integration::notify_tenant_bindings_changed();
+        }
         let census = matches!(heal, qontinui_runner_lib::pair::PairedUserHeal::Refused(_))
             .then(qontinui_runner_lib::pair::held_credential_census);
         classify_default_binding(&heal, census.as_ref())
@@ -6327,9 +7065,10 @@ async fn refresher_loop(
         // pass's answer.
         let gap_report = binding_gaps_from(&sweep_inputs);
         publish_binding_gaps(gap_report.clone());
-        // D3 (Phase 4, as revised by the route-around review): act on that
-        // report by ASKING the operator once per tenant per lapse — never by
-        // minting. The ask is driven by the act-grade twin of the report (a
+        // D3 (Phase 4, as revised by the route-around review, plus Phase 7):
+        // act on that report by seeding once per tenant per lapse through
+        // coord's per-binding door (`run_due_seeds` below — never pair-cli),
+        // then, if no slot appeared, ASKING the operator once. The ask is driven by the act-grade twin of the report (a
         // sidecar inside BINDING_GAP_ASK_MAX_AGE_SECS), is persisted, and is
         // read back by the UI through `get_binding_gap_asks`; the event below
         // is only a nudge. A lapse that closes because a slot now exists
@@ -6370,6 +7109,7 @@ async fn refresher_loop(
                 did,
                 &gap_actions,
                 binding_gap_ask_path().as_deref(),
+                chrono::Utc::now().timestamp(),
             )
             .await;
         }
@@ -6713,7 +7453,7 @@ async fn refresher_loop(
                     DEAD_SLOT_SKIP_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
 
-                let machine_tenant = crate::session::dual_write::resolve_active_tenant_id();
+                let machine_tenant = crate::session::tenant_pin::resolve_tenant_pin().pinned();
                 let dmk_device_id = std::env::var("QONTINUI_MACHINE_ID")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -7722,7 +8462,7 @@ mod try_refresh_once_tests {
         // device-JWT has no tenant claim, AND the caller-injected
         // `machine_tenant` is `None`. (`try_refresh_once` no longer reads
         // `~/.qontinui` itself — the prod loop passes
-        // `resolve_active_tenant_id()`, tests inject directly — so this is
+        // `tenant_pin::resolve_tenant_pin().pinned()`, tests inject directly — so this is
         // hermetic on any host.) All three sources absent → the refresher MUST
         // bail with KeptExisting: no HTTP call, JWT untouched — the same
         // warn-and-keep path as before the fallback chain.
@@ -8270,10 +9010,13 @@ mod tenant_slot_refresh_tests {
         qontinui_runner_lib::pair::CoordBoundTenantsRead::Unknown("test: sidecar not read")
     }
 
+    /// A distinct test tenant per `n` in 0..16. 0..=5 keep their historical
+    /// `a`..`f` spelling; 6..=15 continue with the hex digits `0`..`9`.
     fn tenant(n: u8) -> uuid::Uuid {
+        assert!(n < 16, "tenant(n) supports n in 0..16, got {n}");
+        let c = char::from_digit((u32::from(n) + 10) % 16, 16).expect("hex digit");
         uuid::Uuid::parse_str(&format!(
-            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}",
-            c = (b'a' + n) as char
+            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}"
         ))
         .expect("valid uuid")
     }
@@ -12658,9 +13401,9 @@ mod tenant_slot_refresh_tests {
 
     /// REVIEW MAJOR 1 (and the headless half of MAJOR 2) — the runner never
     /// runs `pair-cli` to seed a bound tenant's slot. Coord's pairing write
-    /// re-points `coord.devices.tenant_id` and upserts `coord.tenant_devices`,
-    /// so a headless per-tenant pair would move this device's home tenant and
-    /// silently undo a coord-side unbind. The only `pair-cli` call in this
+    /// upserts `coord.tenant_devices`, so a headless per-tenant pair would
+    /// silently undo a coord-side unbind (it also re-pointed
+    /// `coord.devices.tenant_id` until qontinui-coord#3457). The only `pair-cli` call in this
     /// module is the pre-existing default-tenant refresh in
     /// [`try_refresh_once`]; a second one is the removed Arm A coming back.
     /// Reverse only through the coord door the plan's Phase 6 specifies —
@@ -12684,8 +13427,8 @@ mod tenant_slot_refresh_tests {
             1,
             "{calls:?}: exactly one pair-cli call site (try_refresh_once, the default \
              tenant) — a second one re-introduces the headless per-tenant seed the \
-             route-around review removed (it re-points coord.devices.tenant_id and \
-             re-creates bindings)"
+             route-around review removed (it re-creates bindings an operator \
+             removed)"
         );
         assert!(
             calls[0].starts_with(concat!(
@@ -12708,7 +13451,7 @@ mod tenant_slot_refresh_tests {
                 !src.lines()
                     .map(str::trim_start)
                     .any(|l| !l.starts_with("//") && l.contains(other)),
-                "the refresher must not call {other} — it re-points coord.devices.tenant_id"
+                "the refresher must not call {other} — it re-creates removed bindings"
             );
         }
         // Nor a hand-rolled request to the route: production code (everything
@@ -12741,7 +13484,7 @@ mod tenant_slot_refresh_tests {
             notified(&actions)[0]["reason"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("re-points this device's home tenant"),
+                .contains("re-creates the binding"),
             "the ask says WHY a human is needed"
         );
     }
@@ -13125,10 +13868,7 @@ mod tenant_slot_refresh_tests {
         let on_disk = load_gap_ask_state(&path);
         for t in [a, b] {
             let rec = on_disk.tenants.get(&t.to_string()).expect("record on disk");
-            assert!(
-                rec.notified && rec.first_seen > 0 && !rec.reason.is_empty(),
-                "{rec:?}"
-            );
+            assert!(rec.notified && rec.first_seen > 0, "{rec:?}");
         }
         assert_eq!(
             notified(&all)[0]["cta"],
@@ -13212,8 +13952,10 @@ mod tenant_slot_refresh_tests {
     }
 
     /// The lapse record round-trips, a corrupt one fails SOFT toward "nobody
-    /// asked yet", and a record written by the pre-review build (which also
-    /// carried `mint_attempted` and no `reason`) still loads and still serves.
+    /// asked yet", and a record written by an older build (one that carried
+    /// `mint_attempted`, or a stored `reason` with since-corrected text) still
+    /// loads and serves TODAY's [`BINDING_GAP_ASK_REASON`] in place of that
+    /// stored `reason`, followed by the record's own `seed_outcome`.
     #[test]
     fn a_corrupt_or_legacy_lapse_record_fails_soft() {
         let path = gap_state_path("corrupt");
@@ -13225,7 +13967,7 @@ mod tenant_slot_refresh_tests {
             GapAskRecord {
                 notified: true,
                 first_seen: 1_800_000_000,
-                reason: "r".into(),
+                seed_outcome: "o".into(),
                 ..Default::default()
             },
         );
@@ -13244,6 +13986,20 @@ mod tenant_slot_refresh_tests {
             .expect("known");
         assert_eq!(open.len(), 1, "{open:?}");
         assert_eq!(open[0]["reason"], serde_json::json!(BINDING_GAP_ASK_REASON));
+
+        let stale = format!(
+            r#"{{"account":"acct-a","tenants":{{"{}":{{"notified":true,"first_seen":7,"reason":"it also re-points this device's home tenant","seed_outcome":"refused"}}}}}}"#,
+            tenant(3)
+        );
+        std::fs::write(&path, stale).expect("stale reason");
+        let open = open_binding_gap_asks(&path, &known(&[tenant(3)]), Some(&[]), Some(ACCT))
+            .expect("known");
+        assert_eq!(
+            open[0]["reason"],
+            serde_json::json!(binding_gap_ask_reason("refused")),
+            "an open ask shows today's BINDING_GAP_ASK_REASON, not the reason stored by the \
+             build that opened it"
+        );
     }
 
     /// [`measured_gaps`] is the single UNKNOWN gate for the whole phase.
@@ -13930,6 +14686,157 @@ mod device_machine_key_exchange_tests {
             mgr.get_access_token().unwrap(),
             existing,
             "REPLACE-not-REVOKE: existing JWT must be UNCHANGED after a 403"
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_owner_not_member_returns_none_and_preserves_jwt() {
+        // qontinui-web#2156: coord's `owner_not_member` refusal reaches the
+        // runner in the body. The exchange still fails closed: None, and the
+        // existing JWT is untouched. The body is in web's deployed shape, with
+        // the `detail` fields spread to the top level.
+        let existing = synth_jwt(chrono::Utc::now().timestamp() + 30 * 60);
+        let mgr = setup("dmk_owner_not_member", Some("dmk_live"), Some(&existing));
+        let body = serde_json::json!({
+            "error": "coord_mint_rejected",
+            "code": "coord_mint_rejected",
+            "coord_code": "owner_not_member",
+            "coord_reason": "no_membership",
+            "message": "The device owner is not a member of the device's tenant.",
+        })
+        .to_string();
+        let (base, cap, _shutdown) = spawn_mock(StatusCode::FORBIDDEN, body);
+
+        let got = try_device_machine_key_exchange(&mgr, &base, DID, None).await;
+        assert!(got.is_none(), "owner_not_member → None");
+        assert_eq!(*cap.hits.lock().unwrap(), 1, "attempted exactly once");
+        assert_eq!(
+            mgr.get_access_token().unwrap(),
+            existing,
+            "REPLACE-not-REVOKE: existing JWT must be UNCHANGED after owner_not_member"
+        );
+    }
+
+    #[test]
+    fn refusal_reads_web_spread_top_level_shape() {
+        let body = r#"{"error":"coord_mint_rejected","code":"coord_mint_rejected","coord_code":"owner_not_member","coord_reason":"no_membership","message":"x","timestamp":1.0,"path":"/p"}"#;
+        assert_eq!(
+            parse_exchange_refusal(body),
+            ExchangeRefusal {
+                code: Some("coord_mint_rejected".into()),
+                coord_code: Some("owner_not_member".into()),
+                coord_reason: Some("no_membership".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_reads_nested_detail_shape() {
+        let body = r#"{"detail":{"error":"coord_mint_rejected","code":"coord_mint_rejected","coord_code":"revoked"}}"#;
+        assert_eq!(
+            parse_exchange_refusal(body),
+            ExchangeRefusal {
+                code: Some("coord_mint_rejected".into()),
+                coord_code: Some("revoked".into()),
+                coord_reason: None,
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_reads_web_own_code_without_coord_fields() {
+        let body = r#"{"error":"device_credential_revoked","code":"device_credential_revoked","message":"Revoked."}"#;
+        assert_eq!(
+            parse_exchange_refusal(body),
+            ExchangeRefusal {
+                code: Some("device_credential_revoked".into()),
+                coord_code: None,
+                coord_reason: None,
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_drops_values_that_are_not_code_shaped() {
+        // A sentence, an upper-case token, an over-long token and a non-string
+        // are never logged as a code.
+        let long = "a".repeat(65);
+        let body = serde_json::json!({
+            "code": "Coord rejected the mint.",
+            "coord_code": long,
+            "coord_reason": 42,
+            "detail": { "coord_code": "NOT_A_CODE" },
+        })
+        .to_string();
+        assert_eq!(parse_exchange_refusal(&body), ExchangeRefusal::default());
+    }
+
+    #[test]
+    fn refusal_of_a_non_json_or_oversized_body_is_empty() {
+        assert_eq!(
+            parse_exchange_refusal("<html>502 Bad Gateway</html>"),
+            ExchangeRefusal::default()
+        );
+        assert_eq!(parse_exchange_refusal(""), ExchangeRefusal::default());
+        let oversized = format!(
+            r#"{{"code":"coord_mint_rejected","pad":"{}"}}"#,
+            "x".repeat(EXCHANGE_REFUSAL_BODY_MAX)
+        );
+        assert_eq!(
+            parse_exchange_refusal(&oversized),
+            ExchangeRefusal::default()
+        );
+    }
+
+    #[test]
+    fn owner_not_member_logs_a_warning_naming_the_remedy() {
+        let refusal = ExchangeRefusal {
+            code: Some("coord_mint_rejected".into()),
+            coord_code: Some("owner_not_member".into()),
+            coord_reason: Some("no_membership".into()),
+        };
+        let (warn, line) = exchange_refusal_log(StatusCode::FORBIDDEN, &refusal);
+        assert!(warn, "owner_not_member is a warning");
+        assert!(line.contains("HTTP 403"), "{line}");
+        assert!(line.contains("code=coord_mint_rejected"), "{line}");
+        assert!(line.contains("coord_reason=no_membership"), "{line}");
+        assert!(
+            line.contains("a tenant admin must restore that membership"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn other_refusals_log_info_with_their_codes() {
+        let refusal = ExchangeRefusal {
+            code: Some("coord_mint_rejected".into()),
+            coord_code: Some("revoked".into()),
+            coord_reason: None,
+        };
+        let (warn, line) = exchange_refusal_log(StatusCode::FORBIDDEN, &refusal);
+        assert!(!warn, "a revoked refusal stays info");
+        assert!(
+            line.contains("code=coord_mint_rejected, coord_code=revoked, coord_reason=-"),
+            "{line}"
+        );
+        assert!(!line.contains("tenant admin"), "{line}");
+
+        let (warn, line) =
+            exchange_refusal_log(StatusCode::SERVICE_UNAVAILABLE, &ExchangeRefusal::default());
+        assert!(!warn);
+        assert!(
+            line.contains("HTTP 503") && line.contains("code=-, coord_code=-, coord_reason=-"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn refusal_code_falls_back_to_error() {
+        // A 503 whose `detail` was a plain string carries only `error`.
+        let body = r#"{"error":"service_unavailable","message":"Coord bridge disabled."}"#;
+        assert_eq!(
+            parse_exchange_refusal(body).code.as_deref(),
+            Some("service_unavailable")
         );
     }
 
@@ -14670,10 +15577,13 @@ mod tenant_seed_arm_tests {
         chrono::Utc::now().timestamp() + 3600
     }
 
+    /// A distinct test tenant per `n` in 0..16. 0..=5 keep their historical
+    /// `a`..`f` spelling; 6..=15 continue with the hex digits `0`..`9`.
     fn tenant(n: u8) -> uuid::Uuid {
+        assert!(n < 16, "tenant(n) supports n in 0..16, got {n}");
+        let c = char::from_digit((u32::from(n) + 10) % 16, 16).expect("hex digit");
         uuid::Uuid::parse_str(&format!(
-            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}",
-            c = (b'a' + n) as char
+            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}"
         ))
         .expect("valid uuid")
     }
@@ -14821,6 +15731,7 @@ mod tenant_seed_arm_tests {
                 status: 503,
                 code: "bindings_unreadable".into(),
             },
+            now,
         );
         let second = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 60, true);
         let asks = notified(&second);
@@ -14829,7 +15740,7 @@ mod tenant_seed_arm_tests {
         assert!(reason.contains("per-binding door"), "{reason}");
         assert!(reason.contains("HTTP 503"), "{reason}");
 
-        // And never a second seed or a second ask in the same lapse.
+        // And no second seed inside the backoff, nor a second ask.
         let third = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 120, true);
         assert_eq!(third, vec![GapAction::Silent(t)]);
     }
@@ -14863,6 +15774,7 @@ mod tenant_seed_arm_tests {
                 status: 403,
                 code: "not_bound".into(),
             },
+            now,
         );
         for k in 1..4 {
             let pass = plan_gap_actions_at(
@@ -15081,7 +15993,7 @@ mod tenant_seed_arm_tests {
         assert_eq!(planned, vec![GapAction::SeedDue(ok_t)]);
 
         let (base, seen, stop) = spawn_mock(200, None);
-        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path)).await;
+        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path), 1_800_000_000).await;
         let _ = stop.send(());
         assert_eq!(results, vec![(ok_t, SeedOutcome::Seeded)]);
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -15114,7 +16026,7 @@ mod tenant_seed_arm_tests {
             403,
             Some(r#"{"code":"not_bound","error":"not_bound"}"#.into()),
         );
-        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path)).await;
+        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path), 1_800_000_000).await;
         let _ = stop.send(());
         assert!(results[0].1.is_not_bound(), "{results:?}");
         assert!(upstream_signal_for(Some(&nb_t.to_string())).consecutive_rejections > 0);
@@ -15123,7 +16035,15 @@ mod tenant_seed_arm_tests {
 
         // Actions with no SeedDue make no request.
         let (base, seen, stop) = spawn_mock(200, None);
-        let none = run_due_seeds(&mgr, &base, DID, &[GapAction::Silent(nb_t)], Some(&path)).await;
+        let none = run_due_seeds(
+            &mgr,
+            &base,
+            DID,
+            &[GapAction::Silent(nb_t)],
+            Some(&path),
+            1_800_000_000,
+        )
+        .await;
         let _ = stop.send(());
         assert!(none.is_empty());
         assert!(seen.lock().unwrap().is_empty());
@@ -15166,8 +16086,449 @@ mod tenant_seed_arm_tests {
         assert_eq!(seed_refusal_code(r#"{"error":"forced"}"#), "forced");
     }
 
-    /// The arm must never reach for `pair-cli` (it re-points the device's home
-    /// tenant and re-creates bindings): its only request is to the seed door.
+    // ---- transient re-arm (coord finding f080c7b9) ----
+
+    fn seed_dues(actions: &[GapAction]) -> usize {
+        actions
+            .iter()
+            .filter(|a| matches!(a, GapAction::SeedDue(_)))
+            .count()
+    }
+
+    /// The incident: the first seed found no presenter, the ask fired, and the
+    /// presenter came back later. The seed must be re-attempted on the first
+    /// pass where a usable presenter exists, and put a token for exactly the
+    /// requested tenant in its slot.
+    #[tokio::test]
+    async fn a_no_presenter_seed_is_retried_once_a_presenter_exists() {
+        let (presenter_t, want) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mgr = test_auth_manager("retry_no_presenter");
+        let path = gap_state_path("retry_no_presenter");
+        let (base, seen, stop) = spawn_mock(200, None);
+        let now = 1_800_000_000;
+
+        let p1 = plan_gap_actions_at(&path, &gaps(&[want]), Some(&[]), Some(ACCT), now, true);
+        assert_eq!(p1, vec![GapAction::SeedDue(want)]);
+        let r1 = run_due_seeds(&mgr, &base, DID, &p1, Some(&path), now).await;
+        assert_eq!(r1, vec![(want, SeedOutcome::NoPresenter)]);
+        let rec = load_gap_ask_state(&path).tenants[&want.to_string()].clone();
+        assert_eq!(
+            rec.seed_retry_after,
+            Some(now),
+            "re-armed for the next pass"
+        );
+
+        // Next pass, still no presenter: the ask opens ONCE, and the seed is
+        // re-checked behind it without a request.
+        let p2 = plan_gap_actions_at(
+            &path,
+            &gaps(&[want]),
+            Some(&[]),
+            Some(ACCT),
+            now + 300,
+            true,
+        );
+        assert_eq!(seed_dues(&p2), 1, "{p2:?}");
+        assert_eq!(notified(&p2).len(), 1, "{p2:?}");
+        let r2 = run_due_seeds(&mgr, &base, DID, &p2, Some(&path), now + 300).await;
+        assert_eq!(r2, vec![(want, SeedOutcome::NoPresenter)]);
+        assert!(seen.lock().unwrap().is_empty(), "no presenter, no request");
+
+        // The presenter's slot is refreshed.
+        let presenter = jwt_for(Some(presenter_t), future(), "presenter");
+        mgr.store_tenant_device_jwt(&presenter_t, &presenter)
+            .expect("presenter slot");
+
+        let p3 = plan_gap_actions_at(
+            &path,
+            &gaps(&[want]),
+            Some(&[]),
+            Some(ACCT),
+            now + 600,
+            true,
+        );
+        assert_eq!(p3, vec![GapAction::SeedDue(want)], "no second ask");
+        let r3 = run_due_seeds(&mgr, &base, DID, &p3, Some(&path), now + 600).await;
+        let _ = stop.send(());
+        assert_eq!(r3, vec![(want, SeedOutcome::Seeded)]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![(DID.to_string(), presenter, want.to_string())],
+            "exactly one request, presenting the other tenant's credential"
+        );
+        let stored = mgr.get_tenant_device_jwt(&want).unwrap().expect("seeded");
+        assert_eq!(crate::auth::jwt_tenant_claim(&stored), Some(want));
+        assert_eq!(
+            load_gap_ask_state(&path).tenants[&want.to_string()].seed_retry_after,
+            None,
+            "a success disarms the retry"
+        );
+
+        // The slot now exists, so the next measured report closes the lapse.
+        let closed = plan_gap_actions_at(
+            &path,
+            &gaps(&[]),
+            Some(&[want]),
+            Some(ACCT),
+            now + 900,
+            true,
+        );
+        assert_eq!(
+            closed,
+            vec![GapAction::LapseClosed {
+                tenant: want,
+                slot_now_held: true
+            }]
+        );
+    }
+
+    /// A terminal refusal keeps today's behaviour: no re-seed, however long
+    /// the lapse lasts.
+    #[tokio::test]
+    async fn a_terminal_not_bound_is_never_reseeded() {
+        let (presenter_t, want) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let (mgr, _) = store_with_presenter("terminal_not_bound", presenter_t);
+        let path = gap_state_path("terminal_not_bound");
+        let (base, seen, stop) = spawn_mock(
+            403,
+            Some(r#"{"code":"not_bound","error":"not_bound"}"#.into()),
+        );
+        let now = 1_800_000_000;
+        let p1 = plan_gap_actions_at(&path, &gaps(&[want]), Some(&[]), Some(ACCT), now, true);
+        let r1 = run_due_seeds(&mgr, &base, DID, &p1, Some(&path), now).await;
+        assert!(r1[0].1.is_not_bound(), "{r1:?}");
+        for k in 1..6 {
+            let pass = plan_gap_actions_at(
+                &path,
+                &gaps(&[want]),
+                Some(&[]),
+                Some(ACCT),
+                now + k * SEED_RETRY_MAX_SECS,
+                true,
+            );
+            assert_eq!(pass, vec![GapAction::Silent(want)], "pass {k}");
+            run_due_seeds(&mgr, &base, DID, &pass, Some(&path), now).await;
+        }
+        let _ = stop.send(());
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request for the lapse");
+        let rec = load_gap_ask_state(&path).tenants[&want.to_string()].clone();
+        assert_eq!(rec.seed_retry_after, None);
+        assert!(!rec.notified, "not_bound opens no ask");
+    }
+
+    /// Other terminal refusals: one ask, then silence, no re-seed.
+    #[test]
+    fn terminal_refusals_ask_once_and_never_reseed() {
+        for (status, code) in [
+            (403, "presenter_not_device_owner"),
+            (403, "binding_user_not_device_owner"),
+            (400, "requested_tenant_is_presenters"),
+            (409, "binding_has_no_pairing_user"),
+            (404, "unparsed"),
+        ] {
+            let path = gap_state_path("terminal_refusals");
+            let t = tenant(6);
+            let now = 1_800_000_000;
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            let outcome = SeedOutcome::Refused {
+                status,
+                code: code.into(),
+            };
+            assert!(!outcome.is_transient(), "{status} {code}");
+            record_seed_outcome_at(&path, &t, &outcome, now);
+            let asked =
+                plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 60, true);
+            assert_eq!(seed_dues(&asked), 0, "{status} {code}: {asked:?}");
+            assert_eq!(notified(&asked).len(), 1, "{status} {code}: {asked:?}");
+            let later = plan_gap_actions_at(
+                &path,
+                &gaps(&[t]),
+                Some(&[]),
+                Some(ACCT),
+                now + 10 * SEED_RETRY_MAX_SECS,
+                true,
+            );
+            assert_eq!(later, vec![GapAction::Silent(t)], "{status} {code}");
+        }
+        let mismatch = SeedOutcome::TenantMismatch {
+            returned: Some(tenant(1)),
+        };
+        assert!(!mismatch.is_transient());
+    }
+
+    #[test]
+    fn transient_outcomes_are_classified_and_back_off_exponentially() {
+        for o in [
+            SeedOutcome::NoPresenter,
+            SeedOutcome::Transport("x".into()),
+            SeedOutcome::BadResponse("x".into()),
+            SeedOutcome::PersistFailed("x".into()),
+            SeedOutcome::Refused {
+                status: 503,
+                code: "tenant_token_state_unreadable".into(),
+            },
+            SeedOutcome::Refused {
+                status: 500,
+                code: "unparsed".into(),
+            },
+            SeedOutcome::Refused {
+                status: 401,
+                code: "token_revoked".into(),
+            },
+            SeedOutcome::Refused {
+                status: 429,
+                code: "rate_limited".into(),
+            },
+        ] {
+            assert!(o.is_transient(), "{o:?}");
+        }
+        assert!(!SeedOutcome::Seeded.is_transient());
+        assert!(!SeedOutcome::SlotAlreadyHeld.is_transient());
+
+        let t = SeedOutcome::Transport("x".into());
+        assert_eq!(seed_retry_backoff_secs(&SeedOutcome::NoPresenter, 7), 0);
+        assert_eq!(seed_retry_backoff_secs(&t, 1), SEED_RETRY_BASE_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, 2), 2 * SEED_RETRY_BASE_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, 3), 4 * SEED_RETRY_BASE_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, 40), SEED_RETRY_MAX_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, u32::MAX), SEED_RETRY_MAX_SECS);
+    }
+
+    /// A 503 is re-attempted once its backoff has run, never before, and a
+    /// second 503 doubles the wait.
+    #[test]
+    fn a_5xx_seed_is_retried_after_its_backoff() {
+        let path = gap_state_path("retry_503");
+        let t = tenant(7);
+        let now = 1_800_000_000;
+        let busy = SeedOutcome::Refused {
+            status: 503,
+            code: "tenant_token_state_unreadable".into(),
+        };
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        record_seed_outcome_at(&path, &t, &busy, now);
+
+        let early = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 60, true);
+        assert_eq!(seed_dues(&early), 0, "{early:?}");
+        assert_eq!(notified(&early).len(), 1, "the ask still opens once");
+
+        let due_at = now + SEED_RETRY_BASE_SECS;
+        let before =
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at - 1, true);
+        assert_eq!(before, vec![GapAction::Silent(t)]);
+        let retry = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at, true);
+        assert_eq!(retry, vec![GapAction::SeedDue(t)]);
+        // The re-attempt is consumed when planned: a crash mid-call does not
+        // repeat it.
+        let again =
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at + 1, true);
+        assert_eq!(again, vec![GapAction::Silent(t)]);
+
+        record_seed_outcome_at(&path, &t, &busy, due_at);
+        let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+        assert_eq!(rec.seed_transient_failures, Some(2));
+        assert_eq!(
+            rec.seed_retry_after,
+            Some(due_at + 2 * SEED_RETRY_BASE_SECS)
+        );
+
+        // A terminal answer on the re-attempt disarms it for good.
+        let p = plan_gap_actions_at(
+            &path,
+            &gaps(&[t]),
+            Some(&[]),
+            Some(ACCT),
+            due_at + 2 * SEED_RETRY_BASE_SECS,
+            true,
+        );
+        assert_eq!(p, vec![GapAction::SeedDue(t)]);
+        record_seed_outcome_at(
+            &path,
+            &t,
+            &SeedOutcome::Refused {
+                status: 409,
+                code: "binding_has_no_pairing_user".into(),
+            },
+            due_at + 2 * SEED_RETRY_BASE_SECS,
+        );
+        let later = plan_gap_actions_at(
+            &path,
+            &gaps(&[t]),
+            Some(&[]),
+            Some(ACCT),
+            now + 100 * SEED_RETRY_MAX_SECS,
+            true,
+        );
+        assert_eq!(later, vec![GapAction::Silent(t)]);
+    }
+
+    /// A record written by a build that predates the re-arm (no
+    /// `seed_retry_after` / `seed_transient_failures`) loads, and is re-armed
+    /// once only when its stored outcome is a transient one.
+    #[test]
+    fn a_pre_retry_record_is_rearmed_only_for_a_transient_outcome() {
+        let t = tenant(8);
+        let now = 1_800_000_000;
+        let write = |path: &std::path::Path, outcome: &str, not_bound: bool| {
+            let body = serde_json::json!({
+                "account": ACCT,
+                "tenants": { t.to_string(): {
+                    "notified": true,
+                    "first_seen": 7,
+                    "seed_attempted": true,
+                    "seed_outcome": outcome,
+                    "seed_not_bound": not_bound,
+                }}
+            });
+            std::fs::write(path, body.to_string()).expect("legacy record");
+        };
+
+        for outcome in [
+            SeedOutcome::NoPresenter.describe(),
+            SeedOutcome::Transport("connection refused".into()).describe(),
+            SeedOutcome::Refused {
+                status: 503,
+                code: "x".into(),
+            }
+            .describe(),
+        ] {
+            let path = gap_state_path("legacy_transient");
+            write(&path, &outcome, false);
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            assert_eq!(p, vec![GapAction::SeedDue(t)], "{outcome}");
+            let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+            assert_eq!(rec.seed_transient_failures, Some(1), "{outcome}");
+            assert!(rec.notified, "the open ask is kept");
+            // Consumed: not re-armed again from the same text.
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 1, true);
+            assert_eq!(p, vec![GapAction::Silent(t)], "{outcome}");
+        }
+
+        for (outcome, not_bound) in [
+            (
+                SeedOutcome::Refused {
+                    status: 403,
+                    code: "not_bound".into(),
+                }
+                .describe(),
+                true,
+            ),
+            (
+                SeedOutcome::Refused {
+                    status: 409,
+                    code: "x".into(),
+                }
+                .describe(),
+                false,
+            ),
+            (String::new(), false),
+        ] {
+            let path = gap_state_path("legacy_terminal");
+            write(&path, &outcome, not_bound);
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            assert_eq!(p, vec![GapAction::Silent(t)], "{outcome:?}");
+        }
+    }
+
+    /// A long wait for a presenter must not inflate the backoff of the first
+    /// real failure once one exists (review A1).
+    #[test]
+    fn a_no_presenter_streak_does_not_lengthen_the_next_backoff() {
+        let path = gap_state_path("no_presenter_streak");
+        let t = tenant(10);
+        let mut now = 1_800_000_000;
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        for _ in 0..10 {
+            record_seed_outcome_at(&path, &t, &SeedOutcome::NoPresenter, now);
+            now += 300;
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            assert_eq!(seed_dues(&p), 1, "{p:?}");
+        }
+        let busy = SeedOutcome::Refused {
+            status: 503,
+            code: "x".into(),
+        };
+        record_seed_outcome_at(&path, &t, &busy, now);
+        let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+        assert_eq!(rec.seed_transient_failures, Some(1));
+        assert_eq!(rec.seed_retry_after, Some(now + SEED_RETRY_BASE_SECS));
+    }
+
+    /// A planning pass whose record write fails seeds nothing and leaves an
+    /// armed retry armed, so it is attempted once the record can be written.
+    #[test]
+    fn a_failed_planning_write_keeps_an_armed_retry_and_seeds_nothing() {
+        let path = gap_state_path("rollback");
+        let t = tenant(11);
+        let now = 1_800_000_000;
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        record_seed_outcome_at(&path, &t, &SeedOutcome::Transport("x".into()), now);
+        let due_at = now + SEED_RETRY_BASE_SECS;
+
+        // Only the attempt-recording write fails; the pass's final write
+        // lands, so what it writes is what the rollback restored.
+        let mut calls = 0;
+        let mut saver = |p: &std::path::Path, st: &GapAskState| {
+            calls += 1;
+            calls > 1 && save_gap_ask_state(p, st)
+        };
+        let blocked = plan_gap_actions_with(
+            &mut saver,
+            &path,
+            &gaps(&[t]),
+            Some(&[]),
+            Some(ACCT),
+            due_at,
+            true,
+        );
+        assert_eq!(calls, 2, "the attempt write and the final write");
+        assert_eq!(seed_dues(&blocked), 0, "{blocked:?}");
+        assert_eq!(notified(&blocked).len(), 1, "the ask still opens");
+
+        let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+        assert!(rec.notified, "the final write landed");
+        assert_eq!(rec.seed_retry_after, Some(due_at), "still armed");
+        assert_eq!(rec.seed_transient_failures, Some(1));
+        let retry =
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at + 1, true);
+        assert_eq!(retry, vec![GapAction::SeedDue(t)]);
+    }
+
+    /// A re-armed record round-trips, and `seed_retry_after` is omitted from
+    /// disk once nothing is armed (older builds ignore both fields either way).
+    #[test]
+    fn the_rearm_fields_round_trip_and_stay_off_disk_when_unset() {
+        let path = gap_state_path("rearm_shape");
+        let t = tenant(9);
+        let now = 1_800_000_000;
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        record_seed_outcome_at(&path, &t, &SeedOutcome::Transport("x".into()), now);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rec = &raw["tenants"][t.to_string()];
+        assert_eq!(
+            rec["seed_retry_after"],
+            serde_json::json!(now + SEED_RETRY_BASE_SECS)
+        );
+        assert_eq!(rec["seed_transient_failures"], serde_json::json!(1));
+        let state = load_gap_ask_state(&path);
+        assert!(save_gap_ask_state(&path, &state));
+        assert_eq!(load_gap_ask_state(&path), state);
+
+        record_seed_outcome_at(&path, &t, &SeedOutcome::Seeded, now + 300);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            raw["tenants"][t.to_string()]
+                .get("seed_retry_after")
+                .is_none(),
+            "{raw}"
+        );
+    }
+
+    /// The arm must never reach for `pair-cli` (it re-creates bindings an
+    /// operator removed): its only request is to the seed door.
     #[test]
     fn the_seed_arm_calls_only_the_per_binding_door() {
         let src = include_str!("device_jwt_refresher.rs");
@@ -15186,5 +16547,252 @@ mod tenant_seed_arm_tests {
         ] {
             assert!(!body.contains(forbidden), "seed arm names {forbidden}");
         }
+    }
+
+    #[test]
+    fn doctor_names_an_unreadable_slot_store_not_a_signed_out_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("binding_gap_asks.json");
+        let unreadable = || Err::<&[uuid::Uuid], String>("decrypt failed".into());
+        let acct = || Some("acct-a".to_string());
+        // No record yet: a real empty list, whoever is signed in.
+        assert_eq!(
+            binding_gap_lapses_for_doctor(Some(&path), false, unreadable(), acct()),
+            serde_json::json!({"lapses": []})
+        );
+        // An unresolvable path keeps its own reason.
+        let v = binding_gap_lapses_for_doctor(None, false, unreadable(), acct());
+        assert!(v["unknown"].as_str().unwrap().contains("does not resolve"));
+
+        write_state(
+            &path,
+            "acct-a",
+            &[(uuid::Uuid::new_v4(), lapse(true, "", false, false))],
+        );
+        // Store unreadable, no legacy slot: the reason names the store.
+        let v = binding_gap_lapses_for_doctor(Some(&path), false, unreadable(), acct());
+        let why = v["unknown"].as_str().expect("unknown, never a list");
+        assert!(why.contains("slot store is unreadable"), "{why}");
+        assert!(why.contains("decrypt failed"), "{why}");
+        // A legacy slot signs the box in on its own, so the record is served.
+        let v = binding_gap_lapses_for_doctor(Some(&path), true, unreadable(), acct());
+        assert_eq!(v["lapses"].as_array().map(Vec::len), Some(1), "{v}");
+        // A readable, empty store with no legacy slot really is signed out.
+        let v = binding_gap_lapses_for_doctor(Some(&path), false, Ok(&[]), acct());
+        assert_eq!(v["unknown"], NO_ACCOUNT_REASON);
+        // A malformed record keeps its own reason too.
+        std::fs::write(&path, b"{not json").unwrap();
+        let v = binding_gap_lapses_for_doctor(Some(&path), false, unreadable(), acct());
+        assert!(v["unknown"].as_str().unwrap().contains("malformed"), "{v}");
+    }
+
+    // ---- the doctor's read of the lapse record (`binding_gap_lapses_report`) ----
+
+    fn lapse(seed_attempted: bool, outcome: &str, not_bound: bool, asked: bool) -> GapAskRecord {
+        GapAskRecord {
+            notified: asked,
+            first_seen: 1_700_000_000,
+            seed_attempted,
+            seed_outcome: outcome.to_string(),
+            seed_not_bound: not_bound,
+            ..Default::default()
+        }
+    }
+
+    fn write_state(path: &std::path::Path, account: &str, recs: &[(uuid::Uuid, GapAskRecord)]) {
+        let state = GapAskState {
+            account: Some(account.to_string()),
+            tenants: recs
+                .iter()
+                .map(|(t, r)| (t.to_string(), r.clone()))
+                .collect(),
+        };
+        assert!(save_gap_ask_state(path, &state), "fixture write");
+    }
+
+    /// The two states no UI ask shows — a seed awaiting its fallback pass, and
+    /// a `not_bound` answer that opens no ask at all — are both on the report.
+    #[test]
+    fn lapses_report_serves_the_seed_states_no_ask_shows() {
+        let path = gap_state_path("lapses_report");
+        let pending = tenant(1);
+        let not_bound = tenant(2);
+        let refused = SeedOutcome::Refused {
+            status: 403,
+            code: "not_bound".into(),
+        };
+        write_state(
+            &path,
+            ACCT,
+            &[
+                (pending, lapse(true, "", false, false)),
+                (not_bound, lapse(true, &refused.describe(), true, false)),
+            ],
+        );
+        let report = binding_gap_lapses_report(Some(&path), Some(ACCT));
+        let lapses = report["lapses"].as_array().expect("known");
+        assert_eq!(lapses.len(), 2);
+        let by = |t: uuid::Uuid| {
+            lapses
+                .iter()
+                .find(|l| l["tenant_id"] == t.to_string())
+                .expect("tenant present")
+                .clone()
+        };
+        let p = by(pending);
+        assert_eq!(p["seed_attempted"], true);
+        assert!(
+            p["seed_outcome"].is_null(),
+            "no outcome yet is null, not \"\""
+        );
+        assert_eq!(p["asked"], false);
+        let nb = by(not_bound);
+        assert_eq!(nb["seed_not_bound"], true);
+        assert_eq!(nb["asked"], false);
+        assert!(nb["seed_outcome"].as_str().unwrap().contains("not_bound"));
+    }
+
+    /// Absent is a real empty list; every way of not knowing is `unknown`.
+    #[test]
+    fn lapses_report_never_renders_unknown_as_empty() {
+        let absent = gap_state_path("lapses_absent");
+        assert_eq!(
+            binding_gap_lapses_report(Some(&absent), Some(ACCT)),
+            serde_json::json!({"lapses": []})
+        );
+        assert!(binding_gap_lapses_report(None, Some(ACCT))["unknown"].is_string());
+
+        let malformed = gap_state_path("lapses_malformed");
+        std::fs::write(&malformed, b"{not json").expect("write");
+        assert!(binding_gap_lapses_report(Some(&malformed), Some(ACCT))["unknown"].is_string());
+
+        let other = gap_state_path("lapses_other_account");
+        write_state(
+            &other,
+            "someone-else",
+            &[(tenant(3), lapse(true, "x", false, true))],
+        );
+        let r = binding_gap_lapses_report(Some(&other), Some(ACCT));
+        assert!(
+            r["unknown"].is_string(),
+            "another account's record is withheld: {r}"
+        );
+        assert!(r.get("lapses").is_none());
+        let r = binding_gap_lapses_report(Some(&other), None);
+        assert!(r["unknown"].is_string(), "signed-out is withheld: {r}");
+    }
+}
+
+#[cfg(test)]
+mod recovery_inventory_tests {
+    //! Plan 2026-11-15-headless-runner-recovers-its-coord-credential-without-a-human,
+    //! P2.1 (`detail` names the missing recoveries on `unrefreshable`) and P2.3
+    //! (a warning while the credential still answers).
+    use super::*;
+
+    const NONE_HELD: RecoveryInventory = RecoveryInventory {
+        cognito_session: Some(false),
+        device_machine_key: Some(false),
+    };
+
+    fn unrefreshable_slot(tenant: &str) -> SlotObservation {
+        SlotObservation {
+            tenant_id: Some(tenant.to_string()),
+            exp: None,
+            present: false,
+            unknown: false,
+            outcome: Some(TenantSlotOutcome::Cleared {
+                cause: SlotClearCause::DecodedExpiry,
+                rederived: false,
+            }),
+            recovery: None,
+        }
+    }
+
+    #[test]
+    fn missing_names_only_what_is_known_absent() {
+        assert!(RecoveryInventory::UNKNOWN.missing().is_empty());
+        assert_eq!(
+            NONE_HELD.missing(),
+            vec![MISSING_COGNITO_SESSION, MISSING_DEVICE_MACHINE_KEY]
+        );
+        let key_only = RecoveryInventory {
+            cognito_session: Some(false),
+            device_machine_key: Some(true),
+        };
+        assert_eq!(key_only.missing(), vec![MISSING_COGNITO_SESSION]);
+        assert!(!key_only.needs_a_human_after_expiry());
+        assert!(NONE_HELD.needs_a_human_after_expiry());
+    }
+
+    #[test]
+    fn unrefreshable_detail_names_every_missing_recovery() {
+        let d =
+            recovery_detail(CoordCredentialPosture::Unrefreshable, &NONE_HELD).expect("a detail");
+        assert!(d.contains(MISSING_COGNITO_SESSION), "{d}");
+        assert!(d.contains(MISSING_DEVICE_MACHINE_KEY), "{d}");
+        assert_eq!(
+            recovery_detail(
+                CoordCredentialPosture::Unrefreshable,
+                &RecoveryInventory::UNKNOWN
+            ),
+            None,
+            "an UNKNOWN inventory names nothing"
+        );
+    }
+
+    #[test]
+    fn an_answering_posture_warns_only_when_no_automatic_recovery_is_left() {
+        let warn = recovery_detail(CoordCredentialPosture::Live, &NONE_HELD).expect("a warning");
+        assert!(warn.contains("needs a human sign-in"), "{warn}");
+        let key_held = RecoveryInventory {
+            device_machine_key: Some(true),
+            ..NONE_HELD
+        };
+        assert_eq!(
+            recovery_detail(CoordCredentialPosture::Live, &key_held),
+            None
+        );
+        // A non-answering posture other than `unrefreshable` keeps its own cause.
+        assert_eq!(
+            recovery_detail(CoordCredentialPosture::Absent, &NONE_HELD),
+            None
+        );
+    }
+
+    #[test]
+    fn a_runner_that_pairs_with_no_recovery_is_warned_even_if_first_seen_unpaired() {
+        // Thread-local under test, so this sequence is this test's alone.
+        assert!(
+            !record_recovery_inventory(NONE_HELD, false),
+            "unpaired: no warning"
+        );
+        assert!(record_recovery_inventory(NONE_HELD, true), "paired: warned");
+        assert!(!record_recovery_inventory(NONE_HELD, true), "warned once");
+        assert_eq!(recovery_inventory(), NONE_HELD);
+    }
+
+    #[test]
+    fn the_published_unrefreshable_posture_carries_the_missing_recoveries() {
+        let _serialised = posture_test_lock();
+        reset_coord_credential_posture_for_test();
+        let now = chrono::Utc::now().timestamp();
+        derive_and_publish_posture_core(
+            &[unrefreshable_slot("c231d9da-0ca8-4fe4-bd81-0e3d6c20339a")],
+            PosturePinInputs::UNPINNED,
+            &DefaultBindingVerdict::NoCredential,
+            &NONE_HELD,
+            now,
+        );
+        let status = coord_credential_posture().expect("a published posture");
+        assert_eq!(status.posture, CoordCredentialPosture::Unrefreshable);
+        let json = status.to_json();
+        let detail = json["detail"].as_str().expect("detail is no longer null");
+        assert!(detail.contains(MISSING_DEVICE_MACHINE_KEY), "{json}");
+        assert!(json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(MISSING_COGNITO_SESSION));
+        reset_coord_credential_posture_for_test();
     }
 }

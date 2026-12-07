@@ -351,7 +351,7 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "get_access_token_for_websocket",
         dispatch: Dispatch::InProcess,
-        description: "Return the signed-in operator's Cognito ACCESS token from the runner's keychain (already registered in Tauri — this entry allowlists it over HTTP so the fleet's credential doors can mint it WITHOUT `page/evaluate`, which the WebView CSP refuses). What it returns is the OPERATOR's Cognito access token, NOT a coord device JWT — the fleet's `COORD_DEVICE_JWT` name for it is a misnomer. Served in-process, so it answers on a headless runner. `require_tier_2()` runs FIRST: a Tier-0/1 runner answers the structured 'Tier 0/1 …' error and a signed-out Tier-2 runner 'Not authenticated…', both as a 500 `{ success: false, error }` envelope — never an empty 200. Success is `{ success: true, data: \"<token>\" }`.",
+        description: "Return the legacy `access_token` slot from the runner's keychain/store: the DEFAULT binding's coord DEVICE JWT (already registered in Tauri — this entry allowlists it over HTTP so the fleet's credential doors can mint it WITHOUT `page/evaluate`, which the WebView CSP refuses). It is NOT the operator's Cognito token — those live in the separate OAuth slots, which no UI-Bridge-reachable path may return — and a past-`exp` JWT is refused rather than handed out. Served in-process, so it answers on a headless runner. `require_tier_2()` runs FIRST: a Tier-0/1 runner answers the structured 'Tier 0/1 …' error and a signed-out Tier-2 runner 'Not authenticated…', both as a 500 `{ success: false, error }` envelope — never an empty 200. Success is `{ success: true, data: \"<token>\" }`.",
         args_schema: "{}",
         response_schema: "string",
         // Minting a credential is not a boot probe — never call it with empty
@@ -482,6 +482,21 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":["object","null"]}}}"#,
         // Required `terminalId` + `title`; empty-args probe would always
         // fail, and a real call would mutate session state.
+        probe_with_empty_args: false,
+        observe_projection: None,
+    },
+    // The page twin of `terminal_set_title` — the live move the page
+    // reorganize makes (plan `2026-10-28-one-session-lifecycle-authority`
+    // Phase 15 (a)). The same move `POST /terminals/{id}/move` already serves
+    // over HTTP, so allowlisting it here widens no door; it lets a UI Bridge
+    // caller drive the move the way the webview does.
+    ProxyableCommand {
+        name: "terminal_set_page",
+        dispatch: Dispatch::Frontend,
+        description: "Move a terminal onto another terminal page WITHOUT closing it: the PTY and whatever runs in it (an AI session included) keep running. Mirrors `POST /terminals/{id}/move` — flushes the move into the durable lifecycle registry (a restart restores the pane on its new page) and broadcasts terminal-page-changed, which the target page answers by adopting the tab and the source page by evicting it. Errors on an empty `pageId` and on an unknown `terminalId`.",
+        args_schema: r#"{"type":"object","required":["terminalId","pageId"],"properties":{"terminalId":{"type":"string"},"pageId":{"type":"string","minLength":1}},"additionalProperties":false}"#,
+        response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":["object","null"]}}}"#,
+        // Required args and it moves a live terminal -- never probe it.
         probe_with_empty_args: false,
         observe_projection: None,
     },
@@ -666,8 +681,8 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "fleet_sessions_list",
         dispatch: Dispatch::Frontend,
-        description: "List the tenant's coord sessions across devices (wrapper around coord's `GET /coord/sessions/fleet`; already registered in Tauri, this entry only allowlists it over HTTP). Returns coord's body verbatim. A transport failure or non-200 from coord is an invoke error carrying the status and body, never an empty list. `args` is required (may be `{}`): all filters optional -- `deviceId`, `state`, `includeClosed` (default false), `limit`, and `cursor`, an OPAQUE `nextCursor` from a previous page of the SAME scope (forwarded unchanged; coord answers 400 `cursor_scope_mismatch` otherwise). Default order is `started_at DESC`, not activity recency.",
-        args_schema: r#"{"type":"object","required":["args"],"properties":{"args":{"type":"object","properties":{"deviceId":{"type":["string","null"]},"state":{"type":["string","null"]},"includeClosed":{"type":"boolean"},"limit":{"type":["integer","null"]},"cursor":{"type":["string","null"]}}}}}"#,
+        description: "List the tenant's coord sessions across devices (wrapper around coord's `GET /coord/sessions/fleet`; already registered in Tauri, this entry only allowlists it over HTTP). Returns coord's body verbatim. A transport failure or non-200 from coord is an invoke error carrying the status and body, never an empty list. `args` is required (may be `{}`): all filters optional -- `deviceId`, `state`, `sessionStatus` (the work-axis status; a coord that cannot filter on it refuses with 503 `work_axis_columns_absent` or `work_axis_columns_unknown`, and an older coord may serve it unfiltered, so re-check each row's `sessionStatus`), `includeClosed` (default false), `limit`, `tenant`, and `cursor`, an OPAQUE `nextCursor` from a previous page of the SAME scope, tenant included (forwarded unchanged; coord answers 400 `cursor_scope_mismatch` otherwise). `tenant` is the tenant whose fleet to read, as a UUID: it selects the credential the read presents, because coord takes no tenant argument. A malformed tenant is refused as `fleet_sessions:tenant_invalid`, and one this device holds no credential for, or whose credential store cannot be read, as `fleet_sessions:tenant_refused`; neither sends a request. A tenant whose credential has expired is sent with none, and coord refuses it with 403 `auth_required`. A read never falls back to another tenant's credential. Omitted or blank, the runner's own authority order decides (`$QONTINUI_TENANT_ID`, then the machine pin, then the default slot when unpinned; an unresolvable pin falls back to the device JWT's tenant claim), and that order can refuse too, as `fleet_sessions:<code>`. Coord refuses a malformed or unknown filter with 400 and a stable `error` code (`unknown_state`, `unknown_session_status`, `device_id_malformed`, `limit_malformed`, `limit_not_positive`, `cursor_malformed`, `cursor_version_unsupported`), and clamps `limit` to 500, echoing the applied value. The body's `tenantId` names the tenant that answered. Default order is `started_at DESC`, not activity recency.",
+        args_schema: r#"{"type":"object","required":["args"],"properties":{"args":{"type":"object","properties":{"deviceId":{"type":["string","null"]},"state":{"type":["string","null"]},"sessionStatus":{"type":["string","null"]},"includeClosed":{"type":"boolean"},"limit":{"type":["integer","null"]},"cursor":{"type":["string","null"]},"tenant":{"type":["string","null"]}}}}}"#,
         response_schema: r#"{"type":"object","description":"coord's /coord/sessions/fleet body, verbatim (rows plus `nextCursor` and the effective `limit`)"}"#,
         // A real coord round-trip on every call; the startup probe would add a
         // boot-time network read for no schema-drift benefit.
@@ -921,6 +936,8 @@ mod tests {
     #[test]
     fn is_allowlisted_recognizes_coord_terminal_commands() {
         assert!(is_allowlisted("terminal_set_title"));
+        assert!(is_allowlisted("terminal_set_page"));
+        assert_eq!(dispatch_for("terminal_set_page"), Some(Dispatch::Frontend));
     }
 
     /// Plan `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
@@ -980,6 +997,58 @@ mod tests {
             assert!(is_allowlisted(name), "{name} must be allowlisted");
             assert_eq!(dispatch_for(name), Some(Dispatch::Frontend), "{name}");
         }
+    }
+
+    /// The published `fleet_sessions_list` schema names exactly the fields the
+    /// command reads. Nothing enforces this at the door: `FleetSessionsArgs`
+    /// ignores what it does not know, so a driver that reads the catalog would
+    /// simply never learn a field the schema omits. That is how `tenant` and
+    /// `sessionStatus` went unpublished, and without `tenant` a driver cannot
+    /// read any tenant but the device's default.
+    #[test]
+    fn fleet_sessions_list_schema_names_every_args_field() {
+        let source = include_str!("commands/fleet_sessions.rs");
+        let after = source
+            .split("pub struct FleetSessionsArgs {")
+            .nth(1)
+            .expect("FleetSessionsArgs is declared in fleet_sessions.rs");
+        let body = after.split("\n}").next().expect("struct body closes");
+        let mut fields: Vec<String> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub "))
+            .filter_map(|l| l.split(':').next())
+            .map(|snake| {
+                let mut parts = snake.trim().split('_');
+                let head = parts.next().unwrap_or_default().to_string();
+                parts.fold(head, |acc, p| {
+                    let mut chars = p.chars();
+                    match chars.next() {
+                        Some(c) => format!("{acc}{}{}", c.to_uppercase(), chars.as_str()),
+                        None => acc,
+                    }
+                })
+            })
+            .collect();
+        fields.sort();
+        assert!(
+            fields.iter().any(|f| f == "tenant"),
+            "the field scan found nothing usable: {fields:?}"
+        );
+
+        let cmd = UI_BRIDGE_COMMANDS
+            .iter()
+            .find(|c| c.name == "fleet_sessions_list")
+            .expect("fleet_sessions_list is allowlisted");
+        let schema: serde_json::Value =
+            serde_json::from_str(cmd.args_schema).expect("args_schema is JSON");
+        let mut published: Vec<String> = schema["properties"]["args"]["properties"]
+            .as_object()
+            .expect("args.properties is an object")
+            .keys()
+            .cloned()
+            .collect();
+        published.sort();
+        assert_eq!(published, fields);
     }
 
     #[test]

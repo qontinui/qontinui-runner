@@ -17,6 +17,7 @@ import { SessionProvider } from "./contexts/SessionContext";
 import { ContextualTutorial } from "./components/tutorial";
 import { DemoVisualOverlay } from "./components/demo-video/DemoVisualOverlay";
 import { getGraphQLClient } from "./lib/graphql-client";
+import { RUNNER_AUTO_REGISTER_OPTIONS } from "./lib/ui-bridge/autoRegisterOptions";
 
 import {
   UIBridgeProvider,
@@ -51,6 +52,7 @@ import { useCanaryAlerts } from "./hooks/useCanaryAlerts";
 import { useGraphDataRefresh } from "./hooks/useGraphDataRefresh";
 import { useObservationServices } from "./hooks/useObservationServices";
 import { useToast } from "./hooks/useToast";
+import { ToastProvider } from "./contexts/ToastContext";
 import { useErrorNotifications } from "./hooks/useErrorNotifications";
 import { useAccountMigrationNotifications } from "./hooks/useAccountMigrationNotifications";
 import { useResourceGuardNotifications } from "./hooks/useResourceGuardNotifications";
@@ -59,6 +61,7 @@ import { useStateMachineRegistration } from "./hooks/useStateMachineRegistration
 import { ToastContainer } from "./components/ToastContainer";
 import { ResourceGuardDialog } from "./components/ResourceGuardDialog";
 import { ResourceGuardGrantBanner } from "./components/ResourceGuardGrantBanner";
+import { OsHealthBanner } from "./components/OsHealthBanner";
 import { AutoUpdateChecker } from "./components/AutoUpdateChecker";
 import { ConflictModal } from "./components/ConflictModal";
 import { StolenBanner } from "./components/StolenBanner";
@@ -94,7 +97,12 @@ import { TerminalPageProvider } from "./components/terminal/TerminalPageContext"
 import { TerminalSessionProvider } from "./components/terminal/contexts";
 import { WindowAssignmentsProvider } from "./components/terminal/contexts/WindowAssignmentsContext";
 import { Now1HzProvider } from "./components/terminal/useNow1Hz";
-import { ReorganizeDialog, type ReorganizePlan } from "./components/terminal/ReorganizeDialog";
+import { ReorganizeDialog } from "./components/terminal/ReorganizeDialog";
+import {
+  applyReorganizePlan,
+  type ReorganizePlan,
+} from "./components/terminal/applyReorganizePlan";
+import { waitForPageMoveListener } from "./components/terminal/pageMoveListeners";
 import { PerformanceOverlay, GiantSCCFixture } from "./components/dev";
 import { CommandPalette } from "./components/unified-search/CommandPalette";
 import {
@@ -306,94 +314,20 @@ function AppContent() {
   const { popOutPage } = useTerminalWindowActions();
   const [showReorganize, setShowReorganize] = useState(false);
 
+  // "Reorganize pages by topic" MOVES each pane onto its planned page and
+  // removes only the pages that are empty at removal time — nothing it does
+  // closes a terminal or re-creates one (see `applyReorganizePlan`).
+  const { pages: rosterPages, addPage, removeEmptyPage } = terminalPages;
   const handleReorganize = useCallback(
-    async (plan: ReorganizePlan) => {
-      // Build a map of session ID → current page_id from terminal_list
-      const listResult = await invoke<{
-        success: boolean;
-        data?: { terminals: Array<{ id: string; page_id: string; title: string }> };
-      }>("terminal_list");
-      const terminals = listResult?.data?.terminals ?? [];
-      const terminalPageMap = new Map(terminals.map((t) => [t.id, t.page_id]));
-
-      // Ensure all target pages exist
-      const pageNameToId = new Map(terminalPages.pages.map((p) => [p.name, p.id]));
-      for (const group of plan.pages) {
-        if (!pageNameToId.has(group.name)) {
-          const newId = terminalPages.addPage(group.name);
-          pageNameToId.set(group.name, newId);
-        }
-      }
-
-      // For each group, move terminals that aren't already on the target page.
-      // Moving a terminal: save scrollback → close → create on target page → restore scrollback
-      for (const group of plan.pages) {
-        const targetPageId = pageNameToId.get(group.name);
-        if (!targetPageId) continue;
-
-        for (const sessionId of group.sessionIds) {
-          const currentPage = terminalPageMap.get(sessionId);
-          if (currentPage === targetPageId) continue; // Already on the right page
-
-          // Save scrollback before closing
-          try {
-            await invoke("terminal_save_scrollback", { terminalId: sessionId });
-          } catch {
-            // Non-fatal — terminal may not have scrollback
-          }
-
-          // Close on old page
-          try {
-            await invoke("terminal_close", { terminalId: sessionId });
-          } catch {
-            console.warn(`Failed to close terminal ${sessionId} during reorganization`);
-            continue;
-          }
-
-          // Create on target page (new terminal — scrollback not restored for simplicity)
-          try {
-            const terminal = terminals.find((t) => t.id === sessionId);
-            await invoke("terminal_create", {
-              title: terminal?.title ?? "Terminal",
-              workingDir: null,
-              pageId: targetPageId,
-              // OVERRIDE the spawn-time resource gate. This is a MOVE, not a
-              // new session: the terminal was closed two statements above and
-              // this recreates it on the target page. A refusal here would not
-              // protect a live session, it would finish destroying one — the
-              // same reasoning as the account-migration respawn in
-              // `terminal/account_migration.rs`. Net commit is unchanged.
-              resourceOverride: true,
-            });
-          } catch {
-            console.warn(`Failed to create terminal on page ${group.name}`);
-          }
-        }
-      }
-
-      // Rename existing pages to match the proposal
-      for (const group of plan.pages) {
-        const pageId = pageNameToId.get(group.name);
-        if (pageId) {
-          terminalPages.renamePage(pageId, group.name);
-        }
-      }
-
-      // Remove pages that are now empty (no sessions assigned to them)
-      const assignedPageIds = new Set(
-        plan.pages.map((g) => pageNameToId.get(g.name)).filter(Boolean),
-      );
-      for (const page of terminalPages.pages) {
-        if (!assignedPageIds.has(page.id) && page.id !== "default") {
-          try {
-            await terminalPages.removePage(page.id);
-          } catch {
-            // Non-fatal
-          }
-        }
-      }
-    },
-    [terminalPages],
+    (plan: ReorganizePlan) =>
+      applyReorganizePlan(plan, {
+        invoke,
+        pages: rosterPages,
+        addPage,
+        removeEmptyPage: async (id: string) => (await removeEmptyPage(id)) !== null,
+        waitForPage: (pageId) => waitForPageMoveListener(pageId),
+      }),
+    [rosterPages, addPage, removeEmptyPage],
   );
 
   const {
@@ -849,6 +783,8 @@ function AppContent() {
                       onReorganize={() => setShowReorganize(true)}
                       onCloseEmptyPages={terminalPages.closeEmptyPages}
                       emptyPageCount={terminalPages.emptyPageCount}
+                      pruneNotice={terminalPages.pruneNotice}
+                      onUndoPrune={terminalPages.undoPrune}
                       isPinned={terminalPages.isPinned}
                       onPopOut={() => {
                         // Open a new pop-out OS window (same process) that hosts its
@@ -902,10 +838,7 @@ function AppContent() {
                       <ReorganizeDialog
                         pages={terminalPages.pages}
                         onClose={() => setShowReorganize(false)}
-                        onApply={async (plan) => {
-                          await handleReorganize(plan);
-                          setShowReorganize(false);
-                        }}
+                        onApply={handleReorganize}
                       />
                     )}
                     <div className="flex-1 min-h-0">
@@ -921,27 +854,31 @@ function AppContent() {
                     another page. WindowAssignmentsProvider sits above so
                     tab-ownership filtering can read "which window owns which
                     session" (a no-op in the single-window case).
+                    ToastProvider hands the app's one toast system to the
+                    terminal manager, which raises the Undo-close toast.
 
                     `TerminalPageProvider` still carries the ACTIVE page id to
                     TerminalPage (== session.pageId) so the page's render logic
                     is untouched; the `key={activePageId}` remount is gone.
                   */}
-                      <WindowAssignmentsProvider>
-                        <TerminalSessionProvider
-                          pages={terminalPages.pages}
-                          activePageId={terminalPages.activePageId}
-                          onNavigateToBuilder={navigateToBuilder}
-                          onNavigateToActive={navigateToActive}
-                        >
-                          <TerminalPageProvider value={terminalPages.activePageId}>
-                            <TerminalPage
-                              onNavigateToBuilder={navigateToBuilder}
-                              onNavigateToActive={navigateToActive}
-                              onSessionCountChange={setTerminalSessionCount}
-                            />
-                          </TerminalPageProvider>
-                        </TerminalSessionProvider>
-                      </WindowAssignmentsProvider>
+                      <ToastProvider showToast={showToast}>
+                        <WindowAssignmentsProvider>
+                          <TerminalSessionProvider
+                            pages={terminalPages.pages}
+                            activePageId={terminalPages.activePageId}
+                            onNavigateToBuilder={navigateToBuilder}
+                            onNavigateToActive={navigateToActive}
+                          >
+                            <TerminalPageProvider value={terminalPages.activePageId}>
+                              <TerminalPage
+                                onNavigateToBuilder={navigateToBuilder}
+                                onNavigateToActive={navigateToActive}
+                                onSessionCountChange={setTerminalSessionCount}
+                              />
+                            </TerminalPageProvider>
+                          </TerminalSessionProvider>
+                        </WindowAssignmentsProvider>
+                      </ToastProvider>
                     </div>
                   </div>
                 </AdvisoryStackProvider>
@@ -1019,6 +956,9 @@ function AppContent() {
             {/* The live "Start anyway" grant, if any — its countdown and Revoke.
               An override the operator cannot see is a surprise. */}
             <ResourceGuardGrantBanner />
+            {/* This machine's OS is degraded (kernel token / pool leak, slow process
+              creation) — shown after `osHealth.verdict = breach` has held 10 min. */}
+            <OsHealthBanner />
             {/* Surfaces incoming cross-machine session handoffs as toasts.
               Listens for `session-event` with kind=handoff_request — PR #258. */}
             <IncomingHandoffToastBridge />
@@ -1342,7 +1282,14 @@ export default function App() {
           release on startup. Renders nothing; fail-open. */}
       <AutoUpdateChecker />
       <UIBridgeProvider
-        features={{ renderLog: true, control: true, debug: true }}
+        // devControls: the page-altering dev controls (the media override,
+        // /ui-bridge/control/media/override) answer only when
+        // import.meta.env.DEV, i.e. under a Vite dev server. Every runner —
+        // published, dev and temp alike — is an exe-mode build, so here they
+        // always refuse. Not a security boundary: they add nothing beyond the
+        // existing page_evaluate/eval surface (plan
+        // 2026-10-13-image-generation-and-visual-judgment, Phase 18).
+        features={{ renderLog: true, control: true, debug: true, devControls: import.meta.env.DEV }}
         browserCaptureConfig={{
           // Capture errors/warnings only. The runner's error-monitor consumes
           // console errors, resource errors, WS disconnects, and React error
@@ -1389,16 +1336,9 @@ export default function App() {
           Auto-register every interactive element in the runner app so that
           GET /ui-bridge/control/elements and snapshot reflect the live DOM,
           not just elements wired up through explicit useUIElement hooks.
-          This was previously gated on `import.meta.env.DEV`, which silently
-          disabled the registry in production builds (the temp-runner build
-          and the embedded primary-runner build) — making the entire
-          UI Bridge element-discovery API return near-empty results.
-
-          Cost: a debounced MutationObserver scan (100ms debounce). The
-          runner is a power-user tool with a tight UI Bridge automation
-          loop, so the registry has to work in every shipped build, not
-          just dev. Use [data-no-register] on any element you want to opt
-          out individually.
+          The options, and why each is set as it is, live in
+          `lib/ui-bridge/autoRegisterOptions.ts` so a test can mount the SDK
+          exactly this way.
         */}
         {/*
           Phase 0 of plans/2026-06-03-runner-popout-terminal-windows.md.
@@ -1408,13 +1348,7 @@ export default function App() {
           identical to before; pop-out windows (Phase 1) supply "term-N".
         */}
         <UIBridgeWindowProvider windowLabel={getCurrentWindow().label}>
-          <AutoRegisterProvider
-            enabled
-            idStrategy="prefer-existing"
-            debounceMs={100}
-            excludeSelectors={["[data-no-register]"]}
-            contentDiscovery={{ enabled: true, maxContentElements: 200 }}
-          >
+          <AutoRegisterProvider {...RUNNER_AUTO_REGISTER_OPTIONS}>
             <AuthProvider>
               {/*
               CoordModeProvider — plan

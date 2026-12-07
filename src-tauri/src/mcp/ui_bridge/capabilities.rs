@@ -1,5 +1,5 @@
 //! Miscellaneous handlers: capabilities manifest, keyboard shortcuts,
-//! interaction metrics, action history, structured assertions, expect-text,
+//! interaction metrics, action history, expect-text,
 //! route manifest, ping/pong, IPC response, batch execution, render log,
 //! workflow runner, element state.
 //!
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::Json,
 };
@@ -25,215 +25,6 @@ use crate::spec_api::storage::RUNNER_APP_ID;
 use super::helpers::compute_snapshot_diff;
 use super::request::{handle_ui_bridge_response, ui_bridge_request_sync};
 use super::types::{classify_transport_error, UiBridgeError};
-
-// ============================================================================
-// Structured Assert (declarative assertions over DOM)
-// ============================================================================
-
-/// Request for a structured UI assertion.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StructuredAssertRequest {
-    /// CSS selector or text to search for
-    pub query: String,
-    /// How to search: "css" (CSS selector), "text" (text content match), "textContains" (substring)
-    #[serde(default = "default_query_type")]
-    pub query_type: String,
-    /// What to assert: "exists", "notExists", "count", "hasText", "hasClass", "isVisible", "hasAttribute"
-    pub assertion: String,
-    /// Expected value (for count, hasText, hasClass, hasAttribute assertions)
-    #[serde(default)]
-    pub expected: Option<serde_json::Value>,
-    /// Attribute name (for hasAttribute assertion)
-    #[serde(default)]
-    pub attribute: Option<String>,
-}
-
-fn default_query_type() -> String {
-    "css".to_string()
-}
-
-/// Result of a structured assertion.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AssertResult {
-    pub passed: bool,
-    pub assertion: String,
-    pub query: String,
-    pub actual: serde_json::Value,
-    pub expected: serde_json::Value,
-    pub message: String,
-}
-
-/// POST /ui-bridge/control/assert
-///
-/// Evaluate a structured UI assertion without writing JavaScript.
-/// Supports CSS selectors and text search with common assertion types.
-/// Returns a structured pass/fail result.
-pub async fn ui_bridge_structured_assert_handler(
-    State(state): State<Arc<ApiState>>,
-    Json(request): Json<StructuredAssertRequest>,
-) -> Result<Json<ApiResponse<AssertResult>>, (StatusCode, Json<ApiResponse<()>>)> {
-    info!(
-        "UI Bridge API: Structured assert ({} {} on '{}')",
-        request.assertion, request.query_type, request.query
-    );
-
-    // Build the JS expression for this assertion
-    let query_js = match request.query_type.as_str() {
-        "css" => format!(
-            "document.querySelectorAll('{}')",
-            request.query.replace('\'', "\\'")
-        ),
-        "text" => format!(
-            r#"Array.from(document.querySelectorAll('*')).filter(el => el.childNodes.length <= 3 && el.textContent.trim() === '{}')"#,
-            request.query.replace('\'', "\\'")
-        ),
-        "textContains" => format!(
-            r#"Array.from(document.querySelectorAll('*')).filter(el => el.childNodes.length <= 3 && el.textContent.includes('{}'))"#,
-            request.query.replace('\'', "\\'")
-        ),
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(api_error(format!(
-                    "Invalid query_type '{}'. Use: css, text, textContains",
-                    request.query_type
-                ))),
-            ));
-        }
-    };
-
-    let assertion_js = match request.assertion.as_str() {
-        "exists" => format!(
-            r#"return JSON.stringify({{ found: ({}).length, passed: ({}).length > 0 }})"#,
-            query_js, query_js
-        ),
-        "notExists" => format!(
-            r#"return JSON.stringify({{ found: ({}).length, passed: ({}).length === 0 }})"#,
-            query_js, query_js
-        ),
-        "count" => {
-            let expected = request
-                .expected
-                .as_ref()
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            format!(
-                r#"return JSON.stringify({{ found: ({}).length, passed: ({}).length === {}, expected: {} }})"#,
-                query_js, query_js, expected, expected
-            )
-        }
-        "isVisible" => {
-            format!(
-                r#"var els = {}; var visible = Array.from(els).filter(function(el) {{ var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none'; }}); return JSON.stringify({{ found: els.length, visible: visible.length, passed: visible.length > 0 }})"#,
-                query_js
-            )
-        }
-        "hasText" => {
-            let expected_text = request
-                .expected
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            format!(
-                r#"(() => {{ var els = {}; var texts = Array.from(els).map(el => el.textContent.trim()); var found = texts.some(t => t.includes('{}')); return JSON.stringify({{ found: els.length, texts: texts.slice(0, 3), passed: found }}); }})()"#,
-                query_js,
-                expected_text.replace('\'', "\\'")
-            )
-        }
-        "hasClass" => {
-            let expected_class = request
-                .expected
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            format!(
-                r#"(() => {{ var els = {}; var found = Array.from(els).some(el => el.classList.contains('{}')); var classes = Array.from(els).slice(0, 3).map(el => Array.from(el.classList).join(' ')); return JSON.stringify({{ found: els.length, classes: classes, passed: found }}); }})()"#,
-                query_js,
-                expected_class.replace('\'', "\\'")
-            )
-        }
-        "hasAttribute" => {
-            let attr = request.attribute.as_deref().unwrap_or("title");
-            let expected_val = request.expected.as_ref().and_then(|v| v.as_str());
-            let check = if let Some(val) = expected_val {
-                format!(
-                    "el.getAttribute('{}') === '{}'",
-                    attr.replace('\'', "\\'"),
-                    val.replace('\'', "\\'")
-                )
-            } else {
-                format!("el.hasAttribute('{}')", attr.replace('\'', "\\'"))
-            };
-            format!(
-                r#"(() => {{ var els = {}; var found = Array.from(els).some(el => {}); return JSON.stringify({{ found: els.length, passed: found }}); }})()"#,
-                query_js, check
-            )
-        }
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(api_error(format!(
-                    "Invalid assertion '{}'. Use: exists, notExists, count, isVisible, hasText, hasClass, hasAttribute",
-                    request.assertion
-                ))),
-            ));
-        }
-    };
-
-    // Use the safe evaluate path
-    let full_expr = format!("(() => {{ {} }})()", assertion_js);
-    let payload = serde_json::json!({ "expression": full_expr });
-
-    match ui_bridge_request_sync(&state, "page_evaluate", payload).await {
-        Ok(data) => {
-            let result_str = super::helpers::evaluate_ipc_value(&data)
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}");
-
-            let parsed: serde_json::Value =
-                serde_json::from_str(result_str).unwrap_or(serde_json::json!({"passed": false}));
-
-            let passed = parsed
-                .get("passed")
-                .and_then(|p| p.as_bool())
-                .unwrap_or(false);
-
-            let result = AssertResult {
-                passed,
-                assertion: request.assertion.clone(),
-                query: request.query.clone(),
-                actual: parsed.clone(),
-                expected: request.expected.clone().unwrap_or(serde_json::Value::Null),
-                message: if passed {
-                    format!(
-                        "Assertion '{}' passed for '{}'",
-                        request.assertion, request.query
-                    )
-                } else {
-                    format!(
-                        "Assertion '{}' failed for '{}': {:?}",
-                        request.assertion, request.query, parsed
-                    )
-                },
-            };
-
-            Ok(Json(ApiResponse::success(result)))
-        }
-        Err(e) => {
-            let result = AssertResult {
-                passed: false,
-                assertion: request.assertion,
-                query: request.query,
-                actual: serde_json::Value::Null,
-                expected: request.expected.unwrap_or(serde_json::Value::Null),
-                message: format!("Evaluation failed: {}", e),
-            };
-            Ok(Json(ApiResponse::success(result)))
-        }
-    }
-}
 
 // ============================================================================
 // Keyboard Shortcuts
@@ -449,7 +240,7 @@ fn batch_execute_bad_request(error: &str, detail: &str) -> (StatusCode, Json<Api
             error_detail: None,
             hint: None,
             code: None,
-            suggestions: None,
+            refusal: None,
         }),
     )
 }
@@ -529,10 +320,14 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
                 // required", and `params` was a sibling the handler never
                 // reads. It also read only `element_id` while its sibling
                 // endpoint below read only `elementId`; the helper accepts
-                // both. See `request::element_action_payload`.
-                let payload = super::request::step_action_payload(step);
+                // both. See `action_wire::element_action_payload`. A step with
+                // no action name is refused and nothing is dispatched.
+                let dispatched = match super::action_wire::step_action_payload(step) {
+                    Ok(payload) => ui_bridge_request_sync(&state, "execute_action", payload).await,
+                    Err(missing) => Ok(missing.response()),
+                };
 
-                match ui_bridge_request_sync(&state, "execute_action", payload).await {
+                match dispatched {
                     Ok(data) => {
                         // Strict: an absent `success` is INDETERMINATE → failure.
                         let (data, outcome) = super::request::normalize_action_result(data);
@@ -951,13 +746,36 @@ pub async fn ui_bridge_get_workflows_handler(
 pub async fn ui_bridge_get_element_state_handler(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    use crate::mcp::element_state_projection::{ipc_args_for, StateProjection, REFUSAL_CODE};
     info!("UI Bridge API: Getting element state for {}", id);
+
+    let projection = match StateProjection::from_raw_query(raw.as_deref()) {
+        Ok(p) => p,
+        Err(refusal) => {
+            let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
+                REFUSAL_CODE,
+                StatusCode::BAD_REQUEST,
+                Some(&refusal.message),
+                None,
+                None,
+            );
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error_with_refusal(
+                    refusal.message,
+                    REFUSAL_CODE,
+                    typed,
+                )),
+            ));
+        }
+    };
 
     match ui_bridge_request_sync(
         &state,
         "get_element_state",
-        serde_json::json!({ "elementId": id }),
+        ipc_args_for(projection.as_ref(), &id),
     )
     .await
     {
@@ -1366,7 +1184,7 @@ async fn ui_bridge_batch_handler_dispatch(
                 error_detail: None,
                 hint: None,
                 code: None,
-                suggestions: None,
+                refusal: None,
             }),
         ));
     }
@@ -1511,7 +1329,7 @@ async fn ui_bridge_control_batch_handler_dispatch(
                 error_detail: None,
                 hint: None,
                 code: None,
-                suggestions: None,
+                refusal: None,
             }),
         ));
     }
@@ -1547,21 +1365,29 @@ async fn ui_bridge_control_batch_handler_dispatch(
         // {action, params} pair dropped `waitOptions`, `expectChange` and every
         // other opt-in the caller sent. Forwarding the non-reserved keys whole
         // means this hop stops being the one that loses them.
-        let payload = super::request::step_action_payload(step);
+        //
+        // A step with no action name is refused and nothing is dispatched.
+        let payload = super::action_wire::step_action_payload(step);
 
         // Echo the name that was ACTUALLY dispatched, read back off the payload
         // rather than re-derived from the step. Re-deriving would report
         // "click" for a step carrying a nested envelope (`as_str()` on an
         // object yields None), so the result would name a different action than
-        // the one that ran.
-        let action_name = payload
-            .pointer("/action/action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("click")
-            .to_string();
+        // the one that ran. A refused step names none.
+        let action_name = match &payload {
+            Ok(payload) => payload
+                .pointer("/action/action")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            Err(_) => String::new(),
+        };
 
         let step_start = std::time::Instant::now();
-        let res = ui_bridge_request_sync(&state, "execute_action", payload).await;
+        let res = match payload {
+            Ok(payload) => ui_bridge_request_sync(&state, "execute_action", payload).await,
+            Err(missing) => Ok(missing.response()),
+        };
         let duration_ms = step_start.elapsed().as_secs_f64() * 1000.0;
 
         let (ok, response_value) = match res {
@@ -1616,7 +1442,7 @@ async fn ui_bridge_control_batch_handler_dispatch(
             error_detail: None,
             hint: None,
             code: None,
-            suggestions: None,
+            refusal: None,
         }))
     }
 }
@@ -1668,7 +1494,7 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
         // Structured assert
         .route(
             "/ui-bridge/control/assert",
-            post(ui_bridge_structured_assert_handler),
+            post(super::structured_assert::ui_bridge_structured_assert_handler),
         )
         // Keyboard shortcuts
         .route(

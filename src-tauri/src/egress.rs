@@ -1362,9 +1362,19 @@ pub(crate) fn permit_or_count_session(flow: Flow, scope: SessionScope) -> bool {
 /// Transcript sync's gate for a session in `scope` ([`permit_session`] for the
 /// tenant half, AND the user's own toggle).
 pub(crate) fn transcript_sync_gate_session(scope: SessionScope) -> TranscriptGate {
-    transcript_gate_with(
-        permit_session(Flow::TranscriptSync, scope).allowed,
-        crate::settings::get_cloud_sync_enabled,
+    transcript_sync_gate_session_verdict(scope).0
+}
+
+/// [`transcript_sync_gate_session`] with the tenant half's verdict beside it,
+/// from the same single read, for a caller that names WHY the gate is closed
+/// (the verdict's `source`).
+pub(crate) fn transcript_sync_gate_session_verdict(
+    scope: SessionScope,
+) -> (TranscriptGate, EgressVerdict) {
+    let tenant = permit_session(Flow::TranscriptSync, scope);
+    (
+        transcript_gate_with(tenant.allowed, crate::settings::get_cloud_sync_enabled),
+        tenant,
     )
 }
 
@@ -2834,8 +2844,16 @@ mod tests {
         );
         let watcher = squash(include_str!("terminal/transcript_watcher.rs"));
         assert!(
-            watcher.contains(&squash("t.transcript_sync_open(&session_id)")),
+            watcher.contains(&squash(
+                "t.admit(session_id, bytes.len(), t.transcript_sync_open(session_id))"
+            )),
             "the watcher asks the tailer's session-tenant gate"
+        );
+        assert!(
+            watcher.contains(&squash(
+                "t.admit_sidechain(session_id, bytes.len(), t.transcript_sync_open(session_id))"
+            )),
+            "a subagent sidechain's admit passes through the same transcript_sync_open gate"
         );
         let emitter = squash(include_str!("session/transcript_emitter.rs"));
         assert!(

@@ -1,0 +1,86 @@
+{
+ "id": "E-LM1",
+ "cell": "limit",
+ "title": "a rate_limit ending reads Parked{Limit}, never Idle",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-LM1",
+  "note": "§3.1-3.2: every limit-ended session read parked (0 Idle readings)",
+  "files": [
+   {
+    "path": "experiments/E-LM1.md",
+    "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+   },
+   {
+    "path": "experiments/E-LM1/elm1_replay.py",
+    "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D10",
+    "action": "resume_at",
+    "axes": {
+     "parked": "Limit"
+    }
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "work",
+   "at": -50,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -50,
+   "finished": "false"
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "parked"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": -50,
+     "origin": "human"
+    },
+    {
+     "r": "quota",
+     "at": -40,
+     "resets_at": 300,
+     "limit_type": "seven_day",
+     "account": "a"
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "NoLimitRule"
+   ],
+   "why": "no-limit-rule: 105 / 300 Idle readings at corpus level"
+  }
+ ],
+ "state": {
+  "mode": "unknown"
+ },
+ "dials": {
+  "budgets": []
+ }
+}

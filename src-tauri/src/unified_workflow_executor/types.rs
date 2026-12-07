@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::conditional_routing::{evaluate_routing_rules, ResolvedModelConfig, RoutingContext};
+use crate::step_executor::StageConfig;
 use crate::unified_workflows::{ModelOverrideConfig, UnifiedWorkflowExt};
 
 /// Structured diff captured after each agentic iteration.
@@ -164,6 +165,13 @@ pub struct LoopResult {
     /// Whether the loop exited because fix attempts were exhausted without progress.
     #[serde(default)]
     pub fix_attempts_exhausted: bool,
+    /// Whether the loop exited because no required verification step produced
+    /// a result, so nothing was checked (`CompletionReason::NoVerificationSteps`).
+    /// Such an exit is not a pass, so `verification_passed` is false. It is not
+    /// a refuted fix either, so the compensation rollback and the worktree
+    /// finalizer skip it.
+    #[serde(default)]
+    pub no_verification_steps: bool,
     /// All unique file paths modified across all iterations (from resource tracker).
     #[serde(default)]
     pub files_modified: Vec<String>,
@@ -189,6 +197,8 @@ impl LoopResult {
     /// - Critical failure occurred
     /// - User stopped the workflow
     /// - Max iterations reached without unfixable signal
+    /// - No required verification step ran (`no_verification_steps`): nothing
+    ///   was checked, so there is no pass to complete on
     pub fn should_run_completion(&self) -> bool {
         !self.critical_failure
             && !self.was_stopped
@@ -202,6 +212,11 @@ impl LoopResult {
         } else if self.verification_passed {
             format!(
                 "Verification PASSED after {} iteration(s)",
+                self.iterations_run
+            )
+        } else if self.no_verification_steps {
+            format!(
+                "NOTHING VERIFIED after {} iteration(s) - no required verification step ran, so the result is unknown, not passed",
                 self.iterations_run
             )
         } else if self.unfixable_errors {
@@ -228,56 +243,6 @@ impl LoopResult {
             format!("Loop ended after {} iteration(s)", self.iterations_run)
         }
     }
-}
-
-/// Configuration for a single stage within a multi-stage workflow.
-///
-/// Each stage has its own steps and execution settings. The loop controller
-/// iterates over stages sequentially, running each stage's verification-agentic
-/// loop independently.
-#[derive(Debug, Clone)]
-pub struct StageConfig {
-    /// Unique identifier for this stage.
-    pub id: String,
-    /// Display name for this stage.
-    pub name: String,
-    /// Index of this stage (0-indexed).
-    pub index: usize,
-    /// Total number of stages in the workflow.
-    pub total_stages: usize,
-    /// Setup automation steps for this stage.
-    pub setup_automation_steps: Vec<crate::step_executor::ExecutionStepConfig>,
-    /// Setup prompt steps for this stage.
-    pub setup_prompt_steps: Vec<crate::step_executor::ExecutionStepConfig>,
-    /// Verification steps for this stage.
-    pub verification_steps: Vec<crate::step_executor::ExecutionStepConfig>,
-    /// Agentic steps for this stage.
-    pub agentic_steps: Vec<crate::step_executor::ExecutionStepConfig>,
-    /// Completion automation steps for this stage.
-    pub completion_automation_steps: Vec<crate::step_executor::ExecutionStepConfig>,
-    /// Completion prompt steps for this stage.
-    pub completion_prompt_steps: Vec<crate::step_executor::ExecutionStepConfig>,
-    /// Maximum iterations for this stage's loop.
-    pub max_iterations: u32,
-    /// AI provider override for this stage (None = use workflow default).
-    pub provider: Option<String>,
-    /// Model override for this stage (None = use workflow default).
-    pub model: Option<String>,
-    /// Per-phase model overrides for this stage.
-    pub model_overrides: HashMap<String, ModelOverrideConfig>,
-    /// Timeout in seconds for this stage's AI sessions.
-    pub timeout_seconds: Option<u64>,
-    /// Whether to pause for human approval after each agentic phase.
-    pub approval_gate: bool,
-    /// Optional condition for conditional stage execution.
-    /// When set, the stage is evaluated against this condition before running.
-    /// If the condition is not met, the stage is skipped.
-    pub condition: Option<crate::unified_workflows::StageCondition>,
-    /// When true, run completion prompt steps BEFORE automation steps.
-    /// Default (false) runs automation first, then prompts.
-    /// This is used by meta-workflows to ensure the AI hardener runs
-    /// before save_workflow_artifact persists the final result.
-    pub completion_prompts_first: bool,
 }
 
 /// Configuration for the verification-agentic loop.
@@ -920,27 +885,6 @@ pub struct SweepResult {
     pub no_more_steps: bool,
 }
 
-/// Phase of workflow execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowPhase {
-    Setup,
-    Verification,
-    Agentic,
-    Completion,
-}
-
-impl WorkflowPhase {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            WorkflowPhase::Setup => "setup",
-            WorkflowPhase::Verification => "verification",
-            WorkflowPhase::Agentic => "agentic",
-            WorkflowPhase::Completion => "completion",
-        }
-    }
-}
-
 /// Outcome of attempting to run the agentic phase.
 #[derive(Debug, Clone)]
 pub enum AgenticOutcome {
@@ -1045,58 +989,6 @@ impl AgenticOutcome {
             | AgenticOutcome::Skipped => None,
         }
     }
-}
-
-/// Extract the parent task ID from a composed run child ID.
-///
-/// For composed runs, individual workflows have IDs like:
-/// `composed-run-{timestamp}-workflow-{n}`
-///
-/// But only the parent `composed-run-{timestamp}` exists in task_runs.
-/// This function extracts the parent ID for use in database operations that
-/// reference task_runs (step checkpoints, task_run_events, etc.).
-///
-/// For non-composed IDs (e.g., `unified-workflow-{id}-{timestamp}`), returns
-/// the original ID unchanged.
-///
-/// # Examples
-///
-/// ```
-/// use qontinui_runner::unified_workflow_executor::get_parent_task_id;
-///
-/// // Composed run child → parent
-/// assert_eq!(
-///     get_parent_task_id("composed-run-1234567890-workflow-1"),
-///     "composed-run-1234567890"
-/// );
-///
-/// // Non-composed → unchanged
-/// assert_eq!(
-///     get_parent_task_id("unified-workflow-abc-1234567890"),
-///     "unified-workflow-abc-1234567890"
-/// );
-/// ```
-#[expect(
-    clippy::string_slice,
-    reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-)]
-pub fn get_parent_task_id(execution_id: &str) -> String {
-    // Check if this is a composed run child: composed-run-{timestamp}-workflow-{n}
-    if let Some(pos) = execution_id.rfind("-workflow-") {
-        let potential_parent = &execution_id[..pos];
-        // Verify it looks like a composed run parent (starts with composed-run-)
-        if potential_parent.starts_with("composed-run-") {
-            return potential_parent.to_string();
-        }
-    }
-    execution_id.to_string()
-}
-
-/// Check if an execution ID is a composed run child.
-///
-/// Returns true for IDs like `composed-run-{timestamp}-workflow-{n}`.
-pub fn is_sequence_child(execution_id: &str) -> bool {
-    get_parent_task_id(execution_id) != execution_id
 }
 
 #[cfg(test)]
@@ -1417,22 +1309,19 @@ mod tests {
 
     #[test]
     fn loop_result_omits_node_rollups_when_empty() {
-        let lr = LoopResult {
-            iterations_run: 1,
-            verification_passed: true,
-            max_iterations_reached: false,
-            critical_failure: false,
-            was_stopped: false,
-            unfixable_errors: false,
-            iteration_results: vec![],
-            total_tokens: None,
-            total_cost_usd: None,
-            fix_attempts_exhausted: false,
-            files_modified: Vec::new(),
-            fix_attempts: 0,
-            ci_auto_resumes: 0,
-            node_rollups: Vec::new(),
-        };
+        // Built from the required keys only, so every `#[serde(default)]` field
+        // (node_rollups, no_verification_steps, ...) takes its default without
+        // this fixture naming it.
+        let lr: LoopResult = serde_json::from_value(serde_json::json!({
+            "iterations_run": 1,
+            "verification_passed": true,
+            "max_iterations_reached": false,
+            "critical_failure": false,
+            "was_stopped": false,
+            "iteration_results": [],
+        }))
+        .expect("a LoopResult from its required keys");
+        assert!(lr.node_rollups.is_empty());
         let v = serde_json::to_value(&lr).unwrap();
         assert!(
             !v.as_object().unwrap().contains_key("node_rollups"),
@@ -1560,5 +1449,69 @@ mod tests {
 
         let unresolved_root: [Option<&Path>; 2] = [None, None];
         assert_eq!(first_existing(unresolved_root), None);
+    }
+}
+
+// LoopResult's nothing-checked exit: its summary, completion and serde default.
+#[cfg(test)]
+mod no_verification_steps_tests {
+    use super::LoopResult;
+
+    /// A loop that checked nothing: every runtime flag false, the cause set.
+    fn nothing_verified_loop_result() -> LoopResult {
+        LoopResult {
+            iterations_run: 1,
+            verification_passed: false,
+            max_iterations_reached: false,
+            critical_failure: false,
+            was_stopped: false,
+            unfixable_errors: false,
+            iteration_results: vec![],
+            total_tokens: None,
+            total_cost_usd: None,
+            fix_attempts_exhausted: false,
+            no_verification_steps: true,
+            files_modified: Vec::new(),
+            fix_attempts: 0,
+            ci_auto_resumes: 0,
+            node_rollups: Vec::new(),
+        }
+    }
+
+    /// `summary()` names why nothing passed, and it does not say that
+    /// verification failed. Before this arm such a result fell through to the
+    /// generic "Loop ended" line.
+    #[test]
+    fn summary_names_a_verification_that_checked_nothing() {
+        let summary = nothing_verified_loop_result().summary();
+        assert_eq!(
+            summary,
+            "NOTHING VERIFIED after 1 iteration(s) - no required verification step ran, so the result is unknown, not passed"
+        );
+        assert!(!summary.contains("PASSED"), "{}", summary);
+    }
+
+    /// Nothing checked does not run the completion phase: there is no pass to
+    /// complete on, and no unfixable signal either.
+    #[test]
+    fn a_verification_that_checked_nothing_does_not_run_completion() {
+        assert!(!nothing_verified_loop_result().should_run_completion());
+    }
+
+    /// A `LoopResult` serialized before the field existed reads back `false`
+    /// (`#[serde(default)]`), so an old payload never claims nothing was checked.
+    #[test]
+    fn a_loop_result_without_the_field_reads_no_verification_steps_false() {
+        let legacy = serde_json::json!({
+            "iterations_run": 2,
+            "verification_passed": true,
+            "max_iterations_reached": false,
+            "critical_failure": false,
+            "was_stopped": false,
+            "iteration_results": [],
+        });
+        let parsed: LoopResult = serde_json::from_value(legacy).unwrap();
+        assert!(!parsed.no_verification_steps);
+        assert!(parsed.verification_passed);
     }
 }

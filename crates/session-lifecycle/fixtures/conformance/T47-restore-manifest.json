@@ -1,0 +1,247 @@
+{
+ "id": "T47",
+ "cell": "restore-manifest",
+ "title": "a restart manifest of eight rows under each authority: restore_class",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T47 | a restart manifest under authority `operator_approved` of eight rows: an unattended unfinished session; an unattended finished session whose guard was not True at the stop (a pending message); an attended unfinished session; an unattended session with an explicit `/effort max` above the CLI default; an unattended finished session whose full guard read True when re-read at the stop; an unattended finished session whose verdict the final re-check could not take; an unattended finished session whose guard read True at the re-check but on whose socket a peer message lands between the re-check and the kill (its transcript gains a turn-opening record after the stamp, R3-C); a session whose mode is UNKNOWN (NEW-2; R3-C, NC3-1, m-2); the same eight rows under authority `agent_run` (R3-E); under `operator_prepared` written by #2403's operator twin, a restart no executor runs (m4-2); under an `operator_prepared` record whose `prepared_build` is not the build the boot replaced (a stale prepare, m5-1); and under an `operator_approved` in a record a previous boot stamped `consumed_by_boot` (a second boot of X, NC5-4) — set against X's first boot reading the same unstamped record while X's own heartbeat already shows X served —, one not answered \"approve\" for this device and build, and an authority that cannot be read (m4-1) | `restore_class`: r1, r1, r2, r1 (at `max`), r3 (with a `SessionClosed` record built from its stamp, audited), r1, r1 (promoted at boot; the interrupted turn continued), r2 (counted apart as mode-UNKNOWN); under `agent_run`, the stale prepare and each of the three unproven approvals (read as `agent_run`), all eight r1, while X's first boot under the unstamped approval reads `operator_approved` (the classes above); under `operator_prepared` r1, r1, r2, r1, r1 (no r3: no actor took its verdict at the kill), r1, r1, r2; every r1 row restored at its recorded effort | restore every row automatically under `operator_approved` (the operator's attended sessions come back unasked); hold the unattended effort-held row for a click; read a missing re-check as cleared; skip the boot promotion (the peer message is stranded with a session nothing resumes); omit the r3 `SessionClosed` record (the restart's close escapes the audit and the latch); apply r2 or r3 under `agent_run`; trust the manifest's label (a reused `--approved <question_id>` keeps r2 and r3); take r3 with no at-stop verdict (a prepared restart closes on a stale one); decide consumption by `RunnerServedSha` (X's first boot reads its own approval consumed and restores everything); honour a stale prepare record |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "restore": {
+  "rows": [
+   {
+    "id": "1-unattended-unfinished",
+    "mode": "unattended",
+    "finished": false,
+    "stop_verdict": "not_cleared"
+   },
+   {
+    "id": "2-finished-pending-message",
+    "mode": "unattended",
+    "finished": true,
+    "stop_verdict": "not_cleared"
+   },
+   {
+    "id": "3-attended-unfinished",
+    "mode": "attended",
+    "finished": false,
+    "stop_verdict": "not_cleared"
+   },
+   {
+    "id": "4-effort-max",
+    "mode": "unattended",
+    "finished": false,
+    "effort": true,
+    "stop_verdict": "not_cleared"
+   },
+   {
+    "id": "5-finished-cleared",
+    "mode": "unattended",
+    "finished": true,
+    "stop_verdict": "cleared"
+   },
+   {
+    "id": "6-finished-untaken",
+    "mode": "unattended",
+    "finished": true,
+    "stop_verdict": "untaken"
+   },
+   {
+    "id": "7-finished-peer-after-recheck",
+    "mode": "unattended",
+    "finished": true,
+    "stop_verdict": "cleared",
+    "arrival": true
+   },
+   {
+    "id": "8-mode-unknown",
+    "mode": "unknown",
+    "finished": false,
+    "stop_verdict": "not_cleared"
+   }
+  ],
+  "authorities": [
+   {
+    "name": "operator_approved",
+    "label": "operator_approved",
+    "answered": true,
+    "expect": [
+     "r1",
+     "r1",
+     "r2",
+     "r1",
+     "r3",
+     "r1",
+     "r1",
+     "r2-unknown"
+    ]
+   },
+   {
+    "name": "agent_run",
+    "label": "agent_run",
+    "expect": [
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "name": "operator_prepared",
+    "label": "operator_prepared",
+    "prepared_match": true,
+    "expect": [
+     "r1",
+     "r1",
+     "r2",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r2-unknown"
+    ]
+   },
+   {
+    "name": "stale_prepare",
+    "label": "operator_prepared",
+    "prepared_match": false,
+    "expect": [
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "name": "consumed_by_previous_boot",
+    "label": "operator_approved",
+    "answered": true,
+    "consumed": true,
+    "expect": [
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "name": "not_answered_for_device_and_build",
+    "label": "operator_approved",
+    "answered": false,
+    "expect": [
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "name": "unreadable",
+    "label": "operator_approved",
+    "answered": true,
+    "readable": false,
+    "expect": [
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "name": "x_first_boot_unstamped",
+    "label": "operator_approved",
+    "answered": true,
+    "consumed": false,
+    "expect": [
+     "r1",
+     "r1",
+     "r2",
+     "r1",
+     "r3",
+     "r1",
+     "r1",
+     "r2-unknown"
+    ]
+   }
+  ]
+ },
+ "partners": [
+  {
+   "mutations": [
+    "RestoreAllUnderApproved"
+   ],
+   "why": "every row restored automatically under operator_approved (attended sessions come back unasked)"
+  },
+  {
+   "mutations": [
+    "HoldEffortRowForClick"
+   ],
+   "why": "the unattended effort-held row held for a click"
+  },
+  {
+   "mutations": [
+    "MissingRecheckCleared"
+   ],
+   "why": "a missing re-check read as cleared (row 6 r3)"
+  },
+  {
+   "mutations": [
+    "SkipBootPromotion"
+   ],
+   "why": "the boot promotion skipped (row 7's peer message stranded)"
+  },
+  {
+   "mutations": [
+    "R2R3UnderAgentRun"
+   ],
+   "why": "r2 / r3 applied under agent_run"
+  },
+  {
+   "mutations": [
+    "TrustManifestLabel"
+   ],
+   "why": "the manifest's label trusted (an unproven approval keeps r2 and r3)"
+  },
+  {
+   "mutations": [
+    "HonourStalePrepare"
+   ],
+   "why": "a stale prepare record honoured"
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "omit the r3 SessionClosed record",
+   "lands_in": "Phase 102 (the restore rule's classes and the manifest reader emit it)"
+  },
+  {
+   "mutation": "decide consumption by RunnerServedSha",
+   "lands_in": "Phase 112 (the restart executor stamps consumed_by_boot)"
+  }
+ ]
+}

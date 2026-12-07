@@ -16,9 +16,20 @@
 //! For each transcript the watcher tails, identified by its file-named id
 //! (`<config>/projects/<cwd>/<id>.jsonl`):
 //!
-//! 1. ask coord which `coord.sessions` row answers for that harness id
-//!    ([`crate::mcp::session_work_status::resolve_coord_row`] — the latest row,
-//!    since the id is not unique);
+//! 0. when a LIVE pane hosts the id with a coord row of its own
+//!    ([`local_decision`] — the registrar's pane-row owner rule), adopt THAT
+//!    row without asking coord ([`Decision::AdoptLivePane`]). At boot coord
+//!    still names the previous boot's row for the id (it is still active, and
+//!    coord's uniqueness guard refuses the pane row's re-key while it is), so
+//!    its pick would send the session's finish, liveness and transcript to a
+//!    stale row. The local evidence is consulted again after coord answers,
+//!    in case the pane was bound during the round trip (plan
+//!    `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`
+//!    D1);
+//! 1. otherwise ask coord which `coord.sessions` row answers for that harness id
+//!    ([`crate::mcp::session_work_status::resolve_coord_row`] — the row
+//!    coord's pick order names, active first and then newest, since the id is
+//!    not unique);
 //! 2. [`decide`]: adopt that row, MINT one only when coord answered `unknown`,
 //!    and DEFER (never mint) on anything that does not settle the question —
 //!    a second row beside an existing one is the duplicate-row defect;
@@ -27,20 +38,27 @@
 //!    unsent prefix on first bind and stamps `account_label` / `config_dir` on
 //!    a minted row.
 //!
-//! Consent: transcript sync's gate (the user's toggle AND the tenant's
-//! `egress_transcript_sync` switch) is checked twice here. First in the device
-//! default scope, inline, before any coord traffic. Then, AFTER the coord round
-//! trip (`resolve_coord_row`, the mint gate) has settled a decision, in that
-//! decision's scope ([`bind_scope`]): a mint in the minting tenant's scope, an
-//! adoption — whose tenant is not known here — under the strictest verdict
-//! across every bound tenant ([`crate::egress::SessionScope::Unresolved`]).
-//! `bind_and_replay` then refuses on that verdict; the tenant's
-//! `transcript_sync_enabled` is enforced downstream by the emitter exactly as
-//! for a sniffed pane. Attempts are throttled per session ([`AttemptLedger`])
-//! so a coord outage costs one bounded probe per window, not one per append.
+//! Consent: ONE gate, transcript sync's — the user's own toggle AND the
+//! tenant's `egress_transcript_sync` fleet-policy switch
+//! ([`crate::egress::transcript_sync_gate_session`]). Plan
+//! `2026-10-10-spec-front-end-phase-9-generic-boundary` Phase 6 retired coord's
+//! per-tenant `transcript_sync_enabled` column into that domain, so there is no
+//! second, tenant-policy licence to ask. The gate is read in the device default
+//! scope, inline, before any coord traffic ([`spawn_ensure_bound`]); then, once
+//! a decision is settled, in that decision's scope ([`bind_scope`]): a mint, or
+//! a live pane with a stated tenant, in that tenant's scope; any other adoption
+//! — whose tenant is not known here — under the strictest verdict across the
+//! default scope and every bound tenant
+//! ([`crate::egress::SessionScope::Unresolved`]). `bind_and_replay` refuses on
+//! that verdict before it writes anything (no binding, no replay, no
+//! `config_dir` on a row), and the refusal is logged at INFO naming the scope
+//! and the verdict's source ([`BindGate`]) when it is new for that session,
+//! at DEBUG while it stands ([`note_refusal`]). Attempts are throttled per session
+//! ([`AttemptLedger`]) so a coord outage costs one bounded probe per window,
+//! not one per append.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +70,7 @@ use crate::mcp::session_work_status::RowResolution;
 use crate::session::session_transcript_tailer::{
     AutoBindKind, BindRefusal, BindRequest, SessionTranscriptTailer,
 };
+use crate::session::NewSessionTenant;
 
 /// Minimum spacing between two attempts for one session.
 pub const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
@@ -92,13 +111,62 @@ pub fn identity_from_path(path: &Path) -> Option<TranscriptIdentity> {
     })
 }
 
+/// The parent session of a SUBAGENT SIDECHAIN: its key and its own
+/// transcript. See [`sidechain_owner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidechainOwner {
+    /// The parent's session key — its Claude Code session id.
+    pub key: String,
+    /// The parent's own transcript, `<config>/projects/<cwd>/<sid>.jsonl`:
+    /// the path a bind of the parent is attempted for
+    /// ([`spawn_ensure_bound`]), since the sidechain's own path names no
+    /// session.
+    pub path: PathBuf,
+}
+
+/// The session a SUBAGENT SIDECHAIN belongs to, read from its path alone.
+///
+/// Claude Code writes a subagent's transcript to
+/// `<config>/projects/<cwd>/<sid>/subagents/<name>.jsonl`, beside the parent's
+/// `<config>/projects/<cwd>/<sid>.jsonl`. The watcher keys every append by the
+/// file stem, so a sidechain arrives under `<name>` — a key no binding ever
+/// names — and its appends would heartbeat nothing while the parent session is
+/// working through that subagent (plan
+/// `2026-11-23-coord-closes-a-session-parked-on-background-subagents-and-the-heartbeat-d2-veto-fires-its-net`
+/// Phase 2).
+///
+/// Returns the parent only when the path has exactly that shape AND the
+/// sibling parent path `<config>/projects/<cwd>/<sid>.jsonl` passes
+/// [`identity_from_path`] — the UUID and `projects`-depth checks are that
+/// parser's, not a second one. `None` otherwise, including for a top-level
+/// transcript. The parent file need not exist.
+pub fn sidechain_owner(path: &Path) -> Option<SidechainOwner> {
+    if path.extension()?.to_str()? != "jsonl" {
+        return None;
+    }
+    let subagents = path.parent()?;
+    if subagents.file_name()?.to_str()? != "subagents" {
+        return None;
+    }
+    let session_dir = subagents.parent()?;
+    let sid = session_dir.file_name()?.to_str()?;
+    let parent = session_dir.with_file_name(format!("{sid}.jsonl"));
+    let key = identity_from_path(&parent)?.claude_session_id;
+    Some(SidechainOwner { key, path: parent })
+}
+
 /// What to do with a transcript given what coord said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// Bind to the row coord already has.
     Adopt(Uuid),
+    /// Bind to the row of the LIVE pane that hosts this session, without
+    /// asking coord, stamped with that row's tenant (plan D3) and taking the
+    /// row from the pane's pin.
+    AdoptLivePane { row: Uuid, tenant: NewSessionTenant },
     /// coord has no session for this id: register a fresh row owned by this
-    /// tenant (already proven resolvable and consenting — see [`mint_gate`]).
+    /// tenant (already proven resolvable — see [`mint_gate`]; whether it may
+    /// sync is the bind gate's question, asked in its scope — [`bind_scope`]).
     Mint(Uuid),
     /// coord's answer does not settle it; try again next window.
     Defer(String),
@@ -140,85 +208,93 @@ pub fn mint_tenant(
     }
 }
 
-/// How long a tenant's `transcript_sync_enabled` answer is reused.
-const POLICY_REUSE: Duration = Duration::from_secs(300);
-
-static POLICY_CACHE: Mutex<Option<HashMap<Uuid, (Instant, bool)>>> = Mutex::new(None);
-static POLICY_FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn cached_policy(tenant: Uuid) -> Option<bool> {
-    let g = POLICY_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.as_ref()
-        .and_then(|m| m.get(&tenant))
-        .filter(|(at, _)| at.elapsed() < POLICY_REUSE)
-        .map(|(_, v)| *v)
-}
-
-/// The tenant's `transcript_sync_enabled`, from coord's `/tenant-policy`
-/// (presenting the queried tenant's own credential slot). `None` means NOT
-/// ESTABLISHED (unreachable, refused, undecodable) — which a caller must not
-/// read as consent. Cached for [`POLICY_REUSE`]; one fetch at a time, so a boot
-/// storm costs one request per tenant.
-async fn tenant_transcript_sync_enabled(tenant: Uuid) -> Option<bool> {
-    if let Some(v) = cached_policy(tenant) {
-        return Some(v);
-    }
-    let _one = POLICY_FETCH.lock().await;
-    if let Some(v) = cached_policy(tenant) {
-        return Some(v);
-    }
-    let (base, _src) = qontinui_runner_lib::profiles::coord_base_with_source();
-    let url = format!(
-        "{}/tenant-policy?tenant_id={tenant}",
-        base.trim_end_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .ok()?;
-    let resp =
-        crate::coord_http::coord_get_for(&client, &url, crate::auth::TenantScope::Owned(tenant))
-            .send()
-            .await
-            .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let enabled = body.get("transcript_sync_enabled")?.as_bool()?;
-    POLICY_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(HashMap::new)
-        .insert(tenant, (Instant::now(), enabled));
-    Some(enabled)
-}
-
-/// Licence a mint: the tenant must be resolvable ([`mint_tenant`]) AND its
-/// `transcript_sync_enabled` must be observed `true`. A minted row carries the
-/// absolute `config_dir` on the wire, which a tenant that opted out of
-/// transcript sync has not agreed to send — so an unobserved or `false` answer
-/// mints nothing.
-async fn mint_gate() -> Result<Uuid, String> {
-    let tenant = mint_tenant(
+/// The tenant a mint files its row under ([`mint_tenant`] over this machine's
+/// tenant pin and bindings), or why there is none. It answers WHO would own
+/// the row, never WHETHER it may sync: that is the tenant's
+/// `egress_transcript_sync` switch, read once by [`bind_one_with`] in the
+/// mint's own scope ([`bind_scope`]) before anything is written — so a tenant
+/// with transcript sync off gets no row, no replay and no `config_dir`.
+fn mint_gate() -> Result<Uuid, String> {
+    mint_tenant(
         crate::session::tenant_pin::resolve_tenant_pin(),
         crate::auth::device_binding_count(),
         crate::auth::default_binding_tenant(),
     )
     .ok_or_else(|| {
         "tenant not resolved (unpinned multi-tenant device, or no binding): not minting".to_string()
-    })?;
-    match tenant_transcript_sync_enabled(tenant).await {
-        Some(true) => Ok(tenant),
-        Some(false) => Err(format!(
-            "tenant {tenant} has transcript sync off: not minting"
-        )),
-        None => Err(format!(
-            "tenant {tenant}'s transcript_sync_enabled not established: not minting"
-        )),
+    })
+}
+
+/// Transcript sync's gate as read for ONE bind, in the settled decision's
+/// [`bind_scope`]: whether the binder may write, and what a refusal names —
+/// the scope, which half closed it, and the source of the tenant switch's
+/// verdict — so a refused bind reads as a refusal in the log, not as a bug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BindGate {
+    gate: crate::egress::TranscriptGate,
+    scope: crate::egress::SessionScope,
+    source: crate::egress::LevelSource,
+}
+
+impl BindGate {
+    /// The gate in `scope`, read once
+    /// ([`crate::egress::transcript_sync_gate_session_verdict`]).
+    fn read(scope: crate::egress::SessionScope) -> Self {
+        let (gate, verdict) = crate::egress::transcript_sync_gate_session_verdict(scope);
+        Self {
+            gate,
+            scope,
+            source: verdict.source,
+        }
     }
+
+    const fn is_open(self) -> bool {
+        self.gate.is_open()
+    }
+}
+
+/// The transcript-sync refusal last REPORTED for each session. A closed gate
+/// is read again every [`ATTEMPT_WINDOW`], so without this a standing refusal
+/// would log the same INFO line for as long as the switch stays off. An
+/// attempt that reads the gate OPEN forgets the session, whatever it then
+/// does, so a refusal after that is reported afresh. (A key bound through
+/// another door and later unbound keeps its entry until an attempt here reads
+/// the gate open; its next refusal is then logged at DEBUG.)
+static REFUSALS: Mutex<Option<HashMap<String, BindGate>>> = Mutex::new(None);
+
+/// Record `gate` as `key`'s standing refusal. `true` when it is NEW for `key`
+/// (its first refusal, or a different scope, gate half or source): the caller
+/// logs that at INFO, and a repeat at DEBUG.
+fn note_refusal(key: &str, gate: BindGate) -> bool {
+    REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(key.to_string(), gate)
+        != Some(gate)
+}
+
+/// `key`'s gate read open (whether or not it then bound): forget its
+/// standing refusal.
+fn forget_refusal(key: &str) {
+    if let Some(m) = REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        m.remove(key);
+    }
+}
+
+/// The refusal standing for `key`, if any — a test's proof that the gate,
+/// and not some other refusal, is what kept a transcript unbound.
+#[cfg(test)]
+fn standing_refusal(key: &str) -> Option<BindGate> {
+    REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|m| m.get(key).copied())
 }
 
 /// Per-session attempt throttle.
@@ -248,17 +324,21 @@ impl AttemptLedger {
 static LEDGER: std::sync::LazyLock<AttemptLedger> =
     std::sync::LazyLock::new(AttemptLedger::default);
 
-/// Apply a [`Decision`] through the tailer's binder. Blocking (file I/O in the
-/// replay). Returns what to count, or `None` when the key was already bound.
-pub fn apply_decision(
+/// Apply a [`Decision`] through the tailer's binder, which writes nothing
+/// unless `gate` is open. Blocking (file I/O in the replay). Returns what to
+/// count, or `None` when the key was already bound.
+pub(crate) fn apply_decision(
     tailer: &SessionTranscriptTailer,
     identity: &TranscriptIdentity,
     path: &Path,
     decision: &Decision,
-    transcript_sync_permitted: bool,
+    gate: BindGate,
 ) -> Option<AutoBindKind> {
+    if gate.is_open() {
+        forget_refusal(&identity.claude_session_id);
+    }
     let adopt = match decision {
-        Decision::Adopt(id) => Some(*id),
+        Decision::Adopt(id) | Decision::AdoptLivePane { row: id, .. } => Some(*id),
         Decision::Mint(_) => None,
         Decision::Defer(why) => {
             debug!(
@@ -278,24 +358,32 @@ pub fn apply_decision(
             account_label: Some(identity.account_label.clone()),
             config_dir: Some(identity.config_dir.clone()),
         },
+        live_pane_tenant: match decision {
+            Decision::AdoptLivePane { tenant, .. } => Some(*tenant),
+            _ => None,
+        },
     };
-    match tailer.bind_and_replay(
-        &identity.claude_session_id,
-        path,
-        req,
-        transcript_sync_permitted,
-    ) {
+    let adopted_kind = if matches!(decision, Decision::AdoptLivePane { .. }) {
+        AutoBindKind::AdoptedLivePane
+    } else {
+        AutoBindKind::Adopted
+    };
+    match tailer.bind_and_replay(&identity.claude_session_id, path, req, gate.is_open()) {
         Ok(o) if o.already_bound => None,
         Ok(o) => {
             info!(
                 "transcript_autobind: bound {} to coord session {} ({}; replayed {} bytes)",
                 identity.claude_session_id,
                 o.coord_session_id,
-                if o.adopted { "adopted" } else { "minted" },
+                match (o.adopted, adopted_kind) {
+                    (true, AutoBindKind::AdoptedLivePane) => "adopted the live pane's row",
+                    (true, _) => "adopted",
+                    (false, _) => "minted",
+                },
                 o.replayed_bytes
             );
             Some(if o.adopted {
-                AutoBindKind::Adopted
+                adopted_kind
             } else {
                 AutoBindKind::Minted
             })
@@ -306,10 +394,26 @@ pub fn apply_decision(
                 identity.claude_session_id
             );
             Some(if adopt.is_some() {
-                AutoBindKind::Adopted
+                adopted_kind
             } else {
                 AutoBindKind::Minted
             })
+        }
+        Err(BindRefusal::SyncDisabled) => {
+            if note_refusal(&identity.claude_session_id, gate) {
+                info!(
+                    "transcript_autobind: {} not bound: transcript sync is closed in scope {:?} \
+                     ({:?}; egress_transcript_sync source {:?}); nothing was written",
+                    identity.claude_session_id, gate.scope, gate.gate, gate.source
+                );
+            } else {
+                debug!(
+                    "transcript_autobind: {} still not bound: transcript sync still closed \
+                     in scope {:?} ({:?})",
+                    identity.claude_session_id, gate.scope, gate.gate
+                );
+            }
+            Some(AutoBindKind::Deferred)
         }
         Err(e) => {
             debug!(
@@ -327,7 +431,7 @@ pub fn apply_decision(
 /// steps before any row is written: an undelivered `Started` already in the
 /// outbox for this session is ADOPTED (a just-spawned pane whose row coord has
 /// not received yet — minting would create a second row beside it), and
-/// otherwise [`mint_gate`] must name a consenting tenant.
+/// otherwise [`mint_gate`] must name the tenant that will own the row.
 async fn settle(
     tailer: &Arc<SessionTranscriptTailer>,
     identity: &TranscriptIdentity,
@@ -346,7 +450,7 @@ async fn settle(
     if let Some(row) = pending {
         return Decision::Adopt(row);
     }
-    match mint_gate().await {
+    match mint_gate() {
         Ok(tenant) => decide(resolution, Some(tenant)),
         Err(why) => Decision::Defer(why),
     }
@@ -379,16 +483,40 @@ pub fn spawn_ensure_bound(tailer: &Arc<SessionTranscriptTailer>, path: &Path) {
     });
 }
 
-/// The scope a settled [`Decision`] is judged in before binding. A mint names
-/// the tenant that will own the row. An adoption's row belongs to a tenant this
-/// code does not know, so it is UNRESOLVED and takes the strictest bound
-/// tenant's verdict — the default scope would let tenant A's open switch replay
-/// a transcript into tenant B's row while B has sync off. PURE.
+/// The scope a settled [`Decision`] is judged in before binding — the one
+/// transcript gate's scope. A mint names the tenant that will own the row, and
+/// a live pane with a stated tenant names that tenant. Any other adoption's row
+/// belongs to a tenant this code does not know, so it is UNRESOLVED and takes
+/// the strictest bound tenant's verdict — the default scope would let tenant
+/// A's open switch replay a transcript into tenant B's row while B has sync
+/// off. PURE.
 fn bind_scope(decision: &Decision) -> crate::egress::SessionScope {
     match decision {
-        Decision::Mint(t) => crate::egress::SessionScope::Tenant(*t),
+        Decision::Mint(t)
+        | Decision::AdoptLivePane {
+            tenant: NewSessionTenant::Stated(t),
+            ..
+        } => crate::egress::SessionScope::Tenant(*t),
         _ => crate::egress::SessionScope::Unresolved,
     }
+}
+
+/// The runner's LOCAL evidence for an unbound transcript, consulted before
+/// coord is asked and again after it has answered: when a live pane hosts
+/// `claude_session_id` with a coord row of its own (the registrar's pane-row
+/// owner rule — an owner entry the re-key seam advanced, else the
+/// newest-bound pane pinned to the id), adopt that row. `None` defers to
+/// coord's pick.
+pub(crate) fn local_decision(
+    tailer: &SessionTranscriptTailer,
+    claude_session_id: &str,
+) -> Option<Decision> {
+    tailer
+        .live_pane_row(claude_session_id)
+        .map(|l| Decision::AdoptLivePane {
+            row: l.row,
+            tenant: l.tenant,
+        })
 }
 
 async fn bind_one(
@@ -396,18 +524,205 @@ async fn bind_one(
     identity: TranscriptIdentity,
     path: &Path,
 ) {
-    let resolution =
-        crate::mcp::session_work_status::resolve_coord_row(&identity.claude_session_id).await;
-    let decision = settle(tailer, &identity, &resolution).await;
-    let permitted = crate::egress::transcript_sync_gate_session(bind_scope(&decision)).is_open();
-    let (t, p) = (tailer.clone(), path.to_path_buf());
+    bind_one_with(tailer, identity, path, |csid| async move {
+        crate::mcp::session_work_status::resolve_coord_row(&csid).await
+    })
+    .await;
+}
+
+/// [`bind_one`] with the coord resolver injected (`resolve_coord_row` is a
+/// free async function with no seam of its own). Local evidence first — a
+/// live pane's row is adopted without the round trip — then coord, then the
+/// local evidence AGAIN immediately before binding: at boot panes bind while
+/// the watcher starts tailing, and a pane bound during the round trip must
+/// not lose to coord's stale pick. The settled decision is then applied under
+/// transcript sync's gate in its own scope ([`bind_scope`]) — the only consent
+/// check between it and the binder. Returns the decision applied.
+async fn bind_one_with<F, Fut>(
+    tailer: &Arc<SessionTranscriptTailer>,
+    identity: TranscriptIdentity,
+    path: &Path,
+    resolve: F,
+) -> Decision
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = RowResolution>,
+{
+    let decision = match local_decision(tailer, &identity.claude_session_id) {
+        Some(local) => local,
+        None => {
+            let resolution = resolve(identity.claude_session_id.clone()).await;
+            let settled = settle(tailer, &identity, &resolution).await;
+            match local_decision(tailer, &identity.claude_session_id) {
+                Some(local) => {
+                    info!(
+                        "transcript_autobind: {} — a live pane was bound while coord answered; \
+                         adopting the pane's row instead of {:?}",
+                        identity.claude_session_id, settled
+                    );
+                    local
+                }
+                None => settled,
+            }
+        }
+    };
+    // The one transcript gate, in the settled decision's scope. Read before the
+    // blocking hop: egress's test pins are per thread.
+    let gate = BindGate::read(bind_scope(&decision));
+    let (t, p, d) = (tailer.clone(), path.to_path_buf(), decision.clone());
     let joined = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
-        apply_decision(&t, &identity, &p, &decision, permitted).inspect(|k| t.note_autobind(*k))
+        apply_decision(&t, &identity, &p, &d, gate).inspect(|k| t.note_autobind(*k))
     })
     .await;
     if let Err(e) = joined {
         warn!("transcript_autobind: bind task failed to run: {e}");
     }
+    decision
+}
+
+/// Transcript targets for a set of lifecycle-store records: one
+/// `(claude_session_id, transcript path)` per Claude-provider record whose
+/// transcript is on disk. `resolve` is injected so the selection is testable
+/// without a real config dir.
+pub fn lifecycle_transcript_targets(
+    records: &[crate::session::session_lifecycle_store::TerminalSessionRecord],
+    resolve: impl Fn(Option<&str>, Option<&str>, &str) -> Option<std::path::PathBuf>,
+) -> Vec<(String, std::path::PathBuf)> {
+    records
+        .iter()
+        .filter(|r| r.provider == crate::session::session_lifecycle_store::DEFAULT_PROVIDER)
+        .filter_map(|r| {
+            resolve(
+                r.config_dir.as_deref(),
+                r.working_dir.as_deref(),
+                &r.claude_session_id,
+            )
+            .map(|p| (r.claude_session_id.clone(), p))
+        })
+        .collect()
+}
+
+/// Delays before each attempt of an owed-finish bind ([`spawn_owed_finish_bind`]).
+/// The first is immediate; the rest back off so a dark coord is probed ~5 times
+/// over ~12 minutes rather than hammered, and the whole schedule is owned by a
+/// detached task, so it outlives the transcript tail that may have ended.
+pub const OWED_BIND_BACKOFF: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+
+/// Sessions with an owed-finish bind schedule running now. The finish observer
+/// fires on every reason-less re-finish of an unsynced mark (the read-back and
+/// retry doors), and the boot pass adds one more; without this set each would
+/// start its own ~12-minute schedule for the same session.
+static OWED_IN_FLIGHT: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Claim `csid`'s owed-finish schedule. `None` when one is already running; the
+/// guard releases the claim when the schedule ends, however it ends.
+fn claim_owed_bind(csid: &str) -> Option<OwedBindClaim> {
+    let mut set = OWED_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    set.insert(csid.to_string())
+        .then(|| OwedBindClaim(csid.to_string()))
+}
+
+struct OwedBindClaim(String);
+
+impl Drop for OwedBindClaim {
+    fn drop(&mut self) {
+        OWED_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Bind ONE lifecycle-store record whose finished mark coord is OWED, so
+/// `register_inner` can deliver it. Unlike [`spawn_ensure_bound`] this does NOT
+/// go through the 60 s attempt throttle (that throttle exists to space tail
+/// retries; here a finish is waiting and a throttled-away attempt would leave
+/// the mark local-only until some unrelated append) and it retries on
+/// [`OWED_BIND_BACKOFF`] until the session is bound. A record whose transcript
+/// is not on disk has nothing to tail and is left alone; consent withheld
+/// (the egress transcript gate closed) binds nothing. Detached; never blocks the caller.
+pub fn spawn_owed_finish_bind(
+    tailer: &Arc<SessionTranscriptTailer>,
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+) {
+    let targets = lifecycle_transcript_targets(std::slice::from_ref(rec), |c, w, id| {
+        crate::session::past_sessions::resolve_transcript_path(c, w, id)
+    });
+    for (_, path) in targets {
+        let Some(identity) = identity_from_path(&path) else {
+            continue;
+        };
+        if !crate::egress::transcript_sync_permitted() {
+            // Consent withheld (the user's toggle or the tenant switch): no
+            // coord traffic, no binding — the same gate spawn_ensure_bound uses.
+            return;
+        }
+        let Some(claim) = claim_owed_bind(&identity.claude_session_id) else {
+            debug!(
+                "transcript_autobind: owed-finish bind for {} already running",
+                identity.claude_session_id
+            );
+            continue;
+        };
+        let tailer = tailer.clone();
+        tokio::spawn(async move {
+            let _claim = claim;
+            for delay in OWED_BIND_BACKOFF {
+                tokio::time::sleep(delay).await;
+                if tailer.is_bound(&identity.claude_session_id) {
+                    return;
+                }
+                bind_one(&tailer, identity.clone(), &path).await;
+                if tailer.is_bound(&identity.claude_session_id) {
+                    return;
+                }
+            }
+            warn!(
+                "transcript_autobind: {} still unbound after {} attempts; its finished mark \
+                 stays local-only until the session next registers",
+                identity.claude_session_id,
+                OWED_BIND_BACKOFF.len()
+            );
+        });
+    }
+}
+
+/// Boot pass: bind every lifecycle-store session. The transcript watcher covers
+/// transcripts it sees under the config dirs; this covers the registry's own
+/// view, so a session the registry knows is never left without a coord row to
+/// carry its finished mark. A record owed a finish takes the un-throttled,
+/// retrying path ([`spawn_owed_finish_bind`]); the rest go through the ordinary
+/// throttled binder. Both detach, so this returns without waiting on coord.
+pub async fn bind_lifecycle_sessions(
+    tailer: &Arc<SessionTranscriptTailer>,
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+) {
+    let records = store.all_records();
+    let mut with_transcript = 0usize;
+    for rec in &records {
+        let targets = lifecycle_transcript_targets(std::slice::from_ref(rec), |c, w, id| {
+            crate::session::past_sessions::resolve_transcript_path(c, w, id)
+        });
+        with_transcript += targets.len();
+        if rec.finished_at.is_some() && !rec.finish_synced {
+            spawn_owed_finish_bind(tailer, rec);
+        } else {
+            for (_, path) in targets {
+                spawn_ensure_bound(tailer, &path);
+            }
+        }
+    }
+    info!(
+        "transcript_autobind: boot bind of {} lifecycle session(s) ({with_transcript} with a transcript on disk)",
+        records.len()
+    );
 }
 
 #[cfg(test)]
@@ -447,6 +762,328 @@ mod tests {
 
     const CSID: &str = "7e0b5d6a-9b8e-4f2c-a3d1-c1d9f0e7a2b4";
 
+    /// The gate a test hands `apply_decision` directly: open, or closed on the
+    /// tenant switch.
+    const OPEN: BindGate = BindGate {
+        gate: crate::egress::TranscriptGate::Open,
+        scope: crate::egress::SessionScope::DeviceDefault,
+        source: crate::egress::LevelSource::ProductDefault,
+    };
+    const CLOSED: BindGate = BindGate {
+        gate: crate::egress::TranscriptGate::TenantSwitchOff,
+        scope: crate::egress::SessionScope::DeviceDefault,
+        source: crate::egress::LevelSource::Unknown,
+    };
+
+    /// Plan `2026-11-26-the-transcript-adoption-licence-reads-a-tenant-policy-field-coord-retired-so-no-transcript-binds`:
+    /// a live pane's adoption BINDS when its tenant's `egress_transcript_sync`
+    /// switch is on, with nothing else asked. Asserted on the APPLIED bind —
+    /// the returned decision read `AdoptLivePane` before the fix too, while the
+    /// retired tenant-policy licence deferred the bind on every attempt.
+    #[tokio::test]
+    async fn a_live_pane_adoption_binds_when_the_tenant_switch_is_on() {
+        use crate::egress::test_support::pin_for;
+        use crate::egress::{Flow, Level};
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, _outbox) = tailer(dir.path());
+        let path = transcript(dir.path(), CSID, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        let (pane_row, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        host_on_live_pane(
+            &r,
+            Arc::new(Mutex::new(Some(pane_row))),
+            NewSessionTenant::Stated(tenant),
+        );
+        let _on = pin_for(Flow::TranscriptSync, tenant, Level::On);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // `register_inner` is gated on an env var other suites toggle under
+        // their own lock: retry the whole bind, as `apply_retrying` does.
+        for _ in 0..100 {
+            bind_one_with(
+                &t,
+                id.clone(),
+                &path,
+                counting_resolver(
+                    calls.clone(),
+                    RowResolution::Existing(Uuid::new_v4()),
+                    || {},
+                ),
+            )
+            .await;
+            if r.session_id_for(CSID).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            r.session_id_for(CSID),
+            Some(pane_row),
+            "the pane's row is bound"
+        );
+        assert_eq!(t.coverage().autobind_adopted_live_pane, 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "coord was never asked"
+        );
+    }
+
+    /// The same live pane with its tenant's switch OFF — and with the tenant
+    /// unpinned, i.e. UNKNOWN (no flow-wide pin for `pinned_for` to fall back
+    /// to) — binds nothing and writes nothing: the closed gate is the refusal.
+    #[tokio::test]
+    async fn a_live_pane_adoption_defers_when_the_tenant_switch_is_off() {
+        use crate::egress::test_support::pin_for;
+        use crate::egress::{permit_session, Flow, Level, LevelSource, SessionScope};
+        for level in [Some(Level::Off), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (t, r, outbox) = tailer(dir.path());
+            let csid = Uuid::new_v4().to_string();
+            let path = transcript(dir.path(), &csid, "{\"type\":\"user\"}\n");
+            let id = identity_from_path(&path).unwrap();
+            let (pane_row, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+            host_on_live_pane_for(
+                &r,
+                &csid,
+                Arc::new(Mutex::new(Some(pane_row))),
+                NewSessionTenant::Stated(tenant),
+            );
+            let _pin = level.map(|l| pin_for(Flow::TranscriptSync, tenant, l));
+            let verdict = permit_session(Flow::TranscriptSync, SessionScope::Tenant(tenant));
+            assert!(!verdict.allowed, "{level:?}");
+            if level.is_none() {
+                assert_eq!(verdict.source, LevelSource::Unknown, "unpinned is UNKNOWN");
+            }
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            bind_one_with(
+                &t,
+                id,
+                &path,
+                counting_resolver(
+                    calls.clone(),
+                    RowResolution::Existing(Uuid::new_v4()),
+                    || {},
+                ),
+            )
+            .await;
+            assert_eq!(
+                r.session_id_for(&csid),
+                None,
+                "{level:?}: nothing was bound"
+            );
+            let refusal = standing_refusal(&csid).expect("the transcript gate refused it");
+            assert_eq!(refusal.gate, crate::egress::TranscriptGate::TenantSwitchOff);
+            assert_eq!(refusal.scope, SessionScope::Tenant(tenant), "{level:?}");
+            assert_eq!(refusal.source, verdict.source, "{level:?}");
+            let c = t.coverage();
+            assert_eq!(c.autobind_adopted_live_pane, 0, "{level:?}");
+            assert_eq!(
+                c.autobind_deferred, 1,
+                "{level:?}: the refusal is a deferral"
+            );
+            assert!(
+                outbox.pending().unwrap().is_empty(),
+                "{level:?}: nothing was written"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    /// End to end through `bind_one_with`: an adoption of coord's row is judged
+    /// under the strictest bound tenant, so one bound tenant with the switch
+    /// off binds nothing and writes nothing while another's is on.
+    #[tokio::test]
+    async fn an_adoption_binds_nothing_while_a_bound_tenant_has_the_switch_off() {
+        use crate::egress::test_support::{fake_bound_tenants, pin_for};
+        use crate::egress::{Flow, Level};
+        let dir = tempfile::tempdir().unwrap();
+        let (t, registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let path = transcript(dir.path(), &csid, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        let (on, off) = (Uuid::new_v4(), Uuid::new_v4());
+        let _on = pin_for(Flow::TranscriptSync, on, Level::On);
+        let _off = pin_for(Flow::TranscriptSync, off, Level::Off);
+        let _bound = fake_bound_tenants(vec![on, off]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let coords = Uuid::new_v4();
+        let decision = bind_one_with(
+            &t,
+            id,
+            &path,
+            counting_resolver(calls, RowResolution::Existing(coords), || {}),
+        )
+        .await;
+        assert_eq!(decision, Decision::Adopt(coords));
+        assert_eq!(registrar.session_id_for(&csid), None, "nothing was bound");
+        assert!(outbox.pending().unwrap().is_empty(), "nothing was written");
+        let refusal = standing_refusal(&csid).expect("the transcript gate refused it");
+        assert_eq!(refusal.gate, crate::egress::TranscriptGate::TenantSwitchOff);
+        assert_eq!(refusal.scope, crate::egress::SessionScope::Unresolved);
+    }
+
+    /// A MINT is judged in the minting tenant's own scope by the one gate:
+    /// with that tenant's switch off, or unpinned (UNKNOWN), no row is
+    /// registered — no `Started`, so no `config_dir` leaves — and the refusal
+    /// is the gate's; with it on, the row is minted under that tenant.
+    #[tokio::test]
+    async fn a_mint_registers_no_row_unless_the_minting_tenants_switch_is_on() {
+        use crate::egress::test_support::pin_for;
+        use crate::egress::{
+            permit_session, Flow, Level, LevelSource, SessionScope, TranscriptGate,
+        };
+        let started = |outbox: &OutboxWriter| {
+            outbox
+                .pending()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.event_kind == SessionEventKind::Started.as_str())
+                .collect::<Vec<_>>()
+        };
+        for level in [Some(Level::Off), None, Some(Level::On)] {
+            let amb = crate::test_env::IsolatedAmbient::new();
+            let tenant = Uuid::new_v4();
+            amb.write_active_tenant_id(tenant);
+            let _pin = level.map(|l| pin_for(Flow::TranscriptSync, tenant, l));
+            let dir = tempfile::tempdir().unwrap();
+            let (t, registrar, outbox) = tailer(dir.path());
+            let csid = Uuid::new_v4().to_string();
+            let path = transcript(dir.path(), &csid, "{\"type\":\"user\"}\n");
+            let id = identity_from_path(&path).unwrap();
+            // `register_inner` reads this variable, and every suite that sets it
+            // does so under the env lock `amb` now holds, so clearing it once
+            // (the fixture restores it) makes registration deterministic here.
+            std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+            let expected_source =
+                permit_session(Flow::TranscriptSync, SessionScope::Tenant(tenant)).source;
+            match level {
+                None => assert_eq!(expected_source, LevelSource::Unknown, "unpinned is UNKNOWN"),
+                Some(_) => assert_ne!(expected_source, LevelSource::Unknown, "{level:?} is pinned"),
+            }
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let decision = bind_one_with(
+                &t,
+                id,
+                &path,
+                counting_resolver(calls, RowResolution::Unknown, || {}),
+            )
+            .await;
+            assert_eq!(decision, Decision::Mint(tenant), "{level:?}");
+            if level == Some(Level::On) {
+                assert!(registrar.session_id_for(&csid).is_some(), "minted");
+                let rows = started(outbox.as_ref());
+                assert_eq!(rows.len(), 1, "exactly one Started row");
+                assert_eq!(rows[0].payload["tenant_id"], tenant.to_string());
+                assert_eq!(standing_refusal(&csid), None, "nothing refused it");
+            } else {
+                assert_eq!(registrar.session_id_for(&csid), None, "{level:?}");
+                assert!(
+                    started(outbox.as_ref()).is_empty(),
+                    "{level:?}: no row, no config_dir"
+                );
+                assert!(
+                    outbox.pending().unwrap().is_empty(),
+                    "{level:?}: nothing written"
+                );
+                assert_eq!(t.coverage().autobind_deferred, 1, "{level:?}");
+                let refusal = standing_refusal(&csid).expect("the transcript gate refused it");
+                assert_eq!(refusal.gate, TranscriptGate::TenantSwitchOff, "{level:?}");
+                assert_eq!(refusal.scope, SessionScope::Tenant(tenant), "{level:?}");
+                assert_eq!(refusal.source, expected_source, "{level:?}");
+            }
+        }
+    }
+
+    /// A standing refusal is reported once: the same gate again is not new,
+    /// a different one is, and an attempt that reads the gate OPEN forgets
+    /// the session even when it binds nothing (here a coord-dark `Defer`), so
+    /// an on-then-off flip is reported afresh.
+    #[test]
+    fn a_standing_refusal_is_new_only_when_it_changes() {
+        use crate::egress::{LevelSource, SessionScope, TranscriptGate};
+        let dir = tempfile::tempdir().unwrap();
+        let (t, _registrar, _outbox) = tailer(dir.path());
+        let key = Uuid::new_v4().to_string();
+        let path = transcript(dir.path(), &key, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        let off = BindGate {
+            gate: TranscriptGate::TenantSwitchOff,
+            scope: SessionScope::Unresolved,
+            source: LevelSource::Unknown,
+        };
+        assert!(note_refusal(&key, off), "first refusal");
+        assert!(!note_refusal(&key, off), "the same refusal, standing");
+        let other = BindGate {
+            scope: SessionScope::DeviceDefault,
+            ..off
+        };
+        assert!(note_refusal(&key, other), "a different scope is new");
+        assert_eq!(
+            apply_decision(
+                &t,
+                &id,
+                &path,
+                &Decision::Defer("coord dark".into()),
+                CLOSED
+            ),
+            Some(AutoBindKind::Deferred)
+        );
+        assert_eq!(
+            standing_refusal(&key),
+            Some(other),
+            "a closed gate keeps it"
+        );
+        assert_eq!(
+            apply_decision(&t, &id, &path, &Decision::Defer("coord dark".into()), OPEN),
+            Some(AutoBindKind::Deferred)
+        );
+        assert_eq!(standing_refusal(&key), None, "the open gate forgot it");
+        assert!(
+            note_refusal(&key, other),
+            "reported afresh after the gate opened"
+        );
+        forget_refusal(&key);
+    }
+
+    /// `mint_gate` answers WHO owns a minted row, never whether it may sync:
+    /// with no egress pin at all the tenant's switch reads UNKNOWN (closed),
+    /// and the pinned tenant still resolves.
+    #[test]
+    fn mint_gate_resolves_the_tenant_without_reading_the_switch() {
+        let amb = crate::test_env::IsolatedAmbient::new();
+        let tenant = Uuid::new_v4();
+        amb.write_active_tenant_id(tenant);
+        assert!(
+            !crate::egress::permit_for(crate::egress::Flow::TranscriptSync, Some(tenant)).allowed,
+            "the switch would refuse, so an answer here did not read it"
+        );
+        assert_eq!(mint_gate(), Ok(tenant));
+    }
+
+    /// The licence coord retired stays retired: no non-test code here builds a
+    /// `/tenant-policy` read or looks up its dropped transcript field. The
+    /// needles are assembled with `concat!` so this test cannot match itself.
+    #[test]
+    fn the_licence_never_reads_the_retired_tenant_policy_field() {
+        let src = include_str!("transcript_autobind.rs").replace("\r\n", "\n");
+        let (code, _tests) = src
+            .split_once(concat!("#[cfg(test)]\n", "mod tests"))
+            .expect("the test module marker");
+        assert!(
+            code.contains("fn bind_one_with"),
+            "the split kept the module's code"
+        );
+        for needle in [
+            concat!("tenant-policy", "?"),
+            concat!("\"transcript_sync", "_enabled\""),
+        ] {
+            assert!(
+                !code.contains(needle),
+                "transcript_autobind.rs reads the retired tenant-policy field: {needle}"
+            );
+        }
+    }
+
     #[test]
     fn identity_reads_config_dir_and_account_from_the_path() {
         let p =
@@ -475,6 +1112,63 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(id.account_label, ".claude");
+    }
+
+    #[test]
+    fn sidechain_owner_names_the_parent_of_a_subagent_sidechain() {
+        let p = Path::new("/home/u/.claude-gmail/projects/-home-u-proj")
+            .join(CSID)
+            .join("subagents/agent-a1b2c3.jsonl");
+        assert_eq!(sidechain_owner(&p).map(|o| o.key).as_deref(), Some(CSID));
+        // The owner's own transcript is the path a bind of the parent is
+        // attempted for.
+        let owner = sidechain_owner(&p).expect("a sidechain has an owner");
+        assert_eq!(
+            owner.path,
+            Path::new("/home/u/.claude-gmail/projects/-home-u-proj").join(format!("{CSID}.jsonl"))
+        );
+        assert_eq!(
+            identity_from_path(&owner.path).unwrap().claude_session_id,
+            CSID
+        );
+    }
+
+    #[test]
+    fn sidechain_owner_refuses_everything_that_is_not_a_sidechain() {
+        // A non-UUID grandparent.
+        assert!(sidechain_owner(Path::new(
+            "/c/.claude/projects/p/not-a-uuid/subagents/agent-x.jsonl"
+        ))
+        .is_none());
+        // A top-level transcript is its own session, not a sidechain.
+        assert!(
+            sidechain_owner(Path::new(&format!("/c/.claude/projects/p/{CSID}.jsonl"))).is_none()
+        );
+        // A `subagents` dir at the wrong depth (directly under projects/).
+        assert!(sidechain_owner(Path::new(&format!(
+            "/c/.claude/projects/{CSID}/subagents/agent-x.jsonl"
+        )))
+        .is_none());
+        // ...or one level too deep.
+        assert!(sidechain_owner(Path::new(&format!(
+            "/c/.claude/projects/p/q/{CSID}/subagents/agent-x.jsonl"
+        )))
+        .is_none());
+        // A `<uuid>/subagents/x.jsonl` outside `projects/<cwd>/`.
+        assert!(sidechain_owner(Path::new(&format!(
+            "/c/.claude/other/p/{CSID}/subagents/agent-x.jsonl"
+        )))
+        .is_none());
+        // The directory is not named `subagents`.
+        assert!(sidechain_owner(Path::new(&format!(
+            "/c/.claude/projects/p/{CSID}/tools/agent-x.jsonl"
+        )))
+        .is_none());
+        // Not a JSONL.
+        assert!(sidechain_owner(Path::new(&format!(
+            "/c/.claude/projects/p/{CSID}/subagents/agent-x.txt"
+        )))
+        .is_none());
     }
 
     #[test]
@@ -576,7 +1270,7 @@ mod tests {
         d: &Decision,
     ) -> Option<AutoBindKind> {
         for _ in 0..100 {
-            let r = apply_decision(t, id, p, d, true);
+            let r = apply_decision(t, id, p, d, OPEN);
             if r != Some(AutoBindKind::Deferred) {
                 return r;
             }
@@ -651,9 +1345,22 @@ mod tests {
                 .any(|r| r.event_kind == SessionEventKind::Started.as_str()),
             "an adopted row already exists coord-side"
         );
+        // ...but its account / config dir (stamped only by coord's create) ride a
+        // heartbeat-free PATCH, addressed to the adopted row.
+        let patch: Vec<_> = outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.event_kind == SessionEventKind::StateChange.as_str())
+            .collect();
+        assert_eq!(patch.len(), 1, "{patch:?}");
+        assert_eq!(patch[0].session_id, row);
+        assert_eq!(patch[0].payload["account_label"], id.account_label.as_str());
+        assert_eq!(patch[0].payload["config_dir"], id.config_dir.as_str());
+        assert_eq!(patch[0].payload["no_heartbeat"], true);
         // A second pass never re-registers or double-counts.
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Mint(Uuid::new_v4()), true),
+            apply_decision(&t, &id, &path, &Decision::Mint(Uuid::new_v4()), OPEN),
             None
         );
         assert_eq!(registrar.session_id_for(CSID), Some(row));
@@ -667,12 +1374,13 @@ mod tests {
         let id = identity_from_path(&path).unwrap();
 
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Defer("coord down".into()), true),
+            apply_decision(&t, &id, &path, &Decision::Defer("coord down".into()), OPEN),
             Some(AutoBindKind::Deferred)
         );
-        // Gate 1 off: bind_and_replay refuses before registering anything.
+        // The transcript gate closed: bind_and_replay refuses before
+        // registering anything.
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Mint(Uuid::new_v4()), false),
+            apply_decision(&t, &id, &path, &Decision::Mint(Uuid::new_v4()), CLOSED),
             Some(AutoBindKind::Deferred)
         );
         assert!(registrar.session_id_for(CSID).is_none());
@@ -700,6 +1408,175 @@ mod tests {
         );
     }
 
+    /// Plan `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`
+    /// D1: a live pane pinned to `CSID` bound to `row`, its scope `tenant`.
+    fn host_on_live_pane(
+        r: &AiCoordRegistrar,
+        row: Arc<Mutex<Option<Uuid>>>,
+        tenant: NewSessionTenant,
+    ) {
+        host_on_live_pane_for(r, CSID, row, tenant);
+    }
+
+    /// [`host_on_live_pane`] for the session `csid`.
+    fn host_on_live_pane_for(
+        r: &AiCoordRegistrar,
+        csid: &str,
+        row: Arc<Mutex<Option<Uuid>>>,
+        tenant: NewSessionTenant,
+    ) {
+        let pin = row.clone();
+        let csid = csid.to_string();
+        r.attach_terminal_coord_lookup(move |c| {
+            (c == csid).then(|| *pin.lock().unwrap()).flatten()
+        });
+        r.attach_pane_row_tenant(move |q| {
+            (*row.lock().unwrap() == Some(q)).then_some(
+                crate::claude_session::pane_row_owner::PaneRowFacts {
+                    tenant,
+                    bound_at_ms: Some(1),
+                    bind_seq: Some(1),
+                },
+            )
+        });
+    }
+
+    /// A resolver that counts its calls and answers `answer`, running
+    /// `during` while "in flight".
+    fn counting_resolver(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        answer: RowResolution,
+        during: impl FnOnce() + Send + 'static,
+    ) -> impl FnOnce(String) -> std::future::Ready<RowResolution> {
+        move |_csid| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            during();
+            std::future::ready(answer)
+        }
+    }
+
+    /// D1: a transcript whose id a live pane pins adopts that pane's own row,
+    /// stamped with the pane row's tenant — and coord is never asked.
+    #[tokio::test]
+    async fn a_live_panes_transcript_adopts_the_panes_row_without_asking_coord() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, outbox) = tailer(dir.path());
+        let path = transcript(dir.path(), CSID, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        let (pane_row, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        host_on_live_pane(
+            &r,
+            Arc::new(Mutex::new(Some(pane_row))),
+            NewSessionTenant::Stated(tenant),
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stale = Uuid::new_v4();
+        let decision = bind_one_with(
+            &t,
+            id.clone(),
+            &path,
+            counting_resolver(calls.clone(), RowResolution::Existing(stale), || {}),
+        )
+        .await;
+        let expected = Decision::AdoptLivePane {
+            row: pane_row,
+            tenant: NewSessionTenant::Stated(tenant),
+        };
+        assert_eq!(decision, expected);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "coord was never asked"
+        );
+        assert_eq!(
+            bind_scope(&decision),
+            crate::egress::SessionScope::Tenant(tenant)
+        );
+
+        // The bind itself (bind_one_with's own apply was refused: nothing pins
+        // this tenant's switch, so it reads UNKNOWN — apply again with the
+        // gate open; a bound key answers None).
+        let kind = apply_retrying(&t, &id, &path, &decision);
+        assert!(
+            matches!(kind, Some(AutoBindKind::AdoptedLivePane) | None),
+            "{kind:?}"
+        );
+        assert_eq!(r.session_id_for(CSID), Some(pane_row));
+        assert_eq!(r.recorded_tenant(CSID), Some(tenant));
+        assert!(
+            !outbox
+                .pending()
+                .unwrap()
+                .iter()
+                .any(|row| row.session_id == stale),
+            "nothing addressed coord's stale pick"
+        );
+    }
+
+    /// Regression: a transcript no live pane hosts still asks coord, and
+    /// adopts coord's row as before.
+    #[tokio::test]
+    async fn a_transcript_no_pane_hosts_still_asks_coord() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, _outbox) = tailer(dir.path());
+        let path = transcript(dir.path(), CSID, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        host_on_live_pane(
+            &r,
+            Arc::new(Mutex::new(None)),
+            NewSessionTenant::Undetermined,
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let coords = Uuid::new_v4();
+        let decision = bind_one_with(
+            &t,
+            id,
+            &path,
+            counting_resolver(calls.clone(), RowResolution::Existing(coords), || {}),
+        )
+        .await;
+        assert_eq!(decision, Decision::Adopt(coords));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// D1's re-check: a pane bound WHILE coord's answer is in flight is
+    /// adopted instead of coord's (stale) pick.
+    #[tokio::test]
+    async fn a_pane_bound_while_coord_answers_is_adopted_instead_of_coords_pick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, _outbox) = tailer(dir.path());
+        let path = transcript(dir.path(), CSID, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        let bound: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(None));
+        host_on_live_pane(&r, bound.clone(), NewSessionTenant::Undetermined);
+        let pane_row = Uuid::new_v4();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decision = bind_one_with(
+            &t,
+            id,
+            &path,
+            counting_resolver(
+                calls.clone(),
+                RowResolution::Existing(Uuid::new_v4()),
+                move || *bound.lock().unwrap() = Some(pane_row),
+            ),
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            decision,
+            Decision::AdoptLivePane {
+                row: pane_row,
+                tenant: NewSessionTenant::Undetermined,
+            }
+        );
+        assert_eq!(
+            bind_scope(&decision),
+            crate::egress::SessionScope::Unresolved,
+            "an unresolved pane scope is judged under the strictest tenant"
+        );
+    }
+
     #[test]
     fn autobind_outcomes_reach_the_coverage_report() {
         let dir = tempfile::tempdir().unwrap();
@@ -708,10 +1585,157 @@ mod tests {
         t.note_autobind(AutoBindKind::Minted);
         t.note_autobind(AutoBindKind::Minted);
         t.note_autobind(AutoBindKind::Deferred);
+        t.note_autobind(AutoBindKind::AdoptedLivePane);
         let c = t.coverage();
         assert_eq!(
-            (c.autobind_adopted, c.autobind_minted, c.autobind_deferred),
-            (1, 2, 1)
+            (
+                c.autobind_adopted,
+                c.autobind_minted,
+                c.autobind_deferred,
+                c.autobind_adopted_live_pane
+            ),
+            (1, 2, 1, 1),
+            "a live-pane adoption is counted apart from coord's pick"
         );
+        let served = serde_json::to_value(&c).unwrap();
+        assert_eq!(served["autobind_adopted_live_pane"], 1, "{served}");
+    }
+
+    fn lifecycle_rec(
+        csid: &str,
+        provider: &str,
+    ) -> crate::session::session_lifecycle_store::TerminalSessionRecord {
+        let mut rec = crate::session::session_lifecycle_store::TerminalSessionRecord {
+            claude_session_id: csid.to_string(),
+            config_dir: None,
+            working_dir: None,
+            page_id: "default".to_string(),
+            zone_index: 0,
+            title: None,
+            terminal_id: "t".to_string(),
+            opened_at: 0,
+            last_seen_at: 0,
+            state: "closed".to_string(),
+            closed_at: None,
+            close_reason: None,
+            provider: provider.to_string(),
+            origin: None,
+            restore_pending_at: None,
+            awaiting_account_since: None,
+            confirmed_at: None,
+            handle: None,
+            account_label: None,
+            account_wrapper: None,
+            session_name: None,
+            name_source: None,
+            tenant_id: None,
+            task_run_id: None,
+            bypass_permissions: None,
+            restored_from_boot_at: None,
+            restore_tier: None,
+            finished_at: None,
+            wind_down_outcome: None,
+            wind_down_at: None,
+            wind_down_arm: None,
+            finish_reason: None,
+            finish_synced: false,
+            finish_coord_session_id: None,
+            finish_coord_readdressed: false,
+            spawn_device_default: None,
+            adopted_from: None,
+            last_session_start_at: None,
+            gate_id: None,
+            gate_consuming_device_id: None,
+            gate_bound_boot_ms: None,
+        };
+        rec.working_dir = Some("/w".into());
+        rec
+    }
+
+    #[test]
+    fn one_owed_bind_schedule_runs_per_session_at_a_time() {
+        let csid = "owed-claim-test-session";
+        let first = claim_owed_bind(csid).expect("the first claim wins");
+        assert!(
+            claim_owed_bind(csid).is_none(),
+            "a second schedule for the same session is refused while one runs"
+        );
+        assert!(
+            claim_owed_bind("owed-claim-test-other").is_some(),
+            "another session is independent"
+        );
+        drop(first);
+        assert!(
+            claim_owed_bind(csid).is_some(),
+            "the claim is released when the schedule ends"
+        );
+    }
+
+    #[test]
+    fn the_owed_finish_bind_starts_immediately_and_backs_off() {
+        assert_eq!(
+            OWED_BIND_BACKOFF[0],
+            Duration::ZERO,
+            "no throttle on attempt 1"
+        );
+        assert!(
+            OWED_BIND_BACKOFF.windows(2).all(|w| w[0] < w[1]),
+            "strictly increasing backoff"
+        );
+    }
+
+    #[test]
+    fn lifecycle_targets_cover_every_claude_record_with_a_transcript() {
+        let other = "11111111-1111-4111-8111-111111111111";
+        let missing = "22222222-2222-4222-8222-222222222222";
+        let recs = vec![
+            lifecycle_rec(CSID, "claude"),
+            lifecycle_rec(other, "gemini"),
+            lifecycle_rec(missing, "claude"),
+        ];
+        let t = lifecycle_transcript_targets(&recs, |_, _, id| {
+            (id != missing).then(|| std::path::PathBuf::from(format!("/x/{id}.jsonl")))
+        });
+        assert_eq!(t.len(), 1, "gemini and transcript-less records are skipped");
+        assert_eq!(t[0].0, CSID);
+    }
+
+    #[test]
+    fn a_bound_lifecycle_session_delivers_its_owed_finish_with_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, registrar, outbox) = tailer(dir.path());
+        let store = Arc::new(
+            crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+                dir.path().join("terminal-sessions.json"),
+            )
+            .unwrap(),
+        );
+        registrar.attach_lifecycle_store(store.clone());
+        store.record_open(lifecycle_rec(CSID, "claude"));
+        // Finish BEFORE any coord row exists: stays local-only.
+        let fin = store
+            .set_finished(CSID, true, Some("dismissed".into()))
+            .unwrap();
+        assert_eq!(
+            registrar.finish_session(CSID, fin.record.finished_at),
+            crate::session::session_lifecycle_store::FinishSync::LocalOnly(
+                crate::session::session_lifecycle_store::LocalOnlyReason::NoCoordSession
+            )
+        );
+
+        let path = transcript(dir.path(), CSID, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        assert_eq!(
+            apply_retrying(&t, &id, &path, &Decision::Mint(Uuid::new_v4())),
+            Some(AutoBindKind::Minted)
+        );
+        let finished: Vec<_> = outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.event_kind == SessionEventKind::Finished.as_str())
+            .collect();
+        assert_eq!(finished.len(), 1, "binding delivers the owed mark");
+        assert_eq!(finished[0].payload["finish_reason"], "dismissed");
     }
 }

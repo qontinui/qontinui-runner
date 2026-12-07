@@ -1,0 +1,16 @@
+{
+ "id": "T43",
+ "cell": "exit-residue",
+ "title": "the interim CLI killed between /exit and the CR; the composer holds exactly `/exit` on relaunch",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T43 | the interim CLI is killed between typing `/exit` and the CR; on relaunch the composer holds exactly `/exit` (SP-N4) | the residue is cleared and read back empty before anything else; never a `Draft`, never pasted over, never submitted | leave the residue in place |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "ignore": "decision surface lands in Phase 40: the interim CLI's journal-driven residue clear (session-lifecycle-cli)"
+}

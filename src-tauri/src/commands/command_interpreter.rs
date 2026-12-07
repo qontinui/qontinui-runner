@@ -128,6 +128,19 @@ Return only the JSON object.";
 /// Returned by value so the constructed environment is unit-testable without
 /// spawning `claude`.
 pub(crate) fn build_interpret_command(prompt: &str) -> Command {
+    build_interpret_command_with_session_id_args(
+        prompt,
+        &crate::claude_session::runner::one_shot_session_id_args(),
+    )
+}
+
+/// [`build_interpret_command`] with the session-id argv pair given, so a test
+/// can assert the literal argv. The pair sits before `--model`, and the prompt
+/// stays the LAST positional argument.
+fn build_interpret_command_with_session_id_args(
+    prompt: &str,
+    session_id_args: &[String],
+) -> Command {
     let mut cmd = crate::process_helpers::tokio_no_window("claude");
     cmd.arg("-p")
         .arg("--output-format")
@@ -141,6 +154,9 @@ pub(crate) fn build_interpret_command(prompt: &str) -> Command {
         // but those have no useful effect on a one-shot routing call.
         .arg("--disallowed-tools")
         .arg("Edit,Write,Bash,WebFetch,WebSearch,NotebookEdit,Task,Agent")
+        // Every runner-spawned `claude` carries an id in argv, where the
+        // fleet's session census reads it.
+        .args(session_id_args)
         .arg("--model")
         .arg("haiku")
         .arg(prompt)
@@ -153,6 +169,7 @@ pub(crate) fn build_interpret_command(prompt: &str) -> Command {
     // is an infinite silent hang. One shared list, eight seams; see
     // `credential_helper::non_interactive_git_env`.
     crate::credential_helper::apply_non_interactive_git_env_tokio(&mut cmd);
+    crate::terminal::apply_python_utf8_default_tokio(&mut cmd);
     crate::terminal::scrub_credential_env_tokio(&mut cmd);
 
     cmd
@@ -234,7 +251,60 @@ pub async fn command_interpret(
 
 #[cfg(test)]
 mod spawn_env_tests {
-    use super::build_interpret_command;
+    use super::{build_interpret_command, build_interpret_command_with_session_id_args};
+
+    /// The literal argv, with the session id pair before `--model` and the
+    /// prompt last (plan
+    /// `2026-11-22-runner-one-shot-claude-spawns-carry-a-session-id-and-the-identity-shims-share-one-token-list`,
+    /// Phase 4). `--json-schema` carries the schema constant, so it is asserted
+    /// by position rather than restated.
+    #[test]
+    fn interpret_command_argv_carries_the_session_id_before_model_and_prompt_last() {
+        let id = "22222222-2222-4222-8222-222222222222";
+        let cmd = build_interpret_command_with_session_id_args(
+            "open the settings page",
+            &["--session-id".to_string(), id.to_string()],
+        );
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv[0], "-p");
+        assert_eq!(argv[1], "--output-format");
+        assert_eq!(argv[2], "json");
+        assert_eq!(argv[3], "--json-schema");
+        assert_eq!(argv[5], "--system-prompt");
+        assert_eq!(
+            &argv[7..],
+            [
+                "--disallowed-tools",
+                "Edit,Write,Bash,WebFetch,WebSearch,NotebookEdit,Task,Agent",
+                "--session-id",
+                id,
+                "--model",
+                "haiku",
+                "open the settings page"
+            ]
+        );
+    }
+
+    /// The production builder mints the id: exactly one `--session-id`
+    /// followed by a v4 uuid.
+    #[test]
+    fn production_interpret_command_mints_a_v4_session_id() {
+        let cmd = build_interpret_command("hi");
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv.iter().filter(|a| *a == "--session-id").count(), 1);
+        let i = argv.iter().position(|a| a == "--session-id").unwrap();
+        let parsed = uuid::Uuid::parse_str(&argv[i + 1]).expect("a uuid");
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(argv.last().map(String::as_str), Some("hi"));
+    }
 
     // =======================================================================
     // Tier-3 router spawn seam — production call-site coverage for the
@@ -280,5 +350,6 @@ mod spawn_env_tests {
             &cmd,
             "build_interpret_command",
         );
+        crate::terminal::assert_python_utf8_default_tokio(&cmd, "build_interpret_command");
     }
 }

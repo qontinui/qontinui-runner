@@ -112,14 +112,30 @@ pub enum AccountSelectionMode {
     LeastUsage, // Auto-select the account with lowest utilization relative to expected pace.
     HighestExpectedUsage, // Auto-select, among accounts under their expected pace, the one with the highest expected usage.
     /// Among accounts under their expected pace, pick at random, weighted by
-    /// `expected * (expected - actual)`.
+    /// `expected * (expected - actual)` — at spawn time AND at every handoff,
+    /// a fresh draw each pick, so the picks of a burst spread across the
+    /// under-pace accounts by weight instead of all naming one. The default
+    /// (operator decision 2026-11-05): the deterministic modes put every spawn
+    /// of a burst on their single top account. Each pick is published through
+    /// the process-global resolved dir, so a spawn that reads it after a
+    /// sibling's pick takes the sibling's draw, and concurrent spawns can share
+    /// one draw (plan
+    /// `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`).
+    ///
+    /// Fallbacks: at spawn time, when no account has a fresh under-pace
+    /// sample, the `HighestExpectedUsage` pick (deterministic, so that
+    /// fallback does concentrate); a handoff falls back to the cross-mode
+    /// ranking `pick_target_from` uses. With one config dir, spawn-time
+    /// selection picks it when its credentials are valid; there is no handoff
+    /// target.
+    #[default]
     WeightedRandom,
     /// Among accounts under their expected pace, ranked by expected usage
     /// (highest first), alternate handoffs between the first account and each
     /// of the others in turn (1,2,1,3,1,4,1,2,...), from the handoffs of the
-    /// last 3 hours. Spawn-time selection takes the first account. No-op when
-    /// fewer than two config dirs are configured, so safe as the default.
-    #[default]
+    /// last 3 hours. Spawn-time selection takes the first account, so it
+    /// spreads handoffs but not spawns. No-op when fewer than two config dirs
+    /// are configured.
     AlternatingHandoff,
 }
 
@@ -210,6 +226,27 @@ pub struct ClaudeCliSettings {
     /// of sitting idle at the input box. Manual migrations honor it too.
     #[serde(default = "default_auto_continue_after_migration")]
     pub auto_continue_after_migration: bool,
+    /// Continue a terminal Claude session in place once the usage limit it
+    /// stopped at has reset: a session whose transcript ends at a usage-limit
+    /// stop, on an account a fresh probe says is no longer exhausted, gets one
+    /// continue prompt (once its CLI is idle) instead of sitting idle. A stop
+    /// whose reset is still ahead is parked until then. Independent of
+    /// `auto_migrate_on_token_exhaustion`, and works with a single account
+    /// (`terminal::limit_reset`; plan
+    /// 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume
+    /// Phase 2).
+    #[serde(default = "default_auto_continue_after_limit_reset")]
+    pub auto_continue_after_limit_reset: bool,
+    /// Let the runner install Claude Code CLI updates on this machine
+    /// (`crate::claude_cli_update`): one runner-side updater installs a newly
+    /// published release once, when it is newer than the installed one. Every
+    /// runner-spawned `claude` runs with `DISABLE_AUTOUPDATER=1` either way
+    /// (`session::claude_hook::export_auto_updater_off`), so `false` means
+    /// nothing updates runner-hosted sessions until `claude update` is run by
+    /// hand. A `DISABLE_AUTOUPDATER` / `DISABLE_UPDATES` in the user's own
+    /// environment when the runner starts always wins over `true`.
+    #[serde(default = "default_runner_manages_cli_updates")]
+    pub runner_manages_cli_updates: bool,
 }
 
 fn default_auto_migrate_on_token_exhaustion() -> bool {
@@ -217,6 +254,14 @@ fn default_auto_migrate_on_token_exhaustion() -> bool {
 }
 
 fn default_auto_continue_after_migration() -> bool {
+    true
+}
+
+fn default_auto_continue_after_limit_reset() -> bool {
+    true
+}
+
+fn default_runner_manages_cli_updates() -> bool {
     true
 }
 
@@ -231,6 +276,8 @@ impl Default for ClaudeCliSettings {
             account_selection_pinned: false,
             auto_migrate_on_token_exhaustion: default_auto_migrate_on_token_exhaustion(),
             auto_continue_after_migration: default_auto_continue_after_migration(),
+            auto_continue_after_limit_reset: default_auto_continue_after_limit_reset(),
+            runner_manages_cli_updates: default_runner_manages_cli_updates(),
         }
     }
 }
@@ -580,6 +627,36 @@ pub struct AiSettings {
     /// Plan: `2026-07-28-git-op-federation-lost-its-kill-switch`.
     #[serde(default = "default_git_op_federation_enabled")]
     pub git_op_federation_enabled: bool,
+    /// ACP agents this runner can drive for a headless coord continuation
+    /// (`harness: {"acp": "<id>"}`), keyed by the id the continuation names.
+    /// Empty by default: with no entry, a continuation asking for an ACP agent is
+    /// refused with `spawn_failed: acp_agent_absent:<id>` (never a silent Claude
+    /// fallback), and the runner advertises no `acp:*` host capability, so coord
+    /// never places one here.
+    ///
+    /// Plan `2026-11-13-acp-client-lane-for-acp-native-clis`, Phase 2.
+    #[serde(default)]
+    pub acp_agents: std::collections::BTreeMap<String, AcpAgentSettings>,
+}
+
+/// One entry of [`AiSettings::acp_agents`]: how to launch an ACP-native agent
+/// CLI (`gemini --experimental-acp`, `opencode acp`, `codex-acp`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAgentSettings {
+    /// Executable. A bare name is resolved on `PATH`; an absolute path is used
+    /// as-is. The runner advertises `acp:<id>` only when this resolves to a
+    /// launchable file.
+    pub program: String,
+    /// Arguments that put the CLI into ACP mode, verbatim and in order.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Name of an environment variable to export to the child carrying the
+    /// config directory of the account the runner's selector picked for this
+    /// spawn (the same directory it pins as `CLAUDE_CONFIG_DIR` for Claude).
+    /// Account rotation is outside ACP, so it is still env on the child; this is
+    /// the per-agent variable name. `None` exports nothing.
+    #[serde(default)]
+    pub env_account_var: Option<String>,
 }
 
 /// The READ shape of the AI settings: the stored [`AiSettings`] plus the
@@ -694,6 +771,7 @@ impl Default for AiSettings {
             interactive_sessions_enabled: default_interactive_sessions_enabled(),
             ai_path_prediction_enabled: default_ai_path_prediction_enabled(),
             git_op_federation_enabled: default_git_op_federation_enabled(),
+            acp_agents: Default::default(),
         }
     }
 }
@@ -895,14 +973,6 @@ pub struct MobileSettings {
     /// Allow plain HTTP for LAN connections (default: false, requires TLS)
     #[serde(default)]
     pub lan_allow_plaintext: bool,
-
-    /// Pairing timeout in seconds (default: 600)
-    #[serde(default = "default_pairing_timeout")]
-    pub pairing_timeout_secs: u64,
-
-    /// Known/paired physical devices
-    #[serde(default)]
-    pub paired_devices: Vec<crate::mcp::transport::pairing::PairedDeviceRecord>,
 }
 
 fn default_logcat_lines() -> u32 {
@@ -911,10 +981,6 @@ fn default_logcat_lines() -> u32 {
 
 fn default_ui_bridge_port() -> u16 {
     8087
-}
-
-fn default_pairing_timeout() -> u64 {
-    600
 }
 
 impl Default for MobileSettings {
@@ -929,8 +995,6 @@ impl Default for MobileSettings {
             ui_bridge_port: default_ui_bridge_port(),
             lan_discovery_enabled: default_true(),
             lan_allow_plaintext: false,
-            pairing_timeout_secs: default_pairing_timeout(),
-            paired_devices: Vec::new(),
         }
     }
 }
@@ -1875,9 +1939,14 @@ pub struct WebIntegrationSettings {
     pub backend_url: String,
 
     /// Optional override for the Next.js web frontend origin — the host that
-    /// serves user-facing pages like `/connect-runner`. When unset, falls
-    /// back to `backend_url`. Only needed in split local-dev setups where
-    /// the API (8000) and SPA (3001) run on different ports.
+    /// serves user-facing pages like `/connect-runner-github`. When unset,
+    /// the origin is derived from the RESOLVED API base (`backend_url`, or
+    /// whatever env/profile rung `api_config` picked) by
+    /// `web_origin::derive_web_base_url` (`https://api.X` → `https://X`;
+    /// any other host unchanged). `$QONTINUI_WEB_FRONTEND_BASE` overrides it
+    /// (`web_origin::resolve_web_frontend_base`). Only needed in split
+    /// local-dev setups where the API (8000) and SPA (3001) run on different
+    /// ports.
     /// No trailing slash required.
     #[serde(default)]
     pub web_base_url: Option<String>,
@@ -2570,9 +2639,14 @@ mod ci_node_tests {
             cpus: 48,
         };
         let mut ci = CiNodeSettings::default();
-        assert_eq!(ci.configured_or_suggested_builds(big), 12);
-        assert_eq!(ci.effective_max_concurrent_builds_for(big), 12);
+        // Unset: the suggestion it is handed (pure — no process-global read).
+        let suggested = crate::ci_node::host_sizing::suggested_concurrent_builds(big);
+        assert_eq!(suggested, 12);
+        assert_eq!(ci.configured_or(suggested), 12);
+        assert_eq!(ci.effective_max_concurrent_builds_with(suggested), 12);
+        assert_eq!(ci.effective_max_concurrent_builds_with(0), 1);
         ci.max_concurrent_builds = Some(3);
+        assert_eq!(ci.configured_or(suggested), 3);
         assert_eq!(ci.configured_or_suggested_builds(big), 3);
         assert_eq!(ci.effective_max_concurrent_builds_for(big), 3);
         assert_eq!(ci.effective_max_concurrent_builds(), 3);
@@ -2582,6 +2656,27 @@ mod ci_node_tests {
         assert_eq!(ci.effective_max_concurrent_builds(), 1);
         ci.max_concurrent_builds = None;
         assert!(ci.effective_max_concurrent_builds() >= 1);
+    }
+
+    /// Plan 2026-11-05 Phase 7: the model's admitted total falls below the
+    /// static suggestion on a busy box and never rises above it, so one
+    /// dispatch's host share stays a static slot's — and an explicit value is
+    /// still the operator's lever for fewer, fatter builds.
+    #[test]
+    fn a_dispatch_share_is_the_static_partition_unless_the_operator_says_so() {
+        use crate::ci_node::host_sizing::HostCapacity;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let big = HostCapacity {
+            mem_bytes: Some(368 * GIB),
+            cpus: 48,
+        };
+        let mut ci = CiNodeSettings::default();
+        // Static suggestion 12: every unset dispatch is sized as a 1/12 share.
+        assert_eq!(ci.dispatch_share_for(big), 12);
+        ci.max_concurrent_builds = Some(3);
+        assert_eq!(ci.dispatch_share_for(big), 3);
+        ci.max_concurrent_builds = Some(0);
+        assert_eq!(ci.dispatch_share_for(big), 1);
     }
 }
 
@@ -3011,6 +3106,9 @@ impl Default for HelperTasksSettings {
 /// [`crate::ci_node::settings_directive`]. The remote door re-validates every
 /// field locally and can only ever write values a hand-edit could also write —
 /// notably it CANNOT write a wildcard allowlist or a `min_free_disk_gb` of 0.
+/// Coord also stores the latest directive, and the runner fetches it on every
+/// `device_ci` connect (`ci_node::directive_fetch`), so a directive sent while
+/// the device was offline applies when it comes back.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CiNodeSettings {
     /// Master opt-in. Default FALSE — the runner never advertises CI
@@ -3021,12 +3119,14 @@ pub struct CiNodeSettings {
     /// advertised via the device budget POST when enabled.
     ///
     /// `None` (the default, and what a missing key loads as) means "never
-    /// configured — use the host's suggestion"
-    /// ([`crate::ci_node::host_sizing::suggested_concurrent_builds`]).
+    /// configured — use the host's suggestion": the capacity model's answer
+    /// for this device when it answers, else the static formula
+    /// ([`crate::ci_node::host_sizing::suggested_concurrent_builds_now`]).
     /// `Some(n)` is an explicit operator value and always wins; an existing
-    /// settings.json carrying a number stays explicit. Read it through
-    /// [`CiNodeSettings::effective_max_concurrent_builds`], never directly, so
-    /// the advertised and admitted numbers cannot diverge.
+    /// settings.json carrying a number stays explicit. Read it through the
+    /// accessors on [`CiNodeSettings`], never directly: the number the budget
+    /// publish advertises and the number admission admits both resolve through
+    /// [`CiNodeSettings::configured_or`].
     ///
     /// `None` is OMITTED on disk rather than written as `null`: an older runner
     /// build reading this file (a rollback) treats a missing key as its own
@@ -3059,6 +3159,67 @@ pub struct CiNodeSettings {
     /// means "do not touch my toolchains", not "ignore the declaration".
     #[serde(default)]
     pub canonical_converge: bool,
+    /// The coord-minted id of the last settings directive this device applied
+    /// (plan `2026-11-22-ci-node-directive-replays-on-connect`, D2). A
+    /// directive carrying this same id — the fetched-on-connect copy of a
+    /// directive already applied live, or a second fetch — is a no-op replay.
+    ///
+    /// Bookkeeping, not a setting: no form edits it, and only
+    /// [`crate::ci_node::settings_directive`] writes it. `None` (omitted on
+    /// disk, per the rollback rule on `max_concurrent_builds`) = no
+    /// identified directive was ever applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_directive_id: Option<uuid::Uuid>,
+    /// Coord's `requested_at` for [`Self::last_directive_id`] — COORD's clock.
+    /// A directive is applied only when its own `requested_at` is strictly
+    /// newer, so the live copy and the fetched copy of directives can arrive in
+    /// either order and the newest still wins. Coord clock against coord clock,
+    /// so the box's own clock skew never enters this comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_directive_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the owner last saved this section through the runner's own
+    /// settings panel — THIS BOX's clock. A FETCHED directive older than this
+    /// is not applied: the owner's most recent statement wins, and a replay of
+    /// a directive sent before a local edit is not a more recent statement.
+    /// Stamped by the local save only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_edited_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Serializes every read-modify-write of [`Settings::ci_node`] in this process:
+/// the coord settings directive (live and fetched-on-connect,
+/// [`crate::ci_node::settings_directive`]) and the local Tauri save
+/// (`commands::resource_guard_settings`). Each writer takes it and then does
+/// its whole compare-and-write inside ONE [`update_settings_if`] closure,
+/// both through [`update_ci_node_settings`], the only door that takes it. So
+/// the directive's newest-wins compare and the local save's `local_edited_at`
+/// stamp cannot interleave and drop one another (`update_settings` holds no
+/// lock of its own). Plan `2026-11-22-ci-node-directive-replays-on-connect`, D2.
+///
+/// Scope: `ci_node` writers only. A writer of ANOTHER section still reads and
+/// saves the whole document unlocked, so a concurrent unrelated save can still
+/// write back a `ci_node` section read just before a directive landed — the
+/// pre-existing whole-document race every `update_settings` caller shares,
+/// which this lock narrows for `ci_node` but does not close.
+static CI_NODE_SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`CI_NODE_SETTINGS_WRITE_LOCK`], poison-tolerant: a panic in another
+/// writer leaves no partial state behind it (the save itself is atomic on
+/// disk).
+fn lock_ci_node_settings_writes() -> std::sync::MutexGuard<'static, ()> {
+    CI_NODE_SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Test probe: is [`CI_NODE_SETTINGS_WRITE_LOCK`] held right now? Lets a test
+/// prove [`update_ci_node_settings`] holds it across its closure.
+#[cfg(test)]
+pub(crate) fn ci_node_settings_write_lock_is_held() -> bool {
+    matches!(
+        CI_NODE_SETTINGS_WRITE_LOCK.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    )
 }
 
 fn default_ci_node_min_free_disk_gb() -> u64 {
@@ -3066,24 +3227,55 @@ fn default_ci_node_min_free_disk_gb() -> u64 {
 }
 
 impl CiNodeSettings {
-    /// The CI slot count this node ADVERTISES for `host`: the explicit value
-    /// verbatim (including a deliberate `0`, an opinion the budget publish must
-    /// carry), else the host suggestion. Pure — `fleet::build_budget_request`
-    /// reads this.
+    /// The explicit value verbatim (including a deliberate `0`, an opinion the
+    /// budget publish must carry), else `suggested`. PURE.
+    pub(crate) fn configured_or(&self, suggested: u32) -> u32 {
+        self.max_concurrent_builds.unwrap_or(suggested)
+    }
+
+    /// The CI slot count this node ADVERTISES and admits for `host` now: the
+    /// explicit value, else the suggestion — the capacity model's Lane B total
+    /// when it answers, else the static host formula
+    /// ([`crate::ci_node::host_sizing::suggested_concurrent_builds_now`], plan
+    /// `2026-11-05-one-free-resource-model-places-sessions-builds-and-ci`
+    /// Phase 7). NOT pure: an unset value reads the cached capacity row and
+    /// dial and the CI node's running set (`ci_state`'s lock, so never call it
+    /// holding that lock); an explicit one reads nothing.
     pub(crate) fn configured_or_suggested_builds(
         &self,
         host: crate::ci_node::host_sizing::HostCapacity,
     ) -> u32 {
         match self.max_concurrent_builds {
             Some(n) => n,
-            None => crate::ci_node::host_sizing::suggested_concurrent_builds(host),
+            None => crate::ci_node::host_sizing::suggested_concurrent_builds_now(host).0,
         }
     }
 
-    /// The concurrency the executor ADMITS against for `host` — the same
-    /// number as [`Self::configured_or_suggested_builds`], floored at 1 exactly
-    /// as admission always has been (and as coord's `ci_dispatch` floors it).
-    /// Pure.
+    /// The N of equal host shares the executor sizes ONE dispatch's cargo jobs
+    /// and test threads from (`host_sizing::share`): the explicit value, the
+    /// operator's lever for fewer, fatter builds, else the static host
+    /// suggestion — the partition the capacity model's admitted total never
+    /// exceeds, so N shares never oversubscribe the host. PURE.
+    pub(crate) fn dispatch_share_for(
+        &self,
+        host: crate::ci_node::host_sizing::HostCapacity,
+    ) -> u32 {
+        match self.max_concurrent_builds {
+            Some(n) => n.max(1),
+            None => crate::ci_node::host_sizing::suggested_concurrent_builds(host).max(1),
+        }
+    }
+
+    /// The concurrency the executor ADMITS against, given the resolved
+    /// `suggested` count: [`Self::configured_or`] floored at 1 exactly as
+    /// admission always has been (and as coord's `ci_dispatch` floors it). PURE.
+    pub(crate) fn effective_max_concurrent_builds_with(&self, suggested: u32) -> u32 {
+        self.configured_or(suggested).max(1)
+    }
+
+    /// [`Self::effective_max_concurrent_builds_with`] the suggestion for `host`
+    /// now ([`Self::configured_or_suggested_builds`]) — NOT pure, the same
+    /// reads.
     pub(crate) fn effective_max_concurrent_builds_for(
         &self,
         host: crate::ci_node::host_sizing::HostCapacity,
@@ -3092,7 +3284,9 @@ impl CiNodeSettings {
     }
 
     /// [`Self::effective_max_concurrent_builds_for`] against the live host.
-    /// An explicit value never touches the host; only `None` probes it.
+    /// An explicit value never touches the host; only `None` probes it — and
+    /// then also reads the cached capacity model and takes the CI node's
+    /// `ci_state` lock (NOT pure; never call it holding that lock).
     pub fn effective_max_concurrent_builds(&self) -> u32 {
         match self.max_concurrent_builds {
             Some(n) => n.max(1),
@@ -3109,6 +3303,9 @@ impl Default for CiNodeSettings {
             repo_allowlist: Vec::new(),
             min_free_disk_gb: default_ci_node_min_free_disk_gb(),
             canonical_converge: false,
+            last_directive_id: None,
+            last_directive_requested_at: None,
+            local_edited_at: None,
         }
     }
 }
@@ -3862,6 +4059,15 @@ pub struct Settings {
     /// `load_settings`) rather than silently flipping to the new default.
     #[serde(default = "default_session_metadata_sync_enabled")]
     pub session_metadata_sync_enabled: bool,
+    /// Report resource-guard refusals and deferrals to coord, with this box's
+    /// session count, CI occupancy and calibration at that instant (plan
+    /// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3;
+    /// `crate::pressure_stop`). Default TRUE: the events carry fixed tokens and
+    /// numbers only (no paths, commands or prompts), so this is opt-out. Off
+    /// means nothing is queued. Read on the fleet republisher tick and on
+    /// save, so a change needs no restart.
+    #[serde(default = "default_report_pressure_stops")]
+    pub report_pressure_stops: bool,
     /// CI-node opt-in (plan `2026-07-15-runner-as-ci-node-migration`,
     /// Phase 0). Default fully off — see [`CiNodeSettings`]. Read-only at
     /// runtime (heartbeat + executor); no save path exists yet, so the
@@ -4070,6 +4276,10 @@ fn default_session_metadata_sync_enabled() -> bool {
     true
 }
 
+fn default_report_pressure_stops() -> bool {
+    true
+}
+
 impl Default for Settings {
     /// Deliberately NOT `#[derive(Default)]`: a derived impl would build each
     /// field from that field's own `Default::default()`, which silently
@@ -4172,6 +4382,13 @@ pub struct PerformanceSettings {
     /// throttle or refuse a spawn, and nothing may (plan §5).
     #[serde(default = "default_max_sessions_warn")]
     pub max_sessions_warn: u32,
+    /// Let the terminal page strip remove EMPTY pages the runner created on
+    /// its own (`origin: "auto"`) once restore has settled (plan
+    /// `2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume`
+    /// Phase 6). Read only by the webview (`useTerminalPages`); operator-made
+    /// pages are never pruned whatever this says. Default `true`.
+    #[serde(default = "default_prune_empty_auto_pages")]
+    pub prune_empty_auto_pages: bool,
 }
 
 /// Floor for [`PerformanceSettings::grid_scan_interval_ms`]. Mirrors the
@@ -4210,6 +4427,10 @@ fn default_share_terminal_output() -> bool {
 
 fn default_max_sessions_warn() -> u32 {
     30
+}
+
+fn default_prune_empty_auto_pages() -> bool {
+    true
 }
 
 impl Default for PerformanceSettings {
@@ -4597,7 +4818,15 @@ pub(crate) fn resolve_settings_path() -> Result<PathBuf, String> {
 
 /// [`resolve_settings_path`] **plus** the `create_dir_all` of its parent — for
 /// callers about to write the file ([`save_settings`]).
+///
+/// In a test binary a thread holding no `env_lock` is refused here, BEFORE the
+/// `create_dir_all`, so a refused write creates nothing
+/// ([`qontinui_runner_lib::env_write_gate`]).
 pub(crate) fn get_settings_path() -> Result<PathBuf, String> {
+    qontinui_runner_lib::env_write_gate::check(
+        "settings::get_settings_path",
+        resolve_settings_path().ok().as_deref(),
+    )?;
     let (dir, _config_dir_source) = get_config_dir()?;
     Ok(dir.join(SETTINGS_FILE))
 }
@@ -5247,7 +5476,16 @@ pub fn load_settings_full() -> LoadedSettings {
             );
         }
     }
-    if should_persist_migration(needs_persist, is_secondary, provenance) {
+    // The env-write gate beside the pure predicate: in a test binary, a thread
+    // holding no `env_lock` skips the persist quietly (the gate reports it), so
+    // a FreshInstall load cannot write into another test's fixture.
+    if should_persist_migration(needs_persist, is_secondary, provenance)
+        && qontinui_runner_lib::env_write_gate::check(
+            "settings::load_settings_full",
+            resolve_settings_path().ok().as_deref(),
+        )
+        .is_ok()
+    {
         let to_persist = document_to_persist(&on_disk, &settings, tier_migration);
         if let Err(e) = save_settings(&to_persist) {
             error!("Failed to persist tier/local_user_id migration: {}", e);
@@ -5339,6 +5577,37 @@ pub fn update_settings<F>(mutate: F) -> Result<(), String>
 where
     F: FnOnce(&mut Settings),
 {
+    update_settings_if(|settings| {
+        mutate(settings);
+        SettingsWrite::Persist(())
+    })
+}
+
+/// What an [`update_settings_if`] closure decided.
+pub enum SettingsWrite<R> {
+    /// Save the (mutated) document.
+    Persist(R),
+    /// Write nothing — the file, and its mtime, are left exactly as they were.
+    /// Any mutation the closure made to its copy is discarded.
+    Skip(R),
+}
+
+/// [`update_settings`] for a writer that decides, from the on-disk document,
+/// whether to write at all — a compare-and-write whose "no" must leave the file
+/// untouched (the settings directive's no-op replay, plan
+/// `2026-11-22-ci-node-directive-replays-on-connect`). Same guarantees as
+/// [`update_settings`]: the closure sees the RAW persisted document, and a
+/// non-authoritative base is refused before the closure runs.
+pub fn update_settings_if<F, R>(decide: F) -> Result<R, String>
+where
+    F: FnOnce(&mut Settings) -> SettingsWrite<R>,
+{
+    // Gated before the read, so a refused update neither reads nor writes
+    // ([`qontinui_runner_lib::env_write_gate`]).
+    qontinui_runner_lib::env_write_gate::check(
+        "settings::update_settings",
+        resolve_settings_path().ok().as_deref(),
+    )?;
     let loaded = read_settings_from_disk();
     if !loaded.is_authoritative() {
         let msg = loaded.unreadable_message();
@@ -5346,8 +5615,13 @@ where
         return Err(msg);
     }
     let mut settings = loaded.settings;
-    mutate(&mut settings);
-    save_settings(&settings)
+    match decide(&mut settings) {
+        SettingsWrite::Persist(r) => {
+            save_settings(&settings)?;
+            Ok(r)
+        }
+        SettingsWrite::Skip(r) => Ok(r),
+    }
 }
 
 /// Tri-state runner tier: a settings-read failure means the tier is UNKNOWN,
@@ -6005,6 +6279,11 @@ pub fn save_claude_config_dirs(dirs: Vec<String>) -> Result<(), String> {
     crate::config_facade::save_claude_config_dirs(dirs)
 }
 
+/// Add Claude Code config directories to the roster, never removing one
+pub fn append_claude_config_dirs(dirs: &[String]) -> Result<usize, String> {
+    crate::config_facade::append_claude_config_dirs(dirs)
+}
+
 /// Get custom launch commands per account config directory
 pub fn get_claude_account_launch_commands() -> std::collections::HashMap<String, String> {
     crate::config_facade::get_claude_account_launch_commands()
@@ -6035,28 +6314,38 @@ pub fn get_ai_settings() -> AiSettings {
 /// Get the current CI-node settings (plan
 /// `2026-07-15-runner-as-ci-node-migration`). The heartbeat, budget publish,
 /// and `ci_node` executor all read it at the moment they need it, so a write
-/// through [`save_ci_node_settings`] is visible to the next reader without a
+/// through [`update_ci_node_settings`] is visible to the next reader without a
 /// restart.
 pub fn get_ci_node_settings() -> CiNodeSettings {
     load_settings().ci_node
 }
 
-/// Persist CI-node settings.
+/// Compare-and-write the CI-node settings.
 ///
-/// THE ONLY writer for `ci_node`, and deliberately built on [`update_settings`]
-/// rather than a bespoke one: that path starts from the RAW on-disk document
-/// (never the env-overlaid view), refuses to write at all when the existing
-/// file could not be read or parsed, writes atomically, and drops the parse
-/// cache afterwards. Hand-rolling a second writer here would have reintroduced
-/// exactly the bug that comment describes — a secondary runner persisting its
-/// in-memory overlays over the primary's document as a side effect of an
-/// unrelated save.
+/// THE ONLY writer for `ci_node`, and deliberately built on
+/// [`update_settings_if`] rather than a bespoke one: that path starts from the
+/// RAW on-disk document (never the env-overlaid view), refuses to write at all
+/// when the existing file could not be read or parsed, writes atomically, and
+/// drops the parse cache afterwards. Hand-rolling a second writer here would
+/// have reintroduced exactly the bug that comment describes — a secondary
+/// runner persisting its in-memory overlays over the primary's document as a
+/// side effect of an unrelated save.
 ///
-/// Callers: the qontinui-web configuration directive
-/// (`ci_node::settings_directive::apply`). The values are validated BEFORE they
-/// reach this function — this is a writer, not a gate.
-pub fn save_ci_node_settings(ci_node: CiNodeSettings) -> Result<(), String> {
-    update_settings(|settings| settings.ci_node = ci_node)
+/// It holds [`CI_NODE_SETTINGS_WRITE_LOCK`] across the read, the closure and
+/// the write, so the closure's decision is made against the document it
+/// writes over: no other `ci_node` writer in this process can land between
+/// the two (plan `2026-11-22-ci-node-directive-replays-on-connect`, D2).
+///
+/// Callers: the coord settings directive (`ci_node::settings_directive`, live
+/// and fetched) and the local Tauri save
+/// (`commands::resource_guard_settings`). Values are validated BEFORE they
+/// reach the closure — this is a writer, not a gate.
+pub fn update_ci_node_settings<F, R>(decide: F) -> Result<R, String>
+where
+    F: FnOnce(&mut CiNodeSettings) -> SettingsWrite<R>,
+{
+    let _guard = lock_ci_node_settings_writes();
+    update_settings_if(|settings| decide(&mut settings.ci_node))
 }
 
 /// Persist AI settings WITHOUT the write lock — private on purpose: every
@@ -6799,6 +7088,24 @@ pub fn save_session_metadata_sync_enabled(enabled: bool) -> Result<(), String> {
     update_settings(|settings| settings.session_metadata_sync_enabled = enabled)
 }
 
+/// `Settings.report_pressure_stops`, or `None` when the settings file could
+/// not be read authoritatively — UNKNOWN, so the caller keeps the value it
+/// last knew rather than reading a placeholder default as the operator's.
+pub fn get_report_pressure_stops() -> Option<bool> {
+    let loaded = load_settings_full();
+    loaded
+        .is_authoritative()
+        .then_some(loaded.settings.report_pressure_stops)
+}
+
+/// Persist `Settings.report_pressure_stops` and apply it to the running
+/// emitter at once.
+pub fn save_report_pressure_stops(enabled: bool) -> Result<(), String> {
+    update_settings(|settings| settings.report_pressure_stops = enabled)?;
+    crate::pressure_stop::set_enabled(enabled);
+    Ok(())
+}
+
 // ============================================================================
 // Lock Yield Policy accessors
 // ============================================================================
@@ -6843,7 +7150,7 @@ pub fn get_transcript_watcher_settings() -> TranscriptWatcherSettings {
 /// Persist the live-session protection floors.
 ///
 /// Built on [`update_settings`] for the same reason
-/// [`save_ci_node_settings`] is: that path starts from the RAW on-disk
+/// [`update_ci_node_settings`] is: that path starts from the RAW on-disk
 /// document rather than the env-overlaid view, refuses to write at all when the
 /// existing file could not be read or parsed, writes atomically, and drops the
 /// parse cache afterwards. A secondary runner must never persist its in-memory
@@ -7146,6 +7453,7 @@ mod performance_settings_tests {
             "None keeps redaction following share_output, as before"
         );
         assert_eq!(p.max_sessions_warn, 30);
+        assert!(p.prune_empty_auto_pages, "the prune ships enabled");
     }
 
     /// A settings.json written before this key existed must load with every
@@ -7189,6 +7497,7 @@ mod performance_settings_tests {
             share_terminal_output: false,
             redact_terminal_secrets: Some(true),
             max_sessions_warn: 50,
+            prune_empty_auto_pages: false,
         };
         let json = serde_json::to_string(&original).expect("serialize");
         let back: PerformanceSettings = serde_json::from_str(&json).expect("deserialize");
@@ -7361,10 +7670,11 @@ mod account_selection_mode_tests {
         // than failing the document it sits in.
         let unknown: AccountSelectionMode =
             serde_json::from_value(serde_json::json!("from_a_newer_runner")).unwrap();
-        assert_eq!(unknown, AccountSelectionMode::default());
+        // Both halves spelled as LITERALS, so moving `#[default]` reddens this.
+        assert_eq!(unknown, AccountSelectionMode::WeightedRandom);
         assert_eq!(
             AccountSelectionMode::default(),
-            AccountSelectionMode::AlternatingHandoff
+            AccountSelectionMode::WeightedRandom
         );
         assert_eq!(
             AccountSelectionMode::WeightedRandom.as_str(),
@@ -7400,6 +7710,67 @@ mod account_selection_mode_tests {
         assert!(!cli.account_selection_pinned);
         assert_eq!(cli.account_selection_mode, AccountSelectionMode::LeastUsage);
         assert!(!super::ClaudeCliSettings::default().account_selection_pinned);
+    }
+
+    /// A `claude_cli` block that stores NO mode — a fresh install, or a file
+    /// written before the field existed — resolves to weighted random, and so
+    /// does a default-constructed one. A stored mode is NOT this case: it is
+    /// kept as written (the fleet `account_selection_mode` policy is what moves
+    /// an unpinned machine off it), which the `least_usage` decode above pins.
+    #[test]
+    fn a_block_with_no_mode_resolves_to_weighted_random() {
+        let cli: super::ClaudeCliSettings = serde_json::from_value(serde_json::json!({
+            "execution_mode": "auto",
+            "custom_path": null,
+            "timeout_seconds": 600,
+            "config_dir": null,
+        }))
+        .expect("a claude_cli block with no mode decodes");
+        assert_eq!(
+            cli.account_selection_mode,
+            AccountSelectionMode::WeightedRandom
+        );
+        assert_eq!(
+            super::ClaudeCliSettings::default().account_selection_mode,
+            AccountSelectionMode::WeightedRandom
+        );
+    }
+
+    /// The Settings page tells the operator which mode is the default (the
+    /// selector option whose hint starts `Default.`, in
+    /// `src/components/settings/ai-settings/types.ts`). That label restates
+    /// this enum's `#[default]` across the language boundary, so pin the two
+    /// together: exactly one option may claim it, and its `mode` must be the
+    /// default's wire spelling.
+    #[test]
+    fn settings_page_default_label_names_the_enum_default() {
+        let ts = include_str!("../../src/components/settings/ai-settings/types.ts");
+        let marker = "hint: \"Default.";
+        assert_eq!(
+            ts.matches(marker).count(),
+            1,
+            "exactly one selector option may be labelled the default"
+        );
+        let (before, _) = ts.split_once(marker).expect("counted above");
+        let (_, from_mode) = before
+            .rsplit_once("mode: \"")
+            .expect("the labelled option names its mode");
+        let mode = from_mode
+            .split('"')
+            .next()
+            .expect("mode spelling is quoted");
+        assert_eq!(mode, AccountSelectionMode::default().as_str());
+    }
+
+    /// The env-agent collector lives in the LIB crate and cannot name this
+    /// bin-crate enum, so it carries the default as a string. Pin the two
+    /// together: moving `#[default]` without the collector reddens here.
+    #[test]
+    fn collector_default_spelling_matches_the_enum_default() {
+        assert_eq!(
+            qontinui_runner_lib::env_agent::collectors::DEFAULT_LOCAL_SELECTION_MODE,
+            AccountSelectionMode::default().as_str()
+        );
     }
 
     /// The pin survives a serialize → deserialize round trip in both states.
@@ -7591,5 +7962,44 @@ mod load_persist_tests {
             "no env-supplied web-integration value may appear anywhere in the \
              file: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod acp_agents_setting_tests {
+    use super::*;
+
+    /// Plan `2026-11-13-acp-client-lane-for-acp-native-clis`: no `acp_agents`
+    /// key is the default and means NO ACP agents (every ACP request refused,
+    /// no `acp:*` capability advertised), and an AiSettings blob that predates
+    /// the field still loads.
+    #[test]
+    fn absent_means_no_acp_agents_and_old_configs_still_load() {
+        assert!(AiSettings::default().acp_agents.is_empty());
+        let mut v = serde_json::to_value(AiSettings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("acp_agents");
+        let parsed: AiSettings = serde_json::from_value(v).unwrap();
+        assert!(parsed.acp_agents.is_empty());
+    }
+
+    #[test]
+    fn an_entry_round_trips_and_its_optional_fields_default() {
+        let parsed: AiSettings = {
+            let mut v = serde_json::to_value(AiSettings::default()).unwrap();
+            v["acp_agents"] = serde_json::json!({
+                "gemini": {"program": "gemini", "args": ["--experimental-acp"], "env_account_var": "GEMINI_HOME"},
+                "opencode": {"program": "/usr/bin/opencode"}
+            });
+            serde_json::from_value(v).unwrap()
+        };
+        let g = &parsed.acp_agents["gemini"];
+        assert_eq!(g.program, "gemini");
+        assert_eq!(g.args, vec!["--experimental-acp".to_string()]);
+        assert_eq!(g.env_account_var.as_deref(), Some("GEMINI_HOME"));
+        let o = &parsed.acp_agents["opencode"];
+        assert!(o.args.is_empty() && o.env_account_var.is_none());
+        let back: AiSettings =
+            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert_eq!(back.acp_agents, parsed.acp_agents);
     }
 }

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
-use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri::{Emitter, Runtime, State};
 use tracing::{debug, info, warn};
 
 use crate::commands::compartments::IntegrationCompartment;
@@ -33,9 +33,54 @@ use crate::server_mode::{ServerModeConfig, ServerModeState};
 use crate::settings::{self, WebIntegrationSettings};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
-/// Name of the Tauri event emitted when web-integration state is hot-reloaded.
-/// Frontend should re-fetch status when it sees this event.
+/// Name of the Tauri event emitted when the saved web-integration state
+/// changed under the UI. Frontend should re-fetch status when it sees this
+/// event. Emitted only through [`notify_web_integration_changed`], by its two
+/// callers: `save_web_integration_settings` (the Settings save and its
+/// hot-reload) and `finalize_signed_in` (behind both sign-in commands, which
+/// rewrite the backend URL, the enabled flag and the tier).
 pub const WEB_INTEGRATION_CHANGED_EVENT: &str = "web-integration-changed";
+
+/// Name of the Tauri event emitted when the device's binding set
+/// (`paired_user.json`) changed under the UI: a sign-in or pair-code redeem
+/// persisted a binding, the heartbeat's reconcile dropped one, or a heal or
+/// store merge rewrote the file. The tenant list re-reads on it. It is its own
+/// event, not [`WEB_INTEGRATION_CHANGED_EVENT`], because that one's listeners
+/// treat it as a sign-in and reset their own state. It says nothing about a
+/// credential slot's freshness; the Fleet view re-reads that itself.
+pub const TENANT_BINDINGS_CHANGED_EVENT: &str = "tenant-bindings-changed";
+
+/// Emit [`TENANT_BINDINGS_CHANGED_EVENT`]. Every writer of the binding set in
+/// this process calls it once its write has landed and changed something, so
+/// the UI learns of the change whichever door made it (Settings, the UI Bridge,
+/// a heartbeat, a heal). A writer in another process (the `qontinui_profile`
+/// CLI, a peer runner sharing the store) is not announced: the tenant list sees
+/// its change on the next event or restart. Dropped silently when there is no
+/// UI to tell.
+pub fn notify_tenant_bindings_changed() {
+    let Some(app) = crate::tauri_app_handle::current() else {
+        return;
+    };
+    if let Err(e) = app.emit(TENANT_BINDINGS_CHANGED_EVENT, ()) {
+        warn!("failed to emit {TENANT_BINDINGS_CHANGED_EVENT} event: {e}");
+    }
+}
+
+/// Emit [`WEB_INTEGRATION_CHANGED_EVENT`]. Its two callers, each once its
+/// write has landed: [`apply_web_integration_settings`] (reached from
+/// `save_web_integration_settings`) after the hot-reload, and
+/// `finalize_signed_in` in `commands/auth.rs` (shared by `cognito_sign_in` and
+/// `cognito_sign_in_password`) after the tier promotion and the `coord_url`
+/// write, so a listener's re-read sees the signed-in state. Dropped silently
+/// when there is no UI to tell.
+pub fn notify_web_integration_changed() {
+    let Some(app) = crate::tauri_app_handle::current() else {
+        return;
+    };
+    if let Err(e) = app.emit(WEB_INTEGRATION_CHANGED_EVENT, ()) {
+        warn!("failed to emit {WEB_INTEGRATION_CHANGED_EVENT} event: {e}");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -138,6 +183,54 @@ pub struct GetWebIntegrationStatusResponse {
     /// PLACEHOLDER, not the user's saved configuration — the UI must say so
     /// rather than rendering a runner that looks disabled/signed-out.
     pub settings_fault: Option<crate::settings::SettingsFault>,
+    /// Is `backend_url` *machine-local* (loopback or bind-all `0.0.0.0`/`::`)?
+    /// `crate::api_config::is_machine_local_backend_url` — the URL's class,
+    /// independent of build. Served so the frontend never re-implements the
+    /// host classes. Serialized as `backendUrlMachineLocal`.
+    pub backend_url_machine_local: bool,
+    /// Would THIS build refuse to dial `backend_url`?
+    /// `crate::api_config::persisted_backend_url_refused(backend_url,
+    /// cfg!(debug_assertions))` — true only for a machine-local URL on a
+    /// release build. The frontend must not sign in to a URL with this set.
+    /// Serialized as `backendUrlRefused`.
+    pub backend_url_refused: bool,
+}
+
+/// The two backend-URL verdicts served by [`get_web_integration_status`]:
+/// `(machine_local, refused)`. Pure — `is_debug` is a parameter so both build
+/// settings are unit-testable; the command passes `cfg!(debug_assertions)`.
+fn backend_url_verdicts(raw: &str, is_debug: bool) -> (bool, bool) {
+    (
+        crate::api_config::is_machine_local_backend_url(raw),
+        crate::api_config::persisted_backend_url_refused(raw, is_debug),
+    )
+}
+
+/// The web-FRONTEND origin the runner GUI opens qontinui-web pages on
+/// (`/connect-runner-github`, `/sessions/<id>`, `/login`), resolved by
+/// `web_origin::resolve_web_frontend_base`: `$QONTINUI_WEB_FRONTEND_BASE`, then
+/// the `web_integration.web_base_url` setting, then derived from the resolved
+/// API base (`https://api.X` -> `https://X`). The API host serves no pages, so
+/// a page link built from the API base 404s in production and opens the wrong
+/// port in split local dev. `caller` only labels the log line.
+pub(crate) fn resolve_gui_web_frontend_origin(caller: &str) -> String {
+    let settings = settings::load_settings();
+    let env = std::env::var(qontinui_runner_lib::web_origin::WEB_FRONTEND_BASE_ENV).ok();
+    let (origin, source) = qontinui_runner_lib::web_origin::resolve_web_frontend_base(
+        env.as_deref(),
+        settings.web_integration.web_base_url.as_deref(),
+        &crate::api_config::get_api_base_url(),
+    );
+    info!(caller, origin = %origin, source = ?source, "web frontend origin resolved");
+    origin
+}
+
+/// Tauri door onto [`resolve_gui_web_frontend_origin`] for frontend code that
+/// opens a qontinui-web page (e.g. `ConflictModal`'s dashboard link), so the
+/// TS side never re-derives the origin or hard-codes production.
+#[tauri::command]
+pub fn get_web_frontend_origin() -> String {
+    resolve_gui_web_frontend_origin("get_web_frontend_origin")
 }
 
 #[tauri::command]
@@ -163,6 +256,10 @@ pub async fn get_web_integration_status(
         None => (None, None, None, false),
     };
 
+    // Computed BEFORE `persisted.backend_url` is moved into the response.
+    let (backend_url_machine_local, backend_url_refused) =
+        backend_url_verdicts(&persisted.backend_url, cfg!(debug_assertions));
+
     Ok(GetWebIntegrationStatusResponse {
         enabled: persisted.enabled,
         backend_url: persisted.backend_url,
@@ -173,6 +270,8 @@ pub async fn get_web_integration_status(
         registration_error,
         ws_connected,
         settings_fault,
+        backend_url_machine_local,
+        backend_url_refused,
     })
 }
 
@@ -235,9 +334,8 @@ pub fn get_settings_health() -> Result<SettingsHealthResponse, String> {
 ///
 /// Safe to call with `settings` equal to the currently-persisted values:
 /// the no-op short-circuit preserves idempotency.
-pub async fn apply_web_integration_settings<R: Runtime>(
+pub async fn apply_web_integration_settings(
     app_state: &AppState,
-    app_handle: &AppHandle<R>,
     settings: WebIntegrationSettings,
 ) -> Result<(), String> {
     let normalized = normalize_for_compare(&settings);
@@ -297,13 +395,10 @@ pub async fn apply_web_integration_settings<R: Runtime>(
         );
     }
 
-    // Notify frontend so status views can refresh.
-    if let Err(e) = app_handle.emit(WEB_INTEGRATION_CHANGED_EVENT, ()) {
-        warn!(
-            "failed to emit {} event: {}",
-            WEB_INTEGRATION_CHANGED_EVENT, e
-        );
-    }
+    // Notify frontend so status views can refresh. Through the global handle,
+    // the same app instance Tauri hands a command, so the event has one
+    // emission function.
+    notify_web_integration_changed();
 
     Ok(())
 }
@@ -339,9 +434,8 @@ pub async fn apply_web_integration_settings<R: Runtime>(
 /// Emits [`WEB_INTEGRATION_CHANGED_EVENT`] on success so live status views
 /// can refresh.
 #[tauri::command]
-pub async fn save_web_integration_settings<R: Runtime>(
+pub async fn save_web_integration_settings(
     integration: State<'_, IntegrationCompartment>,
-    app_handle: AppHandle<R>,
     enabled: bool,
     backend_url: String,
     runner_token: String,
@@ -360,7 +454,7 @@ pub async fn save_web_integration_settings<R: Runtime>(
     // `apply_web_integration_settings` takes `&AppState`. The compartment's
     // inner `Arc<AppState>` is `pub(crate)`, so we can deref it cross-module
     // to satisfy the signature without restructuring the helper.
-    apply_web_integration_settings(&integration.0, &app_handle, settings).await
+    apply_web_integration_settings(&integration.0, settings).await
 }
 
 // ---------------------------------------------------------------------------
@@ -765,6 +859,12 @@ pub struct RedeemPairCodeResponse {
     pub user_id: String,
     pub tenant_id: String,
     pub device_id: String,
+    /// `true` only when secure storage holds the device machine key (`dmk_`)
+    /// the redeem returned, confirmed by read-back
+    /// (`pair::PairingPersisted::dmk_stored`). `false` when the web backend
+    /// returned none or the store failed. The same value the CLI door
+    /// (`qontinui_profile device pair --pair-code`) prints as `dmk_stored=`.
+    pub dmk_stored: bool,
 }
 
 /// Redeem a 6-char single-use pair code against the active profile's web
@@ -860,10 +960,11 @@ pub async fn redeem_pair_code(
 
     // Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
     let resp_for_persist = resp.clone();
-    spawn_blocking_tracked(move || persist_pairing(&resp_for_persist, tenant_id))
+    let persisted = spawn_blocking_tracked(move || persist_pairing(&resp_for_persist, tenant_id))
         .await
         .map_err(|e| format!("persist pairing task panicked: {e}"))?
         .map_err(|e| format!("persist pairing: {}", e))?;
+    notify_tenant_bindings_changed();
 
     // A NEW credential is in `tenant_id`'s slot (and in the legacy slot when that
     // tenant is the default), so every rejection coord recorded against the OLD
@@ -962,14 +1063,15 @@ pub async fn redeem_pair_code(
     let response_device_id = resp.device_id.clone().unwrap_or_else(|| device_id.clone());
 
     info!(
-        "redeem_pair_code: device paired (user_id={}, tenant_id={}, device_id={})",
-        resp.user_id, tenant_id_str, response_device_id
+        "redeem_pair_code: device paired (user_id={}, tenant_id={}, device_id={}, dmk_stored={})",
+        resp.user_id, tenant_id_str, response_device_id, persisted.dmk_stored
     );
 
     Ok(RedeemPairCodeResponse {
         user_id: resp.user_id,
         tenant_id: tenant_id_str.to_string(),
         device_id: response_device_id,
+        dmk_stored: persisted.dmk_stored,
     })
 }
 
@@ -1012,7 +1114,10 @@ mod ipc_wire_contract_tests {
     // The probe's own constants/types. This module deliberately does NOT
     // `use super::*` — it mirrors the Tauri wire shapes rather than exercising
     // the module — so the few real items the probe tests touch are named.
-    use super::{is_bound_backend, IdentityFault, TestConnectionResponse, RUNNER_TOKEN_PREFIX};
+    use super::{
+        is_bound_backend, IdentityFault, RedeemPairCodeResponse, TestConnectionResponse,
+        RUNNER_TOKEN_PREFIX,
+    };
 
     /// Mirror of what Tauri generates for `save_web_integration_settings`
     /// argument extraction. Top-level args are renamed camelCase → snake_case.
@@ -1080,6 +1185,8 @@ mod ipc_wire_contract_tests {
             registration_error: None,
             ws_connected: false,
             settings_fault: None,
+            backend_url_machine_local: true,
+            backend_url_refused: false,
         })
         .expect("status response must serialize");
 
@@ -1092,6 +1199,36 @@ mod ipc_wire_contract_tests {
             );
         }
         assert_eq!(json["webBaseUrl"], "http://localhost:3001");
+
+        // The two backend-URL verdicts the sign-in helper keys off. A missing
+        // key reads as UNKNOWN on the TS side and silently takes production.
+        assert_eq!(json["backendUrlMachineLocal"], true);
+        assert_eq!(json["backendUrlRefused"], false);
+    }
+
+    #[test]
+    fn backend_url_verdicts_refuse_machine_local_only_in_release() {
+        // Loopback: machine-local at both settings; refused ONLY in release.
+        assert_eq!(
+            super::backend_url_verdicts("http://127.0.0.1:8000", false),
+            (true, true)
+        );
+        assert_eq!(
+            super::backend_url_verdicts("http://127.0.0.1:8000", true),
+            (true, false)
+        );
+        // Bind-all is the same class.
+        assert_eq!(
+            super::backend_url_verdicts("http://[::]:8000", false),
+            (true, true)
+        );
+        // Remote: never machine-local, never refused.
+        for is_debug in [false, true] {
+            assert_eq!(
+                super::backend_url_verdicts("https://api.example.com", is_debug),
+                (false, false)
+            );
+        }
     }
 
     #[test]
@@ -1248,5 +1385,299 @@ mod ipc_wire_contract_tests {
         }
         assert!(health.ends_with("/api/v1/health/live"));
         assert!(me.ends_with("/api/v1/devices/me"));
+    }
+
+    /// `redeem_pair_code`'s result reaches the Settings form and the UI-Bridge
+    /// in-process arm through serde. `WebIntegrationSettings.tsx` reads
+    /// `dmkStored`; a rename here would silently read `undefined` (falsy) there.
+    #[test]
+    fn redeem_pair_code_response_serializes_dmk_stored_camel_case() {
+        let v = serde_json::to_value(RedeemPairCodeResponse {
+            user_id: "u".into(),
+            tenant_id: "t".into(),
+            device_id: "d".into(),
+            dmk_stored: true,
+        })
+        .unwrap();
+        assert_eq!(v["dmkStored"], serde_json::json!(true));
+        assert_eq!(v["deviceId"], serde_json::json!("d"));
+    }
+}
+
+#[cfg(test)]
+mod tenant_bindings_event_tests {
+    /// The functions that write `paired_user.json`'s binding set.
+    const WRITERS: [&str; 6] = [
+        "persist_pairing(",
+        "reconcile_paired_bindings(",
+        "record_and_reconcile_coord_bound_tenants(",
+        "backfill_paired_tenant_id(",
+        "heal_vanished_paired_user(",
+        "converge_binding_store(",
+    ];
+    /// How far after a writer's call the announcement may sit (never past the
+    /// next writer call).
+    const WINDOW_LINES: usize = 25;
+
+    /// Every call of a binding writer in this process's sources announces the
+    /// change soon after it, so a binding added or rebuilt through any door
+    /// reaches the Fleet selector. The call sites are FOUND, not listed, so a
+    /// new writer call fails here until it announces. Out of scope: the writers'
+    /// own module (`pair.rs`), other binaries (`src/bin`), test modules, and the
+    /// `#[cfg(test)]` isolation harness, which pairs a fixture.
+    #[test]
+    fn every_binding_writer_call_announces_the_change() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    if path != root.join("bin") {
+                        dirs.push(path);
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let skipped = [
+            root.join("pair.rs"),
+            root.join("subject_isolation_harness.rs"),
+        ];
+        let mut calls = 0;
+        let mut silent = Vec::new();
+        for path in files.iter().filter(|p| !skipped.contains(p)) {
+            let text = std::fs::read_to_string(path).expect("read source");
+            let lines = production_lines(&text);
+            for (i, (line_no, line)) in lines.iter().enumerate() {
+                let Some(writer) = WRITERS.iter().find(|w| line.contains(**w)) else {
+                    continue;
+                };
+                if line.contains("fn ") {
+                    continue;
+                }
+                calls += 1;
+                // The window ends at the next writer call, so one writer cannot
+                // pass on its neighbour's announcement.
+                let announced = lines
+                    .iter()
+                    .skip(i + 1)
+                    .take(WINDOW_LINES)
+                    .take_while(|(_, l)| !WRITERS.iter().any(|w| l.contains(*w)))
+                    .any(|(_, l)| l.contains("notify_tenant_bindings_changed"));
+                if !announced {
+                    silent.push(format!("{}:{line_no} {writer}", path.display()));
+                }
+            }
+        }
+        // Seven today: two persists, the reconcile, the legacy backfill, two
+        // heals and the startup merge. Fewer means the scan lost some.
+        assert!(calls >= 7, "found only {calls} binding-writer calls");
+        assert!(
+            silent.is_empty(),
+            "binding writers that do not announce the change within \
+             {WINDOW_LINES} lines: {silent:#?}"
+        );
+    }
+
+    /// A file's production lines, numbered from 1, with every inline
+    /// `#[cfg(test)] mod name { ... }` dropped (to the `}` at the `mod` line's
+    /// indentation) and line comments cut, so a commented-out call counts as
+    /// neither a writer nor an announcement. A `#[cfg(test)] mod name;` line
+    /// declares a file the caller filters by path, so only the line is dropped.
+    fn production_lines(text: &str) -> Vec<(usize, &str)> {
+        let mut out = Vec::new();
+        let mut lines = text.lines().enumerate().peekable();
+        while let Some((i, line)) = lines.next() {
+            if line.trim() == "#[cfg(test)]" {
+                if let Some((_, next)) = lines.peek() {
+                    let item = next.trim_start();
+                    if item.starts_with("mod ") && item.trim_end().ends_with('{') {
+                        let close = format!("{}}}", next.strip_suffix(item).unwrap_or_default());
+                        for (_, skipped) in lines.by_ref() {
+                            if skipped.trim_end() == close {
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push((i + 1, line.split("//").next().unwrap_or_default()));
+        }
+        out
+    }
+
+    /// A file's production code as one string: test modules and line comments
+    /// dropped (see [`production_lines`]).
+    fn production_source(file: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        production_lines(&text)
+            .iter()
+            .map(|(_, l)| *l)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The three writers whose announcement depends on what they report: each
+    /// announces under its own condition, and these files announce nowhere
+    /// else (every refresher tick runs a heal, so an unconditional announcement
+    /// would fire each tick). Whitespace is collapsed on both sides.
+    #[test]
+    fn heal_and_merge_announce_only_what_they_wrote() {
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        let announcements = |code: &str| code.matches("notify_tenant_bindings_changed();").count();
+        let main = squash(&production_source("src/main.rs"));
+        assert_eq!(
+            announcements(&main),
+            2,
+            "main.rs announces only the merge and the heal"
+        );
+        for needle in [
+            "if qontinui_runner_lib::pair::converge_binding_store().wrote_canonical { \
+             commands::web_integration::notify_tenant_bindings_changed(); }",
+            "if qontinui_runner_lib::pair::heal_vanished_paired_user().wrote() { \
+             commands::web_integration::notify_tenant_bindings_changed(); }",
+        ] {
+            assert!(main.contains(&squash(needle)), "main.rs: {needle}");
+        }
+        let refresher = squash(&production_source("src/mcp/device_jwt_refresher.rs"));
+        assert_eq!(
+            announcements(&refresher),
+            1,
+            "the refresher announces only the heal"
+        );
+        let needle = "if heal.wrote() { \
+                      crate::commands::web_integration::notify_tenant_bindings_changed(); }";
+        assert!(refresher.contains(&squash(needle)), "refresher: {needle}");
+    }
+
+    /// Each persist announces only AFTER the write lands: past the `?;` that
+    /// ends the persist's statement, so a failed persist announces nothing.
+    #[test]
+    fn a_pairing_door_announces_after_the_persist() {
+        for (file, item) in [
+            ("src/commands/auth.rs", "async fn finalize_signed_in("),
+            (
+                "src/commands/web_integration.rs",
+                "pub async fn redeem_pair_code(",
+            ),
+        ] {
+            // Production code only, so the item can never be found in this
+            // test's own text if the real function is renamed.
+            let text = production_source(file);
+            let start = text
+                .find(item)
+                .unwrap_or_else(|| panic!("{item} exists in {file}'s production code"));
+            // A top-level fn body ends at the first unindented closing brace.
+            let len = text
+                .get(start..)
+                .and_then(|rest| rest.find("\n}\n"))
+                .unwrap_or_else(|| panic!("{item} in {file} has a closing brace"));
+            let body = text.get(start..start + len).unwrap_or_default();
+            let persisted = body
+                .find("persist_pairing(")
+                .unwrap_or_else(|| panic!("{item} persists a pairing"));
+            let landed = body
+                .get(persisted..)
+                .and_then(|rest| rest.find("?;"))
+                .map(|i| persisted + i)
+                .unwrap_or_else(|| panic!("{item}: the persist's statement ends in `?;`"));
+            let notified = body
+                .find("notify_tenant_bindings_changed();")
+                .unwrap_or_else(|| panic!("{item} in {file} must announce the new binding"));
+            assert!(
+                notified > landed,
+                "{item}: announce the binding only after persist_pairing's `?`"
+            );
+        }
+    }
+
+    /// A sign-in rewrites the saved backend URL, the enabled flag and the tier,
+    /// so `finalize_signed_in` (behind both sign-in commands) emits
+    /// `web-integration-changed` exactly once, and only after step 6's
+    /// `update_settings(` and 6b's `ensure_coord_url(`, so every listener's
+    /// re-read sees the signed-in state. The Settings save emits through the
+    /// same helper, never a bare `emit`.
+    #[test]
+    fn a_sign_in_announces_web_integration_after_the_settings_write() {
+        // A top-level fn's body in a file's production code (see
+        // `a_pairing_door_announces_after_the_persist`).
+        let body_of = |file: &str, item: &str| -> String {
+            let text = production_source(file);
+            let start = text
+                .find(item)
+                .unwrap_or_else(|| panic!("{item} exists in {file}'s production code"));
+            let len = text
+                .get(start..)
+                .and_then(|rest| rest.find("\n}\n"))
+                .unwrap_or_else(|| panic!("{item} in {file} has a closing brace"));
+            text.get(start..start + len).unwrap_or_default().to_string()
+        };
+
+        let body = body_of("src/commands/auth.rs", "async fn finalize_signed_in(");
+        assert_eq!(
+            body.matches("notify_web_integration_changed();").count(),
+            1,
+            "finalize_signed_in announces web-integration-changed exactly once"
+        );
+        let notified = body
+            .find("notify_web_integration_changed();")
+            .unwrap_or_default();
+        let written = body
+            .find("update_settings(")
+            .expect("finalize_signed_in writes the settings in step 6");
+        let coord_url = body
+            .find("ensure_coord_url(")
+            .expect("finalize_signed_in persists coord_url in step 6b");
+        assert!(
+            notified > written,
+            "finalize_signed_in: announce only after the step-6 update_settings"
+        );
+        assert!(
+            notified > coord_url,
+            "finalize_signed_in: announce only after 6b's ensure_coord_url"
+        );
+        // Both arms of step 6 (a secondary runner's sign-in lands credentials
+        // too): the announce sits at the fn body's own depth (four spaces of
+        // leading whitespace), so it is not nested in a block, and no early
+        // `return` or `?` sits between 6b and it.
+        let line_start = body
+            .get(..notified)
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |i| i + 1);
+        let line = body.get(line_start..notified).unwrap_or_default();
+        let indent = line.len() - line.trim_start().len();
+        assert_eq!(
+            indent, 4,
+            "finalize_signed_in: the announce is not nested in a block (fn body depth)"
+        );
+        assert!(
+            line.trim_start()
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == ':'),
+            "finalize_signed_in: the announce is a statement of its own line"
+        );
+        let after_6b = body.get(coord_url..notified).unwrap_or_default();
+        assert!(
+            !after_6b.contains("return") && !after_6b.contains('?'),
+            "finalize_signed_in: no early return or `?` between 6b and the announce"
+        );
+
+        let apply = body_of(
+            "src/commands/web_integration.rs",
+            "pub async fn apply_web_integration_settings(",
+        );
+        assert!(
+            apply.contains("notify_web_integration_changed();"),
+            "apply_web_integration_settings announces through the helper"
+        );
+        assert!(
+            !apply.contains("WEB_INTEGRATION_CHANGED_EVENT"),
+            "apply_web_integration_settings must not emit the event directly"
+        );
     }
 }

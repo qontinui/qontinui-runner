@@ -22,7 +22,7 @@ static ACCOUNT_COOLDOWNS: Mutex<Option<HashMap<String, (Instant, Duration)>>> = 
 const RATE_LIMIT_COOLDOWN_SECS: u64 = 300;
 
 /// One account's weekly-usage sample, captured by the usage probe
-/// (`commands::ai_settings::probe_account_usage`) and ranked by
+/// (`ai_provider::usage_probe::probe_account_usage`) and ranked by
 /// [`usage_rank`] — or, in `HighestExpectedUsage` mode, by
 /// [`usage_rank_highest_expected`].
 ///
@@ -60,7 +60,7 @@ struct UsageSample {
     /// Expected utilization at probe time: the **linear elapsed fraction of
     /// the account's 7-day window** (0.0–1.0), NOT a budget or an allowance.
     /// `1.0` means the window is about to reset; `0.0` means it just did.
-    /// Computed by `commands::ai_settings::compute_expected_usage`, which
+    /// Computed by `ai_provider::usage_probe::compute_expected_usage`, which
     /// returns `None` when `resets_at` is missing or already past (the Haiku
     /// header-probe fallback), so this is `None` for accounts with no usable
     /// pace signal.
@@ -326,6 +326,37 @@ pub fn mark_account_rate_limited_with_duration(config_dir: &str, cooldown: Durat
     }
 }
 
+/// Cool an account for AT LEAST `cooldown`: when it already carries a longer
+/// remaining cooldown (a weekly reset recorded earlier, say), that one stands.
+/// Returns the cooldown now in force. One lock acquisition, so the comparison
+/// and the write cannot interleave with another marker.
+pub fn mark_account_rate_limited_at_least(config_dir: &str, cooldown: Duration) -> Duration {
+    let Ok(mut cooldowns) = ACCOUNT_COOLDOWNS.lock() else {
+        return cooldown;
+    };
+    let map = cooldowns.get_or_insert_with(HashMap::new);
+    let existing = map
+        .get(config_dir)
+        .map(|(marked_at, d)| d.saturating_sub(marked_at.elapsed()))
+        .unwrap_or(Duration::ZERO);
+    if existing >= cooldown {
+        info!(
+            "Account '{}' already rate-limited for {}s more; keeping that over {}s",
+            short_label(config_dir),
+            existing.as_secs(),
+            cooldown.as_secs()
+        );
+        return existing;
+    }
+    info!(
+        "Marking account '{}' as rate-limited for {}s",
+        short_label(config_dir),
+        cooldown.as_secs()
+    );
+    map.insert(config_dir.to_string(), (Instant::now(), cooldown));
+    cooldown
+}
+
 /// Check if an account is currently in cooldown.
 pub(super) fn is_account_cooled_down(config_dir: &str) -> bool {
     if let Ok(cooldowns) = ACCOUNT_COOLDOWNS.lock() {
@@ -505,7 +536,7 @@ pub fn usage_rank(config_dir: &str) -> Option<UsageRank> {
 ///
 /// `expected == 0.0` is a live case, not a theoretical one: `elapsed_fraction`
 /// clamps to `0.0` on a just-reset window
-/// (`commands::ai_settings::compute_expected_usage`). A bare division would
+/// (`ai_provider::usage_probe::compute_expected_usage`). A bare division would
 /// then yield `0.0 / 0.0 == NaN`, and `partial_cmp` degrades NaN to
 /// [`Ordering::Equal`] — which would make the selection order depend on the
 /// roster's input position instead of on the data.

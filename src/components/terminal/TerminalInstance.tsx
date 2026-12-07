@@ -21,9 +21,10 @@ import { TerminalFindBar } from "./TerminalFindBar";
 import { paintGrid, type GridSnapshot } from "./paintGrid";
 import { getTerminalDebug, recordPaintGrid } from "./terminalDebug";
 import { instanceStorage } from "@/lib/instance-storage";
-import { writeClipboard } from "@/lib/clipboard";
+import { readClipboard, writeClipboard } from "@/lib/clipboard";
 import { consumeInputChunk } from "./consumeInputChunk";
 import { preparePasteData } from "./preparePaste";
+import { claimPasteChord } from "./pasteChord";
 import { attachBridgeInputRegistration } from "./bridgeInputRegistration";
 import { registerMountedTerminalView } from "./mountedTerminalViews";
 import { toPtySequence } from "./terminalKeySequence";
@@ -68,6 +69,11 @@ import {
 import { declarePaneTier } from "./terminalVisibilityTiers";
 import { PaneVisibilityService, mountBootstrapPlan } from "./paneVisibilityService";
 import { setWebglSlotVisible } from "./backends/webglContextLru";
+import {
+  shellMarksSink,
+  type ShellIntegrationEvent,
+  type ShellMarksSink,
+} from "./shellIntegrationEvents";
 import { describeThrown } from "@/lib/utils";
 
 export type { TerminalWriteResult } from "./terminalWriteResult";
@@ -95,13 +101,7 @@ export interface TerminalInstanceHandle {
   focus: () => void;
 }
 
-export type ShellIntegrationEvent =
-  | { type: "prompt_start" }
-  | { type: "command_ready" }
-  | { type: "command_execute" }
-  | { type: "command_done"; exitCode: number }
-  | { type: "command_line"; command: string }
-  | { type: "cwd"; path: string };
+export type { ShellIntegrationEvent } from "./shellIntegrationEvents";
 
 interface TerminalInstanceProps {
   terminalId: string;
@@ -332,6 +332,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * cost far more than the throttling saves.
      */
     const paneServiceRef = useRef<PaneVisibilityService | null>(null);
+    /** This mount's shell-marks sink, for the `visible`-prop effect (see `resumed`). */
+    const shellMarksRef = useRef<ShellMarksSink | null>(null);
     const visibleRef = useRef(visible);
     visibleRef.current = visible;
 
@@ -528,7 +530,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let quietTitleTimer: ReturnType<typeof setInterval> | null = null;
       let observer: ResizeObserver | null = null;
       let paneTierDeclaration: ReturnType<typeof declarePaneTier> | null = null;
-      let blockNativePaste: ((e: Event) => void) | null = null;
       let wheelScrollOverride: ((e: WheelEvent) => void) | null = null;
       let contextMenuCopyPaste: ((e: MouseEvent) => void) | null = null;
       // Ensure the dev instrumentation hook (window.__qontinuiTerminal) exists
@@ -573,13 +574,30 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // bytes it wrote: an unacked remainder above the runner's Low watermark
       // wedges a paused emission gate for good (see `ackedWriteQueue.ts`).
       const ackQueue = new AckedWriteQueue(renderAck, sendAck);
+      // Shell integration for this mount (`shellIntegrationEvents.ts`). Output
+      // this window loses (a chunk dropped while hidden, a ring overrun, a
+      // spliced resync) and this mount's end each tell the page's handler the
+      // pane's prompt-state marks are no longer current; a loss is reported a
+      // second time behind xterm's write queue, which parses asynchronously.
+      const shellMarks = shellMarksSink(
+        () => onShellIntegrationRef.current,
+        (cb) => {
+          const b = backendRef.current;
+          if (b) b.write(new Uint8Array(0), cb);
+          else cb();
+        },
+      );
+      shellMarksRef.current = shellMarks;
       // The hooks close over `paneService` (declared further down). They only
       // run once a chunk arrives, which is after the handler is registered,
       // and that is after `paneService` exists.
       const stream = new PaneOutputStream(ackQueue, {
         isPaused: () => paneService.paused,
         hasBackend: () => backendRef.current !== null,
-        noteMissedOutput: (end) => paneService.noteMissedOutput(end),
+        noteMissedOutput: (end) => {
+          paneService.noteMissedOutput(end);
+          shellMarks.outputDropped();
+        },
         requestResync: () => void resyncFromRing(),
         scheduleFlush: () => scheduleFlush(),
       });
@@ -714,6 +732,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         noteRingReplay,
         noteResynced: (through) => paneService.noteResynced(through),
         noteResyncFailed: () => paneService.noteResyncFailed(),
+        outputLost: () => shellMarks.outputLost(),
         flushStaged: () => flushCoalesced(),
         flowReset,
         warn: (message, error) =>
@@ -965,6 +984,15 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         backendRef.current = backend;
 
+        // OSC 633 shell integration. Registered BEFORE anything is written, in
+        // replay mode: the mount's ring replay (and the chunks drained behind
+        // it) are parsed only for their prompt-state marks, summarised once
+        // that parse is done (`endReplay`, below) — the ring is contiguous with
+        // the live stream, so its last 633;A/C is current. Its E/D/cwd are
+        // history and are not re-reported.
+        disposables.push(backend.onOsc633((data) => shellMarks.osc633(data)));
+        shellMarks.beginReplay();
+
         // Register file path link provider (backend-agnostic)
         disposables.push(
           backend.registerLinkProvider(
@@ -1028,9 +1056,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           }),
         );
 
-        // Handle Ctrl+C copy (when text is selected) and Ctrl+V paste.
-        // Tauri's webview doesn't fire the browser clipboard events that xterm.js
-        // relies on, so we intercept the keys and use the clipboard API manually.
+        // Handle Ctrl+C copy (when text is selected) and Ctrl+V paste through
+        // the clipboard API manually rather than relying on the webview's
+        // clipboard events reaching xterm.js.
         backend.attachCustomKeyEventHandler((event) => {
           // Ctrl+C: copy selected text, or pass through as SIGINT when nothing selected
           if (event.type === "keydown" && event.key === "c" && event.ctrlKey && !event.shiftKey) {
@@ -1060,23 +1088,19 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             return false;
           }
 
-          if (
-            event.type === "keydown" &&
-            event.key === "v" &&
-            (event.ctrlKey || event.metaKey) &&
-            !event.shiftKey
-          ) {
-            navigator.clipboard
-              .readText()
+          // Ctrl/Cmd+V: `claimPasteChord` cancels the keystroke's default action
+          // so the webview fires no native `paste` event — xterm's own textarea
+          // listener would otherwise write the same text a second time (see
+          // `pasteChord.ts`).
+          if (claimPasteChord(event)) {
+            readClipboard()
               .then((text) => {
                 if (text) {
-                  // Write directly to PTY instead of paste to avoid double
-                  // paste when WebView2 also fires a native paste event. Run
-                  // the clipboard text through the same bracketed-paste +
-                  // newline normalization xterm's own paste would apply — a raw
-                  // write breaks multi-line paste into TUIs that enable
-                  // bracketed paste mode (Claude Code, vim, fzf). See
-                  // `preparePaste.ts`.
+                  // Write directly to PTY. Run the clipboard text through the
+                  // same bracketed-paste + newline normalization xterm's own
+                  // paste would apply — a raw write breaks multi-line paste
+                  // into TUIs that enable bracketed paste mode (Claude Code,
+                  // vim, fzf). See `preparePaste.ts`.
                   const prepared = preparePasteData(text, backend.bracketedPasteMode);
                   const bytes = encoder.encode(prepared);
                   invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) }).catch(
@@ -1084,7 +1108,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   );
                 }
               })
-              .catch(() => {});
+              .catch((err: unknown) => {
+                // The keystroke was cancelled, so no native paste follows: a
+                // rejected read is a paste that did not happen. Say so.
+                console.warn("[terminal] Ctrl+V clipboard read failed; nothing pasted", err);
+              });
             return false; // prevent terminal default handling
           }
 
@@ -1157,17 +1185,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           return true;
         });
 
-        // Block native paste events from reaching the terminal — we handle paste
-        // manually in the custom key handler above.  Without this, WebView2
-        // fires a native "paste" event that the terminal processes via onData(),
-        // causing the pasted text to be written to the PTY a second time.
-        const inputEl = backend.getInputElement();
-        blockNativePaste = (e: Event) => {
-          e.preventDefault();
-          e.stopPropagation();
-        };
-        inputEl?.addEventListener("paste", blockNativePaste, true);
-
         // Right-click copy/paste (VS Code `terminal.integrated.rightClickBehavior:
         // "copyPaste"` parity): with a selection, right-click copies it (and
         // clears the highlight as feedback); with no selection, it pastes the
@@ -1194,15 +1211,18 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           }
           // No selection → paste, mirroring the Ctrl+V path (bracketed-paste +
           // newline normalization; see `preparePaste.ts`).
-          navigator.clipboard
-            .readText()
+          readClipboard()
             .then((text) => {
               if (!text) return;
               const prepared = preparePasteData(text, b.bracketedPasteMode);
               const bytes = encoder.encode(prepared);
               invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) }).catch(() => {});
             })
-            .catch(() => {});
+            .catch((err: unknown) => {
+              // contextmenu is preventDefaulted above, so no native paste
+              // follows: a rejected read is a paste that did not happen.
+              console.warn("[terminal] right-click clipboard read failed; nothing pasted", err);
+            });
         };
         container.addEventListener("contextmenu", contextMenuCopyPaste);
 
@@ -1318,6 +1338,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // of any live chunk.
         bytesReceivedRef.current += stream.drainPending();
         flushCoalesced();
+        // Everything written so far is the replay; once xterm has parsed it,
+        // report the marks it ends in and go live.
+        backend.write(new Uint8Array(0), () => shellMarks.endReplay());
 
         // Wait for the container to have non-zero dimensions before
         // fitting. On fast initial mount the layout is already done; on
@@ -1476,7 +1499,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // the paint shows them, they are skipped; if not, they are replayed
           // from the ring (a resync), unless the snapshot proves there were
           // none.
-          const behind = stream.lateAttachSettled(lateAttachPaint.painted, lateAttachPaint.offset);
+          const { behind, skipped } = stream.lateAttachSettled(
+            lateAttachPaint.painted,
+            lateAttachPaint.offset,
+          );
+          // Bytes the paint showed but this pane never parsed: their marks
+          // (a 633;C among them) are lost, so the replay's are not current.
+          if (skipped > 0) shellMarks.outputLost();
           if (behind > 0) {
             console.warn(
               `[Terminal ${terminalId}] reconnect paint is ${behind} bytes behind the mount ring; replaying them from the paint`,
@@ -1542,25 +1571,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // `visible` effect below ran before the backend existed, so a pane
         // that mounted hidden would otherwise outrank a watched one.
         setWebglSlotVisible(terminalId, visibleRef.current);
-
-        // OSC 633 shell integration handler
-        disposables.push(
-          backend.onOsc633((data) => {
-            const cb = onShellIntegrationRef.current;
-            if (!cb) return;
-            if (data === "A") cb({ type: "prompt_start" });
-            else if (data === "B") cb({ type: "command_ready" });
-            else if (data === "C") cb({ type: "command_execute" });
-            else if (data.startsWith("D")) {
-              const code = parseInt(data.slice(2), 10);
-              cb({ type: "command_done", exitCode: isNaN(code) ? 0 : code });
-            } else if (data.startsWith("E;")) {
-              cb({ type: "command_line", command: data.slice(2).replace(/\\x3b/g, ";") });
-            } else if (data.startsWith("P;Cwd=")) {
-              cb({ type: "cwd", path: data.slice(6) });
-            }
-          }),
-        );
       })().catch((err) => {
         // The init IIFE used to be fire-and-forget. Anything it threw —
         // `createTerminalBackend` rejecting on WASM/WebGL, a link-provider or
@@ -1580,6 +1590,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // bytes reach the (about-to-be-disposed) backend rather than being
         // dropped. Harmless if nothing is staged.
         if (flushScheduled) flushCoalesced();
+        // This mount no longer parses the pane's output. The next mount
+        // re-derives the marks from its ring replay (replay mode, above).
+        shellMarks.unmounted();
+        if (shellMarksRef.current === shellMarks) shellMarksRef.current = null;
         // Stops the ack timer + observer and hands acking back to the page tap.
         paneService.dispose();
         if (paneServiceRef.current === paneService) paneServiceRef.current = null;
@@ -1591,10 +1605,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           container.removeEventListener("contextmenu", contextMenuCopyPaste);
         }
         for (const d of disposables) d.dispose();
-        const inputEl = backendRef.current?.getInputElement();
-        if (inputEl && blockNativePaste) {
-          inputEl.removeEventListener("paste", blockNativePaste, true);
-        }
         outputUnsub?.();
         exitUnsub?.();
         // Hand consumption over to the per-page tap: this pane's render-acks
@@ -1949,6 +1959,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * WebGL context (ghostty is Canvas 2D).
      */
     useEffect(() => {
+      // Shown: writes resume here (the reveal resync first), so a drop clear
+      // queued while hidden no longer sits behind everything written. Told
+      // before the pane service starts them.
+      if (visible) shellMarksRef.current?.resumed();
       paneServiceRef.current?.setVisible(visible);
       setWebglSlotVisible(terminalId, visible);
     }, [visible, terminalId]);

@@ -259,15 +259,18 @@ pub async fn send_user_message(
     // loop) is what lets an idle session age to `stale` so the inject trigger
     // can fire (P0.2). Best-effort + no-op when the session isn't registered.
     ai_coord_registrar.heartbeat_on_interaction(&task_run_id);
-    // Session-progress reporting — the same operator-interaction boundary is the
-    // work-activity signal that advances `coord.sessions.last_progress_at` (the
-    // producer the session-stall watcher was starved of). Orthogonal to the
-    // liveness heartbeat above; same best-effort/no-op-when-unregistered posture.
-    ai_coord_registrar.progress_on_interaction(&task_run_id);
 
     let session = session_manager
         .get(&task_run_id)
         .ok_or_else(|| format!("No active session found for task_run_id: {}", task_run_id))?;
+    // Session-progress reporting — the same operator-interaction boundary is the
+    // work-activity signal that advances `coord.sessions.last_progress_at` (the
+    // producer the session-stall watcher was starved of). Orthogonal to the
+    // liveness heartbeat above; same best-effort/no-op-when-unregistered posture.
+    // After the lookup: an interaction revives a finished session (it clears
+    // the local finished mark before its `working` report), so it happens only
+    // for a message that actually reaches a live session.
+    ai_coord_registrar.progress_on_interaction(&task_run_id);
 
     // Emit the user's message as an ai-output event so it appears in the conversation.
     // We emit directly (not via emit_ai_output) so we can include task_run_id
@@ -573,7 +576,7 @@ pub async fn create_ai_session(
         // Create an AiSessionContext so output events include the taskRunId.
         // Without this, emit_ai_output would emit events with taskRunId=null
         // and the frontend would be unable to filter them.
-        let session_ctx = AiSessionContext::setup(&trid, &name_for_ctx);
+        let session_ctx = AiSessionContext::for_session(&trid, &name_for_ctx);
 
         // Pin the Claude CLI session id to the task_run_id on this fresh launch
         // (Phase 3, restart resilience). This makes the on-disk transcript land
@@ -618,7 +621,7 @@ pub async fn create_ai_session(
             }
             Err(e) => {
                 warn!("Failed to spawn AI session: {}", e);
-                Err(e)
+                Err(e.message)
             }
         }
     });
@@ -1350,26 +1353,53 @@ pub async fn commit_session_progress(
 /// mid-merge. Called by `useCommitState` on mount and on a 30 s interval per
 /// tab.
 ///
-/// All errors collapse to `success: false` with the inner status code +
-/// message in `message`. The `data` field carries the `CommitState` JSON
-/// blob.
+/// Gated by the background-work verdict: the tracker read (no `git`) always
+/// runs, and [`crate::mcp::ai_session::poll_commit_state`] decides whether the
+/// `git` probe does. Under memory pressure the answer may be the last known
+/// state with `stale: true`, or — with no recent one — `success: false`
+/// (UNKNOWN), never a fresh-looking guess.
+///
+/// All errors collapse to `success: false` with the inner message in
+/// `message`. The `data` field carries the `CommitState` JSON blob.
 #[tauri::command]
 pub async fn get_session_commit_state(
     app: tauri::AppHandle,
     task_run_id: String,
 ) -> Result<CommandResponse, String> {
-    use crate::mcp::ai_session::session_commit_state_inner;
-    match session_commit_state_inner(&app, &task_run_id).await {
+    use crate::mcp::ai_session::{
+        commit_state_poll_ctx, poll_commit_state, probe_commit_state, session_touched_files,
+    };
+
+    let failed = |msg: String| CommandResponse {
+        success: false,
+        message: Some(msg),
+        data: None,
+    };
+    let files = match session_touched_files(&app, &task_run_id).await {
+        Ok(files) => files,
+        Err((_status, msg)) => return Ok(failed(msg)),
+    };
+    let verdict = crate::resource_guard::background_work_verdict();
+    match poll_commit_state(
+        &verdict,
+        &commit_state_poll_ctx(),
+        &task_run_id,
+        files,
+        crate::git_status_subset::now_ms(),
+        probe_commit_state,
+    )
+    .await
+    {
         Ok(state) => Ok(CommandResponse {
             success: true,
-            message: None,
+            message: state.stale.then(|| {
+                "Last known commit state, not a fresh one — the probe was skipped under \
+                 memory pressure."
+                    .to_string()
+            }),
             data: Some(serde_json::to_value(&state).unwrap_or_default()),
         }),
-        Err((_status, msg)) => Ok(CommandResponse {
-            success: false,
-            message: Some(msg),
-            data: None,
-        }),
+        Err(msg) => Ok(failed(msg)),
     }
 }
 
@@ -1601,6 +1631,8 @@ async fn reacquire_and_restore_session_worktree(
         spawn_tenant: None,
         shared_branch: crate::agent_worktree::SharedBranchPolicy::Honor,
         edit_siblings: &edit_siblings,
+        // An interactive spawn has a user waiting: no retry budget.
+        transport_retry: std::time::Duration::ZERO,
     })
     .await
     {
@@ -1709,6 +1741,58 @@ async fn reacquire_and_restore_session_worktree(
             };
             (None, notes, None, claim_status, WipStatus::None)
         }
+    }
+}
+
+/// The door name the AI-session resume's removal logs and reports under.
+const RESUME_DOOR: &str = "AI session resume";
+
+/// A resumed session's spawn that failed inside the blocking closure: the
+/// failure text, whether a child may have run in the tree, and the
+/// re-acquired context, handed back so the failure arm can give it to the
+/// remover instead of dropping it unreported inside the closure.
+struct ResumeSpawnFailure {
+    message: String,
+    child_started: bool,
+    /// Boxed: the context is large and rides only the failure arm.
+    ctx: Option<Box<crate::agent_worktree::isolated_edit::IsolatedEditContext>>,
+}
+
+/// A resume refused BEFORE any spawn was attempted: no child ran in the
+/// re-acquired tree, so it is handed to `remove` with `child_started = false`
+/// (the remover still keeps a tree a restored WIP made dirty). `None` — no
+/// worktree was re-acquired — hands nothing over.
+fn abandon_before_resume_spawn(
+    ctx: Option<crate::agent_worktree::isolated_edit::IsolatedEditContext>,
+    reason: &str,
+    remove: impl FnOnce(crate::agent_worktree::isolated_edit::IsolatedEditContext, bool, &str),
+) {
+    if let Some(ctx) = ctx {
+        remove(ctx, false, reason);
+    }
+}
+
+/// Settle a resumed session's blocking spawn (plan
+/// `2026-11-08-a-spawn-refused-after-its-worktree-allocation-leaves-the-tree-on-disk`,
+/// Phase 3): a spawn failure hands the context it carries to `remove` with its
+/// `child_started`; a join error (a panic, possibly after the CLI went live)
+/// hands nothing over. The answer keeps the shape the resume loop matches on.
+///
+/// `remove` is the seam the tests drive; the resume passes
+/// `IsolatedEditContext::remove_unspawned`.
+fn settle_resume_spawn(
+    joined: Result<Result<(), ResumeSpawnFailure>, tokio::task::JoinError>,
+    remove: impl FnOnce(crate::agent_worktree::isolated_edit::IsolatedEditContext, bool, &str),
+) -> Result<Result<(), String>, tokio::task::JoinError> {
+    match joined {
+        Ok(Ok(())) => Ok(Ok(())),
+        Ok(Err(failure)) => {
+            if let Some(ctx) = failure.ctx {
+                remove(*ctx, failure.child_started, &failure.message);
+            }
+            Ok(Err(failure.message))
+        }
+        Err(join) => Err(join),
     }
 }
 
@@ -1951,6 +2035,19 @@ pub async fn resume_ai_sessions(
         } else {
             let replay_prompt = build_replay_prompt(&turns, None);
             if replay_prompt.is_empty() {
+                // Refused before any spawn: no child ran in the re-acquired
+                // tree, so it is handed to the remover (removed only when it
+                // proves it holds nothing — a restored WIP keeps it) and the
+                // allocation reported, instead of dropping it on disk (plan
+                // `2026-11-08-a-spawn-refused-after-its-worktree-allocation-leaves-the-tree-on-disk`,
+                // Phase 3).
+                abandon_before_resume_spawn(
+                    reacquired_ctx,
+                    "empty replay prompt",
+                    |ctx, child_started, reason| {
+                        ctx.remove_unspawned(RESUME_DOOR, child_started, reason)
+                    },
+                );
                 mark_failed(
                     task_run_id.clone(),
                     "empty replay prompt".to_string(),
@@ -2017,8 +2114,8 @@ pub async fn resume_ai_sessions(
         let agent_log_emitter = coord_session_id
             .and_then(crate::claude_session::coord_register::AgentLogEmitter::start);
 
-        let spawn_result = spawn_blocking_tracked(move || -> Result<(), String> {
-            let session_ctx = AiSessionContext::setup(&trid, &name_for_ctx);
+        let joined = spawn_blocking_tracked(move || -> Result<(), ResumeSpawnFailure> {
+            let session_ctx = AiSessionContext::for_session(&trid, &name_for_ctx);
 
             // Pin/resume the CLI session id to the task_run_id. `is_resume` is
             // true ONLY when an on-disk transcript exists (→ `--resume`); else
@@ -2042,13 +2139,32 @@ pub async fn resume_ai_sessions(
                 None, // tool_policy
                 Some(&cli_session_ctx),
                 agent_log_emitter, // Phase 1b/1c agent_logs emitter (None unless gated)
-            )
-            .map_err(|e| format!("spawn failed: {}", e))?;
+            );
+            // Every failure from here on hands the re-acquired context back.
+            // `ClaudeSession::spawn`'s typed failure says which side of the CLI
+            // process it came from, so a pre-child refusal there lets the
+            // remover take a fresh, empty tree back; register / the initial
+            // prompt run against a live CLI, so those keep it (report only).
+            let session = match session {
+                Ok(session) => Arc::new(session),
+                Err(e) => {
+                    // door-scan: keep(handed-back) the failure carries the context to settle_resume_spawn
+                    return Err(ResumeSpawnFailure {
+                        message: format!("spawn failed: {}", e.message),
+                        child_started: e.child_started,
+                        ctx: reacquired_ctx_for_spawn.map(Box::new),
+                    });
+                }
+            };
 
-            let session = Arc::new(session);
-
-            sm.register(&trid, session.clone())
-                .map_err(|e| format!("register failed: {}", e))?;
+            if let Err(e) = sm.register(&trid, session.clone()) {
+                // door-scan: keep(handed-back) the failure carries the context to settle_resume_spawn
+                return Err(ResumeSpawnFailure {
+                    message: format!("register failed: {}", e),
+                    child_started: true,
+                    ctx: reacquired_ctx_for_spawn.map(Box::new),
+                });
+            }
 
             // Park the re-acquired worktree claim on the now-registered
             // session so the heartbeat lives for its lifetime and the claim
@@ -2070,9 +2186,15 @@ pub async fn resume_ai_sessions(
             // note. It does not append to output_log, so the next restart's
             // replay won't double-count.
             if let Some(prompt) = initial_for_spawn.as_deref() {
-                session
-                    .send_initial_prompt(prompt)
-                    .map_err(|e| format!("send_initial_prompt failed: {}", e))?;
+                if let Err(e) = session.send_initial_prompt(prompt) {
+                    // door-scan: keep(handed-back) the failure carries the context to settle_resume_spawn
+                    return Err(ResumeSpawnFailure {
+                        message: format!("send_initial_prompt failed: {}", e),
+                        child_started: true,
+                        // Parked above; taken back so the remover reports it.
+                        ctx: session.take_isolated_edit_ctx().map(Box::new),
+                    });
+                }
             }
 
             // Emit the state event with resumed=true so the frontend can
@@ -2082,6 +2204,9 @@ pub async fn resume_ai_sessions(
             Ok(())
         })
         .await;
+        let spawn_result = settle_resume_spawn(joined, |ctx, child_started, message| {
+            ctx.remove_unspawned(RESUME_DOOR, child_started, message)
+        });
 
         // Best-effort emergent-task row for the resumed session (deconflicter
         // attaches to the assigned_session_id). Identical pattern to
@@ -2618,5 +2743,90 @@ mod failed_task_run_teardown_tests {
         // Repeat close of an already-closed session.
         teardown_coord_session_for_failed_task_run(&reg, None, &task_run_id);
         assert_eq!(reg.session_id_for(&task_run_id), None);
+    }
+}
+
+/// Plan `2026-11-08-a-spawn-refused-after-its-worktree-allocation-leaves-the-tree-on-disk`
+/// Phase 3: a spawn failure hands its context to the remover with its own
+/// `child_started`; a failure carrying no context, and a join error, hand
+/// over nothing.
+#[cfg(test)]
+mod resume_unspawned_tests {
+    use super::*;
+    use crate::agent_worktree::isolated_edit::IsolatedEditContext;
+
+    fn ctx() -> Option<IsolatedEditContext> {
+        Some(IsolatedEditContext::for_test_with_agent_id(
+            "6f1c2a7e-0000-4000-8000-00000000beef".to_string(),
+            Vec::new(),
+            Vec::new(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_spawn_failure_hands_its_context_to_the_remover_with_its_child_flag() {
+        for child_started in [false, true] {
+            let mut handed = Vec::new();
+            let joined = Ok(Err(ResumeSpawnFailure {
+                message: "spawn failed: boom".to_string(),
+                child_started,
+                ctx: ctx().map(Box::new),
+            }));
+            let out = settle_resume_spawn(joined, |c, started, msg| {
+                handed.push((c.agent_id.clone(), started, msg.to_string()))
+            });
+            assert_eq!(
+                out.expect("not a join error"),
+                Err("spawn failed: boom".to_string()),
+                "the failure text is answered"
+            );
+            assert_eq!(
+                handed,
+                vec![(
+                    "6f1c2a7e-0000-4000-8000-00000000beef".to_string(),
+                    child_started,
+                    "spawn failed: boom".to_string()
+                )]
+            );
+        }
+
+        let mut calls = 0;
+        let joined = Ok(Err(ResumeSpawnFailure {
+            message: "no ctx".to_string(),
+            child_started: false,
+            ctx: None,
+        }));
+        let _ = settle_resume_spawn(joined, |_, _, _| calls += 1);
+        assert_eq!(calls, 0, "no context, nothing to hand over");
+
+        let join = tokio::spawn(async { panic!("panicked after the CLI went live") })
+            .await
+            .expect_err("a panicking task is a join error");
+        let mut calls = 0;
+        let out = settle_resume_spawn(Err(join), |_, _, _| calls += 1);
+        assert!(out.is_err());
+        assert_eq!(calls, 0, "a join error hands nothing over");
+    }
+
+    /// Plan Phase 3 (review A8c): the resume's empty-replay refusal comes
+    /// before any spawn, so it hands the re-acquired context to the remover
+    /// with `child_started = false`, once.
+    #[test]
+    fn an_empty_replay_refusal_hands_the_tree_to_the_remover_as_unspawned() {
+        let mut handed = Vec::new();
+        abandon_before_resume_spawn(ctx(), "empty replay prompt", |c, started, why| {
+            handed.push((c.agent_id.clone(), started, why.to_string()))
+        });
+        assert_eq!(
+            handed,
+            vec![(
+                "6f1c2a7e-0000-4000-8000-00000000beef".to_string(),
+                false,
+                "empty replay prompt".to_string()
+            )]
+        );
+        let mut calls = 0;
+        abandon_before_resume_spawn(None, "x", |_, _, _| calls += 1);
+        assert_eq!(calls, 0);
     }
 }

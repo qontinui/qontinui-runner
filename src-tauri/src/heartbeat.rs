@@ -25,7 +25,7 @@ struct HeartbeatPayload {
     /// listener's REAL local address (`AppState.api_lan_bound`, set in
     /// `mcp_api::start_server`) — currently always `false` because the
     /// runner API intentionally binds `127.0.0.1` only
-    /// (`mcp_api::try_bind_port`) while `ip` reports the machine's LAN IP.
+    /// (`mcp_api::serve::api_addr`) while `ip` reports the machine's LAN IP.
     /// Consumers (backend fleet registry → mobile) should treat `false` as
     /// "do not dial `ip:port` directly; use a loopback path (adb reverse)
     /// or a proxy". Additive field — backends that don't know it ignore it.
@@ -59,6 +59,17 @@ struct HeartbeatPayload {
     /// relay state rich enough to tell a FLAPPING relay from one that never
     /// connected. See [`HeartbeatRelay`].
     relay: HeartbeatRelay,
+    /// `app-rt` starvation HISTORY (plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3): `episodes`, `longestEpisodeMs`, `lastEpisodeStartedAt`.
+    ///
+    /// Post-hoc BY CONSTRUCTION: this heartbeat is sent from `app-rt`, so it
+    /// cannot run — and so can never say `starved: true` — while `app-rt` is
+    /// starved. The live value rides the fleet heartbeat on `fleet-hb-rt`.
+    /// `null` = the probe is not registered (UNKNOWN), never zero episodes;
+    /// each inner field is `null` (UNKNOWN) while the probe's watch thread is
+    /// not keeping the episode bookkeeping.
+    app_runtime: Option<qontinui_runner_lib::runtime_lag::AppRuntimeEpisodes>,
 }
 
 /// Snake-case projection of [`crate::crash_dumps::RecentCrash`] for the
@@ -76,6 +87,10 @@ struct HeartbeatRecentCrash {
     panic_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thread: Option<String>,
+    /// Pid of the process that crashed (from the dump's `Pid:` header).
+    /// Omitted — never guessed — for a dump predating that header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
 }
 
 impl From<crate::crash_dumps::RecentCrash> for HeartbeatRecentCrash {
@@ -86,6 +101,7 @@ impl From<crate::crash_dumps::RecentCrash> for HeartbeatRecentCrash {
             panic_location: c.panic_location,
             panic_message: c.panic_message,
             thread: c.thread,
+            pid: c.pid,
         }
     }
 }
@@ -114,6 +130,8 @@ pub(crate) struct HeartbeatUiThread {
     /// "window_getter_unresponsive" | "events_undelivered"`. `ping_not_emitted`
     /// (additive, 2026-10-24) is a non-wedged UNKNOWN: the event pong is stale
     /// but pings were not sent and left unanswered for the whole window.
+    /// `app_runtime_starved` (additive, 2026-10-30) is the same staleness read
+    /// while `app-rt` was starved — see `ui_error::apply_app_runtime_starvation`.
     reason: &'static str,
     /// The Win32 `SendMessageTimeoutW` rung. `null` = could not ask
     /// (non-Windows, or no main-window handle cached yet) — UNKNOWN, not fine.
@@ -433,6 +451,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     pg_reachable,
                     pg_schema_ok,
                     relay_connected,
+                    app_runtime_starved: crate::ui_error::app_runtime_starved_now(),
                     ..Default::default()
                 });
 
@@ -628,6 +647,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     recent_crash: recent_crash_snapshot.clone(),
                     ui_thread: HeartbeatUiThread::new(native_ui, ping_report),
                     relay: relay.clone(),
+                    app_runtime: qontinui_runner_lib::runtime_lag::app_runtime_episodes(),
                 };
 
                 match client.post(&heartbeat_url).json(&payload).send().await {
@@ -685,6 +705,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     // primary's /instances aggregation sees a flapping
                     // secondary and not just a boolean.
                     "relay": relay,
+                    "app_runtime": qontinui_runner_lib::runtime_lag::app_runtime_episodes(),
                 });
 
                 match client.post(&url).json(&body).send().await {
@@ -834,6 +855,7 @@ mod tests {
                 no_ping_evidence(),
             ),
             relay: parked_relay(),
+            app_runtime: None,
         };
 
         let json = serde_json::to_value(&payload).expect("payload serializes");
@@ -975,6 +997,7 @@ mod tests {
             recent_crash: None,
             ui_thread: HeartbeatUiThread::new(native, no_ping_evidence()),
             relay: parked_relay(),
+            app_runtime: None,
         };
         let json = serde_json::to_value(&payload).expect("payload serializes");
         let ui_thread = json["ui_thread"]
@@ -1193,6 +1216,7 @@ mod tests {
                 no_ping_evidence(),
             ),
             relay: parked_relay(),
+            app_runtime: None,
         };
 
         let json = serde_json::to_value(&payload).expect("payload serializes");
@@ -1242,6 +1266,37 @@ mod tests {
         assert_ne!(
             flapping.consecutive_quick_disconnects, steady.consecutive_quick_disconnects,
             "the streak is the only field that separates flapping from steady"
+        );
+    }
+
+    fn recent_crash_with_pid(pid: Option<u32>) -> crate::crash_dumps::RecentCrash {
+        crate::crash_dumps::RecentCrash {
+            file_path: "/tmp/crash_1.txt".to_string(),
+            reported_at: chrono::DateTime::parse_from_rfc3339("2026-11-07T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            panic_location: None,
+            panic_message: None,
+            thread: None,
+            pid,
+        }
+    }
+
+    /// The heartbeat projection carries the crashed process's pid (coord
+    /// finding 9215a649) and omits the key when the dump had none.
+    #[test]
+    fn heartbeat_recent_crash_serialises_pid_and_omits_it_when_absent() {
+        let with = serde_json::to_value(HeartbeatRecentCrash::from(recent_crash_with_pid(Some(
+            4242,
+        ))))
+        .unwrap();
+        assert_eq!(with["pid"], serde_json::json!(4242));
+
+        let without =
+            serde_json::to_value(HeartbeatRecentCrash::from(recent_crash_with_pid(None))).unwrap();
+        assert!(
+            without.as_object().unwrap().get("pid").is_none(),
+            "pid key must be omitted, not null: {without}"
         );
     }
 }

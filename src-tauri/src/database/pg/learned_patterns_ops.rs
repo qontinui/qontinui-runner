@@ -35,13 +35,12 @@ impl PgDb {
         };
 
         // Join: reflection_fixes → task_run_findings (finding) → task_runs (workflow filter).
-        // The reflection_fixes.effectiveness column is NULL by default; the COALESCE
-        // below replaces NULL with 'effective', so downstream we only need to match
-        // on the literal string values.
+        // The reflection_fixes.effectiveness column is NULL until a verdict is
+        // recorded. A NULL is unjudged and is read as such: it is not a success.
         let sql = r#"
             SELECT trf.description AS finding_description,
                    rf.fix_description AS fix_description,
-                   COALESCE(rf.effectiveness, 'effective') AS effectiveness,
+                   rf.effectiveness AS effectiveness,
                    rf.source_task_run_id AS task_run_id
             FROM reflection_fixes rf
             JOIN task_run_findings trf ON trf.id = rf.source_finding_id
@@ -68,12 +67,11 @@ impl PgDb {
         for row in &rows {
             let finding_description: String = row.get(0);
             let fix_description: String = row.get(1);
-            let effectiveness: String = row.get(2);
+            let effectiveness: Option<String> = row.get(2);
             let task_run_id: String = row.get(3);
-            // COALESCE in the SQL above guarantees `effectiveness` is non-NULL;
-            // 'effective' = success, anything else (e.g. 'ineffective',
-            // 'caused_regression') counts as a failure.
-            let fix_applied_successfully = effectiveness == "effective";
+            // Only a recorded 'effective' verdict is a success; an unjudged
+            // (NULL) fix is not one.
+            let fix_applied_successfully = effectiveness.as_deref() == Some("effective");
             pairs.push(FindingFixPair {
                 finding_description,
                 fix_description,

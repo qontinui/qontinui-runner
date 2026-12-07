@@ -63,12 +63,14 @@ pub const REFRESH_BEFORE_EXPIRY_SECS: i64 = 4 * 60 * 60 / 3;
 /// COGNITO_ACCESS_TOKEN_TTL_SECS`: a threshold at or above the token's own
 /// lifetime makes [`AuthManager::cognito_token_needs_refresh`] permanently
 /// true, which turns every `check_auth_status` into a synchronous network
-/// round-trip. `cognito_threshold_is_below_token_ttl` pins it.
+/// round-trip. A `const _` assertion in this file's test module pins it, so a
+/// violation fails compilation of the test target (`check --all-targets`,
+/// `cargo test`).
 pub const COGNITO_REFRESH_BEFORE_EXPIRY_SECS: i64 = 60 * 60 / 3;
 
 /// The `expires_in` Cognito returns on both the code-for-token exchange and
 /// the refresh grant. Declared here so the threshold above can be pinned
-/// against it by a test rather than by a comment.
+/// against it by a compile-time assertion rather than by a comment.
 pub const COGNITO_ACCESS_TOKEN_TTL_SECS: i64 = 3_600;
 
 /// Minimal projection of a device-JWT payload — only the `exp` claim is
@@ -1413,6 +1415,12 @@ impl AuthManager {
         self.secure_storage.get_device_machine_key()
     }
 
+    /// `(cognito_session, device_machine_key)` held, from one store load. See
+    /// [`SecureStorage::recovery_holdings`].
+    pub fn recovery_holdings(&self) -> Result<(bool, bool)> {
+        self.secure_storage.recovery_holdings()
+    }
+
     /// `true` iff the Cognito access token is missing OR within
     /// [`COGNITO_REFRESH_BEFORE_EXPIRY_SECS`] of expiry. Used by the device-JWT
     /// refresher to refresh the Cognito token *first* when it's stale (so the
@@ -2333,6 +2341,30 @@ impl HeldDeviceTenants {
         Ok(held)
     }
 
+    /// Every tenant a READABLE route positively holds — the slot tenants, plus
+    /// the default binding when the legacy slot is its credential — beside why
+    /// [`Self::set`] could not complete, if it could not. The positive half is
+    /// [`Self::set`]'s own composition read route by route, so a tenant in it
+    /// is held (as [`Self::holds`] would answer `true`) even while another
+    /// route is unreadable. A tenant outside it is "not held" only when the
+    /// second half is `None`: AT LEAST AS STRICT as [`Self::holds`], never
+    /// looser (an unreadable legacy slot leaves every outside tenant unknown,
+    /// where `holds` would answer `false` for one the default binding cannot
+    /// be). Plan `2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to`
+    /// Phase 6: the ceiling a routed coord answer is judged against.
+    pub(crate) fn positively_held(
+        &self,
+    ) -> (std::collections::BTreeSet<Uuid>, Option<HeldTenantsUnknown>) {
+        let mut held: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        if let Ok(slots) = &self.slots {
+            held.extend(slots.iter().copied());
+        }
+        if let (BindingTenantRead::Bound(d), Ok(true)) = (self.default_binding, &self.legacy_slot) {
+            held.insert(d);
+        }
+        (held, self.set().err())
+    }
+
     /// Does this runner hold a credential for `tenant`? A positive read on
     /// either route answers `true` even when the other route is unreadable;
     /// `false` requires every route that could hold it to have been read.
@@ -2692,7 +2724,7 @@ impl TenantScope {
 
     /// Classify a tenant read from the DEVICE's own default binding
     /// (`machine.json::active_tenant_id` via
-    /// `crate::session::dual_write::resolve_active_tenant_id` /
+    /// `crate::session::tenant_pin::resolve_tenant_pin().pinned()` /
     /// `fleet::resolve_tenant_id`).
     ///
     /// Absence is [`TenantScope::Device`], not `Unresolved`: the machine
@@ -4019,14 +4051,15 @@ mod bearer_selection_tests {
                     if let Some(j) = legacy {
                         mgr.store_tokens(j, "").unwrap();
                     }
-                    let default_tenant = Some(if is_default { t } else { stranger });
+                    let default_id = if is_default { t } else { stranger };
+                    let default_tenant = Some(default_id);
                     // A device stating exactly ONE binding, the default one.
                     // Written per cell because `default_tenant` moves with it.
                     std::fs::write(
                         amb.dir().join("paired_user.json"),
                         serde_json::json!({
-                            "default_tenant_id": default_tenant.unwrap().to_string(),
-                            "bindings": [{"tenant_id": default_tenant.unwrap().to_string()}]
+                            "default_tenant_id": default_id.to_string(),
+                            "bindings": [{"tenant_id": default_id.to_string()}]
                         })
                         .to_string(),
                     )
@@ -4262,6 +4295,67 @@ mod bearer_selection_tests {
             ..unreadable
         };
         assert_eq!(slotted.holds(a), Ok(true));
+    }
+
+    /// `positively_held` is `set`'s composition read route by route: what a
+    /// readable route holds is held even when another route is unreadable,
+    /// and the unreadable route is named rather than read as an empty set.
+    #[test]
+    fn positively_held_keeps_each_readable_route_and_names_the_unreadable_one() {
+        let mgr = create_test_auth_manager("positively_held_routes");
+        let (a, b, c) = (tenant(0x71), tenant(0x72), tenant(0x73));
+        store_legacy_only(&mgr, &a);
+        let full = HeldDeviceTenants {
+            slots: Ok(vec![b]),
+            ..HeldDeviceTenants::read_with(&mgr, BindingTenantRead::Bound(a))
+        };
+        let (held, unread) = full.positively_held();
+        assert_eq!(held, [a, b].into_iter().collect());
+        assert_eq!(unread, None);
+        assert_eq!(
+            Ok(held),
+            full.set(),
+            "agrees with set() when every route reads"
+        );
+        assert!(!full.positively_held().0.contains(&c));
+
+        // An unreadable slot store keeps the legacy route's tenant and names
+        // the store; an unreadable legacy slot keeps the slots and names it.
+        let no_store = HeldDeviceTenants {
+            slots: Err("locked".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_store.positively_held(),
+            (
+                [a].into_iter().collect(),
+                Some(HeldTenantsUnknown::SlotStore("locked".into()))
+            )
+        );
+        let no_legacy = HeldDeviceTenants {
+            legacy_slot: Err("io".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_legacy.positively_held(),
+            (
+                [b].into_iter().collect(),
+                Some(HeldTenantsUnknown::LegacySlot("io".into()))
+            )
+        );
+        // An unknown default binding: the slots are still held, the binding
+        // is named.
+        let unknown_default = HeldDeviceTenants {
+            default_binding: BindingTenantRead::Unknown,
+            ..full
+        };
+        assert_eq!(
+            unknown_default.positively_held(),
+            (
+                [b].into_iter().collect(),
+                Some(HeldTenantsUnknown::DefaultBinding)
+            )
+        );
     }
 
     /// Re-review P2. A CLAIMLESS legacy token is served for the default binding
@@ -4898,17 +4992,16 @@ mod bearer_selection_tests {
         assert_eq!(TenantScope::Unresolved.declared_tenant(), None);
     }
 
-    /// THE TENANT-POLICY POLL'S SITUATION, as measured on the operator box on
-    /// 2026-09-17: a device bound to several tenants, whose legacy
-    /// `access_token` slot holds the DEFAULT binding's JWT, polling
-    /// `/tenant-policy?tenant_id=<a NON-default tenant>`.
+    /// A tenant-STATING read on a multi-bound device — first measured on the
+    /// operator box on 2026-09-17 for the (since deleted) tenant-policy poll,
+    /// and still the situation of every `coord_get_for(.., Owned(t))` caller
+    /// (`commands/fleet_sessions.rs`, `mcp/continuation_verdict.rs`): the
+    /// legacy `access_token` slot holds the DEFAULT binding's JWT while the
+    /// request names a NON-default tenant.
     ///
     /// `Device` — what the defaulting `coord_get` wrapper asserts — hands back
     /// the default binding's credential, so the request names one tenant and
-    /// carries another's. Coord's `sessions::get_tenant_policy` requires those
-    /// to be EQUAL, so it answers `403 auth_required` — the same body an
-    /// unauthenticated caller gets, which is why the runner read it for months
-    /// as "not paired yet" and advised a pairing flow it cannot reach.
+    /// carries another's; a route that requires those to be EQUAL refuses it.
     ///
     /// `Owned(queried)` is the fix, and this pins BOTH of its arms: the hit
     /// presents the queried tenant's own slot, and the MISS presents NOTHING
@@ -4920,8 +5013,8 @@ mod bearer_selection_tests {
     /// `2026-09-17-device-holds-one-credential-slot-so-a-session-cannot-work-a-bound-tenant`
     /// P3.
     #[test]
-    fn the_tenant_policy_polls_scope_diverges_from_the_default_slot() {
-        let mgr = create_test_auth_manager("scope_tenant_policy_poll");
+    fn an_owned_scope_diverges_from_the_default_slot() {
+        let mgr = create_test_auth_manager("scope_owned_vs_default");
         let default_tenant = tenant(0xD1);
         let default_jwt = live_jwt("default.binding.jwt");
         mgr.store_tokens(&default_jwt, "").unwrap();
@@ -4939,7 +5032,7 @@ mod bearer_selection_tests {
             "TenantScope::Device presents the legacy/default slot regardless of the query"
         );
 
-        // The poll's scope: the credential for the tenant being asked about.
+        // The owned scope: the credential for the tenant being asked about.
         assert_eq!(
             select_scoped_bearer(&mgr, TenantScope::Owned(held), Some(default_tenant), 3)
                 .as_deref(),
@@ -5228,14 +5321,15 @@ mod bearer_selection_tests {
                     if let Some(j) = legacy {
                         mgr.store_tokens(j, "").unwrap();
                     }
-                    let default_tenant = Some(if is_default { t } else { stranger });
+                    let default_id = if is_default { t } else { stranger };
+                    let default_tenant = Some(default_id);
                     // A device stating exactly ONE binding, the default one.
                     // Written per cell because `default_tenant` moves with it.
                     std::fs::write(
                         amb.dir().join("paired_user.json"),
                         serde_json::json!({
-                            "default_tenant_id": default_tenant.unwrap().to_string(),
-                            "bindings": [{"tenant_id": default_tenant.unwrap().to_string()}]
+                            "default_tenant_id": default_id.to_string(),
+                            "bindings": [{"tenant_id": default_id.to_string()}]
                         })
                         .to_string(),
                     )
@@ -5936,20 +6030,23 @@ mod device_jwt_tests {
     /// token's own lifetime makes `cognito_token_needs_refresh` permanently
     /// true. The device-JWT constant (4_800s) violates it, which is exactly
     /// why Cognito may not borrow it.
-    #[test]
-    fn cognito_threshold_is_below_token_ttl() {
+    ///
+    /// Every operand is a constant, so this is a `const` item: a violation
+    /// fails `cargo check` / `clippy` of the test target, not a test run. (A
+    /// const panic message cannot interpolate; the constants are named in the
+    /// failing source line the compiler prints.)
+    const _: () = {
         assert!(
             COGNITO_REFRESH_BEFORE_EXPIRY_SECS < COGNITO_ACCESS_TOKEN_TTL_SECS,
             "a refresh threshold >= the token TTL makes every freshly-minted \
-             token instantly stale (threshold={COGNITO_REFRESH_BEFORE_EXPIRY_SECS}, \
-             ttl={COGNITO_ACCESS_TOKEN_TTL_SECS})"
+             token instantly stale"
         );
         assert!(
             REFRESH_BEFORE_EXPIRY_SECS >= COGNITO_ACCESS_TOKEN_TTL_SECS,
             "regression guard: the device-JWT threshold exceeds the Cognito \
              TTL, so reusing it for Cognito reintroduces the always-stale loop"
         );
-    }
+    };
 
     /// The reported symptom, at the unit level: store tokens exactly as
     /// `refresh_cognito_bearer` does after a successful grant

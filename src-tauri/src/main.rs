@@ -28,6 +28,10 @@ mod agent_daemons;
 // exact sibling of `agent_commands`. Named `agent_skills`, never `skills`:
 // `crate::skills` is the automation-template registry.
 mod agent_skills;
+// Plan `2026-11-13-acp-client-lane-for-acp-native-clis`: the headless ACP
+// client lane (Gemini CLI / OpenCode / Codex-via-codex-acp ...). Declared in the
+// bin only -- it spawns through `agent_runtime::finalize_headless_child_env`.
+mod acp_session;
 // One process-wide pooled `reqwest::Client` for the per-agent coord
 // daemons. Replaces per-request `Client::new()` on the tick paths, which
 // reuses no connection and burned the machine's whole ephemeral port
@@ -54,6 +58,7 @@ mod auth;
 mod auto_commit;
 mod automation_stack; // Can this box drive a GUI? — /health `automationStack` + the shared $DISPLAY resolution
 mod backup;
+mod boot_stage; // How far the boot got toward binding the listener — read by the wedge detector
 mod build_drift;
 // Which RUNG answered for each capability this binary delivers — the spine of
 // the published-vs-development parity check
@@ -73,11 +78,17 @@ mod check_generation;
 mod ci_node;
 mod claude_accounts;
 mod claude_cli_spawn;
+mod claude_cli_update;
 mod claude_protocol;
 mod claude_session;
 mod click_overlay;
 mod commands;
 mod comparison;
+// The secrets a condition-check frame carries: held per session, typed only
+// by the SDK `type` action, scrubbed from every `/ui-bridge/sdk/*` response
+// (plan 2026-11-06-a-regression-test-run-is-judged-by-what-it-covered-and-a-silent-run-reads-unknown,
+// Phase 13). Its own module so `agent_runtime` gains only the calls.
+mod condition_secrets;
 mod config;
 mod config_facade;
 /// In-app layered configuration report. The driver + formatter live in the lib
@@ -126,11 +137,16 @@ mod egress; // Plan 2026-10-10-spec-front-end-phase-9-generic-boundary Phase 7 �
 mod runner_close_sites;
 #[cfg(test)]
 mod runner_spawn_sites;
+#[cfg(test)]
+mod spawn_key_guard;
 // `embedded_pg` lives in the LIB crate as of P4 (lib-side consumers need it).
 // Re-bound here as `pub(crate)` so every existing `crate::embedded_pg::...`
 // path in this binary - including mcp_api.rs's /health reporting - keeps
 // resolving unchanged.
 pub(crate) use qontinui_runner_lib::embedded_pg;
+// The cargo-target marker predicate lives in the lib crate (the test harness
+// needs it there); re-bound here for the orphan-target reaper.
+pub(crate) use qontinui_runner_lib::cargo_target_marker;
 mod error;
 mod error_monitor; // Must be declared before error (error re-exports ErrorSeverity from error_monitor)
 mod event_system;
@@ -147,6 +163,10 @@ mod fixer;
 // `GET /coord/fleet` can answer "where do I have agent capacity?".
 mod fleet;
 mod fleet_agents;
+// This device's row of coord's free-resource model, cached for a minute: the
+// loopback `GET /fleet/capacity` and in-process sizing read it (plan
+// 2026-11-05-one-free-resource-model-places-sessions-builds-and-ci, Phase 6).
+mod fleet_capacity;
 mod fleet_commands;
 mod fleet_skills;
 mod flow_control;
@@ -185,6 +205,9 @@ mod iteration_bundle;
 mod journey;
 mod knowledge_acquisition;
 mod known_issues;
+// The launch capacity this device publishes to coord (plan
+// 2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling, Phase 2).
+mod launch_capacity;
 mod launch_env;
 mod log_consolidation;
 mod logging;
@@ -210,6 +233,10 @@ mod online_learning;
 mod orchestration_loop;
 mod orchestration_loop_configs;
 mod orchestrator;
+/// Kernel pool, kernel objects and OS process-creation latency, measured on
+/// EVERY instance by one `os-health` thread (plan
+/// `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`).
+mod os_health;
 mod otel;
 mod outbound_trace; // Plan 2026-07-08-ui-bridge-reach-and-verify-gated-flows P5 — redacted outbound-call trace
 mod paths;
@@ -219,6 +246,11 @@ mod pm_detect;
 mod process_capture;
 pub(crate) use qontinui_runner_lib::process_deadline;
 pub(crate) use qontinui_runner_lib::process_helpers;
+/// The durable record of every resource-guard refusal or deferral, posted to
+/// coord with the box's stats (plan
+/// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3). Every
+/// hook site is a `resource_guard` verdict.
+mod pressure_stop;
 /// Projects dashboard — the server-side join over the saved-project
 /// registry (`ProjectSnapshot`). See `commands::saved_projects` for the
 /// registry itself.
@@ -228,7 +260,9 @@ mod prompt_snippets;
 mod prompts;
 /// The `qontinui-provenance:` frontmatter key both fleet provisioners stamp.
 mod provenance;
-/// The shared tracked-destination guard both fleet provisioners consult.
+/// Excludes the paths the fleet provisioners wrote from the checkout's `git status`.
+mod provision_exclude;
+/// The shared tracked-destination guard every fleet provisioner consults.
 mod provision_guard;
 mod rag;
 mod recording;
@@ -249,12 +283,15 @@ mod safe_lock;
 mod saved_api_requests;
 mod scenarios;
 mod scheduler;
+mod scheduler_limit_relaunch;
 mod scheduler_probe;
 mod scheduler_remote_agent;
 mod scheduler_script;
 mod scheduler_service;
+mod scheduler_start_recheck;
 mod schema_registry;
 mod screen;
+mod sd_notify; // Plan 2026-10-19 ci-node Phase 2b — systemd READY/WATCHDOG, readiness-gated
 mod sdk_features;
 pub(crate) use qontinui_runner_lib::secure_storage;
 mod security;
@@ -264,6 +301,7 @@ mod semantic_conventions;
 mod served_corpus;
 mod server_mode;
 mod session; // Plan 2026-05-22-coord-native-session-coordination Phase 2 — unified Session primitive
+mod session_placement; // Runner page/terminal/window placement on the session census + debounced early census post (plan 2026-11-16-runner-page-name-reaches-the-coord-session-identity-card, Phase 4)
 mod session_pr_reconciler; // Runner-local per-session PR attribution → project.session_prs (Terminal dropdown)
                            // Hook-free, runner-side WIP-attribution capture (mirrors fleet::tree_publisher).
                            // Reads each hosted session's transcript and POSTs file-edit attribution to
@@ -278,8 +316,13 @@ mod model_gateway;
 // the very top of `main()` so early-init crashes (DB connect, Tauri builder,
 // axum router construction) write a `runner-panic.log` the supervisor can
 // pick up. Must come before any module that panics during static init.
+mod generation_rules;
 mod skills;
 mod slash_commands;
+/// The synchronous steps of a session spawn (the PTY create, the session-cwd
+/// provisioning), run on the blocking pool instead of an async worker. Plan
+/// 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2.
+mod spawn_off_worker;
 mod spawn_placement;
 mod spec_api;
 mod spec_experimentation;
@@ -379,6 +422,11 @@ mod tier_matrix_tests;
 // Plan `2026-08-25-runner-test-suite-env-isolation` Phase 2.
 #[cfg(test)]
 mod env_write_lock_guard;
+// Door-level tests for the lib's `env_write_gate`: a thread holding no
+// `env_lock` cannot write an env-resolved settings file into a live fixture.
+// Plan `2026-11-11-unguarded-test-threads-write-settings-json-into-a-live-fixtures-config-dir`.
+#[cfg(test)]
+mod env_write_gate_door_tests;
 // Source invariant: every test-lock constructor takes `env_lock()` FIRST (a
 // child of the env lock in the test-lock hierarchy) or is marked and audited
 // standalone, so no two test locks can be taken in opposite orders and hang
@@ -744,6 +792,11 @@ pub(crate) mod test_env {
     }
 }
 
+/// Test-only: the scripted loopback coord double and the fixture that
+/// satisfies every fleet publisher's prerequisites against it.
+#[cfg(test)]
+pub(crate) mod test_coord;
+
 use commands::AppState;
 use display::profiles::ActionLogProfile;
 use display::DisplayProcessor;
@@ -770,8 +823,17 @@ use video_recorder::VideoRecordingService;
 /// for a restart. Fire-and-forget: an emit failure is logged and never affects
 /// the registry writes, which happened before the pass returned.
 fn emit_session_bound(handle: &tauri::AppHandle, actions: &[session::reconcile::ReconcileAction]) {
+    emit_session_bound_payloads(handle, session::reconcile::session_bound_payloads(actions));
+}
+
+/// Emit already-built `session-bound` payloads (the binds' and the config-dir
+/// repairs'). One emitter, so both log a failed emit the same way.
+fn emit_session_bound_payloads(
+    handle: &tauri::AppHandle,
+    payloads: Vec<session::reconcile::SessionBoundPayload>,
+) {
     use tauri::Emitter;
-    for payload in session::reconcile::session_bound_payloads(actions) {
+    for payload in payloads {
         if let Err(e) = handle.emit(session::reconcile::SESSION_BOUND_EVENT, payload.clone()) {
             warn!(
                 terminal = %payload.terminal_id,
@@ -808,6 +870,7 @@ const DEGRADED_PLACEHOLDER_DSN: &str = "postgresql://qontinui@127.0.0.1:1/qontin
     reason = "borrows the process-lived APP_RUNTIME during synchronous boot, predates the disallowed_types gate — migrate to a tokio::runtime::Handle; plan 2026-09-12-residual-work-from-the-april-2026-plan-audit"
 )]
 fn boot_embedded_pg(rt: &tokio::runtime::Runtime) -> Arc<crate::database::pg::PgDb> {
+    boot_stage::stamp(boot_stage::BootStage::EmbeddedPostgresBootstrap);
     // Honours `QONTINUI_EMBEDDED_PG_DIR` (blank ⇒ unset), falling back to the
     // machine-shared default. A temp/test runner sets it and gets a cluster of
     // its own — install dir, data dir, password file and attach probe all hang
@@ -1018,6 +1081,7 @@ fn select_db_arm(
         return boot_embedded_pg(rt);
     };
 
+    boot_stage::stamp(boot_stage::BootStage::ConfiguredPostgresConnect);
     info!(
         "Connecting to the configured PostgreSQL via profile '{}'",
         profile.source
@@ -1091,8 +1155,8 @@ enum ManifestMode {
     Json,
     /// `--capability-manifest-doc` — the GENERATED roster checked in at
     /// `docs/runner-capabilities.md`. A pure function of `CAPABILITY_SPECS`
-    /// and `Rung::ALL`, carrying no runtime value, which is what lets
-    /// `.github/workflows/capability-manifest-fresh.yml` gate it.
+    /// and `Rung::ALL`, carrying no runtime value, which is what lets the test
+    /// `the_checked_in_capability_doc_matches_a_fresh_render` gate it.
     Doc,
 }
 
@@ -1369,7 +1433,7 @@ static APP_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::On
 /// ## Why 16, and why not 2-4
 ///
 /// This is not an auxiliary runtime. `fleet-pub-rt` (1 worker) and `mcp-api-rt`
-/// ([`mcp_api::API_RUNTIME_WORKER_THREADS`] = 4) each serve one subsystem and
+/// (`mcp_api::serve::API_RUNTIME_WORKER_THREADS` = 4) each serve one subsystem and
 /// are sized for it. This one serves every Tauri IPC command and every
 /// `tauri::async_runtime::spawn` in the process — and `serve_on_dedicated_runtime`
 /// exists precisely BECAUSE this runtime has a history of being wedged by a
@@ -1569,7 +1633,7 @@ mod app_runtime_tests {
 /// `process::exit`, and would otherwise pay for a runtime they discard.
 ///
 /// Fail-open in both directions, the same posture
-/// `mcp_api::serve_on_dedicated_runtime` takes for the same reason — a
+/// `mcp_api::serve::serve_on_dedicated_runtime` takes for the same reason — a
 /// degraded runtime is strictly better than no runner:
 /// - a runtime we cannot BUILD leaves Tauri to build its own (today's behaviour);
 /// - a slot that is already TAKEN is caught rather than fatal, and the runtime
@@ -1590,6 +1654,10 @@ fn install_app_runtime() {
         .worker_threads(workers)
         .enable_all()
         .thread_name("app-rt")
+        // Names this runtime's SCHEDULER workers for the runtime-lag probe's
+        // attribution tally (tokio fires `on_thread_park` from workers only).
+        .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+        .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
         .build()
     {
         Ok(rt) => rt,
@@ -1604,12 +1672,30 @@ fn install_app_runtime() {
     };
 
     let handle = rt.handle().clone();
+    let lag_handle = rt.handle().clone();
     let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         tauri::async_runtime::set(handle);
     }))
     .is_ok();
 
     if installed {
+        // Plan 2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-
+        // is-starved-by-process-spawns, Phase 0: measure whether `app-rt` is
+        // being scheduled, from an OS thread it cannot starve. The attribution
+        // rig is built now, at boot, so a starvation capture never has to
+        // spawn its worker thread during the incident.
+        qontinui_runner_lib::runtime_lag::install_attribution(crate::paths::get_dev_logs_dir());
+        qontinui_runner_lib::runtime_lag::register_runtime(
+            qontinui_runner_lib::runtime_lag::APP_RUNTIME_NAME,
+            &lag_handle,
+            workers,
+        );
+        // Builds with the `debug-hooks` feature only (temp/test runners):
+        // `QONTINUI_DEBUG_BLOCK_APP_WORKERS_SECS=<n>` parks every `app-rt`
+        // worker once, for the Phase 0 / Phase 3 arming checks. The
+        // release-checked primary keeps debug_assertions on, so
+        // debug_assertions is not a safe gate; elsewhere this is a no-op.
+        qontinui_runner_lib::runtime_lag::debug_block_workers_from_env(&lag_handle, workers);
         // Held for the life of the process; `set` took only a Handle, so
         // DROPPING this runtime would shut down the one Tauri just published.
         // `install_app_runtime` runs exactly once, so the cell is empty here —
@@ -1656,9 +1742,25 @@ static GLOBAL_ALLOCATOR: qontinui_runner_lib::alloc_breadcrumb::RunnerAlloc =
     qontinui_runner_lib::alloc_breadcrumb::RunnerAlloc::runner();
 
 fn main() {
+    // Cap glibc's malloc arenas FIRST, while this is surely the only thread:
+    // once more than 8 arenas exist glibc fixes its limit, and a later
+    // `mallopt` returns 1 and changes nothing. Logs nothing (logging does not
+    // exist yet); `run_app` reports the attempt. A no-op off linux-gnu. Plan
+    // `2026-11-11-runner-glibc-arena-retention-and-whole-log-tail` Phase 1;
+    // `tests/arena_cap_is_mains_first_statement.rs` keeps it first.
+    qontinui_runner_lib::malloc_tuning::apply_arena_cap_at_startup();
+
+    // Anchor the process clock (`health_monitor::MONOTONIC_EPOCH`) as early as
+    // possible: every boot-stage offset and the bind latency are measured from
+    // it, and the never-answered grace starts from it. This stamp precedes
+    // `init_logging`, so its log line goes nowhere; the stage is still
+    // recorded (it is the `+0` the later stage lines are offsets from).
+    boot_stage::stamp(boot_stage::BootStage::ProcessStart);
+
     // A SUBJECT runner (`QONTINUI_INSTANCE_ROOT` set) validates its launch env
     // and roots its locations BEFORE anything below reads a path; a no-op for
-    // the primary. First, while still single-threaded — see the fn's doc.
+    // the primary. Right after the arena cap, while still single-threaded —
+    // see the fn's doc.
     instance::enforce_instance_root_at_startup();
 
     // The capability manifest (`--capability-manifest[ --json]`,
@@ -1685,6 +1787,15 @@ fn main() {
     // Enable backtraces in crash dumps for better diagnostics
     std::env::set_var("RUST_BACKTRACE", "1");
 
+    // Every `claude` the runner spawns inherits DISABLE_AUTOUPDATER=1, so no
+    // runner-hosted session swaps the shared binary under its live peers
+    // (lifecycle plan Phase 82; `session::claude_hook` module docs). The USER's
+    // own opt-out is read first: after the export this process's environment
+    // would show the runner's value, and the runner-owned updater must honour
+    // only the user's (`claude_cli_update::capture_user_opt_out`).
+    claude_cli_update::capture_user_opt_out();
+    session::claude_hook::export_auto_updater_off();
+
     // Export the machine profile's outbound-network settings (HTTPS_PROXY /
     // HTTP_PROXY from `network.proxy_url` when the operator set neither, and
     // NO_PROXY always including loopback) into this process's environment, so
@@ -1700,6 +1811,19 @@ fn main() {
     // the outcome, including a failed probe, is logged by
     // `outbound_net::log_startup_posture` in `run_app`.
     qontinui_runner_lib::outbound_net::apply_profile_environment_at_startup();
+
+    // Take every listening socket handed to this process through the
+    // `sd_listen_fds(3)` protocol (a systemd socket unit, or a predecessor's
+    // handoff) and REMOVE `LISTEN_PID` / `LISTEN_FDS` / `LISTEN_FDNAMES`, so no
+    // child believes the fds are its own; each taken fd is marked
+    // close-on-exec. HERE, beside the other environment writes, because
+    // removing a variable is sound only while no other thread exists. Nothing
+    // is validated or served yet, and nothing is logged (logging does not
+    // exist); `run_app` logs the outcome and starts answering an adopted API
+    // listener. Plan
+    // `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+    // Phase 2.
+    qontinui_runner_lib::listeners::adopt_inherited_at_startup();
 
     // Install the startup-panic hook FIRST, before any other setup. Panics
     // during early init (database connection, Tauri builder, axum router
@@ -1790,6 +1914,20 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // The proxy rung `main` resolved before logging existed (and an explicit
     // UNKNOWN when a PAC script is configured, which is not evaluated).
     qontinui_runner_lib::outbound_net::log_startup_posture();
+    // The glibc arena cap `main` attempted before logging existed: requested
+    // N, source, mallopt's return code. An attempt, not proof; the health
+    // monitor's `allocator` line carries the arena count that shows it holds.
+    qontinui_runner_lib::malloc_tuning::log_startup_attempt();
+
+    // What `main` took from LISTEN_FDS before logging existed, then — when an
+    // `api` listener was inherited — start answering it NOW, on the dedicated
+    // API runtime, with 503 RUNNER_BOOTING until `mcp_api::start_server`
+    // installs the router. Under a socket unit every connect made while this
+    // process boots is already queued on that socket; accepting it this early
+    // turns a silent wait into an answer. A plain launch inherits nothing and
+    // this is a no-op, so the normal boot path is unchanged.
+    qontinui_runner_lib::listeners::log_startup_adoption();
+    mcp_api::start_early_api_if_inherited();
 
     // Best-effort live crash writer for the CATCHABLE subset (Windows
     // deliverable structured exceptions). The panic hooks above already write
@@ -1802,6 +1940,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start health monitoring to detect resource exhaustion
     health_monitor::start_health_monitor();
+    boot_stage::stamp(boot_stage::BootStage::HealthMonitorStarted);
+
+    // Kernel objects, kernel pool and OS process-creation latency (plan
+    // `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`
+    // D1): ONE `os-health` std::thread, started here on EVERY instance —
+    // primary, secondary/temp, with or without a coord credential. It is
+    // deliberately NOT behind `fleet::machine_state_publish_allowed` or the
+    // secondary-instance gate (those govern PUBLISHING, which the primary's
+    // resource sampler still alone does), and it never runs on a tokio
+    // runtime: it must keep measuring while every runtime here is starved.
+    os_health::start();
 
     // Initialize Windows Job Object so spawned AI processes are auto-killed
     // if the runner crashes (safety net for the explicit tree kill in shutdown).
@@ -1902,7 +2051,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             .build()
             .expect("Failed to create tokio runtime for PG initialization");
 
+        boot_stage::stamp(boot_stage::BootStage::DatabaseArmSelect);
         let pg = select_db_arm(&rt, &profile);
+        boot_stage::stamp(boot_stage::BootStage::DevAppsAndOnlineLearning);
 
         // Gated on `pg_available_since_boot()` rather than on the arm: before
         // P4 `bootstrap_dev_apps` sat INSIDE the external arm's success branch,
@@ -1941,7 +2092,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Row 2 Phase 1: publish this runner's DeviceBudget to coord.devices
-    // (role = agent, max_concurrent_agents derived from RAM via §3.2 policy).
+    // (the box's hardware and CI reservation; coord derives the agent count).
     // Best-effort — failures log a warning and the runner still boots.
     // Phase 3 (Unified Devices Registry): now POSTs to coord HTTP rather
     // than direct-PG UPSERT, with exponential-backoff retry preserving the
@@ -1996,6 +2147,13 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         warn!("plans dir migration failed (non-fatal): {}", e);
     }
 
+    // The login-shell PATH read every hosted-session child's base PATH folds
+    // in (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path).
+    // It runs on its own thread with a hard timeout, so neither this boot nor
+    // any spawn waits for it; until it answers children get the cargo-home
+    // fallback dirs.
+    terminal::child_path::start_login_shell_read();
+
     // fleet heartbeat — see plan §5 and fleet.rs::spawn_heartbeat.
     //
     // Periodic HTTP POST `{device_id, hostname}` to coord's
@@ -2030,6 +2188,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .thread_name("fleet-hb-rt")
+                .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+                .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
                 .build()
             {
                 Ok(rt) => rt,
@@ -2042,6 +2202,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
+                qontinui_runner_lib::runtime_lag::register_runtime(
+                    "fleet-hb-rt",
+                    &tokio::runtime::Handle::current(),
+                    1,
+                );
                 // Plan `2026-09-13-drained-runner-never-reaches-idle` D2: read
                 // this device's coord drain once at boot, before any restore or
                 // resume decides against the not-yet-read (Unknown) state. The
@@ -2056,6 +2221,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // The `runner_database` report rides this thread too: it must
+                // keep reporting when the box is in trouble, which is exactly
+                // when the publishers runtime is blocked.
+                fleet::database_report::spawn_database_report_publisher();
                 // Park this thread's runtime forever so the spawned
                 // interval task keeps ticking for the runner's lifetime.
                 std::future::pending::<()>().await;
@@ -2076,6 +2245,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 .worker_threads(1)
                 .enable_all()
                 .thread_name("fleet-pub-rt")
+                .on_thread_park(qontinui_runner_lib::runtime_lag::note_worker_thread)
+                .on_thread_stop(qontinui_runner_lib::runtime_lag::forget_worker_thread)
                 .build()
             {
                 Ok(rt) => rt,
@@ -2089,6 +2260,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
+                qontinui_runner_lib::runtime_lag::register_runtime(
+                    "fleet-pub-rt",
+                    &tokio::runtime::Handle::current(),
+                    1,
+                );
                 // STARTUP-RESILIENCE (§8): the one-shot DeviceBudget publish,
                 // moved OFF the boot critical path (see the `publishers_thread_pg`
                 // comment up by the PG bootstrap). It's `await`-ed here on the
@@ -2291,8 +2467,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // dodge build-lock contention. Those match no worktree pattern,
                 // so the reaper never sees them — they filled D: to 1.3% free
                 // (2026-07-23, ~1.35 TB recovered by hand). This poller reaps
-                // that population: out-of-tree cargo target roots (CACHEDIR.TAG)
-                // that are not building (no held .cargo-lock, deepest artifact
+                // that population: out-of-tree cargo target roots (a
+                // `CACHEDIR.TAG` or `.rustc_info.json` marker —
+                // `cargo_target_marker::has_cargo_marker`) that are not building (no held .cargo-lock, deepest artifact
                 // mtime past the grace) and not reparse points, junction-safe.
                 // DRY-RUN by default (logs "would reap"); armed via
                 // COORD_ORPHAN_TARGET_REAP_ENABLED. Default 900s cadence
@@ -2545,8 +2722,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // Plan 2026-05-22-coord-native-session-coordination Phase 2 — the unified
     // Session primitive's PTY/Claude-CLI transports reach this manager via
     // `app.state::<Arc<TerminalManager>>()` inside `.setup(...)` so it stays
-    // shared with the legacy `terminal_*` Tauri commands until Phase 9
-    // collapses both paths.
+    // shared with the `terminal_*` Tauri commands — by design, since those
+    // became coord-native in place (`commands/terminal/coord_wiring.rs`).
     let terminal_manager = Arc::new(terminal::TerminalManager::new());
 
     // Create shared AppState for both Tauri and MCP API
@@ -2640,6 +2817,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         prehydration_cache: Arc::new(
             crate::unified_workflow_executor::prehydration::PrehydrationCache::new(),
         ),
+        pending_close_mode: crate::terminal::PendingCloseMode::default(),
     });
     let mcp_app_state = shared_app_state.clone();
     let mcp_rag_state = rag_state.clone();
@@ -2670,6 +2848,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // plugin — it would prevent them from starting since they share the same binary.
     let is_secondary_instance = instance::is_secondary();
 
+    boot_stage::stamp(boot_stage::BootStage::TauriBuilder);
     let mut builder = tauri::Builder::default();
 
     if !is_secondary_instance {
@@ -2738,7 +2917,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         // AppManifest is defined (`tauri-2.10.3/src/webview/mod.rs:1801-1806`).
         //
         // `ui_bridge_plugin` remains the one exception — its handler fns are
-        // non-`pub` and the frontend talks to them only via HTTP, not IPC.
+        // non-`pub`, so it stays a Tauri plugin, and the frontend reaches its
+        // artifact commands over IPC (`plugin:ui-bridge|save_artifact` and its
+        // siblings, through `@qontinui/ui-bridge`'s `IpcArtifactStore`).
         //
         // The remaining per-module `plugin()` fns are dead code; each is
         // deleted as its module moves onto `ipc_group!`.
@@ -2840,6 +3021,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::ai_session::commit_session_progress,
             commands::ai_session::create_ai_session,
             coord_drain_state::coord_drain_state_get,
+            os_health::os_health_get,
             commands::operator_doors::operator_run_prompt,
             commands::operator_doors::operator_run_unified_workflow,
             commands::operator_doors::operator_execute_inline_workflow,
@@ -2898,6 +3080,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::auth::promote_runner_tier_to_account,
             commands::auth::cognito_sign_in,
             commands::auth::cognito_sign_in_password,
+            commands::auth::cognito_pending_sign_in,
+            commands::auth::cognito_cancel_sign_in,
             commands::autostart::get_autostart_enabled,
             commands::autostart::set_autostart_enabled,
             commands::backup::export_all_data,
@@ -2933,8 +3117,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::checkpoints::checkpoint_list_active,
             commands::checkpoints::checkpoint_save,
             commands::checkpoints::checkpoint_status,
-            commands::checkpoints::session_create,
-            commands::checkpoints::session_update_status,
             commands::checkpoints::setting_get,
             commands::checkpoints::setting_set,
             commands::checkpoints::settings_get_all,
@@ -2967,6 +3149,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::clipboard::share_file_to_mobile,
             commands::clipboard::share_to_mobile,
             commands::clipboard::clipboard_write_text,
+            commands::clipboard::clipboard_read_text,
             commands::cloud_sync_settings::get_cloud_sync_settings,
             commands::cloud_sync_settings::save_cloud_sync_settings,
             commands::cloud_sync_settings::get_session_metadata_sync_settings,
@@ -3185,8 +3368,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::global_log_sources::find_log_sources_with_ai,
             commands::global_log_sources::get_global_log_sources,
             commands::global_log_sources::migrate_project_sources_to_global,
-            commands::global_log_sources::read_global_log_sources,
-            commands::global_log_sources::read_log_sources_by_profile,
             commands::global_log_sources::save_global_log_sources,
             commands::global_log_sources::select_log_sources_for_context,
             commands::global_log_sources::set_default_log_source_profile,
@@ -3466,6 +3647,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::setup_wizard::complete_setup,
             commands::setup_wizard::detect_project_framework_for_setup,
             commands::setup_wizard::discover_claude_config_dirs,
+            commands::setup_wizard::add_claude_config_dirs_from_setup,
             commands::setup_wizard::github_clone_repo,
             commands::setup_wizard::github_connect_url,
             commands::setup_wizard::github_list_repos,
@@ -3565,6 +3747,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_flow_reset,
             commands::terminal::terminal_get_bracketed_paste,
             commands::terminal::terminal_probe_claude,
+            commands::terminal::terminal_agent_panes,
             commands::terminal::terminal_get_grid,
             commands::terminal::terminal_get_saved_scrollback,
             commands::terminal::terminal_get_scrollback,
@@ -3592,7 +3775,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_set_finished,
             commands::terminal::terminal_session_record_open,
             commands::terminal::terminal_session_rebind_terminal,
+            commands::terminal::terminal_session_sync_zone,
             commands::terminal::terminal_set_title,
+            commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
@@ -3705,6 +3890,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::watchers::update_watcher,
             commands::web_integration::get_settings_health,
             commands::web_integration::get_web_integration_status,
+            commands::web_integration::get_web_frontend_origin,
             commands::web_integration::redeem_pair_code,
             commands::web_integration::save_web_integration_settings,
             commands::web_integration::test_web_integration_connection,
@@ -3757,10 +3943,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         // deleted as each module moves.
         .setup(|app| {
             info!("Tauri application setup starting");
+            boot_stage::stamp(boot_stage::BootStage::TauriSetup);
 
             // Capture the primary's boot instant ONCE, synchronously, before
             // anything can serve a request. It is the reference the PID-reuse
-            // guard keys on (`claude_present_in_inclusive_subtree`), and it is
+            // guard keys on (`PaneLook::claude_present`), and it is
             // now shared by BOTH `tracking_health` consumers: the 600 s
             // periodic task and the on-demand `GET /restart-readiness` pass
             // (plan 2026-08-29-no-single-answer-…, D5). Two passes keyed on
@@ -3819,6 +4006,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // heartbeats from `agent_claims`) can emit Tauri events
             // to the webview without taking an AppHandle parameter.
             tauri_app_handle::set(app.handle().clone());
+            boot_stage::stamp(boot_stage::BootStage::AppHandleSet);
 
             // Plan 2026-05-24-federation-verify-and-gitop.md Phase 4 —
             // initialize the process-wide observable-bridge registry.
@@ -3906,7 +4094,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // read; converge never renames, rewrites or deletes one.
                 // Best-effort and fail-open: with no env override the
                 // candidate set is one path and this is a no-op.
-                let _ = qontinui_runner_lib::pair::converge_binding_store();
+                if qontinui_runner_lib::pair::converge_binding_store().wrote_canonical {
+                    commands::web_integration::notify_tenant_bindings_changed();
+                }
                 // After convergence, heal a canonical `paired_user.json` that
                 // is absent or blank while valid credentials coord still binds
                 // exist (plan 2026-09-29-vanished-paired-user-json-…, Phase 1).
@@ -3919,7 +4109,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(e) = std::thread::Builder::new()
                     .name("paired-user-heal".into())
                     .spawn(|| {
-                        let _ = qontinui_runner_lib::pair::heal_vanished_paired_user();
+                        if qontinui_runner_lib::pair::heal_vanished_paired_user().wrote() {
+                            commands::web_integration::notify_tenant_bindings_changed();
+                        }
                     })
                 {
                     tracing::debug!(
@@ -4384,27 +4576,131 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     ai_coord_registrar.attach_terminal_coord_lookup(move |csid| {
                         tm.upgrade()?.coord_session_id_for_pinned(csid)
                     });
+                    // Plan `2026-11-12-transcript-autobind-adopts-a-previous-
+                    // boot-row-that-a-live-pane-has-replaced`: a live pane's
+                    // own row (tenant per its SessionRegistry scope, bind
+                    // instant) for the live-pane adoption and the movers;
+                    // `on_terminal_coord_bind` moves the registrar's entry for
+                    // the pinned id onto a newly bound row BEFORE it delivers
+                    // owed marks; the re-key seam moves a stale auto-bind
+                    // entry onto the row it confirms.
+                    let tm = std::sync::Arc::downgrade(&term_for_session);
+                    let sreg = std::sync::Arc::downgrade(&registry);
+                    ai_coord_registrar.attach_pane_row_tenant(move |row| {
+                        use claude_session::pane_row_owner::{
+                            tenant_from_scope, PaneRowFacts, PaneRowLookup,
+                        };
+                        // An unreadable plane is Unknown, never "gone".
+                        let Some(binding) = tm.upgrade().and_then(|t| t.coord_row_bound_at(row))
+                        else {
+                            return PaneRowLookup::Unknown;
+                        };
+                        let Some((bound_at_ms, bind_seq)) = binding else {
+                            return PaneRowLookup::Gone;
+                        };
+                        let Some(scope) = sreg.upgrade().map(|s| s.tenant_scope_of(row)) else {
+                            return PaneRowLookup::Unknown;
+                        };
+                        PaneRowLookup::Live(PaneRowFacts {
+                            tenant: tenant_from_scope(scope),
+                            bound_at_ms: Some(bound_at_ms),
+                            bind_seq: Some(bind_seq),
+                        })
+                    });
                     let reg = std::sync::Arc::downgrade(&ai_coord_registrar);
                     term_for_session.attach_coord_bind_observer(
                         move |pinned, terminal_id, coord_id| {
                             if let Some(r) = reg.upgrade() {
-                                r.deliver_owed_finish(pinned, terminal_id, coord_id);
+                                r.on_terminal_coord_bind(pinned, terminal_id, coord_id);
                             }
                         },
                     );
                     let reg = std::sync::Arc::downgrade(&ai_coord_registrar);
-                    lifecycle_store.attach_finish_observer(move |rec| {
-                        use session::session_lifecycle_store::{FinishSync, LocalOnlyReason};
-                        match reg.upgrade() {
-                            Some(r) => r.forward_finish_change(rec),
-                            None => FinishSync::LocalOnly(LocalOnlyReason::NoForwarder),
+                    registry.attach_rekey_observer(move |row, csid, source| {
+                        if let Some(r) = reg.upgrade() {
+                            r.note_pane_row(row, csid, source);
                         }
                     });
-                    let store = std::sync::Arc::downgrade(&lifecycle_store);
-                    coord_sync_facade.attach_finished_ack_observer(move |csid, finished_at| {
-                        if let Some(s) = store.upgrade() {
-                            s.mark_finish_synced(csid, finished_at);
+                    let reg = std::sync::Arc::downgrade(&ai_coord_registrar);
+                    let tailer_for_finish = app
+                        .try_state::<std::sync::Arc<
+                            session::session_transcript_tailer::SessionTranscriptTailer,
+                        >>()
+                        .map(|t| t.inner().clone());
+                    lifecycle_store.attach_finish_observer(move |rec| {
+                        use session::session_lifecycle_store::{FinishSync, LocalOnlyReason};
+                        let verdict = match reg.upgrade() {
+                            Some(r) => r.forward_finish_change(rec),
+                            None => FinishSync::LocalOnly(LocalOnlyReason::NoForwarder),
+                        };
+                        // Unfinished-resume phase 2: a mark for a session no
+                        // runner plane has a coord row for used to stay
+                        // local-only forever. Bind it through phase 1's binder
+                        // now (detached); registration then delivers the owed
+                        // finish itself — no second write path.
+                        if rec.finished_at.is_some()
+                            && matches!(
+                                verdict,
+                                FinishSync::LocalOnly(LocalOnlyReason::NoCoordSession)
+                            )
+                        {
+                            if let Some(t) = tailer_for_finish.clone() {
+                                // Un-throttled and retrying, on its own detached
+                                // task: the finish is owed NOW, and the schedule
+                                // must outlive any tail that ends meanwhile.
+                                // `spawn_owed_finish_bind` needs a tokio context.
+                                let rec = rec.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    session::transcript_autobind::spawn_owed_finish_bind(&t, &rec);
+                                });
+                            }
                         }
+                        verdict
+                    });
+                    let store = std::sync::Arc::downgrade(&lifecycle_store);
+                    coord_sync_facade.attach_finished_ack_observer_on(
+                        move |csid, finished_at, coord_row| {
+                            if let Some(s) = store.upgrade() {
+                                // The row whose answer read `finished` is kept
+                                // with the stamp, so the finish heal knows the
+                                // mark's own row after a restart.
+                                s.mark_finish_synced_on(csid, finished_at, Some(coord_row));
+                            }
+                        },
+                    );
+                    // A finish the drain gave up on (coord answered, its row
+                    // never read `finished`) keeps the row it was SENT to on
+                    // the mark, unstamped, for the boot heal sweep.
+                    let store = std::sync::Arc::downgrade(&lifecycle_store);
+                    coord_sync_facade.attach_finished_unconfirmed_observer(
+                        move |csid, finished_at, coord_row| {
+                            if let Some(s) = store.upgrade() {
+                                s.note_finish_sent_row(csid, finished_at, coord_row);
+                            }
+                        },
+                    );
+                    // Once per runner start: heal marks stamped synced over a
+                    // finish coord never applied (plan 2026-11-05-finish-
+                    // synced-is-stamped-on-a-2xx-that-did-not-move-session-
+                    // status, Phase 5). Delayed, bounded, and it only
+                    // re-sends a session's own finish.
+                    session::finish_heal::spawn_boot_sweep(
+                        std::sync::Arc::downgrade(&lifecycle_store),
+                        std::sync::Arc::downgrade(&ai_coord_registrar),
+                    );
+                }
+                // Unfinished-resume phase 2 — bind every lifecycle-store session
+                // through Phase 1's binder at boot so a finished mark always
+                // finds an R4 entry. Detached: never delays setup.
+                if let Some(t) = app
+                    .try_state::<std::sync::Arc<
+                        session::session_transcript_tailer::SessionTranscriptTailer,
+                    >>()
+                    .map(|t| t.inner().clone())
+                {
+                    let store = lifecycle_store.clone();
+                    tauri::async_runtime::spawn(async move {
+                        session::transcript_autobind::bind_lifecycle_sessions(&t, &store).await;
                     });
                 }
                 // Append-only session-snapshot HISTORY (session-restore
@@ -4631,6 +4927,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `terminal::usage_limit::spawn_grid_scan_loop` and
                 // `terminal::auto_response::spawn_grid_scan_loop`.)
 
+                // Machine-wide live Claude session census (plan
+                // 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account,
+                // Phase 2). A SIBLING of the lifecycle poll below rather than
+                // part of its tick: that tick is 45s and idles without a
+                // process snapshot whenever no record is open, while the census
+                // must run every 60s regardless — it reports the sessions the
+                // runner does NOT host. Primary-only, device-authed,
+                // best-effort; see `session::census`.
+                session::census::spawn_publisher(app.handle().clone());
+
                 // Infrequent liveness poll for lazy close-detection. Every
                 // 45s it snapshots open lifecycle records against the live
                 // terminal manager + a single system process snapshot, runs
@@ -4646,11 +4952,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                     use session::session_lifecycle_store::{
                         boot_restore_hold, boot_restore_phase, carries_boot_restore_hold, classify,
-                        close_reason_for_dead_shell, hold_for_withheld_boot_restore,
                         match_live_terminal, PollAction, WorkerPlane,
                     };
 
-                    // Reference instant for `claude_present_in_inclusive_subtree`'s
+                    // Reference instant for `PaneLook::claude_present`'s
                     // PID-reuse guard: this primary's own boot time (captured once,
                     // at task spawn — effectively boot time), NOT a per-record
                     // `opened_at`. A per-record timestamp misfires whenever a later
@@ -4658,7 +4963,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     // `terminal_id` (e.g. a reconnect into an existing pane) — the
                     // tracked PID's real creation legitimately predates that later
                     // record's `opened_at` by design, not because of PID recycling.
-                    // See the doc comment on `claude_present_in_inclusive_subtree`
+                    // See the doc comment on `PaneLook::claude_present`
                     // for the full incident writeup (2026-07-03).
                     let primary_boot_unix_millis = chrono::Utc::now().timestamp_millis();
 
@@ -4725,6 +5030,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         let open = poll_lifecycle_store.open_records();
                         let live = poll_tm.list();
 
+                        // Remember what this boot has seen come back (and
+                        // each row's finished / closed-by-user reading)
+                        // before `prune` can delete the row a day after it
+                        // closes — the since-restart report reads through
+                        // this memory (plan
+                        // 2026-11-20-since-restart-back-sessions-turn-missing-when-registry-rows-prune).
+                        session::session_ledger::observe_tick(&poll_lifecycle_store, live.iter().cloned());
+
                         // Keep the SHARED always-on identity shim dir alive
                         // while any terminal is running. Materializing it is the
                         // only other liveness source, and that only fires on a
@@ -4790,18 +5103,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             consecutive_no_match.clear();
                         }
 
-                        // One system-wide process snapshot per tick, shared by
-                        // every open record below. The process table is
+                        // One system-wide look per tick, shared by every open
+                        // record below: a process snapshot plus Claude Code's
+                        // session registry read for every live terminal's
+                        // subtree (plan 2026-11-05-npm-installed-claude-is-
+                        // invisible-…), so an npm-installed `claude` (`node …
+                        // cli.js`) reads present. The process table is
                         // consistent within a tick, so taking it once per record
                         // was N redundant PowerShell/`/proc` scans; `pid_alive`
-                        // stays the only per-record syscall. The claude-present
-                        // signal needs image names and the PID-reuse guard needs
-                        // creation times — both carried on the snapshot.
-                        let snap_captured_at_ms = chrono::Utc::now().timestamp_millis();
-                        let snap = crate::process_capture::process_tree::snapshot_process_table_public().await;
-                        // A totally-empty system parent_map means the snapshot
-                        // helper failed → classify Skips every matched record.
-                        let tick_snapshot_ok = !snap.parent_map.is_empty();
+                        // stays the only per-record syscall. FRESH, never the
+                        // memo: this poll closes a record on an ABSENT `claude`.
+                        let live_terminal_pids: Vec<u32> =
+                            live.iter().filter_map(|i| i.pid).collect();
+                        let crate::session::tracking_health::PollTickLook {
+                            look,
+                            snap_captured_at_ms,
+                            tick_snapshot_ok,
+                        } = crate::session::tracking_health::poll_tick_look(&live_terminal_pids)
+                            .await;
+                        let snap = look.snapshot();
 
                         // D1 identity refresh. Claude Code's per-process
                         // registry is the ONLY source for the account + name an
@@ -4823,11 +5143,19 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             if open.is_empty() {
                                 StdHashMap::new()
                             } else {
-                                match session::claude_session_registry::live_pids_from_snapshot(&snap) {
+                                match session::claude_session_registry::live_pids_from_snapshot(snap) {
+                                    // A PARTIAL read is safe here, so the rows of
+                                    // every listable dir are used and an unlistable
+                                    // dir only costs its own: a session missing from
+                                    // this map gets no update at all (the sticky rule
+                                    // above), so a hidden row can never blank a stored
+                                    // account or name.
                                     Ok(live_pids) => session::claude_session_registry::read_live_sessions(
                                         &terminal::transcript::find_claude_config_dirs(),
                                         &live_pids,
+                                        &session::claude_session_registry::may_host_claude(snap),
                                     )
+                                    .sessions
                                     .into_iter()
                                     // `read_live_sessions` returns one row per
                                     // PROCESS and several processes may report
@@ -5018,16 +5346,23 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     // for both the operator (claude is a child
                                     // of the shell) and agent (tracked PID *is*
                                     // claude, idle with zero children) shapes.
-                                    let claude_present = crate::process_capture::process_tree::claude_present_in_inclusive_subtree(
-                                        pid,
-                                        &snap,
-                                        crate::session::tracking_health::pid_reuse_reference(
+                                    // `None` is UNDECIDED (a `node`/`bun` the
+                                    // session registry could not settle may be
+                                    // the `claude`): this record's snapshot is
+                                    // then not ok, so classify Skips it and it
+                                    // is never closed on that tick.
+                                    let (claude_present, snapshot_ok) =
+                                        crate::session::tracking_health::poll_claude_presence(
+                                            &look,
                                             pid,
-                                            &holder_verified,
-                                            primary_boot_unix_millis,
-                                        ),
-                                    );
-                                    (Some(alive), claude_present, tick_snapshot_ok)
+                                            crate::session::tracking_health::pid_reuse_reference(
+                                                pid,
+                                                &holder_verified,
+                                                primary_boot_unix_millis,
+                                            ),
+                                            tick_snapshot_ok,
+                                        );
+                                    (Some(alive), claude_present, snapshot_ok)
                                 }
                             };
 
@@ -5098,7 +5433,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             // restore — never closed `no-terminal` meanwhile.
                             let adoption_pending =
                                 terminal::holder_boot_sweep::adoption_pending(&rec.terminal_id);
-                            let action = hold_for_withheld_boot_restore(
+                            // A respawn (account migration, resume door,
+                            // respawn receiver) is proving this session's new
+                            // pane alive or rolling it back: its row may sit
+                            // on a pane whose child already exited, and a
+                            // close here would destroy what the retry or the
+                            // rollback rebinds (plan
+                            // 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn).
+                            let action = session::in_flight::hold_poll_action(
                                 classify(
                                     live_is_alive,
                                     claude_present,
@@ -5110,6 +5452,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     worker_plane,
                                 ),
                                 held || adoption_pending,
+                                &rec.claude_session_id,
                             );
                             if adoption_pending && action == PollAction::Skip {
                                 consecutive_no_match.remove(&rec.claude_session_id);
@@ -5142,6 +5485,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                             .clear_restore_pending(&rec.claude_session_id);
                                     }
                                     poll_lifecycle_store.touch(&rec.claude_session_id);
+                                    // The one liveness writer for the
+                                    // `launch-failed` close rule (D3
+                                    // condition 3): in memory, beside the
+                                    // evidence it negates.
+                                    terminal::launch_failure::registry().note_alive(
+                                        &rec.claude_session_id,
+                                        chrono::Utc::now().timestamp_millis(),
+                                    );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
                                 }
@@ -5157,25 +5508,21 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                 }
                                 PollAction::Close => {
-                                    // A bare shell whose last restore already
-                                    // landed `terminal-only` never hosted a
-                                    // conversation in this generation and never
-                                    // will; closing it `"poll-dead"` (restorable)
-                                    // would hand the next restore pass the same
-                                    // unresumable record, recreating the same
-                                    // blank terminal forever. See
-                                    // `close_reason_for_dead_shell`.
-                                    let reason =
-                                        close_reason_for_dead_shell(rec.restore_tier.as_deref());
-                                    poll_lifecycle_store
-                                        .record_close(&rec.claude_session_id, reason);
+                                    // `terminal-only-idle` for a tile already
+                                    // restored honestly empty, `launch-failed`
+                                    // for a pane whose Claude CLI never launched
+                                    // (plan 2026-11-10-migration-holds-for-
+                                    // missing-claude-cli, D3), else `poll-dead`.
+                                    // See `close_dead_row`.
+                                    terminal::launch_failure::close_dead_row(
+                                        &poll_lifecycle_store,
+                                        terminal::launch_failure::registry(),
+                                        rec,
+                                        &live_by_id,
+                                        chrono::Utc::now().timestamp_millis(),
+                                    );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
-                                    tracing::info!(
-                                        claude_session = %rec.claude_session_id,
-                                        reason = %reason,
-                                        "session lifecycle poll: closing dead session"
-                                    );
                                 }
                                 PollAction::CloseNeverStarted => {
                                     // Provisional record, provider never
@@ -5183,7 +5530,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     // retire it non-restorably rather than
                                     // reporting a phantom `poll-dead`.
                                     poll_lifecycle_store
-                                        .record_close(&rec.claude_session_id, "never-started");
+                                        .record_close(
+                                            &rec.claude_session_id,
+                                            crate::session::session_lifecycle_store::CLOSE_REASON_NEVER_STARTED,
+                                        );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
                                     tracing::info!(
@@ -5215,7 +5565,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                     // a ghost inherited from a prior process).
                                     // `"no-terminal"` is non-restorable.
                                     poll_lifecycle_store
-                                        .record_close(&rec.claude_session_id, "no-terminal");
+                                        .record_close(
+                                            &rec.claude_session_id,
+                                            crate::session::session_lifecycle_store::CLOSE_REASON_NO_TERMINAL,
+                                        );
                                     consecutive_dead.remove(&rec.claude_session_id);
                                     consecutive_no_match.remove(&rec.claude_session_id);
                                     tracing::info!(
@@ -5266,44 +5619,58 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // store / cmdline / snapshot op inside swallows its own
                         // errors, so a failure degrades to "bound nothing this
                         // tick", never a panic that would break the liveness loop.
-                        if needs_reconcile {
-                            let live_ptys: Vec<session::reconcile::LivePty> = live
-                                .iter()
-                                .map(|i| session::reconcile::LivePty {
-                                    terminal_id: i.id.clone(),
-                                    pid: i.pid,
-                                    working_dir: i.working_dir.clone(),
-                                    page_id: i.page_id.clone(),
-                                    title: i.title.clone(),
-                                    // run_reconcile_pass resolves the claude
-                                    // anchor from the snapshot it is handed.
-                                    ai_pid: None,
-                                    ai_start_unix: None,
-                                })
-                                .collect();
+                        // The tick's live PTYs, projected once for the bind
+                        // pass, the provider-registry read and the title pass.
+                        let live_ptys: Vec<session::reconcile::LivePty> = live
+                            .iter()
+                            .map(|i| session::reconcile::LivePty {
+                                terminal_id: i.id.clone(),
+                                pid: i.pid,
+                                working_dir: i.working_dir.clone(),
+                                page_id: i.page_id.clone(),
+                                title: i.title.clone(),
+                                // Each pass resolves the claude anchor from
+                                // the snapshot it is handed.
+                                ai_pid: None,
+                                ai_start_unix: None,
+                            })
+                            .collect();
+                        // The provider's own `<pid>.json` rows for every live
+                        // anchor, read ONCE per tick on the blocking pool (plan
+                        // 2026-10-23-a-hookless-resume-…, Phase 1b). A valid
+                        // row pre-empts the rung-2 argv id and re-keys the
+                        // pane's coord row; anything else re-keys nothing.
+                        //
+                        // The config-dir repair below decides from the store as
+                        // it stood BEFORE this evidence was read, and writes only
+                        // while a record still matches that read.
+                        let pre_evidence =
+                            session::reconcile::identity_repair::PreEvidenceSnapshot::take(
+                                &poll_lifecycle_store,
+                            );
+                        let provider_rows =
+                            session::reconcile::compute_provider_rows(&live_ptys, &look).await;
+                        let actions = if needs_reconcile {
                             let actions = session::reconcile::run_reconcile_pass(
                                 &poll_lifecycle_store,
                                 &live_ptys,
-                                &snap,
+                                &look,
                                 "periodic",
                             )
                             .await;
                             emit_session_bound(&poll_app_handle, &actions);
-                            // Rung-2 binds re-key the pane's coord row (plan
-                            // 2026-10-23-a-hookless-resume-…, Phase 1a).
-                            session::coord_identity::apply_reconcile_tick_in_app(
-                                &poll_app_handle,
-                                &actions,
-                            );
+                            actions
                         } else {
-                            // No pass this tick, but a refused re-key still
-                            // has to be restored (and, for the hook / R2
-                            // sources, re-queued) on the tick cadence.
-                            session::coord_identity::apply_reconcile_tick_in_app(
-                                &poll_app_handle,
-                                &[],
-                            );
-                        }
+                            Vec::new()
+                        };
+                        // Re-keys the pane's coord row: the provider row first,
+                        // rung 2 only where the anchor has no valid row (and
+                        // restores any refused re-key on the tick cadence).
+                        session::coord_identity::apply_reconcile_tick_in_app(
+                            &poll_app_handle,
+                            &actions,
+                            &provider_rows,
+                        );
 
                         // Title convergence (phantom-id plan B6). An in-Claude
                         // `/rename` emits NO OSC-0 title, so the runner's rename
@@ -5317,22 +5684,40 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // and confirmed — which is exactly the state a session
                         // gets renamed in. Gating this on it would mean it never
                         // ran. Reuses this tick's `snap`; fail-open.
-                        let live_for_titles: Vec<session::reconcile::LivePty> = live
-                            .iter()
-                            .map(|i| session::reconcile::LivePty {
-                                terminal_id: i.id.clone(),
-                                pid: i.pid,
-                                working_dir: i.working_dir.clone(),
-                                page_id: i.page_id.clone(),
-                                title: i.title.clone(),
-                                ai_pid: None,
-                                ai_start_unix: None,
-                            })
-                            .collect();
                         session::reconcile::refresh_titles_pass(
                             &poll_lifecycle_store,
-                            &live_for_titles,
-                            &snap,
+                            &live_ptys,
+                            &look,
+                        );
+
+                        // Identity repair (plan 2026-11-16-boot-reconcile-
+                        // reverts-…, D2): write each open record's config_dir
+                        // from its own pane's valid provider row, and re-key a
+                        // record whose pane's row names another session (plan
+                        // 2026-11-27-coord-message-to-cross-account-pane-…). Outside the
+                        // `needs_reconcile` guard for the title pass's reason —
+                        // a CONFIRMED row is exactly the one the bind pass leaves
+                        // alone. Same `provider_rows` as the re-key. A record
+                        // this tick's bind wrote is past `pre_evidence`, so it is
+                        // settled on the next tick, from fresh evidence. Each
+                        // landed repair stamps its tab. One targeted argv read
+                        // of the anchors (none when nothing is a candidate) lets
+                        // it skip a session another live pane was resumed with.
+                        let anchor_argv =
+                            session::reconcile::identity_repair::AnchorArgvIds::read(
+                                &pre_evidence,
+                                &provider_rows,
+                            )
+                            .await;
+                        let repairs = session::reconcile::identity_repair::repair_identities(
+                            &poll_lifecycle_store,
+                            &pre_evidence,
+                            &provider_rows,
+                            &anchor_argv,
+                        );
+                        emit_session_bound_payloads(
+                            &poll_app_handle,
+                            session::reconcile::identity_repair::repair_bound_payloads(&repairs),
                         );
 
                         poll_lifecycle_store.prune(
@@ -5372,21 +5757,55 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             ai_start_unix: None,
                         })
                         .collect();
+                    // The boot pass reads the provider rows too, so a pane whose
+                    // claude was resumed before this runner started is re-keyed
+                    // from its own registry file, not its stale argv.
+                    // Read before the provider evidence, for the config-dir
+                    // repair's compare-and-set (see the periodic tick).
+                    let pre_evidence =
+                        session::reconcile::identity_repair::PreEvidenceSnapshot::take(
+                            &reconcile_lifecycle_store,
+                        );
+                    let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
+                    let boot_look =
+                        crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;
+                    let provider_rows =
+                        session::reconcile::compute_provider_rows(&live, &boot_look).await;
                     let actions =
                         session::reconcile::run_at_boot(&reconcile_lifecycle_store, live).await;
+                    // Config-dir repair (D2), from the same provider rows. A
+                    // record the boot bind (or a migration racing it) wrote is
+                    // past `pre_evidence`, so it waits for the periodic tick.
+                    let anchor_argv = session::reconcile::identity_repair::AnchorArgvIds::read(
+                        &pre_evidence,
+                        &provider_rows,
+                    )
+                    .await;
+                    let repairs = session::reconcile::identity_repair::repair_identities(
+                        &reconcile_lifecycle_store,
+                        &pre_evidence,
+                        &provider_rows,
+                        &anchor_argv,
+                    );
                     emit_session_bound(&reconcile_app_handle, &actions);
+                    emit_session_bound_payloads(
+                        &reconcile_app_handle,
+                        session::reconcile::identity_repair::repair_bound_payloads(&repairs),
+                    );
                     session::coord_identity::apply_reconcile_tick_in_app(
                         &reconcile_app_handle,
                         &actions,
+                        &provider_rows,
                     );
                 });
 
                 // Tier-0 looping-agent supervisor (plan merge-shepherd-fixer,
                 // Phase 1): opens/seeds the durable looping-agents registry
-                // (built-in Merge Shepherd, DISABLED until the operator flips
-                // it), manages it for the control-surface commands, and starts
-                // the supervised tick loop (idle-nudge on cadence, context-low
-                // / K-cycle fresh relaunch, dead-tab respawn). Placed after the
+                // (built-in Merge Shepherd, ENABLED by default; spawning still
+                // needs a coord slot lease), manages it for the control-surface
+                // commands, and starts the supervised tick loop (idle-nudge on
+                // cadence, context-low / K-cycle fresh relaunch, dead-tab
+                // respawn). Placed after the
                 // lifecycle store manage so restart re-attach can resolve
                 // boot-restored tabs; the loop itself waits a boot-settle delay
                 // before its first tick.
@@ -5402,6 +5821,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // which tabs exist, and after the lifecycle store is managed
                 // (it records each outcome there).
                 session::wind_down_executor::start();
+
+                // Continuation finish relay (plan
+                // `2026-10-28-finished-gate-continuations-never-free-a-slot-so-the-box-deadlocks-at-the-continuation-cap`,
+                // Phase 2): a gate continuation idle past grace whose own gate
+                // reads work_completed/work_abandoned gets session_status
+                // finished recorded. Its OWN ticker — it must run on an
+                // undrained box, where the wind-down executor does nothing.
+                session::continuation_finish_relay::start();
 
                 // Session-tracking health check (plan 2026-07-03-runner-
                 // session-tracking-drift-and-guardrails Phase 3 item 2): every
@@ -5444,9 +5871,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     automation_stack::run_periodic().await;
                 });
 
-                // Plan §Phase 3/7/10 — start the coord-sync background loops
-                // (drain, heartbeat, Phase 7 handoff receiver, Phase 10
-                // cutover-flag poll). `.setup()` runs synchronously with no
+                // Plan §Phase 3/7 — start the coord-sync background loops
+                // (drain, heartbeat, Phase 7 handoff receiver, remote attach
+                // and create polls). `.setup()` runs synchronously with no
                 // ambient Tokio reactor, so these helpers' internal
                 // `tokio::spawn` panics ("there is no reactor running, must be
                 // called from the context of a Tokio 1.x runtime"). Wrap the
@@ -5457,15 +5884,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 //   Phase 7 receiver subscribes to coord's `/ws` Redis fan-out
                 //   (`qontinui.sessions.*`) + a one-shot on-(re)connect catch-up
                 //   GET, materializing each handoff_request as a child session.
-                //   Phase 10 flag-poll always spawns and re-reads the
-                //   machine.json `active_tenant_id` every tick (unpinned →
-                //   it asks coord nothing), so a tenant switch is followed
-                //   without a restart; dual-write stays off until that
-                //   tenant's `session_coordination_enabled` flips.
-                //   Multi-tenant (Phase 8b) disposition: the flag-poll is a
-                //   DEVICE-scoped surface — it polls the PINNED tenant's
-                //   policy and presents that tenant's own device-JWT slot
-                //   (`tenant_policy_scope`).
                 let loop_registry = registry.clone();
                 tauri::async_runtime::spawn(async move {
                     let _drain = loop_registry.coord_sync().start_drain_task();
@@ -5486,7 +5904,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     // Phase 3b).
                     let _create_poll =
                         session::create::start_poll_task(loop_registry.clone());
-                    let _flag_poll = loop_registry.coord_sync().start_flag_poll_task();
                 });
                 app.manage(registry);
                 // The AppHandle (set above) and the SessionRegistry (just
@@ -5695,6 +6112,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         is_secondary,
                     };
 
+                    boot_stage::stamp(boot_stage::BootStage::MainWindowBuild);
                     match webview_recovery::build_main_window(app.handle(), &spec) {
                         Ok(win) => {
                             // Phase 1a: subscribe to WebView2 `ProcessFailed` so a
@@ -5781,6 +6199,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             info!("Starting MCP API server on port {}", api_port);
             let mcp_app_handle = app.handle().clone();
             let mcp_instance_manager = app.state::<Arc<instance_manager::InstanceManager>>().inner().clone();
+            boot_stage::stamp(boot_stage::BootStage::ApiServerSpawn);
             tauri::async_runtime::spawn(async move {
                 info!("MCP API server task starting...");
                 match mcp_api::start_server(mcp_app_state, mcp_rag_state, mcp_app_handle, api_port, mcp_instance_manager).await {
@@ -5955,6 +6374,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 let health_pg = app.state::<Arc<commands::AppState>>().pg_db.clone();
                 let health_im = app.state::<Arc<instance_manager::InstanceManager>>().inner().clone();
                 instance_health::start_instance_health_monitor(health_pg, health_im);
+
+                // The runner-owned Claude CLI updater (plan
+                // `2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn`,
+                // Phase 2): every runner-spawned `claude` runs with
+                // DISABLE_AUTOUPDATER=1, so this is what keeps the box's CLI
+                // current. Primary only: installing is a machine-wide duty and two
+                // runners on one box would race each other's installs.
+                tauri::async_runtime::spawn(async move {
+                    claude_cli_update::run_periodic().await;
+                });
             }
 
             // Start scheduler service in background (skip for secondary instances to avoid duplicate executions)
@@ -6195,11 +6624,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // skips dev-service injection for this boot and says so. It
                 // cannot silently inject services rooted at a fabricated path.
                 if dev_services::is_dev_mode() {
-                    if let Some(workspace) = crate::workspace_paths::workspace_root() {
+                    // Resolved once: the success arm uses the path, the failure
+                    // arm renders the shared sentence from the same resolution.
+                    let workspace_root = crate::workspace_paths::require_workspace_root();
+                    if let Ok(workspace) = &workspace_root {
                         let mutated =
-                            dev_services::upgrade_and_dedupe_configs(&mut configs, &workspace);
+                            dev_services::upgrade_and_dedupe_configs(&mut configs, workspace);
 
-                        let missing = dev_services::get_missing_dev_services(&workspace, &configs);
+                        let missing = dev_services::get_missing_dev_services(workspace, &configs);
                         let injected = !missing.is_empty();
                         if injected {
                             info!(
@@ -6227,12 +6659,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 info!("Dev-mode: persisted upgraded/deduped/injected configs to settings");
                             }
                         }
-                    } else {
+                    } else if let Err(why) = &workspace_root {
                         warn!(
-                            "Dev-mode: no Qontinui workspace root resolves, so the default \
-                             dev services (Docker/backend/frontend/embedding) were NOT \
-                             injected. Set $QONTINUI_ROOT (or `paths.workspace_root`) to \
-                             the directory holding the repo checkouts. \
+                            "Dev-mode: the default dev services \
+                             (Docker/backend/frontend/embedding) were NOT injected: \
+                             {why} Dev services are injected at boot, so a \
+                             change takes effect at the next runner start. \
                              `workspace_paths` has already logged which probe was rejected."
                         );
                     }
@@ -6559,9 +6991,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // runners whose Settings/Terminal UI never polls usage. This
                 // loop ONLY refreshes the cache — re-picking is deferred to
                 // the next unit of AI work (so warm-provider prompt-cache
-                // locality within a unit is preserved). The account half is a
-                // no-op unless ≥2 accounts are configured; the prepaid half
-                // (`refresh_fleet_usage_report`) reports regardless.
+                // locality within a unit is preserved). Both halves report
+                // on every runner: the account half covers a single configured
+                // account, or the effective account when no list is configured,
+                // while the startup refresh above stays a no-op below two
+                // accounts so it never delays the first pick.
                 //
                 // The immediate first tick is NOT skipped: it is the first
                 // prepaid report, run here rather than in the startup call
@@ -6569,8 +7003,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `pick_best_account`. Its account half is served from the
                 // probe cache the startup refresh just filled.
                 tauri::async_runtime::spawn(async {
-                    let mut tick =
-                        tokio::time::interval(tokio::time::Duration::from_secs(10 * 60));
+                    let mut tick = tokio::time::interval(
+                        ai_provider::usage_probe::FLEET_USAGE_REPORT_INTERVAL,
+                    );
                     loop {
                         tick.tick().await;
                         commands::ai_settings::refresh_fleet_usage_report().await;
@@ -6769,6 +7204,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             info!("Tauri application setup complete");
+            boot_stage::stamp(boot_stage::BootStage::SetupComplete);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -6968,6 +7404,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // of WIP-ref capture and silently lose stashed work.
                 let worker_app_handle = window.app_handle().clone();
                 let worker_app_state = app_state.inner().clone();
+                // Taken HERE, once per main-window `CloseRequested`: the
+                // close-request door stages a handoff just before its
+                // `window.close()`, and taking it empties the slot, so a
+                // later X click can never inherit it. No staged mode (the
+                // window X) is `Kill` (plan
+                // `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1).
+                let close_mode = worker_app_state.pending_close_mode.take();
+                debug_lifecycle::log_lifecycle(
+                    "SHUTDOWN",
+                    &format!("Close mode for this teardown: {close_mode:?}"),
+                );
                 std::thread::spawn(move || {
                     // ── ONE teardown per process, across BOTH doors ──
                     //
@@ -7020,6 +7467,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         &worker_app_handle,
                         &worker_app_state,
                         &budget,
+                        close_mode,
                     );
 
                     // ── Explicit exit request, anchored to WORKER COMPLETION ──

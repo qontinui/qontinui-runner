@@ -100,10 +100,20 @@ use crate::coord_ws::CoordWs;
 use crate::profiles::NetworkProfile;
 pub use crate::profiles::TrustMode;
 
+/// Name an outbound failure by its mechanism (`kind=`) and the runtime it was
+/// observed on (`rt=`). Plan
+/// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+/// Phase 0 item 4.
+pub mod failure_kind;
 /// The OS DNS resolver for reqwest clients, off tokio's blocking pool.
 pub mod os_dns;
 /// Corporate CA trust: the per-stack census and its measurements (Phase 5).
 pub mod tls_trust;
+pub use failure_kind::{chain_kind, current_runtime_label, failure_kind};
+
+/// D4's mechanism test: which runtime drives a pooled HTTP connection.
+#[cfg(test)]
+mod connection_driver_runtime_tests;
 
 /// Upper bound on the proxy's CONNECT response (status line plus headers).
 /// A proxy that answers with more than this is not speaking HTTP/1.1 CONNECT
@@ -1060,6 +1070,11 @@ mod tests {
     }
 
     /// An origin that refuses every upgrade 401.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refusing closure's `Result<Response, ErrorResponse>` is \
+                  tungstenite's `Callback` signature, not ours to box"
+    )]
     async fn spawn_unauthorized_origin() -> u16 {
         use tokio_tungstenite::tungstenite::handshake::server::{
             ErrorResponse, Request as SReq, Response as SResp,

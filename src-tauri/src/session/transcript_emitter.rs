@@ -35,7 +35,7 @@
 //!    entry is created and nothing leaves the machine.
 //! 2. **Per-tenant** — checked HERE, at the source, before anything is
 //!    written: the tenant's `egress_transcript_sync` fleet-policy switch
-//!    (plan `2026-10-10-spec-front-end-phase-9-generic-boundary` Phase 7,
+//!    (plan `2026-10-10-spec-front-end-phase-9-generic-boundary` Phase 6,
 //!    which retired the `coord.tenant_policies.transcript_sync_enabled`
 //!    column into that domain). [`Self::emit`] reads
 //!    [`crate::egress::transcript_sync_permitted`], which is gate 1 AND this
@@ -43,9 +43,7 @@
 //!    (`coord_sync::push_record`) re-checks the same verdict and ACKs-and-drops
 //!    a chunk queued before a flip to `off`, so a backlog never leaves after
 //!    the switch closes. Coord still refuses on ingest (and enforces its
-//!    warm/cold quotas) as a second line, never as the switch. NOT
-//!    `session_coordination_enabled`, which is the unrelated Phase 10
-//!    dual-write flag.
+//!    warm/cold quotas) as a second line, never as the switch.
 //! 3. **Per-session** — redaction, which ALWAYS runs. Workflow runs have no
 //!    coord-native [`super::Intent`] carrying a per-session opt-out (the
 //!    registrar binding is a plain id ↔ id index), so every transcript byte
@@ -988,17 +986,20 @@ mod tests {
 
         em2.emit_inner(&trid, "abcde");
 
+        // `pending()` orders rows by (session_id, seq), and the two coord
+        // session ids are freshly minted, so their relative order is not
+        // fixed. Pair each row with its session instead of its position.
         let rows = transcript_rows(&outbox2);
-        let offsets: Vec<i64> = rows
+        let mut by_session: Vec<(Uuid, i64)> = rows
             .iter()
-            .map(|r| r.payload["chunk_offset"].as_i64().unwrap())
+            .map(|r| (r.session_id, r.payload["chunk_offset"].as_i64().unwrap()))
             .collect();
+        by_session.sort_by_key(|&(_, offset)| offset);
         assert_eq!(
-            offsets,
-            vec![0, 10],
+            by_session,
+            vec![(sid_before, 0), (sid_after, 10)],
             "post-restart chunk continues the lane instead of colliding at 0"
         );
-        assert_eq!(rows[1].session_id, sid_after);
         assert_eq!(em2.offsets().next_offset(&trid), 15);
     }
 
