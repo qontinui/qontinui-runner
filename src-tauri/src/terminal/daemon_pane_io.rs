@@ -3476,10 +3476,23 @@ sleep 30
             )
             .expect("the pane spawns");
             installer.join().unwrap();
-            assert_eq!(
-                spawned.state,
-                HolderState::holder(None),
-                "a reinstall window must not demote the pane to an in-process PTY"
+            // Holder-backed is the claim. Whether that holder escaped the
+            // runner's cgroup is a property of the host (a self-hosted CI
+            // runner's job cgroup is not a systemd user session), so an
+            // unprotected-cgroup holder is still the pass; a fallback or an
+            // unmeasured cgroup is not.
+            assert!(
+                spawned.state.holder,
+                "a reinstall window must not demote the pane to an in-process PTY: {:?}",
+                spawned.state
+            );
+            assert!(
+                matches!(
+                    spawned.state.not_upgrade_safe,
+                    None | Some(NotUpgradeSafe::UnprotectedCgroup { .. })
+                ),
+                "a holder pane is upgrade-safe or unprotected by its cgroup, nothing else: {:?}",
+                spawned.state
             );
             assert_eq!(
                 spawned.io.credential_scrub(),
@@ -4195,11 +4208,30 @@ sleep 30
             until(&c, Duration::from_secs(20), done);
             // Everything after `done` that is already on its way.
             std::thread::sleep(Duration::from_millis(200));
-            let bytes = c.lock().unwrap().clone();
+            let bytes = strip_unprotected_notice(&pane, c.lock().unwrap().clone());
             pane.kill(Duration::from_secs(2)).unwrap();
             let _ = wait_within(&pane, Duration::from_secs(10));
             t.join().unwrap();
             (pane, bytes)
+        }
+
+        /// An adopted holder that could not escape the runner's cgroup (a
+        /// self-hosted CI runner's job cgroup, say) gets the in-band
+        /// unprotected notice pushed BEFORE the replayed stream. It is the
+        /// pane's own local frame, not envelope or tail, so the envelope
+        /// tests drop it here — after asserting it is exactly a prefix.
+        fn strip_unprotected_notice(pane: &DaemonPaneIo, bytes: Vec<u8>) -> Vec<u8> {
+            match pane.unprotected() {
+                None => bytes,
+                Some(why) => {
+                    let notice = unprotected_notice(why);
+                    assert!(
+                        bytes.starts_with(&notice),
+                        "an unprotected pane's notice comes before the stream"
+                    );
+                    bytes[notice.len()..].to_vec()
+                }
+            }
         }
 
         /// The DRAFT's attach (no envelope): the bare ring tail a fresh
@@ -4426,9 +4458,12 @@ sleep 30
             );
             let (c, t) = drain(&pane);
             let synthetic = b"\x1b[?1049h".len() + b"\x1b[?2004h".len();
-            until(&c, Duration::from_secs(20), |c| c.len() >= TAIL + synthetic);
+            let notice_len = pane.unprotected().map_or(0, |w| unprotected_notice(w).len());
+            until(&c, Duration::from_secs(20), |c| {
+                c.len() >= notice_len + TAIL + synthetic
+            });
             std::thread::sleep(Duration::from_millis(200));
-            let got = c.lock().unwrap().clone();
+            let got = strip_unprotected_notice(&pane, c.lock().unwrap().clone());
             assert_eq!(
                 pane.stream_offset(),
                 end,
