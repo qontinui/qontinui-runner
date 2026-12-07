@@ -981,9 +981,9 @@ impl SchedulerService {
             // A Command task (qontinui-schemas 4ee30777) has no executor in this
             // build yet -- qontinui-runner#3552 carries it. Refuse rather than
             // silently succeed, so a stored Command row reads as a failed run.
-            ScheduledTaskType::Command { .. } => Err(
-                "Command tasks are not supported by this runner build yet".to_string(),
-            ),
+            ScheduledTaskType::Command { .. } => {
+                Err("Command tasks are not supported by this runner build yet".to_string())
+            }
             // Async task types are handled by the launch_and_poll branch above
             // and return early; the compiler still needs them in this match.
             ScheduledTaskType::Prompt { .. }
@@ -3827,8 +3827,10 @@ mod tests {
                 working_directory: None,
                 timeout_seconds: None,
             },
-            serde_json::from_value(serde_json::json!({"task_type": "Command", "program": "/bin/true"}))
-                .expect("a minimal Command task parses"),
+            serde_json::from_value(
+                serde_json::json!({"task_type": "Command", "program": "/bin/true"}),
+            )
+            .expect("a minimal Command task parses"),
             ScheduledTaskType::BackgroundCapture {
                 monitor_index: None,
                 capture_interval_secs: 60,
