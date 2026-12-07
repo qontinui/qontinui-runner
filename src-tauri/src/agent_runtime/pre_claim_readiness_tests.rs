@@ -450,6 +450,7 @@ async fn settle_failed_gate_spawn_wires_each_disposition_to_its_poster() {
 fn a_headless_spawn_of_a_missing_cli_carries_the_refusal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = dir.path().join("claude").to_string_lossy().into_owned();
+    // console-ok: a #[cfg(unix)] test that spawns a missing binary; no Windows console can appear.
     let mut cmd = tokio::process::Command::new(&bin);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
