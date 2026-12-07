@@ -268,11 +268,40 @@ jobs:
       # `check-runs/<id>`, wording checked against v0.21.2 (the version
       # qontinui-coord's ci.yml pins). Re-check that wording, and
       # complete-orphaned-check-runs.sh's markers, on any bump.
+      #
+      # Fetched by version AND sha256 rather than through
+      # reviewdog/action-setup, which takes a version only and checks no digest
+      # (plan 2026-12-07-ci-scanners-and-host-sccache-pins-move-under-the-fetch-pin-manifest,
+      # Phase 2). The sha256 is the release asset's own digest; on a bump take
+      # the new one from that release's checksums.txt, never from a copy. The
+      # asset is Linux x86_64 only (this job runs on ubuntu-22.04), so any
+      # other host fails here -- a setup death the step below declares --
+      # rather than running a wrong binary. The step keeps its id: the
+      # setup-death step reads steps.setup_reviewdog.outcome.
       - name: Setup reviewdog
         id: setup_reviewdog
-        uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f # v1
-        with:
-          reviewdog_version: v0.21.2
+        env:
+          REVIEWDOG_VERSION: "0.21.2"
+          REVIEWDOG_SHA256: "30413aa3c7443e9c3c157fe5766cad40e3bb39a32e210ee69b710a8d5c4b8e51"
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$(uname -s)/$(uname -m)"
+          if [[ "$host" != "Linux/x86_64" ]]; then
+            echo "::error title=reviewdog not installed::host is ${host}, but the pinned reviewdog asset is Linux_x86_64 only"
+            exit 1
+          fi
+          dir="${RUNNER_TEMP}/reviewdog-bin"
+          tgz="${dir}/reviewdog.tar.gz"
+          url="https://github.com/reviewdog/reviewdog/releases/download/v${REVIEWDOG_VERSION}/reviewdog_${REVIEWDOG_VERSION}_Linux_x86_64.tar.gz"
+          rm -rf -- "$dir"
+          mkdir -p -- "$dir"
+          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 --retry 5 --retry-delay 5 --retry-max-time 120 --retry-all-errors -o "$tgz" "$url"
+          printf '%s  %s\n' "$REVIEWDOG_SHA256" "$tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$dir" reviewdog
+          rm -f -- "$tgz"
+          "${dir}/reviewdog" -version
+          echo "$dir" >> "$GITHUB_PATH"
 
       # Bounded against a job-time apt hang — see the rationale on the same
       # step in .github/workflows/ci.yml.
