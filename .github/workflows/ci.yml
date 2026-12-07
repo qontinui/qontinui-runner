@@ -513,7 +513,15 @@ jobs:
     # `ci_rust_test_steps_split.rs` pins this cap >= build + run + 50 + the
     # bounds of those four steps, so a future change to any of those step
     # bounds has to move this line too.
-    timeout-minutes: 190
+    #
+    # 200 since 2026-12-07, when `Run Rust tests` was re-sized from 20 to 30
+    # (its own comment carries the measurements): the same rule, 90 (build) +
+    # 30 (run) + 10 (classifier allowance) + 49 (measured overhead) + 18 (the
+    # four later bounded steps) = 197, rounded up to 200, which bounds a
+    # genuine hang at 3 h 20 min. Everything above that says "20 (run)",
+    # "110" or "3 h 10 min" is the derivation as it stood before that re-size,
+    # kept so the arithmetic stays checkable.
+    timeout-minutes: 200
 
     steps: &test-steps
       # Full history, blobless: workspace_assumptions_are_enumerated.rs takes its
@@ -1638,14 +1646,36 @@ jobs:
       # them. No cargo, no freshness check, no rebuild — ever. That is also what
       # finally makes the bound below mean what it says.
       #
-      # THE BOUND IS UNCHANGED AT 20 AND IT WAS NEVER THE DEFECT. It is sized
-      # against run 35043646051 **attempt 2** — the green re-run, which carried
-      # all 29 `test result:` lines totalling 11,368 passed + 118 ignored =
-      # 11,486 tests — whose run phase is 5m26s (21:51:04.68 → 21:56:30.56).
-      # Attempt 1 is the truncated one (7 `test result:` lines, 7112 ingested
-      # rows), and no figure here comes from it. 20 minutes is 3.7x a COMPLETE
-      # suite's execution, and now that nothing compiles here it is 3.7x of
-      # exactly what it bounds.
+      # THE BOUND WAS SIZED at 20 against run 35043646051 **attempt 2** — the
+      # green re-run, which carried all 29 `test result:` lines totalling
+      # 11,368 passed + 118 ignored = 11,486 tests — whose run phase is 5m26s
+      # (21:51:04.68 → 21:56:30.56). Attempt 1 is the truncated one (7 `test
+      # result:` lines, 7112 ingested rows), and no figure here comes from it.
+      # 20 minutes was then 3.7x a COMPLETE suite's execution.
+      #
+      # RE-SIZED TO 30 on 2026-12-07, because the suite grew and 20 stopped
+      # being a hang bound. Measured on the windows-latest leg of main's push
+      # runs (step start → the step's last `test result:` line):
+      #   - 47757277688 (e5f17c556): 16m47s; the qontinui_runner bin alone
+      #     (17,263 tests) "finished in 721.88s".
+      #   - 47769020904 (b38de31d0, after the git2 parity harness landed):
+      #     17m06s; the bin (17,295 tests) "finished in 835.78s", its last test
+      #     `served_corpus::git2_parity::large_tree_whole_tree_cwd` running
+      #     ~6m46s on its own at the tail (about half the bin's wall time).
+      #   - 47784104693 (773bdc3fc, a 4-line non-test change): EXPIRED at 20m
+      #     with 17,293 of 17,295 bin tests reported, none failed, and the two
+      #     slow tail tests (that large-tree case, and
+      #     `session::session_transcript_tailer::tests::concurrent_bind_and_tail_never_duplicate_or_reorder`)
+      #     still running. The large-tree case's ">60 s" warning came 599 s
+      #     into the bin against 490 s on the green run: a runner >= ~22%
+      #     slower, not a hang. That is main red with no code at fault.
+      # 30 minutes is ~1.75x the slowest complete run above. It is still a
+      # TEST clock — strictly below the 90-minute build bound, as
+      # `src-tauri/tests/ci_rust_test_steps_split.rs` pins — and the job cap
+      # was raised to 200 with it (derivation at the job's `timeout-minutes`).
+      # The next resize should look at that large-tree case first: shrinking
+      # or isolating it is cheaper than another bound increase (coord finding
+      # 642e2c17-c91a-4105-90e2-d821fb570da0, topic runner-ci).
       #
       # What the bound still covers: per-test heartbeat stalls (the swap-thrash
       # class from PR #84) and the macOS keychain hang, which
@@ -1673,7 +1703,7 @@ jobs:
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
-        timeout-minutes: 20
+        timeout-minutes: 30
         # ⚠️ `shell: bash` is NOT optional and is not inherited. This job's
         # matrix includes windows-latest, where GitHub's default shell is
         # PowerShell, and this workflow declares no `defaults:` block — so a
@@ -2452,7 +2482,7 @@ jobs:
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # The same cap as `test`, derived there (pinned equal).
-    timeout-minutes: 190
+    timeout-minutes: 200
     steps: *test-steps
 
   # Windows clippy, split OUT of what was then the matrix `test` job (its
