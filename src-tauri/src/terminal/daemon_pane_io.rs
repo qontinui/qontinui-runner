@@ -4461,7 +4461,9 @@ sleep 30
             );
             let (c, t) = drain(&pane);
             let synthetic = b"\x1b[?1049h".len() + b"\x1b[?2004h".len();
-            let notice_len = pane.unprotected().map_or(0, |w| unprotected_notice(w).len());
+            let notice_len = pane
+                .unprotected()
+                .map_or(0, |w| unprotected_notice(w).len());
             until(&c, Duration::from_secs(20), |c| {
                 c.len() >= notice_len + TAIL + synthetic
             });
