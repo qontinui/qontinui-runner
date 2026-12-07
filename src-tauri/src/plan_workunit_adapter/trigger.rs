@@ -11322,7 +11322,7 @@ Body.
 
         let archive_sink = FakeSink::default();
         let metrics = AdapterMetrics::default();
-        reconcile_archive_once(&units, &archive_sink, &metrics, TenantScope::Unresolved).await;
+        reconcile_archive_once(&units, None, &archive_sink, &metrics, TenantScope::Unresolved).await;
         assert_eq!(
             warned_lines("Area").len(),
             1,

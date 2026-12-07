@@ -376,6 +376,7 @@ mod tests {
             area_rejected: None,
             initiative_item: None,
             initiative_item_rejected: None,
+            pr_refs: vec![],
             phases: vec![phase(1)],
             phase_labels: vec![],
             phases_undeclared: vec![],
