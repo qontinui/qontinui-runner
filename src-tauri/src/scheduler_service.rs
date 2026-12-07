@@ -5138,8 +5138,8 @@ mod tests {
         let releases: Vec<usize> = src.match_indices(release).map(|(at, _)| at).collect();
         assert_eq!(
             releases.len(),
-            5,
-            "four run releases plus release_unstarted_mark"
+            6,
+            "five run releases plus release_unstarted_mark"
         );
         let writes = [
             "self.apply_launch_failure_backoff(",
@@ -5162,7 +5162,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 4);
+        assert_eq!(checked, 5);
     }
 
     /// The drain gate is read again for each task, before its condition
