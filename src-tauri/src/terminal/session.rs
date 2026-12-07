@@ -1575,6 +1575,16 @@ pub(crate) trait WaiterEffects: Send {
     fn push_mobile_exited(&self, terminal_id: &str, title: &str, code: Option<i32>);
     /// The clean-exit pop-out window close.
     fn close_pop_out_if_empty(&self, terminal_id: &str, code: Option<i32>);
+    /// Tier 2 (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+    /// Phase 6, D11): the pane ended because its PTY HOLDER was lost. Hand
+    /// the session it hosted back for a `--resume` relaunch
+    /// ([`crate::terminal::holder_relaunch::on_holder_lost`]).
+    fn relaunch_after_holder_loss(
+        &self,
+        terminal_id: &str,
+        reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+        loss: crate::terminal::pane_io::HolderLoss,
+    );
 }
 
 /// Production [`WaiterEffects`].
@@ -1609,6 +1619,15 @@ impl WaiterEffects for TauriWaiterEffects {
             );
         }
     }
+    fn relaunch_after_holder_loss(
+        &self,
+        terminal_id: &str,
+        reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+        loss: crate::terminal::pane_io::HolderLoss,
+    ) {
+        // Fire-and-forget; gated inside on no live process still hosting it.
+        crate::terminal::holder_relaunch::on_holder_lost(&self.app, terminal_id, reported, loss);
+    }
 }
 
 /// Everything the waiter thread reads and writes once `wait` settles — the
@@ -1624,6 +1643,10 @@ struct Waiter {
     on_exit: Arc<Mutex<Option<Box<dyn Fn(uuid::Uuid, PaneExitFacts) + Send + Sync>>>>,
     close_intent: Arc<AtomicU8>,
     io: Arc<dyn PaneIo>,
+    /// The PTY-reported SessionStart id + argv ([`TerminalSession::session_start_report`]),
+    /// read when the pane's holder is lost to pick the session to relaunch.
+    session_start_report:
+        Arc<Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>>,
 }
 
 /// What [`Waiter::settled`] concluded.
@@ -1703,6 +1726,17 @@ impl Waiter {
         }
 
         info!(terminal_id = %self.id, exit_code = ?code, "Terminal process exited");
+
+        // Tier 2 (plan Phase 6, D11): the pane ended because its PTY HOLDER
+        // was lost — not because its child exited, a close killed it, or the
+        // runner detached. Hand the session it hosted back for a `--resume`
+        // relaunch, gated on no live process still hosting it (or tell the
+        // operator why not).
+        crate::terminal::holder_relaunch::after_pane_exit(
+            self.io.as_ref(),
+            &self.session_start_report,
+            |loss, reported| effects.relaunch_after_holder_loss(&self.id, reported, loss),
+        );
 
         // "The child process ended" — the Tauri event plus its WS
         // re-broadcast. NOT the only notice a pane sends: the tear-down path
@@ -1856,6 +1890,15 @@ pub struct TerminalSession {
     /// ([`crate::terminal::agent_status_sideband::dispatch`]); read by wind-down
     /// eligibility through [`Self::last_agent_status`].
     agent_status_last: Arc<Mutex<Option<ObservedAgentState>>>,
+    /// The latest OSC 9999 `session_start` report this pane's PTY carried —
+    /// the provider session id (and launch argv) its `SessionStart` hook
+    /// wrote (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+    /// Phase 6 / D11). Written by the reader thread
+    /// ([`crate::terminal::session_start_sideband::dispatch`]); read by the
+    /// waiter when the pane's PTY holder is lost, to pick the session to
+    /// relaunch ([`crate::terminal::holder_relaunch`]).
+    session_start_report:
+        Arc<Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>>,
     /// Grid-idle continuity for wind-down: extends an idle window only while the
     /// grid generation has not moved between observations
     /// ([`qontinui_runner_lib::wind_down::GridIdleTracker`]).
@@ -2424,6 +2467,9 @@ impl TerminalSession {
         // Runner-local last OSC 9999 state, written by the reader thread even
         // when there is no coord mirror (wind-down reads it, not coord).
         let agent_status_last: Arc<Mutex<Option<ObservedAgentState>>> = Arc::new(Mutex::new(None));
+        let session_start_report: Arc<
+            Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>,
+        > = Arc::new(Mutex::new(None));
 
         // Spawn reader thread: reads PTY output → interceptor → scrollback + Tauri event
         let reader_id = id.clone();
@@ -2445,6 +2491,7 @@ impl TerminalSession {
         let reader_grid_generation = grid_generation.clone();
         let reader_coord_session_id = coord_session_id.clone();
         let reader_agent_status_last = agent_status_last.clone();
+        let reader_session_start_report = session_start_report.clone();
         // Per-session OSC 9999 coalescer — see
         // `terminal::agent_status_sideband::SidebandRateLimiter`. Lives on the
         // reader thread (plus its deferred-flush tasks), NOT in a
@@ -2725,10 +2772,27 @@ impl TerminalSession {
                             // runtime, so the PTY hot path is never stalled by a
                             // coord write.
                             if sideband_seq_after != sideband_seq_before {
-                                let payload = reader_grid
+                                let (payload, session_start) = reader_grid
                                     .lock()
                                     .ok()
-                                    .and_then(|mut g| g.take_agent_status_sideband());
+                                    .map(|mut g| {
+                                        (
+                                            g.take_agent_status_sideband(),
+                                            g.take_session_start_sideband(),
+                                        )
+                                    })
+                                    .unwrap_or((None, None));
+                                // A `SessionStart` hook's report (plan Phase 6,
+                                // D11): the id a lost holder's session is
+                                // relaunched under. Parsed in-thread; the argv
+                                // write goes to the async runtime.
+                                if let Some(raw) = session_start {
+                                    crate::terminal::session_start_sideband::dispatch(
+                                        &reader_id,
+                                        &reader_session_start_report,
+                                        raw,
+                                    );
+                                }
                                 if let Some(payload) = payload {
                                     crate::terminal::agent_status_sideband::dispatch(
                                         &reader_id,
@@ -2826,6 +2890,7 @@ impl TerminalSession {
             on_exit: on_exit.clone(),
             close_intent: close_intent.clone(),
             io: io.clone(),
+            session_start_report: session_start_report.clone(),
         };
         let waiter_effects = TauriWaiterEffects { app: app_handle };
         let waiter_handle = thread::Builder::new()
@@ -2879,6 +2944,7 @@ impl TerminalSession {
             permission_request_hook: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last,
+            session_start_report,
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
             on_exit,
             exit_snapshot,
@@ -6075,6 +6141,7 @@ impl TerminalSession {
             on_exit: self.on_exit.clone(),
             close_intent: self.close_intent.clone(),
             io: self.io.clone(),
+            session_start_report: self.session_start_report.clone(),
         }
     }
 
@@ -6902,6 +6969,7 @@ pub(crate) mod tests {
             permission_request_hook: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last: Arc::new(Mutex::new(None)),
+            session_start_report: Arc::new(Mutex::new(None)),
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
             on_exit: Arc::new(Mutex::new(None)),
             isolated_edit_ctx: Arc::new(Mutex::new(None)),
@@ -11438,6 +11506,14 @@ pub(crate) mod tests {
         }
         fn close_pop_out_if_empty(&self, _terminal_id: &str, _code: Option<i32>) {
             self.calls.lock().unwrap().push("pop_out_close");
+        }
+        fn relaunch_after_holder_loss(
+            &self,
+            _terminal_id: &str,
+            _reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+            _loss: crate::terminal::pane_io::HolderLoss,
+        ) {
+            self.calls.lock().unwrap().push("holder_relaunch");
         }
     }
 
