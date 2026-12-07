@@ -79,7 +79,7 @@ describe("persisted close controls", () => {
     );
     const at = src.indexOf("data-ui-bridge-id={sessionCardCloseElementId(");
     expect(at).toBeGreaterThan(-1);
-    const tag = src.slice(src.lastIndexOf("<button", at), src.indexOf("</button>", at));
+    const tag = src.slice(src.lastIndexOf("<button", at), src.indexOf("\n          >", at));
     expect(tag).toContain('data-ui-bridge-persist="true"');
   });
 });
