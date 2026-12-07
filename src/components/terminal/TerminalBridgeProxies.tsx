@@ -541,8 +541,8 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
       // `opacity:0` / zero-sized, or that sits under an `opacity:0` ancestor on
       // its paint-parent chain (`useAutoRegister` → `isElementVisible`;
       // `data-ui-bridge-persist="true"` bypasses it). The ancestor rule only
-      // exists in ui-bridge releases that carry it, and this build's pin may
-      // predate that, so the textarea carries its own `opacity: 0`: otherwise a
+      // exists in ui-bridge releases that carry it, and the pinned 0.65 does
+      // not, so the textarea carries its own `opacity: 0`: otherwise a
       // textarea inside an `opacity:0` host reads `1` and gets auto-registered
       // a SECOND time under a generated id (`textarea-main-1`).
       //
