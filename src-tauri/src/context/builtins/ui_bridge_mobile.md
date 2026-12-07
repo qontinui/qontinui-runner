@@ -34,10 +34,11 @@ Android 11 emulator; physical phones unmeasured).
 SDK at `^0.14.0`, the adapter passing the socket peer and the signed bytes
 (070ff4d), the keystore-backed pairing store (01c3d7a) and the Settings section
 that arms the 6-digit code, shows the peer that consumed it, and revokes
-(837306d). Play release versionCode 98 predates all of them: its AAB in
-`release/android-builds.json` dates from 2026-11-14, a week before the SDK
-left `^0.8.0`, so phones on it run the old, ungated server. The gate reaches
-phones only with the next Play roll. Read `data.uiBridge.version` from health rather than assuming which
+(837306d). Play release versionCode 98 most likely predates all of them: its
+AAB's recorded mtime in `release/android-builds.json` is 2026-11-14 (not yet
+checked against the bundle Play holds), and the SDK bump reached master on
+2026-12-05. The commit that set `versionCode` to 98 came later only to match
+Play. The gate reaches phones only with the next Play roll. Read `data.uiBridge.version` from health rather than assuming which
 build a phone runs.
 
 The Python client cannot sign. The runner does: it signs every request to a
@@ -55,8 +56,9 @@ the network again. To drive a phone over Wi-Fi, go through the runner:
    phone, pass the code on to it, and get the same token, so nothing tells you
    it happened. The runner never returns the token. A local emulator needs no pairing at all:
    it admits the runner as on the phone itself.
-3. `POST /ui-bridge/devices/{id}/connect`, then drive the phone with the
-   runner's `/ui-bridge/sdk/*` routes. `authPath` reads `device-signed`.
+3. `POST /ui-bridge/devices/{id}/connect`; its response's `authPath` reads
+   `device-signed`. Then drive the phone with the runner's `/ui-bridge/sdk/*`
+   routes.
 
 A connect to a phone that requires pairing the runner has not done fails with
 `code: PAIRING_REQUIRED` and `hint.authPath: pairing_required`, and moves on to
