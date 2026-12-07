@@ -257,11 +257,13 @@ pub(crate) const INVALID_STEP_ERROR_CODE: &str = "INVALID_REQUEST";
 /// carries. Every other key is the body of the component-action route.
 const COMPONENT_STEP_KEYS: &[&str] = &["type", "label", "componentId", "actionId"];
 
-/// Keys a transport splices into a component-action request to route it. They
-/// are never action arguments: dropped from the step's flat keys and from the
-/// top level of an explicit `params`, as ui-bridge core's
-/// `componentActionInvocation` drops them.
-const COMPONENT_ROUTING_KEYS: &[&str] = &["tabId", "targetTabId", RESERVED_CALLER_KEY];
+/// The keys that name a tab, in the order their problems are named. A transport
+/// routes a component-action request to a tab with them, which a step of a
+/// batch cannot: a step runs in the tab its batch was sent to. So a step that
+/// carries one is refused ([`tab_key_problem`]), not run in the wrong tab. At the
+/// top level of an explicit `params` they are never action arguments, and are
+/// dropped as ui-bridge core's `componentActionInvocation` drops them.
+const COMPONENT_TAB_KEYS: &[&str] = &["tabId", "targetTabId"];
 
 /// The relay's reserved caller-identity key. Request data never carries it:
 /// it is stripped from `params` at any depth, objects and arrays both.
@@ -272,9 +274,10 @@ const RESERVED_CALLER_KEY: &str = "__callerUserId";
 const MAX_STRIP_DEPTH: usize = 64;
 
 /// Why a `componentAction` step cannot be dispatched: its `label` is not a
-/// string, its `componentId` or `actionId` is not a non-empty string, or its
-/// `params` is neither absent, `null` nor an object. The step fails AS THAT
-/// STEP, never the batch, and dispatches nothing.
+/// string, its `componentId` or `actionId` is not a non-empty string, its
+/// `params` is neither absent, `null` nor an object, or it carries a tab key
+/// (`tabId`, `targetTabId`) of its own. The step fails AS THAT STEP, never the
+/// batch, and dispatches nothing.
 ///
 /// Every problem is worded as ui-bridge core words it (`readStep` in
 /// `control-batch.ts`), in the same order and joined by `; `, so a body that
@@ -348,6 +351,17 @@ fn id_problem(key: &str, value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Why a step may not carry the tab key `key`. A step cannot choose its tab: it
+/// runs in the one its batch was sent to, so a key asking for another can only
+/// be a request this route cannot honour, and dropping it would run the action
+/// in the batch's own tab and report success. The text is the same on every
+/// surface that runs a batch.
+fn tab_key_problem(key: &str) -> String {
+    format!(
+        "\"{key}\" is not accepted on a componentAction step: a step runs in the tab its batch was sent to"
+    )
+}
+
 /// `value` without any `__callerUserId` property, at any depth (objects and
 /// arrays both), as ui-bridge core's `withoutReservedCaller`.
 fn without_reserved_caller(value: Value, depth: usize) -> Value {
@@ -380,12 +394,19 @@ fn without_reserved_caller(value: Value, depth: usize) -> Value {
 /// `componentId` and `actionId`, every key is the route's body, and the
 /// request is read as the route reads it: flat keys fold into `params`, an
 /// explicit `params` object wins on a collision, and `tabId`, `targetTabId`
-/// and `__callerUserId` never become params (the first two are dropped from
-/// the step and from the top level of an explicit `params`, `__callerUserId`
-/// from `params` at any depth). The request always carries `params` (`{}`
-/// when the step names none). A `params` that is neither absent, `null` nor an
-/// object is refused, not dropped: a write must never run with fewer
-/// arguments than the caller sent.
+/// and `__callerUserId` never become params. The request always carries
+/// `params` (`{}` when the step names none). A `params` that is neither absent,
+/// `null` nor an object is refused, not dropped: a write must never run with
+/// fewer arguments than the caller sent.
+///
+/// A step runs in the tab its batch was sent to, so a `tabId` or `targetTabId`
+/// that the STEP itself carries, whatever its value (`null` included), is
+/// refused too, one problem per key in that order, after the others
+/// ([`tab_key_problem`]): dropping it would run the action in the batch's own
+/// tab and report success. Keys inside `params` are not the step's: the top-level
+/// `tabId` and `targetTabId` of an explicit `params` are still dropped (never
+/// arguments), and `__callerUserId` is dropped silently wherever it sits, on
+/// the step or in `params` at any depth.
 ///
 /// The payload is exactly `{componentId, actionId, params}`, which is what the
 /// frontend's `execute_component_action` handler reads and what this runner's
@@ -421,6 +442,14 @@ pub(crate) fn step_component_action_payload(step: &Value) -> Result<Value, Compo
         ]
         .into_iter()
         .flatten()
+        // Only the step's own keys count, whatever their value: a JSON `null`
+        // is a key the caller wrote.
+        .chain(
+            COMPONENT_TAB_KEYS
+                .iter()
+                .filter(|key| step.get(**key).is_some())
+                .map(|key| tab_key_problem(key)),
+        )
         .collect(),
     };
     if !problems.is_empty() {
@@ -434,23 +463,22 @@ pub(crate) fn step_component_action_payload(step: &Value) -> Result<Value, Compo
     }
 
     // What remains once the step's own keys are set aside IS the route's body.
+    // (A tab key of the step's own was refused above; a caller marker is
+    // stripped below, wherever it sits.)
     let mut params: Map<String, Value> = step
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(key, _)| {
-            !COMPONENT_STEP_KEYS.contains(&key.as_str())
-                && key.as_str() != "params"
-                && !COMPONENT_ROUTING_KEYS.contains(&key.as_str())
-        })
+        .filter(|(key, _)| !COMPONENT_STEP_KEYS.contains(&key.as_str()) && key.as_str() != "params")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    // An explicit `params` wins over a flat key of the same name.
+    // An explicit `params` wins over a flat key of the same name. Its own
+    // top-level tab keys are not arguments.
     if let Some(Value::Object(explicit)) = step.get("params") {
         params.extend(
             explicit
                 .iter()
-                .filter(|(key, _)| !COMPONENT_ROUTING_KEYS.contains(&key.as_str()))
+                .filter(|(key, _)| !COMPONENT_TAB_KEYS.contains(&key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
@@ -1687,6 +1715,12 @@ mod component_action_step_tests {
     };
     use serde_json::{json, Value};
 
+    /// What a tab key on a step is refused with, spelled out here and not built
+    /// by the code under test: the text is the same on both surfaces, so a
+    /// reworded problem on this side alone fails these tests.
+    const TAB_ID_PROBLEM: &str = "\"tabId\" is not accepted on a componentAction step: a step runs in the tab its batch was sent to";
+    const TARGET_TAB_ID_PROBLEM: &str = "\"targetTabId\" is not accepted on a componentAction step: a step runs in the tab its batch was sent to";
+
     fn payload(step: Value) -> Value {
         step_component_action_payload(&step).expect("a step that names both ids is dispatched")
     }
@@ -1750,14 +1784,17 @@ mod component_action_step_tests {
         }
     }
 
+    /// The keys inside `params` are not the step's own: the top-level tab keys
+    /// of an explicit `params` are dropped as they always were (never an
+    /// argument), and a caller marker is dropped wherever it sits, on the step
+    /// or inside `params`. Only a tab key ON THE STEP is refused
+    /// (`a_tab_key_on_the_step_is_refused_not_dropped`).
     #[test]
-    fn routing_keys_are_never_params() {
+    fn tab_keys_inside_params_and_the_caller_marker_are_never_params() {
         let p = payload(json!({
             "type": "componentAction",
             "componentId": "c",
             "actionId": "a",
-            "tabId": "t",
-            "targetTabId": "u",
             "__callerUserId": "someone",
             "keep": true,
             "params": {"tabId": "t2", "targetTabId": "u2", "__callerUserId": "other", "n": 1},
@@ -1765,7 +1802,146 @@ mod component_action_step_tests {
         assert_eq!(
             p,
             json!({"componentId": "c", "actionId": "a", "params": {"keep": true, "n": 1}}),
-            "a step carrying tabId reaches the webview without it, from the step and from `params`"
+            "the webview gets neither tab key from `params`, and no caller marker from anywhere"
+        );
+    }
+
+    /// A step runs in the tab its batch was sent to, so a tab key ON THE STEP
+    /// can only be a request that cannot be honoured: dropping it would run the
+    /// action in the batch's own tab and report success. Only the step's own
+    /// keys count, whatever their value, JSON `null` included.
+    #[test]
+    fn a_tab_key_on_the_step_is_refused_not_dropped() {
+        let with = |keys: Value| {
+            let mut step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+            for (key, value) in keys.as_object().expect("an object of step keys") {
+                step[key] = value.clone();
+            }
+            step
+        };
+        let both = format!("{TAB_ID_PROBLEM}; {TARGET_TAB_ID_PROBLEM}");
+        let rows = [
+            (json!({"tabId": "t"}), TAB_ID_PROBLEM.to_string()),
+            (
+                json!({"targetTabId": "u"}),
+                TARGET_TAB_ID_PROBLEM.to_string(),
+            ),
+            (json!({"tabId": "t", "targetTabId": "u"}), both.clone()),
+            // The problems follow the fixed order tabId, targetTabId, not the
+            // order the caller's object names them in.
+            (json!({"targetTabId": "u", "tabId": "t"}), both.clone()),
+            (json!({"tabId": null}), TAB_ID_PROBLEM.to_string()),
+            (
+                json!({"targetTabId": null}),
+                TARGET_TAB_ID_PROBLEM.to_string(),
+            ),
+            (json!({"tabId": null, "targetTabId": null}), both.clone()),
+            // Any value is a request for another tab, not only a string.
+            (json!({"tabId": 7}), TAB_ID_PROBLEM.to_string()),
+            (
+                json!({"targetTabId": ""}),
+                TARGET_TAB_ID_PROBLEM.to_string(),
+            ),
+            (json!({"tabId": {"id": "t"}}), TAB_ID_PROBLEM.to_string()),
+            (
+                json!({"targetTabId": ["u"]}),
+                TARGET_TAB_ID_PROBLEM.to_string(),
+            ),
+            (json!({"tabId": false}), TAB_ID_PROBLEM.to_string()),
+        ];
+        for (keys, expected) in rows {
+            let step = with(keys);
+            assert_eq!(problems_of(step.clone()), expected, "{step}");
+        }
+    }
+
+    /// The tab problems come AFTER the others, in core's order: componentId,
+    /// actionId, params, then tabId and targetTabId, joined by `; ` like the
+    /// rest. A label that is not a string is still the only problem named.
+    #[test]
+    fn a_tab_key_problem_follows_the_others_in_core_s_order() {
+        assert_eq!(
+            problems_of(json!({"type": "componentAction", "actionId": "a", "tabId": "t"})),
+            format!("\"componentId\" is missing; {TAB_ID_PROBLEM}"),
+            "a tab key together with a missing componentId names both"
+        );
+        assert_eq!(
+            problems_of(json!({
+                "type": "componentAction", "componentId": "c", "actionId": "a",
+                "params": "n=3", "targetTabId": "u",
+            })),
+            format!("\"params\" must be an object, got a string; {TARGET_TAB_ID_PROBLEM}"),
+            "the tab problem is appended after the params problem"
+        );
+        assert_eq!(
+            problems_of(json!({
+                "type": "componentAction", "actionId": "", "params": [1],
+                "targetTabId": null, "tabId": null,
+            })),
+            format!(
+                "\"componentId\" is missing; \
+                 \"actionId\" must be a non-empty string, got an empty string; \
+                 \"params\" must be an object, got an array; \
+                 {TAB_ID_PROBLEM}; {TARGET_TAB_ID_PROBLEM}"
+            ),
+            "every problem, in order: componentId, actionId, params, tabId, targetTabId"
+        );
+        assert_eq!(
+            problems_of(json!({
+                "type": "componentAction", "componentId": "c", "actionId": "a",
+                "label": 5, "tabId": "t",
+            })),
+            "\"label\" must be a string, got a number",
+            "a label problem is the only one named, a tab key beside it included"
+        );
+    }
+
+    /// A tab refusal is the same answer as any other refused step: the
+    /// validation code, `failureDetails.errorCode` INVALID_REQUEST, the grammar
+    /// quoted. Only the problem differs.
+    #[test]
+    fn a_tab_key_refusal_has_the_shape_of_a_params_refusal() {
+        let tab = refusal(json!({
+            "type": "componentAction", "componentId": "scene:city", "actionId": "a", "tabId": "t",
+        }));
+        let params = refusal(json!({
+            "type": "componentAction", "componentId": "scene:city", "actionId": "a", "params": 3,
+        }));
+        let (tab_answer, params_answer) = (tab.response(5), params.response(5));
+        assert_eq!(tab_answer["success"], json!(false));
+        assert_eq!(tab_answer["code"], json!("UB-VALIDATION-ERROR"));
+        assert_eq!(
+            tab_answer["failureDetails"]["errorCode"],
+            json!(INVALID_STEP_ERROR_CODE)
+        );
+        assert_eq!(tab_answer["failureDetails"]["message"], tab_answer["error"]);
+        assert_eq!(
+            tab_answer["failureDetails"]["elementId"],
+            json!("scene:city")
+        );
+        assert_eq!(
+            tab_answer["failureDetails"]["expectedPayload"],
+            json!(COMPONENT_ACTION_STEP_SHAPE)
+        );
+        let keys = |answer: &Value| -> Vec<String> {
+            answer
+                .as_object()
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(keys(&tab_answer), keys(&params_answer));
+        assert_eq!(
+            keys(&tab_answer["failureDetails"]),
+            keys(&params_answer["failureDetails"])
+        );
+        assert!(
+            tab.message(5).starts_with(
+                "batch-execute step 5 refused: \"tabId\" is not accepted on a componentAction step"
+            ),
+            "{}",
+            tab.message(5)
         );
     }
 

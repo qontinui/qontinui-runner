@@ -465,17 +465,37 @@ fn component_action_step_result(
     result
 }
 
-/// Run one `componentAction` step on the runner's own UI. A step that names no
-/// component or action, or whose `params` is not an object, is refused before
-/// anything is dispatched ([`super::action_wire::step_component_action_payload`]).
+/// Run one `componentAction` step on the runner's own UI. A step the grammar
+/// refuses (no component or action named, a `params` that is not an object, a
+/// tab key of its own) is answered as that step before anything is dispatched
+/// ([`super::action_wire::step_component_action_payload`]).
 async fn run_component_action_step(
     state: &Arc<ApiState>,
     index: usize,
     step: &serde_json::Value,
 ) -> serde_json::Value {
+    run_component_action_step_with(index, step, |payload| {
+        ui_bridge_request_sync(state, "execute_component_action", payload)
+    })
+    .await
+}
+
+/// [`run_component_action_step`] over its one call to the webview, `dispatch`,
+/// so a test can count the calls and read what was sent without an `ApiState`.
+/// `dispatch` runs only for a step whose payload the grammar built, and gets
+/// that payload unchanged.
+async fn run_component_action_step_with<D, Fut>(
+    index: usize,
+    step: &serde_json::Value,
+    dispatch: D,
+) -> serde_json::Value
+where
+    D: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
     let started = Instant::now();
     let answered = match super::action_wire::step_component_action_payload(step) {
-        Ok(payload) => ui_bridge_request_sync(state, "execute_component_action", payload).await,
+        Ok(payload) => dispatch(payload).await,
         Err(invalid) => Ok(invalid.response(index)),
     };
     component_action_step_result(index, step, started.elapsed(), answered)
@@ -531,7 +551,7 @@ pub async fn ui_bridge_capabilities_handler() -> Json<ApiResponse<serde_json::Va
                 "batchExecute": {
                     "method": "POST",
                     "path": "/ui-bridge/control/batch-execute",
-                    "description": "Execute mixed action / componentAction / wait / snapshot steps serially on the runner's own UI. Unlike `batch`, steps are typed and need not all be element actions. A componentAction step is the body of POST /ui-bridge/control/component/:id/action/:actionId with its two ids beside it: a step whose componentId or actionId is not a non-empty string, or whose params is neither absent, null nor an object, fails as that step with code UB-VALIDATION-ERROR and dispatches nothing. Its result is { index, type, label?, success, durationMs, data, error?, code? }, `data` being the action's own answer, and under stop_on_error the batch stops at the first failed step. requestId, timeoutMs and verifyEffect are action params here, as on that route. A connected SDK app takes the same steps at POST /ui-bridge/sdk/control/batch.",
+                    "description": "Execute mixed action / componentAction / wait / snapshot steps serially on the runner's own UI. Unlike `batch`, steps are typed and need not all be element actions. A componentAction step is the body of POST /ui-bridge/control/component/:id/action/:actionId with its two ids beside it: a step whose componentId or actionId is not a non-empty string, whose params is neither absent, null nor an object, or that carries a tabId or targetTabId of its own (a step runs in the tab its batch was sent to), fails as that step with code UB-VALIDATION-ERROR and dispatches nothing. Its result is { index, type, label?, success, durationMs, data, error?, code? }, `data` being the action's own answer, and under stop_on_error the batch stops at the first failed step. requestId, timeoutMs and verifyEffect are action params here, as on that route. A connected SDK app takes the same steps at POST /ui-bridge/sdk/control/batch.",
                     "body": {
                         "actions": "[{ type: 'action'|'componentAction'|'wait'|'snapshot', ... }] (alias: `steps`) — REQUIRED; a body carrying neither key is a 400 `steps_missing`, an empty batch must be asked for explicitly as []",
                         "stopOnError": "boolean (default: true) (aliases: `stop_on_error`, `stopOnFailure`)"
@@ -1876,7 +1896,8 @@ mod pong_provenance_tests {
 #[cfg(test)]
 mod batch_execute_request_tests {
     use super::{
-        batch_stop_on_error, component_action_step_result, resolve_batch_steps, unknown_step_error,
+        batch_stop_on_error, component_action_step_result, resolve_batch_steps,
+        run_component_action_step_with, unknown_step_error,
     };
     use crate::mcp::ui_bridge::action_wire::{
         step_component_action_payload, COMPONENT_ACTION_STEP_SHAPE,
@@ -1984,6 +2005,9 @@ mod batch_execute_request_tests {
             "componentAction",
             "UB-VALIDATION-ERROR",
             "POST /ui-bridge/sdk/control/batch",
+            // A tab key on the step is refused, and the description says why.
+            "tabId or targetTabId of its own",
+            "a step runs in the tab its batch was sent to",
         ] {
             assert!(
                 description.contains(needle),
@@ -2000,12 +2024,14 @@ mod batch_execute_request_tests {
     /// The handler needs an `ApiState` with a Tauri app handle, so this guards
     /// its source, as `action_wire`'s element-route guard does. The step match
     /// has a `componentAction` arm that hands the step to the one runner of it;
-    /// that runner builds its payload with
+    /// that runner sends exactly the payload its seam is given as
+    /// `execute_component_action`, and the seam builds that payload with
     /// `action_wire::step_component_action_payload` BEFORE anything is
-    /// dispatched (so a refused step reaches no UI), dispatches exactly that
-    /// payload as `execute_component_action`, and answers a refusal as the
-    /// step's own answer. Whitespace is dropped before anything is matched, so
-    /// a rustfmt re-wrap of a call changes neither verdict.
+    /// dispatched (so a refused step reaches no UI) and answers a refusal as the
+    /// step's own answer. What the seam does with a refused step is run, not
+    /// scanned, by `a_step_carrying_a_tab_key_is_refused_and_never_routed`.
+    /// Whitespace is dropped before anything is matched, so a rustfmt re-wrap of
+    /// a call changes neither verdict.
     #[test]
     fn the_component_action_arm_runs_through_the_wire_helper() {
         const SRC: &str = include_str!("capabilities.rs");
@@ -2032,15 +2058,38 @@ mod batch_execute_request_tests {
         );
 
         // The anchors are assembled, so this test's own text cannot satisfy them
-        // when the runner is absent.
-        let runner_anchor = ["async fn ", "run_component_action_step", "("].concat();
-        let runner_start = SRC
-            .find(&runner_anchor)
+        // when a runner is absent. The wrapper's anchor ends at `(`, which the
+        // seam's `<` does not match.
+        let wrapper_anchor = ["async fn ", "run_component_action_step", "("].concat();
+        let wrapper_start = SRC
+            .find(&wrapper_anchor)
             .expect("`run_component_action_step` is the one runner of the step");
-        let runner_rest = SRC.get(runner_start..).expect("a char boundary");
-        let runner_end = runner_rest.find("\n}\n").expect("the runner ends");
-        let runner = flat(runner_rest.get(..runner_end).expect("a char boundary"));
-        let build = runner
+        let wrapper_rest = SRC.get(wrapper_start..).expect("a char boundary");
+        let wrapper_end = wrapper_rest.find("\n}\n").expect("the runner ends");
+        let wrapper = flat(wrapper_rest.get(..wrapper_end).expect("a char boundary"));
+        assert!(
+            wrapper.contains("run_component_action_step_with(index,step,"),
+            "the runner hands the step to its seam: {wrapper}"
+        );
+        assert!(
+            wrapper.contains(
+                &[
+                    "ui_bridge_request_sync(state,\"execute_component_action\",",
+                    "payload)",
+                ]
+                .concat()
+            ),
+            "the runner sends the seam's payload, unchanged, as `execute_component_action`: {wrapper}"
+        );
+
+        let seam_anchor = ["async fn ", "run_component_action_step_with", "<"].concat();
+        let seam_start = SRC
+            .find(&seam_anchor)
+            .expect("`run_component_action_step_with` is the seam of the runner");
+        let seam_rest = SRC.get(seam_start..).expect("a char boundary");
+        let seam_end = seam_rest.find("\n}\n").expect("the seam ends");
+        let seam = flat(seam_rest.get(..seam_end).expect("a char boundary"));
+        let build = seam
             .find(
                 &[
                     "super::action_wire::",
@@ -2049,23 +2098,17 @@ mod batch_execute_request_tests {
                 ]
                 .concat(),
             )
-            .expect("the runner builds its payload with the action_wire helper");
-        let dispatch = runner
-            .find(
-                &[
-                    "ui_bridge_request_sync(state,\"execute_component_action\",",
-                    "payload)",
-                ]
-                .concat(),
-            )
-            .expect("the runner dispatches the helper's payload, unchanged, as `execute_component_action`");
+            .expect("the seam builds its payload with the action_wire helper");
+        let dispatch = seam
+            .find("dispatch(payload)")
+            .expect("the seam dispatches the helper's payload, unchanged");
         assert!(
             build < dispatch,
-            "a step that names no component is refused before the first IPC call"
+            "a step the grammar refuses is refused before the first IPC call"
         );
         assert!(
-            runner.contains(&["Err(invalid)=>", "Ok(invalid.response(index))"].concat()),
-            "a refused step answers with its typed refusal and dispatches nothing: {runner}"
+            seam.contains(&["Err(invalid)=>", "Ok(invalid.response(index))"].concat()),
+            "a refused step answers with its typed refusal and dispatches nothing: {seam}"
         );
     }
 
@@ -2229,5 +2272,74 @@ mod batch_execute_request_tests {
                 && error.contains(COMPONENT_ACTION_STEP_SHAPE),
             "{error}"
         );
+    }
+
+    /// A step that carries a tab key of its own is answered as that step and
+    /// never routed: the one call to the webview is not made, so the action
+    /// ran in neither the batch's tab nor the one the key names. The control
+    /// is the same step without the key, which IS routed, once, with exactly
+    /// the payload the grammar builds, so a count of zero is not a harness that
+    /// never counts.
+    #[tokio::test]
+    async fn a_step_carrying_a_tab_key_is_refused_and_never_routed() {
+        let step = |keys: serde_json::Value| {
+            let mut step = json!({
+                "type": "componentAction", "label": "go",
+                "componentId": "scene:city", "actionId": "camera.set",
+                "params": {"tabId": "dropped", "n": 1},
+            });
+            for (key, value) in keys.as_object().expect("an object of step keys") {
+                step[key] = value.clone();
+            }
+            step
+        };
+
+        let control = step(json!({}));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = run_component_action_step_with(4, &control, |payload| {
+            sent.borrow_mut().push(payload);
+            async { Ok(json!({"success": true, "data": {"ran": true}})) }
+        })
+        .await;
+        assert_eq!(
+            sent.into_inner(),
+            vec![json!({
+                "componentId": "scene:city", "actionId": "camera.set", "params": {"n": 1},
+            })],
+            "a step with no tab key of its own is routed once, without the tab key inside `params`"
+        );
+        assert_eq!(result["success"], json!(true), "{result}");
+
+        for keys in [
+            json!({"tabId": "t"}),
+            json!({"targetTabId": "u"}),
+            json!({"tabId": "t", "targetTabId": "u"}),
+            json!({"tabId": null}),
+            json!({"targetTabId": null}),
+        ] {
+            let tabbed = step(keys);
+            let calls = std::cell::Cell::new(0_u32);
+            let result = run_component_action_step_with(4, &tabbed, |_payload| {
+                calls.set(calls.get() + 1);
+                async { Ok(json!({"success": true, "data": {"ran": true}})) }
+            })
+            .await;
+            assert_eq!(calls.get(), 0, "{tabbed}: the action must never be routed");
+            assert_eq!(result["index"], json!(4), "{tabbed}");
+            assert_eq!(result["type"], json!("componentAction"), "{tabbed}");
+            assert_eq!(result["label"], json!("go"), "{tabbed}");
+            assert_eq!(result["success"], json!(false), "{tabbed}: {result}");
+            assert_eq!(result["code"], json!("UB-VALIDATION-ERROR"), "{tabbed}");
+            assert_eq!(
+                result["data"]["failureDetails"]["errorCode"],
+                json!("INVALID_REQUEST"),
+                "{tabbed}"
+            );
+            let error = result["error"].as_str().expect("an error string");
+            assert!(
+                error.contains("is not accepted on a componentAction step: a step runs in the tab its batch was sent to"),
+                "{tabbed}: {error}"
+            );
+        }
     }
 }
