@@ -3206,7 +3206,7 @@ static CI_NODE_SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new
 /// Take [`CI_NODE_SETTINGS_WRITE_LOCK`], poison-tolerant: a panic in another
 /// writer leaves no partial state behind it (the save itself is atomic on
 /// disk).
-fn lock_ci_node_settings_writes() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock_ci_node_settings_writes() -> std::sync::MutexGuard<'static, ()> {
     CI_NODE_SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5043,7 +5043,7 @@ static SETTINGS_CACHE: once_cell::sync::Lazy<std::sync::Mutex<HashMap<PathBuf, C
 /// Drop every cached parse. Called after any in-process write so a
 /// read-modify-write never observes its own pre-write document, independent of
 /// filesystem timestamp granularity.
-fn invalidate_settings_cache() {
+pub(crate) fn invalidate_settings_cache() {
     if let Ok(mut c) = SETTINGS_CACHE.lock() {
         c.clear();
     }
@@ -6338,7 +6338,9 @@ pub fn get_ci_node_settings() -> CiNodeSettings {
 ///
 /// Callers: the coord settings directive (`ci_node::settings_directive`, live
 /// and fetched) and the local Tauri save
-/// (`commands::resource_guard_settings`). Values are validated BEFORE they
+/// (`commands::resource_guard_settings`). `backup::restore_backup` takes the
+/// same lock around its whole-file write of `settings.json`, which carries the
+/// device's convergence grant forward. Values are validated BEFORE they
 /// reach the closure — this is a writer, not a gate.
 pub fn update_ci_node_settings<F, R>(decide: F) -> Result<R, String>
 where
