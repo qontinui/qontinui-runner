@@ -761,12 +761,18 @@ impl PgDb {
     /// `QONTINUI_ALLOW_NO_DB` provisions exactly as a normal boot would once PG
     /// becomes reachable. Idempotent — safe to re-run on every retry.
     pub async fn verify_and_provision(&self) -> Result<(), String> {
-        // Verify connectivity and schema
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PostgreSQL connection failed: {}", e))?;
+        // Verify connectivity and schema. The connection is held through a
+        // guard that DETACHES it from the pool on drop unless the lock was
+        // released: this future runs under the degraded-boot trial's timeout,
+        // and a cancelled future must not return a session still holding the
+        // provision lock to the pool (`RecyclingMethod::Fast` runs no
+        // `DISCARD ALL`), where it would block every later boot.
+        let mut conn = DetachUnlessReleased(Some(
+            self.pool
+                .get()
+                .await
+                .map_err(|e| format!("PostgreSQL connection failed: {}", e))?,
+        ));
 
         // Every step below is idempotent DDL, but `CREATE … IF NOT EXISTS` is
         // not concurrency-safe in Postgres: two sessions creating the same
@@ -774,18 +780,17 @@ impl PgDb {
         // on the catalog's unique index. A primary and a temp runner share
         // one embedded cluster and boot together, so the steps run under a
         // session-level advisory lock ([`ProvisionLock`]) and serialize. The
-        // lock is bounded and always released, including when a step fails.
-        let lock = ProvisionLock::acquire(&conn).await;
-        let provisioned = Self::provision_schema(&mut conn).await;
-        if lock.release(&conn).await {
-            drop(conn);
-        } else {
-            // An unlock that did not answer leaves the lock with this
-            // session. Detach the connection from the pool so it closes and
-            // the server drops the lock, instead of pooling a session that
-            // would block every later boot.
-            drop(deadpool_postgres::Object::take(conn));
+        // lock is BEST-EFFORT: a wait past `PROVISION_LOCK_WAIT`, or an error
+        // taking it, provisions unserialized (and says so). It never outlives
+        // this call: released here, or the connection is closed — on a failed
+        // unlock and on cancellation alike — so the server drops it.
+        let lock = ProvisionLock::acquire(conn.client()).await;
+        let provisioned = Self::provision_schema(conn.object()).await;
+        if lock.release(conn.client()).await {
+            conn.return_to_pool();
         }
+        // else: `conn` drops here and detaches, closing the session.
+        drop(conn);
         provisioned?;
 
         // spec-multi-app / F1: register THIS runner in `project.apps`.
@@ -1685,6 +1690,35 @@ const PROVISION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// separate statements and the `atlas_managed` move runs its own transaction
 /// in between. The caller must pass the result to [`Self::release`] on every
 /// path, and discard the connection when that returns `false`.
+/// A pooled connection that is CLOSED (detached from the pool) when dropped,
+/// unless [`Self::return_to_pool`] was called first. Holds the provision
+/// lock's session, so no path — error, failed unlock, or a cancelled future —
+/// can pool a session still holding it.
+struct DetachUnlessReleased(Option<deadpool_postgres::Object>);
+
+impl DetachUnlessReleased {
+    fn object(&mut self) -> &mut deadpool_postgres::Object {
+        self.0.as_mut().expect("connection present until drop")
+    }
+
+    fn client(&self) -> &tokio_postgres::Client {
+        self.0.as_ref().expect("connection present until drop")
+    }
+
+    /// The lock was released: hand the connection back to the pool.
+    fn return_to_pool(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for DetachUnlessReleased {
+    fn drop(&mut self) {
+        if let Some(obj) = self.0.take() {
+            drop(deadpool_postgres::Object::take(obj));
+        }
+    }
+}
+
 struct ProvisionLock {
     held: bool,
 }
@@ -1746,9 +1780,9 @@ impl ProvisionLock {
 }
 
 /// Postgres-backed: concurrent first boots against one brand-new database all
-/// provision cleanly. Before [`ProvisionLock`], three `PgDb::new` racing on a
-/// fresh database intermittently failed a `CREATE TABLE IF NOT EXISTS` step
-/// on the catalog's unique index (plan
+/// provision cleanly. Without [`ProvisionLock`], `PgDb::new`s racing on a
+/// fresh database can fail a `CREATE TABLE IF NOT EXISTS` step on the
+/// catalog's unique index — two sessions both pass the existence check (plan
 /// `2026-09-28-atlas-managed-follow-ups-embedded-provisioning-ci-and-script-hardening`,
 /// item 5).
 ///
