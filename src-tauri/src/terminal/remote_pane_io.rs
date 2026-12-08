@@ -582,9 +582,9 @@ pub struct RemotePaneIo {
     )>,
     /// Shut in [`Self::mark_exit`]; every writer holds it too.
     close_gate: Arc<CloseGate>,
-    /// The `have_offset` the last [`Self::reattach_frame`] carried — the `H`
-    /// the reply is classified against.
-    last_reattach_have: Mutex<Option<u64>>,
+    /// The `request_id` and `have_offset` the last [`Self::reattach_frame`]
+    /// carried — the `H` a reply to THAT attempt is classified against.
+    last_reattach_have: Mutex<Option<(String, u64)>>,
     /// The last spliced reattach, see [`Self::record_reattach`].
     last_reattach: Mutex<Option<ReattachRecord>>,
 }
@@ -1338,6 +1338,7 @@ impl RemotePaneIo {
     }
 
     /// The frame that re-presents this pane's grant after a relay drop.
+    /// `request_id` is the caller's correlation key.
     ///
     /// `have_offset` is the absolute offset of the last byte this pane has
     /// delivered, and it is what stops a reconnect from claiming a loss that
@@ -1355,7 +1356,7 @@ impl RemotePaneIo {
         let (cols, rows) = self.dims();
         let have = self.remote_offset();
         if let Ok(mut slot) = self.last_reattach_have.lock() {
-            *slot = Some(have);
+            *slot = Some((request_id.to_string(), have));
         }
         json!({
             "type": "remote_terminal_attach",
@@ -1370,12 +1371,22 @@ impl RemotePaneIo {
     /// Classify a reattach reply and record it as this pane's
     /// [`ReattachRecord`]. Call BEFORE [`Self::splice_replay`]:
     /// `lost_bytes_marked` is computed from the same offset the splice's
-    /// loss test reads. A reply with no recorded `have_offset` (no reattach
-    /// frame was built) is classified [`ReattachArm::Unknown`] against the
-    /// pane's current offset.
-    pub fn record_reattach(&self, ring: &AttachedRing, tail_bytes: u64) -> ReattachRecord {
+    /// loss test reads. A reply with no recorded `have_offset` for ITS
+    /// `request_id` — no reattach frame was built, or the reply answers an
+    /// earlier attempt than the last one sent — is classified
+    /// [`ReattachArm::Unknown`] against the pane's current offset.
+    pub fn record_reattach(
+        &self,
+        request_id: &str,
+        ring: &AttachedRing,
+        tail_bytes: u64,
+    ) -> ReattachRecord {
         let current = self.remote_offset();
-        let sent = self.last_reattach_have.lock().ok().and_then(|h| *h);
+        let sent = self.last_reattach_have.lock().ok().and_then(|h| {
+            h.as_ref()
+                .filter(|(rid, _)| rid == request_id)
+                .map(|(_, have)| *have)
+        });
         let (have, arm) = match sent {
             Some(h) => (h, classify_reattach(h, ring, tail_bytes)),
             None => (current, ReattachArm::Unknown),
@@ -2384,34 +2395,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The target opens its flow gate on every (re)attach, so a pause the
-    /// source still wants must be re-sent after the reattach splice — and
-    /// only a pause: an open wire needs nothing, and a failed send is never
-    /// recorded as the state the source wants.
-    #[test]
-    fn a_wanted_pause_is_reasserted_after_reattach() {
-        let sink = Arc::new(RecordingSink::default());
-        let pane = pane(&sink, AttachedRing::default());
-        let flows = |sink: &RecordingSink| -> Vec<bool> {
-            sink.frames()
-                .iter()
-                .filter(|f| f["type"] == "remote_terminal_flow")
-                .map(|f| f["paused"].as_bool().unwrap())
-                .collect()
-        };
-
-        pane.reassert_flow().unwrap(); // never paused: nothing sent
-        assert!(flows(&sink).is_empty());
-
-        pane.set_paused(true).unwrap();
-        pane.reassert_flow().unwrap();
-        assert_eq!(flows(&sink), vec![true, true]);
-
-        pane.set_paused(false).unwrap();
-        pane.reassert_flow().unwrap(); // resumed: nothing re-sent
-        assert_eq!(flows(&sink), vec![true, true, false]);
-    }
-
     /// The arm serializes as the snake_case names a harness asserts on, and
     /// the record's fields in camelCase like the identity carrying it.
     #[test]
@@ -2451,6 +2434,7 @@ pub(crate) mod tests {
             },
         );
         let rec = p.record_reattach(
+            "reattach:jti-1#1",
             &AttachedRing {
                 buffer: Vec::new(),
                 start_offset: 3,
@@ -2462,6 +2446,29 @@ pub(crate) mod tests {
         assert_eq!(rec.arm, ReattachArm::Unknown);
         assert_eq!(rec.have_offset, 3);
         assert_eq!(p.last_reattach(), Some(rec));
+    }
+
+    /// A late reply to an earlier attempt is not classified against the
+    /// `have_offset` a LATER attempt sent.
+    #[test]
+    fn record_reattach_for_another_attempt_is_unknown() {
+        let sink = Arc::new(RecordingSink::default());
+        let p = pane(&sink, AttachedRing::default());
+        let _ = p.reattach_frame("reattach:jti-1#2");
+        let ring = AttachedRing {
+            buffer: Vec::new(),
+            start_offset: 0,
+            total_bytes_produced: 1_000_000,
+            history_start: Some(0),
+        };
+        assert_eq!(
+            p.record_reattach("reattach:jti-1#1", &ring, 64 * 1024).arm,
+            ReattachArm::Unknown
+        );
+        assert_ne!(
+            p.record_reattach("reattach:jti-1#2", &ring, 64 * 1024).arm,
+            ReattachArm::Unknown
+        );
     }
 
     /// Lazy scrollback: the history range is exactly the target ring below

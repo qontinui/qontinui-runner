@@ -2088,7 +2088,7 @@ mod tests {
             total_bytes_produced: 1_000_000,
             history_start: Some(0),
         };
-        pane.record_reattach(&ring, 64 * 1024);
+        pane.record_reattach("reattach:jti-1", &ring, 64 * 1024);
         let got = tm.remote_identities()["tab"]
             .last_reattach
             .clone()

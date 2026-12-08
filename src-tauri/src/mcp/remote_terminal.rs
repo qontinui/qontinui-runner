@@ -4413,8 +4413,11 @@ impl RemoteAttachClient {
                                 // in wire order ahead of any later output frame.
                                 pane.note_reattached(&reply.grant_jti);
                                 // Classify BEFORE the splice moves the offset.
-                                let record = pane
-                                    .record_reattach(&reply.ring, REMOTE_ATTACH_TAIL_BYTES as u64);
+                                let record = pane.record_reattach(
+                                    rid,
+                                    &reply.ring,
+                                    REMOTE_ATTACH_TAIL_BYTES as u64,
+                                );
                                 pane.splice_replay(&reply.ring);
                                 if let Err(e) = pane.reassert_flow() {
                                     debug!(
@@ -8323,8 +8326,9 @@ mod tests {
         client.register_pane(pane.clone());
         assert!(pane.last_reattach().is_none());
 
-        let reply = |start: u64, total: u64, buf: &[u8]| {
-            let mut f = attached_frame("reattach:jti-a5", "jti-a5", buf, start);
+        // Echo the outbound frame's per-attempt request id, as the target does.
+        let reply = |rid: &Value, start: u64, total: u64, buf: &[u8]| {
+            let mut f = attached_frame(rid.as_str().unwrap(), "jti-a5", buf, start);
             f["total_bytes_produced"] = json!(total);
             f["ring_start_offset"] = json!(0);
             f
@@ -8334,7 +8338,10 @@ mod tests {
         client.on_relay_connected();
         let frame = client.lock_outbound().await.try_recv().unwrap();
         assert_eq!(frame["have_offset"], 200_000);
-        assert!(client.handle_inbound("remote_terminal_attached", &reply(200_000, 300_000, b"new")));
+        assert!(client.handle_inbound(
+            "remote_terminal_attached",
+            &reply(&frame["request_id"], 200_000, 300_000, b"new")
+        ));
         let rec = pane.last_reattach().expect("recorded");
         assert_eq!(rec.arm, ReattachArm::ReattachFromHave);
         assert_eq!(
@@ -8357,7 +8364,7 @@ mod tests {
         assert_eq!(frame["have_offset"], 200_003);
         assert!(client.handle_inbound(
             "remote_terminal_attached",
-            &reply(250_000, 400_000, b"tail")
+            &reply(&frame["request_id"], 250_000, 400_000, b"tail")
         ));
         let rec = pane.last_reattach().expect("recorded");
         assert_eq!(rec.arm, ReattachArm::FreshTail);
