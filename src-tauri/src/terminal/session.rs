@@ -3891,10 +3891,10 @@ impl TerminalSession {
         // (that fallback is qontinui-claude-config#3807). An unresolved root
         // REMOVES the variable, so an inherited value never survives.
         let workspace_root = crate::session::claude_hook::spawn_workspace_root();
-        match crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()) {
-            crate::session::claude_hook::ChildEnvEdit::Set(name, value) => cmd.env(name, value),
-            crate::session::claude_hook::ChildEnvEdit::Remove(name) => cmd.env_remove(name),
-        }
+        apply_child_env_edit(
+            cmd,
+            crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()),
+        );
         let hook_result =
             crate::session::claude_hook::materialize_carrier(&hook_dir, workspace_root.as_deref());
         drop(hook_span);
@@ -6325,9 +6325,47 @@ impl Drop for TerminalSession {
     }
 }
 
+/// Apply one [`crate::session::claude_hook::ChildEnvEdit`] to a PTY child's
+/// env — `Set` sets, `Remove` removes (so a value inherited from the runner's
+/// own env does not survive). The identity seam applies the `QONTINUI_ROOT`
+/// edit through this, and its unit test proves both arms.
+pub(crate) fn apply_child_env_edit(
+    cmd: &mut CommandBuilder,
+    edit: crate::session::claude_hook::ChildEnvEdit,
+) {
+    match edit {
+        crate::session::claude_hook::ChildEnvEdit::Set(name, value) => cmd.env(name, value),
+        crate::session::claude_hook::ChildEnvEdit::Remove(name) => cmd.env_remove(name),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `apply_child_env_edit` sets on `Set` and REMOVES on `Remove` — an
+    /// inherited `QONTINUI_ROOT` does not survive an unresolved root.
+    #[test]
+    fn apply_child_env_edit_sets_and_removes() {
+        use crate::session::claude_hook::{
+            qontinui_root_env_edit, ChildEnvEdit, QONTINUI_ROOT_ENV,
+        };
+        let mut cmd = CommandBuilder::new("bash");
+        cmd.env(QONTINUI_ROOT_ENV, "/inherited/root");
+        apply_child_env_edit(&mut cmd, qontinui_root_env_edit(None));
+        assert_eq!(cmd.get_env(QONTINUI_ROOT_ENV), None, "Remove must remove");
+        apply_child_env_edit(
+            &mut cmd,
+            qontinui_root_env_edit(Some(std::path::Path::new("/w/root"))),
+        );
+        assert_eq!(
+            cmd.get_env(QONTINUI_ROOT_ENV),
+            Some(std::ffi::OsStr::new("/w/root")),
+            "Set must set"
+        );
+        apply_child_env_edit(&mut cmd, ChildEnvEdit::Remove(QONTINUI_ROOT_ENV));
+        assert_eq!(cmd.get_env(QONTINUI_ROOT_ENV), None);
+    }
 
     #[test]
     fn a_runner_initiated_close_hands_the_hook_no_exit_code() {
