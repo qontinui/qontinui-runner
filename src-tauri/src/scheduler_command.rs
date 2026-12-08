@@ -197,8 +197,8 @@ pub(crate) enum CommandTaskRefusal {
     PolicyDenied(String),
 }
 
-/// The policy-free half of [`validate_command_task`]: a blank `program` or an
-/// out-of-range `Tail`. `None` for a well-formed `Command` or any other type.
+/// The policy-free half of [`validate_command_task`]: a blank or padded
+/// `program`, or an out-of-range `Tail`. `None` for a well-formed `Command` or any other type.
 pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTaskRefusal> {
     let ScheduledTaskType::Command {
         program, output, ..
@@ -230,8 +230,8 @@ pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTas
     None
 }
 
-/// Create/update validation of a `Command` task: a non-blank `program`, a
-/// `Tail` of 1..=4096 bytes, and a command line the current policy allows.
+/// Create/update validation of a `Command` task: a non-blank, unpadded
+/// `program`, a `Tail` of 1..=4096 bytes, and a command line the current policy allows.
 /// Any other task type passes untouched.
 ///
 /// A `detach: true` task is NOT refused for carrying `output` or
@@ -472,7 +472,7 @@ pub(crate) fn detached_launch_message(pid: Option<u32>) -> String {
 
 /// Spawn the child outside the runner's process-lifetime grouping and record
 /// the run as LAUNCHED: the completion resolves at once with `success` and the
-/// message [`DETACHED_LAUNCH_MESSAGE`] (so history never shows it as an
+/// message [`detached_launch_message`] (so history never shows it as an
 /// observed exit 0), and the task leaves `running_tasks` as soon as its row is
 /// written. Nothing awaits the child and nothing reads its output (all three
 /// streams are null), so the task's `output` and `timeout_seconds` are ignored.
@@ -1021,6 +1021,10 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        assert!(
+            msg.ends_with(&format!("; pid={pid}")),
+            "the history message names the detached child's own pid: {msg:?} vs {pid}"
+        );
         let alive_now = alive(pid);
         // SAFETY: getsid/getpgid only read the target's ids.
         let (sid, pgid, our_pgid) =
