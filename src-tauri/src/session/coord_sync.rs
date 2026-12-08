@@ -273,6 +273,13 @@ struct CoordSyncInner {
     /// ([`super::coord_identity`]) reads it to restore a refused re-key. A
     /// shared read, never a callback from the drain into the registry.
     rekeys: Arc<super::coord_identity::RekeyLedger>,
+    /// Whether this device can present a credential for a given tenant — the
+    /// gate that decides whether a body may DECLARE its session's tenant.
+    ///
+    /// A field rather than a direct call so it is injectable: the production
+    /// value reads the real credential store, and a test can pin it without a
+    /// store on disk (plan `2026-09-03-runner-tests-read-ambient-machine-state`).
+    binding_check: fn(&Uuid) -> bool,
 }
 
 /// Boxed `finished`-ACK callback (see `CoordSyncInner::finished_ack_observer`).
@@ -336,19 +343,39 @@ impl CoordSync {
                 )),
                 held: Mutex::new(HashSet::new()),
                 rekeys: Arc::default(),
+                // Cached: this is asked once per outbox RECORD.
+                binding_check: crate::auth::device_holds_usable_binding_cached,
             }),
         }
     }
 
-    /// Test-only constructor. Pins the coord URL and runs heartbeats on
-    /// the millisecond cadence the tests need without polluting global
-    /// env vars.
+    /// Test-only constructor. Pins the coord URL, runs heartbeats on the
+    /// millisecond cadence the tests need without polluting global env vars,
+    /// and answers the binding gate with "this device can present every
+    /// tenant" — the right DEFAULT for a suite that asserts on tenant PLUMBING
+    /// (which id reaches which body/slot), not on the gate. A test box has no
+    /// credential store, so the real predicate would answer `false` for every
+    /// synthetic id. Use [`CoordSync::new_for_test_with_binding_check`] to
+    /// drive the gate.
     #[cfg(test)]
     pub fn new_for_test(
         outbox: Arc<OutboxWriter>,
         coord_url: String,
         heartbeat: Duration,
         stale: Duration,
+    ) -> Self {
+        Self::new_for_test_with_binding_check(outbox, coord_url, heartbeat, stale, |_| true)
+    }
+
+    /// [`CoordSync::new_for_test`] with the binding gate pinned explicitly —
+    /// for the tests that are ABOUT the gate.
+    #[cfg(test)]
+    pub fn new_for_test_with_binding_check(
+        outbox: Arc<OutboxWriter>,
+        coord_url: String,
+        heartbeat: Duration,
+        stale: Duration,
+        binding_check: fn(&Uuid) -> bool,
     ) -> Self {
         Self {
             inner: Arc::new(CoordSyncInner {
@@ -372,6 +399,7 @@ impl CoordSync {
                 outside_observer: None,
                 held: Mutex::new(HashSet::new()),
                 rekeys: Arc::default(),
+                binding_check,
             }),
         }
     }
@@ -2536,7 +2564,16 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // POST /sessions with the full create body. The runner
             // already stamped the row's id + intent into the payload at
             // session start; we just forward it.
-            let body = rebuild_create_body(rec);
+            //
+            // The body's declared tenant is GATED by the same scope that
+            // selects the bearer (`gate_create_body_tenant`), so a body never
+            // names a tenant this request cannot authenticate as. It does NOT
+            // fail closed: deferring `started` sets the shared abort flag for
+            // every other session's chain and never clears on a runner holding
+            // no binding for the tenant, so an unpresentable tenant is sent as
+            // coord's nil resolve-server-side signal instead.
+            let mut body = rebuild_create_body(rec);
+            gate_create_body_tenant(&mut body, scope, &inner.binding_check);
             let url = format!("{base}/sessions");
             crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), scope)
                 .send()
@@ -2827,9 +2864,16 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 inner.http.post(&url).json(&rec.payload),
                 scope,
             );
+            // The header DECLARES the tenant, so it may name only what the
+            // bearer attached above can present. `or_device_default` is the
+            // gated fallback: it fires only on `Unresolved` on a SINGLE-bound
+            // device and only when that tenant is backed by a usable
+            // credential. The ungated pin fallback this replaced stamped a
+            // tenant onto a request that, on a multi-bound device, carried no
+            // credential at all.
             if let Some(tid) = scope
+                .or_device_default(crate::session::tenant_pin::resolve_tenant_pin().pinned())
                 .declared_tenant()
-                .or_else(|| crate::session::tenant_pin::resolve_tenant_pin().pinned())
             {
                 rb = rb.header("X-Qontinui-Tenant-Id", tid.to_string());
             }
@@ -3270,8 +3314,12 @@ fn record_session_tenant(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> Ten
         .or_else(|| rec.payload.get("tenant_id"))
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s.trim()).ok());
-    if let Some(t) = from_payload {
-        return TenantScope::Owned(t);
+    if from_payload.is_some() {
+        // GATED for the same reason the registry arm below is: this scope both
+        // selects the bearer and (on `started`) decides what the body may
+        // declare, so a tenant this device cannot present must not become a
+        // declared tenant on an unauthenticated request.
+        return TenantScope::for_bound_session(from_payload, &inner.binding_check);
     }
     session_tenant_by_id(inner, rec.session_id)
 }
@@ -3287,7 +3335,7 @@ fn record_session_tenant(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> Ten
 /// [`TenantScope::Device`]: a session row HAS an owning tenant, so failing to
 /// find it is a failure, and the D2 degrade is what should decide the outcome.
 fn session_tenant_by_id(inner: &Arc<CoordSyncInner>, session_id: Uuid) -> TenantScope {
-    TenantScope::for_session(
+    TenantScope::for_bound_session(
         inner
             .registry
             .lock()
@@ -3296,6 +3344,7 @@ fn session_tenant_by_id(inner: &Arc<CoordSyncInner>, session_id: Uuid) -> Tenant
             .and_then(Weak::upgrade)
             .and_then(|reg| reg.describe_by_id(session_id).ok())
             .and_then(|d| d.intent.tenant_id),
+        &inner.binding_check,
     )
 }
 
@@ -3859,6 +3908,56 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
         }
     }
     body
+}
+
+/// Gate the tenant a `POST /sessions` body DECLARES against the scope whose
+/// bearer the request carries (plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-binding-gate`).
+///
+/// [`rebuild_create_body`] fills the body's `tenant_id` from the intent, the
+/// payload, or the machine pin. That value is kept only when the request can
+/// present it:
+///
+/// - the scope is `Owned(t)` for that same tenant (already gated by
+///   [`TenantScope::for_bound_session`] in [`record_session_tenant`]); or
+/// - the scope is `Unresolved` and [`TenantScope::or_device_default`] would
+///   present that tenant — a SINGLE-bound device whose default it is, backed by
+///   a usable credential (the machine-pin fill on a single-tenant box).
+///
+/// Anything else — an `Unbacked` owner, a multi-bound device with no
+/// resolved owner — becomes coord's nil resolve-server-side signal. An
+/// explicit JSON `null` (a session whose tenant was deliberately withheld)
+/// is left alone.
+fn gate_create_body_tenant(
+    body: &mut JsonValue,
+    scope: TenantScope,
+    binding_check: &dyn Fn(&Uuid) -> bool,
+) {
+    let Some(named) = body
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .filter(|t| !t.is_nil())
+    else {
+        return;
+    };
+    let presentable = match scope {
+        TenantScope::Owned(t) => t == named,
+        TenantScope::Unresolved => {
+            scope
+                .or_device_default_with_count(
+                    Some(named),
+                    crate::auth::device_binding_count(),
+                    binding_check,
+                )
+                .declared_tenant()
+                == Some(named)
+        }
+        TenantScope::Device | TenantScope::Unbacked(_) => false,
+    };
+    if !presentable {
+        body["tenant_id"] = JsonValue::String(Uuid::nil().to_string());
+    }
 }
 
 /// The `POST /sessions` body the drain would send for `rec` — the wire body a
@@ -5792,6 +5891,82 @@ mod tests {
             JsonValue::String(tenant.to_string()),
             "the stamped intent carries the session tenant too"
         );
+    }
+
+    /// The gate, on the drain path: a session whose stamped tenant this device
+    /// cannot present must NOT have that tenant declared in the create body.
+    ///
+    /// The sibling above pins the presentable case; this one pins the arm that
+    /// used to inject a row into a tenant the request could not authenticate
+    /// as. It also pins the DECISION not to fail closed here — the create is
+    /// still sent, with coord's nil resolve-server-side signal, because
+    /// deferring `started` sets the shared abort flag for every other session's
+    /// chain and never clears on a runner that holds no binding for the tenant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_declares_no_tenant_when_the_device_cannot_present_it() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        let coord = CoordSync::new_for_test_with_binding_check(
+            outbox.clone(),
+            base,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+            // This device can present NOTHING.
+            |_| false,
+        );
+        let registry = build_registry(coord.clone());
+        let tenant = Uuid::from_bytes([0x77; 16]);
+        let mut intent = make_test_intent();
+        intent.tenant_id = Some(tenant);
+        let _handle = registry.start(intent).unwrap();
+        let _drain = coord.start_drain_task();
+
+        wait_until(Duration::from_secs(5), || {
+            let r = rec.try_lock();
+            r.map(|g| !g.posts.is_empty()).unwrap_or(false)
+        })
+        .await;
+
+        let g = rec.lock().await;
+        assert_eq!(
+            g.posts.len(),
+            1,
+            "exactly one create POST, and no retry storm"
+        );
+        assert_eq!(
+            g.posts[0]["tenant_id"],
+            JsonValue::String(Uuid::nil().to_string()),
+            "an unpresentable tenant must not be declared — coord resolves it server-side"
+        );
+        assert_eq!(
+            g.posts[0]["intent"]["tenant_id"],
+            JsonValue::String(tenant.to_string()),
+            "the intent blob is forwarded verbatim; it is the top-level declaration that is gated"
+        );
+    }
+
+    /// `gate_create_body_tenant`, table-driven: a declared tenant survives
+    /// only when the scope's bearer can present it.
+    #[test]
+    fn gate_create_body_tenant_keeps_only_a_presentable_tenant() {
+        let t = Uuid::from_bytes([0x31; 16]);
+        let other = Uuid::from_bytes([0x32; 16]);
+        let nil = Uuid::nil().to_string();
+        let run = |scope: TenantScope, check: &dyn Fn(&Uuid) -> bool| {
+            let mut body = json!({ "tenant_id": t.to_string() });
+            gate_create_body_tenant(&mut body, scope, check);
+            body["tenant_id"].as_str().unwrap().to_string()
+        };
+        assert_eq!(run(TenantScope::Owned(t), &|_| true), t.to_string());
+        assert_eq!(run(TenantScope::Owned(other), &|_| true), nil);
+        assert_eq!(run(TenantScope::Unbacked(t), &|_| true), nil);
+        assert_eq!(run(TenantScope::Device, &|_| true), nil);
+        // An explicit null is a deliberate withholding and is left alone.
+        let mut withheld = json!({ "tenant_id": JsonValue::Null });
+        gate_create_body_tenant(&mut withheld, TenantScope::Unresolved, &|_| true);
+        assert_eq!(withheld["tenant_id"], JsonValue::Null);
     }
 
     /// Phase 8b slot-selector resolution: payload intent wins, then the
