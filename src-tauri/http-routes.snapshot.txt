@@ -1612,7 +1612,6 @@ POST /ui-bridge/sdk/console/error-baselines/compare handle_console_error_baselin
 POST /ui-bridge/sdk/console/error-sessions/end handle_console_error_session_end
 POST /ui-bridge/sdk/console/error-sessions/start handle_console_error_session_start
 POST /ui-bridge/sdk/control/batch handle_control_batch
-POST /ui-bridge/sdk/control/batch-action handle_execute_batch_action
 POST /ui-bridge/sdk/control/clipboard handle_clipboard_write
 POST /ui-bridge/sdk/control/component/{id}/action/{actionId} handle_component_action
 POST /ui-bridge/sdk/control/console-errors/clear handle_clear_console_errors
@@ -1654,7 +1653,6 @@ POST /ui-bridge/sdk/control/text-visibility handle_text_visibility
 POST /ui-bridge/sdk/control/transition/{id}/execute handle_execute_transition
 POST /ui-bridge/sdk/control/undo handle_undo
 POST /ui-bridge/sdk/control/viewport handle_set_viewport_constraints
-POST /ui-bridge/sdk/control/wait-for-element handle_wait_for_element_sdk
 POST /ui-bridge/sdk/control/wait-for-element-by-condition handle_wait_for_element_by_condition
 POST /ui-bridge/sdk/control/wait-for-element-registered handle_wait_for_element_registered
 POST /ui-bridge/sdk/control/wait-for-idle handle_wait_for_idle

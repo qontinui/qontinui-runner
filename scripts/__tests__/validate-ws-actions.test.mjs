@@ -67,6 +67,18 @@ test("extractWrapperActions reads the relay vocabulary", () => {
   );
 });
 
+test("extractWrapperActions reads liveRelayRead sites, generic or not", () => {
+  const src = [
+    "async function liveRelayRead<T>(action: string) {}",
+    "const live = await liveRelayRead<ConsoleErrorsResult | GroupedResult>(",
+    "  'getConsoleErrors',",
+    "  cleaned,",
+    ");",
+    "await liveRelayRead('getRenderLog', {});",
+  ].join("\n");
+  assert.deepEqual([...extractWrapperActions(src)].sort(), ["getConsoleErrors", "getRenderLog"]);
+});
+
 function routeFor(handler) {
   return extractRouteTable(SDK_SRC).find((r) => r.handler === handler);
 }
