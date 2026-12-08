@@ -63,7 +63,7 @@ use crate::session::restore_record_emitter::RestoreRecordEmitter;
 use crate::session::snapshot_history::{SnapshotHistory, SnapshotSession, TranscriptProbe};
 
 mod identity_cas;
-pub use identity_cas::IdentityCas;
+pub use identity_cas::{IdentityCas, RekeyOutcome};
 
 /// The runner's own app-data root, `~/.qontinui/runner`, keeping the existing
 /// "." fallback for a home-less environment. Base for the instance-scoped
@@ -554,7 +554,7 @@ pub struct SessionIdentityUpdate {
     /// Whether this session runs with provider permissions bypassed.
     pub bypass_permissions: Option<bool>,
     /// The account root the live process runs under, from pid-exact evidence
-    /// (the pane's own provider row — `session::reconcile::config_dir_repair`).
+    /// (the pane's own provider row — `session::reconcile::identity_repair`).
     pub config_dir: Option<String>,
 }
 
@@ -1273,6 +1273,15 @@ pub struct SessionLifecycleStore {
     /// lock is taken — a close "landing" at exactly that instant.
     #[cfg(test)]
     release_hook: Mutex<Option<ReleaseHook>>,
+    /// Terminals a HANDOFF close detached from their PTY holder (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+    /// Phase 0 probe 6): the process is still running and the next runner's
+    /// boot sweep adopts it under the SAME record, so a close for one of them —
+    /// a webview `pty-exit`, a late poll — is answered
+    /// [`CloseOutcome::TerminalHandedOff`]: no mutation, no coord `Closed`, no
+    /// workdir nonce revocation. Process-local and NOT consumed: this runner is
+    /// exiting, and every close it still sees for such a terminal is wrong.
+    handed_off_terminals: Mutex<HashSet<String>>,
     /// Process-local ORDER of provider SessionStart hooks: a monotonic counter
     /// and, per session id, the counter value of the most recent hook that
     /// reported it ([`Self::note_session_start_hook`]). It answers "which of the
@@ -1671,6 +1680,7 @@ impl SessionLifecycleStore {
             held_sessions: Mutex::new(HashMap::new()),
             #[cfg(test)]
             release_hook: Mutex::new(None),
+            handed_off_terminals: Mutex::new(HashSet::new()),
             session_start_hooks: Mutex::new((0, HashMap::new())),
             snapshot_history: OnceLock::new(),
             observation_epoch: OnceLock::new(),
@@ -2372,6 +2382,44 @@ impl SessionLifecycleStore {
             .cloned()
     }
 
+    /// Record that `terminal_id` was HANDED OFF — detached, its process left
+    /// running for the next runner (see `handed_off_terminals`). Called by
+    /// the handoff close BEFORE the detach, so no close the detach provokes
+    /// can land first.
+    pub fn mark_terminal_handed_off(&self, terminal_id: &str) {
+        let t = terminal_id.trim();
+        if t.is_empty() {
+            return;
+        }
+        match self.handed_off_terminals.lock() {
+            Ok(mut set) => {
+                set.insert(t.to_string());
+            }
+            Err(e) => warn!(
+                error = %e,
+                terminal_id = %t,
+                "session_lifecycle_store: lock poisoned on mark_terminal_handed_off — a close \
+                 for this handed-off terminal would NOT be refused"
+            ),
+        }
+    }
+
+    /// Withdraw a [`Self::mark_terminal_handed_off`]: the handoff turned out
+    /// to hand nothing off (the holder was gone), or the terminal id is live in
+    /// this runner again — either way a close of it is a real close.
+    pub fn unmark_terminal_handed_off(&self, terminal_id: &str) {
+        if let Ok(mut set) = self.handed_off_terminals.lock() {
+            set.remove(terminal_id.trim());
+        }
+    }
+
+    fn is_terminal_handed_off(&self, terminal_id: &str) -> bool {
+        self.handed_off_terminals
+            .lock()
+            .map(|set| set.contains(terminal_id.trim()))
+            .unwrap_or(false)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_release_hook(&self, hook: impl FnOnce(&Self) + Send + 'static) {
         *self.release_hook.lock().unwrap() = Some(ReleaseHook(Box::new(hook)));
@@ -2703,6 +2751,37 @@ impl SessionLifecycleStore {
                     terminal_id: t.to_string(),
                 };
             }
+        }
+
+        // A close for a HANDED-OFF terminal — named by the caller, or (no
+        // expectation) the terminal the named record is open on. Its process
+        // is alive in its holder and the next runner adopts this very record:
+        // closing it would retire the session, queue a coord `Closed`, and on
+        // the workdir's last record revoke the coord-mcp nonce the live
+        // `claude` still uses.
+        let handed_off_terminal = match expect {
+            Some(t) => self.is_terminal_handed_off(t).then(|| t.to_string()),
+            None => self
+                .map
+                .lock()
+                .ok()
+                .and_then(|m| m.get(claude_session_id).cloned())
+                .filter(|r| r.state == "open" && self.is_terminal_handed_off(&r.terminal_id))
+                .map(|r| r.terminal_id),
+        };
+        if let Some(t) = handed_off_terminal {
+            info!(
+                claude_session_id = %claude_session_id,
+                terminal_id = %t,
+                reason = %reason,
+                "session-close: terminal was HANDED OFF to its PTY holder — its process lives on \
+                 for the next runner; close refused (no record close, no coord Closed, no nonce \
+                 revocation)"
+            );
+            return CloseOutcome::TerminalHandedOff {
+                requested: claude_session_id.to_string(),
+                terminal_id: t,
+            };
         }
 
         // A close of a session a respawn is still moving is held, not
@@ -3143,6 +3222,95 @@ impl SessionLifecycleStore {
             changed
         };
         self.snapshot_change(std::iter::once(changed));
+    }
+
+    /// Make an OPEN record's `zone_index` follow the grid zone its LIVE
+    /// terminal is rendered in — and change nothing else.
+    ///
+    /// Both backend writers that record a `POST /terminals` session (the
+    /// spawn-time identity seam in `terminal/session.rs` and the typed-line
+    /// sniff in `terminal/claude_resume_sniff.rs`) have no view of the grid,
+    /// so they write `zone_index: 0`. The frontend's zone backstop
+    /// (`useRecordedZoneBackstop`) is the only party that sees where the tab
+    /// actually landed, and it never wrote these records, so it must not
+    /// re-assert them with `record_open` (that refreshes `last_seen_at`, which
+    /// is what made ghost rows immortal). Measured 2026-11-08 on a temp runner
+    /// (coord finding `898efce4`): three sessions created over
+    /// `POST /terminals`, rendered in zones 0, 1 and 2, all recorded zone 0.
+    ///
+    /// The write happens only when ALL of these hold:
+    /// - the record exists and is `open` (a closed row is not a restore
+    ///   target and must not be edited back into relevance);
+    /// - its `terminal_id` EQUALS `terminal_id` — the caller's observation is
+    ///   of that live terminal, so a record still pointing at a dead
+    ///   pre-restart terminal (an auto-resume row before its verified
+    ///   re-record) is never moved by a zone it does not occupy;
+    /// - the zone differs (same zone → no write, no flush).
+    ///
+    /// Unlike [`Self::rebind_terminal`] it NEVER re-points the terminal, and
+    /// unlike that command's wrapper it never stamps a restore tier.
+    /// `last_seen_at`, `confirmed_at`, `origin`, `state`,
+    /// `restore_pending_at` and every other field are left untouched.
+    ///
+    /// Returns `updated` (a write happened) and `previous_zone`: the zone the
+    /// matching open record carried at call time, or `None` when no open
+    /// record on that terminal was found (absent, closed, or bound to another
+    /// terminal).
+    pub fn sync_zone(
+        &self,
+        claude_session_id: &str,
+        terminal_id: &str,
+        zone_index: i32,
+    ) -> SyncZoneOutcome {
+        const NOOP: SyncZoneOutcome = SyncZoneOutcome {
+            updated: false,
+            previous_zone: None,
+        };
+        let (changed, previous_zone) = {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on sync_zone");
+                    return NOOP;
+                }
+            };
+            // Same swapped-argument tell as `rebind_terminal`, checked while
+            // the (non-reentrant) guard is already held.
+            debug_assert!(
+                !m.contains_key(terminal_id),
+                "sync_zone: terminal_id {terminal_id:?} is a claude_session_id key in the \
+                 lifecycle store — the two id arguments look swapped (expected \
+                 sync_zone(claude_session_id, terminal_id, ..), got \
+                 claude_session_id={claude_session_id:?})"
+            );
+            let Some(rec) = m.get_mut(claude_session_id) else {
+                return NOOP; // unknown session
+            };
+            if rec.state != "open" || rec.terminal_id != terminal_id {
+                return NOOP; // not a live record of THIS terminal
+            }
+            let previous_zone = rec.zone_index;
+            if previous_zone == zone_index {
+                return SyncZoneOutcome {
+                    updated: false,
+                    previous_zone: Some(previous_zone),
+                }; // already current — no write, no flush
+            }
+            rec.zone_index = zone_index;
+            let changed = rec.clone();
+            self.persist(
+                m,
+                &[LifecycleDelta::Upsert {
+                    rec: Box::new(changed.clone()),
+                }],
+            );
+            (changed, previous_zone)
+        };
+        self.snapshot_change(std::iter::once(changed));
+        SyncZoneOutcome {
+            updated: true,
+            previous_zone: Some(previous_zone),
+        }
     }
 
     /// Mirror a terminal-page move into the durable registry, resolved by
@@ -4320,42 +4488,56 @@ impl SessionLifecycleStore {
     /// `claude_session_id` is the MAP KEY ([`record_open`] does
     /// `m.entry(rec.claude_session_id.clone())`, and the in-place refresh block
     /// only touches non-key fields). An adapter that reports a CORRECTED id can
-    /// therefore not change the key by re-recording — it must re-key. This helper
-    /// is the defensive primitive for that.
+    /// therefore not change the key by re-recording — it must re-key.
     ///
     /// No-op (no write) when: `old_id == new_id`; `old_id` is absent; or `new_id`
     /// is ALREADY present (re-keying onto a live row would clobber it — refuse
-    /// rather than lose data). NOTE: no shipped adapter triggers this today (the
-    /// audit refuted Claude id-rotation); it exists so a future adapter that does
-    /// report a corrected id has a correct primitive and never leaves a
-    /// permanently-stale row. Launch-failure liveness is NOT carried: it lives in
-    /// `terminal::launch_failure::registry()`, keyed by the old id, until the
-    /// poll's next KeepAlive notes the new one — a caller that wires this up
-    /// should re-note it there.
-    pub fn rekey_session(&self, old_id: &str, new_id: &str) {
+    /// rather than lose data). The production caller is the reconcile's
+    /// identity repair, through [`Self::rekey_identity_if_unchanged`], which
+    /// re-keys a pane whose claude runs another id than its spawn pin (an
+    /// account shortcut typed into the pane). Launch-failure liveness is NOT
+    /// carried: it lives in `terminal::launch_failure::registry()`, keyed by
+    /// the old id — a caller carries it with `registry().carry_alive`.
+    pub fn rekey_session(&self, old_id: &str, new_id: &str) -> RekeyOutcome {
+        self.rekey_where(old_id, new_id, |_| true, |_| {})
+    }
+
+    /// The one re-key primitive: under the store's lock, re-key `old_id` to
+    /// `new_id` only when `admit` accepts the record as it stands, applying
+    /// `mutate` to it in the same persisted write (one `Remove` + one `Upsert`
+    /// delta, so a reader never sees the id change without the rest).
+    pub(crate) fn rekey_where(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        admit: impl FnOnce(&TerminalSessionRecord) -> bool,
+        mutate: impl FnOnce(&mut TerminalSessionRecord),
+    ) -> RekeyOutcome {
         if old_id == new_id {
-            return;
+            return RekeyOutcome::Missing;
         }
         let rekeyed = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
                     warn!(error = %e, "session_lifecycle_store: lock poisoned on rekey_session");
-                    return;
+                    return RekeyOutcome::Unavailable;
                 }
             };
+            let Some(current) = m.get(old_id) else {
+                return RekeyOutcome::Missing; // old id absent — nothing to re-key
+            };
+            if !admit(current) {
+                return RekeyOutcome::Stale;
+            }
             if m.contains_key(new_id) {
-                warn!(
-                    old_id,
-                    new_id,
-                    "session_lifecycle_store: rekey target already present — refusing to clobber"
-                );
-                return;
+                return RekeyOutcome::Occupied;
             }
             let Some(mut rec) = m.remove(old_id) else {
-                return; // old id absent — nothing to re-key
+                return RekeyOutcome::Missing;
             };
             rec.claude_session_id = new_id.to_string();
+            mutate(&mut rec);
             m.insert(new_id.to_string(), rec.clone());
             self.persist(
                 m,
@@ -4370,7 +4552,8 @@ impl SessionLifecycleStore {
             );
             rec
         };
-        self.snapshot_change(std::iter::once(rekeyed));
+        self.snapshot_change(std::iter::once(rekeyed.clone()));
+        RekeyOutcome::Rekeyed(Box::new(rekeyed))
     }
 
     /// Remove a record outright (session-restore-redesign Phase 4 reconcile
@@ -5477,6 +5660,18 @@ struct SessionHold {
     arrivals: HashMap<String, HeldClose>,
 }
 
+/// Typed outcome of [`SessionLifecycleStore::sync_zone`], serialized into
+/// `CommandResponse.data` as `{updated, previousZone}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncZoneOutcome {
+    /// A write happened: the record's `zone_index` moved.
+    pub updated: bool,
+    /// The zone the matching OPEN record carried at call time; `None` when no
+    /// open record bound to the given terminal was found.
+    pub previous_zone: Option<i32>,
+}
+
 /// Typed outcome of [`SessionLifecycleStore::record_close_checked`].
 ///
 /// Serialized into `CommandResponse.data` (never into `message`): the outcome
@@ -5544,6 +5739,15 @@ pub enum CloseOutcome {
     /// by the respawn once it has decided who owns the row.
     #[serde(rename_all = "camelCase")]
     HeldInFlight {
+        requested: String,
+        terminal_id: String,
+    },
+    /// The named terminal was HANDED OFF — detached from its PTY holder by a
+    /// handoff restart, its process still running for the next runner to
+    /// adopt. Benign no-op: nothing mutated, no observer, the workdir nonce
+    /// kept. See [`SessionLifecycleStore::mark_terminal_handed_off`].
+    #[serde(rename_all = "camelCase")]
+    TerminalHandedOff {
         requested: String,
         terminal_id: String,
     },
@@ -10049,6 +10253,92 @@ mod tests {
             }
         );
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    /// Phase 0 probe 6 of plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`:
+    /// a record-close for a HANDED-OFF terminal — the webview's `pty-exit`
+    /// naming it, or a session-only close of a record open on it — closes
+    /// nothing, fires no coord `Closed` observer, and leaves the workdir's
+    /// coord-mcp nonce valid; the same close for a terminal NOT handed off
+    /// does all three (the non-vacuous baseline).
+    #[test]
+    fn a_handed_off_terminal_close_neither_closes_the_record_nor_revokes_the_nonce() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        {
+            let fired = fired.clone();
+            store.attach_close_observer(move |_| {
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let wd = format!("D:/handoff-wt-{}", uuid::Uuid::now_v7());
+        let mut handed = auth_on("handed", "term-handed");
+        handed.working_dir = Some(wd.clone());
+        store.record_open(handed);
+        let nonce = crate::coord_mcp::register_proxy_nonce(&wd, None, None);
+        assert!(crate::coord_mcp::proxy_nonce_is_valid(&nonce));
+
+        store.mark_terminal_handed_off("term-handed");
+        assert_eq!(
+            store.record_close_checked("handed", Some("term-handed"), "pty-exit"),
+            CloseOutcome::TerminalHandedOff {
+                requested: "handed".to_string(),
+                terminal_id: "term-handed".to_string(),
+            }
+        );
+        // A session-only close (no terminal named) is refused too.
+        store.record_close("handed", "no-terminal");
+        let live = store.get("handed").unwrap();
+        assert_eq!(
+            live.state, "open",
+            "the next runner adopts this very record"
+        );
+        assert!(live.close_reason.is_none());
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "no coord Closed");
+        assert!(
+            crate::coord_mcp::proxy_nonce_is_valid(&nonce),
+            "the live claude's coord-mcp nonce must survive the handoff"
+        );
+        // Withdrawn (the terminal is live here again): a close is real again,
+        // checked below once the D5 read is done.
+        // D5: the adopted pane's row is still the ONE restore candidate for its
+        // session — not closed, so not dropped, and not duplicated.
+        let offered: Vec<String> = store
+            .restorable_records(None, false)
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        assert_eq!(offered.iter().filter(|id| *id == "handed").count(), 1);
+        store.unmark_terminal_handed_off("term-handed");
+        assert_eq!(
+            store.record_close_checked("handed", Some("term-handed"), "explicit"),
+            CloseOutcome::Closed {
+                claude_session_id: "handed".to_string()
+            },
+            "an unmarked terminal's close is a real close"
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!crate::coord_mcp::proxy_nonce_is_valid(&nonce));
+
+        // Baseline: the same close for a terminal that was NOT handed off.
+        let wd2 = format!("D:/kill-wt-{}", uuid::Uuid::now_v7());
+        let mut killed = auth_on("killed", "term-killed");
+        killed.working_dir = Some(wd2.clone());
+        store.record_open(killed);
+        let nonce2 = crate::coord_mcp::register_proxy_nonce(&wd2, None, None);
+        assert_eq!(
+            store.record_close_checked("killed", Some("term-killed"), "pty-exit"),
+            CloseOutcome::Closed {
+                claude_session_id: "killed".to_string()
+            }
+        );
+        assert_eq!(store.get("killed").unwrap().state, "closed");
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+        assert!(!crate::coord_mcp::proxy_nonce_is_valid(&nonce2));
     }
 
     /// The register is keyed by terminal id alone: a superseded entry must not
@@ -15633,3 +15923,7 @@ mod gate_continuation_tests {
         assert!(!NON_RESTORABLE_CLOSE_REASONS.contains(&"pty-exit"));
     }
 }
+
+#[cfg(test)]
+#[path = "session_lifecycle_store_sync_zone_tests.rs"]
+mod sync_zone_tests;

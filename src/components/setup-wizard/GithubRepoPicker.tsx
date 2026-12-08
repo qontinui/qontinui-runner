@@ -388,7 +388,8 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
   // here, the read survives that and re-reads exactly once per settle. It is
   // re-read on `web-integration-changed` and whenever a sign-in settles
   // (`signIn`, or one held and run from the fallback notice):
-  // `finalize_signed_in` rewrites the saved URL without emitting that event.
+  // the event `finalize_signed_in` emits after rewriting the saved URL may land
+  // after the settle.
   const {
     decisionStatus,
     refresh: refreshSavedStatus,
