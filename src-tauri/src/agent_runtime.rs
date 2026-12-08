@@ -12405,6 +12405,7 @@ async fn run_agent_subprocess(
                 &primary_wt,
                 pinned_config_dir.as_deref(),
                 coord_mcp,
+                &launch,
                 &stop,
                 primary_push_ref.as_deref(),
             )
@@ -13054,6 +13055,7 @@ async fn run_agent_terminal(
     primary_wt: &str,
     pinned_config_dir: Option<&str>,
     coord_mcp: crate::coord_mcp::CoordMcpDelivery,
+    launch: &AppliedLaunch,
     stop: &tokio_util::sync::CancellationToken,
     primary_push_ref: Option<&str>,
 ) {
@@ -13128,13 +13130,19 @@ async fn run_agent_terminal(
         let claude_bin = spawn_blocking_tracked(resolve_claude_bin)
             .await
             .unwrap_or_else(|_| claude_bin_path());
-        let prompt_carrier = crate::session::spawn_prompt::resolve_system_prompt_carrier(Some(
-            crate::terminal::runner_context(
+        // WHOSE policy body: the tenant a new session in `primary_wt` resolves to
+        // (a stated tenant only; anything else composes no body).
+        let policy_tenant =
+            crate::mcp::policy_tenant::new_session_policy_tenant(std::path::Path::new(primary_wt))
+                .await;
+        let prompt_carrier = crate::session::spawn_prompt::resolve_system_prompt_carrier(
+            Some(crate::terminal::runner_context(
                 crate::terminal::spawn_seam_api_port(),
                 coord_mcp,
                 &served,
-            ),
-        ));
+            )),
+            policy_tenant,
+        );
         let policy_delivery = prompt_carrier.as_ref().and_then(|c| c.policy_delivery());
         let argv = build_continuation_claude_command(
             claude_bin,
@@ -13145,6 +13153,8 @@ async fn run_agent_terminal(
             prompt_carrier,
             crate::session::claude_hook::direct_spawn_settings_args(),
             &launch_cfg,
+            launch.spec_model(),
+            launch.spec_effort(),
         );
         let policy_delivery =
             crate::session::spawn_prompt::delivery_unless_replacement(policy_delivery, &argv);
@@ -13174,32 +13184,52 @@ async fn run_agent_terminal(
                 ),
             ),
             policy_delivery,
+            spawn_origin: crate::coord_drain_state::SpawnOrigin::CoordDispatch,
         };
-        let result = crate::commands::terminal::create_tracked_terminal_session_backend(
-            &terminal_manager,
-            &session_registry,
-            app.clone(),
-            title.clone(),
-            primary_wt.to_string(),
-            payload.work_unit_slug().map(str::to_string),
-            payload.correlation_topic.clone(),
-            intent_repo.clone(),
-            Some(argv),
-            // The worktrees were materialized by the shared setup; there is no
-            // isolated-edit context to park on the pane.
-            None,
-            capture_hint,
-            Some(target_page),
-            // UNATTENDED autonomous work: respect the resource floor, exactly as
-            // the gate-continuation terminal does.
-            false,
-        );
+        // Synchronous create, run on the blocking pool exactly as the
+        // gate-continuation and condition-check sites do (`spawn_off_worker`).
+        let result = {
+            let (tm, sr, app) = (
+                terminal_manager.clone(),
+                session_registry.clone(),
+                app.clone(),
+            );
+            let (title, workdir) = (title.clone(), primary_wt.to_string());
+            let (slug, topic, repo) = (
+                payload.work_unit_slug().map(str::to_string),
+                payload.correlation_topic.clone(),
+                intent_repo.clone(),
+            );
+            crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+                crate::commands::terminal::create_tracked_terminal_session_backend(
+                    &tm,
+                    &sr,
+                    app,
+                    title,
+                    workdir,
+                    slug,
+                    topic,
+                    repo,
+                    Some(argv),
+                    // The worktrees were materialized by the shared setup; there
+                    // is no isolated-edit context to park on the pane.
+                    None,
+                    capture_hint,
+                    Some(target_page),
+                    // UNATTENDED autonomous work: respect the resource floor,
+                    // exactly as the gate-continuation terminal does.
+                    false,
+                )
+            })
+            .await
+        };
         // Listed by the manager now (or the create failed): stop reserving.
         placement.release();
 
         let (terminal_id, coord_session_id) = match result {
             Ok(created) => created,
-            Err(e) => {
+            Err(failure) => {
+                let e = failure.failure.message;
                 if let Some(reason) = pty_floor_deferral_reason(&e) {
                     info!(
                         "agent_runtime: agent_id={agent_id} terminal create refused by the \
