@@ -5888,6 +5888,7 @@ pub(crate) async fn post_runner_restart_unreported(
     gate_id: uuid::Uuid,
     consuming_device_id: uuid::Uuid,
     detail: String,
+    dispatched_at: Option<String>,
 ) {
     match post_continuation_outcome(
         gate_id,
@@ -5897,8 +5898,10 @@ pub(crate) async fn post_runner_restart_unreported(
         // A runner-restart report is the runner's own voice about a session
         // that is gone; like the in-process fallback it names no session.
         None,
-        // No episode: the crashed process's book died with it.
-        None,
+        // The episode the crashed process claimed under, read back from the
+        // durable lifecycle record (`gate_dispatched_at`): its in-memory book
+        // died with it. `None` when the record never learned one.
+        dispatched_at,
         // Durable: a real outcome on a consumed row.
         true,
     )
@@ -25879,9 +25882,12 @@ mod tests {
             "gateId": gate.to_string(),
             "gateConsumingDeviceId": device.to_string(),
             "gateBoundBootMs": 1_000,
+            "gateDispatchedAt": "2026-12-01T10:00:00.123456Z",
         }))
         .unwrap();
         store.record_open(rec);
+        // This process's episode book never saw the crashed generation's claim.
+        crate::session::continuation_outcome_outbox::take_episode(gate);
         // This boot's restore pass marks the record before typing the resume.
         store.mark_restore_pending(csid, true);
         // The restore's re-record: the resumed session now lives on a new
@@ -25891,6 +25897,7 @@ mod tests {
         reasserted.gate_id = None;
         reasserted.gate_consuming_device_id = None;
         reasserted.gate_bound_boot_ms = None;
+        reasserted.gate_dispatched_at = None;
         store.record_open(reasserted);
 
         let this_boot = 2_000;
@@ -25907,6 +25914,14 @@ mod tests {
              its stored consuming device"
         );
         assert_eq!(store.get(csid).unwrap().gate_bound_boot_ms, Some(this_boot));
+        // The adoption re-seeds the episode book from the durable record, so
+        // this generation's exit fallback names the episode the crashed
+        // generation claimed under (post-merge follow-up to runner#3548).
+        assert_eq!(
+            crate::session::continuation_outcome_outbox::peek_episode(gate).as_deref(),
+            Some("2026-12-01T10:00:00.123456Z"),
+            "adoption must re-seed the episode book from gate_dispatched_at"
+        );
 
         // Now its death is this generation's: a later non-restorable close is
         // NOT reported by the close observer (the exit hook / reaper own it).
@@ -25915,6 +25930,7 @@ mod tests {
             runner_restart_unreported_report(&store.get(csid).unwrap(), this_boot),
             None
         );
+        crate::session::continuation_outcome_outbox::take_episode(gate);
         clear_continuation_registry();
     }
 

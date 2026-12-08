@@ -1064,6 +1064,19 @@ pub struct TerminalSessionRecord {
     /// which `record_open` preserves across a restore. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_bound_boot_ms: Option<i64>,
+    /// The dispatch EPISODE [`Self::gate_id`] was claimed under — the
+    /// `dispatched_at` coord served in `pending-continuations`, verbatim
+    /// (`continuation_outcome_outbox::remember_episode`). The in-memory
+    /// episode book dies with the process, so without this the two
+    /// after-a-restart producers (the close observer's runner-restart report
+    /// and a boot-restored continuation's exit fallback) post with no episode,
+    /// and coord's stale-episode guard cannot stop a late report from landing
+    /// on a NEWER dispatch of the same gate. Travels WITH [`Self::gate_id`]:
+    /// rebinding the gate replaces it (including with `None`), and a gate-less
+    /// re-record keeps it. `None` = unknown, which posts coord's pre-guard
+    /// shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_dispatched_at: Option<String>,
 }
 
 /// Close reasons after which a record is FINAL — never resumed by a boot
@@ -1088,6 +1101,10 @@ pub struct RunnerRestartUnreported {
     pub gate_id: uuid::Uuid,
     pub consuming_device_id: uuid::Uuid,
     pub detail: String,
+    /// The episode the gate was claimed under ([`TerminalSessionRecord::gate_dispatched_at`]),
+    /// so coord's episode guard refuses this report if the gate has since been
+    /// re-dispatched. `None` when the record never learned it.
+    pub dispatched_at: Option<String>,
 }
 
 /// Pure decision for the close observer (plan D2): should this just-closed
@@ -1131,6 +1148,7 @@ pub fn runner_restart_unreported_report(
         gate_id,
         consuming_device_id,
         detail,
+        dispatched_at: rec.gate_dispatched_at.clone(),
     })
 }
 
@@ -1999,6 +2017,7 @@ impl SessionLifecycleStore {
             restore_tier: non_empty(rec.restore_tier),
             gate_id: non_empty(rec.gate_id),
             gate_consuming_device_id: non_empty(rec.gate_consuming_device_id),
+            gate_dispatched_at: non_empty(rec.gate_dispatched_at),
             ..rec
         };
         let now = Utc::now().timestamp_millis();
@@ -2139,6 +2158,10 @@ impl SessionLifecycleStore {
             // continuation unreportable after a runner crash.
             if rec.gate_id.is_some() {
                 entry.gate_id = rec.gate_id;
+                // The episode belongs to the binding: a (re)bind replaces it,
+                // even with `None`, so a new gate never inherits the episode
+                // an earlier gate on this record was claimed under.
+                entry.gate_dispatched_at = rec.gate_dispatched_at;
             }
             if rec.gate_consuming_device_id.is_some() {
                 entry.gate_consuming_device_id = rec.gate_consuming_device_id;
@@ -3469,6 +3492,7 @@ impl SessionLifecycleStore {
                 rec.gate_id = None;
                 rec.gate_consuming_device_id = None;
                 rec.gate_bound_boot_ms = None;
+                rec.gate_dispatched_at = None;
                 rec.clone()
             }
             _ => return false,
@@ -7567,6 +7591,7 @@ pub(crate) fn test_open_record(id: &str) -> TerminalSessionRecord {
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     }
 }
 
@@ -7802,6 +7827,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -12561,6 +12587,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -15613,6 +15640,7 @@ mod gate_continuation_tests {
             gate_id: Some(GATE.to_string()),
             gate_consuming_device_id: Some(DEVICE.to_string()),
             gate_bound_boot_ms: Some(boot),
+            gate_dispatched_at: None,
             ..old_row()
         }
     }
@@ -15666,6 +15694,60 @@ mod gate_continuation_tests {
         assert_eq!(got.gate_id.as_deref(), Some(GATE));
         assert_eq!(got.gate_consuming_device_id.as_deref(), Some(DEVICE));
         assert_eq!(got.gate_bound_boot_ms, Some(5_000));
+    }
+
+    /// The dispatch episode travels with the gate binding: it survives a
+    /// gate-less re-record and a restart, a REBIND of the gate replaces it
+    /// (even with `None`), and the runner-restart report carries it so coord's
+    /// stale-episode guard can refuse a late report (post-merge follow-up to
+    /// qontinui-runner#3548).
+    #[test]
+    fn gate_episode_is_sticky_with_the_binding_and_rides_the_restart_report() {
+        const EPISODE: &str = "2026-12-01T10:00:00.123456Z";
+        let (dir, s) = store();
+        let csid = old_row().claude_session_id;
+        s.record_open(TerminalSessionRecord {
+            gate_dispatched_at: Some(EPISODE.to_string()),
+            ..gate_row(5_000)
+        });
+        // Gate-less re-record (session-open hook / restore): kept.
+        s.record_open(old_row());
+        assert_eq!(
+            s.get(&csid).unwrap().gate_dispatched_at.as_deref(),
+            Some(EPISODE)
+        );
+        // Durable across a restart.
+        drop(s);
+        let s = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let got = s.get(&csid).unwrap();
+        assert_eq!(got.gate_dispatched_at.as_deref(), Some(EPISODE));
+
+        // The runner-restart report names it.
+        let report = runner_restart_unreported_report(&closed(got, "no-terminal"), 10_000)
+            .expect("must report");
+        assert_eq!(report.dispatched_at.as_deref(), Some(EPISODE));
+
+        // A rebind of the gate that knows no episode must NOT inherit the old
+        // binding's: a stale episode would get a real report refused.
+        s.record_open(gate_row(6_000));
+        assert_eq!(s.get(&csid).unwrap().gate_dispatched_at, None);
+    }
+
+    /// A released gate identity takes its episode with it.
+    #[test]
+    fn release_gate_identity_drops_the_episode() {
+        let (_dir, s) = store();
+        let csid = old_row().claude_session_id;
+        let boot = 10_000;
+        s.record_open(TerminalSessionRecord {
+            gate_dispatched_at: Some("e1".to_string()),
+            ..gate_row(boot)
+        });
+        s.record_close(&csid, "no-terminal");
+        assert!(s.release_gate_identity(&csid, boot));
+        let got = s.get(&csid).unwrap();
+        assert_eq!(got.gate_id, None);
+        assert_eq!(got.gate_dispatched_at, None);
     }
 
     // (c)

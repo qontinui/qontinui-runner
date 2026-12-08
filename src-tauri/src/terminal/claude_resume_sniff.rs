@@ -175,6 +175,7 @@ pub(crate) fn apply_typed_resume_effects(
                 gate_id: None,
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
+                gate_dispatched_at: None,
             });
             info!(
                 terminal_id = %terminal_id,

@@ -5639,6 +5639,7 @@ mod tests {
                 gate_id: None,
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
+                gate_dispatched_at: None,
             },
         );
         let finished_at = store
@@ -5748,6 +5749,7 @@ mod tests {
                 gate_id: None,
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
+                gate_dispatched_at: None,
             },
         );
         let coord_id = reg
