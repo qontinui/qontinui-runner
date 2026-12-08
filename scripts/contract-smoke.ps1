@@ -363,7 +363,6 @@ if ($Profile -eq "ci") {
 $BODY_FIXTURES = @{
     "POST /control/element/:id/action"        = '{"action":"click"}'
     "POST /control/element/:id/expect"        = '{"state":"visible","timeoutMs":200,"pollMs":50}'
-    "POST /control/actions/batch"             = '{"actions":[]}'
     "POST /control/elements/rank"             = '{"ids":[]}'
     "POST /control/component/:id/action/:actionId" = '{}'
     "POST /control/find"                      = '{"query":"smoke"}'
