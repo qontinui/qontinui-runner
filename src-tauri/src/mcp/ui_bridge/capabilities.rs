@@ -380,12 +380,13 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
                     Ok(data) => {
                         // Strict: an absent `success` is INDETERMINATE → failure.
                         let (data, outcome) = super::request::normalize_action_result(data);
+                        let error = super::request::normalized_error(&data, &outcome);
                         let mut step = serde_json::json!({
                             "index": i,
                             "success": outcome.succeeded(),
                             "data": data,
                         });
-                        if let Some(err) = outcome.error_message() {
+                        if let Some(err) = error {
                             step["error"] = serde_json::Value::String(err);
                         }
                         if was_dispatched {

@@ -285,6 +285,24 @@ pub(crate) fn normalize_action_result(
     (normalized, outcome)
 }
 
+/// The error to report for a body [`normalize_action_result`] returned with
+/// `outcome`: an indeterminate body's own `error` (the app's text behind the
+/// [`INDETERMINATE_PREFIX`] marker, or [`INDETERMINATE_ACTION_ERROR`]), else
+/// [`ActionOutcome::error_message`].
+pub(crate) fn normalized_error(
+    data: &serde_json::Value,
+    outcome: &ActionOutcome,
+) -> Option<String> {
+    match outcome {
+        ActionOutcome::Indeterminate => data
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| outcome.error_message()),
+        _ => outcome.error_message(),
+    }
+}
+
 /// Split an optional `windowLabel` routing field out of a request payload.
 ///
 /// Returns `(target_window, payload_without_label)`. Absent / empty / non-string
@@ -2300,7 +2318,8 @@ mod action_outcome_tests {
     //! Phase 2). The absent-key case is the exact input that read as success
     //! at nine call sites before it (plus the hardcoded change-tracking T4).
     use super::{
-        action_outcome, normalize_action_result, ActionOutcome, INDETERMINATE_ACTION_ERROR,
+        action_outcome, normalize_action_result, normalized_error, ActionOutcome,
+        INDETERMINATE_ACTION_ERROR,
     };
     use serde_json::json;
 
@@ -2413,6 +2432,11 @@ mod action_outcome_tests {
         assert_eq!(own["error"], json!("INDETERMINATE: element detached"));
         assert_eq!(action_outcome(&own), ActionOutcome::Indeterminate);
         assert_eq!(normalize_action_result(own.clone()).0, own);
+        assert_eq!(
+            normalized_error(&own, &ActionOutcome::Indeterminate).as_deref(),
+            Some("INDETERMINATE: element detached"),
+            "the app's own text is the reported error"
+        );
         // A definite failure is untouched.
         assert_eq!(
             action_outcome(&json!({ "success": false, "error": "element detached" })),

@@ -2524,7 +2524,7 @@ fn ws_element_action_result(
     data: serde_json::Value,
 ) -> (serde_json::Value, ActionOutcome, Option<String>) {
     let (data, outcome) = super::ui_bridge::request::normalize_action_result(data);
-    let err = outcome.error_message();
+    let err = super::ui_bridge::request::normalized_error(&data, &outcome);
     (data, outcome, err)
 }
 
@@ -2542,7 +2542,7 @@ fn ipc_element_action_result(
             None,
         )
     } else {
-        let err = outcome.error_message();
+        let err = super::ui_bridge::request::normalized_error(&data, &outcome);
         (data, outcome, err)
     }
 }
