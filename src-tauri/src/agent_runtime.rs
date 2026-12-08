@@ -11376,6 +11376,23 @@ async fn run_continuation_headless(
     // config dir that `spawn_claude_child` reads). spawn_blocking: the selector
     // reads settings + cooldown state.
     let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
+    // The same session-cwd provisioning the terminal arm does: the named-subagent
+    // defs (embedded floor + checkout overlay), the fleet commands and the fleet
+    // skills. Without the defs a headless continuation cannot spawn
+    // `code-reviewer`, the agent the pre-PR review gate names (plan
+    // 2026-09-02-gate-continuation-sessions-get-no-subagent-definitions, the
+    // headless-arm row). On the blocking pool, like the terminal and
+    // agent-subprocess arms, and fail-soft: a pass that does not complete leaves
+    // the spawn launchable.
+    {
+        let wd = workdir.to_string();
+        crate::spawn_off_worker::run_provisioning_off_worker(workdir, move || {
+            provision_agent_definitions_recorded(&wd);
+            crate::fleet_commands::provision_fleet_commands_for_session(&wd);
+            crate::fleet_skills::provision_fleet_skills_for_session(&wd);
+        })
+        .await;
+    }
     // Provision coord-mcp for the headless session so it receives coord's
     // session-start `instructions` preamble and can call coord_declare_intent —
     // parity with the terminal continuation path.
@@ -21805,6 +21822,7 @@ mod tests {
         if std::env::var("QONTINUI_AGENT_RUNTIME_E2E").ok().as_deref() != Some("1") {
             return;
         }
+        let _amb = crate::test_env::isolated_ambient();
         // Use a portable shell as the fake `claude`: prints a line, exits 0.
         // The headless arm passes `--session-id <uuid>`, which a bare `sh`
         // rejects as an illegal option, so on Unix the fake is a tiny script
@@ -21840,7 +21858,13 @@ mod tests {
         // stdin and closes it — `cmd` with no args reads stdin then exits. On
         // Unix, `sh` reads stdin commands then exits. Either way the child
         // spawns and the pump observes a clean exit.
-        let workdir = std::env::temp_dir().to_string_lossy().to_string();
+        // A private scratch cwd, not the shared system temp dir: the headless arm
+        // now provisions `.claude/` into its cwd, and that write must not land in
+        // a directory every other process on the box shares. The isolated
+        // ambient (built at the top of this test) keeps the provisioners off
+        // the operator's real config.
+        let workdir_dir = tempfile::tempdir().expect("tempdir for the continuation cwd");
+        let workdir = workdir_dir.path().to_string_lossy().to_string();
         // The temp dir is neither already-trusted nor a coord-allocated
         // worktree, so the Phase-2 trust gate would REFUSE this spawn at any
         // posture above `report` — which is the gate working, not a defect. Pin
@@ -21868,6 +21892,17 @@ mod tests {
             "gate-continuation headless dispatch must spawn + return Ok: {res:?}"
         );
         assert_eq!(res.unwrap(), HeadlessExit::Clean);
+        // The headless arm provisions the embedded subagent floor into its cwd,
+        // so the continuation can spawn the reviewer the pre-PR gate names.
+        assert!(
+            workdir_dir
+                .path()
+                .join(".claude")
+                .join("agents")
+                .join("code-reviewer.md")
+                .is_file(),
+            "the headless continuation's cwd got no code-reviewer definition"
+        );
         if cfg!(unix) {
             let argv = std::fs::read_to_string(&argv_file).expect("fake claude recorded argv");
             let args: Vec<&str> = argv.lines().collect();

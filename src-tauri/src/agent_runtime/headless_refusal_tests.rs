@@ -280,4 +280,15 @@ async fn a_headless_continuation_refused_by_the_gateway_keeps_a_shared_branch_tr
         branch,
         "nothing was switched, so nothing is undone"
     );
+    // The headless arm provisions the session cwd before it resolves the
+    // gateway, so even this refused continuation's kept tree carries the
+    // embedded subagent floor: a headless continuation can spawn the reviewer
+    // the pre-PR gate names.
+    assert!(
+        tree.join(".claude")
+            .join("agents")
+            .join("code-reviewer.md")
+            .is_file(),
+        "the headless continuation's cwd got no code-reviewer definition"
+    );
 }
