@@ -2749,9 +2749,12 @@ pub enum TenantScope {
     /// So this variant declares nothing ([`Self::declared_tenant`]) **and**
     /// presents nothing ([`select_scoped_bearer_lazy`]). The write goes out
     /// unauthenticated and coord refuses or resolves it server-side, which is
-    /// exactly what happened before this type existed — an `Owned(t)` whose
-    /// slot was missing already resolved to no bearer. Nothing regresses; the
-    /// declaration is what got fixed.
+    /// what an `Owned(t)` whose slot was missing already did before this type
+    /// existed. The paths that used to answer `Unresolved` for a known-foreign
+    /// owner (`repo_tenant`'s owner map, a gated machine-pin fallback) DO
+    /// change: on a single-bound device they used to present the default slot
+    /// and now present nothing. That is the intended narrowing, not a
+    /// regression for a row the default tenant does not own.
     Unbacked(Uuid),
 }
 
@@ -3024,10 +3027,11 @@ fn warn_once_unbacked_owner(tenant: &Uuid) {
         .insert(*tenant)
     {
         warn!(
-            "coord data-plane: row is owned by tenant {tenant}, which this device holds no \
-             usable credential for — sending UNAUTHENTICATED and declaring no tenant rather \
-             than presenting another tenant's slot. Pair this runner for that tenant, or let \
-             the refresher re-mint its slot."
+            "coord data-plane: row names tenant {tenant}, which this device holds no usable \
+             credential for right now — sending UNAUTHENTICATED and declaring no tenant rather \
+             than presenting another tenant's slot. If {tenant} is this device's own tenant its \
+             slot has expired and the refresher will re-mint it; otherwise pair this runner for \
+             that tenant."
         );
     }
 }

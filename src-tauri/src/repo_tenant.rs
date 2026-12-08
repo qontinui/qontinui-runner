@@ -883,9 +883,20 @@ fn scope_from_lookup(
         [] => TenantScope::Unresolved,
         // Several owners. The map used to collapse these to the last row
         // served, which picked an owner nobody chose; a credential decision
-        // must not guess between tenants, so this is the same ambiguity
-        // answer as an unattributable row.
-        _ => TenantScope::Unresolved,
+        // must not guess between tenants. Narrow by what this device can
+        // present: exactly one presentable owner is that owner; none means
+        // every owner is KNOWN and foreign, so `Unbacked` (presents nothing —
+        // `Unresolved` would let D2 present the default binding for a row whose
+        // owners are known to be someone else); more than one is a genuine
+        // ambiguity and stays `Unresolved`.
+        several => {
+            let mut bound = several.iter().filter(|t| device_is_bound_to(t));
+            match (bound.next(), bound.next()) {
+                (Some(t), None) => TenantScope::Owned(*t),
+                (None, _) => TenantScope::Unbacked(several[0]),
+                (Some(_), Some(_)) => TenantScope::Unresolved,
+            }
+        }
     }
 }
 
@@ -1761,6 +1772,25 @@ mod tests {
             scope_from_lookup_all_bound(Ok(&m), "acme/shared"),
             TenantScope::Unresolved
         );
+    }
+
+    /// Several owners narrowed by what this device can present: exactly one
+    /// presentable owner is that owner, and none is `Unbacked` — never the
+    /// `Unresolved` that would let D2 present the default binding for a row
+    /// whose owners are all known and foreign.
+    #[test]
+    fn several_owners_narrow_to_the_presentable_one() {
+        let m = map(&[("acme/shared", Some(T1)), ("acme/shared", Some(T2))]);
+        let t1 = Uuid::parse_str(T1).unwrap();
+        let only_t1 = move |t: &Uuid| *t == t1;
+        assert_eq!(
+            scope_from_lookup(Ok(&m), "acme/shared", &only_t1),
+            TenantScope::Owned(t1)
+        );
+        assert!(matches!(
+            scope_from_lookup(Ok(&m), "acme/shared", &|_| false),
+            TenantScope::Unbacked(_)
+        ));
     }
 
     fn slug(s: &str) -> RepoProbe {

@@ -4293,7 +4293,7 @@ mod tests {
         // is `Unbacked`, so the body carries no `tenant_id`.
         let unbacked = allocate_tenant_scope_with(TenantScope::Unresolved, Some(b), &|_| false);
         assert_eq!(unbacked, TenantScope::Unbacked(b));
-        let body = allocate_request_body(&machine, None, &repos, None, None, unbacked);
+        let body = allocate_request_body(&machine, None, &repos, None, None, unbacked, &[]);
         assert!(body.get("tenant_id").is_none(), "got: {body}");
     }
 

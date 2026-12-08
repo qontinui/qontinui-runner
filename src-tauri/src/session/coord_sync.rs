@@ -2573,9 +2573,16 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // no binding for the tenant, so an unpresentable tenant is sent as
             // coord's nil resolve-server-side signal instead.
             let mut body = rebuild_create_body(rec);
-            gate_create_body_tenant(&mut body, scope, &inner.binding_check);
+            // ONE effective scope for both halves: the bearer is attached with
+            // the very scope the declaration was judged against.
+            let effective = gate_create_body_tenant(
+                &mut body,
+                scope,
+                &inner.binding_check,
+                crate::auth::device_binding_count(),
+            );
             let url = format!("{base}/sessions");
-            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), scope)
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), effective)
                 .send()
                 .await
         }
@@ -2860,21 +2867,26 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // posture) — Phase 8b: the OWNING SESSION's binding wins; the
             // machine.json default only backfills tenant-less legacy rows.
             let url = format!("{base}/coord/commits/report");
+            // The header DECLARES the tenant, so it may name only what the
+            // bearer presents — and both are taken from ONE effective scope.
+            // `or_device_default` is the gated fallback: it fires only on
+            // `Unresolved` on a SINGLE-bound device and only when the pinned
+            // tenant is backed by a usable credential, and then the bearer is
+            // that tenant's own slot. Anything short of `Owned` keeps the
+            // original scope for the bearer and declares nothing. The ungated
+            // pin fallback this replaced stamped a tenant onto a request that,
+            // on a multi-bound device, carried no credential at all.
+            let effective = match scope
+                .or_device_default(crate::session::tenant_pin::resolve_tenant_pin().pinned())
+            {
+                owned @ TenantScope::Owned(_) => owned,
+                _ => scope,
+            };
             let mut rb = crate::auth::attach_device_auth_for(
                 inner.http.post(&url).json(&rec.payload),
-                scope,
+                effective,
             );
-            // The header DECLARES the tenant, so it may name only what the
-            // bearer attached above can present. `or_device_default` is the
-            // gated fallback: it fires only on `Unresolved` on a SINGLE-bound
-            // device and only when that tenant is backed by a usable
-            // credential. The ungated pin fallback this replaced stamped a
-            // tenant onto a request that, on a multi-bound device, carried no
-            // credential at all.
-            if let Some(tid) = scope
-                .or_device_default(crate::session::tenant_pin::resolve_tenant_pin().pinned())
-                .declared_tenant()
-            {
+            if let Some(tid) = effective.declared_tenant() {
                 rb = rb.header("X-Qontinui-Tenant-Id", tid.to_string());
             }
             rb.send().await
@@ -3928,35 +3940,40 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
 /// resolved owner — becomes coord's nil resolve-server-side signal. An
 /// explicit JSON `null` (a session whose tenant was deliberately withheld)
 /// is left alone.
+///
+/// Returns the scope the caller must attach the bearer with: the scope the
+/// kept declaration was judged against (so "declares t" implies "presents
+/// t" by construction), else the original scope.
 fn gate_create_body_tenant(
     body: &mut JsonValue,
     scope: TenantScope,
     binding_check: &dyn Fn(&Uuid) -> bool,
-) {
+    binding_count: usize,
+) -> TenantScope {
     let Some(named) = body
         .get("tenant_id")
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
         .filter(|t| !t.is_nil())
     else {
-        return;
+        return scope;
     };
-    let presentable = match scope {
-        TenantScope::Owned(t) => t == named,
+    let effective = match scope {
+        TenantScope::Owned(t) if t == named => Some(scope),
         TenantScope::Unresolved => {
-            scope
-                .or_device_default_with_count(
-                    Some(named),
-                    crate::auth::device_binding_count(),
-                    binding_check,
-                )
-                .declared_tenant()
-                == Some(named)
+            match scope.or_device_default_with_count(Some(named), binding_count, binding_check) {
+                owned @ TenantScope::Owned(t) if t == named => Some(owned),
+                _ => None,
+            }
         }
-        TenantScope::Device | TenantScope::Unbacked(_) => false,
+        _ => None,
     };
-    if !presentable {
-        body["tenant_id"] = JsonValue::String(Uuid::nil().to_string());
+    match effective {
+        Some(effective) => effective,
+        None => {
+            body["tenant_id"] = JsonValue::String(Uuid::nil().to_string());
+            scope
+        }
     }
 }
 
@@ -5954,19 +5971,47 @@ mod tests {
         let t = Uuid::from_bytes([0x31; 16]);
         let other = Uuid::from_bytes([0x32; 16]);
         let nil = Uuid::nil().to_string();
-        let run = |scope: TenantScope, check: &dyn Fn(&Uuid) -> bool| {
+        let run = |scope: TenantScope, check: &dyn Fn(&Uuid) -> bool, count: usize| {
             let mut body = json!({ "tenant_id": t.to_string() });
-            gate_create_body_tenant(&mut body, scope, check);
-            body["tenant_id"].as_str().unwrap().to_string()
+            let eff = gate_create_body_tenant(&mut body, scope, check, count);
+            (body["tenant_id"].as_str().unwrap().to_string(), eff)
         };
-        assert_eq!(run(TenantScope::Owned(t), &|_| true), t.to_string());
-        assert_eq!(run(TenantScope::Owned(other), &|_| true), nil);
-        assert_eq!(run(TenantScope::Unbacked(t), &|_| true), nil);
-        assert_eq!(run(TenantScope::Device, &|_| true), nil);
+        assert_eq!(
+            run(TenantScope::Owned(t), &|_| true, 1),
+            (t.to_string(), TenantScope::Owned(t))
+        );
+        assert_eq!(
+            run(TenantScope::Owned(other), &|_| true, 1),
+            (nil.clone(), TenantScope::Owned(other))
+        );
+        assert_eq!(
+            run(TenantScope::Unbacked(t), &|_| true, 1),
+            (nil.clone(), TenantScope::Unbacked(t))
+        );
+        assert_eq!(
+            run(TenantScope::Device, &|_| true, 1),
+            (nil.clone(), TenantScope::Device)
+        );
+        // The machine-pin fill on a single-tenant box: kept, and the bearer is
+        // that tenant's own slot.
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| true, 1),
+            (t.to_string(), TenantScope::Owned(t))
+        );
+        // ...but not when the pin is unbacked, nor on a multi-bound device.
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| false, 1),
+            (nil.clone(), TenantScope::Unresolved)
+        );
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| true, 2),
+            (nil.clone(), TenantScope::Unresolved)
+        );
         // An explicit null is a deliberate withholding and is left alone.
         let mut withheld = json!({ "tenant_id": JsonValue::Null });
-        gate_create_body_tenant(&mut withheld, TenantScope::Unresolved, &|_| true);
+        let eff = gate_create_body_tenant(&mut withheld, TenantScope::Unresolved, &|_| true, 1);
         assert_eq!(withheld["tenant_id"], JsonValue::Null);
+        assert_eq!(eff, TenantScope::Unresolved);
     }
 
     /// Phase 8b slot-selector resolution: payload intent wins, then the
@@ -9929,7 +9974,7 @@ mod tests {
         );
         // The stamp is the current resolution, untouched by the row's tenant.
         assert_ne!(
-            registry.tenant_scope_of(persisted),
+            registry.tenant_scope_of_with(persisted, &|_| true),
             crate::auth::TenantScope::Owned(created_under)
         );
     }
@@ -11979,7 +12024,7 @@ mod outbox_tenant_decision_tests {
         assert_ne!(rehomed, persisted, "a foreign-tenant row is not resumed");
         assert!(registry.describe_by_id(persisted).is_err());
         assert_eq!(
-            registry.tenant_scope_of(rehomed),
+            registry.tenant_scope_of_with(rehomed, &|_| true),
             crate::auth::TenantScope::Owned(decided)
         );
         assert_eq!(registry.row_tenant_of(rehomed), Some(RowTenant::Authored));
@@ -12047,7 +12092,7 @@ mod outbox_tenant_decision_tests {
         );
         assert!(registry.describe_by_id(persisted).is_err());
         assert_eq!(
-            registry.tenant_scope_of(fresh),
+            registry.tenant_scope_of_with(fresh, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "no tenant, never the pin"
         );
@@ -12097,7 +12142,7 @@ mod outbox_tenant_decision_tests {
             "the persisted row must not be probed"
         );
         assert_eq!(
-            registry.tenant_scope_of(persisted),
+            registry.tenant_scope_of_with(persisted, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "no tenant, never the pin"
         );
@@ -12172,7 +12217,7 @@ mod outbox_tenant_decision_tests {
             .unwrap();
         assert_ne!(fresh, gone);
         assert_eq!(
-            registry.tenant_scope_of(fresh),
+            registry.tenant_scope_of_with(fresh, &|_| true),
             crate::auth::TenantScope::Owned(decided)
         );
         assert_eq!(
@@ -12184,7 +12229,7 @@ mod outbox_tenant_decision_tests {
             .await
             .unwrap();
         assert_eq!(
-            registry.tenant_scope_of(undecided),
+            registry.tenant_scope_of_with(undecided, &|_| true),
             crate::auth::TenantScope::Owned(pin)
         );
     }

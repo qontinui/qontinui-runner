@@ -3079,7 +3079,7 @@ mod tests {
     }
 
     /// The gate: a session whose stamped tenant this device holds no usable
-    /// credential for is `Unresolved`, so nothing downstream can DECLARE it.
+    /// credential for is `Unbacked`, so nothing downstream can DECLARE it.
     ///
     /// The predicate is injected (`tenant_scope_of_with`) rather than read from
     /// the credential store, so this asserts the rule rather than the machine's
