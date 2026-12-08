@@ -897,6 +897,7 @@ MERGE contexts::routes
 MERGE debug_builder_prompt::routes
 MERGE debug_graceful_exit::routes
 MERGE debug_wedge::routes
+MERGE debug_wire_hold::routes
 MERGE decision_trail_api::routes
 MERGE design::routes
 MERGE design_eval::routes
@@ -1040,6 +1041,7 @@ PATCH /apps/{app_id} handle_update_app
 PATCH /canvas/panels/{panel_id} patch_panel_data
 PATCH /sessions/{session_id}/review/notes/{note_id} patch_note_handler
 POST /__debug/terminals/{id}/graceful-exit graceful_exit_handler
+POST /__debug/terminals/{id}/wire-hold wire_hold_handler
 POST /__debug/wedge-ui-thread wedge_ui_thread_handler
 POST /a11y/ai_context handle_ai_context
 POST /a11y/capture handle_capture
