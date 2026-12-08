@@ -537,6 +537,16 @@ mod tests {
         (
             "agent_runtime.rs",
             AGENT_RUNTIME,
+            "run_continuation_headless",
+            &[
+                "provision_agent_definitions_recorded",
+                "provision_fleet_commands_for_session",
+                "provision_fleet_skills_for_session",
+            ],
+        ),
+        (
+            "agent_runtime.rs",
+            AGENT_RUNTIME,
             "run_agent_subprocess",
             &[
                 "provision_agent_definitions_recorded",
