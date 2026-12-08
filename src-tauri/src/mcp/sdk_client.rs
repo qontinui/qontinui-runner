@@ -6081,8 +6081,10 @@ pub(crate) async fn handle_render_log_path(
 ///
 /// Forwards the request-scoped `?properties=` / `?attributes=` projection
 /// (repeats preserved, SDK validates the grammar) on the WS, HTTP and IPC arms.
-/// With no projection the dispatch is byte-identical to the legacy one. A
-/// projection over the defensive cap is refused whole with HTTP 400.
+/// With no projection every arm asks for the same thing without one: WS
+/// `getElementState` with `{id}`, HTTP `/control/element/{id}/state`, IPC
+/// `get_element_state` with `{elementId}`. A projection over the defensive cap
+/// is refused whole with HTTP 400.
 async fn handle_element_state(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -6132,26 +6134,16 @@ async fn handle_element_state(
             if let Some(refusal) = ipc_fallback_refusal(&sdk_err, "element state") {
                 return (StatusCode::OK, Json(refusal));
             }
-            // Fall back to IPC. With a projection the page-side `get_element_state`
-            // case answers it; without one, keep the legacy `get_element` call.
-            let ipc = match &projection {
-                Some(_) => {
-                    ui_bridge_request_sync(
-                        &state,
-                        "get_element_state",
-                        ipc_args_for(projection.as_ref(), &id),
-                    )
-                    .await
-                }
-                None => {
-                    ui_bridge_request_sync(
-                        &state,
-                        "get_element",
-                        serde_json::json!({ "elementId": id }),
-                    )
-                    .await
-                }
-            };
+            // Fall back to IPC: the page-side `get_element_state` case answers
+            // with or without a projection (`ipc_args_for` sends `{elementId}`
+            // alone when there is none), so this arm, like the WS and HTTP
+            // arms, asks for the element's STATE, never the element itself.
+            let ipc = ui_bridge_request_sync(
+                &state,
+                "get_element_state",
+                ipc_args_for(projection.as_ref(), &id),
+            )
+            .await;
             match ipc {
                 Ok(data) => (
                     StatusCode::OK,
@@ -9991,6 +9983,10 @@ mod element_action_result_tests {
         assert!(arm.contains("&path,"), "the built path is the HTTP arm");
         assert!(!arm.contains("\"getElementReactState\""));
         // The projection arm asks for the same action.
+        // The IPC fallback asks for the element's state too, not the element.
+        let body = fn_body(production_source(), "handle_element_state");
+        assert!(body.contains("\"get_element_state\","));
+        assert!(!body.contains("\"get_element\","));
         let projected = dispatch_arm("handle_element_state", "Some(p) => {");
         assert!(projected.contains("\"getElementState\","));
         assert!(projected.contains("&p.http_path(&id),"));
@@ -10000,14 +9996,20 @@ mod element_action_result_tests {
     /// the route the SDK serves for it, `/control/batch-execute`.
     #[test]
     fn control_batch_arms_pair_the_sdk_batch_contract() {
-        let body = fn_body(production_source(), "handle_control_batch");
-        let pair = "\"controlBatch\",\n        body.clone(),\n        Method::POST,\n        \"/control/batch-execute\",";
+        let call = dispatch_arm("handle_control_batch", "dispatch_app_request_action(");
+        let ws = call
+            .find("\"controlBatch\"")
+            .expect("WS arm must send controlBatch");
+        let method = call.find("Method::POST").expect("HTTP arm must POST");
+        let http = call
+            .find("\"/control/batch-execute\"")
+            .expect("HTTP arm must post to /control/batch-execute");
         assert!(
-            body.contains(pair),
-            "controlBatch must pair with POST /control/batch-execute"
+            ws < method && method < http,
+            "controlBatch, then POST /control/batch-execute, in dispatch order"
         );
         assert!(
-            !body.contains("\"/control/batch\","),
+            !call.contains("\"/control/batch\""),
             "/control/batch is not an SDK route"
         );
     }
