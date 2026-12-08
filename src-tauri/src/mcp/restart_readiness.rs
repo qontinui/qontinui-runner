@@ -609,6 +609,8 @@ pub struct RestartReadiness {
     /// has no process), no in-process terminal pane runs a `claude`, no holder
     /// pane is unresolved, and the headless, AI and unclassified planes are
     /// empty. `null` whenever any input is unknown — never a default.
+    /// [`fold_unattended_gate`] also turns a `true` into `false` while any
+    /// spawn is held in the unattended gate (a handoff restart drops it too).
     /// `safe_to_restart` itself is unchanged. See [`safe_with_handoff`].
     pub safe_with_handoff: Option<bool>,
     pub boundary: &'static str,
