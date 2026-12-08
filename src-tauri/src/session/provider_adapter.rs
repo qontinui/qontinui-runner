@@ -252,7 +252,8 @@ impl SessionProviderAdapter for ClaudeAdapter {
         // additive `--settings` delivery). Fail-open: a materialize failure
         // degrades to `None` (identity still rides the pinned `--session-id`).
         let dir = crate::session::claude_hook::session_restore_dir();
-        match crate::session::claude_hook::materialize(&dir) {
+        let root = crate::session::claude_hook::spawn_workspace_root();
+        match crate::session::claude_hook::materialize(&dir, root.as_deref()) {
             Some(settings_path) => DeliverySpec::SettingsFlag {
                 settings_path: settings_path.to_string_lossy().into_owned(),
             },

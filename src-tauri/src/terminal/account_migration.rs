@@ -1943,7 +1943,10 @@ pub(crate) fn spawn_resumed_pane(
     let prompt_carrier =
         crate::session::spawn_prompt::resolve_system_prompt_carrier(None, spec.policy_tenant);
     // A migrated GATE continuation keeps its Stop-armed carrier.
-    let hook_args = crate::session::claude_hook::spawn_settings_args(spec.gate_identity.is_some());
+    let hook_args = crate::session::claude_hook::spawn_settings_args(
+        spec.gate_identity.is_some(),
+        crate::session::claude_hook::spawn_workspace_root().as_deref(),
+    );
     let (command, carried_settings) = resume_command_with_evidence(hook_args, |hook_args| {
         resume_respawn_argv(
             // The ABSOLUTE binary — see `resume_respawn_argv` for why the bare
