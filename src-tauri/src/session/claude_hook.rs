@@ -3892,7 +3892,7 @@ mod workspace_settings_tests {
             "apply_child_env_edit(cmd,crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()),);",
             "crate::session::claude_hook::materialize_carrier(&hook_dir,workspace_root.as_deref());",
             "crate::session::claude_hook::workspace_settings_for(Some(&spawn_argv),seam.hook_carrier.as_ref(),);",
-            "session.set_workspace_settings(workspace_settings);",
+            "session.record_spawn_carrier(permission_request_hook, workspace_settings);",
         ] {
             assert!(
                 src.contains(&norm(call)),

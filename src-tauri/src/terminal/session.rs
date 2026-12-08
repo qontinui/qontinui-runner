@@ -1896,14 +1896,18 @@ pub struct TerminalSession {
     /// D7), served beside `TerminalInfo` on `GET /terminals` as
     /// `permissionRequestHook`. Set once, by [`Self::spawn`]; unset (an adopted
     /// holder pane, a remote mirror, a test fixture) reads `absent`.
-    permission_request_hook:
-        std::sync::OnceLock<crate::session::claude_hook::PermissionRequestHook>,
-    /// What this terminal's carrier did with the workspace root's project
-    /// settings (plan
+    ///
+    /// The SAME cell carries what that carrier did with the workspace root's
+    /// project settings (plan
     /// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
-    /// Phase 1), served on `GET /terminals` as `workspaceSettings`. Set once,
-    /// by [`Self::spawn`]; unset reads `UNKNOWN(not_runner_spawned)`.
-    workspace_settings: std::sync::OnceLock<crate::session::claude_hook::WorkspaceSettings>,
+    /// Phase 1), served on `GET /terminals` as `workspaceSettings`: both are
+    /// facts about the one carrier [`Self::spawn`] handed this terminal, set
+    /// together by [`Self::record_spawn_carrier`]. Unset reads
+    /// `UNKNOWN(not_runner_spawned)` for that half.
+    permission_request_hook: std::sync::OnceLock<(
+        crate::session::claude_hook::PermissionRequestHook,
+        crate::session::claude_hook::WorkspaceSettings,
+    )>,
     /// The per-spawn nonce this terminal's child carries as
     /// `QONTINUI_PERMREQ_NONCE`, once [`Self::spawn`] registered it as the
     /// terminal's grant (`session::permission_accept`). `Drop` forgets the
@@ -2320,8 +2324,7 @@ impl TerminalSession {
         // Only THIS path records it: an adopted holder pane or a remote mirror
         // is built by `spawn_with_io` alone and reads `absent` — and holds no
         // grant, so the pad never answers its prompts.
-        session.set_permission_request_hook(permission_request_hook);
-        session.set_workspace_settings(workspace_settings);
+        session.record_spawn_carrier(permission_request_hook, workspace_settings);
         session.record_permission_request_grant(permreq_nonce, spawn_tenant);
         // This process spawned the child: its input funnel has seen every byte
         // written into the pane (an adopted holder pane or a remote mirror
@@ -2890,7 +2893,6 @@ impl TerminalSession {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
-            workspace_settings: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last,
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
@@ -5148,25 +5150,22 @@ impl TerminalSession {
         self.spawn_name.get().cloned()
     }
 
-    /// Record what [`Self::spawn`] handed this terminal (first write wins).
-    pub fn set_permission_request_hook(
+    /// Record what [`Self::spawn`]'s carrier registers and merged (first
+    /// write wins).
+    pub fn record_spawn_carrier(
         &self,
         hook: crate::session::claude_hook::PermissionRequestHook,
+        ws: crate::session::claude_hook::WorkspaceSettings,
     ) {
-        let _ = self.permission_request_hook.set(hook);
-    }
-
-    /// Record what [`Self::spawn`]'s carrier merged (first write wins).
-    pub fn set_workspace_settings(&self, ws: crate::session::claude_hook::WorkspaceSettings) {
-        let _ = self.workspace_settings.set(ws);
+        let _ = self.permission_request_hook.set((hook, ws));
     }
 
     /// `GET /terminals` `workspaceSettings`: `UNKNOWN(not_runner_spawned)`
     /// unless [`Self::spawn`] recorded a status — never a healthy default.
     pub fn workspace_settings(&self) -> crate::session::claude_hook::WorkspaceSettings {
-        self.workspace_settings
+        self.permission_request_hook
             .get()
-            .cloned()
+            .map(|(_, ws)| ws.clone())
             .unwrap_or_else(crate::session::claude_hook::WorkspaceSettings::not_runner_spawned)
     }
 
@@ -5188,7 +5187,7 @@ impl TerminalSession {
     pub fn permission_request_hook(&self) -> crate::session::claude_hook::PermissionRequestHook {
         self.permission_request_hook
             .get()
-            .copied()
+            .map(|(hook, _)| *hook)
             .unwrap_or(crate::session::claude_hook::PermissionRequestHook::Absent)
     }
 
@@ -6339,8 +6338,10 @@ pub(crate) fn apply_child_env_edit(
     }
 }
 
+// Its own module, not `tests`: the arming proof can then remove it whole
+// from a revert tree (`tests` is named from outside and cannot be removed).
 #[cfg(test)]
-pub(crate) mod tests {
+mod child_env_edit_tests {
     use super::*;
 
     /// `apply_child_env_edit` sets on `Set` and REMOVES on `Remove` — an
@@ -6366,6 +6367,11 @@ pub(crate) mod tests {
         apply_child_env_edit(&mut cmd, ChildEnvEdit::Remove(QONTINUI_ROOT_ENV));
         assert_eq!(cmd.get_env(QONTINUI_ROOT_ENV), None);
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
 
     #[test]
     fn a_runner_initiated_close_hands_the_hook_no_exit_code() {
@@ -6980,7 +6986,6 @@ pub(crate) mod tests {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
-            workspace_settings: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last: Arc::new(Mutex::new(None)),
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
