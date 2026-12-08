@@ -32,6 +32,7 @@ export interface RemoteTabIdentity {
    * is minted in the tenant the session lives in.
    */
   tenant?: string | null;
+  /**
    * The last relay-reconnect reattach this tab spliced (Rust `ReattachRecord`),
    * `null` before the first one. Optional because only
    * `terminal_remote_identities` fills it; the attach-time payloads carry null.
