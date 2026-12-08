@@ -43,7 +43,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use crate::mcp::types::{api_error, ApiResponse, ApiState};
+use crate::mcp::types::{ApiResponse, ApiState};
 use crate::terminal::TerminalManager;
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +79,22 @@ pub fn apply_wire_hold(manager: &TerminalManager, id: &str, held: bool) -> Optio
     })
 }
 
+/// An error body with its typed refusal beside the runner `code`, so the
+/// route answers no free-text error.
+fn typed_refusal(status: StatusCode, code: &str, message: String) -> HandlerError {
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        code,
+        status,
+        Some(&message),
+        None,
+        None,
+    );
+    (
+        status,
+        Json(ApiResponse::error_with_refusal(message, code, refusal)),
+    )
+}
+
 /// `POST /__debug/terminals/{id}/wire-hold` — see the module docs.
 pub async fn wire_hold_handler(
     State(state): State<Arc<ApiState>>,
@@ -90,15 +106,17 @@ pub async fn wire_hold_handler(
         .try_state::<Arc<TerminalManager>>()
         .map(|s| s.inner().clone())
         .ok_or_else(|| {
-            (
+            typed_refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(api_error("TerminalManager is not available")),
+                "service_unavailable",
+                "TerminalManager is not available".to_string(),
             )
         })?;
     let outcome = apply_wire_hold(&manager, &id, req.held).ok_or_else(|| {
-        (
+        typed_refusal(
             StatusCode::NOT_FOUND,
-            Json(api_error(format!("Terminal not found: {id}"))),
+            "terminal_not_found",
+            format!("Terminal not found: {id}"),
         )
     })?;
     tracing::info!(

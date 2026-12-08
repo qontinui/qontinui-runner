@@ -8344,6 +8344,12 @@ mod tests {
         assert_eq!(rec.total_bytes_produced, 300_000);
         assert_eq!(rec.lost_bytes_marked, 0);
 
+        // Release the reattach claim, as the supervisor would on success, so
+        // the next reconnect re-presents the pane.
+        for req in client.take_reattach_requests() {
+            req.pane.end_reattach();
+        }
+
         // 2. A later reconnect answered with a bounded tail although the ring
         // still held [have, start): a FALSE loss, and the record is the latest.
         client.on_relay_connected();
