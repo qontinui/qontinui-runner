@@ -76,6 +76,27 @@
 # 422 refusal instead of a 500; reviewed below as fallback_correct. A fall, held.
 unreviewed_ceiling = 207
 
+[[disposition]]
+class = "repo_layout"
+file = "src/session/claude_hook.rs"
+symbol = "const QONTINUI_ROOT_ENV"
+disposition = "fallback_correct"
+note = "Names the variable the runner exports to a spawned session so the workspace hook dispatcher can find the workspace root when ${CLAUDE_PROJECT_DIR} is a session worktree (plan 2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree). The value comes from the resolved Workspace root setting, never from this literal."
+reviewed = [
+    "pub const QONTINUI_ROOT_ENV: &str = \"QONTINUI_ROOT\";",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/session/claude_hook/workspace.rs"
+symbol = "qontinui_root_env_edit"
+disposition = "fallback_correct"
+note = "Sets QONTINUI_ROOT to the spawn's RESOLVED workspace root; when no root resolves it REMOVES the variable rather than letting an inherited value name a root whose settings the carrier did not merge. No path is guessed. Same plan as const QONTINUI_ROOT_ENV."
+reviewed = [
+    "None => ChildEnvEdit::Remove(QONTINUI_ROOT_ENV),",
+    "Some(root) => ChildEnvEdit::Set(QONTINUI_ROOT_ENV, root.to_string_lossy().into_owned()),",
+]
+
 # First triage pass (plan 2026-09-20-published-runner-parity-count-comes-from-a-run-not-from-reports Phase 4):
 # every supervisor_dependency, tenant_literal and machine_path key. The
 # supervisor is dev-only; a user-facing path that depends on :9875 is a defect
