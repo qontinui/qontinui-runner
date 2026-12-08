@@ -1068,6 +1068,14 @@ mod manifest_drift_tests {
             // Real subsystem (CLI subprocess orchestration), not a handler;
             // tracked separately.
             ("POST", "/ui-bridge/control/sdk/spawn-headless"),
+            // SDK route added in ui-bridge 33234bb6; runner has no proxy yet.
+            ("GET", "/ui-bridge/control/component/{}/capture"),
+            // SDK route added in ui-bridge 33234bb6; runner has no proxy yet.
+            ("GET", "/ui-bridge/control/element/{}/capture"),
+            // SDK route added in ui-bridge 76d40706; runner has no proxy yet.
+            ("POST", "/ui-bridge/design/style-guide/infer"),
+            // SDK route added in ui-bridge 76d40706; runner has no proxy yet.
+            ("POST", "/ui-bridge/design/tokens/drift"),
         ]
         .into_iter()
         .collect();
