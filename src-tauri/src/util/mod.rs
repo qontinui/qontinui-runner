@@ -22,3 +22,7 @@ pub mod path_extraction;
 // ancestor-walk-then-rejoin the snapshot reader and the worktree census both
 // need). One copy; see the module doc for why it is not `Path::canonicalize`.
 pub mod existing_ancestor;
+// Key-order-independent JSON canonicalisation (correct whether or not
+// `serde_json`'s `preserve_order` is on for this build). OWNED by the lib, re-exported here
+// so both crates share one copy, as `error_chain` is.
+pub use qontinui_runner_lib::util::json_canon;

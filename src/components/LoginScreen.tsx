@@ -144,8 +144,9 @@ export function LoginScreen({ storeUnreadable = false }: { storeUnreadable?: boo
   // is re-read on `web-integration-changed` and whenever a sign-in here
   // settles (hosted, password, or one held and run from the fallback notice),
   // and when a held sign-in is dropped without a run (a field edit): the
-  // click's own reads may have found the status changed, and
-  // `finalize_signed_in` rewrites the saved URL without emitting that event.
+  // click's own reads may have found the status changed, and the event
+  // `finalize_signed_in` emits after rewriting the saved URL may land after the
+  // settle.
   const { decisionStatus, refresh, refreshing } = useSavedBackendStatus();
   useRefreshOnSettle(loading || pwLoading, fallback.fallback !== null, refresh);
   // The decision of the click whose sign-in is IN FLIGHT, and only while it
