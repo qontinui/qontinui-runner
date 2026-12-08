@@ -697,9 +697,15 @@ function ZoneCellInner({
               state={state}
               zoneIndex={zoneIdx}
               lastLines={lastLines}
-              onQuickApprove={() => writeToTerminalById(terminalRefs, tab.id, "y\r")}
-              onQuickReject={() => writeToTerminalById(terminalRefs, tab.id, "n\r")}
-              onSendCommand={(text) => writeToTerminalById(terminalRefs, tab.id, `${text}\r`)}
+              onQuickApprove={() =>
+                writeToTerminalById(terminalRefs, tab.id, "y\r", "operator_action")
+              }
+              onQuickReject={() =>
+                writeToTerminalById(terminalRefs, tab.id, "n\r", "operator_action")
+              }
+              onSendCommand={(text) =>
+                writeToTerminalById(terminalRefs, tab.id, `${text}\r`, "operator_action")
+              }
               duration={hot.stateDuration}
               isStale={isStale ?? false}
               searchQuery={outputSearchQuery}

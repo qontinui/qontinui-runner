@@ -38,6 +38,7 @@ pub(crate) mod limit_hint; // the usage-limit hint's decision path behind an inj
 pub(crate) mod limit_reset; // continue-in-place / park a session stopped at a usage limit (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 2)
 pub(crate) mod limit_stop; // transcript-read usage-limit stop classifier and the park list (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phases 1-2)
 pub mod manager;
+pub mod operator_input; // Operator-input emitter: one event per (terminal, channel, 60s bucket) of human/ambiguous-door PTY input, never the bytes (plan 2026-09-20-agents-sustained-per-operator-hour-needs-an-operator-touch-record, Phase 2)
 pub mod operator_touch_watch; // Trigger 1 (idle_at_prompt, riding the context_watcher grid-scan tick) + the Notification-hook landing pad for triggers 2/3 (permission_prompt) (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_scan;
 pub mod page_placement;
@@ -62,6 +63,7 @@ pub mod types;
 pub mod usage_limit;
 pub mod visibility;
 pub mod vt_sanitize;
+pub mod write_source; // Who wrote through the Tauri `terminal_write` command: the frontend's declared source mapped onto a `PtyWriteCaller` (plan 2026-09-20-agents-sustained-per-operator-hour-needs-an-operator-touch-record, Phase 2 review)
 
 pub use manager::{CloseMode, HandoffSummary, PendingCloseMode, TerminalManager, TrustArm};
 

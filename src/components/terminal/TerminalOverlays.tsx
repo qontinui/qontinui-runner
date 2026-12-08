@@ -76,7 +76,12 @@ export function TerminalOverlays({ onSortZones = noop, onExport = noop }: Termin
    */
   const approveTab = useCallback(
     async (tabId: string) => {
-      const report = await deliverApprovals([tabId], terminalRefs.current, "y\r");
+      const report = await deliverApprovals(
+        [tabId],
+        terminalRefs.current,
+        "y\r",
+        "operator_action",
+      );
       if (report.delivered > 0) incrementMetric("totalApprovals", report.delivered);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- terminalRefs is a stable ref object
@@ -85,7 +90,12 @@ export function TerminalOverlays({ onSortZones = noop, onExport = noop }: Termin
 
   const rejectTab = useCallback(
     async (tabId: string) => {
-      const report = await deliverApprovals([tabId], terminalRefs.current, "n\r");
+      const report = await deliverApprovals(
+        [tabId],
+        terminalRefs.current,
+        "n\r",
+        "operator_action",
+      );
       if (report.delivered > 0) incrementMetric("totalRejections", report.delivered);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- terminalRefs is a stable ref object
@@ -98,6 +108,7 @@ export function TerminalOverlays({ onSortZones = noop, onExport = noop }: Termin
       ni.map((t) => t.id),
       terminalRefs.current,
       "y\r",
+      "operator_action",
     );
     if (report.delivered > 0) incrementMetric("totalApprovals", report.delivered);
     // The history entry names both numbers when they differ, so a partial
