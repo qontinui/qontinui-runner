@@ -1795,6 +1795,105 @@ COMMENT ON COLUMN coord.account_usage_samples.error IS 'true = the probe failed:
 
 
 --
+-- Name: agent_action_exception_suggestions; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.agent_action_exception_suggestions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    action_key text NOT NULL,
+    rationale text NOT NULL,
+    source_ref text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    decided_by text,
+    decided_at timestamp with time zone,
+    CONSTRAINT agent_action_exception_suggestions_action_key_nonblank CHECK ((btrim(action_key) <> ''::text)),
+    CONSTRAINT agent_action_exception_suggestions_class_star_final CHECK (((action_key ~ '^[^*]*$'::text) OR (action_key ~ '^[^*]+[.:/][*]$'::text))),
+    CONSTRAINT agent_action_exception_suggestions_decided_iff_not_pending CHECK (((status = 'pending'::text) = (decided_at IS NULL))),
+    CONSTRAINT agent_action_exception_suggestions_decided_pair CHECK (((decided_at IS NULL) = (decided_by IS NULL))),
+    CONSTRAINT agent_action_exception_suggestions_rationale_nonblank CHECK ((btrim(rationale) <> ''::text)),
+    CONSTRAINT agent_action_exception_suggestions_source_ref_nonblank CHECK ((btrim(source_ref) <> ''::text)),
+    CONSTRAINT agent_action_exception_suggestions_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'added'::text, 'dismissed'::text])))
+);
+
+
+--
+-- Name: TABLE agent_action_exception_suggestions; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.agent_action_exception_suggestions IS 'Compiled default denies removed by plan D2, shown to the operator once. A suggestion closes nothing: it takes effect only when the operator adds it (status added, plus an exception row with origin accepted_suggestion).';
+
+
+--
+-- Name: agent_action_exceptions; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.agent_action_exceptions (
+    tenant_id uuid NOT NULL,
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    action_key text NOT NULL,
+    is_class boolean GENERATED ALWAYS AS ((action_key ~ '[.:/][*]$'::text)) STORED,
+    reason text NOT NULL,
+    added_by text NOT NULL,
+    added_at timestamp with time zone DEFAULT now() NOT NULL,
+    origin text NOT NULL,
+    source_ref text,
+    handoff text,
+    enforced_by text,
+    disposition text,
+    removed_at timestamp with time zone,
+    removed_by text,
+    CONSTRAINT agent_action_exceptions_action_key_nonblank CHECK ((btrim(action_key) <> ''::text)),
+    CONSTRAINT agent_action_exceptions_class_star_final CHECK (((action_key ~ '^[^*]*$'::text) OR (action_key ~ '^[^*]+[.:/][*]$'::text))),
+    CONSTRAINT agent_action_exceptions_origin_check CHECK ((origin = ANY (ARRAY['operator'::text, 'migrated_operator_deny'::text, 'reserved_by_clause'::text, 'accepted_suggestion'::text]))),
+    CONSTRAINT agent_action_exceptions_reason_nonblank CHECK ((btrim(reason) <> ''::text)),
+    CONSTRAINT agent_action_exceptions_removed_pair CHECK (((removed_at IS NULL) = (removed_by IS NULL)))
+);
+
+
+--
+-- Name: TABLE agent_action_exceptions; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.agent_action_exceptions IS 'The operator exception list (served operating-rules every-action-is-agent-performable-unless-the-operator-closed-it; plan 2026-11-27-every-action-is-agent-performable-unless-on-the-operator-exception-list). Every agent action is open unless a LIVE row (removed_at IS NULL) here closes it. Written by coord operator routes and reconciler only; alembic authors the DDL.';
+
+
+--
+-- Name: COLUMN agent_action_exceptions.action_key; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_action_exceptions.action_key IS 'Plan D1 grammar <surface>.<verb>[:<object>]. A key ending .*, :* or /* is a CLASS matching every key it prefixes (is_class); a * anywhere else is refused by a CHECK.';
+
+
+--
+-- Name: COLUMN agent_action_exceptions.is_class; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_action_exceptions.is_class IS 'Derived: true when action_key ends .*, :* or /* (never a bare trailing *). Generated, never written.';
+
+
+--
+-- Name: COLUMN agent_action_exceptions.source_ref; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_action_exceptions.source_ref IS 'The stored row, dial or clause a migrated or reserved entry came from; the reconciler key. NULL = an operator typed it by hand.';
+
+
+--
+-- Name: COLUMN agent_action_exceptions.disposition; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_action_exceptions.disposition IS 'For agent.spawn entries: degrade, block or warn_proceed. NULL = does not apply. Vocabulary is coord-enforced, no CHECK.';
+
+
+--
+-- Name: COLUMN agent_action_exceptions.removed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_action_exceptions.removed_at IS 'Soft delete. A removed row closes nothing but stays as the tombstone the reconciler reads, so a deleted migrated entry is never resurrected. Set together with removed_by.';
+
+
+--
 -- Name: agent_action_reports; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -1865,6 +1964,56 @@ CREATE TABLE coord.agent_questions (
     CONSTRAINT coord_agent_questions_audience_check CHECK ((audience = ANY (ARRAY['operator'::text, 'agent'::text]))),
     CONSTRAINT coord_agent_questions_effect_kind_check CHECK ((effect_kind = ANY (ARRAY['none'::text, 'clause'::text, 'proposal'::text, 'gate'::text])))
 );
+
+
+--
+-- Name: agent_refusal_events; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.agent_refusal_events (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    at timestamp with time zone DEFAULT now() NOT NULL,
+    door text NOT NULL,
+    action_key text NOT NULL,
+    code text NOT NULL,
+    listed_entry_id uuid,
+    principal_kind text NOT NULL,
+    session_id text
+);
+
+
+--
+-- Name: TABLE agent_refusal_events; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.agent_refusal_events IS 'One row per agent refusal, written non-blocking by coord shared refusal helper (plan Phase 3). Pruned to 30 days by a coord leader tick.';
+
+
+--
+-- Name: COLUMN agent_refusal_events.listed_entry_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_refusal_events.listed_entry_id IS 'The exception entry that closed the action. NULL = the barrier is NOT on the operator list, which is a defect. No foreign key: the event outlives its entry.';
+
+
+--
+-- Name: agent_refusal_events_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+CREATE SEQUENCE coord.agent_refusal_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: agent_refusal_events_id_seq; Type: SEQUENCE OWNED BY; Schema: coord; Owner: -
+--
+
+ALTER SEQUENCE coord.agent_refusal_events_id_seq OWNED BY coord.agent_refusal_events.id;
 
 
 --
@@ -2857,6 +3006,87 @@ COMMENT ON COLUMN coord.ci_job_observations.build_outcome IS 'Outcome of the job
 --
 
 COMMENT ON COLUMN coord.ci_job_observations.steps IS 'Per-step timings of this job, as the step-timing writer stores them from the GitHub jobs API: a JSON array with one object per step, in step order, carrying the step''s number, name, status, conclusion, started_at and completed_at. NULL = UNKNOWN (no steps were stored for this job), never an empty job; an empty array is a positive observation of zero steps. Kept with the row for its 30-day retention; the long compile-time trend is the merge-lane hourly rollup''s, not this column''s (plan 2026-10-19-the-merge-theory-has-no-data-to-test-it-against, Phase 1d).';
+
+
+--
+-- Name: ci_node_directives; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.ci_node_directives (
+    device_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    directive_id uuid NOT NULL,
+    requested_at timestamp with time zone NOT NULL,
+    payload jsonb NOT NULL,
+    credential_arm text NOT NULL,
+    machine_id text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ci_node_directives_credential_arm_check CHECK ((credential_arm = ANY (ARRAY['operator'::text, 'device'::text]))),
+    CONSTRAINT ci_node_directives_payload_object_check CHECK ((jsonb_typeof(payload) = 'object'::text))
+);
+
+
+--
+-- Name: TABLE ci_node_directives; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.ci_node_directives IS 'One row per device: the LATEST CI-node settings directive coord accepted for it, written before the directive is published. The runner reads its own row on every device_ci connect, so a directive sent while the device was offline applies when it reconnects. Owned by coord; schema authored by qontinui-web alembic.';
+
+
+--
+-- Name: COLUMN ci_node_directives.device_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.device_id IS 'The device the directive targets. One row per device holds the LATEST accepted CI-node directive for it; the runner reads this row on every device_ci connect.';
+
+
+--
+-- Name: COLUMN ci_node_directives.tenant_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.tenant_id IS 'The tenant whose owner or agent issued the latest directive.';
+
+
+--
+-- Name: COLUMN ci_node_directives.directive_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.directive_id IS 'Coord-minted UUIDv7, once per accepted directive. The published payload carries the same id, so the runner treats an equal id as an already-applied replay.';
+
+
+--
+-- Name: COLUMN ci_node_directives.requested_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.requested_at IS 'Coord''s clock at acceptance, truncated to microseconds. The runner applies a directive only when this is strictly newer than the one it last applied.';
+
+
+--
+-- Name: COLUMN ci_node_directives.payload; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.payload IS 'The exact payload a live settings_requested frame carries for this directive; the runner parses both with one type.';
+
+
+--
+-- Name: COLUMN ci_node_directives.credential_arm; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.credential_arm IS 'Which coord door accepted the directive: operator (web PUT) or device (the agent twin).';
+
+
+--
+-- Name: COLUMN ci_node_directives.machine_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.machine_id IS 'The runner-local machine id, when the door supplied one.';
+
+
+--
+-- Name: COLUMN ci_node_directives.updated_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_node_directives.updated_at IS 'When coord last upserted this row. The default covers the insert only; the writer sets it to now() on every update.';
 
 
 --
@@ -9250,7 +9480,8 @@ CREATE TABLE coord.pr_check_runs (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     head_branch text,
     base_sha text,
-    check_suite_id bigint
+    check_suite_id bigint,
+    changed_at timestamp with time zone
 );
 
 
@@ -9283,6 +9514,13 @@ COMMENT ON COLUMN coord.pr_check_runs.check_suite_id IS 'The GitHub check suite 
 
 
 --
+-- Name: COLUMN pr_check_runs.changed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.pr_check_runs.changed_at IS 'When this check row last CHANGED in a way a merge decision reads, as opposed to updated_at, the write stamp every redelivery and re-read moves. Set on insert and moved on conflict only when a decision input differs. NULL is a row no change has been stamped on since this column was added: read COALESCE(changed_at, updated_at). No default on purpose, because now() would stamp every existing row at migration time and make the whole open PR population read as having newer inputs at once.';
+
+
+--
 -- Name: pr_check_runs_latest; Type: VIEW; Schema: coord; Owner: -
 --
 
@@ -9299,7 +9537,8 @@ CREATE VIEW coord.pr_check_runs_latest WITH (security_invoker='true') AS
     updated_at,
     head_branch,
     base_sha,
-    check_suite_id
+    check_suite_id,
+    changed_at
    FROM coord.pr_check_runs
   ORDER BY repo, head_sha, name, COALESCE((conclusion = ANY (ARRAY['cancelled'::text, 'stale'::text])), false), started_at DESC NULLS LAST, check_id DESC;
 
@@ -10312,6 +10551,48 @@ CREATE TABLE coord.repo_tenant_bindings (
 
 
 --
+-- Name: resource_pressure_stop_events; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.resource_pressure_stop_events (
+    event_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    client_event_id text NOT NULL,
+    observed_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    stop_kind text NOT NULL,
+    lane text NOT NULL,
+    guard_lane text NOT NULL,
+    severity text NOT NULL,
+    what_class text NOT NULL,
+    observed bigint,
+    limit_value bigint,
+    reason text,
+    session_count_terminal integer,
+    session_count_live_claude integer,
+    active_ci_runners integer,
+    ci_jobs_queued integer,
+    calibration jsonb DEFAULT '{}'::jsonb NOT NULL,
+    fleet_calibration jsonb,
+    suppressed_count integer DEFAULT 0 NOT NULL,
+    dropped_before integer DEFAULT 0 NOT NULL,
+    box_stats jsonb DEFAULT '{}'::jsonb NOT NULL,
+    CONSTRAINT ck_resource_pressure_stop_events_guard_lane CHECK ((guard_lane = ANY (ARRAY['host'::text, 'wsl'::text, 'threads'::text]))),
+    CONSTRAINT ck_resource_pressure_stop_events_lane CHECK ((lane = ANY (ARRAY['memory_free_commit'::text, 'thread_pressure'::text]))),
+    CONSTRAINT ck_resource_pressure_stop_events_severity CHECK ((severity = ANY (ARRAY['warn'::text, 'critical'::text]))),
+    CONSTRAINT ck_resource_pressure_stop_events_stop_kind CHECK ((stop_kind = ANY (ARRAY['refused_spawn'::text, 'deferred_launch'::text, 'deferred_continuation'::text, 'deferred_ci_job'::text])))
+);
+
+
+--
+-- Name: TABLE resource_pressure_stop_events; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.resource_pressure_stop_events IS 'One row per runner resource-guard refusal or deferral (plan 2026-11-24-pressure-stops-record-box-stats-in-coord). Written by coord POST /coord/devices/<device_id>/resource-stop, tenant taken from the authenticated principal; alembic authors the DDL. lane is the metric class, guard_lane the pool that refused. Nullable counts are UNKNOWN, never zero. Idempotent on (tenant_id, device_id, client_event_id).';
+
+
+--
 -- Name: restack_cascades; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -11265,8 +11546,24 @@ CREATE TABLE coord.session_messages (
     from_handle text,
     park_plan_slug text,
     park_expires_at timestamp with time zone,
-    park_work_unit_slug text
+    park_work_unit_slug text,
+    delivered_via text,
+    pushed_at timestamp with time zone
 );
+
+
+--
+-- Name: COLUMN session_messages.delivered_via; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.session_messages.delivered_via IS 'How the message was first delivered: push (the runner injected it into the live recipient and called mark-delivered) or drain (the recipient drained it through coord_inbox). Written with the first delivered_at stamp, never overwritten. NULL = undelivered, or delivered by a coord that predates this column (unknown).';
+
+
+--
+-- Name: COLUMN session_messages.pushed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.session_messages.pushed_at IS 'When the runner push path (mark-delivered) stamped this message. Set only by that path; NULL = never pushed.';
 
 
 --
@@ -11505,6 +11802,34 @@ COMMENT ON COLUMN coord.session_runs.end_source IS 'observed = the runner report
 --
 
 COMMENT ON COLUMN coord.session_runs.history_complete IS 'false for rows backfilled from before this record existed, whose facts are partial.';
+
+
+--
+-- Name: session_tenant_activity; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.session_tenant_activity (
+    agent_session_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    first_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_at timestamp with time zone DEFAULT now() NOT NULL,
+    read_calls bigint DEFAULT 0 NOT NULL,
+    write_calls bigint DEFAULT 0 NOT NULL,
+    last_tool text
+);
+
+
+--
+-- Name: session_tenant_defaults; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.session_tenant_defaults (
+    agent_session_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    set_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -13754,7 +14079,9 @@ CREATE TABLE coord.worktree_census (
     canonical_is_dirty boolean,
     canonical_base_divergence text,
     build_target_dir text,
-    build_slot text
+    build_slot text,
+    build_target_volume_path text,
+    worktree_volume_path text
 );
 
 
@@ -13788,7 +14115,9 @@ CREATE TABLE coord.worktree_census_history (
     build_target_dir text,
     build_slot text,
     started_at timestamp with time zone NOT NULL,
-    ended_at timestamp with time zone
+    ended_at timestamp with time zone,
+    build_target_volume_path text,
+    worktree_volume_path text
 );
 
 
@@ -13881,7 +14210,9 @@ CREATE TABLE coord.worktree_census_latest (
     build_slot text,
     first_observed_at timestamp with time zone NOT NULL,
     state_since timestamp with time zone NOT NULL,
-    last_observed_at timestamp with time zone NOT NULL
+    last_observed_at timestamp with time zone NOT NULL,
+    build_target_volume_path text,
+    worktree_volume_path text
 )
 WITH (fillfactor='70');
 
@@ -13912,6 +14243,20 @@ COMMENT ON COLUMN coord.worktree_census_latest.state_since IS 'Start of the curr
 --
 
 COMMENT ON COLUMN coord.worktree_census_latest.last_observed_at IS 'When this path was last walked: the clock of the ingest transaction that last wrote the row, bumped by every observation whether or not anything changed. Readers map the legacy observed_at to this column. Unindexed on purpose.';
+
+
+--
+-- Name: COLUMN worktree_census_latest.build_target_volume_path; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_census_latest.build_target_volume_path IS 'build_target_dir with symlinks and junctions resolved: the canonicalised nearest existing ancestor joined with the lexical remainder, as the runner observed it. Coord derives the volume a build is charged to from this path. NULL = NOT OBSERVED (an older runner, or no build target), never the root volume; fall back to build_target_dir, labelled.';
+
+
+--
+-- Name: COLUMN worktree_census_latest.worktree_volume_path; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_census_latest.worktree_volume_path IS 'The row path with symlinks and junctions resolved, as the runner observed it. Coord derives the volume a checkout lives on from this path. NULL = NOT OBSERVED (an older runner), never the root volume; fall back to path, labelled.';
 
 
 --
@@ -13958,8 +14303,16 @@ CREATE TABLE coord.worktree_volume (
     volume text NOT NULL,
     total_bytes bigint NOT NULL,
     free_bytes bigint NOT NULL,
-    observed_at timestamp with time zone DEFAULT now() NOT NULL
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    read_only boolean
 );
+
+
+--
+-- Name: COLUMN worktree_volume.read_only; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_volume.read_only IS 'Whether the publisher observed this volume mounted read-only (the runner sysinfo Disk is_read_only). A read-only volume is not graded against the disk floor, since capacity is not the question. Written by coord persist_worktree_census from the census volume read_only field (POST /coord/worktree-census/<device_id>); read by coord load_latest_volumes for the per-volume grade and served on /coord/fleet/volumes (plan 2026-11-03-devops-headroom-grades-read-only-and-esp-volumes-against-the-disk-floor). NULL = the publisher did not say (every runner build predating the field); read as UNKNOWN, never as false.';
 
 
 --
@@ -23073,6 +23426,13 @@ ALTER TABLE ONLY cloud.subscriptions ALTER COLUMN id SET DEFAULT nextval('cloud.
 
 
 --
+-- Name: agent_refusal_events id; Type: DEFAULT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.agent_refusal_events ALTER COLUMN id SET DEFAULT nextval('coord.agent_refusal_events_id_seq'::regclass);
+
+
+--
 -- Name: alerts id; Type: DEFAULT; Schema: coord; Owner: -
 --
 
@@ -24094,6 +24454,30 @@ ALTER TABLE ONLY coord.account_usage_samples
 
 
 --
+-- Name: agent_action_exception_suggestions agent_action_exception_suggestions_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.agent_action_exception_suggestions
+    ADD CONSTRAINT agent_action_exception_suggestions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: agent_action_exception_suggestions agent_action_exception_suggestions_tenant_key_unique; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.agent_action_exception_suggestions
+    ADD CONSTRAINT agent_action_exception_suggestions_tenant_key_unique UNIQUE (tenant_id, action_key);
+
+
+--
+-- Name: agent_action_exceptions agent_action_exceptions_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.agent_action_exceptions
+    ADD CONSTRAINT agent_action_exceptions_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: agent_action_reports agent_action_reports_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -24115,6 +24499,14 @@ ALTER TABLE ONLY coord.agent_logs
 
 ALTER TABLE ONLY coord.agent_questions
     ADD CONSTRAINT agent_questions_pkey PRIMARY KEY (question_id);
+
+
+--
+-- Name: agent_refusal_events agent_refusal_events_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.agent_refusal_events
+    ADD CONSTRAINT agent_refusal_events_pkey PRIMARY KEY (id);
 
 
 --
@@ -24315,6 +24707,14 @@ ALTER TABLE ONLY coord.ci_host_agents
 
 ALTER TABLE ONLY coord.ci_job_observations
     ADD CONSTRAINT ci_job_observations_pkey PRIMARY KEY (repo, job_id);
+
+
+--
+-- Name: ci_node_directives ci_node_directives_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.ci_node_directives
+    ADD CONSTRAINT ci_node_directives_pkey PRIMARY KEY (device_id);
 
 
 --
@@ -25994,6 +26394,14 @@ ALTER TABLE ONLY coord.repo_tenant_bindings
 
 
 --
+-- Name: resource_pressure_stop_events resource_pressure_stop_events_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.resource_pressure_stop_events
+    ADD CONSTRAINT resource_pressure_stop_events_pkey PRIMARY KEY (event_id);
+
+
+--
 -- Name: restack_cascades restack_cascades_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -26263,6 +26671,22 @@ ALTER TABLE ONLY coord.session_run_hourly
 
 ALTER TABLE ONLY coord.session_runs
     ADD CONSTRAINT session_runs_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: session_tenant_activity session_tenant_activity_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.session_tenant_activity
+    ADD CONSTRAINT session_tenant_activity_pkey PRIMARY KEY (agent_session_id, tenant_id);
+
+
+--
+-- Name: session_tenant_defaults session_tenant_defaults_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.session_tenant_defaults
+    ADD CONSTRAINT session_tenant_defaults_pkey PRIMARY KEY (agent_session_id, device_id);
 
 
 --
@@ -26793,6 +27217,14 @@ ALTER TABLE ONLY coord.recurring_agent_versions
 
 ALTER TABLE ONLY coord.recurring_agents
     ADD CONSTRAINT uq_recurring_agents_tenant_name UNIQUE (tenant_id, name);
+
+
+--
+-- Name: resource_pressure_stop_events uq_resource_pressure_stop_events_client_event; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.resource_pressure_stop_events
+    ADD CONSTRAINT uq_resource_pressure_stop_events_client_event UNIQUE (tenant_id, device_id, client_event_id);
 
 
 --
@@ -31781,6 +32213,13 @@ CREATE INDEX idx_edit_verifications_verified_at ON coord.edit_verifications USIN
 
 
 --
+-- Name: idx_error_observations_surface_fp_window; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_error_observations_surface_fp_window ON coord.error_observations USING btree (surface, fingerprint, window_start);
+
+
+--
 -- Name: idx_error_observations_surface_window; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -32850,6 +33289,13 @@ CREATE INDEX idx_pr_check_runs_head_sha ON coord.pr_check_runs USING btree (repo
 
 
 --
+-- Name: idx_pr_check_runs_repo_updated_details; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_pr_check_runs_repo_updated_details ON coord.pr_check_runs USING btree (repo, updated_at DESC) WHERE ((details_url IS NOT NULL) AND (name IS DISTINCT FROM 'Qontinui merge gate'::text));
+
+
+--
 -- Name: idx_pr_dependencies_from; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -32871,10 +33317,24 @@ CREATE INDEX idx_pr_dependencies_to ON coord.pr_dependencies USING btree (to_rep
 
 
 --
+-- Name: idx_pr_events_coord_land_repo_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_pr_events_coord_land_repo_created ON coord.pr_events USING btree (repo, created_at DESC) WHERE ((event_kind = 'state_change'::text) AND (state = 'MERGED'::text) AND (COALESCE((payload ->> 'source'::text), 'coord_land'::text) = 'coord_land'::text));
+
+
+--
 -- Name: idx_pr_events_created_at; Type: INDEX; Schema: coord; Owner: -
 --
 
 CREATE INDEX idx_pr_events_created_at ON coord.pr_events USING btree (created_at);
+
+
+--
+-- Name: idx_pr_events_escalate_matched_repo_pr; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_pr_events_escalate_matched_repo_pr ON coord.pr_events USING btree (repo, pr_number) WHERE ((event_kind = 'predicate_eval'::text) AND ((payload ->> 'block_reason_code'::text) = 'escalate-path-matched'::text));
 
 
 --
@@ -32896,6 +33356,13 @@ CREATE INDEX idx_pr_events_hydration_head_created ON coord.pr_events USING btree
 --
 
 CREATE INDEX idx_pr_events_mergeability_head_created ON coord.pr_events USING btree (repo, pr_number, ((payload ->> 'head_sha'::text)), COALESCE((((payload ->> 'mergeable'::text) = 'false'::text) OR (lower((payload ->> 'merge_state_status'::text)) = 'dirty'::text)), false), created_at) WHERE ((event_kind = ANY (ARRAY['ingest'::text, 'hydration'::text])) AND (payload ? 'head_sha'::text) AND (COALESCE((((payload ->> 'mergeable'::text) = 'false'::text) OR (lower((payload ->> 'merge_state_status'::text)) = 'dirty'::text)), false) OR COALESCE((((payload ->> 'mergeable'::text) = 'true'::text) OR (((payload ->> 'merge_state_status'::text) IS NOT NULL) AND (lower((payload ->> 'merge_state_status'::text)) <> 'unknown'::text))), false)));
+
+
+--
+-- Name: idx_pr_events_merged_repo_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_pr_events_merged_repo_created ON coord.pr_events USING btree (repo, created_at) WHERE (((event_kind = 'ingest'::text) AND (state = 'merged'::text)) OR ((event_kind = 'state_change'::text) AND (state = 'MERGED'::text)));
 
 
 --
@@ -33064,6 +33531,13 @@ CREATE INDEX idx_repo_branches_pr_state ON coord.repo_branches USING btree (pr_s
 --
 
 CREATE INDEX idx_repo_branches_refreshed ON coord.repo_branches USING btree (last_refreshed_at DESC);
+
+
+--
+-- Name: idx_repo_branches_repo_pr; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_repo_branches_repo_pr ON coord.repo_branches USING btree (repo, pr_number) WHERE (pr_number IS NOT NULL);
 
 
 --
@@ -33393,6 +33867,13 @@ CREATE INDEX idx_session_messages_tenant ON coord.session_messages USING btree (
 --
 
 CREATE INDEX idx_session_messages_to_handle ON coord.session_messages USING btree (to_handle) WHERE (acked_at IS NULL);
+
+
+--
+-- Name: idx_session_tenant_activity_tenant_last; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_session_tenant_activity_tenant_last ON coord.session_tenant_activity USING btree (tenant_id, last_at DESC);
 
 
 --
@@ -34051,6 +34532,20 @@ CREATE INDEX ix_account_usage_samples_tenant_hash_sampled ON coord.account_usage
 --
 
 CREATE INDEX ix_agent_action_reports_tenant_created ON coord.agent_action_reports USING btree (tenant_id, created_at DESC);
+
+
+--
+-- Name: ix_agent_refusal_events_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_agent_refusal_events_at ON coord.agent_refusal_events USING btree (at);
+
+
+--
+-- Name: ix_agent_refusal_events_tenant_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_agent_refusal_events_tenant_at ON coord.agent_refusal_events USING btree (tenant_id, at DESC);
 
 
 --
@@ -35090,6 +35585,20 @@ CREATE INDEX ix_recurring_agent_versions_tenant_name ON coord.recurring_agent_ve
 
 
 --
+-- Name: ix_resource_pressure_stop_events_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_resource_pressure_stop_events_observed_at ON coord.resource_pressure_stop_events USING btree (observed_at);
+
+
+--
+-- Name: ix_resource_pressure_stop_events_tenant_device_observed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_resource_pressure_stop_events_tenant_device_observed ON coord.resource_pressure_stop_events USING btree (tenant_id, device_id, observed_at DESC);
+
+
+--
 -- Name: ix_runner_sessions_connected_at; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -35269,6 +35778,13 @@ CREATE INDEX ix_twin_fidelity_observations_computed_at ON coord.twin_fidelity_ob
 --
 
 CREATE INDEX replica_presence_heartbeat_at_idx ON coord.replica_presence USING btree (heartbeat_at);
+
+
+--
+-- Name: uq_agent_action_exceptions_live_key; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_agent_action_exceptions_live_key ON coord.agent_action_exceptions USING btree (tenant_id, action_key) WHERE (removed_at IS NULL);
 
 
 --
@@ -42818,6 +43334,22 @@ ALTER TABLE ONLY coord.overlord_pass_rows
 
 ALTER TABLE ONLY coord.secrets_broker_mints
     ADD CONSTRAINT fk_secrets_broker_mints_op FOREIGN KEY (op_id, tenant_id) REFERENCES coord.secrets_broker_ops(id, tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: session_tenant_activity fk_session_tenant_activity_agent_session; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.session_tenant_activity
+    ADD CONSTRAINT fk_session_tenant_activity_agent_session FOREIGN KEY (agent_session_id) REFERENCES coord.agent_sessions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: session_tenant_defaults fk_session_tenant_defaults_agent_session; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.session_tenant_defaults
+    ADD CONSTRAINT fk_session_tenant_defaults_agent_session FOREIGN KEY (agent_session_id) REFERENCES coord.agent_sessions(id) ON DELETE CASCADE;
 
 
 --

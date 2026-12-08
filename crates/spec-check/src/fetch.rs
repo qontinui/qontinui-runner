@@ -172,6 +172,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn refusal() -> CanonicalHashError {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refused for the test"))
+            }
+        }
+        // Built without naming a variant: they differ between qontinui-types
+        // revisions and this crate must compile against both.
+        qontinui_types::canonical_hash::canonical_hash(&Unserializable).unwrap_err()
+    }
+
     fn well_formed_raw(timestamp_ms: i64) -> serde_json::Value {
         json!({
             "timestamp": timestamp_ms,
@@ -354,9 +366,7 @@ mod tests {
     }
 
     fn refusing_hasher(_: &serde_json::Value) -> Result<String, CanonicalHashError> {
-        Err(CanonicalHashError::Canonicalize(
-            "refused for the test".to_string(),
-        ))
+        Err(refusal())
     }
 
     #[test]

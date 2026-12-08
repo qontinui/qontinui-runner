@@ -70,5 +70,9 @@
    ],
    "why": "a typed /loop tick that declines arms a keepalive"
   }
- ]
+ ],
+ "widening": {
+  "reviewed_against": "architecture §2.4 keepalive row and §2.1 S; the 2.1.332 bundle's useScheduledTasks arming (CR-1)",
+  "evidence": "E-CR1 keep, keep2, keep4 (typed or flag-off declines arm nothing; mutations typed_tick_arms, no_flag_gate caught)"
+ }
 }
