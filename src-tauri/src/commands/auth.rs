@@ -1939,7 +1939,7 @@ fn miss_saw_dead_slots(cause: &crate::auth::NoCredential) -> (bool, bool) {
         N::Slot(s) => (dead(s), false),
         N::DefaultBindingFallback { own, legacy } => (dead(own), dead(legacy)),
         N::DefaultBindingClaimMismatch { own, .. } => (dead(own), false),
-        N::UnresolvedOnMultiBound { .. } => (false, false),
+        N::UnresolvedOnMultiBound { .. } | N::Unbacked { .. } => (false, false),
     }
 }
 
