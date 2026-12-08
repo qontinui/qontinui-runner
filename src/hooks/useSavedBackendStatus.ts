@@ -11,8 +11,10 @@
  *     (`SignInTargetLine`), use neither `retry` nor `reading`, and call
  *     `refresh()` when one of their sign-ins settles, or a held sign-in is
  *     dropped without running (`useRefreshOnSettle`): `finalize_signed_in`
- *     rewrites the saved backend URL without emitting `web-integration-changed`,
- *     and a dropped hold's own reads found the status unbounded. Their clicks decide the target afresh
+ *     does emit `web-integration-changed` after rewriting the saved backend
+ *     URL, but the settle re-read makes the status current by the time the
+ *     sign-in settles rather than whenever the event lands, and a dropped
+ *     hold's own reads found the status unbounded. Their clicks decide the target afresh
  *     through `resolveSignInDecision("gate")`, never from this hook.
  *
  * Returned fields (two stale-status readings, named, never a mode flag):
@@ -202,9 +204,10 @@ export function useSavedBackendStatus<T extends SavedBackendStatus = SavedBacken
  * fallback hold exists. Two edges fire, each once:
  *
  *   - SETTLE — `busy` goes true → false with no hold. Why: `finalize_signed_in`
- *     rewrites `web_integration.backend_url` to the URL it signed in against
- *     and emits no `web-integration-changed`, so the status read before the
- *     sign-in is stale once it settles. A withheld click also drops `busy`,
+ *     rewrites `web_integration.backend_url` to the URL it signed in against,
+ *     so the status read before the sign-in is stale once it settles; the
+ *     event it emits afterwards may land after the settle, so the re-read is
+ *     issued at the settle itself. A withheld click also drops `busy`,
  *     but sets the hold in the same update, so it fires nothing — no sign-in
  *     ran.
  *   - RELEASE — `held` goes true → false while idle before AND after (the

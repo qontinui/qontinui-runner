@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 114 | 115 | 96 | 18 | 0 | 0 |
+| `os_bound_tooling` | 115 | 116 | 96 | 18 | 1 | 0 |
 
 ## `repo_layout` (66 rows)
 
@@ -107,6 +107,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/step_executor/handlers/ui_bridge.rs` | `UiBridgeHandler::execute` | `.unwrap_or("http://localhost:3001");` | 1 | unreviewed |
 | `src/step_output/script_emitter.rs` | `build_prompt_split` | `"outputPreview: \"State Recv-Q Send-Q Local Address:Port Peer Address:Port\\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:*\\nLISTEN 0 128 *:443 *:*\\...` | 1 | unreviewed |
 | `src/unified_workflow_executor/phase_helpers.rs` | `compute_embedding_sync` | `.post("http://127.0.0.1:8001/api/embeddings/compute-text")` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. |
+| `src/validation/structured_output.rs` | `detect_backend` | `base_url: "http://localhost:8000".to_string(),` | 1 | unreviewed — Moved key, not a new assumption: the same row stood unreviewed under src/workflow_generation/structured_output.rs until plan 2026-11-19-delete-the-runner-ai-workflow-loop-engine Phase 1 moved the file verbatim (R100) to src/validation/. Not yet triaged; unreviewed count unchanged. |
 | `src/workflow_generation/discovery_tools.rs` | `execute_test_api` | `test_urls.push(format!("http://localhost:8000{}", endpoint));` | 1 | unreviewed |
 | `src/workflow_generation/evaluation/mod.rs` | `detect_target_family` | `if json.contains("localhost:1420") \|\| json.contains("localhost:3001") {` | 1 | unreviewed |
 | `src/workflow_generation/generator.rs` | `generate_workflow` | `let targets_web = stage_json.contains("localhost:3001")` | 1 | unreviewed |
@@ -120,7 +121,6 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/workflow_generation/meta_workflow.rs` | `build_specification_meta_prompt` | `- 'assumptions': list of assumptions you're making (e.g., "Project uses TypeScript", "Frontend runs on localhost:3001")` | 1 | unreviewed |
 | `src/workflow_generation/meta_workflow.rs` | `build_verification_review_prompt` | `15. **Web app SDK verification**: If the workflow targets a web app (localhost:3001, localhost:1420) AND verifies interactive UI behavior...` | 1 | unreviewed |
 | `src/workflow_generation/specification.rs` | `build_specification_prompt` | `- 'assumptions': list of assumptions you're making (e.g., "Project uses TypeScript", "Frontend runs on localhost:3001")` | 1 | unreviewed |
-| `src/workflow_generation/structured_output.rs` | `detect_backend` | `base_url: "http://localhost:8000".to_string(),` | 1 | unreviewed |
 
 ## `supervisor_dependency` (57 rows)
 
@@ -245,7 +245,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (114 rows)
+## `os_bound_tooling` (115 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -265,7 +265,7 @@ _No hits._
 | `src/check_executor/analyzers/security/patterns.rs` | `const CMD_INJECTION_RUST` | `pattern: r#"Command::new\s*\(\s*['\"](?:sh\|bash\|cmd\|powershell)['\"]"#,` | 1 | unreviewed |
 | `src/ci_node/executor.rs` | `spawn_step_child` | `let mut shim = build_step_command("cmd.exe", &argv);` | 1 | unreviewed |
 | `src/ci_node/services.rs` | `reap_blocking` | `spawn("cmd.exe", &shim_argv)` | 1 | unreviewed |
-| `src/ci_node/tools.rs` | `run_capture_env` | `let mut shim = build("cmd.exe", &argv_ref, path_dir, envs);` | 1 | unreviewed |
+| `src/ci_node/tools.rs` | `run_capture_env` | `let mut shim = build("cmd.exe", &argv_ref, path_dir, policy, envs);` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `is_drive_rooted` | `cfg(windows)-only fn 'is_drive_rooted' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `resolve_subst_once` | `cfg(windows)-only fn 'resolve_subst_once' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `rewrite_msys_root` | `cfg(windows)-only fn 'rewrite_msys_root' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
@@ -309,6 +309,7 @@ _No hits._
 | `src/install_effects_producer/intercept/shim_materializer.rs` | `exe_shadow_needed` | `cfg(windows)-only fn 'exe_shadow_needed' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/install_effects_producer/intercept/shim_materializer.rs` | `locate_stub_exe` | `cfg(windows)-only fn 'locate_stub_exe' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/mcp/ai_session.rs` | `const AI_SESSION_SUPERVISOR_RESTART_RECIPE` | `From Windows PowerShell spell it 'curl.exe' (bare 'curl' there is an alias of 'Invoke-WebRequest'), or use 'Invoke-RestMethod -Method Pos...` | 1 | unreviewed |
+| `src/mcp/test_fixtures/pending_message_seam.rs` | `pane_command` | `"cmd.exe".to_string(),` | 1 | dev_only_surface — The debug-build test seam's bare-shell pane (POST /ui-bridge/test/open-bound-terminal): cmd.exe on Windows, sh elsewhere — a cfg!(windows) branch with a non-Windows sibling, compiled only under debug_assertions / the test-fixtures feature. |
 | `src/mcp/ui_bridge/screenshots.rs` | `capture_webview_contents` | `cfg(windows)-only fn 'capture_webview_contents' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/mcp/ui_bridge/screenshots.rs` | `read_capture_stream` | `cfg(windows)-only fn 'read_capture_stream' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/playwright/executor.rs` | `run_script` | `"Running Playwright via cmd.exe in dir {}: {}",` | 1 | unreviewed |
