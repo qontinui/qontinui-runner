@@ -658,8 +658,15 @@ fn read_from(cell: &Mutex<Option<PublishedReadiness>>, now: Instant) -> Readines
 /// is the census's own view of that plane's processes, which
 /// `build_verdict` counts through `live_claude.ai_plane`. Drain state is
 /// reported but never feeds `safe_to_restart`.
-pub fn census_verdict(report: &TrackingHealthReport, now_ms: i64) -> RestartReadiness {
-    restart_readiness::build_verdict(
+///
+/// `held` is the unattended spawn gate's waiter count
+/// ([`crate::unattended_spawn_gate::held_now`]), folded in exactly as
+/// `GET /restart-readiness` folds it. Both publish into the same snapshot and
+/// the newest wins, so an unfolded census verdict would overwrite the
+/// handler's folded one and let the watchdog read `safe_to_restart` while
+/// work waits in the gate.
+pub fn census_verdict(report: &TrackingHealthReport, now_ms: i64, held: usize) -> RestartReadiness {
+    let verdict = restart_readiness::build_verdict(
         Some(restart_readiness::terminal_plane_from(report, &[], now_ms)),
         Some(restart_readiness::headless_plane_from(report)),
         Some(restart_readiness::holder_plane_from(report)),
@@ -688,7 +695,8 @@ pub fn census_verdict(report: &TrackingHealthReport, now_ms: i64) -> RestartRead
             note: "the background census does not consult coord; every live process blocks"
                 .to_string(),
         },
-    )
+    );
+    restart_readiness::fold_unattended_gate(verdict, held)
 }
 
 /// Publish the verdict over a completed background census pass. Called by
@@ -697,7 +705,11 @@ pub fn census_verdict(report: &TrackingHealthReport, now_ms: i64) -> RestartRead
 /// `observed_at` is when the census pass began observing the process table —
 /// the snapshot's age and ordering are measured from it, not from publish.
 pub fn publish_census_report(report: &TrackingHealthReport, observed_at: Instant) {
-    let v = census_verdict(report, chrono::Utc::now().timestamp_millis());
+    let v = census_verdict(
+        report,
+        chrono::Utc::now().timestamp_millis(),
+        crate::unattended_spawn_gate::held_now(),
+    );
     publish_into(
         &LAST_READINESS,
         PublishedReadiness {
@@ -1260,7 +1272,7 @@ mod tests {
     #[test]
     fn snapshot_empty_withholds() {
         let now = 1_800_000_000_000;
-        let v = census_verdict(&empty_report(now), now);
+        let v = census_verdict(&empty_report(now), now, 0);
         assert!(v.safe_to_restart, "{}", v.reason);
         let cell = Mutex::new(None);
         let stamp = Instant::now();
@@ -1272,18 +1284,37 @@ mod tests {
     }
 
     #[test]
+    fn census_snapshot_with_work_held_in_the_unattended_gate_keeps_alive() {
+        // An otherwise idle census must not publish `safe_to_restart` while an
+        // unattended spawn waits in the gate: the census snapshot replaces the
+        // handler's folded one, so an unfolded verdict here would let the
+        // watchdog withhold the keepalive over a held continuation.
+        let now = 1_800_000_000_000;
+        let v = census_verdict(&empty_report(now), now, 1);
+        assert!(!v.safe_to_restart, "{}", v.reason);
+        assert_eq!(v.unattended_gate_held, 1);
+        let cell = Mutex::new(None);
+        let stamp = Instant::now();
+        publish_into(&cell, entry(stamp, v.safe_to_restart));
+        assert_ne!(
+            watchdog_decision(true, true, 0, &read_from(&cell, stamp)),
+            WatchdogDecision::Withhold
+        );
+    }
+
+    #[test]
     fn snapshot_with_session_keeps_alive() {
         let now = 1_800_000_000_000;
         let mut report = empty_report(now);
         report.terminal_hosted = vec![live_process(4242)];
         report.live_claude_total = 1;
-        let v = census_verdict(&report, now);
+        let v = census_verdict(&report, now, 0);
         assert!(!v.safe_to_restart, "{}", v.reason);
 
         let mut ai_report = empty_report(now);
         ai_report.ai_plane = vec![live_process(4343)];
         ai_report.live_claude_total = 1;
-        assert!(!census_verdict(&ai_report, now).safe_to_restart);
+        assert!(!census_verdict(&ai_report, now, 0).safe_to_restart);
 
         let cell = Mutex::new(None);
         let stamp = Instant::now();
