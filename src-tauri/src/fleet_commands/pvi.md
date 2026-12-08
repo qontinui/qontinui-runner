@@ -386,18 +386,11 @@ useful to do in parallel while it runs). Use the default general-purpose
 agent type — it needs `Write` access to create the plan file, which the
 dedicated `Plan` agent type does not have.
 
-**Pass `effort` on that Agent call** (served policy `production-and-cost`
-`spawn-effort-profiles`). Writing a plan is research, so pass the effort of the
-`research` profile in `agent_playbook/spawn-effort-profiles`. Read the playbook
-with `/policy get agent_playbook spawn-effort-profiles`; never take the level
-from this file or from memory. If the playbook cannot be read, pass no `effort`
-and say so in Step 4's report. Never guess a level. If the Agent tool has no
-`effort` parameter (it has none while `CLAUDE_CODE_EFFORT_LEVEL` is set), pass
-none and say so in the same report. `/pvi` is mixed work, so the
-SESSION itself stays on the `implementation` profile. Its research runs in this
-subagent, and in a Workflow agent passing `opts.effort` where the session has a
-Workflow tool and the step fans out. The implementing half (Step 3 →
-`/vet-imp`) follows the same rule for every subagent it spawns.
+**Effort and ultracode for that Agent call, and for every Agent call, Workflow
+agent or continuation the implementing half (Step 3 → `/vet-imp`) spawns:**
+read `agent_playbook/spawn-effort-profiles` (`/policy get agent_playbook
+spawn-effort-profiles`, in the tenant that owns the repo) and apply it. This
+file sets no level.
 
 Prompt it with something self-contained along these lines:
 
@@ -580,7 +573,7 @@ required or the probe cannot tell — cuts a fresh branch, opens a new PR with
 wants `coord_create_pr` sets `LAND_PLAN_STAMP_NO_PR=1` — the helper then pushes
 and reads back the branch, prints it, and opens nothing — and opens the PR
 itself in `/implement-plan` Step 4.5b's served door order (the runner's
-loopback door sits between the coord door and the `gh` fallback). It never
+loopback door sits between the coord door and the `gh` fallback). When stderr carries a `SUPERSEDES_SUFFIX` line, append its value (it begins with a space; keep it) to the title you open the PR with; when it carries a `SUPERSEDES_BODY_LINE` line, put that line's value on its own paragraph just above the body's `Plan:` line. A `PROPOSED` stamp that declares supersession (its title ends `(supersedes #…)`, including a suffix you appended from `SUPERSEDES_SUFFIX`, or its body carries the `Supersedes (earlier stamps of this plan by this session)` line) obliges you to park each named predecessor and register its close, per `git-operations` `park-the-predecessor-while-its-successor-is-in-flight`. It never
 pushes to an existing branch. A non-zero exit means the plan is NOT published —
 report it. On `PROPOSED`, READ the PR back — `gh pr list --repo <owner/repo>
 --head <branch> --state all --json number,url,state,headRefOid` for the branch

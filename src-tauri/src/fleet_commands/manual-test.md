@@ -452,7 +452,7 @@ read the status, do not just grep the JSON:
 | `0` | PASS — no gated finding at or above `--fail-on`, and every `--expect` met |
 | `1` | usage error — a bad argument, a malformed `--expect`, or an `--expect` naming a capture the run never takes, each refused before the browser launches; or, after the capture, an analyzer usage or parse error (an assertion missing its `elements` field among them) or an unreadable frame decision |
 | `2` | **GATE FAILED** — real findings in `captures[].gatedFindings`, each naming the offending element ids; or an unmet `--expect`: an `expectation_unmet` finding in that capture's `expectationFindings` (its `elements` is empty when no element carried the text) and `met: false` on its entry in the document's `expectations` |
-| `3` | **CAPTURE FAILURE** — the page was never observed, or a step could not be performed, or an `--expect` names a state that was never captured. This is never a pass. |
+| `3` | **CAPTURE FAILURE** — the page was never observed, or a step could not be performed, or an `--expect` names a state that was never captured, or a capture's element registry was **empty**: a `CAPTURE FAILURE TYPE:` stderr line then names `registry_unsettled` (`registration.everHadRegistrations` is `false`, or not reported, or present but not a boolean, or `registration` itself is present but not an object) or `registry_emptied` (the page unregistered every element); when captures fail differently, that ONE line carries every distinct type, comma-joined in the order the captures failed (`registry_unsettled,registry_emptied`), so test it for membership, not equality. No `registry_unsettled` shape names a known cause: ui-bridge sets `everHadRegistrations` true when any element registers and resets it only on a full registry clear, so `false` is EITHER a snapshot that beat the registry scan OR a page holding nothing the registry registers. Pass `--no-initial` when the page legitimately starts empty, so no capture runs before the step that populates it. A run with **no `--step`** takes its one `page` capture with no `initial` before it, so `--no-initial` changes nothing there: add a registry wait, `--no-initial --step 'pageEvaluate {"expression":"<a promise that resolves once the registry count holds>"}' --capture page`, and read the step's value in `stepResults` before trusting the capture (a wait that resolves on its timeout is a successful step, so nothing else reports it). A registry wait fixes only the scan race: when it still ends on an empty registry, no wait will help, so check that the URL is the page you meant and that the page registers elements, since the script observes a page only through them. `--settle-timeout` and `--expect-selector` are DOM-level waits inside inject-cli and do not wait on the registry. This is never a pass. |
 | `4` | no `vision-audit` at the pinned SHA (the error prints the build command) |
 | `127` | local environment fault |
 
@@ -483,6 +483,24 @@ Notes that matter, all of them measured:
   exits 0. The script treats that as a capture failure (exit 3) — because the
   state analyzed would not be the state requested, and reporting findings
   against it would be a confidently wrong answer.
+- **A layout verdict is only about the width it was taken at.** `--viewport
+  <WxH>` (e.g. `--viewport 390x844`) picks that width; omitted, the injector's
+  own default stands and the verdict stamps `viewport: null`, which means
+  UNKNOWN rather than a width anybody chose. A shell with phone, tablet and
+  desktop layouts has three answers and a run that does not name its width
+  cannot be compared with another one, so **state the width you measured at**.
+  Two consequences worth knowing before you use it:
+  - `--baseline-dir` is scoped to `<dir>/<WxH>` whenever a viewport is given,
+    because `no_layout_shift_since` cannot tell a regression from a resize. The
+    leaf is created on demand, so the FIRST run at a new width has no reference
+    and the analyzer correctly reports `no baselines registered` — the verdict
+    carries `baselineDir` and `baselineEmpty` so that is readable without
+    parsing the prose note.
+  - The shape is validated here, not by the CLI, so a typo is a usage error
+    rather than "the page was never observed". What this side cannot see is an
+    **inject-cli that predates the flag**: that rejects a well-formed value and
+    lands on exit 3, and the capture-failure message says so. Re-run without
+    `--viewport` to tell the two apart.
 - **`analyze` is the default and needs no spec.** `vision-audit assert` is
   opt-in (`--assertions <file>`, plus `--baseline-dir` for
   `no_layout_shift_since`) and presupposes an authored spec against known element
@@ -558,7 +576,9 @@ Select it with:
 This is the copy-paste path that produced a live, drivable, authenticated tab on
 the prod relay. It supersedes the "no authed web surface" blocked-task note that
 `/manual-test-loop` carried through iterations 2 and 3. **Run it as-is; do not
-re-derive it.** The four ingredients that were previously wrong or missing are
+re-derive it.** Run the whole fence (steps 1-6) in one shell with the tool's maximum timeout
+(600000 ms), and never while another run of the same account is live, on any
+deployment or machine: the fence's own comments at step 5 say why. Report `teardown_run`'s co-pilot line, and that the tab was taken as ours on necessary evidence, not proof. The four ingredients that were previously wrong or missing are
 called out inline — each was an independent blocker. The `-p playwright` peer
 below is **Playwright-as-host** — it only gives the UI Bridge a headless browser
 to attach to, never a locator to assert with; the full split is the
@@ -633,6 +653,15 @@ fi
 #    token comes back as a flat `UNAUTHENTICATED`, which reads exactly like a
 #    bad token.
 #
+#    WHY THIS ACCOUNT'S BEARER, not the device JWT. The relay budgets per
+#    principal (KB `ui-bridge.md` → "The deployed relay's budget belongs to a
+#    principal") and keys a user bearer's bucket on that user's own id
+#    (`route.ts` `callerRateLimitKey`), so these calls spend only tester2's
+#    budget, never the human operator's. A coord device JWT would bill its own
+#    `dev:` lane, but it sees and drives ONLY its paired operator's tabs
+#    (`_auth.ts`, the device path) — it cannot reach tester2's tab at all, and
+#    an unfiltered tab pick under it would land on one of the operator's own.
+#
 #    BOTH HALVES of the credential travel in FILES, never on curl's argv:
 #    process cmdlines are world-readable on this multi-session machine, so every
 #    peer session could otherwise read them out of the process list. The token
@@ -649,6 +678,7 @@ fi
 #    Minting and staging are ONE function on purpose — every call below reads
 #    $IDT_HDRP, so a bare re-mint of $IDT would change nothing and keep sending
 #    the EXPIRED token.
+rm -f "${MINT_BODY:-}" "${IDT_HDR:-}"   # a same-shell re-run does not strand the previous files
 MINT_BODY=$(mktemp) || { echo "mktemp failed — cannot stage the password off argv"; exit 1; }
 IDT_HDR=$(mktemp)   || { echo "mktemp failed — cannot stage the token off argv"; exit 1; }
 # ONE trap covering BOTH files. A second `trap … EXIT` REPLACES this one rather
@@ -686,13 +716,160 @@ refresh_idt() {
 }
 refresh_idt || exit 1
 
-# ── 3. CO-PILOT PREFERENCE (once per account — THE step everyone misses).
+# ── 3. CO-PILOT PREFERENCE (THE step everyone misses).
 #    Without it the login succeeds, the consent modal never renders,
 #    CommandRelayListener never mounts, and `GET /tabs` returns 0 tabs. That
 #    zero-tabs reading was previously misdiagnosed as "no operator tab parked".
-curl -s -m 20 -X PUT -H @"$IDT_HDRP" -H "Content-Type: application/json" \
-  -d '{"ui_bridge_co_pilot_enabled": true}' \
-  "https://api.qontinui.io/api/v1/users/me/preferences"
+#    It is the ACCOUNT's durable state, so leave it as found: read it first,
+#    set it only if it reads false, and record the duty to restore it in a FILE
+#    before the write: the fence can die before step 6, and a deferred restore
+#    waits for a later run, so a shell variable would not do.
+#
+#    The tab reads below go through the typed envelope reader the
+#    command-scripts skill carries: an absent key prints NOTHING on stdout, an
+#    `UNKNOWN:` line on stderr, and exits 3, so a misread body is UNKNOWN, never
+#    "no tabs". It is resolved BEFORE the preference write, so a box without it
+#    stops with nothing changed.
+command_script() {  # print the path of helper $CS_REL, carried by the command-scripts skill
+  local d="$PWD" c
+  while :; do
+    c="$d/.claude/skills/command-scripts/_scripts/$CS_REL"
+    [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+    [ "$d" = / ] && break; d=$(dirname "$d")
+  done
+  c="$HOME/.claude/skills/command-scripts/_scripts/$CS_REL"
+  [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+  echo "command-scripts: _scripts/$CS_REL not found in .claude/skills/command-scripts/ under $PWD, any parent of it, or $HOME -- the command-scripts skill is not provisioned here" >&2
+  return 1
+}
+ENV_PY=$(CS_REL=lib/envelope.py command_script) || { echo "STOP: no envelope reader on this box — nothing written"; exit 1; }
+command -v cygpath >/dev/null 2>&1 && ENV_PY=$(cygpath -m "$ENV_PY")
+EDIR=$(dirname "$ENV_PY")
+# Prints UNKNOWN on any read failure: an empty answer would read as "no tabs".
+# The reader prints `data.connectedTabs` (SSE tabs), `data.parkedTabs` (a tab
+# mid-reconnect; a relay at ui-bridge 0.51.0 or later always serves it) and
+# `data.wsClientIds` (WebSocket tabs) as JSON or nothing at all; anything but
+# three lists of ids (nothing, `null`, another shape) is UNKNOWN.
+tabs_now() {
+  local health c p w
+  health=$(curl -s -m 10 -H @"$IDT_HDRP" "https://qontinui.io/api/ui-bridge/health")
+  c=$(printf '%s' "$health" | python "$EDIR/envelope.py" require --door relay-health --key data.connectedTabs)
+  p=$(printf '%s' "$health" | python "$EDIR/envelope.py" require --door relay-health --key data.parkedTabs)
+  w=$(printf '%s' "$health" | python "$EDIR/envelope.py" require --door relay-health --key data.wsClientIds)
+  C="$c" P="$p" W="$w" python -c "import os,json
+def ids(s):
+    try: t=json.loads(s)
+    except Exception: return None
+    return t if isinstance(t, list) and all(isinstance(x, str) for x in t) else None
+c=ids(os.environ['C']); p=ids(os.environ['P']); w=ids(os.environ['W'])
+print('UNKNOWN' if None in (c, p, w) else ','.join(dict.fromkeys(c+p+w)))" || echo UNKNOWN
+}
+# Tabs of this account that exist BEFORE we park ours, so step 5 can take
+# exactly the one that appears after it. Read BEFORE the preference write, so an
+# unreadable list stops the run with nothing changed.
+# Only a gated relay filters /health to this account: without a bearer it must
+# answer 401. Any other answer (200 from an ungated relay, or no answer) stops
+# here, because the tab list would not be this account's.
+GATE_CODE=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://qontinui.io/api/ui-bridge/health")
+[ "$GATE_CODE" = 401 ] || { echo "STOP: the relay's /health answered ${GATE_CODE:-nothing} without a bearer, not 401: its tab list is not this account's — nothing written"; exit 1; }
+BEFORE_TABS=$(tabs_now)
+[ "$BEFORE_TABS" = UNKNOWN ] && { echo "STOP: cannot read this account's tabs before parking — nothing written"; exit 1; }
+# The preference is read and written through the same typed reader: an answer's
+# `ui_bridge_co_pilot_enabled` must be a JSON boolean, and anything else (absent,
+# null, a number, an unreadable body) is UNKNOWN. The write's own answer is read
+# too, so a refused write is seen at once, not as a tab that never registers.
+as_bool() { python -c "import sys
+v=sys.stdin.read().strip()
+print(v if v in ('true','false') else 'UNKNOWN')"; }
+read_copilot_pref() {   # prints true | false | UNKNOWN
+  curl -s -m 20 -H @"$IDT_HDRP" "https://api.qontinui.io/api/v1/users/me/preferences" \
+    | python "$EDIR/envelope.py" require --door 'GET /api/v1/users/me/preferences' --key ui_bridge_co_pilot_enabled \
+    | as_bool
+}
+set_copilot_pref() {    # PREF_TO=true|false set_copilot_pref; prints what the write's answer says: true | false | UNKNOWN
+  curl -s -m 20 -X PUT -H @"$IDT_HDRP" -H "Content-Type: application/json" \
+    -d "{\"ui_bridge_co_pilot_enabled\": $PREF_TO}" "https://api.qontinui.io/api/v1/users/me/preferences" \
+    | python "$EDIR/envelope.py" require --door 'PUT /api/v1/users/me/preferences' --key ui_bridge_co_pilot_enabled \
+    | as_bool
+}
+# One duty file per account on this box: a deferred restore (step 6) waits for
+# the next run of the account on this box; a run on another box does not see it.
+# The name hashes the account with the python this recipe already needs, and an
+# empty hash refuses the write.
+COPILOT_ACCT=$(E="$EMAIL" python -c 'import hashlib,os; print(hashlib.sha256(os.environ["E"].encode()).hexdigest()[:16])')
+[ -n "$COPILOT_ACCT" ] || { echo "STOP: cannot derive the co-pilot duty file's name — nothing written"; exit 1; }
+COPILOT_DUTY="$HOME/.qontinui/manual-test/copilot-restore-$COPILOT_ACCT.json"
+
+# Per-run state the teardown reads, reset here so a same-shell re-run never
+# signals the previous run's PID or excludes its tab. login-web's result goes to
+# a PRIVATE per-run directory: a fixed park.json in a shared cwd would let a
+# concurrent run's result pass step 5's checks.
+PARK_PID=; TAB=; PARK_DIR=; PARK_DIRP=; COPILOT_WROTE=
+
+# ── TEARDOWN, as a function so every STOP after the write (steps 3 and 5) runs
+#    the SAME teardown in the same shell (it needs refresh_idt, tabs_now and
+#    $COPILOT_DUTY). It kills the parked tab, then restores the co-pilot
+#    preference if a run of this account turned it on. It DEFERS while another
+#    live tab of the account exists (turning it off would unmount that tab's
+#    listener mid-run); our own tab may linger in the tab list after its
+#    browser dies, so a tab whose id this run knows does not count. A preference that already reads false
+#    is a met duty, and a duty older than 24 h is reported, never acted on (the
+#    preference may have been turned on deliberately since). It keeps the duty
+#    file on any residue, and returns 1 then, so name the file in the report.
+teardown_run() {
+  # Signal PARK_PID only while it still names the login-web harness: bash frees
+  # an exited child's PID at once, so the number may name another process.
+  if [ -n "${PARK_PID:-}" ] && tr '\0' ' ' 2>/dev/null < "/proc/$PARK_PID/cmdline" | grep -q ui-bridge-login-web; then
+    kill "$PARK_PID" 2>/dev/null
+  elif [ -n "${PARK_PID:-}" ]; then
+    echo "park PID $PARK_PID does not name a login-web process (it exited, or was reused) — not signalled"
+  fi
+  [ -n "${PARK_DIR:-}" ] && rm -f -- "$PARK_DIR/park.json" "$PARK_DIR/park.log" && rmdir -- "$PARK_DIR" 2>/dev/null
+  [ -s "$COPILOT_DUTY" ] || { echo "co-pilot: no restore duty for this account"; return 0; }
+  refresh_idt || { echo "co-pilot restore NOT attempted (no fresh IdToken); duty kept at $COPILOT_DUTY — report it as residue"; return 1; }
+  if [ "$(read_copilot_pref)" = false ]; then rm -f "$COPILOT_DUTY"; echo "co-pilot preference already reads false — duty met"; return 0; fi
+  # Before WRITING false, a duty older than 24 h is reported, not acted on: the
+  # preference may have been turned on deliberately since.
+  DUTYP=$COPILOT_DUTY; command -v cygpath >/dev/null 2>&1 && DUTYP=$(cygpath -m "$COPILOT_DUTY")
+  DUTY="$DUTYP" python -c "import datetime,json,os,sys
+try:
+  w=json.load(open(os.environ['DUTY'])).get('written_at')  # envelope-ok: this run's own duty file, not a fleet door
+  t=datetime.datetime.strptime(w,'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+  sys.exit(0 if (datetime.datetime.now(datetime.timezone.utc)-t).total_seconds()<86400 else 1)
+except Exception: sys.exit(1)" || {
+    echo "co-pilot restore NOT attempted: the duty at $COPILOT_DUTY is older than 24 h (or unreadable), so the preference may have been turned on deliberately since — check it, then delete the file. Report it as residue."; return 1; }
+  # UNKNOWN (an unreadable tab list) defers too: it may hide a live tab.
+  # When THIS run wrote the duty, the preference read false at the pre-launch
+  # read. A tab in BEFORE_TABS is then a zombie, or a tab whose listener mounted
+  # under an earlier true and lasts only until its next preference refetch.
+  # Restoring false returns either to the state it was found in, so neither
+  # defers the restore.
+  [ "${COPILOT_WROTE:-}" = 1 ] && SKIP="${TAB:-},${BEFORE_TABS:-}" || SKIP="${TAB:-}"
+  OTHERS=$(NOW="$(tabs_now)" SKIP="$SKIP" python -c "import os
+now=os.environ['NOW']
+skip=set(os.environ['SKIP'].split(','))-{''}
+print(now if now=='UNKNOWN' else ','.join(t for t in now.split(',') if t and t not in skip))") || OTHERS=UNKNOWN
+  if [ "$OTHERS" = UNKNOWN ]; then echo "co-pilot restore DEFERRED (the tab list is UNKNOWN, which may hide a live tab); duty kept at $COPILOT_DUTY"; return 1; fi
+  if [ -n "$OTHERS" ]; then echo "co-pilot restore DEFERRED (other live tabs: $OTHERS); duty kept at $COPILOT_DUTY"; return 1; fi
+  SET=$(PREF_TO=false set_copilot_pref); AFTER=$(read_copilot_pref)   # the read-back decides; the write's answer is reported
+  if [ "$AFTER" = false ]; then rm -f "$COPILOT_DUTY"; echo "co-pilot preference restored (read back false)"
+  else echo "co-pilot restore NOT confirmed (write answered: $SET, read back: $AFTER); duty kept at $COPILOT_DUTY — report it as residue"; return 1; fi
+}
+
+case "$(read_copilot_pref)" in
+  true)  echo "co-pilot already on — no write (an earlier run's $COPILOT_DUTY, if present, still stands)";;
+  false) mkdir -p "$(dirname "$COPILOT_DUTY")" \
+           && printf '{"restore_to":false,"written_at":"%s"}\n' "$(date -u +%FT%TZ)" > "$COPILOT_DUTY" \
+           || { echo "could not record the co-pilot restore duty — not writing the preference"; exit 1; }
+         COPILOT_WROTE=1
+         SET=$(PREF_TO=true set_copilot_pref); AFTER=$(read_copilot_pref)
+         if [ "$AFTER" != true ]; then
+           echo "STOP: the co-pilot preference did not read back true after the write (the write answered: $SET, read back: $AFTER)"; teardown_run; exit 1
+         fi;;
+  *)     echo "co-pilot preference UNKNOWN (unreadable) — not writing a value we cannot restore"; exit 1;;
+esac
+PARK_DIR=$(mktemp -d) || { echo "STOP: mktemp failed"; teardown_run; exit 1; }
+PARK_DIRP=$PARK_DIR; command -v cygpath >/dev/null 2>&1 && PARK_DIRP=$(cygpath -m "$PARK_DIR")
 
 # ── 4. PARK AN AUTHED TAB. --post-login-click grants the per-session consent;
 #    --keep-open parks it. MSYS_NO_PATHCONV=1 keeps --success a URL path.
@@ -701,23 +878,104 @@ MSYS_NO_PATHCONV=1 UIB_LOGIN_EMAIL="$EMAIL" UIB_LOGIN_PASSWORD="$PASS" \
   $LOGIN_WEB --url "https://qontinui.io/login?next=%2Fbuild%2Fworkflows" \
   --success /build/workflows \
   --post-login-click "[data-testid='co-pilot-consent-allow']" --keep-open \
-  > park.json 2> park.log &
+  > "$PARK_DIR/park.json" 2> "$PARK_DIR/park.log" &
 PARK_PID=$!
 # park.json must show ok:true AND postLoginClicked:true. postLoginClicked:false
-# means step 3 did not take — fix that, do not retry the login.
+# means step 3 did not take — fix that, do not retry the login. Step 5 checks it.
 
 # ── 5. CAPTURE OUR TAB ID and drive. Registration lands ~10-20s after the
-#    consent click.
-TAB=$(curl -s -H @"$IDT_HDRP" "https://qontinui.io/api/ui-bridge/health" \
-  | python -c "import sys,json; print((json.load(sys.stdin)['data']['connectedTabs'] or [''])[-1])")
-curl -s -H @"$IDT_HDRP" "https://qontinui.io/api/ui-bridge/control/snapshot?tabId=$TAB"
-curl -s -X POST -H @"$IDT_HDRP" -H "Content-Type: application/json" \
+#    consent click. Ours is THE tab that appeared after step 4 — never "the
+#    last connected tab", which can be another run's. Two new tabs means
+#    another run of this account is live: stop rather than guess. A single new
+#    tab can still be another run's that registered before ours, so the first
+#    one seen is confirmed over a window that ends 30-90 s later: it is taken
+#    only if it is still the only new tab then.
+#    ONE RUN PER ACCOUNT AT A TIME, on any deployment and any machine. tester2
+#    is shared, and two things below assume no other live run of it: telling our
+#    tab from another run's (a tab absent from the pre-launch read, taken before
+#    the preference write, and still the only new one 30 s later, is taken as
+#    ours: necessary evidence, not proof),
+#    and the restore (it checks the relay this run drove, not every
+#    deployment's). Each /health read is also one relay INSTANCE's sample:
+#    connectedTabs lists the streams the answering instance holds, so on a
+#    multi-instance relay a live tab held by another instance is seen by some
+#    reads and missed by others. The pre-launch read can miss a tab that a later
+#    read then shows as new, the restore can miss a live tab, and a freshly
+#    started instance can answer with an empty or partial list. An
+#    overlapping run can therefore have its tab driven, or its listener turned
+#    off. The proof-grade fix is login-web reporting the tab id it registers
+#    (open follow-up ae0375f2-abb2-439c-9962-a3f660edfc21).
+#    RUN TIME: every call below is bounded, and steps 2-6 together can take up
+#    to about 9 minutes in the worst case (a 120 s wait for the result, 60 s of
+#    polling by the clock, a confirm window of up to 90 s, and each HTTP call's
+#    own -m bound: 10 s for a tab read and 20 s for every other call).
+#    Run the fence with the tool's maximum timeout (600000 ms): a shell killed
+#    before teardown_run leaves the parked browser and the preference behind.
+new_tab() {   # prints THE single new tab id, AMBIGUOUS, UNKNOWN, or nothing yet
+  BEFORE="$BEFORE_TABS" NOW="$(tabs_now)" python -c "import os
+now=os.environ['NOW']
+if now=='UNKNOWN': print('UNKNOWN'); raise SystemExit
+b=set(os.environ['BEFORE'].split(','))-{''}
+n=[t for t in now.split(',') if t and t not in b]
+print(n[0] if len(n)==1 else ('AMBIGUOUS' if n else ''))" || echo UNKNOWN
+}
+# park.json is written once the login and the consent click are done. Without
+# an observed click our tab cannot register, so any new tab would be another
+# run's: stop before reading the relay at all.
+for i in $(seq 1 24); do [ -s "$PARK_DIR/park.json" ] && break; sleep 5; done
+PARKED=$(PJ="$PARK_DIRP/park.json" python -c "import json,os
+try: d=json.load(open(os.environ['PJ']))
+except Exception: d={}
+print('ok' if d.get('ok') is True and d.get('postLoginClicked') is True else 'ok=%s postLoginClicked=%s' % (d.get('ok'), d.get('postLoginClicked')))")
+[ "$PARKED" = ok ] || { echo "STOP: park.json does not show ok:true and postLoginClicked:true ($PARKED) — no new tab can be attributed to this run"; teardown_run; exit 1; }
+TAB=; SEEN=; POLL_END=$((SECONDS+60))
+while [ "$SECONDS" -lt "$POLL_END" ]; do
+  TAB=$(new_tab)
+  case "$TAB" in ""|UNKNOWN) sleep 2;; *) break;; esac
+done
+case "$TAB" in ""|UNKNOWN|AMBIGUOUS) ;; *)
+  # The confirm is a WINDOW, not one read: one /health answer is one relay
+  # instance's sample, and a tab drops out of connectedTabs during a stream
+  # reconnect. Read every 5 s up to the 30 s mark, then every 2 s up to 90 s; a
+  # read at or past 30 s that shows the same single new tab takes it; any read
+  # showing a different or a second new tab is AMBIGUOUS; a window with no
+  # readable read at or past 30 s is UNKNOWN; otherwise it is "not seen again",
+  # a stop, never a wrong tab. An estimate, not a measurement: if each read lands
+  # on one of five relay instances at random and takes about a second, about 1
+  # healthy run in 100 still ends as "not seen again", and about 1 in 30 never
+  # sees the tab in the 60 s poll before it (13-17 reads after registration).
+  SEEN=$TAB; TAB=; CONFIRM_READ=; CONFIRM_FROM=$((SECONDS+30)); CONFIRM_END=$((SECONDS+90))
+  while [ "$SECONDS" -lt "$CONFIRM_END" ]; do
+    if [ "$SECONDS" -lt "$CONFIRM_FROM" ]; then sleep 5; else sleep 2; fi
+    AGAIN=$(new_tab)
+    [ "$AGAIN" != UNKNOWN ] && [ "$SECONDS" -ge "$CONFIRM_FROM" ] && CONFIRM_READ=1
+    case "$AGAIN" in
+      "$SEEN") [ "$SECONDS" -ge "$CONFIRM_FROM" ] && { TAB=$SEEN; break; };;
+      ""|UNKNOWN) ;;
+      *) TAB=AMBIGUOUS; break;;
+    esac
+  done
+  [ -z "$TAB" ] && [ -z "$CONFIRM_READ" ] && TAB=UNKNOWN;;
+esac
+case "$TAB" in
+  "")        if [ -n "$SEEN" ]; then TAB=$SEEN   # the only new tab is ours: the restore skips it
+               echo "STOP: tab $SEEN registered, then was not seen again in the 30-90 s confirm window — not driving it (reads on another relay instance, an estimated 1 healthy run in 100; a stream reconnect; or a dropped transport)"
+             else echo "STOP: no new tab was seen on any read in ~60 s after step 4 — each read is one relay instance's sample, so this is not proof it never registered (an estimated 1 healthy run in 30 ends here on five evenly-spread instances); re-run once"; fi
+             teardown_run; exit 1;;
+  UNKNOWN)   echo "STOP: our tab is UNKNOWN (the tab list was unreadable on the last poll read, or on every confirm read from 30 s on)"; TAB=${SEEN:-}; teardown_run; exit 1;;
+  AMBIGUOUS) echo "STOP: more than one new tab registered after step 4 — another run of this account is live; not guessing which is ours"; TAB=; teardown_run; exit 1;;
+esac
+curl -s -m 20 -H @"$IDT_HDRP" "https://qontinui.io/api/ui-bridge/control/snapshot?tabId=$TAB"
+curl -s -m 20 -X POST -H @"$IDT_HDRP" -H "Content-Type: application/json" \
   -d '{"query":"New Workflow"}' "https://qontinui.io/api/ui-bridge/ai/find?tabId=$TAB"
-curl -s -X POST -H @"$IDT_HDRP" -H "Content-Type: application/json" \
+curl -s -m 20 -X POST -H @"$IDT_HDRP" -H "Content-Type: application/json" \
   -d "{\"url\":\"/observations\",\"mode\":\"soft\",\"targetTabId\":\"$TAB\"}" \
   "https://qontinui.io/api/ui-bridge/control/page/navigate?tabId=$TAB"
 
-# ── 6. TEARDOWN. kill $PARK_PID (SIGTERM) — otherwise a Chromium leaks.
+# ── 6. TEARDOWN. kill $PARK_PID (SIGTERM) — otherwise a Chromium leaks — and
+#    restore the co-pilot preference (teardown_run, defined in step 3). It
+#    returns 1 when a restore is deferred or unconfirmed: report the duty file.
+teardown_run
 ```
 
 **Measured result of the run that verified this (2026-07-22).**
@@ -748,12 +1006,15 @@ snapshot-level assertion, or when the relay is unreachable:
 # Same Playwright-as-host carve-out as above: the browser, never the assertion.
 # The artifact holds tester2's session (tokens + cookies): keep it in a private
 # mktemp -d directory, never the cwd (which can be a checkout) — the same capture
-# and guarded teardown as /ui-bridge "Authenticated Web Pages". Step 3 turned the
-# co-pilot preference on, so the consent modal renders: dismiss it `not-now`, or a
-# replay mounts this page's relay listener inside the replaying browser.
-# Run steps 1-3 above first, IN THE SAME SHELL: step 1 sets $EMAIL and $PASS, step 3
-# the co-pilot preference (step 4's parked tab is not needed). A fresh shell has no
-# credentials, and the login below runs with empty ones.
+# and guarded teardown as /ui-bridge "Authenticated Web Pages". When the account's
+# co-pilot preference is already on, the consent modal renders: dismiss it
+# `not-now`, or a replay mounts this page's relay listener inside the replaying
+# browser (the click is non-fatal when the modal never appears).
+# Run step 1 above first, IN THE SAME SHELL: it sets $EMAIL and $PASS. Do NOT run
+# step 3: this variant mounts no relay listener, so it needs no co-pilot
+# preference, and skipping it leaves the account's preference as found (steps 2
+# and 4 are not needed either). A fresh shell has no credentials, and the login
+# below runs with empty ones.
 LOGIN_WEB="npx -y -p @qontinui/ui-bridge-wrapper -p @qontinui/ui-bridge -p @qontinui/ui-bridge-headless -p playwright ui-bridge-login-web"
 unset AUTH; D="$(mktemp -d)" && AUTH="$D/auth.json"
 command -v cygpath >/dev/null 2>&1 && AUTH="$(cygpath -m "$AUTH")"   # Git Bash: hand node a native path
@@ -807,7 +1068,7 @@ which is why this recipe is safe to re-run unattended.
 
 Key architecture facts (do not violate):
 
-- **The runner cannot launch Chromium** — it's a Tauri app. The Node-side `ui-bridge-inject` CLI does all the browser work; the skill drives the resulting tab purely through the relay `/control/*` HTTP API.
+- **The runner cannot launch Chromium** — it's a Tauri app. The Node-side `ui-bridge-inject` CLI does all the browser work; the skill drives the resulting tab purely through the web relay's `/control/*` HTTP API (on a temp-runner relay, only `POST /ui-bridge/relay/dispatch` reaches the tab; see Step 1.5).
 - **`--relay` is the qontinui-web relay on the TARGET PAGE's origin** (`<origin>/api/ui-bridge`), NOT a runner and NOT a bare `/ui-bridge` path. The injected bundle's `startRelayClient` POSTs to `--relay` to register the tab. Pointing `--relay` at a temp runner (`http://127.0.0.1:<TEST_PORT>/ui-bridge`) is **no longer a mistake in itself** — a runner has served the relay-tab protocol since qontinui-runner #560 — but it is the wrong relay *for a prod page*, which can only reach its own origin. Use a temp-runner relay when you are driving a LOCAL or CI page; use the web relay for anything on `https://qontinui.io`. The #2 mistake is `https://qontinui.io/ui-bridge` (missing the `/api` prefix) — the relay lives under `/api/ui-bridge`. Nothing is injected into the prod artifact; what prod DOES need is relay auth: pass `--auth-token <Cognito operator IdToken>` and send `Authorization: Bearer` on every `/control/*` call (the prod relay is Bearer-gated).
 - **PASS = the authed DOM observed ON THE PAGE.** After you fill creds and submit, the PASS gate is a `snapshot`/`find` showing the post-login authed DOM rendered in the tab (e.g. a known post-login nav item). A 2xx / redirect / registration / log signal is NOT a PASS (see the Phase 5 verification binding block).
 - **Prod safety.** Filling creds into `qontinui.io/login` is read-ish, but **NEVER** complete a destructive register/signup, and gate any prod-`--target-url` run behind explicit operator confirmation (honor production-only-work + read-only-nav rules). Credentials come from SSM (`/qontinui/operator/*`), same pattern the rest of this skill family uses.
@@ -885,7 +1146,7 @@ common operations. **When in doubt, defer to the canonical reference**.
 | | `POST /ai/bookmarks {name}` then `GET /ai/bookmarks/:name/diff` | ❌ | named-snapshot diff |
 | Components | `GET /control/components` and `/control/component/:id` | ⚠ | high-level actions with paramSchema. Mobile registers very few — `/control/components` typically returns 0 |
 | | `POST /control/component/:id/action/:actionName` | ⚠ | ⭐ prefer over fighting button-* IDs (web/runner) |
-| Eval (runner) | `POST /control/page/evaluate {expression}` | ❌ | rejects literal `fetch(` — use `window["fet"+"ch"]` |
+| Eval (runner) | `POST /control/page/evaluate {expression}` | ❌ | agent-issued, so **never user evidence**; rejects an expression whose source matches `fetch(`, `XMLHttpRequest`, `navigator.sendBeacon` or `WebSocket` unless the body sets `allowNetworkRequests: true`. To stub a page `window.fetch`: `/control/network/stubs` + `verify-stub` (gotcha 3) |
 | Console / SDK | `GET /control/console-errors` and `/sdk/network-requests` | ⚠ | observability; mobile coverage partial |
 | Control / power | `POST /control/keep-awake {enabled}` | ⚠ | mobile-only feature; returns `NOT_SUPPORTED` unless a `KeepAwakeProvider` is registered by the host app (qontinui-mobile registers one as of `master@77c2417`) |
 | Design | `POST /ai/design-audit` | ❌ | requires style guide; flat HTTP 400 if none |
@@ -913,7 +1174,81 @@ If a feature you need is in the right-hand column, do not file a remediation; if
    the Tauri runner, both modes use `pushState` (a full reload would
    kill the webview); on the supervisor dashboard / Next.js, hard does
    reload and wipes injected fetch patches / bookmarks.
-3. **`page/evaluate` rejects `fetch(`.** Dodge via `window["fet"+"ch"]`.
+3. **An agent-issued `page/evaluate` is never user evidence.** It runs
+   your code inside the page's own session — not something a user does
+   through the UI — so a state it produces or a request it sends proves
+   nothing about the UI. The runner's evaluate rejects an expression
+   whose source matches `fetch(`, `XMLHttpRequest`,
+   `navigator.sendBeacon` or `WebSocket` unless the request body carries
+   `allowNetworkRequests: true`: a text match on the expression, not a
+   network sandbox, and an opt-in for plumbing, never a way to
+   manufacture a pass. Both of the runner's evaluate paths apply it:
+   the frontend gate, and the direct-eval fallback the runner takes when
+   its IPC evaluate to the main window fails, which refuses with the same
+   message and `hint`.
+
+   To stub a request the page makes through `window.fetch` (the runner's
+   routes; a matched stub's body replaces the real response):
+   - **Register** with `POST /control/network/stubs`, body
+     `{"urlPattern": "<part of the request URL>", "method": "GET", "response": {"status": 200, "bodyJson": {}}}`
+     (or `"body": "<text>"` in place of `bodyJson`; exactly one of the
+     two). Leave `times` at its default `"always"`: a `times: 1` stub is
+     removed once matched. Keep the `data.id` it returns, and register
+     before your first `GET /control/network-requests` read (last bullet).
+   - **Read** with `POST /control/network/verify-stub`, a non-consuming
+     peek, body
+     `{"urlPattern": "<the request's FULL URL>", "method": "<the method you registered>"}`.
+     Despite its name, `urlPattern` here carries the request's own URL:
+     verify-stub tests `url.includes(stub.urlPattern)` and answers with
+     the FIRST-registered stub that matches, so passing your stub's
+     pattern can match an earlier, broader stub. The registry is one per
+     page (on a shared runner, that can be another session's stub), and a
+     probe without `method` matches only a `*` stub. Accept the read only
+     when `data.stubEntry.id` equals your `data.id`; any other answer is
+     UNKNOWN.
+   - **Count** with the entry's `hitCount`. It accumulates from
+     registration and counts every matching page `window.fetch`,
+     background polling included, so read it before driving the UI and
+     again after, use the change, and only for a URL nothing else on the
+     page fetches. XHR, `sendBeacon`, `WebSocket` and `EventSource`
+     traffic never reaches a stub, and neither does a Tauri `invoke()`
+     (the runner UI's main channel), a request the Rust side makes, or a
+     call through a `fetch` reference captured before any stub-matching
+     interceptor wrapped `window.fetch` (the first stub registration
+     installs one; the tracker `network-requests` installs matches no
+     stub), so a change of 0 is UNKNOWN, not "the UI sent nothing".
+   - **Clean up** when done: `DELETE /control/network/stubs/<data.id>`
+     (never the clear-all `DELETE /control/network/stubs`), then confirm
+     it is gone with `GET /control/network/stubs`. An `"always"` stub
+     stays in the page-wide registry and answers every later matching
+     fetch, for every session (served policy `production-and-cost`
+     `exercising-a-live-surface-is-state-neutral`).
+   - **What the page sent** (fetch and XHR): `GET /control/network-requests`,
+     whose first read installs the tracker. The stub interceptor, installed
+     by the first stub registration, answers a matched request without
+     calling the fetch it wrapped. So if the tracker went in first (your
+     read, or another session's), a stub-answered request is absent from
+     `network-requests`: read its `hitCount` instead.
+
+   Under `--transport=injected` the HTTP stub routes never reach the
+   injected page. The web relay answers `/control/network/*` with
+   `404 UNKNOWN_ROUTE`; there the Bridge cannot answer, so extend it, do
+   not route around it. A temp runner used as the relay serves those
+   routes, and `network-requests`, from its OWN webview. To reach the
+   injected page's own stub registry through a runner relay, send
+   `POST /ui-bridge/relay/dispatch` with the SDK's relay action ids
+   `registerNetworkStub`, `verifyNetworkStub`, `listNetworkStubs`,
+   `deleteNetworkStub` and `getNetworkRequests` (its `executeCommand`,
+   `react/commandHandlers.ts`). The command's own answer sits under
+   `data.result`, so the register's id is `data.result.id` (not
+   `data.id`), the list is `data.result.stubs`, the requests are
+   `data.result.requests`, and verify's entry is
+   `data.result.data.stubEntry`: `verifyNetworkStub` nests its answer in
+   a `data` of its own, which the runner passes through whole. The injected
+   SDK stubs and tracks requests in ONE interceptor
+   (`installNetworkInterceptor`), so the tracker-ordering note above does
+   not carry over as written: compare `getNetworkRequests` with the
+   stub's `hitCount` before relying on either.
 4. **`ai/find` is text-based.** Use phrases the user actually sees on
    screen — labels, placeholders, button text. Don't search by abstract
    words like "prompt input" if those words don't appear anywhere.
@@ -1228,7 +1563,7 @@ done
 
 Skip this step unless `--transport=injected` was passed. **This recipe drives a PROD page, so it registers against the qontinui-web relay on the target page's own origin** (`<origin>/api/ui-bridge`) — a prod page can only reach its own origin, so the Step-1 temp runner is not part of *this* drive path. You may skip the Step-1 spawn entirely for a pure injected prod run, or keep the temp runner for the other phases.
 
-> **For a LOCAL or CI page, the temp runner IS a supported relay** — `--relay http://127.0.0.1:<TEST_PORT>/ui-bridge`, served since qontinui-runner #560 (see the note under "Injected transport" above). That is the per-runner-isolated path: no prod relay, no Cognito `--auth-token`, and the runner's heartbeat is lenient. Substitute that for `$RELAY_BASE` below and drop the `CURL_AUTH` header; everything else in the recipe is unchanged.
+> **For a LOCAL or CI page, the temp runner IS a supported relay** — `--relay http://127.0.0.1:<TEST_PORT>/ui-bridge`, served since qontinui-runner #560 (see the note under "Injected transport" above). That is the per-runner-isolated path: no prod relay, no Cognito `--auth-token`, and the runner's heartbeat is lenient. Substitute that for `$RELAY_BASE` in the inject-cli launch and the `$RELAY_BASE/tabs` registration read below, and drop the `CURL_AUTH` header. **Do not drive the tab through `$RELAY_BASE/control/*` or `/ai/*` on a runner, though:** a runner's `/ui-bridge/control/*` handlers take no tab and ignore `?tabId=`, so those calls read and act on the runner's OWN webview, not the injected tab. On a runner relay the one route that reaches the injected tab is `POST /ui-bridge/relay/dispatch` with `{tabId, action, payload, timeoutMs}`, where `action` is a browser-side relay action id such as `discover`, `find` or `getControlSnapshot` (the SDK's `executeCommand` in `react/commandHandlers.ts` lists them, and an unknown id answers `Unknown command action`; runner `src-tauri/src/mcp/ui_bridge/relay.rs` is the route); the drive steps below are written for the web relay and are not translated here.
 
 **Scheme branch (from the decision point above): both schemes use relay mode — the scheme decides the relay origin and whether auth is needed.** `http://localhost:<web-port>` targets register against the local web relay with no token (local `UI_BRIDGE_REQUIRE_AUTH` gate is off); `https://` prod/staging targets register against the same-origin prod relay and REQUIRE `--auth-token` (the prod relay is Bearer-gated). <!-- runner-localhost-ok: the local web dev server's placeholder port, not a runner's or the supervisor's; that server's bind is unmeasured -->
 
@@ -1338,7 +1673,12 @@ if [ -z "$INJECT_TAB_ID" ]; then
   kill -TERM "$INJECT_PID" 2>/dev/null || true
   exit 1
 fi
-echo "Injected tab registered: tabId=$INJECT_TAB_ID — drive it via $RELAY_BASE/control/* (pin ?tabId=$INJECT_TAB_ID)"
+# A web relay lives under /api/ui-bridge; a runner relay (127.0.0.1:<port>/ui-bridge) serves
+# /control/* from its own webview, so only relay/dispatch reaches the injected tab there.
+case "$RELAY_BASE" in
+  */api/ui-bridge) echo "Injected tab registered: tabId=$INJECT_TAB_ID — drive it via $RELAY_BASE/control/* (pin ?tabId=$INJECT_TAB_ID)" ;;
+  *) echo "Injected tab registered: tabId=$INJECT_TAB_ID — $RELAY_BASE is a runner relay: drive it ONLY via POST $RELAY_BASE/relay/dispatch with tabId=$INJECT_TAB_ID (its /control/* act on the runner's own webview)" ;;
+esac
 ```
 
 Drive surface for the rest of the run (injected mode): every `snapshot` / `discover` / `element/<id>/action` / `page/navigate` / `page/evaluate` call goes to `$RELAY_BASE/control/*` (the web relay — NOT the temp runner), with `"${CURL_AUTH[@]}"` on every call when the gate is on. **Always pin `?tabId=$INJECT_TAB_ID`** — the prod relay is shared, so other tabs (the operator's own browser, a hidden primary tab) may be registered. Pinning caveat (ui-bridge plan item 1, fix in flight): a pinned read whose relay leg fails can today silently fall back to ANOTHER tab's cached elements under `success:true` — sanity-check responses against a tab-unique element (e.g. the login form) before trusting them.
@@ -2012,13 +2352,9 @@ After the per-repo sections, add an **Execution order** section — a numbered l
 - **Default to a temp runner.** With no lock available it is the only way to test without racing other sessions.
 - **If you must touch the primary:** confirm idle via `GET /restart-readiness` (`safe_to_restart` must be `true`) plus, where a spawner exists, `GET $SPAWNER/runners`, and declare scope with `coord_declare_intent` / coord claims so peers can see you. Not `/task-runs/running` — it returned `[]` with 25 sessions live (2026-08-29).
 - **NEVER restart the primary runner yourself** — see CLAUDE.md "Runner Lifecycle". Only the operator may restart an active runner.
-- **Temp runners need no lock, but they are not sealed off from the primary.** `spawn-test` gives each temp runner its own per-instance config directory, so it loads and saves its own `settings.json`. Four things still reach the primary, and `knowledge-base/qontinui-specific/dev-supervisor.md`, "Key facts about temp runners", items 8 and 9, has the detail:
-  - Backup and restore resolve the primary's `settings.json` from any runner, so never `POST /restore` against a temp runner.
-  - Pairing a temp runner in place (`POST /runners/pair-with-token` with `target_runner_id`) can promote the primary's persisted tier.
-  - The Claude account roster is machine-global, so a roster edit on a temp runner is a machine-wide edit.
-  - A temp runner built from the wrong runner source renames the primary's `paired_user.json`. Step 1's LKG branch (`use_lkg: true`, `rebuild: false`) runs an existing exe of any age, so it can spawn one.
+- **Temp runners need no lock, and a current one keeps its local files apart from the primary's.** `spawn-test` runs every temp runner under its own instance root, so a child built from current runner source loads and saves its own `settings.json`, pairing, roster and backups. It still starts with the box's device identity (`machine.json`) unless spawned with `fresh_device_identity: true`, and on macOS its web store is shared. What still reaches the primary is an exe built from OLDER runner source, which ignores the root, and a supervisor that predates the root, whose in-place pairing writes the primary's tier. `knowledge-base/qontinui-specific/dev-supervisor.md`, "Key facts about temp runners", items 8 and 9, has the detail and the commits to check for. Step 1's LKG branch (`use_lkg: true`, `rebuild: false`) runs an existing exe of any age, so it can spawn such an exe.
 
-  So avoid temp runners you do not need while the primary is live, and after a run check the primary's pairing as item 9 says.
+  So avoid temp runners you do not need while the primary is live, and after a run on an older exe check the primary's pairing as item 9 says.
 
 ## Test Focus
 
