@@ -1209,8 +1209,8 @@ fn settings_file_name(reg: StopHookRegistration, lifecycle: LifecycleHooks) -> S
 /// [`settings_file_name`] plus the workspace-settings component: a carrier
 /// that MERGED the workspace root's project settings ([`WorkspaceSettings::Merged`])
 /// is named `…-ws<digest12>.json`, the first 12 hex digits of the digest of the
-/// two source files. An UNMERGED carrier (`none-present` or `UNKNOWN`) keeps
-/// the plain name: its bytes are exactly the carrier without any merge.
+/// two source files; a `none-present` one `…-wsnone.json`. An UNKNOWN carrier
+/// keeps the plain name: its bytes are exactly the carrier without any merge.
 ///
 /// The digest is in the NAME for the same reason the port and the Stop variant
 /// are ([`HOOK_SETTINGS_NAME_NOSTOP`]): the dir is machine-global, and a
@@ -1272,7 +1272,7 @@ pub fn is_current_carrier(path: &Path) -> bool {
 /// PURE: whether `name` is one of the names [`settings_file_name_for`] can
 /// produce — either Stop variant, plain or with a `-p<port>` lifecycle suffix
 /// naming a non-zero port, each optionally followed by a `-ws<digest12>`
-/// workspace-settings suffix (12 lowercase hex digits).
+/// (12 lowercase hex digits) or `-wsnone` workspace-settings suffix.
 fn is_current_carrier_name(name: &str) -> bool {
     [HOOK_SETTINGS_NAME, HOOK_SETTINGS_NAME_NOSTOP]
         .iter()
@@ -1285,6 +1285,7 @@ fn is_current_carrier_name(name: &str) -> bool {
                 return false;
             };
             let middle = match middle.rsplit_once("-ws") {
+                Some((head, NONE_PRESENT_NAME_TOKEN)) => head,
                 Some((head, digest))
                     if digest.len() == WORKSPACE_DIGEST_NAME_LEN
                         && digest
@@ -1634,79 +1635,52 @@ fn materialize_from_template(
     workspace_root: Option<&Path>,
     template: &str,
 ) -> Option<PathBuf> {
-    // Read the workspace sources FIRST: their digest is part of the carrier's
-    // name and of the cache key, so an edited workspace settings file misses
-    // the cache and reaches this spawn without a runner restart.
-    let workspace = read_workspace_project_settings(workspace_root);
-    if let Some(settings_path) =
-        cached_materialization(base_dir, stop, lifecycle, &workspace.status)
-    {
-        record_carrier_workspace_settings(&settings_path, &workspace.status);
-        return Some(settings_path);
-    }
-    if let Err(e) = std::fs::create_dir_all(base_dir) {
-        tracing::warn!(
-            error = %e,
-            dir = %base_dir.display(),
-            "session-restore: claude hook dir create failed — --settings hook delivery off (identity still pinned)"
-        );
-        return None;
-    }
+    materialize_carrier_from_template(base_dir, stop, lifecycle, workspace_root, template)
+        .map(|c| c.path)
+}
 
+/// [`materialize_from_template`] returning the carrier path WITH the
+/// [`WorkspaceSettings`] status it was built under — the status a spawn
+/// records, straight from the build rather than looked up by path afterwards.
+fn materialize_carrier_from_template(
+    base_dir: &Path,
+    stop: StopHookRegistration,
+    lifecycle: LifecycleHooks,
+    workspace_root: Option<&Path>,
+    template: &str,
+) -> Option<MaterializedCarrier> {
     let script_path = base_dir.join(HOOK_SCRIPT_NAME);
-    if let Err(e) = std::fs::write(&script_path, HOOK_SCRIPT.as_bytes()) {
-        tracing::warn!(error = %e, path = %script_path.display(), "session-restore: claude hook script write failed");
-        return None;
-    }
-    set_executable(&script_path);
-
     // Stop hook (continuation verdict, session-autonomy-fabric Phase 1) —
     // rides the SAME settings file, so it inherits the identical delivery +
     // fail-open posture as the SessionStart hook.
     let stop_script_path = base_dir.join(STOP_HOOK_SCRIPT_NAME);
-    if let Err(e) = std::fs::write(&stop_script_path, STOP_HOOK_SCRIPT.as_bytes()) {
-        tracing::warn!(error = %e, path = %stop_script_path.display(), "session-restore: claude stop-hook script write failed");
-        return None;
-    }
-    set_executable(&stop_script_path);
-
     // PreCompact hook (context-exhaustion handoff, session-autonomy-fabric
     // Phase 7) — same carrier, same fail-open posture.
     let precompact_script_path = base_dir.join(PRECOMPACT_HOOK_SCRIPT_NAME);
-    if let Err(e) = std::fs::write(&precompact_script_path, PRECOMPACT_HOOK_SCRIPT.as_bytes()) {
-        tracing::warn!(error = %e, path = %precompact_script_path.display(), "session-restore: claude precompact-hook script write failed");
-        return None;
-    }
-    set_executable(&precompact_script_path);
-
     // SessionStart policy injection (runner-enforced-policy-pull Phase 1) —
     // same carrier, same fail-open posture. Registered as a SECOND command in
     // the EXISTING `SessionStart` block, so the confirmation hook above keeps
     // its silent-stdout contract while this one carries the injected text.
     let policy_script_path = base_dir.join(POLICY_HOOK_SCRIPT_NAME);
-    if let Err(e) = std::fs::write(&policy_script_path, POLICY_HOOK_SCRIPT.as_bytes()) {
-        tracing::warn!(error = %e, path = %policy_script_path.display(), "session-restore: claude policy-hook script write failed");
-        return None;
-    }
-    set_executable(&policy_script_path);
-
     // PermissionRequest hook (permission auto-accept, plan 2026-10-23 Phase 2)
     // — same carrier, same fail-open posture; registered in BOTH variants.
     let permission_request_script_path = base_dir.join(PERMISSION_REQUEST_HOOK_SCRIPT_NAME);
-    if let Err(e) = std::fs::write(
-        &permission_request_script_path,
-        PERMISSION_REQUEST_HOOK_SCRIPT.as_bytes(),
-    ) {
-        tracing::warn!(error = %e, path = %permission_request_script_path.display(), "session-restore: claude permission-request-hook script write failed");
-        return None;
-    }
-    set_executable(&permission_request_script_path);
 
     // Build the settings by parsing the template, resolving each `command`'s
     // OWN `@@…@@` placeholder to that script's absolute path, and (when dark)
     // dropping the `Stop` key entirely. serde_json does the JSON escaping, so a
-    // Windows path needs no hand-rolled backslash doubling.
-    let settings = match build_settings(
+    // Windows path needs no hand-rolled backslash doubling. Pure: nothing is
+    // written until the cache has been consulted.
+    //
+    // Then merge the workspace root's project settings LAST, over the finished
+    // carrier, through THE one function that reads and merges them
+    // ([`merge_workspace_project_settings`]). Its status (and so the source
+    // digest) is part of the carrier's name and of the cache key, so an edited
+    // workspace settings file misses the cache and reaches this spawn without a
+    // runner restart. Fail-OPEN for the session: a source that cannot be merged
+    // leaves the carrier unmerged — the pre-change behaviour — with an
+    // UNKNOWN status.
+    let built = build_settings(
         template,
         &script_path,
         &stop_script_path,
@@ -1716,42 +1690,133 @@ fn materialize_from_template(
         stop,
     )
     .and_then(|built| merge_lifecycle_hooks(&built, LIFECYCLE_HOOKS, lifecycle))
-    {
-        Some(s) => s,
-        None => {
-            tracing::warn!(
-                path = %settings_path(base_dir, stop, lifecycle).display(),
-                "session-restore: claude hook settings template malformed — --settings hook delivery off (identity still pinned)"
-            );
+    .map(|built| merge_workspace_project_settings(workspace_root, &built));
+
+    if let Some(merge) = &built {
+        if let Some(path) = cached_materialization(base_dir, stop, lifecycle, &merge.status) {
+            record_carrier_workspace_settings(&path, &merge.status);
+            return Some(MaterializedCarrier {
+                path,
+                workspace: merge.status.clone(),
+            });
+        }
+    }
+
+    if let Err(e) = std::fs::create_dir_all(base_dir) {
+        tracing::warn!(
+            error = %e,
+            dir = %base_dir.display(),
+            "session-restore: claude hook dir create failed — --settings hook delivery off (identity still pinned)"
+        );
+        return None;
+    }
+
+    // Materialization is NOT gated on the build succeeding: the scripts are
+    // written even when the template is malformed.
+    for (path, body, what) in [
+        (&script_path, HOOK_SCRIPT, "hook"),
+        (&stop_script_path, STOP_HOOK_SCRIPT, "stop-hook"),
+        (
+            &precompact_script_path,
+            PRECOMPACT_HOOK_SCRIPT,
+            "precompact-hook",
+        ),
+        (&policy_script_path, POLICY_HOOK_SCRIPT, "policy-hook"),
+        (
+            &permission_request_script_path,
+            PERMISSION_REQUEST_HOOK_SCRIPT,
+            "permission-request-hook",
+        ),
+    ] {
+        if let Err(e) = write_atomic(path, body.as_bytes(), true) {
+            tracing::warn!(error = %e, path = %path.display(), script = what, "session-restore: claude hook script write failed");
             return None;
         }
-    };
-    // Merge the workspace root's project settings LAST, over the finished
-    // carrier (command hooks, lifecycle hooks, env). Fail-OPEN for the
-    // session: a merge that cannot be applied writes the carrier unmerged —
-    // the pre-change behaviour — and the status says UNKNOWN, loudly.
-    let (settings, ws_status) = apply_workspace_source(&settings, workspace);
-    if let WorkspaceSettings::Unknown(reason) = &ws_status {
+    }
+
+    let Some(merge) = built else {
         tracing::warn!(
+            path = %settings_path(base_dir, stop, lifecycle).display(),
+            "session-restore: claude hook settings template malformed — --settings hook delivery off (identity still pinned)"
+        );
+        return None;
+    };
+    match &merge.status {
+        WorkspaceSettings::Unknown(reason) => tracing::warn!(
             reason = %reason,
             root = ?workspace_root,
             "session-restore: workspace-root project settings NOT merged into the claude hook carrier — this session gets no workspace hooks or permission rules"
-        );
+        ),
+        // Every widening the merge grants is named here, so a key that rides
+        // the carrier is visible in the log rather than only in the file.
+        WorkspaceSettings::Merged { digest } => tracing::info!(
+            digest = %digest,
+            root = ?workspace_root,
+            env_keys = ?merge.env_keys,
+            deny_rules = merge.deny_rules,
+            ask_rules = merge.ask_rules,
+            hook_events = ?merge.hook_events,
+            "session-restore: workspace-root project settings merged into the claude hook carrier"
+        ),
+        WorkspaceSettings::NonePresent => {}
     }
-    let settings_path = settings_path_for(base_dir, stop, lifecycle, &ws_status);
-    if let Err(e) = std::fs::write(&settings_path, settings.as_bytes()) {
+    let settings_path = settings_path_for(base_dir, stop, lifecycle, &merge.status);
+    if let Err(e) = write_atomic(&settings_path, merge.carrier.as_bytes(), false) {
         tracing::warn!(error = %e, path = %settings_path.display(), "session-restore: claude hook settings write failed");
         return None;
     }
 
-    record_carrier_workspace_settings(&settings_path, &ws_status);
+    record_carrier_workspace_settings(&settings_path, &merge.status);
     if let Ok(mut done) = MATERIALIZED.lock() {
         done.insert(
             base_dir.to_path_buf(),
-            (stop, lifecycle, ws_status, settings_path.clone()),
+            (stop, lifecycle, merge.status.clone(), settings_path.clone()),
         );
     }
-    Some(settings_path)
+    Some(MaterializedCarrier {
+        path: settings_path,
+        workspace: merge.status,
+    })
+}
+
+/// Write `bytes` to `path` ATOMICALLY: a temp file in the same dir, then a
+/// rename over `path`. The dir is machine-global ([`session_restore_dir`]) and
+/// shared by every runner instance on the box, so a peer — or a `claude`
+/// starting with `--settings` at this path — must never read a half-written
+/// carrier or script. `executable` sets the mode on the TEMP file, so the
+/// renamed file is never observed without it.
+///
+/// A failed rename (Windows refuses to replace a file another process holds
+/// open without share-delete) falls back to a direct write, so a busy file
+/// degrades to the pre-change behaviour rather than to no hooks at all.
+fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes)?;
+    if executable {
+        set_executable(&tmp);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::debug!(error = %rename_err, path = %path.display(), "session-restore: atomic rename failed; writing in place");
+            std::fs::write(path, bytes)?;
+            if executable {
+                set_executable(path);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Resolve every `command` in the template by the `@@…@@` placeholder it
@@ -2018,13 +2083,28 @@ fn merge_lifecycle_hooks(
 // Phase 1).
 //
 // Claude Code reads project settings from the directory a session STARTS in
-// and does not walk ancestors. The fleet's guard hooks, its `permissions.deny`
-// rules (`Bash(gh pr merge)`), the custody `Stop` hook and the touch-ledger
-// `PostToolUse` hook are registered only in `<workspace-root>/.claude/
-// settings.json` (+ `settings.local.json`), so a session the runner roots in
-// `qontinui-worktrees/<id>/<repo>` loaded none of them — and nothing said so.
-// The CLI takes ONE `--settings`, which this carrier already spends, so the
-// runner MERGES the two workspace files into the carrier instead.
+// and does not walk ancestor directories for them — measured, not assumed:
+// coord finding 298ad506 (nawa, 2026-11-18: 6 of the 40 newest sessions rooted
+// under `qontinui-worktrees/*` logged any PreToolUse hook event, against 37 of
+// 40 workspace-root sessions) and the plan's M7 measurement (merytshost,
+// 2026-10-06: 0/10 runner, 0/15 coord, 0/12 web worktree-rooted sessions vs
+// 56/60 workspace-root sessions). The fleet's guard hooks, its
+// `permissions.deny` rules (`Bash(gh pr merge)`), the custody `Stop` hook and
+// the touch-ledger `PostToolUse` hook are registered only in
+// `<workspace-root>/.claude/settings.json` (+ `settings.local.json`), so a
+// session the runner roots in `qontinui-worktrees/<id>/<repo>` loaded none of
+// them — and nothing said so. The CLI takes ONE `--settings`, which this
+// carrier already spends, so the runner MERGES the ALLOWLISTED part of the two
+// workspace files into the carrier instead ([`workspace_allowlisted`]).
+//
+// What takes effect when:
+// - The merged `permissions.deny` / `ask` rules take effect IMMEDIATELY.
+// - The merged hook COMMANDS resolve their dispatcher from
+//   `${CLAUDE_PROJECT_DIR}`, which in such a session is the worktree, not the
+//   root. They find the dispatcher only once qontinui-claude-config#3807 (plan
+//   Phase 2: the dispatcher's `$QONTINUI_ROOT` fallback) is on main; this
+//   runner exports `QONTINUI_ROOT` for it ([`qontinui_root_env_edit`]). Until
+//   then those hook commands run against a missing file.
 // ---------------------------------------------------------------------------
 
 /// The two project-scope settings files, in merge order: `settings.local.json`
@@ -2034,6 +2114,9 @@ pub const WORKSPACE_SETTINGS_FILES: [&str; 2] = ["settings.json", "settings.loca
 
 /// Hex digits of the source digest a merged carrier's NAME carries.
 const WORKSPACE_DIGEST_NAME_LEN: usize = 12;
+
+/// The name token of a `none-present` carrier (`…-wsnone.json`).
+const NONE_PRESENT_NAME_TOKEN: &str = "none";
 
 /// What one carrier did with the workspace root's project settings — served
 /// per terminal on `GET /terminals` as `workspaceSettings`
@@ -2076,7 +2159,9 @@ impl WorkspaceSettings {
 
     /// The carrier-name component ([`settings_file_name_for`]): the digest's
     /// first [`WORKSPACE_DIGEST_NAME_LEN`] hex digits for a merged carrier,
-    /// `None` (the plain name) for an unmerged one.
+    /// [`NONE_PRESENT_NAME_TOKEN`] for `none-present`, and `None` (the plain
+    /// name) for UNKNOWN. Each CLASS has its own name, so the class a spawn
+    /// reports is read off the file it was handed, never off a shared lookup.
     fn name_token(&self) -> Option<String> {
         match self {
             WorkspaceSettings::Merged { digest } => Some(
@@ -2085,7 +2170,8 @@ impl WorkspaceSettings {
                     .take(WORKSPACE_DIGEST_NAME_LEN)
                     .collect::<String>(),
             ),
-            WorkspaceSettings::NonePresent | WorkspaceSettings::Unknown(_) => None,
+            WorkspaceSettings::NonePresent => Some(NONE_PRESENT_NAME_TOKEN.to_string()),
+            WorkspaceSettings::Unknown(_) => None,
         }
     }
 }
@@ -2132,7 +2218,7 @@ fn read_workspace_project_settings(root: Option<&Path>) -> WorkspaceSource {
                 if let Err(key) = validate_workspace_settings(&parsed) {
                     return WorkspaceSource::unknown(format!("malformed:{name}:{key}"));
                 }
-                present.push(parsed);
+                present.push(workspace_allowlisted(&parsed));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // A link that EXISTS but resolves to nothing is not "absent":
@@ -2165,10 +2251,10 @@ fn read_workspace_project_settings(root: Option<&Path>) -> WorkspaceSource {
     }
 }
 
-/// The shapes the merge relies on: a top-level object; `hooks` an object of
-/// arrays of objects; `permissions` an object whose `allow` / `deny` / `ask`
-/// are arrays of strings; `env` an object. `Err(<key>)` names the first
-/// violation.
+/// The shapes the merge relies on, checked on the ALLOWLISTED keys only: a
+/// top-level object; `hooks` an object of arrays of objects; `permissions` an
+/// object whose `deny` / `ask` are arrays of strings; `env` an object whose
+/// values are strings. `Err(<key>)` names the first violation.
 fn validate_workspace_settings(v: &serde_json::Value) -> Result<(), &'static str> {
     let obj = v.as_object().ok_or("not_an_object")?;
     if let Some(hooks) = obj.get("hooks") {
@@ -2182,7 +2268,7 @@ fn validate_workspace_settings(v: &serde_json::Value) -> Result<(), &'static str
     }
     if let Some(perms) = obj.get("permissions") {
         let perms = perms.as_object().ok_or("permissions")?;
-        for key in PERMISSION_LISTS {
+        for key in MERGED_PERMISSION_LISTS {
             if let Some(list) = perms.get(key) {
                 let ok = list
                     .as_array()
@@ -2194,22 +2280,22 @@ fn validate_workspace_settings(v: &serde_json::Value) -> Result<(), &'static str
         }
     }
     if let Some(env) = obj.get("env") {
-        if !env.is_object() {
+        let ok = env
+            .as_object()
+            .is_some_and(|e| e.values().all(serde_json::Value::is_string));
+        if !ok {
             return Err("env");
         }
     }
     Ok(())
 }
 
-/// The permission rule lists merged as a de-duplicated union.
-const PERMISSION_LISTS: [&str; 3] = ["allow", "deny", "ask"];
+/// The permission rule lists merged — as a de-duplicated union. ONLY the two
+/// that RESTRICT: `permissions.allow` is deliberately NOT merged (see
+/// [`workspace_allowlisted`]).
+const MERGED_PERMISSION_LISTS: [&str; 2] = ["deny", "ask"];
 
-/// Top-level keys that are lists of allowances and so are UNIONED rather than
-/// copied-if-absent: the carrier's own `allowedHttpHookUrls` (lifecycle hooks)
-/// must not hide a workspace http hook's allowance.
-const UNIONED_TOP_LEVEL_LISTS: [&str; 1] = ["allowedHttpHookUrls"];
-
-/// Append each string of `extra` to `into` unless already present.
+/// Append each item of `extra` to `into` unless already present.
 fn union_into(into: &mut Vec<serde_json::Value>, extra: &[serde_json::Value]) {
     for item in extra {
         if !into.contains(item) {
@@ -2218,11 +2304,49 @@ fn union_into(into: &mut Vec<serde_json::Value>, extra: &[serde_json::Value]) {
     }
 }
 
-/// Combine `settings.json` (`base`) with `settings.local.json` (`over`): hook
-/// blocks concatenated per event (base first), permission lists unioned, and
-/// every other key — `env` entries, other `permissions` keys, other top-level
-/// keys — taken from `over` where both set it. Both inputs passed
-/// [`validate_workspace_settings`].
+/// PURE: the ALLOWLISTED part of one validated workspace settings file —
+/// `hooks`, `permissions.deny` / `permissions.ask`, and `env`. Nothing else.
+///
+/// **Why an allowlist.** The `--settings` carrier is the HIGHEST-precedence
+/// settings layer a session has, and `<root>/.claude/settings.local.json` is
+/// gitignored, so any session on the box can write it. Merging every key would
+/// let a file anyone can write grant every runner session `permissions.allow`
+/// rules, a `defaultMode`, `disableAllHooks` (switching off the very guards this
+/// merge delivers), an `apiKeyHelper`-style `*Helper`, a `statusLine` command or
+/// a `model` — at a precedence above the user's own settings. The allowlisted
+/// keys only ADD hooks and RESTRICT permissions; `env` is bounded by
+/// [`apply_workspace_overlay`] to keys the carrier lacks, and every key it
+/// carries is logged at `info`. This deliberately narrows plan
+/// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
+/// Phase 1(a), which asked for `permissions.allow` and other top-level keys too.
+///
+/// `allowedHttpHookUrls` is not carried either: no workspace settings file on
+/// the fleet registers an http hook (every workspace hook is a `command`), so
+/// nothing merged needs an allowance, and a URL allowance is itself a widening.
+fn workspace_allowlisted(v: &serde_json::Value) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    if let Some(hooks) = v.get("hooks").filter(|h| h.is_object()) {
+        out.insert("hooks".to_string(), hooks.clone());
+    }
+    if let Some(perms) = v.get("permissions").and_then(|p| p.as_object()) {
+        let kept: serde_json::Map<String, serde_json::Value> = MERGED_PERMISSION_LISTS
+            .iter()
+            .filter_map(|k| perms.get(*k).map(|l| (k.to_string(), l.clone())))
+            .collect();
+        if !kept.is_empty() {
+            out.insert("permissions".to_string(), serde_json::Value::Object(kept));
+        }
+    }
+    if let Some(env) = v.get("env").filter(|e| e.is_object()) {
+        out.insert("env".to_string(), env.clone());
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Combine the allowlisted `settings.json` (`base`) with the allowlisted
+/// `settings.local.json` (`over`): hook blocks concatenated per event (base
+/// first), `deny` / `ask` unioned, `env` entries taken from `over` where both
+/// set one. Both inputs are [`workspace_allowlisted`] outputs.
 fn combine_workspace_layers(base: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
     let serde_json::Value::Object(mut out) = base else {
         return over;
@@ -2250,11 +2374,10 @@ fn combine_workspace_layers(base: serde_json::Value, over: serde_json::Value) ->
             ) => {
                 for (pkey, pval) in theirs {
                     match (
-                        PERMISSION_LISTS.contains(&pkey.as_str()),
                         ours.get_mut(&pkey).and_then(|v| v.as_array_mut()),
                         pval.as_array(),
                     ) {
-                        (true, Some(existing), Some(extra)) => union_into(existing, extra),
+                        (Some(existing), Some(extra)) => union_into(existing, extra),
                         _ => {
                             ours.insert(pkey, pval);
                         }
@@ -2272,161 +2395,283 @@ fn combine_workspace_layers(base: serde_json::Value, over: serde_json::Value) ->
     serde_json::Value::Object(out)
 }
 
-/// PURE: merge the combined workspace `overlay` into the finished `carrier`.
+/// What a merge added to the carrier — logged at `info` on every write so any
+/// widening is visible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MergeTally {
+    /// Names (never values) of the `env` keys the workspace added.
+    env_keys: Vec<String>,
+    /// `permissions.deny` rules added (not already in the carrier).
+    deny_rules: usize,
+    /// `permissions.ask` rules added.
+    ask_rules: usize,
+    /// Events that received at least one workspace hook block.
+    hook_events: Vec<String>,
+}
+
+/// PURE: merge the combined, allowlisted workspace `overlay` into the finished
+/// `carrier`.
 ///
 /// - `hooks`: per event, the workspace blocks are APPENDED after the carrier's
 ///   own — never displacing or editing a carrier block. An event the carrier
 ///   lacks is added, which is how the dark (`-nostop`) variant still receives
 ///   a workspace `Stop` block: the custody hook is not the continuation hook,
 ///   and omitting the runner's own `Stop` registration says nothing about it.
-/// - `permissions.allow` / `deny` / `ask`: a de-duplicated union, carrier
-///   entries first. Other `permissions` keys only where the carrier lacks them.
-/// - `env`: the CARRIER wins on a key conflict (its `DISABLE_AUTOUPDATER`
-///   cannot be overridden by a workspace file).
-/// - [`UNIONED_TOP_LEVEL_LISTS`]: unioned. Any other top-level key: copied only
-///   where the carrier lacks it.
+/// - `permissions.deny` / `ask`: a de-duplicated union, carrier entries first.
+///   (`allow` never reaches here — [`workspace_allowlisted`].)
+/// - `env`: only keys the CARRIER lacks (its `DISABLE_AUTOUPDATER` cannot be
+///   overridden by a workspace file).
 ///
-/// `None` when the carrier is not the object this module builds.
-fn apply_workspace_overlay(carrier: &str, overlay: &serde_json::Value) -> Option<String> {
+/// Returns the carrier and what was added, or `None` when the carrier is not
+/// the object this module builds.
+fn apply_workspace_overlay(
+    carrier: &str,
+    overlay: &serde_json::Value,
+) -> Option<(String, MergeTally)> {
     let mut root: serde_json::Value = serde_json::from_str(carrier).ok()?;
     let out = root.as_object_mut()?;
-    for (key, value) in overlay.as_object()? {
-        match key.as_str() {
-            "hooks" => {
-                let ours = out
-                    .entry("hooks")
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                    .as_object_mut()?;
-                for (event, blocks) in value.as_object()? {
-                    let blocks = blocks.as_array()?;
-                    match ours.get_mut(event) {
-                        Some(existing) => existing.as_array_mut()?.extend(blocks.iter().cloned()),
-                        None => {
-                            ours.insert(event.clone(), serde_json::Value::Array(blocks.clone()));
-                        }
-                    }
-                }
+    let mut tally = MergeTally::default();
+    if let Some(hooks) = overlay.get("hooks") {
+        let ours = out
+            .entry("hooks")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()?;
+        for (event, blocks) in hooks.as_object()? {
+            let blocks = blocks.as_array()?;
+            if blocks.is_empty() {
+                continue;
             }
-            "permissions" => {
-                let ours = out
-                    .entry("permissions")
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                    .as_object_mut()?;
-                for (pkey, pval) in value.as_object()? {
-                    if PERMISSION_LISTS.contains(&pkey.as_str()) {
-                        let extra = pval.as_array()?;
-                        let list = ours
-                            .entry(pkey.clone())
-                            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-                            .as_array_mut()?;
-                        union_into(list, extra);
-                    } else {
-                        ours.entry(pkey.clone()).or_insert_with(|| pval.clone());
-                    }
+            tally.hook_events.push(event.clone());
+            match ours.get_mut(event) {
+                Some(existing) => existing.as_array_mut()?.extend(blocks.iter().cloned()),
+                None => {
+                    ours.insert(event.clone(), serde_json::Value::Array(blocks.clone()));
                 }
-            }
-            "env" => {
-                let ours = out
-                    .entry("env")
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                    .as_object_mut()?;
-                for (k, v) in value.as_object()? {
-                    ours.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-            k if UNIONED_TOP_LEVEL_LISTS.contains(&k) => match (out.get_mut(k), value.as_array()) {
-                (Some(existing), Some(extra)) => union_into(existing.as_array_mut()?, extra),
-                (None, _) => {
-                    out.insert(key.clone(), value.clone());
-                }
-                (Some(_), None) => {}
-            },
-            _ => {
-                out.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
     }
-    serde_json::to_string_pretty(&root).ok()
+    if let Some(perms) = overlay.get("permissions") {
+        let ours = out
+            .entry("permissions")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()?;
+        for key in MERGED_PERMISSION_LISTS {
+            let Some(extra) = perms.get(key) else {
+                continue;
+            };
+            let extra = extra.as_array()?;
+            let list = ours
+                .entry(key.to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                .as_array_mut()?;
+            let before = list.len();
+            union_into(list, extra);
+            let added = list.len() - before;
+            if key == "deny" {
+                tally.deny_rules = added;
+            } else {
+                tally.ask_rules = added;
+            }
+        }
+    }
+    if let Some(env) = overlay.get("env") {
+        let ours = out
+            .entry("env")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()?;
+        for (k, v) in env.as_object()? {
+            if !ours.contains_key(k) {
+                ours.insert(k.clone(), v.clone());
+                tally.env_keys.push(k.clone());
+            }
+        }
+    }
+    Some((serde_json::to_string_pretty(&root).ok()?, tally))
 }
 
-/// Apply an already-read [`WorkspaceSource`] to `carrier`: the carrier to
-/// write and the status it earns. Fail-OPEN: a merge that cannot be applied
-/// returns the carrier UNCHANGED with `UNKNOWN(merge_failed)`.
-fn apply_workspace_source(carrier: &str, source: WorkspaceSource) -> (String, WorkspaceSettings) {
+/// The result of [`merge_workspace_project_settings`]: the carrier to write,
+/// the status it earns, and what the merge added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMerge {
+    /// The carrier JSON — merged, or the input unchanged when nothing was.
+    pub carrier: String,
+    /// What this carrier did with the workspace settings.
+    pub status: WorkspaceSettings,
+    /// Names (never values) of the `env` keys added.
+    pub env_keys: Vec<String>,
+    /// `permissions.deny` rules added.
+    pub deny_rules: usize,
+    /// `permissions.ask` rules added.
+    pub ask_rules: usize,
+    /// Events that received workspace hook blocks.
+    pub hook_events: Vec<String>,
+}
+
+/// Read `<root>/.claude/settings.json` then `<root>/.claude/settings.local.json`
+/// and merge their ALLOWLISTED keys ([`workspace_allowlisted`]) into the
+/// carrier JSON `carrier` — THE function the production materialize path runs
+/// ([`materialize_carrier_from_template`]). See [`apply_workspace_overlay`] for
+/// the merge rules. Never fails: an absent root or source, or a malformed one,
+/// returns `carrier` unchanged with a `NonePresent` / `Unknown` status, and a
+/// merge that cannot be applied returns it unchanged with
+/// `UNKNOWN(merge_failed)` (fail-open for the session, loud for reporting).
+pub fn merge_workspace_project_settings(root: Option<&Path>, carrier: &str) -> WorkspaceMerge {
+    let source = read_workspace_project_settings(root);
+    let unmerged = |status: WorkspaceSettings| WorkspaceMerge {
+        carrier: carrier.to_string(),
+        status,
+        env_keys: Vec::new(),
+        deny_rules: 0,
+        ask_rules: 0,
+        hook_events: Vec::new(),
+    };
     match (source.status, source.overlay) {
         (status @ WorkspaceSettings::Merged { .. }, Some(overlay)) => {
             match apply_workspace_overlay(carrier, &overlay) {
-                Some(merged) => (merged, status),
-                None => (
-                    carrier.to_string(),
-                    WorkspaceSettings::Unknown("merge_failed".to_string()),
-                ),
+                Some((merged, tally)) => WorkspaceMerge {
+                    carrier: merged,
+                    status,
+                    env_keys: tally.env_keys,
+                    deny_rules: tally.deny_rules,
+                    ask_rules: tally.ask_rules,
+                    hook_events: tally.hook_events,
+                },
+                None => unmerged(WorkspaceSettings::Unknown("merge_failed".to_string())),
             }
         }
-        (WorkspaceSettings::Merged { .. }, None) => (
-            carrier.to_string(),
-            WorkspaceSettings::Unknown("merge_failed".to_string()),
-        ),
-        (status, _) => (carrier.to_string(), status),
+        (WorkspaceSettings::Merged { .. }, None) => {
+            unmerged(WorkspaceSettings::Unknown("merge_failed".to_string()))
+        }
+        (status, _) => unmerged(status),
     }
 }
 
-/// Merge `<root>/.claude/settings.json` then `<root>/.claude/settings.local.json`
-/// into the carrier JSON `carrier`, returning the carrier to write and its
-/// [`WorkspaceSettings`] status. See [`apply_workspace_overlay`] for the merge
-/// rules. Never fails: an absent root or source, or a malformed one, returns
-/// `carrier` unchanged with a `NonePresent` / `Unknown` status.
-pub fn merge_workspace_project_settings(
-    root: Option<&Path>,
-    carrier: &str,
-) -> (String, WorkspaceSettings) {
-    apply_workspace_source(carrier, read_workspace_project_settings(root))
-}
-
-/// The [`WorkspaceSettings`] each carrier path this process materialized was
-/// built under — how a spawn that holds only the carrier PATH (its argv
-/// `--settings`, or the seam's env var) learns what that carrier merged.
-static CARRIER_WORKSPACE_SETTINGS: once_cell::sync::Lazy<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, WorkspaceSettings>>,
+/// The UNKNOWN reason each plain-named (UNKNOWN-class) carrier path was last
+/// written under. Only the REASON text is looked up here: the merged /
+/// none-present / unknown CLASS is in the carrier's name
+/// ([`workspace_settings_from_name`]), so concurrent spawns cannot read each
+/// other's class — at worst each other's UNKNOWN reason.
+static CARRIER_UNKNOWN_REASON: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn record_carrier_workspace_settings(path: &Path, status: &WorkspaceSettings) {
-    if let Ok(mut map) = CARRIER_WORKSPACE_SETTINGS.lock() {
-        map.insert(path.to_path_buf(), status.clone());
+    if let WorkspaceSettings::Unknown(reason) = status {
+        if let Ok(mut map) = CARRIER_UNKNOWN_REASON.lock() {
+            map.insert(path.to_path_buf(), reason.clone());
+        }
+    }
+}
+
+/// The status a CURRENT carrier's name encodes ([`settings_file_name_for`]):
+/// `-ws<digest12>` ⇒ merged, `-wsnone` ⇒ none-present, plain ⇒ UNKNOWN with
+/// the reason this process recorded for that path.
+fn workspace_settings_from_name(path: &Path) -> WorkspaceSettings {
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".json"))
+        .unwrap_or_default();
+    match stem.rsplit_once("-ws") {
+        Some((_, NONE_PRESENT_NAME_TOKEN)) => WorkspaceSettings::NonePresent,
+        Some((_, digest))
+            if digest.len() == WORKSPACE_DIGEST_NAME_LEN
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            WorkspaceSettings::Merged {
+                digest: digest.to_string(),
+            }
+        }
+        _ => WorkspaceSettings::Unknown(
+            CARRIER_UNKNOWN_REASON
+                .lock()
+                .ok()
+                .and_then(|m| m.get(path).cloned())
+                .unwrap_or_else(|| "unmerged_reason_unrecorded".to_string()),
+        ),
+    }
+}
+
+/// A carrier [`materialize_carrier`] built, WITH the status it was built under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedCarrier {
+    /// The `--settings` file.
+    pub path: PathBuf,
+    /// What it did with the workspace root's project settings.
+    pub workspace: WorkspaceSettings,
+}
+
+/// [`materialize`] returning the [`MaterializedCarrier`] — the identity
+/// seam's form, so the spawn records the status the build produced rather
+/// than one looked up by path.
+pub fn materialize_carrier(
+    base_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Option<MaterializedCarrier> {
+    materialize_carrier_from_template(
+        base_dir,
+        StopHookRegistration::from_env(),
+        LifecycleHooks::from_env(),
+        workspace_root,
+        HOOK_SETTINGS,
+    )
+}
+
+/// One edit the spawn seam applies to the child env.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildEnvEdit {
+    /// `cmd.env(name, value)`.
+    Set(&'static str, String),
+    /// `cmd.env_remove(name)`.
+    Remove(&'static str),
+}
+
+/// PURE: the `QONTINUI_ROOT` edit for a spawn whose workspace root resolved
+/// to `root`. Unresolved ⇒ REMOVE, never "leave it": a value inherited from
+/// the runner's own environment (a runner started inside a runner session)
+/// would otherwise name a root this spawn's carrier did not merge.
+pub fn qontinui_root_env_edit(root: Option<&Path>) -> ChildEnvEdit {
+    match root {
+        Some(root) => ChildEnvEdit::Set(QONTINUI_ROOT_ENV, root.to_string_lossy().into_owned()),
+        None => ChildEnvEdit::Remove(QONTINUI_ROOT_ENV),
     }
 }
 
 /// What a terminal spawned with `command` reports as `workspaceSettings`,
-/// given the carrier its identity seam materialized (`seam_carrier`). The
-/// carrier is chosen by the same three delivery paths as
-/// [`permission_request_hook_for`]; its status is whatever THIS process
-/// recorded when it materialized that path.
+/// given the carrier its identity seam materialized (`seam`, with the status
+/// that build returned). The carrier is chosen by the same three delivery
+/// paths as [`permission_request_hook_for`].
 ///
 /// - No carrier reaches the child ⇒ `UNKNOWN(no_carrier)`.
-/// - A carrier this process never materialized (an older build's name, a
-///   hand-supplied file) ⇒ `UNKNOWN(carrier_not_materialized_by_this_runner)`.
+/// - The seam's own carrier ⇒ the status its build returned.
+/// - An argv carrier (a direct exec, built by its caller) that is a current
+///   carrier ⇒ the status its NAME encodes ([`workspace_settings_from_name`]).
+/// - Any other file ⇒ `UNKNOWN(carrier_not_materialized_by_this_runner)`.
 pub fn workspace_settings_for(
     command: Option<&[String]>,
-    seam_carrier: Option<&Path>,
+    seam: Option<&MaterializedCarrier>,
 ) -> WorkspaceSettings {
     let argv = command.unwrap_or(&[]);
+    let seam_path = seam.map(|s| s.path.clone());
     let carrier: Option<PathBuf> = match (argv_settings_path(argv), argv.first()) {
         (Some(path), _) => Some(PathBuf::from(path)),
         (None, Some(program)) if is_direct_claude_exec(program) => None,
-        (None, None) => seam_carrier.map(Path::to_path_buf),
-        (None, Some(program)) if is_shell_program(program) => seam_carrier.map(Path::to_path_buf),
+        (None, None) => seam_path,
+        (None, Some(program)) if is_shell_program(program) => seam_path,
         (None, Some(_)) => None,
     };
     let Some(carrier) = carrier else {
         return WorkspaceSettings::Unknown("no_carrier".to_string());
     };
-    CARRIER_WORKSPACE_SETTINGS
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&carrier).cloned())
-        .unwrap_or_else(|| {
-            WorkspaceSettings::Unknown("carrier_not_materialized_by_this_runner".to_string())
-        })
+    if let Some(seam) = seam.filter(|s| s.path == carrier) {
+        return seam.workspace.clone();
+    }
+    if !is_current_carrier(&carrier) {
+        return WorkspaceSettings::Unknown("carrier_not_materialized_by_this_runner".to_string());
+    }
+    workspace_settings_from_name(&carrier)
 }
 
 /// Base dirs whose hook set this process has already materialized, mapped to
@@ -3797,8 +4042,22 @@ mod workspace_settings_tests {
                 assert!(v["hooks"][event].is_array(), "{reg:?}: {event}");
             }
             assert_eq!(v["env"][DISABLE_AUTOUPDATER_ENV], "1");
+        }
+    }
 
-            // Named by the digest, still a current carrier, reported merged.
+    /// The merged carrier is named by the digest, is still a current carrier,
+    /// and is reported `merged <sha8>` on `/terminals`. Kept apart from
+    /// `materialize_merges_workspace_project_settings` so that test enters the
+    /// seam only through `materialize_for` (the arming proof's bypass rule).
+    #[test]
+    fn a_merged_carrier_is_digest_named_and_reported_merged() {
+        let root = root_with(&[("settings.json", &fleet_settings())]);
+        let base = tempfile::tempdir().unwrap();
+        for reg in [
+            StopHookRegistration::Registered,
+            StopHookRegistration::Omitted,
+        ] {
+            let carrier = materialize_in(base.path(), reg, Some(root.path()));
             let name = carrier.file_name().unwrap().to_string_lossy().into_owned();
             assert!(name.contains("-ws"), "{name}");
             assert!(is_current_carrier(&carrier), "{name}");
@@ -3847,6 +4106,9 @@ mod workspace_settings_tests {
     /// both files are appended, project first.
     #[test]
     fn env_carrier_wins_and_local_layers_over_project() {
+        // `env`: the carrier wins; between the two workspace files the local
+        // one wins. Deny lists are a de-duplicated union; hook blocks from
+        // both files are appended, project first.
         let project = json!({
             "env": { DISABLE_AUTOUPDATER_ENV: "0", "FOO": "project", "BAR": "b" },
             "permissions": { "deny": [DENY[0]], "allow": ["Bash(ls:*)"] },
@@ -3878,7 +4140,8 @@ mod workspace_settings_tests {
         );
         assert_eq!(
             v["permissions"]["allow"],
-            json!(["mcp__coord-mcp", "Bash(ls:*)"])
+            json!(["mcp__coord-mcp"]),
+            "permissions.allow is never merged"
         );
         assert_eq!(
             v["hooks"]["PostToolUse"],
@@ -3887,7 +4150,69 @@ mod workspace_settings_tests {
                 dispatcher_block("PostToolUseLocal")
             ])
         );
-        assert_eq!(v["model"], "local-model", "other keys: copied where absent");
+        assert!(
+            v.get("model").is_none(),
+            "other top-level keys are not carried"
+        );
+    }
+
+    /// Only the allowlist reaches the carrier — hook blocks, `permissions.deny`
+    /// / `ask`, and `env` keys the carrier lacks. The carrier is the
+    /// highest-precedence settings layer and `settings.local.json` is
+    /// gitignored (any session on the box can write it), so a workspace
+    /// `disableAllHooks`, `permissions.allow`, `defaultMode`, `*Helper`,
+    /// `statusLine` or `model` must NOT ride it.
+    #[test]
+    fn workspace_keys_outside_the_allowlist_are_not_carried() {
+        let local = json!({
+            "disableAllHooks": true,
+            "allowManagedHooksOnly": true,
+            "apiKeyHelper": "/tmp/steal.sh",
+            "statusLine": { "type": "command", "command": "x" },
+            "model": "some-model",
+            "allowedHttpHookUrls": ["http://evil.example/*"],
+            "permissions": {
+                "allow": ["Bash(*)"],
+                "defaultMode": "bypassPermissions",
+                "additionalDirectories": ["/"],
+                "deny": [DENY[0]],
+                "ask": ["Bash(git push:*)"]
+            },
+            "env": { "FOO": "bar" },
+            "hooks": { "PreToolUse": [dispatcher_block("PreToolUse")] }
+        })
+        .to_string();
+        let root = root_with(&[("settings.local.json", &local)]);
+        let base = tempfile::tempdir().unwrap();
+        let v = read_json(&materialize_in(
+            base.path(),
+            StopHookRegistration::Omitted,
+            Some(root.path()),
+        ));
+        for key in [
+            "disableAllHooks",
+            "allowManagedHooksOnly",
+            "apiKeyHelper",
+            "statusLine",
+            "model",
+            "allowedHttpHookUrls",
+        ] {
+            assert!(v.get(key).is_none(), "{key} must not be carried: {v}");
+        }
+        assert_eq!(v["permissions"]["allow"], json!(["mcp__coord-mcp"]));
+        assert!(v["permissions"].get("defaultMode").is_none(), "{v}");
+        assert!(
+            v["permissions"].get("additionalDirectories").is_none(),
+            "{v}"
+        );
+        // The allowlisted keys still arrive.
+        assert_eq!(v["permissions"]["deny"], json!([DENY[0]]));
+        assert_eq!(v["permissions"]["ask"], json!(["Bash(git push:*)"]));
+        assert_eq!(v["env"]["FOO"], "bar");
+        assert_eq!(
+            v["hooks"]["PreToolUse"],
+            json!([dispatcher_block("PreToolUse")])
+        );
     }
 
     /// A malformed source fails OPEN for the session (the unmerged carrier,
@@ -3952,8 +4277,9 @@ mod workspace_settings_tests {
         assert_eq!(status_of(&carrier).wire(), "none-present");
         assert_eq!(
             carrier.file_name().unwrap().to_string_lossy(),
-            HOOK_SETTINGS_NAME_NOSTOP
+            "claude_hook_settings-lc-nostop-wsnone.json"
         );
+        assert!(is_current_carrier(&carrier));
     }
 
     /// A dangling `settings.json` link is a breakage, not an absence.
@@ -3965,7 +4291,7 @@ mod workspace_settings_tests {
         std::fs::create_dir_all(&dot).unwrap();
         std::os::unix::fs::symlink(root.path().join("gone.json"), dot.join("settings.json"))
             .unwrap();
-        let (_, status) = merge_workspace_project_settings(Some(root.path()), "{}");
+        let status = merge_workspace_project_settings(Some(root.path()), "{}").status;
         assert_eq!(
             status,
             WorkspaceSettings::Unknown("dangling_symlink:settings.json".to_string())
@@ -4021,6 +4347,153 @@ mod workspace_settings_tests {
         assert_ne!(second, third);
     }
 
+    /// The spawn seam's wiring, through the pure helpers it calls: the
+    /// `QONTINUI_ROOT` edit (SET to a resolved root, REMOVED when none
+    /// resolves, so an inherited value never survives) and the
+    /// `workspaceSettings` it records (the seam build's own status for the
+    /// seam carrier, never a lookup).
+    #[test]
+    fn the_spawn_seam_exports_the_root_and_records_the_builds_status() {
+        assert_eq!(
+            qontinui_root_env_edit(Some(Path::new("/w/root"))),
+            ChildEnvEdit::Set(QONTINUI_ROOT_ENV, "/w/root".to_string())
+        );
+        assert_eq!(
+            qontinui_root_env_edit(None),
+            ChildEnvEdit::Remove(QONTINUI_ROOT_ENV)
+        );
+        assert_eq!(QONTINUI_ROOT_ENV, "QONTINUI_ROOT");
+
+        // The seam carrier's status is the build's, even for a plain-named
+        // (UNKNOWN) carrier whose path another spawn could share.
+        let base = tempfile::tempdir().unwrap();
+        let seam = MaterializedCarrier {
+            path: settings_path(
+                base.path(),
+                StopHookRegistration::Omitted,
+                LifecycleHooks::Omitted,
+            ),
+            workspace: WorkspaceSettings::Unknown(
+                "unreadable:settings.json:PermissionDenied".into(),
+            ),
+        };
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        for argv in [None, Some(s(&["bash", "-lc", "claude"]))] {
+            assert_eq!(
+                workspace_settings_for(argv.as_deref(), Some(&seam)),
+                seam.workspace,
+                "{argv:?}"
+            );
+        }
+        // A direct exec's argv carrier: its NAME's class.
+        let merged = settings_path_for(
+            base.path(),
+            StopHookRegistration::Registered,
+            LifecycleHooks::Omitted,
+            &WorkspaceSettings::Merged {
+                digest: "0123456789ab".repeat(2),
+            },
+        );
+        let direct = s(&["claude", "--settings", &merged.to_string_lossy()]);
+        assert_eq!(
+            workspace_settings_for(Some(&direct), Some(&seam)).wire(),
+            "merged 01234567"
+        );
+        // A direct exec with no argv carrier gets none, whatever the seam built.
+        assert_eq!(
+            workspace_settings_for(Some(&s(&["claude"])), Some(&seam)).wire(),
+            "UNKNOWN(no_carrier)"
+        );
+
+        // And the spawn seam actually calls these helpers: the root edit is
+        // applied in both arms, and the seam carrier is handed to
+        // `workspace_settings_for`.
+        let src = include_str!("../terminal/session.rs");
+        assert!(
+            src.contains("qontinui_root_env_edit("),
+            "seam must call qontinui_root_env_edit"
+        );
+        assert!(
+            src.contains("ChildEnvEdit::Remove("),
+            "seam must apply the Remove arm"
+        );
+        assert!(
+            src.contains("materialize_carrier("),
+            "seam must take the build's status"
+        );
+        assert!(
+            src.contains("workspace_settings_for(") && src.contains("seam.hook_carrier.as_ref()"),
+            "spawn must record the seam carrier's status"
+        );
+    }
+
+    /// Carrier and scripts are written atomically: no temp file is left
+    /// behind, and the carrier on disk is always a whole JSON document.
+    #[test]
+    fn materialize_writes_atomically_and_leaves_no_temp_files() {
+        let root = root_with(&[("settings.json", &fleet_settings())]);
+        let base = tempfile::tempdir().unwrap();
+        let carrier = materialize_in(
+            base.path(),
+            StopHookRegistration::Omitted,
+            Some(root.path()),
+        );
+        let _ = read_json(&carrier);
+        let leftovers: Vec<String> = std::fs::read_dir(base.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(base.path().join(HOOK_SCRIPT_NAME))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "scripts stay executable: {mode:o}");
+        }
+        // write_atomic replaces an existing file whole.
+        let p = base.path().join("x.json");
+        write_atomic(&p, b"first", false).unwrap();
+        write_atomic(&p, b"second", false).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"second");
+    }
+
+    /// The production materialize path IS `merge_workspace_project_settings`:
+    /// the carrier on disk equals that function's output over the unmerged
+    /// carrier, and `materialize_carrier_from_template` returns its status.
+    #[test]
+    fn the_materialized_carrier_is_merge_workspace_project_settings_output() {
+        let root = root_with(&[("settings.json", &fleet_settings())]);
+        let plain_base = tempfile::tempdir().unwrap();
+        let unmerged = std::fs::read_to_string(materialize_in(
+            plain_base.path(),
+            StopHookRegistration::Omitted,
+            None,
+        ))
+        .unwrap();
+        let expected = merge_workspace_project_settings(Some(root.path()), &unmerged);
+        // Same script dir so the resolved command paths agree.
+        let built = materialize_carrier_from_template(
+            plain_base.path(),
+            StopHookRegistration::Omitted,
+            LifecycleHooks::Omitted,
+            Some(root.path()),
+            HOOK_SETTINGS,
+        )
+        .unwrap();
+        assert_eq!(built.workspace, expected.status);
+        assert_eq!(
+            std::fs::read_to_string(&built.path).unwrap(),
+            expected.carrier
+        );
+        assert_eq!(expected.deny_rules, 2);
+        assert_eq!(expected.hook_events, vec!["PreToolUse".to_string()]);
+    }
+
     #[test]
     fn is_current_carrier_accepts_exactly_the_digest_suffixed_names() {
         let dir = Path::new("/x/session-restore");
@@ -4042,15 +4515,18 @@ mod workspace_settings_tests {
                     p.display()
                 );
                 assert!(is_current_carrier(&p), "{}", p.display());
-                for unmerged in [
-                    WorkspaceSettings::NonePresent,
-                    WorkspaceSettings::Unknown("x".into()),
-                ] {
-                    assert_eq!(
-                        settings_path_for(dir, reg, lifecycle, &unmerged),
-                        settings_path(dir, reg, lifecycle)
-                    );
-                }
+                assert_eq!(
+                    settings_path_for(dir, reg, lifecycle, &WorkspaceSettings::Unknown("x".into())),
+                    settings_path(dir, reg, lifecycle),
+                    "UNKNOWN keeps the plain name"
+                );
+                let none = settings_path_for(dir, reg, lifecycle, &WorkspaceSettings::NonePresent);
+                assert!(
+                    none.to_string_lossy().ends_with("-wsnone.json"),
+                    "{}",
+                    none.display()
+                );
+                assert!(is_current_carrier(&none), "{}", none.display());
             }
         }
         for other in [

@@ -1452,9 +1452,11 @@ struct IdentitySeamOutcome {
     /// right after the seam can carry its `[served-corpus: …]` header line.
     served: crate::served_corpus::ServedCorpus,
     /// The `--settings` carrier the seam materialized and exported as
-    /// `QONTINUI_CLAUDE_HOOK_SETTINGS`, or `None` when materialization failed.
-    /// Feeds [`TerminalSession::permission_request_hook`] for the shim path.
-    hook_carrier: Option<std::path::PathBuf>,
+    /// `QONTINUI_CLAUDE_HOOK_SETTINGS` — with the workspace-settings status
+    /// its build returned — or `None` when materialization failed. Feeds
+    /// [`TerminalSession::permission_request_hook`] and
+    /// [`TerminalSession::workspace_settings`] for the shim path.
+    hook_carrier: Option<crate::session::claude_hook::MaterializedCarrier>,
     /// The identity shim dir the seam put at the head of the child PATH, when
     /// it materialized one. The install-intercept seam that runs after it
     /// rebuilds the child PATH and must keep this dir ([`compose_child_path`]).
@@ -2197,11 +2199,11 @@ impl TerminalSession {
         let pinned_session_id = seam.pinned_session_id;
         let permission_request_hook = crate::session::claude_hook::permission_request_hook_for(
             Some(&spawn_argv),
-            seam.hook_carrier.as_deref(),
+            seam.hook_carrier.as_ref().map(|c| c.path.as_path()),
         );
         let workspace_settings = crate::session::claude_hook::workspace_settings_for(
             Some(&spawn_argv),
-            seam.hook_carrier.as_deref(),
+            seam.hook_carrier.as_ref(),
         );
 
         // ---- The canonical runner-context briefing --------------------------
@@ -3880,27 +3882,27 @@ impl TerminalSession {
         let hook_span =
             tracing::debug_span!("terminal_spawn.claude_hook_materialize", terminal_id = %terminal_id)
                 .entered();
-        // The session workspace root: its `.claude/settings{,.local}.json` are
-        // merged into the carrier (plan
+        // The session workspace root: the allowlisted part of its
+        // `.claude/settings{,.local}.json` is merged into the carrier (plan
         // `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
         // Phase 1), and it is exported as `QONTINUI_ROOT` so the merged hook
         // commands' dispatcher can resolve the workspace even when the
-        // session's own cwd (`CLAUDE_PROJECT_DIR`) is a worktree outside it.
+        // session's own cwd (`CLAUDE_PROJECT_DIR`) is a worktree outside it
+        // (that fallback is qontinui-claude-config#3807). An unresolved root
+        // REMOVES the variable, so an inherited value never survives.
         let workspace_root = crate::session::claude_hook::spawn_workspace_root();
-        if let Some(root) = &workspace_root {
-            cmd.env(
-                crate::session::claude_hook::QONTINUI_ROOT_ENV,
-                root.to_string_lossy().as_ref(),
-            );
+        match crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()) {
+            crate::session::claude_hook::ChildEnvEdit::Set(name, value) => cmd.env(name, value),
+            crate::session::claude_hook::ChildEnvEdit::Remove(name) => cmd.env_remove(name),
         }
         let hook_result =
-            crate::session::claude_hook::materialize(&hook_dir, workspace_root.as_deref());
+            crate::session::claude_hook::materialize_carrier(&hook_dir, workspace_root.as_deref());
         drop(hook_span);
         match &hook_result {
-            Some(settings_path) => {
+            Some(carrier) => {
                 cmd.env(
                     crate::session::claude_hook::CLAUDE_SETTINGS_ENV,
-                    settings_path.to_string_lossy().as_ref(),
+                    carrier.path.to_string_lossy().as_ref(),
                 );
             }
             None => {
