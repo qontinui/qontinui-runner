@@ -9218,7 +9218,10 @@ async fn run_continuation_terminal(
             // continuation gets the Stop-armed carrier unless the flag is
             // explicitly `off`: it is the unattended population whose turn end
             // must be checked (plan 2026-10-28-finished-gate-continuations-…).
-            crate::session::claude_hook::spawn_settings_args(reportable_gate.is_some()),
+            crate::session::claude_hook::spawn_settings_args(
+                reportable_gate.is_some(),
+                crate::session::claude_hook::spawn_workspace_root().as_deref(),
+            ),
             &launch_cfg,
             launch.spec_model(),
             launch.spec_effort(),
@@ -10325,7 +10328,9 @@ async fn run_condition_check_terminal(
         // Direct exec — no identity shim in the chain to append `--settings`,
         // so the hook carrier has to be spelled out here or this session runs
         // with no SessionStart/PreCompact/Stop hook at all.
-        crate::session::claude_hook::direct_spawn_settings_args(),
+        crate::session::claude_hook::direct_spawn_settings_args(
+            crate::session::claude_hook::spawn_workspace_root().as_deref(),
+        ),
         &launch_cfg,
         launch.spec_model(),
         launch.spec_effort(),

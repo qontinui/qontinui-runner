@@ -2584,7 +2584,9 @@ async fn spawn_looping_agent_terminal(
         // Direct exec — no identity shim in the chain to append `--settings`,
         // so the hook carrier has to be spelled out here or this session runs
         // with no SessionStart/PreCompact/Stop hook at all.
-        crate::session::claude_hook::direct_spawn_settings_args(),
+        crate::session::claude_hook::direct_spawn_settings_args(
+            crate::session::claude_hook::spawn_workspace_root().as_deref(),
+        ),
         &launch_cfg,
         None,
         None,
