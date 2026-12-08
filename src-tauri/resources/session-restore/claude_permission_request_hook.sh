@@ -111,7 +111,7 @@ fi
 # clock starts. `-X POST` overrides `-T`'s PUT; `Expect:` suppresses the
 # 100-continue round trip; `--noproxy '*'` keeps a proxy env var from routing
 # a loopback call elsewhere. stdin is the hook's own, inherited by curl.
-resp="$(curl -fsS --noproxy '*' --connect-timeout 1 --max-time 1 \
+resp="$(curl -q -fsS --noproxy '*' --connect-timeout 1 --max-time 1 \
   -X POST -H 'Content-Type: application/json' -H 'Expect:' \
   -H "@${hdr_arg}" -T - \
   "http://127.0.0.1:${port}/sessions/${term}/permission-request" 2>/dev/null)" || exit 0

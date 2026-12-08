@@ -301,7 +301,7 @@ fi
 term_json="$(qh_json_escape "$term")"
 sid_json="$(qh_json_escape "$sid")"
 body="{\"terminal_id\":\"$term_json\",\"session_id\":\"$sid_json\"$src_field,\"provider\":\"claude\",\"cwd\":\"$cwd_json\"$cfg_field}"
-curl -fsS --connect-timeout 3 --max-time 10 \
+curl -q -fsS --connect-timeout 3 --max-time 10 \
   -X POST "http://127.0.0.1:${port}/control/session-open" \
   -H 'Content-Type: application/json' \
   -d "$body" >/dev/null 2>&1 || true

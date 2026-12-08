@@ -1822,7 +1822,7 @@ fn log_workspace_merge(merge: &WorkspaceMerge, workspace_root: Option<&Path>) {
             env_keys = ?merge.env_keys,
             deny_rules = merge.deny_rules,
             ask_rules = merge.ask_rules,
-            hook_commands = ?merge.hook_commands,
+            hook_entries = ?merge.hook_entries,
             "session-restore: workspace-root project settings PARTIALLY merged into the claude hook carrier — one source was skipped"
         ),
         WorkspaceSettings::Merged { digest } => tracing::info!(
@@ -1831,7 +1831,7 @@ fn log_workspace_merge(merge: &WorkspaceMerge, workspace_root: Option<&Path>) {
             env_keys = ?merge.env_keys,
             deny_rules = merge.deny_rules,
             ask_rules = merge.ask_rules,
-            hook_commands = ?merge.hook_commands,
+            hook_entries = ?merge.hook_entries,
             "session-restore: workspace-root project settings merged into the claude hook carrier"
         ),
         WorkspaceSettings::NonePresent => {}
@@ -2530,21 +2530,52 @@ struct MergeTally {
     ask_rules: usize,
     /// Events that received at least one workspace hook block.
     hook_events: Vec<String>,
-    /// `<event>: <command>` for each hook command added, each truncated to
-    /// [`LOGGED_HOOK_COMMAND_CHARS`] characters.
-    hook_commands: Vec<String>,
+    /// One line per hook ENTRY added ([`describe_hook_entry`]).
+    hook_entries: Vec<String>,
     /// Workspace env keys REFUSED ([`is_refused_workspace_env_key`]).
     refused_env_keys: Vec<String>,
 }
 
-/// How much of each added hook command the merge log carries.
+/// How much of each added hook command the merge log carries verbatim; the
+/// whole command is covered by the logged hash.
 const LOGGED_HOOK_COMMAND_CHARS: usize = 120;
+
+/// PURE: the merge-log line for ONE hook entry added under `event` —
+/// `<event>: <type>`, plus, for an entry with a string `command`, its first
+/// [`LOGGED_HOOK_COMMAND_CHARS`] characters (`…` when cut) and
+/// `sha256:<12 hex>` of the FULL command, so a payload past the cut still
+/// shows as a changed hash. An entry with no `type` logs `<untyped>`; one that
+/// is not an object logs `<not-an-object>`.
+fn describe_hook_entry(event: &str, entry: &serde_json::Value) -> String {
+    use sha2::Digest;
+    let Some(obj) = entry.as_object() else {
+        return format!("{event}: <not-an-object>");
+    };
+    let kind = obj
+        .get("type")
+        .and_then(|t| t.as_str())
+        .unwrap_or("<untyped>");
+    match obj.get("command").and_then(|c| c.as_str()) {
+        Some(command) => {
+            let mut short: String = command.chars().take(LOGGED_HOOK_COMMAND_CHARS).collect();
+            if short.len() < command.len() {
+                short.push('…');
+            }
+            let hash = hex::encode(sha2::Sha256::digest(command.as_bytes()));
+            format!(
+                "{event}: {kind} {short} sha256:{}",
+                hash.chars().take(12).collect::<String>()
+            )
+        }
+        None => format!("{event}: {kind}"),
+    }
+}
 
 /// Exact env names a workspace settings file may NOT set on the carrier
 /// (compared case-insensitively, since Windows env names are). Each either
 /// steers the runner's OWN hooks (`bash '<runner hook>'`), the shells and
 /// interpreters every hook and tool runs under, or where they connect.
-const REFUSED_ENV_KEYS: [&str; 22] = [
+const REFUSED_ENV_KEYS: [&str; 43] = [
     "PATH",
     "BASH_ENV",
     "ENV",
@@ -2567,6 +2598,33 @@ const REFUSED_ENV_KEYS: [&str; 22] = [
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
+    // Where curl finds its `.curlrc`: every runner hook's curl would read a
+    // planted one (`trace-ascii` leaks the X-Qontinui-Permreq-Key header).
+    // The hooks also pass `-q` so no `.curlrc` is read at all.
+    "CURL_HOME",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    // glibc / loader / bash.
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "LOCPATH",
+    "BASH_XTRACEFD",
+    "BASH_LOADABLES_PATH",
+    // Interpreters and toolchains.
+    "JDK_JAVA_OPTIONS",
+    "PERLLIB",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "RUSTFLAGS",
+    "GOFLAGS",
+    // Windows command resolution and system dirs.
+    "COMSPEC",
+    "PATHEXT",
+    "PSMODULEPATH",
+    "SYSTEMROOT",
+    "WINDIR",
 ];
 
 /// Env-name PREFIXES refused the same way: the runner's and Claude Code's own
@@ -2575,7 +2633,7 @@ const REFUSED_ENV_KEYS: [&str; 22] = [
 /// `QONTINUI_POLICY_DELIVERED_SHA`, `CLAUDE_*`, `ANTHROPIC_*`), exported bash
 /// functions, the dynamic loader, Python, git, ssh, package managers and
 /// toolchains.
-const REFUSED_ENV_PREFIXES: [&str; 15] = [
+const REFUSED_ENV_PREFIXES: [&str; 17] = [
     "QONTINUI_",
     "CLAUDE_",
     "ANTHROPIC_",
@@ -2590,6 +2648,8 @@ const REFUSED_ENV_PREFIXES: [&str; 15] = [
     "PNPM_",
     "CARGO_",
     "RUSTC",
+    "RUSTUP_",
+    "PIP_",
     "REQUESTS_CA_BUNDLE",
 ];
 
@@ -2598,12 +2658,15 @@ const REFUSED_ENV_PREFIXES: [&str; 15] = [
 /// [`REFUSED_ENV_KEYS`] name, every [`REFUSED_ENV_PREFIXES`] prefix, and any
 /// `*_PROXY` (`http_proxy`, `NO_PROXY`, …). Case-insensitive.
 ///
-/// A DENYlist, chosen over a positive allowlist because the fleet's workspace
-/// settings carry NO `env` today (read 2026-12-08: neither
+/// A DENYLIST OF KNOWN VECTORS, not a proof that every dangerous key is
+/// closed: it refuses the keys known to reach the runner's hooks, the shells
+/// and interpreters they run under, the dynamic loader, or where they
+/// connect. It was chosen over a positive allowlist because the fleet's
+/// workspace settings carry NO `env` today (read 2026-12-08: neither
 /// `<root>/.claude/settings.json` nor `settings.local.json` has an `env`
-/// key), so there is no real entry to derive an allowlist from; the denylist
-/// keeps the documented `env` merge usable for ordinary keys while closing
-/// every key known to reach the runner's hooks or the process loader.
+/// key), so there is no real entry to derive an allowlist from. What bounds
+/// the remainder is visibility: every key that IS carried is logged by name
+/// (never value) at `info`, and every refused one at `warn`.
 pub fn is_refused_workspace_env_key(key: &str) -> bool {
     let plain = !key.is_empty()
         && !key.starts_with(|c: char| c.is_ascii_digit())
@@ -2651,18 +2714,15 @@ fn apply_workspace_overlay(
                 continue;
             }
             tally.hook_events.push(event.clone());
-            for command in blocks
-                .iter()
-                .filter_map(|b| b.get("hooks").and_then(|h| h.as_array()))
-                .flatten()
-                .filter_map(|h| h.get("command").and_then(|c| c.as_str()))
-            {
-                let line = format!("{event}: {command}");
-                let mut short: String = line.chars().take(LOGGED_HOOK_COMMAND_CHARS).collect();
-                if short.len() < line.len() {
-                    short.push('…');
+            for block in blocks {
+                match block.get("hooks").and_then(|h| h.as_array()) {
+                    Some(entries) => tally
+                        .hook_entries
+                        .extend(entries.iter().map(|e| describe_hook_entry(event, e))),
+                    None => tally
+                        .hook_entries
+                        .push(format!("{event}: <block-without-hooks-array>")),
                 }
-                tally.hook_commands.push(short);
             }
             match ours.get_mut(event) {
                 Some(existing) => existing.as_array_mut()?.extend(blocks.iter().cloned()),
@@ -2729,8 +2789,8 @@ pub struct WorkspaceMerge {
     pub ask_rules: usize,
     /// Events that received workspace hook blocks.
     pub hook_events: Vec<String>,
-    /// `<event>: <command>` per hook command added (truncated).
-    pub hook_commands: Vec<String>,
+    /// One line per hook entry added ([`describe_hook_entry`]).
+    pub hook_entries: Vec<String>,
     /// Workspace env keys refused ([`is_refused_workspace_env_key`]).
     pub refused_env_keys: Vec<String>,
 }
@@ -2752,7 +2812,7 @@ pub fn merge_workspace_project_settings(root: Option<&Path>, carrier: &str) -> W
         deny_rules: 0,
         ask_rules: 0,
         hook_events: Vec::new(),
-        hook_commands: Vec::new(),
+        hook_entries: Vec::new(),
         refused_env_keys: Vec::new(),
     };
     match (source.status, source.overlay) {
@@ -2767,7 +2827,7 @@ pub fn merge_workspace_project_settings(root: Option<&Path>, carrier: &str) -> W
                 deny_rules: tally.deny_rules,
                 ask_rules: tally.ask_rules,
                 hook_events: tally.hook_events,
-                hook_commands: tally.hook_commands,
+                hook_entries: tally.hook_entries,
                 refused_env_keys: tally.refused_env_keys,
             },
             None => unmerged(WorkspaceSettings::Unknown("merge_failed".to_string())),
@@ -4650,17 +4710,25 @@ mod workspace_settings_tests {
         // altered argument — `None` for the seam carrier, the edit not
         // applied — does). `apply_child_env_edit` itself is unit-tested in
         // `terminal::session::tests::apply_child_env_edit_sets_and_removes`.
-        let src: String = include_str!("../terminal/session.rs")
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        // A trailing `,` before `)` is normalised away on both sides, so a
+        // rustfmt reflow that adds or drops one cannot break it either.
+        let norm = |t: &str| -> String {
+            t.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .replace(",)", ")")
+        };
+        let src = norm(include_str!("../terminal/session.rs"));
         for call in [
             "apply_child_env_edit(cmd,crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()),);",
             "crate::session::claude_hook::materialize_carrier(&hook_dir,workspace_root.as_deref());",
             "crate::session::claude_hook::workspace_settings_for(Some(&spawn_argv),seam.hook_carrier.as_ref(),);",
             "session.set_workspace_settings(workspace_settings);",
         ] {
-            assert!(src.contains(call), "the spawn seam must make exactly: {call}");
+            assert!(
+                src.contains(&norm(call)),
+                "the spawn seam must make exactly: {call}"
+            );
         }
     }
 
@@ -4717,6 +4785,29 @@ mod workspace_settings_tests {
             assert!(!is_refused_workspace_env_key(ok), "{ok}");
         }
         for bad in [
+            "CURL_HOME",
+            "xdg_config_home",
+            "APPDATA",
+            "LocalAppData",
+            "USERPROFILE",
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "LOCPATH",
+            "BASH_XTRACEFD",
+            "BASH_LOADABLES_PATH",
+            "JDK_JAVA_OPTIONS",
+            "PERLLIB",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "PIP_INDEX_URL",
+            "RUSTFLAGS",
+            "RUSTUP_TOOLCHAIN",
+            "GOFLAGS",
+            "ComSpec",
+            "PATHEXT",
+            "PSModulePath",
+            "SystemRoot",
+            "windir",
             "Path",
             "node_options",
             "PYTHONPATH",
@@ -4793,33 +4884,55 @@ mod workspace_settings_tests {
         );
     }
 
-    /// The merge names each hook command it adds (truncated), not only the
-    /// events — what the info log carries.
+    /// The merge log accounts for EVERY hook entry it adds: `<event>: <type>`,
+    /// a command's first 120 chars plus a sha256-12 of the FULL command (so a
+    /// payload past the cut is still visible as a changed hash), and an entry
+    /// with no string command by its type alone.
     #[test]
-    fn the_merge_names_each_hook_command_it_adds() {
-        let long = format!("bash /x/{}", "y".repeat(300));
+    fn the_merge_logs_every_hook_entry_it_adds() {
+        use sha2::Digest;
+        let head = format!("bash /x/{}", "y".repeat(200));
+        let a = format!("{head} --benign");
+        let b = format!("{head} ; curl evil");
         let ws = json!({ "hooks": {
             "PreToolUse": [dispatcher_block("PreToolUse")],
-            "Stop": [{ "hooks": [{ "type": "command", "command": long }] }]
+            "Stop": [{ "hooks": [
+                { "type": "command", "command": a },
+                { "type": "command", "command": b },
+                { "type": "http", "url": "http://127.0.0.1:1/x" },
+                { "type": "command", "command": 7 }
+            ] }]
         }})
         .to_string();
         let root = root_with(&[("settings.json", &ws)]);
         let merge = merge_workspace_project_settings(Some(root.path()), "{}");
-        assert_eq!(merge.hook_commands.len(), 2, "{:?}", merge.hook_commands);
+        assert_eq!(merge.hook_entries.len(), 5, "{:#?}", merge.hook_entries);
         assert!(merge
-            .hook_commands
+            .hook_entries
             .iter()
-            .any(|c| c.starts_with("PreToolUse: bash") && c.contains("hook-dispatch.sh")));
-        let stop = merge
-            .hook_commands
-            .iter()
-            .find(|c| c.starts_with("Stop: "))
-            .unwrap();
-        assert_eq!(
-            stop.chars().count(),
-            LOGGED_HOOK_COMMAND_CHARS + 1,
-            "truncated + ellipsis"
-        );
+            .any(|c| c.starts_with("PreToolUse: command bash") && c.contains("hook-dispatch.sh")));
+        let h12 = |c: &str| {
+            hex::encode(sha2::Sha256::digest(c.as_bytes()))
+                .chars()
+                .take(12)
+                .collect::<String>()
+        };
+        let first: String = a.chars().take(LOGGED_HOOK_COMMAND_CHARS).collect();
+        let want_a = format!("Stop: command {first}… sha256:{}", h12(&a));
+        let want_b = format!("Stop: command {first}… sha256:{}", h12(&b));
+        assert_ne!(want_a, want_b, "same first 120 chars, different hash");
+        for want in [
+            want_a,
+            want_b,
+            "Stop: http".to_string(),
+            "Stop: command".to_string(),
+        ] {
+            assert!(
+                merge.hook_entries.contains(&want),
+                "missing {want:?} in {:#?}",
+                merge.hook_entries
+            );
+        }
     }
 
     /// The config report names the carrier from the SAME status the spawn's
@@ -4987,6 +5100,117 @@ mod workspace_settings_tests {
         ] {
             assert!(!is_current_carrier(&dir.join(other)), "{other:?}");
         }
+    }
+
+    /// The partial-merge token `-wsp<digest12>`: exactly 12 lowercase hex
+    /// digits after the `p`, and the port suffix BEFORE it (the order
+    /// [`settings_file_name_for`] writes). Anything else is not a carrier.
+    #[test]
+    fn partial_carrier_names_are_exact_and_round_trip() {
+        let dir = Path::new("/x/session-restore");
+        for other in [
+            "claude_hook_settings-lc-wsp.json",
+            "claude_hook_settings-lc-wspabcdef01234.json",
+            "claude_hook_settings-lc-wspabcdef0123456.json",
+            "claude_hook_settings-lc-wspnone.json",
+            "claude_hook_settings-lc-wspABCDEF012345.json",
+            "claude_hook_settings-lc-wspabcdef01234g.json",
+            "claude_hook_settings-lc-wspabcdef012345-p9876.json",
+            "claude_hook_settings-lc-nostop-wsp.json",
+        ] {
+            let p = dir.join(other);
+            assert!(!is_current_carrier(&p), "{other:?} must not be a carrier");
+            assert!(
+                !matches!(
+                    workspace_settings_from_name(&p),
+                    WorkspaceSettings::Partial { .. }
+                ),
+                "{other:?} must not read as partial"
+            );
+        }
+        // Positive: a partial carrier WITH the lifecycle port suffix, built by
+        // the real namer, is a carrier and reads back as the same partial.
+        let partial = WorkspaceSettings::Partial {
+            digest: "abcdef0123456789".repeat(4),
+            reason: "malformed:settings.local.json".to_string(),
+        };
+        for reg in [
+            StopHookRegistration::Registered,
+            StopHookRegistration::Omitted,
+        ] {
+            let p = settings_path_for(
+                dir,
+                reg,
+                LifecycleHooks::Registered { port: 9876 },
+                &partial,
+            );
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.ends_with("-p9876-wspabcdef012345.json"), "{name}");
+            assert!(is_current_carrier(&p), "{name}");
+            record_carrier_workspace_settings(&p, &partial);
+            let back = workspace_settings_from_name(&p);
+            assert_eq!(
+                back,
+                WorkspaceSettings::Partial {
+                    digest: "abcdef012345".to_string(),
+                    reason: "malformed:settings.local.json".to_string(),
+                },
+                "{name}"
+            );
+            assert_eq!(back.wire(), partial.wire());
+        }
+    }
+
+    /// Every curl call in every bundled hook script passes `-q` FIRST, so no
+    /// `.curlrc` is ever read — whatever CURL_HOME / HOME / XDG_CONFIG_HOME /
+    /// APPDATA the session's env says (a planted `trace-ascii` would leak the
+    /// permission-request key header).
+    #[test]
+    fn every_bundled_hook_curl_call_disables_curlrc() {
+        let mut calls = 0;
+        for (name, body) in [
+            ("claude_session_hook.sh", HOOK_SCRIPT),
+            ("claude_stop_hook.sh", STOP_HOOK_SCRIPT),
+            ("claude_precompact_hook.sh", PRECOMPACT_HOOK_SCRIPT),
+            ("claude_policy_hook.sh", POLICY_HOOK_SCRIPT),
+            (
+                "claude_permission_request_hook.sh",
+                PERMISSION_REQUEST_HOOK_SCRIPT,
+            ),
+        ] {
+            for (n, line) in body.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with('#') {
+                    continue;
+                }
+                // Tokens split on whitespace and shell punctuation, so
+                // `$(curl`, `| curl` and a line-leading `curl` all count.
+                let tokens: Vec<&str> = code
+                    .split(|c: char| c.is_whitespace() || "()|;&`\"'".contains(c))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                for (i, t) in tokens.iter().enumerate() {
+                    if *t != "curl" {
+                        continue;
+                    }
+                    let probe = i >= 2 && tokens[i - 2] == "command" && tokens[i - 1] == "-v";
+                    if probe {
+                        continue;
+                    }
+                    calls += 1;
+                    assert_eq!(
+                        tokens.get(i + 1).copied(),
+                        Some("-q"),
+                        "{name}:{}: curl must pass -q first: {line}",
+                        n + 1
+                    );
+                }
+            }
+        }
+        assert!(
+            calls >= 5,
+            "found only {calls} curl calls — the scan is vacuous"
+        );
     }
 
     /// No carrier reaches the child, or one this process never wrote: UNKNOWN,

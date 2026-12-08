@@ -402,7 +402,7 @@ fi
 # The route fetches from coord, so allow more headroom than the loopback trip
 # itself needs — but stay bounded: a hung coord must not stall a session
 # start. The route's own coord client times out well inside this budget.
-resp="$(curl -fsS --connect-timeout 2 --max-time 15 ${dsha_header[@]+"${dsha_header[@]}"} "$url" 2>/dev/null || true)"
+resp="$(curl -q -fsS --connect-timeout 2 --max-time 15 ${dsha_header[@]+"${dsha_header[@]}"} "$url" 2>/dev/null || true)"
 [ -z "$resp" ] && exit 0
 
 # Verbatim. The route already rendered the complete hook envelope; adding
