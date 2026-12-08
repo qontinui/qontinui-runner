@@ -202,6 +202,7 @@
 //! a freshly spawned temp/secondary runner legitimately starts on the builtin
 //! until its first poll. It is not machine-wide state.
 
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -2878,7 +2879,7 @@ enum ControlsOutcome {
 /// caches are allowed to hold different values; they are not allowed to disagree
 /// about what a 404 means.
 #[derive(Debug, Clone)]
-enum FetchError {
+pub(crate) enum FetchError {
     /// No device JWT yet — this runner is unpaired.
     NoJwt,
     /// Coord said 401 / 404: the policy is absent, or this device isn't
@@ -3403,13 +3404,26 @@ async fn fetch_fleet_policy_with(
     domain: &str,
     device_jwt: &str,
 ) -> Result<(FleetPolicyResponse, String), FetchError> {
+    fetch_coord_json_with(&format!("/coord/fleet-policy?domain={domain}"), device_jwt).await
+}
+
+/// One device-JWT GET against coord, decoded as `T` — the HTTP half every poll
+/// in this module shares, and the one the recurring-agent reconciler
+/// (`crate::recurring_agent_reconciler`) reuses rather than building a second
+/// client stack. `path_and_query` starts with `/`. A 2xx answers the body
+/// beside the coord base it was asked of.
+///
+/// Classification is the module's: 401 / 404 are [`FetchError::AuthOrAbsent`],
+/// any other non-2xx, a transport error or an undecodable body is
+/// [`FetchError::Failed`]. A caller's fail-safe decides what each means.
+pub(crate) async fn fetch_coord_json_with<T: serde::de::DeserializeOwned>(
+    path_and_query: &str,
+    device_jwt: &str,
+) -> Result<(T, String), FetchError> {
     // coord base — identical source-of-truth chain to the producer's
     // `coord_base()` (env COORD_HTTP_URL → profile coord_url → default).
     let (base, _coord_base_source) = qontinui_runner_lib::profiles::coord_base_with_source();
-    let url = format!(
-        "{}/coord/fleet-policy?domain={domain}",
-        base.trim_end_matches('/')
-    );
+    let url = format!("{}{path_and_query}", base.trim_end_matches('/'));
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -3419,7 +3433,7 @@ async fn fetch_fleet_policy_with(
         Err(e) => return Err(FetchError::Failed(format!("client build: {e}"))),
     };
 
-    let resp = match client.get(&url).bearer_auth(&device_jwt).send().await {
+    let resp = match client.get(&url).bearer_auth(device_jwt).send().await {
         Ok(r) => r,
         Err(e) => {
             crate::util::egress_context::record_failure(
@@ -3756,14 +3770,14 @@ async fn poll_egress_once(
     last_logged: &mut std::collections::HashMap<(Option<uuid::Uuid>, crate::egress::Flow), String>,
 ) {
     let (base, _source) = qontinui_runner_lib::profiles::coord_base_with_source();
-    let default_tenant = tokio::task::spawn_blocking(crate::session::resolve_new_session_tenant)
+    let default_tenant = spawn_blocking_tracked(crate::session::resolve_new_session_tenant)
         .await
         .ok()
         .flatten();
     // Every bound tenant, each paired with ITS OWN slot credential (blocking
     // secure-storage reads, so off the async runtime).
     // A join failure is an incomplete enumeration (nothing merged).
-    let (targets, enumeration_complete) = tokio::task::spawn_blocking(|| {
+    let (targets, enumeration_complete) = spawn_blocking_tracked(|| {
         let (tenants, complete) = egress_poll_tenants();
         let targets = tenants
             .into_iter()
@@ -6425,7 +6439,7 @@ mod egress_poll_tests {
         let poll = src.split_once("async fn poll_egress_once(").unwrap().1;
         let poll = poll.split_once("\n}\n").unwrap().0;
         assert!(poll.contains("fetch_fleet_policy_with(domain, &bearer)"));
-        assert!(poll.contains("spawn_blocking(crate::session::resolve_new_session_tenant)"));
+        assert!(poll.contains("spawn_blocking_tracked(crate::session::resolve_new_session_tenant)"));
         assert!(poll.contains("poll_egress_with("));
         let core = src.split_once("async fn poll_egress_with<").unwrap().1;
         let core = core.split_once("\n}\n").unwrap().0;

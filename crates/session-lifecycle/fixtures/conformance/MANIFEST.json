@@ -1,6 +1,6 @@
 {
  "plan": "2026-10-28-one-session-lifecycle-authority",
- "phase": 38,
+ "phase": 39,
  "dev_notes": {
   "repo": "qontinui-dev-notes",
   "ref": "origin/main",
@@ -1339,8 +1339,18 @@
      "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
     }
    ],
-   "ignore": "decision surface lands in Phase 39: the CL-14 ladder replay with T15's ceiling recomputed under §2.1's R and pinned",
-   "partners": [],
+   "ignore": null,
+   "partners": [
+    [
+     "DropG7"
+    ],
+    [
+     "EmptyTouchedSetUnknown"
+    ],
+    [
+     "TouchedPrimaryNotJudged"
+    ]
+   ],
    "deferred_partners": []
   },
   "T16-35a525cc": {

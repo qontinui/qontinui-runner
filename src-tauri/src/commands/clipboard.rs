@@ -183,9 +183,14 @@ pub fn system_clipboard_read_text() -> Result<Option<String>, String> {
 pub async fn run_system_clipboard<T: Send + 'static>(
     call: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(call)
-        .await
-        .map_err(|e| format!("clipboard task failed: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        // Counted for resource_guard's graded thread reading: an untracked body
+        // reads as an idle pool thread.
+        let _slot = qontinui_runner_lib::wedge_diagnostics::BlockingSlot::enter();
+        call()
+    })
+    .await
+    .map_err(|e| format!("clipboard task failed: {}", e))?
 }
 
 /// Write text to the local OS clipboard.

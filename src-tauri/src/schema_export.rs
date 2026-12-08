@@ -145,6 +145,7 @@ pub fn export_all_schemas() -> Value {
     // inlined as anonymous defs inside ScheduledTask / ScheduledTaskType).
     add!("CatchUpPolicy", qs::CatchUpPolicy);
     add!("McpConnectionRef", qs::McpConnectionRef);
+    add!("CommandOutput", qs::CommandOutput);
     add!("SchedulerSettings", qs::SchedulerSettings);
     add!("SchedulerStatus", qs::SchedulerStatus);
     add!("NextTaskInfo", qs::NextTaskInfo);
@@ -1125,8 +1126,10 @@ mod tests {
         // and no consumer; deleted from qontinui-types, plan
         // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
         // Phase 9) = 621.
-        // The codegen's "Processing N top-level types" line should read 621 here.
-        assert_eq!(obj.len(), 621, "Expected 621 schema entries");
+        // + CommandOutput (the scheduler Command task's output policy,
+        // qontinui-schemas#356) = 622.
+        // The codegen's "Processing N top-level types" line should read 622 here.
+        assert_eq!(obj.len(), 622, "Expected 622 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [

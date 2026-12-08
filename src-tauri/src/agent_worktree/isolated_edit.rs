@@ -268,11 +268,13 @@ impl Drop for IsolatedEditContext {
                     for (checkout, branch) in blocks {
                         let lock = super::checkout_materialize_lock(&checkout);
                         let _serialized = lock.lock().await;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            super::shared_branch_restore::remove_allocation_excludes(
-                                &checkout, &branch,
-                            )
-                        })
+                        let _ = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
+                            move || {
+                                super::shared_branch_restore::remove_allocation_excludes(
+                                    &checkout, &branch,
+                                )
+                            },
+                        )
                         .await;
                     }
                     for claim in claims {
@@ -627,7 +629,7 @@ impl IsolatedEditContext {
                 let branch = branch.clone();
                 let lock = super::checkout_materialize_lock(&checkout);
                 let _serialized = lock.lock().await;
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
                     super::shared_branch_restore::remove_allocation_excludes(&checkout, &branch)
                 })
                 .await;
@@ -1273,15 +1275,16 @@ pub async fn acquire_for_terminal(
             for sibling in edit_siblings {
                 // Off the async worker: file I/O plus a few bounded git reads.
                 let (root, name) = (reused.clone(), sibling.clone());
-                let applied = tokio::task::spawn_blocking(move || {
-                    super::edit_sibling::apply(std::path::Path::new(&root), &name)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    Err(super::edit_sibling::EditSiblingError::Io(format!(
-                        "edit-sibling task failed: {e}"
-                    )))
-                });
+                let applied =
+                    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                        super::edit_sibling::apply(std::path::Path::new(&root), &name)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(super::edit_sibling::EditSiblingError::Io(format!(
+                            "edit-sibling task failed: {e}"
+                        )))
+                    });
                 match applied {
                     Ok(outcome) => info!(
                         reused_worktree = %reused,

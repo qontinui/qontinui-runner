@@ -365,7 +365,9 @@ struct CoordReader {
 async fn coord_reader() -> Result<CoordReader, String> {
     let parts = tokio::time::timeout(
         CREDENTIAL_TIMEOUT,
-        tokio::task::spawn_blocking(crate::mcp::continuation_verdict::coord_client_parts),
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
+            crate::mcp::continuation_verdict::coord_client_parts,
+        ),
     )
     .await;
     let (base, jwt) = match parts {

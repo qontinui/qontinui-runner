@@ -97,10 +97,9 @@ pub struct CliSessionContext {
 /// session pinned with `--session-id <id>`, or an existing one resumed with
 /// `--resume <id>`. There is no third case — every stream-json spawn
 /// ([`crate::claude_session::ClaudeSession::spawn`] and the inline runner)
-/// carries an id in argv. Not every runner `claude` does yet: the one-shot
-/// `--print` launches in `ai_provider/claude_cli.rs` and
-/// `commands/command_interpreter.rs` still start with none (a recorded
-/// follow-up of the plan below).
+/// carries an id in argv, and so does every one-shot `--print` launch
+/// (`ai_provider/claude_cli.rs`, `commands/command_interpreter.rs`) through
+/// [`one_shot_session_id_args`]: every runner-spawned `claude` carries an id.
 ///
 /// With a [`CliSessionContext`] the caller's id is used as given. Without one,
 /// [`cli_session_pin`] mints a fresh v4 uuid ([`mint_cli_session_id`]) rather
@@ -150,6 +149,23 @@ pub(crate) fn cli_session_pin(cli_session_ctx: Option<&CliSessionContext>) -> Cl
         Some(ctx) if ctx.is_resume => CliPin::Resume(ctx.cli_session_id.clone()),
         Some(ctx) => CliPin::New(ctx.cli_session_id.clone()),
         None => CliPin::New(mint_cli_session_id()),
+    }
+}
+
+/// The argv pair a one-shot runner `claude --print` launch carries so its
+/// process is identifiable from argv: `["--session-id", <fresh v4 uuid>]`.
+/// Reuses [`cli_session_pin`] and [`CliPin::into_spec_ids`], so there is ONE
+/// minting rule. A one-shot has no [`CliSessionContext`], so the pin is always
+/// a new session (plan
+/// `2026-11-22-runner-one-shot-claude-spawns-carry-a-session-id-and-the-identity-shims-share-one-token-list`,
+/// Phase 3).
+pub(crate) fn one_shot_session_id_args() -> [String; 2] {
+    match cli_session_pin(None).into_spec_ids() {
+        (Some(id), _) => ["--session-id".to_string(), id],
+        // `cli_session_pin(None)` never resumes; if that ever changes this arm
+        // keeps the pair well-formed (the caller still gets exactly one id).
+        (None, Some(id)) => ["--resume".to_string(), id],
+        (None, None) => unreachable!("a CliPin always carries exactly one id"),
     }
 }
 
@@ -1797,8 +1813,8 @@ fn run_claude_session_inline(
                                         }
                                     }
                                     "instruction_clarification" | "workflow_step_rewrite" => {
-                                        use crate::workflow_generation::rules;
-                                        use crate::workflow_generation::step_type_knowledge;
+                                        use crate::generation_rules as rules;
+                                        use crate::step_registry::step_type_knowledge;
 
                                         // Check if this fix targets a specific step type
                                         if let Some(step_type) =
@@ -3069,7 +3085,9 @@ mod cli_session_pin_tests {
                 .find(start)
                 .unwrap_or_else(|| panic!("seam {start:?} not found"));
             let body = src.get(from..).expect("`find` returns a char boundary");
-            let rest = body.get(1..).expect("the seam starts with an ASCII space");
+            let rest = body
+                .get(1..)
+                .expect("each seam starts with a one-byte ASCII char");
             let end = ["pub fn ", "pub(crate) fn ", "fn "]
                 .iter()
                 .filter_map(|kind| rest.find(&format!("\n{indent}{kind}")))

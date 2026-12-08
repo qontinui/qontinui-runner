@@ -1900,10 +1900,12 @@ pub(crate) struct ResumeSpawn<'a> {
 /// respawn's close hold never learns about. A join failure reads as no model,
 /// which omits `--model` exactly as an unreadable transcript does.
 pub(crate) async fn sniff_transcript_model(path: std::path::PathBuf) -> Option<String> {
-    tokio::task::spawn_blocking(move || transcript_last_model(&path))
-        .await
-        .ok()
-        .flatten()
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        transcript_last_model(&path)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Spawn `claude --permission-mode bypassPermissions [--model m] --resume <sid>`

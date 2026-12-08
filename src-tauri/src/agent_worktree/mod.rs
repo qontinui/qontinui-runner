@@ -84,8 +84,6 @@ pub(crate) mod retire_abandoned;
 pub mod session_env;
 pub(crate) mod shared_branch_restore;
 pub(crate) mod sibling_store;
-#[cfg(test)]
-mod test_coord;
 
 /// Env var that controls the worktree-per-session spawn path. **Default ON**
 /// (Phase 2b); set to a falsy value (`0`/`false`/`no`) to opt a machine out.
@@ -1224,6 +1222,22 @@ pub struct SharedBranchRepo {
 /// like [`canonical_paths::WORKDIR_NOT_A_CHECKOUT`].
 pub const NO_ISOLATED_WORKTREE: &str = "no_isolated_worktree";
 
+/// The leading token of a gate continuation's `spawn_failed` detail when it
+/// asked for isolation and coord's `/agents/allocate` kept failing transiently
+/// until the acquire's retry budget ran out ([`AllocateError::Unavailable`]).
+/// Gate continuations only: such a continuation is refused rather than run in
+/// the shared workspace root, and coord re-offers the gate on its bounded
+/// spawn-retry schedule; a work-unit continuation keeps the fallback and its
+/// note, since it posts no outcome to be re-offered from
+/// (plan
+/// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+/// D2). Stable, because coord must match it: the re-offer REQUIRES coord's
+/// `classify_spawn_failure` to class this head as retriable (the qontinui-coord
+/// half, plan Phase 1; landed as qontinui-coord `d316bf690`). A coord build
+/// predating it treats the refusal as deterministic and raises a spawn-failed
+/// alert instead of re-offering.
+pub const WORKTREE_ALLOCATE_UNAVAILABLE: &str = "worktree_allocate_unavailable";
+
 /// Whether an allocate may honor coord's `shared_branch` directive, which
 /// checks the agent's branch out IN the canonical checkout instead of cutting
 /// a worktree.
@@ -1341,6 +1355,125 @@ struct CoordAllocatedWorktree {
     /// defaults, so an older coord's row reads `Unknown` / `None`.
     #[serde(flatten)]
     parent_sha_provenance: ParentShaProvenance,
+    /// Set when coord cut this worktree from an overlapping peer's OPEN PR
+    /// head instead of main (plan
+    /// `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1): the
+    /// base is then not on the default branch, so the locality fetch below
+    /// cannot bring it in and [`ensure_stacked_parent`] fetches
+    /// `refs/pull/<pr_number>/head` first. Coord sends it only to a caller that
+    /// declared `accepts_stacked_parent: true`. Absent on an older coord.
+    #[serde(default)]
+    stacked_on: Option<CoordStackedOn>,
+}
+
+/// `worktrees[].stacked_on` on coord's allocate response (coord
+/// `stack_parent::StackedOn`). The overlap paths that triggered the stack are
+/// logged by coord only — `POST /agents/allocate` is anonymous.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct CoordStackedOn {
+    pub(crate) repo: String,
+    pub(crate) pr_number: i64,
+    pub(crate) head_sha: String,
+    /// A fixed enum string coord emits (`overlaps_open_peer_pr` today).
+    #[serde(default)]
+    pub(crate) reason: String,
+}
+
+/// Why a stacked base could not be materialised. Never a fall-back to main:
+/// cutting the worktree from main instead would hand the session a base coord
+/// did not choose, and the stack edge coord recorded would then describe a
+/// branch that is not stacked at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackedParentUnavailable {
+    pub repo: String,
+    pub pr_number: i64,
+    pub parent_sha: String,
+    pub detail: String,
+}
+
+/// The refspec that brings a stacked base into the local object store, after
+/// checking the row is self-consistent. Pure, so the refusals are testable
+/// without a repo: a non-positive PR number, or a `stacked_on.head_sha` that is
+/// not the row's `parent_sha`, is refused rather than fetched and guessed at.
+pub(crate) fn stacked_parent_refspec(
+    stacked: &CoordStackedOn,
+    row_repo: &str,
+    parent_sha: &str,
+) -> Result<String, String> {
+    // Coord stacks only on a peer in the same repo; compare bare names (the
+    // row may be `name`, `stacked_on.repo` is `owner/name`), so a cross-repo
+    // row is refused before fetching an unrelated PR number from this origin.
+    let bare = |r: &str| {
+        let t = r.trim_end_matches('/');
+        t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase()
+    };
+    if bare(&stacked.repo) != bare(row_repo) {
+        return Err(format!(
+            "stacked_on names repo {} but the row is for {row_repo}",
+            stacked.repo
+        ));
+    }
+    if stacked.pr_number <= 0 {
+        return Err(format!(
+            "stacked_on names PR #{} — not a pull request number",
+            stacked.pr_number
+        ));
+    }
+    if !stacked.head_sha.eq_ignore_ascii_case(parent_sha) {
+        return Err(format!(
+            "stacked_on.head_sha {} disagrees with the row's parent_sha {parent_sha}",
+            stacked.head_sha
+        ));
+    }
+    Ok(format!("refs/pull/{}/head", stacked.pr_number))
+}
+
+/// For a row coord stacked on a peer PR head: fetch `refs/pull/<n>/head` into
+/// `canonical`, then require the parent commit to be present. A row with no
+/// `stacked_on` is a no-op. A failed fetch is not fatal by itself (the commit
+/// may already be local); the commit being absent afterwards is, and it is
+/// returned typed — never a silent fall-back to main.
+fn ensure_stacked_parent(
+    canonical: &Path,
+    w: &CoordAllocatedWorktree,
+) -> Result<(), AllocateError> {
+    let Some(stacked) = w.stacked_on.as_ref() else {
+        return Ok(());
+    };
+    let unavailable = |detail: String| {
+        AllocateError::StackedParentUnavailable(StackedParentUnavailable {
+            repo: w.repo.clone(),
+            pr_number: stacked.pr_number,
+            parent_sha: w.parent_sha.clone(),
+            detail,
+        })
+    };
+    let refspec = stacked_parent_refspec(stacked, &w.repo, &w.parent_sha).map_err(unavailable)?;
+    let fetch_err = match run_git_command(canonical, &["fetch", "origin", &refspec]) {
+        Ok(_) => None,
+        Err(e) => {
+            warn!(
+                "stacked base fetch failed: repo={} {refspec}: {e} (checking whether the \
+                 commit is already present)",
+                w.repo
+            );
+            Some(e)
+        }
+    };
+    let probe = format!("{}^{{commit}}", w.parent_sha);
+    match run_git_command(canonical, &["cat-file", "-e", &probe]) {
+        Ok(_) => {
+            info!(
+                "stacked base present: repo={} branch={} parent_sha={} peer={}#{} reason={}",
+                w.repo, w.branch, w.parent_sha, stacked.repo, stacked.pr_number, stacked.reason
+            );
+            Ok(())
+        }
+        Err(e) => Err(unavailable(match fetch_err {
+            Some(f) => format!("fetch of {refspec} failed ({f}); commit absent ({e})"),
+            None => format!("fetched {refspec} but the commit is absent ({e})"),
+        })),
+    }
 }
 
 /// One coord `sibling_notes` entry, made safe for a single log line. coord
@@ -1394,6 +1527,24 @@ pub enum AllocateError {
     /// treats it as "not yet" and stays queued (plan
     /// `2026-09-23-conductor-e2e-phase1-defects` Phase 1).
     Wait(WaitOutcome),
+    /// Coord stacked a row on a peer PR head (`stacked_on`) and that commit
+    /// could not be brought into the local repo. A distinct variant so the
+    /// failure names its cause (repo, PR, sha) in logs and refusal text; callers
+    /// today treat it like any other allocate error, and a retry goes back
+    /// through coord, so it is never a runner-side fall-back to main.
+    StackedParentUnavailable(StackedParentUnavailable),
+    /// `/agents/allocate` failed transiently (transport error, timeout, 5xx)
+    /// on every attempt until a NON-ZERO retry budget ran out, or a retry was
+    /// answered `client_allocation_id_duplicate` (an earlier attempt committed
+    /// and only its answer was lost). Coord was there but could not answer in
+    /// time; nothing was materialized and the claims are released. Only a
+    /// budgeted (unattended) acquire produces it — a zero-budget caller's
+    /// single transient failure stays [`AllocateError::Other`], as before. A
+    /// gate continuation that asked for isolation refuses its fallback cwd on
+    /// it (plan
+    /// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+    /// D2).
+    Unavailable(String),
     /// Anything else — config errors, transport failures, coord 5xx,
     /// `git worktree add` failures, etc.
     Other(String),
@@ -1417,7 +1568,13 @@ impl std::fmt::Display for AllocateError {
                  retry_when={:?}",
                 w.agent_id, w.reason, w.blocking, w.retry_when
             ),
-            AllocateError::Other(s) => f.write_str(s),
+            AllocateError::StackedParentUnavailable(u) => write!(
+                f,
+                "stacked base unavailable: repo={} pr=#{} parent_sha={} ({}); not falling \
+                 back to main",
+                u.repo, u.pr_number, u.parent_sha, u.detail
+            ),
+            AllocateError::Unavailable(s) | AllocateError::Other(s) => f.write_str(s),
         }
     }
 }
@@ -1629,6 +1786,14 @@ fn reanchor_by_agent_id(contents: &str, agent_id: &str, local_root: &str) -> Str
 /// Phase 2), because an override naming a store nobody filled fails every build
 /// in the allocation. An older coord ignores the unknown key.
 ///
+/// `accepts_stacked_parent` is ALWAYS `true` for the same reason: the same
+/// sole caller runs [`ensure_stacked_parent`] on every row before cutting it,
+/// fetching `refs/pull/<n>/head` when coord stacked the row on a peer PR and
+/// failing the allocation typed when that leaves the commit absent. Coord
+/// stacks a worktree on an overlapping peer's PR head ONLY for a caller that
+/// declares this (plan `2026-10-01-hub-conflicts-are-prevented-at-intent-time`
+/// Phase 1). An older coord ignores the unknown key.
+///
 /// `edit_siblings` is ALWAYS emitted, empty or not: the repos this session will
 /// EDIT, which coord must never redirect at the sibling store (plan
 /// `2026-10-10-a-session-cannot-declare-the-sibling-it-will-edit-so-the-store-override-hides-its-edits`
@@ -1651,6 +1816,7 @@ fn allocate_request_body(
         "declared_overlap_paths": declared_overlap_paths,
         "agent_session_id": agent_session_id,
         "accepts_shared_branch": true,
+        "accepts_stacked_parent": true,
         "materializes_sibling_store": true,
         "edit_siblings": edit_siblings,
     });
@@ -1685,9 +1851,11 @@ fn allocate_tenant_scope(
 
 /// How long `POST /agents/allocate` may take, from connect to the end of the
 /// response body, before the allocate fails. This route runs git on coord's
-/// side, and an allocate that fails here sends the session to its fallback cwd
-/// with no isolation, so a bound a busy coord can exceed would trade a hang for
-/// unisolated work. 80 s leaves room for that work. It also ends under the 90 s
+/// side, and an allocate that fails here sends an interactive session to its
+/// fallback cwd with no isolation (an isolated gate continuation is refused
+/// instead, `worktree_allocate_unavailable`), so a bound a busy coord can
+/// exceed would trade a hang for unisolated or refused work. A budgeted
+/// caller's attempts use it too, capped by the remaining budget. 80 s leaves room for that work. It also ends under the 90 s
 /// TTL of a `file_glob` claim taken before this POST, though the materialisation
 /// that follows can still outlast that TTL. Short under test, where the bound's
 /// effect is what is pinned.
@@ -1758,7 +1926,11 @@ const ALLOCATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// edit sibling is a requested repo, so its canonical checkout gets the lease
 /// and the branch switch like any requested repo (a declared sibling would not).
 ///
-/// On success returns `AllocateResult`. On any non-claim error,
+/// On success returns `AllocateResult`. When a non-zero `deadline` runs out on
+/// transient allocate failures, returns `Err(AllocateError::Unavailable)`.
+/// Whenever the allocate fails after an attempt carrying the run's
+/// `client_allocation_id` went unanswered, it hands back by that id anything
+/// such an attempt committed. On any other non-claim error,
 /// returns `Err(AllocateError::Other(String))`. Partial failure is
 /// handled at the boundary: if anything fails after coord has minted rows (a
 /// claim, a refused placement, a `git worktree add`), the materialization
@@ -1841,12 +2013,33 @@ pub async fn allocate_and_materialize_with_claim(
     );
 
     let url = format!("{}/agents/allocate", coord_http_base.trim_end_matches('/'));
+    // One id for this allocation run, sent unchanged on every retry, so a
+    // timed-out attempt coord DID commit can be found and handed back (plan
+    // 2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root
+    // D4). coord requires a UUIDv7.
+    let client_allocation_id = uuid::Uuid::now_v7();
     // Claims already held are released only once the allocate is FINAL: a
     // retried attempt keeps them (plan 2026-10-31 Phase 1).
-    let coord_resp = match post_allocate(&url, &body, scope, deadline).await {
+    let (posted, hand_back) =
+        post_allocate(&url, &body, scope, deadline, client_allocation_id).await;
+    let coord_resp = match posted {
         Ok(r) => r,
         Err(e) => {
             release_all_claims_best_effort(coord_http_base, machine_id, &active_claims).await;
+            if hand_back {
+                // An attempt that carried the id went unanswered (a timeout, a
+                // transport error, a 5xx), so it may still have committed rows
+                // no response named: hand back whatever this run's id holds.
+                // Gated on the id having been SENT, not on the error's type, so
+                // an interactive single-attempt timeout hands back too and a
+                // run that dropped the id hands back nothing.
+                retire_abandoned::spawn_retire_client_allocation(
+                    coord_http_base,
+                    *machine_id,
+                    client_allocation_id,
+                    &e,
+                );
+            }
             return Err(e);
         }
     };
@@ -2336,23 +2529,143 @@ async fn materialize_allocation(
 /// `deadline` has room (plan 2026-10-31 Phase 1). Releases nothing: the
 /// caller unwinds its claims only on the final answer.
 ///
-/// A retry after a transport error may mint a second allocation when the
-/// first one committed and only its response was lost. That row names the
-/// session that goes on to run, so it lives as long as today's stranded row;
-/// the allocate has no idempotency key to prevent it (plan D3, accepted).
+/// Each attempt is bounded by `min(ALLOCATE_REQUEST_TIMEOUT, remaining
+/// budget)`, never by the claims' 10 s `PER_ATTEMPT_TIMEOUT`: under a burst
+/// coord's allocate legitimately waits up to its 20 s mirror-refresh cap, and a
+/// slow but alive answer must count (plan
+/// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+/// D3). With no budget the single attempt keeps the same 80 s bound.
+///
+/// Every attempt carries the same `client_allocation_id` (D4), coord's
+/// idempotency key for one allocation run. A retry after an attempt that
+/// committed but whose answer was lost is therefore answered 409
+/// `client_allocation_id_duplicate` instead of minting a second allocation;
+/// that answer carries no token, so it ends this acquire as
+/// [`AllocateError::Unavailable`] and the caller hands the committed rows back
+/// by the id. A coord that cannot store the id (503 `schema_migration_pending`
+/// naming it) or refuses it as invalid (400 `client_allocation_id_invalid`, a
+/// skewed clock) is re-sent at once WITHOUT the id, and the rest of this run
+/// goes without it, rather than failing every allocate on it.
+///
+/// Exhausting a NON-ZERO budget on transient failures is
+/// [`AllocateError::Unavailable`]; a zero budget's single failure stays
+/// [`AllocateError::Other`].
+///
+/// The second value says whether the caller must hand the run back by its id
+/// on failure: true when an attempt CARRYING the id went unanswered (a
+/// transient outcome, which may have committed), and the id was never dropped
+/// (a coord that refused it stores no row under it).
 async fn post_allocate(
     url: &str,
     body: &serde_json::Value,
     scope: crate::auth::TenantScope,
     deadline: acquire_retry::RetryDeadline,
-) -> Result<CoordAllocateResponse, AllocateError> {
-    acquire_retry::retry_transient(
+    client_allocation_id: uuid::Uuid,
+) -> (Result<CoordAllocateResponse, AllocateError>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut with_id = body.clone();
+    with_id["client_allocation_id"] = serde_json::json!(client_allocation_id);
+    let send_id = AtomicBool::new(true);
+    let id_attempt_unanswered = AtomicBool::new(false);
+    let budgeted = deadline.is_active();
+    let result = acquire_retry::retry_transient_within(
         "agents/allocate",
         deadline,
-        |timeout| post_allocate_once(url, body, scope, timeout),
-        AllocateError::Other,
+        ALLOCATE_REQUEST_TIMEOUT,
+        |timeout| {
+            let (with_id, send_id, unanswered) = (&with_id, &send_id, &id_attempt_unanswered);
+            async move {
+                let sending_id = send_id.load(Ordering::Relaxed);
+                let b = if sending_id { with_id } else { body };
+                match post_allocate_once(url, b, scope, timeout).await {
+                    AllocateAttempt::Answer(a) => {
+                        if sending_id && matches!(*a, acquire_retry::Attempt::Transient(_)) {
+                            unanswered.store(true, Ordering::Relaxed);
+                        }
+                        *a
+                    }
+                    AllocateAttempt::IdRefused(msg) => {
+                        // Nothing was allocated. Re-send at once without the
+                        // id, inside this same attempt, so a zero-budget caller
+                        // is not failed by a coord that predates the column.
+                        warn!(
+                            %client_allocation_id,
+                            "agents/allocate: coord refused client_allocation_id; \
+                             re-sending this run without it: {msg}"
+                        );
+                        send_id.store(false, Ordering::Relaxed);
+                        // Bounded by what is left of the budget, not by a fresh
+                        // full bound (None with no budget: the 80 s default).
+                        let resend = deadline.attempt_timeout_within(
+                            ALLOCATE_REQUEST_TIMEOUT,
+                            tokio::time::Instant::now(),
+                        );
+                        match post_allocate_once(url, body, scope, resend).await {
+                            AllocateAttempt::Answer(a) => *a,
+                            AllocateAttempt::IdRefused(m) | AllocateAttempt::IdDuplicate(m) => {
+                                acquire_retry::Attempt::Done(Err(AllocateError::Other(m)))
+                            }
+                        }
+                    }
+                    AllocateAttempt::IdDuplicate(msg) => {
+                        acquire_retry::Attempt::Done(Err(AllocateError::Unavailable(format!(
+                            "{msg} (an earlier attempt of this run committed and its answer \
+                             was lost)"
+                        ))))
+                    }
+                }
+            }
+        },
+        |msg| {
+            if budgeted {
+                AllocateError::Unavailable(msg)
+            } else {
+                AllocateError::Other(msg)
+            }
+        },
     )
-    .await
+    .await;
+    let hand_back = result.is_err()
+        && id_attempt_unanswered.load(Ordering::Relaxed)
+        && send_id.load(Ordering::Relaxed);
+    (result, hand_back)
+}
+
+/// One allocate attempt's result, with the two `client_allocation_id`
+/// refusals [`post_allocate`] handles itself split out.
+enum AllocateAttempt {
+    /// Boxed: the coord response is large, and the two refusal arms carry only
+    /// a message (clippy `large_enum_variant`).
+    Answer(Box<acquire_retry::Attempt<CoordAllocateResponse, AllocateError>>),
+    /// Coord cannot store the id (503 `schema_migration_pending`) or refused it
+    /// (400 `client_allocation_id_invalid`); nothing was allocated.
+    IdRefused(String),
+    /// 409 `client_allocation_id_duplicate`: this device already holds rows
+    /// made with this id; nothing new was allocated and no token came back.
+    IdDuplicate(String),
+}
+
+/// Which `client_allocation_id` refusal, if any, a non-2xx allocate answer is.
+/// Read from coord's typed `error` code (and, for the schema arm, the `column`
+/// it names), never from free text.
+fn client_allocation_id_refusal(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Option<fn(String) -> AllocateAttempt> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let code = v.get("error").and_then(|e| e.as_str())?;
+    match (status.as_u16(), code) {
+        (409, "client_allocation_id_duplicate") => Some(AllocateAttempt::IdDuplicate),
+        (400, "client_allocation_id_invalid") => Some(AllocateAttempt::IdRefused),
+        (503, "schema_migration_pending")
+            if v.get("column")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.ends_with("client_allocation_id")) =>
+        {
+            Some(AllocateAttempt::IdRefused)
+        }
+        _ => None,
+    }
 }
 
 /// Apply `timeout` to a request when one is given; leave it unbounded when not.
@@ -2369,7 +2682,8 @@ fn with_optional_timeout(
 /// One allocate attempt. Transient: a transport error, a body that could not
 /// be READ (distinct from one read in full that does not parse, which is
 /// final), and a 5xx. Final: a `repo_not_registered` 409, any other non-2xx,
-/// and an unparseable body.
+/// and an unparseable body. The two `client_allocation_id` refusals come back
+/// split out ([`AllocateAttempt`]) for [`post_allocate`] to handle.
 ///
 /// Every attempt goes through the shared coord client and is bounded: with a
 /// budget, by the attempt's timeout, because a hung send never returns and
@@ -2384,8 +2698,11 @@ async fn post_allocate_once(
     body: &serde_json::Value,
     scope: crate::auth::TenantScope,
     timeout: Option<Duration>,
-) -> acquire_retry::Attempt<CoordAllocateResponse, AllocateError> {
+) -> AllocateAttempt {
     use acquire_retry::Attempt;
+    fn answer(a: Attempt<CoordAllocateResponse, AllocateError>) -> AllocateAttempt {
+        AllocateAttempt::Answer(Box::new(a))
+    }
     // The client is chosen first so the `.post(` stays inside the
     // `attach_device_auth_for(` statement (the coord-auth pin test reads it
     // there).
@@ -2407,10 +2724,10 @@ async fn post_allocate_once(
             } else {
                 String::new()
             };
-            return Attempt::Transient(format!(
+            return answer(Attempt::Transient(format!(
                 "POST {url}: {timed_out}{}",
                 acquire_retry::describe_reqwest_error(&e)
-            ));
+            )));
         }
     };
     let status = resp.status();
@@ -2420,11 +2737,11 @@ async fn post_allocate_once(
         // failure. Any other status is already a final answer; its body is
         // only detail, as before.
         Err(e) if status.is_success() || acquire_retry::status_is_transient(status) => {
-            return Attempt::Transient(format!(
+            return answer(Attempt::Transient(format!(
                 "read /agents/allocate body ({}): {}",
                 status.as_u16(),
                 acquire_retry::describe_reqwest_error(&e)
-            ))
+            )))
         }
         Err(_) => Vec::new(),
     };
@@ -2435,8 +2752,14 @@ async fn post_allocate_once(
             status.as_u16(),
             body_text
         );
+        // The id's own refusals first: a 503 `schema_migration_pending` naming
+        // it must not be retried WITH the id, and a 409 duplicate is not a
+        // `repo_not_registered`.
+        if let Some(refusal) = client_allocation_id_refusal(status, &body_text) {
+            return refusal(msg);
+        }
         if acquire_retry::status_is_transient(status) {
-            return Attempt::Transient(msg);
+            return answer(Attempt::Transient(msg));
         }
         // Coord's `decide_parent_sha` → RepoNotRegistered surfaces as a
         // 409 with body `{"error":"repo_not_registered","repo":<repo>}`.
@@ -2452,17 +2775,19 @@ async fn post_allocate_once(
                         .map(|s| s.to_string())
                 })
             {
-                return Attempt::Done(Err(AllocateError::RepoNotRegistered(repo)));
+                return answer(Attempt::Done(Err(AllocateError::RepoNotRegistered(repo))));
             }
         }
-        return Attempt::Done(Err(AllocateError::Other(msg)));
+        return answer(Attempt::Done(Err(AllocateError::Other(msg))));
     }
-    match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
-        Ok(r) => Attempt::Done(Ok(r)),
-        Err(e) => Attempt::Done(Err(AllocateError::Other(format!(
-            "decode coord response: {e}"
-        )))),
-    }
+    answer(
+        match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
+            Ok(r) => Attempt::Done(Ok(r)),
+            Err(e) => Attempt::Done(Err(AllocateError::Other(format!(
+                "decode coord response: {e}"
+            )))),
+        },
+    )
 }
 
 /// One row of a `worktree` allocation, resolved before anything touches disk.
@@ -2800,6 +3125,9 @@ fn materialize_one_worktree(
             w.repo, default_branch
         ),
     }
+    // A stacked base is a peer PR head, not on the default branch: the fetch
+    // above cannot have brought it in.
+    ensure_stacked_parent(canonical, &w)?;
 
     // `git -C <canonical> worktree add <target> -b <branch> <parent_sha>`.
     // Plan §4.1 step 4 spelled this exact command.
@@ -2962,6 +3290,13 @@ fn checkout_shared_branches(
                 canonical.display()
             )));
         };
+        // A stacked base must be present before the switch; a missing one fails
+        // the allocation typed (after undoing earlier switches), never cuts the
+        // branch from whatever the checkout happens to hold.
+        if let Err(e) = ensure_stacked_parent(canonical, w) {
+            rollback(&switched);
+            return Err(e);
+        }
         // `created` comes from the switch itself (it ran `checkout -b`), never
         // from a separate probe: a failed probe must not read as "absent" and
         // license force-deleting a branch that already existed.
@@ -3641,6 +3976,10 @@ mod tests {
         // The lease-holding materializer is the only production caller, so it
         // opts in to coord's `shared_branch` placement (qontinui-coord #2059).
         assert_eq!(body["accepts_shared_branch"], true);
+        // The same caller fetches `refs/pull/<n>/head` for a stacked row, so it
+        // declares the capability coord stacks for (plan
+        // 2026-10-01-hub-conflicts-are-prevented-at-intent-time Phase 1).
+        assert_eq!(body["accepts_stacked_parent"], true);
         // Plan 2026-09-28 Phase 2 — coord emits the `.siblings` `paths`
         // override only to a caller that declares it fills the store.
         assert_eq!(body["materializes_sibling_store"], true);
@@ -4130,6 +4469,157 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
+    /// Plan `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1 (C):
+    /// coord's `stacked_on` wire shape deserializes, and a row without it (an
+    /// older coord, or a main-based row) reads `None`.
+    #[test]
+    fn a_stacked_row_carries_its_peer_and_a_plain_row_does_not() {
+        let rows = allocated_rows(serde_json::json!([
+            {"repo": "qontinui-coord", "branch": "b", "parent_sha": "abc123",
+             "worktree_path": "w", "status": "allocated",
+             "parent_sha_basis": "stacked", "parent_sha_freshness": "fresh",
+             "stacked_on": {"repo": "qontinui/qontinui-coord", "pr_number": 42,
+                            "head_sha": "abc123", "reason": "overlaps_open_peer_pr"}},
+            {"repo": "qontinui-coord", "branch": "c", "parent_sha": "def456",
+             "worktree_path": "w2", "status": "allocated"},
+        ]));
+        assert_eq!(
+            rows[0].stacked_on,
+            Some(CoordStackedOn {
+                repo: "qontinui/qontinui-coord".into(),
+                pr_number: 42,
+                head_sha: "abc123".into(),
+                reason: "overlaps_open_peer_pr".into(),
+            })
+        );
+        assert_eq!(
+            rows[0].parent_sha_provenance.parent_sha_basis.as_deref(),
+            Some("stacked")
+        );
+        assert_eq!(rows[1].stacked_on, None);
+    }
+
+    #[test]
+    fn a_stacked_refspec_is_the_pr_head_and_inconsistent_rows_are_refused() {
+        let ok = CoordStackedOn {
+            repo: "owner/r".into(),
+            pr_number: 7,
+            head_sha: "ABC".into(),
+            reason: String::new(),
+        };
+        assert_eq!(
+            stacked_parent_refspec(&ok, "r", "abc").as_deref(),
+            Ok("refs/pull/7/head")
+        );
+        let mismatched = CoordStackedOn {
+            head_sha: "other".into(),
+            ..ok.clone()
+        };
+        assert!(stacked_parent_refspec(&mismatched, "r", "abc")
+            .unwrap_err()
+            .contains("disagrees"));
+        let other_repo = CoordStackedOn {
+            repo: "owner/elsewhere".into(),
+            ..ok.clone()
+        };
+        assert!(stacked_parent_refspec(&other_repo, "r", "abc")
+            .unwrap_err()
+            .contains("row is for r"));
+        for n in [0, -3] {
+            let bad = CoordStackedOn {
+                pr_number: n,
+                ..ok.clone()
+            };
+            assert!(stacked_parent_refspec(&bad, "r", "abc").is_err(), "pr {n}");
+        }
+    }
+
+    /// The materializer fetches `refs/pull/<n>/head` for a stacked row, so a
+    /// base that is NOT on the default branch is present before `worktree add`;
+    /// when the PR ref does not bring the commit in, the allocation fails typed
+    /// instead of cutting the branch from anything else. A row with no
+    /// `stacked_on` is never fetched for.
+    #[test]
+    fn a_stacked_base_is_fetched_from_the_pr_ref_or_the_allocation_fails_typed() {
+        use std::process::Command;
+        let git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let (origin, clone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let o = origin.path();
+        git(o, &["init", "-q", "-b", "main"]);
+        git(o, &["config", "user.email", "t@example.com"]);
+        git(o, &["config", "user.name", "t"]);
+        git(o, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let c = clone.path().join("c");
+        git(
+            clone.path(),
+            &["clone", "-q", o.to_str().unwrap(), c.to_str().unwrap()],
+        );
+        // A peer's PR head: a commit only under refs/pull/9/head, never on main.
+        git(o, &["checkout", "-q", "-b", "peer"]);
+        git(o, &["commit", "-q", "--allow-empty", "-m", "peer work"]);
+        let peer_sha = git(o, &["rev-parse", "HEAD"]);
+        git(o, &["update-ref", "refs/pull/9/head", &peer_sha]);
+        git(o, &["checkout", "-q", "main"]);
+        git(o, &["branch", "-q", "-D", "peer"]);
+        let probe = format!("{peer_sha}^{{commit}}");
+        assert!(
+            run_git_command(&c, &["cat-file", "-e", &probe]).is_err(),
+            "fixture: the peer head must start absent from the clone"
+        );
+
+        let row = |pr: i64, sha: &str, stacked: bool| -> CoordAllocatedWorktree {
+            let mut v = serde_json::json!({
+                "repo": "r", "branch": "agent/x", "parent_sha": sha,
+                "worktree_path": "w", "status": "allocated"});
+            if stacked {
+                v["stacked_on"] = serde_json::json!({
+                    "repo": "o/r", "pr_number": pr, "head_sha": sha,
+                    "reason": "overlaps_open_peer_pr"});
+            }
+            serde_json::from_value(v).unwrap()
+        };
+
+        // Not stacked: a no-op, even for a commit the clone lacks.
+        ensure_stacked_parent(&c, &row(9, &peer_sha, false)).expect("plain row is a no-op");
+        assert!(run_git_command(&c, &["cat-file", "-e", &probe]).is_err());
+
+        // A PR ref that does not exist: typed failure, nothing fetched.
+        match ensure_stacked_parent(&c, &row(10, &peer_sha, true)) {
+            Err(AllocateError::StackedParentUnavailable(u)) => {
+                assert_eq!(u.pr_number, 10);
+                assert_eq!(u.parent_sha, peer_sha);
+                assert!(u.detail.contains("refs/pull/10/head"), "{}", u.detail);
+            }
+            other => panic!("expected StackedParentUnavailable, got {other:?}"),
+        }
+
+        // The real PR ref: fetched, present, and `worktree add` can cut it.
+        ensure_stacked_parent(&c, &row(9, &peer_sha, true)).expect("stacked base fetched");
+        run_git_command(&c, &["cat-file", "-e", &probe]).expect("peer head now present");
+        let wt = clone.path().join("wt");
+        git(
+            &c,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt.to_str().unwrap(),
+                "-b",
+                "agent/x",
+                &peer_sha,
+            ],
+        );
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), peer_sha);
+    }
+
     #[test]
     fn two_allocations_of_one_repo_claim_two_different_directories() {
         let _amb = crate::test_env::isolated_ambient();
@@ -4352,6 +4842,7 @@ mod tests {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let (w1, w2) = (row("r1", &sha1), row("r2", &sha2));
 
@@ -4408,6 +4899,7 @@ mod tests {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let (w1, w2) = (row("r1", &sha1), row("r2", &sha2));
 
@@ -4609,8 +5101,11 @@ mod tests {
     ///
     /// Driven with NO retry budget, the arm that used to send with no timeout
     /// (interactive and worker allocates). A budgeted caller — the gate
-    /// continuation — is bounded per attempt by `acquire_retry`'s
-    /// `PER_ATTEMPT_TIMEOUT` instead, which this bound does not change.
+    /// continuation — is bounded per attempt by the SAME bound, capped by its
+    /// remaining budget (`min(ALLOCATE_REQUEST_TIMEOUT, remaining)`, plan
+    /// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+    /// D3), and no longer by `acquire_retry`'s `PER_ATTEMPT_TIMEOUT`, which
+    /// stays the bound of the claims alone.
     ///
     /// Mutation check: in `post_allocate_once`, pass `timeout` (not
     /// `Some(bound)`) to `with_optional_timeout`. Then the allocate is still

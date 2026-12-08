@@ -61,7 +61,7 @@ use std::time::Duration;
 /// lane. Small on purpose: the lanes are a fixed array of atomics read by the
 /// watchdog thread without a lock, and this process has a handful of runtimes,
 /// not a handful of hundreds.
-pub const MAX_BLOCKING_LANES: usize = 15;
+pub const MAX_BLOCKING_LANES: usize = 24;
 
 /// Index of the catch-all lane. Everything past [`MAX_BLOCKING_LANES`] distinct
 /// thread names lands here rather than being dropped, so the total stays honest
@@ -2825,7 +2825,7 @@ mod tests {
     /// way the table fills — another named runtime. A runtime
     /// past the cap shares the overflow lane, which the graded thread reading
     /// counts as APPLICATION-runtime load (strict, because its runtime is
-    /// unknown), so a sixteenth named runtime would silently re-introduce the
+    /// unknown), so a runtime past the cap would silently re-introduce the
     /// cross-runtime over-count `tracked_blocking_in_flight_for` removed. Raise
     /// the cap with the runtime count; this pin is what says so.
     #[test]

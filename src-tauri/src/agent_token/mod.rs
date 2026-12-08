@@ -295,10 +295,11 @@ pub const DEVICE_PROOF_HEADER: &str = "x-coord-device-proof";
 /// The read goes through `spawn_blocking`: `device_bearer` reads an encrypted
 /// file and may reach the OS keychain, which must not run on a tokio worker.
 async fn device_proof() -> Option<reqwest::header::HeaderValue> {
-    let raw = tokio::task::spawn_blocking(crate::auth::device_bearer)
-        .await
-        .ok()
-        .flatten();
+    let raw =
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(crate::auth::device_bearer)
+            .await
+            .ok()
+            .flatten();
     proof_header_value(raw)
 }
 

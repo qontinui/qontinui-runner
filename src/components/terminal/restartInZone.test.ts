@@ -25,7 +25,7 @@ import { useZoneLayout } from "./useZoneLayout";
 import { restartInZone, type RestartInZoneDeps } from "./restartInZone";
 
 /** A page: the live tab list, the real zone layout over it, and its labels. */
-function mountPage(persisted: unknown, initialTabs: string[]) {
+function mountPage(persisted: unknown, initialTabs: string[], remoteTabs: string[] = []) {
   harness.reset();
   storage.value = persisted;
   let tabIds = initialTabs;
@@ -37,6 +37,7 @@ function mountPage(persisted: unknown, initialTabs: string[]) {
   const labels: Record<number, string> = {};
   const closed: string[] = [];
   const closeOptions: unknown[] = [];
+  let spawns = 0;
   const setZoneLabel = vi.fn((zone: number, label: string) => {
     labels[zone] = label;
   });
@@ -45,11 +46,17 @@ function mountPage(persisted: unknown, initialTabs: string[]) {
     const layout = render();
     const deps: RestartInZoneDeps = {
       zoneLayout: layout,
-      tabs: tabIds.map((id) => ({ id, title: id, workingDir: `/w/${id}` })),
+      tabs: tabIds.map((id) => ({
+        id,
+        title: id,
+        workingDir: `/w/${id}`,
+        remote: remoteTabs.includes(id) ? { machineId: "m1" } : undefined,
+      })),
       sessionStates: Object.fromEntries(tabIds.map((id) => [id, "completed"])),
       zoneLabels: { ...labels },
       setZoneLabel,
       createTerminal: async () => {
+        spawns += 1;
         if (spawned !== null) tabIds = [...tabIds, spawned];
         return spawned;
       },
@@ -62,7 +69,7 @@ function mountPage(persisted: unknown, initialTabs: string[]) {
     const outcome = await restartInZone(deps, zoneIdx);
     return { outcome, after: render() };
   }
-  return { render, labels, closed, closeOptions, setZoneLabel, restart };
+  return { render, labels, closed, closeOptions, setZoneLabel, restart, spawns: () => spawns };
 }
 
 const grid = (layoutId: string, assignments: Record<number, string>, focusedZone = 0) => ({
@@ -135,5 +142,23 @@ describe("restart in zone", () => {
     const { outcome } = await page.restart(3, "n");
 
     expect(outcome).toStrictEqual({ restarted: false, reason: "not-restartable", state: "idle" });
+  });
+
+  it("a remote tab is refused before anything is spawned or retired", async () => {
+    // A restart spawns a LOCAL terminal; for a remote pane the retire would only
+    // detach it (`remoteParity.ts`, row `restart`). Finished state, so only the
+    // remote guard can refuse it.
+    const page = mountPage(grid("quad", { 0: "a", 1: "r" }, 0), ["a", "r"], ["r"]);
+
+    const { outcome, after } = await page.restart(1, "n");
+
+    expect(outcome).toStrictEqual({
+      restarted: false,
+      reason: "remote-session",
+      state: "completed",
+    });
+    expect(page.spawns()).toBe(0);
+    expect(page.closed).toStrictEqual([]);
+    expect(after.assignments).toStrictEqual({ 0: "a", 1: "r" });
   });
 });

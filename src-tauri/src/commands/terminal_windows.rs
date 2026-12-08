@@ -93,8 +93,9 @@ fn build_pop_out_webview(
     // A page-bound pop-out also carries `&page=<id>` so the frontend pins
     // itself to that one terminal page (ignoring the shared active-page) and
     // renders only that page's grid.
-    // Page ids are always `"default"` or a v4 UUID (see `useTerminalPages`
-    // `addPage`), both URL-safe — no percent-encoding needed.
+    // Page ids are `"default"`, a v4 UUID (see `useTerminalPages` `addPage`) or
+    // a typed spawn page `<group>-<n>` (`terminal::spawn_pages`), all URL-safe —
+    // no percent-encoding needed.
     let url = match bound_page {
         Some(page) => tauri::WebviewUrl::App(
             format!("index.html?view=terminal&window={}&page={}", label, page).into(),
@@ -742,6 +743,7 @@ pub async fn open_elevated_terminal() -> Result<(), String> {
             return Err("an elevation prompt is already open".to_string());
         }
         let output = tauri::async_runtime::spawn_blocking(|| {
+            let _slot = qontinui_runner_lib::wedge_diagnostics::BlockingSlot::enter();
             let mut cmd = std::process::Command::new("powershell.exe");
             cmd.args([
                 "-NoProfile",

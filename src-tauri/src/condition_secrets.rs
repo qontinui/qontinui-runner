@@ -2879,7 +2879,7 @@ mod tests {
                 .find(needle)
                 .unwrap_or_else(|| panic!("handle_element_action lost `{needle}`"))
         };
-        let dispatch = at("dispatch_app_request_typed(");
+        let dispatch = at("dispatch_app_request_action_typed(");
         let payloads =
             at("element_action_app_payloads(&id, &body, tab_id, active_origin.as_ref())");
         assert!(at("let active_origin = active_app_origin(&state).await;") < payloads);

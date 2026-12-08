@@ -5,7 +5,6 @@
 
 use super::PgDb;
 use crate::reflection::types::{CreateReflectionFixInput, FixEffectiveness, ReflectionFix};
-use crate::str_utils::truncate_str;
 use tracing::{debug, info, warn};
 
 #[expect(
@@ -602,41 +601,39 @@ impl PgDb {
         let fixes = self
             .get_fixes_by_workflow_name_filtered(workflow_name, None, None)
             .await?;
-        let total = fixes.len() as u32;
-
-        let mut effective = 0u32;
-        let mut ineffective = 0u32;
-        let mut regression = 0u32;
-        let mut inconclusive = 0u32;
-        let mut unevaluated = 0u32;
-
-        for fix in &fixes {
-            match fix.effectiveness.as_deref() {
-                Some("effective") => effective += 1,
-                Some("ineffective") => ineffective += 1,
-                Some("caused_regression") => regression += 1,
-                Some("inconclusive") => inconclusive += 1,
-                None => unevaluated += 1,
-                _ => unevaluated += 1,
-            }
-        }
-
-        let evaluated = effective + ineffective + regression;
-        let effectiveness_rate = if evaluated > 0 {
-            effective as f64 / evaluated as f64
-        } else {
-            0.0
+        let counts = {
+            let conn = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| format!("PG pool error: {}", e))?;
+            let row = conn
+                .query_one(
+                    &format!(
+                        "SELECT {} FROM reflection_fixes \
+                         WHERE source_task_run_id IN \
+                               (SELECT id FROM task_runs WHERE workflow_name = $1)",
+                        crate::reflection::fix_verdicts::COUNT_COLUMNS
+                    ),
+                    &[&workflow_name],
+                )
+                .await
+                .map_err(|e| crate::database::pg::pg_err("PG get_effectiveness_report", &e))?;
+            crate::reflection::fix_verdicts::FixVerdictCounts::from_row(&row, 0)?
+        };
+        let count = |n: i64| -> Result<u32, String> {
+            u32::try_from(n).map_err(|_| format!("fix count {n} does not fit a u32"))
         };
 
         Ok(crate::reflection::types::EffectivenessReport {
             workflow_name: workflow_name.to_string(),
-            total_fixes: total,
-            effective_count: effective,
-            ineffective_count: ineffective,
-            regression_count: regression,
-            inconclusive_count: inconclusive,
-            unevaluated_count: unevaluated,
-            effectiveness_rate,
+            total_fixes: count(counts.total())?,
+            effective_count: count(counts.effective)?,
+            ineffective_count: count(counts.ineffective)?,
+            regression_count: count(counts.caused_regression)?,
+            inconclusive_count: count(counts.inconclusive)?,
+            unevaluated_count: count(counts.unjudged)?,
+            effectiveness_rate: counts.effective_rate(),
             fixes,
         })
     }
@@ -1275,112 +1272,6 @@ impl PgDb {
                 .try_get("new_signature_peak_runs")
                 .map_err(|e| column("new_signature_peak_runs", e))?,
         })
-    }
-
-    /// PG equivalent of cross_run_learning::post_run_analysis (simplified)
-    /// Returns (patterns_detected, rules_disabled, fixes_auto_applied)
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn post_run_analysis(
-        &self,
-        workflow_name: &str,
-        _task_run_id: &str,
-    ) -> Result<(u32, u32, u32), String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-
-        // Detect recurring findings (simplified: count finding signatures with 3+ occurrences)
-        let patterns: i64 = conn
-            .query_one(
-                r#"SELECT COUNT(DISTINCT trf.signature_hash)
-                   FROM task_run_findings trf
-                   INNER JOIN task_runs tr ON tr.id = trf.task_run_id
-                   WHERE tr.workflow_name = $1
-                     AND trf.signature_hash IS NOT NULL
-                   GROUP BY trf.signature_hash
-                   HAVING COUNT(*) >= 3"#,
-                &[&workflow_name],
-            )
-            .await
-            .map(|r| r.get(0))
-            .unwrap_or(0);
-
-        // Count patterns from cross_run_patterns table
-        let pattern_count: i64 = conn
-            .query_one(
-                "SELECT COUNT(*) FROM cross_run_patterns WHERE workflow_name = $1 AND is_active = true",
-                &[&workflow_name],
-            )
-            .await
-            .map(|r| r.get(0))
-            .unwrap_or(patterns);
-
-        Ok((pattern_count as u32, 0, 0))
-    }
-
-    /// PG equivalent of fuzzy_matching::find_similar_errors (text-only, ILIKE based)
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn find_similar_errors(
-        &self,
-        error_description: &str,
-        min_similarity: f64,
-        limit: usize,
-    ) -> Result<Vec<crate::reflection::fuzzy_matching::SimilarError>, String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-
-        // Use ILIKE for basic text matching since PG trigram extension may not be installed
-        let search_term = format!("%{}%", truncate_str(error_description, 50));
-        let limit_i64 = (limit * 2) as i64; // fetch more, then filter by similarity
-
-        let rows = conn
-            .query(
-                r#"SELECT id, signature_hash, message
-                   FROM error_events
-                   WHERE message ILIKE $1
-                     AND status != 'resolved'
-                   ORDER BY last_seen_at DESC
-                   LIMIT $2"#,
-                &[&search_term, &limit_i64],
-            )
-            .await
-            .map_err(|e| crate::database::pg::pg_err("PG find_similar_errors", &e))?;
-
-        let mut results = Vec::new();
-        for row in &rows {
-            let id: String = row.get(0);
-            let sig: String = row.get(1);
-            let msg: String = row.get(2);
-            let sim =
-                crate::reflection::fuzzy_matching::trigram_similarity(error_description, &msg);
-            if sim >= min_similarity {
-                results.push(crate::reflection::fuzzy_matching::SimilarError {
-                    error_id: id,
-                    signature_hash: sig,
-                    message: msg,
-                    similarity: sim,
-                });
-            }
-        }
-
-        results.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(limit);
-        Ok(results)
     }
 
     // ========================================================================
@@ -2639,10 +2530,6 @@ impl PgDb {
     }
 
     /// Get time-bucketed effectiveness rate from reflection_fixes.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn get_effectiveness_over_time(
         &self,
         workflow_name: &str,
@@ -2662,12 +2549,12 @@ impl PgDb {
         };
         let base_query = format!(
             r#"SELECT DATE_TRUNC('{}', created_at::timestamp)::TEXT as bucket,
-                      COUNT(*) as total,
-                      SUM(CASE WHEN effectiveness = 'effective' THEN 1 ELSE 0 END) as effective
+                      {}
                FROM reflection_fixes
                WHERE source_task_run_id IN (SELECT id FROM task_runs WHERE workflow_name = $1)
                {} GROUP BY bucket ORDER BY bucket ASC"#,
             date_trunc,
+            crate::reflection::fix_verdicts::COUNT_COLUMNS,
             if cutoff.is_some() {
                 "AND created_at > $2::TEXT::timestamptz"
             } else {
@@ -2680,24 +2567,24 @@ impl PgDb {
             conn.query(&base_query, &[&workflow_name]).await
         }
         .map_err(|e| crate::database::pg::pg_err("PG get_effectiveness_over_time", &e))?;
+        let count = |n: i64| -> Result<u32, String> {
+            u32::try_from(n).map_err(|_| format!("fix count {n} does not fit a u32"))
+        };
         let mut eb = Vec::new();
         for row in &rows {
-            let bucket_label: String = row.get(0);
-            let total: i64 = row.get(1);
-            let effective: i64 = row.get(2);
-            let ineffective = total - effective;
-            let rate = if total > 0 {
-                effective as f64 / total as f64
-            } else {
-                0.0
-            };
+            let bucket_label: String = row
+                .try_get(0)
+                .map_err(|e| format!("effectiveness bucket label: {e}"))?;
+            let counts = crate::reflection::fix_verdicts::FixVerdictCounts::from_row(row, 1)?;
             eb.push(crate::reflection::trends::EffectivenessBucket {
                 bucket: bucket_label,
-                total: total as u32,
-                effective: effective as u32,
-                ineffective: ineffective as u32,
-                regression: 0,
-                effectiveness_rate: rate,
+                total: count(counts.total())?,
+                effective: count(counts.effective)?,
+                ineffective: count(counts.ineffective)?,
+                regression: count(counts.caused_regression)?,
+                inconclusive: count(counts.inconclusive)?,
+                unjudged: count(counts.unjudged)?,
+                effectiveness_rate: counts.effective_rate(),
             });
         }
         Ok(crate::reflection::trends::EffectivenessOverTime {
@@ -2736,3 +2623,6 @@ mod ranker_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod verdict_tests;

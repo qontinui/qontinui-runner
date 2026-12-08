@@ -1170,9 +1170,11 @@ pub(crate) async fn path_session_tenant_off_runtime(path: String) -> SessionScop
     if let Some(faked) = test_support::faked_session_tenant(&path) {
         return faked;
     }
-    tokio::task::spawn_blocking(move || path_session_tenant(&path))
-        .await
-        .unwrap_or(SessionScope::Unresolved)
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        path_session_tenant(&path)
+    })
+    .await
+    .unwrap_or(SessionScope::Unresolved)
 }
 
 /// A path in the form ownership is compared in: on Windows without the
@@ -2844,8 +2846,16 @@ mod tests {
         );
         let watcher = squash(include_str!("terminal/transcript_watcher.rs"));
         assert!(
-            watcher.contains(&squash("t.transcript_sync_open(&session_id)")),
+            watcher.contains(&squash(
+                "t.admit(session_id, bytes.len(), t.transcript_sync_open(session_id))"
+            )),
             "the watcher asks the tailer's session-tenant gate"
+        );
+        assert!(
+            watcher.contains(&squash(
+                "t.admit_sidechain(session_id, bytes.len(), t.transcript_sync_open(session_id))"
+            )),
+            "a subagent sidechain's admit passes through the same transcript_sync_open gate"
         );
         let emitter = squash(include_str!("session/transcript_emitter.rs"));
         assert!(

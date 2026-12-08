@@ -2389,7 +2389,7 @@ impl CloseEffects for LiveCloseEffects<'_> {
         finished_at_ms: Option<i64>,
     ) -> Result<TranscriptFacts, String> {
         let session_id = session_id.to_string();
-        tokio::task::spawn_blocking(move || {
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
             crate::session::transcript_facts::facts_for_session(
                 &session_id,
                 finished_at_ms,
@@ -5524,6 +5524,24 @@ mod tests {
         }
         async fn slot_wip_state(&self, _root: &Path, _session_id: &str) -> Option<String> {
             None
+        }
+        async fn reaped_allocation_state(&self, root: &Path) -> wind_down::MemberState {
+            // No transcript here names an allocation tree, so none is reaped.
+            wind_down::MemberState::ProbeFailed(format!("{}: not scripted", root.display()))
+        }
+        async fn transcript_scan(
+            &self,
+            _session_id: &str,
+        ) -> crate::session::transcript_trees::TranscriptScan {
+            // Every session here sits in its own tree: its transcript is read
+            // whole and names nothing beyond it.
+            crate::session::transcript_trees::TranscriptScan {
+                dirs: Vec::new(),
+                read: wind_down::TranscriptRead {
+                    incomplete: None,
+                    write_call: None,
+                },
+            }
         }
     }
 
