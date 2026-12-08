@@ -151,6 +151,16 @@ pub(crate) fn target_window_payload(
 pub(crate) const INDETERMINATE_ACTION_ERROR: &str =
     "INDETERMINATE: action result carried no boolean `success` field";
 
+/// The prefix every indeterminate error carries: [`INDETERMINATE_ACTION_ERROR`]
+/// itself, or an app's own `error` text that [`normalize_action_result`]
+/// prefixed because its result carried no boolean `success`.
+pub(crate) const INDETERMINATE_PREFIX: &str = "INDETERMINATE:";
+
+/// Is this error text the indeterminate marker?
+pub(crate) fn is_indeterminate_error(error: &str) -> bool {
+    error.starts_with(INDETERMINATE_PREFIX)
+}
+
 /// What one UI Bridge action result says about whether the action happened.
 ///
 /// Three states, not two, because "absent" is not "true": a body with no
@@ -220,8 +230,8 @@ impl ActionOutcome {
 /// `ChangeTracker.executeWithDiff` read (`'success' in result && result.success`)
 /// and the runner's `recoveryScope.ts` (`r.success === true`).
 ///
-/// A `success: false` whose `error` is exactly [`INDETERMINATE_ACTION_ERROR`]
-/// is a body [`normalize_action_result`] already rewrote (the WS action
+/// A `success: false` whose `error` carries the [`INDETERMINATE_PREFIX`]
+/// marker is a body [`normalize_action_result`] already rewrote (the WS action
 /// envelope, `Dispatched::into_action_envelope`, does so before any handler
 /// reads it), so it reads back as indeterminate, not as a failure: the
 /// normalisation must round-trip, or the journey ledger would record an
@@ -230,7 +240,7 @@ pub(crate) fn action_outcome(data: &serde_json::Value) -> ActionOutcome {
     match data.get("success").and_then(|v| v.as_bool()) {
         Some(true) => ActionOutcome::Succeeded,
         Some(false) => match data.get("error").and_then(|v| v.as_str()) {
-            Some(INDETERMINATE_ACTION_ERROR) => ActionOutcome::Indeterminate,
+            Some(e) if is_indeterminate_error(e) => ActionOutcome::Indeterminate,
             err => ActionOutcome::Failed(err.map(str::to_string)),
         },
         None => ActionOutcome::Indeterminate,
@@ -242,7 +252,9 @@ pub(crate) fn action_outcome(data: &serde_json::Value) -> ActionOutcome {
 ///
 /// Succeeded / Failed bodies are returned untouched. An indeterminate body is
 /// rewritten to `success: false` with [`INDETERMINATE_ACTION_ERROR`] as its
-/// `error` (an existing string `error` is kept): an object keeps its other
+/// `error` (an existing string `error` is kept, behind the
+/// [`INDETERMINATE_PREFIX`] marker unless it already carries it, so the
+/// rewritten body still reads back as indeterminate): an object keeps its other
 /// fields, anything else is carried under `data`. That is what stops a
 /// `success`-less body from re-reading as success at the NEXT permissive
 /// consumer downstream (a frontend `!== false`, a persisted event log).
@@ -256,12 +268,12 @@ pub(crate) fn normalize_action_result(
     let normalized = match data {
         serde_json::Value::Object(mut obj) => {
             obj.insert("success".to_string(), serde_json::Value::Bool(false));
-            if !obj.get("error").is_some_and(|v| v.is_string()) {
-                obj.insert(
-                    "error".to_string(),
-                    serde_json::Value::String(INDETERMINATE_ACTION_ERROR.to_string()),
-                );
-            }
+            let error = match obj.get("error").and_then(|v| v.as_str()) {
+                Some(e) if is_indeterminate_error(e) => e.to_string(),
+                Some(e) => format!("{INDETERMINATE_PREFIX} {e}"),
+                None => INDETERMINATE_ACTION_ERROR.to_string(),
+            };
+            obj.insert("error".to_string(), serde_json::Value::String(error));
             serde_json::Value::Object(obj)
         }
         other => serde_json::json!({
@@ -2394,10 +2406,17 @@ mod action_outcome_tests {
         let (twice, second) = normalize_action_result(once.clone());
         assert_eq!(second, ActionOutcome::Indeterminate);
         assert_eq!(twice, once);
-        // The app's own error text is still a definite failure.
+        // An outcome-less body with the app's own error keeps that text
+        // behind the marker, and still reads back as indeterminate.
+        let (own, outcome) = normalize_action_result(json!({ "error": "element detached" }));
+        assert_eq!(outcome, ActionOutcome::Indeterminate);
+        assert_eq!(own["error"], json!("INDETERMINATE: element detached"));
+        assert_eq!(action_outcome(&own), ActionOutcome::Indeterminate);
+        assert_eq!(normalize_action_result(own.clone()).0, own);
+        // A definite failure is untouched.
         assert_eq!(
-            action_outcome(&json!({ "success": false, "error": "INDETERMINATE: nope" })),
-            ActionOutcome::Failed(Some("INDETERMINATE: nope".into()))
+            action_outcome(&json!({ "success": false, "error": "element detached" })),
+            ActionOutcome::Failed(Some("element detached".into()))
         );
     }
 }

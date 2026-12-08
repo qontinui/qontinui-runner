@@ -112,17 +112,13 @@ pub(crate) fn verdict_unknown_code(response: &serde_json::Value) -> Option<&'sta
     .find_map(|c| VERDICT_UNKNOWN_CODES.iter().copied().find(|t| *t == c))
 }
 
-/// The prefix of [`INDETERMINATE_ACTION_ERROR`]: the distinguishable half of
-/// that contract (see its doc).
-const INDETERMINATE_PREFIX: &str = "INDETERMINATE:";
-
 /// Is this an `INDETERMINATE:` error — the marker
 /// [`crate::mcp::ui_bridge::request::normalize_action_result`] writes over a
 /// result that carried no boolean `success`? Such a body says `success:
 /// false` only so no permissive reader downstream takes it for a pass; the
 /// action's verdict is UNKNOWN, not a failure.
 fn indeterminate_marker(error: Option<&str>) -> bool {
-    error.is_some_and(|e| e.starts_with(INDETERMINATE_PREFIX))
+    error.is_some_and(crate::mcp::ui_bridge::request::is_indeterminate_error)
 }
 
 /// Did a control-route action act on the UI, and what was its verdict? Decided
@@ -1868,7 +1864,8 @@ mod tests {
     #[test]
     fn the_indeterminate_prefix_is_the_markers_prefix() {
         use crate::mcp::ui_bridge::request::INDETERMINATE_ACTION_ERROR;
-        assert!(INDETERMINATE_ACTION_ERROR.starts_with(INDETERMINATE_PREFIX));
+        assert!(INDETERMINATE_ACTION_ERROR
+            .starts_with(crate::mcp::ui_bridge::request::INDETERMINATE_PREFIX));
         assert!(indeterminate_marker(Some(INDETERMINATE_ACTION_ERROR)));
     }
 
