@@ -557,7 +557,9 @@ impl CoordSync {
         timeout: Duration,
     ) -> Result<(), CoordRegistrationFailure> {
         let failure = match tokio::time::timeout(timeout, push_record(&self.inner, rec)).await {
-            Ok(PushOutcome::Acked) => {
+            // Only a `started` row comes here, so an `operator_input` answer
+            // cannot; it would leave the queue as any accepted row does.
+            Ok(PushOutcome::Acked | PushOutcome::AckedOperatorInput(_)) => {
                 if let Err(e) = self.inner.outbox.ack(&[(rec.session_id, rec.seq)]) {
                     // Coord HAS the row, so the confirmation stands; the drain
                     // will replay it once the hold drops.
@@ -1379,9 +1381,10 @@ pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
 /// All these are coord writes that are NOT session lifecycle events — a
 /// helper task, the two closeout kinds from plan
 /// `2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline`, an
-/// agent-notification, and an operator touch (plan
+/// agent-notification, an operator touch (plan
 /// `2026-08-27-operator-touch-observation-runner-emitter` §2c: "Emit is
-/// best-effort and must never block or slow a session"). Stalling a
+/// best-effort and must never block or slow a session"), and an operator
+/// input (watching the keyboard must never cost it). Stalling a
 /// session's `started`/`closed` behind any of them would be worse than
 /// losing one of them, which is exactly the trade the posture encodes.
 fn is_best_effort_kind(kind: &str) -> bool {
@@ -1390,6 +1393,18 @@ fn is_best_effort_kind(kind: &str) -> bool {
         || kind == SessionEventKind::FindingPosted.as_str()
         || kind == SessionEventKind::AgentNotification.as_str()
         || kind == SessionEventKind::OperatorTouch.as_str()
+        || kind == SessionEventKind::OperatorInput.as_str()
+}
+
+/// The fate of a dropped `operator_input` row, for `/health`
+/// `operatorInput.delivery` (`None` for every other kind): the emitter's own
+/// `emitted` stops at the outbox, so a drop here is otherwise invisible.
+/// `drain_tick` counts it once the ACK lands.
+fn operator_input_fate(
+    rec: &OutboxRecord,
+    fate: crate::terminal::operator_input::Delivery,
+) -> Option<crate::terminal::operator_input::Delivery> {
+    (rec.event_kind == SessionEventKind::OperatorInput.as_str()).then_some(fate)
 }
 
 /// Kinds whose failures never count toward
@@ -1443,12 +1458,13 @@ struct ChainOutcome {
     /// whether another session's failure counts toward quarantine) and
     /// `/health` `lastAckAt`. `succeeded` also holds rows ACK-dropped after a
     /// spent best-effort budget or a 4xx, and those say nothing about whether
-    /// coord is up. An unconfirmed `finished` answer does NOT set this: coord
-    /// answered without applying the write, so it took nothing.
+    /// coord is up. An unconfirmed `finished` answer does NOT set this, nor
+    /// does an `operator_input` answer that stored nothing: coord answered
+    /// without applying the write, so it took nothing.
     acked_by_coord: bool,
     /// Coord ANSWERED at least one request of this chain — every case that sets
-    /// [`Self::acked_by_coord`], plus an unconfirmed `finished` answer. Moves
-    /// only the reachability signals: no outage verdict for the tick, and
+    /// [`Self::acked_by_coord`], plus those two answers. Moves only the
+    /// reachability signals: no outage verdict for the tick, and
     /// `has_been_online`.
     answered_by_coord: bool,
     /// Updated best-effort attempt counters for this session's records.
@@ -1468,6 +1484,10 @@ struct ChainOutcome {
     /// ACK-dropped after a failed push (one entry per row, also in
     /// `succeeded`). Counted by the tick once the ACK lands.
     heartbeat_failure_drops: Vec<&'static str>,
+    /// What became of each `operator_input` row this chain ACKs: coord's 2xx
+    /// answer, a 4xx refusal, or a spent best-effort budget. Counted by the
+    /// tick once the ACK lands, like `heartbeat_failure_drops`.
+    operator_input_fates: Vec<crate::terminal::operator_input::Delivery>,
     /// A quarantined session's keep-alive heartbeat chain: it never touches the
     /// session's retry/quarantine state (set by the caller).
     keepalive: bool,
@@ -1502,6 +1522,7 @@ async fn push_chain(
         blocked_row: None,
         aborted: false,
         heartbeat_failure_drops: Vec::new(),
+        operator_input_fates: Vec::new(),
         keepalive: false,
     };
 
@@ -1518,6 +1539,35 @@ async fn push_chain(
                 out.succeeded.push((rec.session_id, rec.seq));
                 out.cleared.push((rec.session_id, rec.seq));
                 notify_finished_ack(&inner, &rec);
+            }
+            PushOutcome::AckedOperatorInput(fate) => {
+                // Coord answered. Only a row it took is serving evidence; a
+                // `recorded: false` answer is coord unable to write.
+                out.answered_by_coord = true;
+                out.acked_by_coord |= fate.coord_took_it();
+                let key = (rec.session_id, rec.seq);
+                if fate.retry_may_store() {
+                    // A database blip can clear: the best-effort budget a 5xx
+                    // gets, without its outage verdict. Three attempts, one
+                    // busy tick apart, cover about two seconds; a longer
+                    // outage drops the row, counted as lost.
+                    let tries = attempts.entry(key).or_insert(0);
+                    *tries += 1;
+                    if *tries < BEST_EFFORT_MAX_ATTEMPTS {
+                        tracing::warn!(
+                            session = %rec.session_id,
+                            seq = rec.seq,
+                            attempt = *tries,
+                            "coord_sync: coord could not reach its database for an \
+                             operator-input row — will retry"
+                        );
+                        continue;
+                    }
+                    attempts.remove(&key);
+                }
+                out.succeeded.push(key);
+                out.cleared.push(key);
+                out.operator_input_fates.push(fate);
             }
             PushOutcome::Conflict { row } => {
                 out.acked_by_coord = true;
@@ -1562,6 +1612,10 @@ async fn push_chain(
                             "coord_sync: best-effort push failed {BEST_EFFORT_MAX_ATTEMPTS} \
                              time(s) — dropping"
                         );
+                        out.operator_input_fates.extend(operator_input_fate(
+                            &rec,
+                            crate::terminal::operator_input::Delivery::DroppedAfterRetries,
+                        ));
                         out.succeeded.push(key);
                         out.cleared.push(key);
                         attempts.remove(&key);
@@ -1696,6 +1750,10 @@ async fn push_chain(
                     body = %snippet(&reason),
                     "coord_sync: coord refused the row (4xx) — ACK-dropping it locally"
                 );
+                out.operator_input_fates.extend(operator_input_fate(
+                    &rec,
+                    crate::terminal::operator_input::Delivery::Refused,
+                ));
                 out.succeeded.push((rec.session_id, rec.seq));
                 out.cleared.push((rec.session_id, rec.seq));
                 if rec.event_kind == SessionEventKind::Heartbeat.as_str() {
@@ -2065,6 +2123,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     let mut answered = false;
     let mut blocked: Vec<(Uuid, String, Option<OutboxRecord>)> = Vec::new();
     let mut heartbeat_failure_drops: Vec<&'static str> = Vec::new();
+    let mut operator_input_fates: Vec<crate::terminal::operator_input::Delivery> = Vec::new();
     for outcome in outcomes {
         // A keep-alive heartbeat is never serving evidence. `ack_ticks` is ONE
         // counter across sessions, so a held session's own keep-alive would
@@ -2079,6 +2138,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         took_any |= outcome.acked_by_coord;
         answered |= outcome.acked_by_coord || outcome.answered_by_coord;
         heartbeat_failure_drops.extend(outcome.heartbeat_failure_drops);
+        operator_input_fates.extend(outcome.operator_input_fates);
         succeeded.extend(outcome.succeeded);
         had_transport_error |= outcome.had_transport_error;
         for (key, attempts) in outcome.attempts {
@@ -2264,6 +2324,9 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
                         "coord_sync: dropped heartbeat rows after a failed push"
                     );
                 }
+                for fate in operator_input_fates {
+                    crate::terminal::operator_input::note_delivery(fate);
+                }
             }
             Err(e) => tracing::warn!(error = %e, "coord_sync: ack write failed"),
         }
@@ -2391,6 +2454,10 @@ fn notify_finished_unconfirmed(inner: &CoordSyncInner, rec: &OutboxRecord) {
 enum PushOutcome {
     /// Coord accepted the row (2xx).
     Acked,
+    /// Coord answered an `operator_input` row with a 2xx, and its body said
+    /// this about the row. Counted by `drain_tick` once the outbox ACK lands,
+    /// so a row re-pushed after a failed ACK is never counted twice.
+    AckedOperatorInput(crate::terminal::operator_input::Delivery),
     /// Coord returned 409 on `POST /sessions` — a peer holds the row.
     /// The runner flips the session to `PendingResolution` and surfaces
     /// the conflict to the frontend.
@@ -2806,6 +2873,23 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 }
             };
         }
+        "operator_input" => {
+            // The payload `crate::terminal::operator_input` built, sent
+            // VERBATIM: it carries the idempotency key and the harness session
+            // id coord attributes the row by; coord takes tenant and device
+            // from the JWT. Best-effort: a 422 is ACK-dropped, never blocking
+            // lifecycle rows. coord fails OPEN, so the 2xx ladder reads its
+            // `recorded` answer.
+            //
+            // ⚠️ LOAD-BEARING, as "operator_touch" above: without this arm the
+            // kind falls to the catch-all and is ACK-dropped, and every
+            // operator-hour reads a clean, wrong zero
+            // (`every_session_outbox_kind_has_a_dispatch_arm`).
+            let url = format!("{base}/coord/sessions/operator-input");
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&rec.payload), scope)
+                .send()
+                .await
+        }
         "agent_notification" => {
             // Sensitive-action notification (plan
             // 2026-09-18-notifications-are-agent-actions-and-alerts-are-agent-work,
@@ -2979,6 +3063,15 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                             PushOutcome::PermanentFailure(format!("{status}: {}", snippet(&body)))
                         }
                     };
+                }
+                if kind == "operator_input" {
+                    // A 2xx is not a stored row: coord answers 200 with
+                    // `recorded: false` for every database outcome it fails
+                    // open on. `push_chain` decides what each answer costs.
+                    let answer = resp.json::<JsonValue>().await.unwrap_or(JsonValue::Null);
+                    return PushOutcome::AckedOperatorInput(
+                        crate::terminal::operator_input::delivery_of_answer(&answer),
+                    );
                 }
                 drain_body(resp).await;
                 // `landed` moves ONLY here — coord accepted the id.
@@ -4288,7 +4381,7 @@ mod tests {
     /// this drain never sees it), and `HandoffRequest` / `AttachRequest`
     /// (never pushed by the runner — they fall to `push_record`'s ACK-drop
     /// catch-all on purpose).
-    const DRAINED_KINDS: [SessionEventKind; 18] = [
+    const DRAINED_KINDS: [SessionEventKind; 19] = [
         SessionEventKind::Started,
         SessionEventKind::StateChange,
         SessionEventKind::Closed,
@@ -4305,6 +4398,7 @@ mod tests {
         SessionEventKind::CoordTransportRung,
         SessionEventKind::AgentNotification,
         SessionEventKind::OperatorTouch,
+        SessionEventKind::OperatorInput,
         SessionEventKind::SpawnFailedReport,
         SessionEventKind::LaunchConsumedAck,
     ];
@@ -4560,6 +4654,12 @@ mod tests {
         events_status: Option<u16>,
         /// Bodies accepted by `POST /coord/sessions/operator-touch`.
         operator_touches: Vec<JsonValue>,
+        /// Bodies accepted by `POST /coord/sessions/operator-input`.
+        operator_inputs: Vec<JsonValue>,
+        /// When set, `POST /coord/sessions/operator-input` answers this
+        /// `(status, raw JSON body)` instead of `200 {"recorded": true}`
+        /// (still recording the body) — drives the delivery arms.
+        operator_input_answer: Option<(u16, String)>,
     }
 
     impl CoordRecorder {
@@ -4951,6 +5051,25 @@ mod tests {
                             })),
                         )
                             .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/coord/sessions/operator-input",
+                post(
+                    |AxumState(state): AxumState<Arc<TokMutex<CoordRecorder>>>,
+                     Json(body): Json<JsonValue>| async move {
+                        let mut g = state.lock().await;
+                        g.operator_inputs.push(body.clone());
+                        if let Some((code, raw)) = g.operator_input_answer.clone() {
+                            return (
+                                AxumStatus::from_u16(code).unwrap(),
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                raw,
+                            )
+                                .into_response();
+                        }
+                        (AxumStatus::OK, Json(json!({ "recorded": true }))).into_response()
                     },
                 ),
             )
@@ -5512,6 +5631,10 @@ mod tests {
         })
         .await;
     }
+
+    // The `operator_input` kind's drain tests:
+    // `session/coord_sync/tests/operator_input_drain_tests.rs`.
+    mod operator_input_drain_tests;
 
     /// The three drop counters are process-wide and each test below asserts
     /// the OTHER two did not move, so they serialise on one lock — the
@@ -10535,6 +10658,8 @@ mod tests {
             SessionEventKind::HelperTaskCreated,
             SessionEventKind::GateRegistration,
             SessionEventKind::FindingPosted,
+            SessionEventKind::OperatorTouch,
+            SessionEventKind::OperatorInput,
         ] {
             assert!(is_best_effort_kind(kind.as_str()), "{kind:?}");
         }

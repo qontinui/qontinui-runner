@@ -320,7 +320,12 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                 // THROW, never type its own name.
                 const { keys } = args as { keys?: unknown };
                 return throwIfWriteFailed(
-                  await writePtyById(terminalId, toPtySequence(keys), exitRef.current),
+                  await writePtyById(
+                    terminalId,
+                    toPtySequence(keys),
+                    exitRef.current,
+                    "ui_bridge_action",
+                  ),
                 );
               },
               { valuesCheckedBy: "handler" },
@@ -364,7 +369,9 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                 // perfectly valid falsy string `"0"`.
                 const { text } = args as { text?: unknown };
                 const value = requireTextPayload(text, WRITE_TEXT_INVALID, "writeToTerminal");
-                return throwIfWriteFailed(await writePtyById(terminalId, value, exitRef.current));
+                return throwIfWriteFailed(
+                  await writePtyById(terminalId, value, exitRef.current, "ui_bridge_action"),
+                );
               },
               { valuesCheckedBy: "handler" },
             ),
@@ -409,7 +416,9 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                 text,
                 await bracketedPasteFor(terminalId, exitRef.current),
               );
-              return throwIfWriteFailed(await writePtyById(terminalId, prepared, exitRef.current));
+              return throwIfWriteFailed(
+                await writePtyById(terminalId, prepared, exitRef.current, "ui_bridge_action"),
+              );
             },
           },
           pasteText: {
@@ -456,7 +465,7 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                   await bracketedPasteFor(terminalId, exitRef.current),
                 );
                 return throwIfWriteFailed(
-                  await writePtyById(terminalId, prepared, exitRef.current),
+                  await writePtyById(terminalId, prepared, exitRef.current, "ui_bridge_action"),
                 );
               },
               { valuesCheckedBy: "handler" },

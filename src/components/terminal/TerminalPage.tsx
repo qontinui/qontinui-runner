@@ -1286,8 +1286,10 @@ function TerminalPageInner({
     surfaceRef: pageRootRef,
   });
 
+  // Every line this wrapper types is a launch: the auto-command, launch
+  // command line or initial context of a pane this page just created.
   const writeWhenReady = (tabId: string, text: string, maxWaitMs = 5000) =>
-    writeWhenReadyHelper(terminalRefs.current, tabId, text, {
+    writeWhenReadyHelper(terminalRefs.current, tabId, text, "launch", {
       maxWaitMs,
       onTimeout: (id) => console.warn(`[LaunchAI] terminal ref for ${id} never became ready`),
     });
@@ -1481,7 +1483,7 @@ function TerminalPageInner({
 
   // Prefill (NO trailing \r — the operator reviews before submitting).
   const insertPromptText = (tabId: string, text: string): void => {
-    writeToTerminalById(terminalRefs.current, tabId, text);
+    writeToTerminalById(terminalRefs.current, tabId, text, "operator_action");
   };
 
   /*
@@ -1538,7 +1540,7 @@ function TerminalPageInner({
    * rather than intentions and an offscreen pane is actually approvable.
    */
   const approveAll = (tabIds: readonly string[], text: string) =>
-    deliverApprovals(tabIds, terminalRefs.current, text);
+    deliverApprovals(tabIds, terminalRefs.current, text, "operator_action");
 
   useTerminalCommands({
     spawnPlain: handleQuickLaunch,
@@ -1566,7 +1568,7 @@ function TerminalPageInner({
     spawnWithText: spawnWithPromptText,
     insertIntoFocused: (text) => {
       if (!activeId) return false;
-      writeToTerminalById(terminalRefs.current, activeId, text);
+      writeToTerminalById(terminalRefs.current, activeId, text, "operator_action");
       return true;
     },
   });
