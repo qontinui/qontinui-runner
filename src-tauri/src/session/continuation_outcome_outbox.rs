@@ -1061,6 +1061,17 @@ pub fn remember_episode(gate_id: Uuid, dispatched_at: Option<&str>) {
     }
 }
 
+/// The remembered episode for `gate_id`, left in the book (`None` when
+/// unknown). How a spawn path copies the episode onto the durable lifecycle
+/// record (`TerminalSessionRecord::gate_dispatched_at`) without taking it from
+/// the PTY exit fallback.
+pub fn peek_episode(gate_id: Uuid) -> Option<String> {
+    episode_book()
+        .entries
+        .get(&gate_id)
+        .map(|(_, at)| at.clone())
+}
+
 /// Take the remembered episode for `gate_id` (`None` when unknown). Also how
 /// a path that will never post `work_unreported` forgets it.
 pub fn take_episode(gate_id: Uuid) -> Option<String> {
@@ -2086,6 +2097,23 @@ mod tests {
         remember_episode(g, Some("2026-10-22T18:48:46Z"));
         assert_eq!(take_episode(g).as_deref(), Some("2026-10-22T18:48:46Z"));
         assert_eq!(take_episode(g), None, "taken once");
+    }
+
+    /// `peek_episode` copies without taking: the PTY exit fallback still finds
+    /// the episode after the spawn path copied it onto the lifecycle record.
+    #[test]
+    fn peeking_the_episode_leaves_it_for_the_exit_fallback() {
+        let g = Uuid::new_v4();
+        assert_eq!(peek_episode(g), None);
+        remember_episode(g, Some("e1"));
+        assert_eq!(peek_episode(g).as_deref(), Some("e1"));
+        assert_eq!(
+            peek_episode(g).as_deref(),
+            Some("e1"),
+            "a peek takes nothing"
+        );
+        assert_eq!(take_episode(g).as_deref(), Some("e1"));
+        assert_eq!(peek_episode(g), None);
     }
 
     /// At the cap the OLDEST entry is evicted, not the whole book.

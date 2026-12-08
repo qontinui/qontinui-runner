@@ -4598,6 +4598,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 report.gate_id,
                                 report.consuming_device_id,
                                 report.detail,
+                                report.dispatched_at,
                             ));
                         }
                     });
