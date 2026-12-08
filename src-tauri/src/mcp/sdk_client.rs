@@ -12402,7 +12402,7 @@ mod text_visibility_dispatch_tests {
             let (body, ok, err) = super::ws_element_action_result(out.clone());
             assert_eq!(
                 ok,
-                ActionOutcome::Indeterminate,
+                crate::mcp::ui_bridge::request::ActionOutcome::Indeterminate,
                 "{result:?} must read as unknown, neither success nor failure"
             );
             assert_eq!(err.as_deref(), Some(INDETERMINATE_ACTION_ERROR));
@@ -12437,7 +12437,11 @@ mod text_visibility_dispatch_tests {
             assert_eq!(out["data"], result, "{out}");
             let (_, ok, _) = super::ws_element_action_result(out);
             assert_eq!(ok.succeeded(), expect);
-            assert_ne!(ok, ActionOutcome::Indeterminate, "{result}");
+            assert_ne!(
+                ok,
+                crate::mcp::ui_bridge::request::ActionOutcome::Indeterminate,
+                "{result}"
+            );
         }
     }
 
