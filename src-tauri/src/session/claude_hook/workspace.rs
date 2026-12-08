@@ -130,7 +130,7 @@ impl WorkspaceSettings {
 
 /// The workspace sources as read: the status they WILL produce if the merge
 /// applies, and the combined overlay to merge (`Some` only for `Merged`).
-pub(super) struct WorkspaceSource {
+struct WorkspaceSource {
     status: WorkspaceSettings,
     overlay: Option<serde_json::Value>,
 }
@@ -155,7 +155,7 @@ impl WorkspaceSource {
 /// present source merges is the status [`WorkspaceSettings::Unknown`]. The
 /// digest covers both files' bytes either way, so an edit to the broken file
 /// still renames the carrier.
-pub(super) fn read_workspace_project_settings(root: Option<&Path>) -> WorkspaceSource {
+fn read_workspace_project_settings(root: Option<&Path>) -> WorkspaceSource {
     use sha2::Digest;
     let Some(root) = root else {
         return WorkspaceSource::unknown("workspace_root_unresolved");
@@ -229,7 +229,7 @@ pub(super) fn read_workspace_project_settings(root: Option<&Path>) -> WorkspaceS
 /// top-level object; `hooks` an object of arrays of objects; `permissions` an
 /// object whose `deny` / `ask` are arrays of strings; `env` an object whose
 /// values are strings. `Err(<key>)` names the first violation.
-pub(super) fn validate_workspace_settings(v: &serde_json::Value) -> Result<(), &'static str> {
+fn validate_workspace_settings(v: &serde_json::Value) -> Result<(), &'static str> {
     let obj = v.as_object().ok_or("not_an_object")?;
     if let Some(hooks) = obj.get("hooks") {
         let hooks = hooks.as_object().ok_or("hooks")?;
@@ -267,10 +267,10 @@ pub(super) fn validate_workspace_settings(v: &serde_json::Value) -> Result<(), &
 /// The permission rule lists merged — as a de-duplicated union. ONLY the two
 /// that RESTRICT: `permissions.allow` is deliberately NOT merged (see
 /// [`workspace_allowlisted`]).
-pub(super) const MERGED_PERMISSION_LISTS: [&str; 2] = ["deny", "ask"];
+const MERGED_PERMISSION_LISTS: [&str; 2] = ["deny", "ask"];
 
 /// Append each item of `extra` to `into` unless already present.
-pub(super) fn union_into(into: &mut Vec<serde_json::Value>, extra: &[serde_json::Value]) {
+fn union_into(into: &mut Vec<serde_json::Value>, extra: &[serde_json::Value]) {
     for item in extra {
         if !into.contains(item) {
             into.push(item.clone());
@@ -310,7 +310,7 @@ pub(super) fn union_into(into: &mut Vec<serde_json::Value>, extra: &[serde_json:
 /// `allowedHttpHookUrls` is not carried either: no workspace settings file on
 /// the fleet registers an http hook (every workspace hook is a `command`), so
 /// nothing merged needs an allowance, and a URL allowance is itself a widening.
-pub(super) fn workspace_allowlisted(v: &serde_json::Value) -> serde_json::Value {
+fn workspace_allowlisted(v: &serde_json::Value) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     if let Some(hooks) = v.get("hooks").filter(|h| h.is_object()) {
         out.insert("hooks".to_string(), hooks.clone());
@@ -334,7 +334,7 @@ pub(super) fn workspace_allowlisted(v: &serde_json::Value) -> serde_json::Value 
 /// `settings.local.json` (`over`): hook blocks concatenated per event (base
 /// first), `deny` / `ask` unioned, `env` entries taken from `over` where both
 /// set one. Both inputs are [`workspace_allowlisted`] outputs.
-pub(super) fn combine_workspace_layers(base: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
+fn combine_workspace_layers(base: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
     let serde_json::Value::Object(mut out) = base else {
         return over;
     };
@@ -385,7 +385,7 @@ pub(super) fn combine_workspace_layers(base: serde_json::Value, over: serde_json
 /// What a merge added to the carrier — logged at `info` on every write so any
 /// widening is visible.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct MergeTally {
+struct MergeTally {
     /// Names (never values) of the `env` keys the workspace added.
     env_keys: Vec<String>,
     /// `permissions.deny` rules added (not already in the carrier).
@@ -410,7 +410,7 @@ pub(super) const LOGGED_HOOK_COMMAND_CHARS: usize = 120;
 /// `sha256:<12 hex>` of the FULL command, so a payload past the cut still
 /// shows as a changed hash. An entry with no `type` logs `<untyped>`; one that
 /// is not an object logs `<not-an-object>`.
-pub(super) fn describe_hook_entry(event: &str, entry: &serde_json::Value) -> String {
+fn describe_hook_entry(event: &str, entry: &serde_json::Value) -> String {
     use sha2::Digest;
     let Some(obj) = entry.as_object() else {
         return format!("{event}: <not-an-object>");
@@ -439,7 +439,7 @@ pub(super) fn describe_hook_entry(event: &str, entry: &serde_json::Value) -> Str
 /// (compared case-insensitively, since Windows env names are). Each either
 /// steers the runner's OWN hooks (`bash '<runner hook>'`), the shells and
 /// interpreters every hook and tool runs under, or where they connect.
-pub(super) const REFUSED_ENV_KEYS: [&str; 43] = [
+const REFUSED_ENV_KEYS: [&str; 43] = [
     "PATH",
     "BASH_ENV",
     "ENV",
@@ -497,7 +497,7 @@ pub(super) const REFUSED_ENV_KEYS: [&str; 43] = [
 /// `QONTINUI_POLICY_DELIVERED_SHA`, `CLAUDE_*`, `ANTHROPIC_*`), exported bash
 /// functions, the dynamic loader, Python, git, ssh, package managers and
 /// toolchains.
-pub(super) const REFUSED_ENV_PREFIXES: [&str; 17] = [
+const REFUSED_ENV_PREFIXES: [&str; 17] = [
     "QONTINUI_",
     "CLAUDE_",
     "ANTHROPIC_",
@@ -560,7 +560,7 @@ pub fn is_refused_workspace_env_key(key: &str) -> bool {
 ///
 /// Returns the carrier and what was added, or `None` when the carrier is not
 /// the object this module builds.
-pub(super) fn apply_workspace_overlay(
+fn apply_workspace_overlay(
     carrier: &str,
     overlay: &serde_json::Value,
 ) -> Option<(String, MergeTally)> {
@@ -708,7 +708,7 @@ pub fn merge_workspace_project_settings(root: Option<&Path>, carrier: &str) -> W
 /// none-present / unknown CLASS is in the carrier's name
 /// ([`workspace_settings_from_name`]), so concurrent spawns cannot read each
 /// other's class — at worst each other's UNKNOWN reason.
-pub(super) static CARRIER_UNKNOWN_REASON: once_cell::sync::Lazy<
+static CARRIER_UNKNOWN_REASON: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
