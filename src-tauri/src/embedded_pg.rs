@@ -1239,7 +1239,7 @@ fn is_trigram_index(line: &str) -> bool {
 ///
 /// Applied whenever [`schema_applied`] reports the schema missing (fresh
 /// database, or a prior apply that crashed/rolled back).
-pub async fn apply_canonical_schema(url: &str) -> Result<(), String> {
+pub(crate) async fn apply_canonical_schema(url: &str) -> Result<(), String> {
     apply_schema_sql(
         url,
         &canonical_schema_sql(VectorColumns::Bytea),
