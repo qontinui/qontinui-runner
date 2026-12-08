@@ -5674,6 +5674,7 @@ impl ExitedContinuation {
 }
 
 /// Reads through to the registration that left `live`.
+#[cfg(test)]
 impl std::ops::Deref for ExitedContinuation {
     type Target = ContinuationSession;
 
