@@ -518,6 +518,11 @@ async fn in_process_redeem_pair_code(
 /// distinguishable from a frontend timeout.
 const IN_PROCESS_WEB_INTEGRATION_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Typed `code` of the 504 an in-process arm returns when its own body does
+/// not answer within its bound — distinct from the frontend round-trip's
+/// code-less 504, so a caller can tell which transport timed out.
+const IN_PROCESS_INVOKE_TIMEOUT_CODE: &str = "IN_PROCESS_INVOKE_TIMEOUT";
+
 /// In-process arm for `get_web_integration_status`
 /// (`crate::commands::web_integration::get_web_integration_status`).
 ///
@@ -590,17 +595,29 @@ where
     let response = match tokio::time::timeout(bound, body).await {
         Ok(result) => result.map_err(|e| in_process_command_failed(COMMAND, e))?,
         Err(_) => {
+            let message = format!(
+                "invoke proxy: in-process invoke of '{}' did not answer within {}ms — \
+                 the runner's own status read is blocked (blocking-pool queue, \
+                 settings read, the server-mode lock or a ServerModeState \
+                 accessor), not the webview",
+                COMMAND,
+                bound.as_millis()
+            );
+            let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+                IN_PROCESS_INVOKE_TIMEOUT_CODE,
+                StatusCode::GATEWAY_TIMEOUT,
+                Some(&message),
+                None,
+                None,
+            );
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                Json(api_error(format!(
-                    "invoke proxy: in-process invoke of '{}' did not answer within {}ms — \
-                     the runner's own status read is blocked (blocking-pool queue, \
-                     settings read, the server-mode lock or a ServerModeState \
-                     accessor), not the webview",
-                    COMMAND,
-                    bound.as_millis()
-                ))),
-            ))
+                Json(ApiResponse::<()>::error_with_refusal(
+                    message,
+                    IN_PROCESS_INVOKE_TIMEOUT_CODE,
+                    refusal,
+                )),
+            ));
         }
     };
 
@@ -1674,7 +1691,12 @@ mod in_process_dispatch_tests {
         .await
         .expect_err("a blocked body must time out");
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-        let error = body.0.error.unwrap_or_default();
+        assert_eq!(body.0.code.as_deref(), Some(IN_PROCESS_INVOKE_TIMEOUT_CODE));
+        assert!(
+            body.0.refusal.is_some(),
+            "the 504 must carry a typed refusal"
+        );
+        let error = body.0.error.clone().unwrap_or_default();
         assert!(error.contains("get_web_integration_status"), "{error}");
         assert!(error.contains("did not answer within 200ms"), "{error}");
         assert!(
