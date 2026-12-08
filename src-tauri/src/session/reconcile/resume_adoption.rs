@@ -62,7 +62,10 @@
 //! pane with two or more open records (a SessionStart-hook adoption already
 //! opened the new id beside the startup row, or a later `/resume` moved on
 //! again), where which record the pane runs is ambiguous to a re-key but the
-//! ranked row is not.
+//! ranked row is not; and a single-record pane whose re-key REFUSED — the new
+//! id already keys a record (a CLOSED one counts: `rekey_where` refuses any
+//! present key), or another pane's argv names the OLD id. There the adoption
+//! opens (or reopens) the new id beside the startup row, which stays open.
 //!
 //! Residual, stated: the record lags a conversation switch by up to one tick,
 //! so a kill inside that window still restores the startup row.
@@ -364,6 +367,9 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The pass in isolation (in the tick the re-key runs first and moves a
+    /// single-record pane itself: see
+    /// `on_a_single_record_pane_the_rekey_lands_and_the_adoption_writes_nothing`).
     /// The defect's shape: the pane's startup row P is confirmed and stamped,
     /// and its own provider row now names X (an in-tab `/resume`) which has no
     /// record. X is opened, confirmed and stamped on the pane's terminal with
@@ -440,13 +446,23 @@ mod tests {
         assert_eq!(open, vec!["order-x".to_string()]);
     }
 
-    /// Two open records on one pane: the re-key declines (which one the pane
+    /// Two open records on one pane (the startup row and a hook-opened one): the
+    /// re-key declines (which one the pane
     /// runs is ambiguous to it), and the adoption opens the live id ranked first.
     #[test]
     fn on_a_two_record_pane_the_rekey_declines_and_the_adoption_lands() {
         let (_d, store) = store();
         open_pane_row(&store, "two-p", "term-1");
-        open_pane_row(&store, "two-q", "term-1");
+        // The second row arrives the way production opens one beside the
+        // startup row: through the hook writer. A second confirmed
+        // `record_open` would supersede the first instead.
+        record_session_open_into(
+            &store,
+            &hook_req("term-1", "two-q", ROOT_A),
+            "claude",
+            None,
+        );
+        assert_eq!(store.open_records().len(), 2, "the premise: two open rows");
         let rows = ProviderRows::from_pairs([valid("term-1", "two-x", ROOT_B)]);
         let snapshot = PreEvidenceSnapshot::take(&store);
         let argv = AnchorArgvIds::none();

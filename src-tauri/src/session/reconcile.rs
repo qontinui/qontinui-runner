@@ -1610,14 +1610,15 @@ pub struct SessionBoundPayload {
     /// runner PREDICTED and passed in, so it is worth nothing as a correction:
     /// letting it overwrite would clobber a true id with the guess.
     ///
-    /// Two writers set this `true`: `POST /control/session-open` — the provider's
-    /// own SessionStart hook, reporting the id it actually adopted — and the
-    /// resume adoption ([`resume_adoption`]), whose id is read from the
+    /// Three writers set this `true`: `POST /control/session-open` — the provider's
+    /// own SessionStart hook, reporting the id it actually adopted — the identity
+    /// repair's re-key ([`identity_repair`], for a re-key only), and the
+    /// resume adoption ([`resume_adoption`]); the last two read the id from the
     /// provider's own `<config>/sessions/<pid>.json` for the pane's claude
     /// process, i.e. what the provider says that process runs NOW (after an
     /// in-pane `/resume`, which the runner never typed and so never predicted).
     /// Everything else this module produces is an inference and leaves it
-    /// `false` — including the rung-2 bind and the config-dir repair.
+    /// `false` — including the rung-2 bind and a config-dir-only repair.
     pub provider_reported: bool,
 }
 
