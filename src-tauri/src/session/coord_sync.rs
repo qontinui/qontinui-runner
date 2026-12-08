@@ -1372,6 +1372,38 @@ pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
         .unwrap_or_else(|| "rate limited".to_string())
 }
 
+/// The ONE scope a `commit_report` push both presents and names in its
+/// `X-Qontinui-Tenant-Id` header: the session's scope, except that an
+/// `Unresolved` session is backfilled from the machine pin through
+/// [`crate::auth::TenantScope::or_device_default`]'s rule — only on a
+/// single-bound device, and only when this device can present the pin's
+/// credential. Returning the scope (not just the header tenant) is what keeps
+/// the BACKFILLED header and the bearer from disagreeing: a backfilled
+/// `Owned(pin)` presents pin's own slot, the one `device_is_bound_to` checked.
+///
+/// Not covered here: a session's OWN `Owned(t)` passes through ungated, so a
+/// session stamped with a tenant whose slot is dead still names `t` on an
+/// unauthenticated send. That is the session arm of plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-usable-binding-gate`
+/// (an `Unbacked` outcome that presents nothing), left open by design here.
+///
+/// Every input injected so the rule is testable without touching
+/// `machine.json`, `paired_user.json` or the credential store; the pin and
+/// the binding count are read only on the `Unresolved` arm.
+fn commit_report_scope(
+    scope: crate::auth::TenantScope,
+    machine_pin: impl FnOnce() -> Option<Uuid>,
+    binding_count: impl FnOnce() -> usize,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> crate::auth::TenantScope {
+    match scope {
+        crate::auth::TenantScope::Unresolved => {
+            scope.or_device_default_with_count(machine_pin(), binding_count(), device_is_bound_to)
+        }
+        other => other,
+    }
+}
+
 /// Kinds drained under the BEST-EFFORT posture: a transport failure skips the
 /// record instead of breaking the batch, and the record is Ack-dropped once
 /// [`BEST_EFFORT_MAX_ATTEMPTS`] is spent.
@@ -2821,16 +2853,25 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // resolves the session server-side from (repo, branch). Tenant
             // comes from the X-Qontinui-Tenant-Id header (post_device_register
             // posture) — Phase 8b: the OWNING SESSION's binding wins; the
-            // machine.json default only backfills tenant-less legacy rows.
+            // machine.json default only backfills an `Unresolved` session, and
+            // only through `or_device_default`: on a single-bound device, and
+            // only when this device can present the default's credential. The
+            // raw pin used to backfill here, which on a multi-bound device (no
+            // bearer is sent for `Unresolved`) or for an unbacked pin sent an
+            // UNAUTHENTICATED report naming a tenant in its header —
+            // `/coord/commits/report` is on coord's anonymous-mutating census.
             let url = format!("{base}/coord/commits/report");
+            let scope = commit_report_scope(
+                scope,
+                || crate::session::tenant_pin::resolve_tenant_pin().pinned(),
+                crate::auth::device_binding_count,
+                &crate::auth::device_holds_usable_binding,
+            );
             let mut rb = crate::auth::attach_device_auth_for(
                 inner.http.post(&url).json(&rec.payload),
                 scope,
             );
-            if let Some(tid) = scope
-                .declared_tenant()
-                .or_else(|| crate::session::tenant_pin::resolve_tenant_pin().pinned())
-            {
+            if let Some(tid) = scope.declared_tenant() {
                 rb = rb.header("X-Qontinui-Tenant-Id", tid.to_string());
             }
             rb.send().await
@@ -4272,6 +4313,55 @@ async fn run_heartbeat_loop(inner: Arc<CoordSyncInner>) {
 mod tests {
     use super::*;
     use crate::session::transport::{DynTransport, Transport, TransportError, TransportHandle};
+
+    /// `commit_report` presents and names ONE scope: the machine pin
+    /// backfills an `Unresolved` session only on a single-bound device whose
+    /// credential store holds the pin — and then as `Owned(pin)`, so the bearer
+    /// is pin's own slot — while the session's own tenant wins whenever it is
+    /// declared, without reading the pin or the binding count.
+    #[test]
+    fn commit_report_backfills_the_pin_only_when_presentable_and_single_bound() {
+        let pin = Uuid::from_u128(0xA1);
+        let session = Uuid::from_u128(0xB2);
+        let bound = |t: &Uuid| *t == pin;
+        let unbound = |_: &Uuid| false;
+        let no_pin_read = || -> Option<Uuid> { panic!("pin read off the Unresolved arm") };
+        let no_count_read = || -> usize { panic!("binding count read off the Unresolved arm") };
+
+        // The session's own tenant wins; neither the pin nor the count is read.
+        assert_eq!(
+            commit_report_scope(
+                TenantScope::Owned(session),
+                no_pin_read,
+                no_count_read,
+                &bound
+            ),
+            TenantScope::Owned(session)
+        );
+        // Single-bound, pin presentable: the pin is both named AND presented.
+        let backfilled = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &bound);
+        assert_eq!(backfilled, TenantScope::Owned(pin));
+        assert_eq!(backfilled.declared_tenant(), Some(pin));
+        // Single-bound, pin NOT presentable: nothing named.
+        let unbacked = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &unbound);
+        assert_eq!(unbacked, TenantScope::Unresolved);
+        // Multi-bound: stays `Unresolved` — no bearer is sent, nothing named.
+        assert_eq!(
+            commit_report_scope(TenantScope::Unresolved, || Some(pin), || 2, &bound),
+            TenantScope::Unresolved
+        );
+        // No pin, single-bound: `Device` — the default slot, nothing named
+        // (the single-tenant shape, unchanged).
+        assert_eq!(
+            commit_report_scope(TenantScope::Unresolved, || None, || 1, &bound),
+            TenantScope::Device
+        );
+        // No pin, multi-bound: stays `Unresolved`.
+        assert_eq!(
+            commit_report_scope(TenantScope::Unresolved, || None, || 2, &bound),
+            TenantScope::Unresolved
+        );
+    }
 
     // Phase 4 of plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-
     // not-move-session-status: drain-level tests of the observed finish ACK,
