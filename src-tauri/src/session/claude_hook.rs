@@ -3816,6 +3816,24 @@ mod workspace_settings_tests {
         assert_ne!(second, third);
     }
 
+    /// `ChildEnvEdit::apply_to` sets on `Set` and REMOVES on `Remove` — an
+    /// inherited `QONTINUI_ROOT` does not survive an unresolved root.
+    #[test]
+    fn child_env_edit_apply_to_sets_and_removes() {
+        let mut cmd = portable_pty::CommandBuilder::new("bash");
+        cmd.env(QONTINUI_ROOT_ENV, "/inherited/root");
+        qontinui_root_env_edit(None).apply_to(&mut cmd);
+        assert_eq!(cmd.get_env(QONTINUI_ROOT_ENV), None, "Remove must remove");
+        qontinui_root_env_edit(Some(Path::new("/w/root"))).apply_to(&mut cmd);
+        assert_eq!(
+            cmd.get_env(QONTINUI_ROOT_ENV),
+            Some(std::ffi::OsStr::new("/w/root")),
+            "Set must set"
+        );
+        ChildEnvEdit::Remove(QONTINUI_ROOT_ENV).apply_to(&mut cmd);
+        assert_eq!(cmd.get_env(QONTINUI_ROOT_ENV), None);
+    }
+
     /// The spawn seam's wiring, through the pure helpers it calls: the
     /// `QONTINUI_ROOT` edit (SET to a resolved root, REMOVED when none
     /// resolves, so an inherited value never survives) and the
@@ -3889,7 +3907,7 @@ mod workspace_settings_tests {
         };
         let src = norm(include_str!("../terminal/session.rs"));
         for call in [
-            "apply_child_env_edit(cmd,crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()),);",
+            "crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()).apply_to(cmd);",
             "crate::session::claude_hook::materialize_carrier(&hook_dir,workspace_root.as_deref());",
             "crate::session::claude_hook::workspace_settings_for(Some(&spawn_argv),seam.hook_carrier.as_ref(),);",
             "session.record_spawn_carrier(permission_request_hook, workspace_settings);",

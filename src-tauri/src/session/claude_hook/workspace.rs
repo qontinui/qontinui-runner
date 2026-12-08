@@ -792,6 +792,18 @@ pub enum ChildEnvEdit {
     Remove(&'static str),
 }
 
+impl ChildEnvEdit {
+    /// Apply this edit to a PTY child's env — `Set` sets, `Remove` removes
+    /// (so a value inherited from the runner's own env does not survive).
+    /// The identity seam applies the `QONTINUI_ROOT` edit through this.
+    pub fn apply_to(self, cmd: &mut portable_pty::CommandBuilder) {
+        match self {
+            ChildEnvEdit::Set(name, value) => cmd.env(name, value),
+            ChildEnvEdit::Remove(name) => cmd.env_remove(name),
+        }
+    }
+}
+
 /// PURE: the `QONTINUI_ROOT` edit for a spawn whose workspace root resolved
 /// to `root`. Unresolved ⇒ REMOVE, never "leave it": a value inherited from
 /// the runner's own environment (a runner started inside a runner session)
