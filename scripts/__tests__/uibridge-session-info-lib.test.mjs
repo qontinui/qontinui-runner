@@ -1921,7 +1921,27 @@ describe("tenantTitleReadVerdict", () => {
       "FAIL",
     ]);
   });
-  test("a [REDACTED] span title: UNKNOWN", () => {
-    assert.deepEqual(titleStatuses(run({ tree: tree("[REDACTED]") })), ["UNKNOWN"]);
+  test("a row inside a redaction boundary (marker and title both [REDACTED]): UNKNOWN", () => {
+    const redacted = {
+      ok: true,
+      data: {
+        tree: {
+          children: [
+            { attrs: { "data-session-info-overflow": "[REDACTED]", title: "[REDACTED]" } },
+          ],
+        },
+      },
+    };
+    const fs = run({ tree: redacted });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+    assert.match(fs[0].detail, /data-bridge-redact/);
+  });
+  test("a leg the title does not render changed between the reads: still compared", () => {
+    const withPosture = { ...tenancy, credential: { posture: { status: "unknown" } } };
+    const fs = run({
+      after: info(withPosture),
+      tree: tree(TITLE_OK.replace(`, ${TC}`, "")),
+    });
+    assert.equal(fs[0].status, "FAIL");
   });
 });

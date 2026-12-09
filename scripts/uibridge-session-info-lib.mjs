@@ -1901,8 +1901,10 @@ function stableJson(v) {
  * `/control/sessions/info` read AFTER it. The frontend polls tenancy and the
  * title carries the coord-row leg, which moves, so the title is compared only
  * against a tenancy that both reads agree on; a tenancy that changed between
- * them is UNKNOWN ("tenancy changed during the read"), never a FAIL.
+ * them is UNKNOWN ("tenancy changed during the read"), never a FAIL. Only
+ * the legs the title renders (`display`, `coordRow`) are compared.
  *
+ * - a child whose overflow marker reads [REDACTED] (a redaction boundary) → UNKNOWN;
  * - tree read failed, or no single value span → FAIL (the Bridge gap);
  * - either info read unusable, or the session missing / unavailable in it → UNKNOWN;
  * - tenancy differs between the reads → UNKNOWN;
@@ -1916,6 +1918,19 @@ function stableJson(v) {
 export function tenantTitleReadVerdict({ before, after, tree, claudeSessionId, label }) {
   if (!tree?.ok) {
     return [{ status: "FAIL", detail: `${label}: tree read — ${tree?.error ?? "no answer"}` }];
+  }
+  // Inside a data-bridge-redact boundary the tree route redacts the value axis
+  // too, so the span's own `data-session-info-overflow` marker reads
+  // [REDACTED] and no child can be picked as the value span. That is the
+  // instrument's blind spot, not a Bridge gap: UNKNOWN, never FAIL.
+  const kids = Array.isArray(tree.data?.tree?.children) ? tree.data.tree.children : [];
+  if (kids.some((c) => c?.attrs?.[SESSION_INFO_OVERFLOW_ATTR] === REDACTED_ATTR_VALUE)) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: the row's children read ${SESSION_INFO_OVERFLOW_ATTR}=${REDACTED_ATTR_VALUE} — the row sits inside a data-bridge-redact boundary, so the UI Bridge cannot read its title`,
+      },
+    ];
   }
   const span = tenantValueSpanAttrs(tree.data);
   if (!span.ok) return [{ status: "FAIL", detail: `${label}: ${span.reason}` }];
@@ -1943,7 +1958,12 @@ export function tenantTitleReadVerdict({ before, after, tree, claudeSessionId, l
   if (b.error) return [{ status: "UNKNOWN", detail: `${label}: ${b.error}` }];
   const a = sessionIn(after, "after");
   if (a.error) return [{ status: "UNKNOWN", detail: `${label}: ${a.error}` }];
-  if (stableJson(b.session.tenancy) !== stableJson(a.session.tenancy)) {
+  // Only the legs the title renders (tenantRowTitle reads `display` and
+  // `coordRow`); a refresh of any other leg (repoExpected timestamps, the
+  // credential posture) does not move the title and must not mask a FAIL.
+  const rendered = (s) =>
+    stableJson({ display: s.tenancy?.display, coordRow: s.tenancy?.coordRow });
+  if (rendered(b.session) !== rendered(a.session)) {
     return [
       {
         status: "UNKNOWN",
