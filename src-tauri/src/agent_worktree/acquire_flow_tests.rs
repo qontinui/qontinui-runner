@@ -238,15 +238,24 @@ async fn an_exhausted_budget_still_releases_the_claims_already_held() {
 // ── plan 2026-11-26-allocate-under-a-continuation-burst-sends-isolated-
 //    continuations-to-the-shared-workspace-root, Phase 2 ──
 
+/// How long the D3 stand-in takes to answer: the midpoint between the test
+/// builds' `PER_ATTEMPT_TIMEOUT` and `ALLOCATE_REQUEST_TIMEOUT`, so it stays in
+/// the gap between them if either test bound moves.
+const SLOW_BUT_ALIVE_ALLOCATE_DELAY: Duration = Duration::from_millis(
+    ((super::acquire_retry::PER_ATTEMPT_TIMEOUT.as_millis()
+        + super::ALLOCATE_REQUEST_TIMEOUT.as_millis())
+        / 2) as u64,
+);
+
 /// D3: the allocate's attempt is bounded by `ALLOCATE_REQUEST_TIMEOUT`, not by
-/// the claims' `PER_ATTEMPT_TIMEOUT`. Under test those are 3 s and 1 s; the
-/// stand-in answers after 2 s, in the gap between them. Before D3 the budgeted
-/// path used `PER_ATTEMPT_TIMEOUT`, so this answer timed out on every attempt
-/// and the continuation took the fallback cwd.
+/// the claims' `PER_ATTEMPT_TIMEOUT`. The stand-in answers after
+/// [`SLOW_BUT_ALIVE_ALLOCATE_DELAY`], in the gap between them. Before D3 the
+/// budgeted path used `PER_ATTEMPT_TIMEOUT`, so this answer timed out on every
+/// attempt and the continuation took the fallback cwd.
 #[tokio::test]
 async fn a_slow_but_alive_allocate_inside_its_own_bound_counts() {
     use super::acquire_retry::PER_ATTEMPT_TIMEOUT;
-    let delay = Duration::from_secs(2);
+    let delay = SLOW_BUT_ALIVE_ALLOCATE_DELAY;
     assert!(delay > PER_ATTEMPT_TIMEOUT && delay < super::ALLOCATE_REQUEST_TIMEOUT);
     let _amb = crate::test_coord::isolate();
     let coord = ScriptedCoord::start_with_delays(
@@ -373,6 +382,70 @@ async fn a_duplicate_id_answer_ends_the_run_and_hands_its_rows_back() {
     assert_eq!(wait_for_hits(&coord, DONE, 1).await, 1);
     let id = coord.bodies(ALLOCATE)[0]["client_allocation_id"].clone();
     assert_eq!(coord.bodies(DONE)[0]["client_allocation_id"], id);
+}
+
+/// Coord finding `c939c5a0-690b-49d4-8436-d813a53d018d`: a 2xx whose body does
+/// not decode means coord committed the allocation but no token came back to
+/// name its rows. The run ends there (a retry with the same id would only be
+/// answered `client_allocation_id_duplicate`) and hands the rows back by id,
+/// even though no earlier attempt went unanswered.
+#[tokio::test]
+async fn an_undecodable_2xx_ends_the_run_and_hands_its_rows_back() {
+    let _amb = crate::test_coord::isolate();
+    let coord = ScriptedCoord::start(vec![
+        (ALLOCATE, vec![(200, r#"{"not":"an allocate answer"}"#.to_string())]),
+        (
+            DONE,
+            vec![(200, r#"{"matched":1,"trigger_signal":"agent_done","statuses":["allocated"],"abandoned":1,"abandon_refused":null,"note":"retired"}"#.to_string())],
+        ),
+    ])
+    .await;
+    let out = Run::new()
+        .go(&coord, None, SharedBranchPolicy::Honor, quick_budget())
+        .await;
+    assert!(
+        matches!(&out, Err(AllocateError::Other(m)) if m.contains("decode coord response (200)")),
+        "{out:?}"
+    );
+    assert_eq!(coord.hits(ALLOCATE), 1, "an undecodable 2xx is final");
+    assert_eq!(wait_for_hits(&coord, DONE, 1).await, 1);
+    let id = coord.bodies(ALLOCATE)[0]["client_allocation_id"].clone();
+    assert!(id.is_string(), "the attempt carried the id: {id:?}");
+    assert_eq!(coord.bodies(DONE)[0]["client_allocation_id"], id);
+}
+
+/// The other side of the undecodable-2xx hand-back: when the id was refused
+/// and the resend WITHOUT it is answered with an undecodable 2xx, there is no
+/// id to hand the rows back by, so nothing is asked.
+#[tokio::test]
+async fn an_undecodable_2xx_to_a_resend_without_the_id_hands_nothing_back() {
+    let _amb = crate::test_coord::isolate();
+    let coord = ScriptedCoord::start(vec![
+        (
+            ALLOCATE,
+            vec![
+                (
+                    400,
+                    r#"{"error":"client_allocation_id_invalid"}"#.to_string(),
+                ),
+                (200, r#"{"not":"an allocate answer"}"#.to_string()),
+            ],
+        ),
+        (DONE, vec![(404, "{}".to_string())]),
+    ])
+    .await;
+    let out = Run::new()
+        .go(&coord, None, SharedBranchPolicy::Honor, quick_budget())
+        .await;
+    assert!(
+        matches!(&out, Err(AllocateError::Other(m)) if m.contains("decode coord response (200)")),
+        "{out:?}"
+    );
+    let bodies = coord.bodies(ALLOCATE);
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[1].get("client_allocation_id").is_none());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(coord.hits(DONE), 0);
 }
 
 /// D2's input: only a BUDGETED run that exhausts on transient failures is

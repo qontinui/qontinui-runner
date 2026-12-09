@@ -41,6 +41,11 @@ pub const CONTINUATION_TRANSPORT_RETRY: Duration = Duration::from_secs(120);
 /// between the two bounds is testable in seconds.
 #[cfg(not(test))]
 pub(crate) const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The test value bounds every budgeted claim attempt in the test suite.
+/// A scripted loopback coord answers in milliseconds; a test whose stand-in
+/// must answer slower than this names its delay against this constant (see
+/// `acquire_flow_tests::SLOW_BUT_ALIVE_ALLOCATE_DELAY`) rather than hard-coding
+/// a number that silently leaves the gap when the bound moves.
 #[cfg(test)]
 pub(crate) const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
