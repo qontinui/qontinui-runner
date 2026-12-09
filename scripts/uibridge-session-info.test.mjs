@@ -591,8 +591,9 @@ async function fetchElements() {
  * `state.dataset` / attributes, never a descendant's. A descendant's attributes
  * come from `fetchElementTree` (`element/<id>/tree?depth=N`), which serves each
  * DOM descendant's filtered `attrs`: `title`, `role`, `aria-label`, `name`,
- * `type`, `class` (cut to 80 chars) and every `data-*`, with `title` and
- * `aria-label` read as `[REDACTED]` inside a `data-bridge-redact` boundary
+ * `type`, `class` (cut to 80 chars) and every `data-*`. Inside a
+ * `data-bridge-redact` boundary `title` and `aria-label` read `[REDACTED]`, and
+ * so does every `data-*` key, the value axis being redacted there too
  * (`src/hooks/ui-bridge-events/elementDomTree.ts`).
  */
 async function fetchElement(id) {
@@ -2048,8 +2049,17 @@ async function runTenantTitleArm(opened, id, label) {
       // `state.refresh()`, so a FAIL born of a stale frontend poll clears here.
       const triggerId = infoElementId("trigger", zone.zoneIndex);
       const close = await clickElement(triggerId);
-      if (close.ok) await sleep(PANEL_SETTLE_MS);
-      zoneFindings = await readOnce(" (retried after refresh)");
+      if (close.ok) {
+        await sleep(PANEL_SETTLE_MS);
+        zoneFindings = await readOnce(" (retried after refresh)");
+      } else {
+        // No close, so no reopen and no refresh: a retry would re-read the
+        // same render. Keep the first verdict and say why it stands.
+        zoneFindings = zoneFindings.map((f) => ({
+          ...f,
+          detail: `${f.detail} (not retried: closing click on ${triggerId} failed — ${close.error})`,
+        }));
+      }
     }
     findings.push(...zoneFindings);
   }
