@@ -34,7 +34,7 @@ BASE="http://localhost:8087/ui-bridge"
 The mobile app uses `ui-bridge-native` (`UIBridgeNativeProvider`) which runs an HTTP server on port 8087 inside the device/emulator.
 
 - **Emulator**: Run `adb forward tcp:8087 tcp:8087` to forward the port to localhost
-- **Physical device**: Use the device's IP address instead of localhost
+- **Physical device**: `adb forward tcp:8087 tcp:8087` over USB, the same as the emulator (measured on an emulator only; on a physical phone it is unmeasured, see below). The device's LAN IP takes a hand `curl` only on an app older than device pairing; on a newer one, pair and connect through the runner. Device pairing: once the app runs `@qontinui/ui-bridge-native` 0.11.0 or later (read `data.uiBridge.version` from `GET /ui-bridge/health`), its server refuses an unsigned off-device caller on every route except `GET /ui-bridge/health` and, with a code armed in the app, `POST /ui-bridge/pair`: control routes answer `401 PAIRING_REQUIRED`, or `PAIRING_UNCONFIGURED` on an app with no pairing store, unless the app sets `allowUnauthenticatedNetwork`. A hand `curl` cannot sign, so a phone's LAN IP then cannot drive the app; the runner can. Over Wi-Fi, go through it: `GET http://127.0.0.1:9876/ui-bridge/devices` for the phone's `{id}`, `POST /ui-bridge/devices/{id}/pair` with `{}` over a USB cable or `{"code": "<6 digits>"}` armed in the app's Settings (add `"replace": true` after a revoke in Settings; prefer the cable, because a Wi-Fi pairing is plain HTTP), then `POST /ui-bridge/devices/{id}/connect` (its response's `authPath` reads `device-signed`) and drive it through the runner's `/ui-bridge/sdk/*` routes. The runner's `ui_bridge_mobile` context has the full flow. qontinui-mobile master passes the socket peer and ships the Settings pairing section; Play release versionCode 98 most likely predates both (its recorded AAB mtime is 2026-11-14, not yet checked against Play; the SDK bump reached master 2026-12-05). `adb forward` is admitted as on-device only when the app's server adapter passes the socket's `remoteAddress` (measured on an Android 11 emulator; physical phones unmeasured). See ui-bridge `docs-site/docs/guides/mobile.md#device-pairing`.
 - **Fallback**: If the native HTTP server is unavailable, use screenshot-based verification instead:
   ```bash
   python <workspace-root>/qontinui-claude-config/scripts/mobile-feedback.py capture
@@ -180,6 +180,8 @@ All 17 SDK standard actions are supported. Common examples:
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "click"}'
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "doubleClick"}'
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "rightClick"}'
+# click on a <details> is retargeted to its first direct-child <summary> (a native click on <details> toggles
+# nothing); a <details> with no <summary> is refused with an error naming the `toggle` action.
 
 # Type text (with optional clear-first and keystroke delay)
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "type", "params": {"text": "value", "clear": true}}'
@@ -200,8 +202,19 @@ curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/
 # Select dropdown option
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "select", "params": {"value": "option1"}}'
 
-# Scroll
+# Scroll. scrollIntoView succeeds only when the element is visible afterwards (or already was:
+# alreadyVisible:true, nothing is called); otherwise it FAILS with code NO_SCROLL_EFFECT
+# (success:false), even if some ancestor moved but left the element hidden. Plain element
+# scroll fails NO_SCROLL_EFFECT when the scroll position did not change (e.g. at a boundary).
+# alreadyVisible:true means the element is inside the window AND inside the clip box of every
+# clipping ancestor (overflow auto/scroll, or hidden/clip with overflowing content), not just the window.
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "scroll", "params": {"direction": "down", "amount": 300}}'
+curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "scrollIntoView"}'
+# Page scroll of an inner container (content that lives in an overflow:auto pane, not the window):
+# page/scroll takes an optional "selector" or "elementId" naming the container to scroll. A named
+# container that is missing fails ELEMENT_NOT_FOUND; one that does not move fails NO_SCROLL_EFFECT.
+# With neither, the page's own scroll container is used and an immovable page keeps changed:false.
+curl -s -X POST $BASE/control/page/scroll -H "Content-Type: application/json" -d '{"top": 300, "selector": "[data-test=\"pane\"]"}'
 
 # Check / Uncheck / Toggle
 curl -s -X POST $BASE/control/element/<id>/action -H "Content-Type: application/json" -d '{"action": "check"}'

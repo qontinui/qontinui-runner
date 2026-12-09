@@ -64,8 +64,8 @@ curl -s -X POST http://127.0.0.1:9876/ui-bridge/control/page-health -H "Content-
 # Web frontend
 curl -s -X POST http://localhost:3001/api/ui-bridge/control/page-health -H "Content-Type: application/json" -d '{}'
 
-# A paired device (phone / app) — hit ITS OWN endpoint directly
-curl -s -X POST http://<device-ip>:8087/ui-bridge/control/page-health -H "Content-Type: application/json" -d '{}'
+# A phone / app — hit ITS OWN endpoint directly, over `adb forward tcp:8087 tcp:8087`
+curl -s -X POST http://localhost:8087/ui-bridge/control/page-health -H "Content-Type: application/json" -d '{}'
 ```
 
 > **Targeting a device:** page-health is element-data-only (it calls
@@ -73,8 +73,10 @@ curl -s -X POST http://<device-ip>:8087/ui-bridge/control/page-health -H "Conten
 > pixel skills (`/visual-check`, `/visual-audit`), it takes **no `target`
 > field** — to assess a device's page, POST directly to that device's own
 > `control/page-health` endpoint (each UI Bridge server, including the
-> phone's native server on `:8087`, exposes it). The runner is not in the
-> loop, so there is nothing to thread a `target` through.
+> phone's native server on `:8087`, exposes it). Over `adb forward` the
+> runner is not in the loop, so there is nothing to thread a `target` through.
+>
+> Device pairing: once the app runs `@qontinui/ui-bridge-native` 0.11.0 or later (read `data.uiBridge.version` from `GET /ui-bridge/health`), its server refuses an unsigned off-device caller on every route except `GET /ui-bridge/health` and, with a code armed in the app, `POST /ui-bridge/pair`: control routes answer `401 PAIRING_REQUIRED`, or `PAIRING_UNCONFIGURED` on an app with no pairing store, unless the app sets `allowUnauthenticatedNetwork`. A hand `curl` cannot sign, so a phone's LAN IP then cannot drive the app; the runner can. Over Wi-Fi, go through it: `GET http://127.0.0.1:9876/ui-bridge/devices` for the phone's `{id}`, `POST /ui-bridge/devices/{id}/pair` with `{}` over a USB cable or `{"code": "<6 digits>"}` armed in the app's Settings (add `"replace": true` after a revoke in Settings; prefer the cable, because a Wi-Fi pairing is plain HTTP), then `POST /ui-bridge/devices/{id}/connect` (its response's `authPath` reads `device-signed`) and drive it through the runner's `/ui-bridge/sdk/*` routes. The runner's `ui_bridge_mobile` context has the full flow. qontinui-mobile master passes the socket peer and ships the Settings pairing section; Play release versionCode 98 most likely predates both (its recorded AAB mtime is 2026-11-14, not yet checked against Play; the SDK bump reached master 2026-12-05). `adb forward` is admitted as on-device only when the app's server adapter passes the socket's `remoteAddress` (measured on an Android 11 emulator; physical phones unmeasured). See ui-bridge `docs-site/docs/guides/mobile.md#device-pairing`.
 
 ### From TypeScript (SDK)
 
