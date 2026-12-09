@@ -19,13 +19,19 @@ name: Python executor command table
 # Phase 10 it also runs every other python-bridge test file that passes headless
 # with the bridge's light runtime deps (opencv-python-headless, requests,
 # truststore, fastapi, uvicorn, pinned to python-bridge/poetry.lock) and the
-# qontinui-schemas sibling (pydantic only) installed -- not the qontinui library,
-# its ML extras or a display. The one kept file that needs the qontinui library
-# and an X display, tests/test_event_translator_paths.py, is not run here.
+# qontinui-schemas sibling (pydantic only) installed. Since that plan's Phase 10
+# follow-up it also installs the qontinui library (its default, torch-free
+# install -- never the `ml` extra) and multistate, and runs the whole suite
+# under xvfb-run, so tests/test_event_translator_paths.py -- which imports
+# qontinui.reporting, and through it pynput, which needs an X display -- runs
+# here too. Measured on the nawa host 2026-12-09 with /usr/bin/time -v: the
+# added install took 1:54 wall at 182 MB peak RSS, and the 285-test run 6.6 s
+# at 160 MB, so ram-2g holds and timeout-minutes went from 10 to 15 for a cold
+# pip cache.
 #
 # The TESTS are hermetic (no network, no credentials); setup fetches the pip
-# packages and the pinned qontinui-schemas sibling with the job's read-only
-# token. NOT a merge gate (absent from the repo
+# packages and the qontinui-schemas, qontinui and multistate siblings with the
+# job's read-only token. NOT a merge gate (absent from the repo
 # ruleset's required contexts). It is inside ci-integrity.yml's scope
 # (`.github/workflows/**`) on a main-based PR, so the PR that adds or edits this
 # file needs `ci:gate-change=declared`.
@@ -82,7 +88,7 @@ jobs:
     name: Executor command table guards
     # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_PYTHON_EXECUTOR_COMMAND_TABLE || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -100,6 +106,28 @@ jobs:
         with:
           path: ${{ runner.temp }}/qontinui-schemas
 
+      # The qontinui library and multistate, for tests/test_event_translator_paths.py.
+      # Beside qontinui-schemas under the job's temp dir, because qontinui's
+      # pyproject names both as path dependencies (`../qontinui-schemas`,
+      # `../multistate`), which pip resolves relative to the qontinui checkout.
+      # Neither is listed in .github/sibling-pins.conf, so both resolve to their
+      # default branch (or to a sibling PR this PR declares) -- deliberately, as
+      # build-python-executor.yml floats them too. Accepted risk: a qontinui
+      # main commit needing a schemas symbol newer than the pinned schemas turns
+      # this (non-gating) job red with no runner change; pin both there if that
+      # starts to happen.
+      - name: Check out sibling multistate
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/multistate
+          path: ${{ runner.temp }}/multistate
+
+      - name: Check out sibling qontinui
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/qontinui
+          path: ${{ runner.temp }}/qontinui
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -114,13 +142,26 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/python" -m pip install pytest numpy pillow \
             "opencv-python-headless==4.13.0.92" "requests==2.34.2" "truststore==0.10.4" \
-            "fastapi==0.136.3" "uvicorn==0.38.0" "$RUNNER_TEMP/qontinui-schemas"
+            "fastapi==0.136.3" "uvicorn==0.38.0" "$RUNNER_TEMP/qontinui-schemas" \
+            "$RUNNER_TEMP/multistate" "$RUNNER_TEMP/qontinui"
+          # qontinui's `supervision` dependency pulls the non-headless
+          # opencv-python, which writes the same cv2/ package as the headless
+          # wheel the bridge pins (python-bridge/pyproject.toml). Leave cv2 to
+          # the headless wheel alone, as the bridge's own lock does.
+          "$RUNNER_TEMP/venv/bin/python" -m pip uninstall -y opencv-python
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --no-deps --force-reinstall \
+            "opencv-python-headless==4.13.0.92"
 
       - name: Run the command-table and temp-debug-log guards
         # conftest.py imports `models`, so pytest must run from python-bridge/.
+        # xvfb-run: test_event_translator_paths.py fails without an X display
+        # (pynput, imported by qontinui). Installed on the nawa host; a host
+        # without it fails here rather than skipping.
         working-directory: python-bridge
         run: >-
-          python -m pytest -q
+          command -v xvfb-run >/dev/null
+          || { echo "::error::xvfb-run is not installed on this runner"; exit 1; };
+          xvfb-run -a python -m pytest -q
           tests/test_executor_command_table.py
           tests/test_no_temp_debug_logs.py
           tests/test_event_path_no_temp_writes.py
@@ -136,3 +177,4 @@ jobs:
           tests/test_unified_data_collector.py
           tests/test_unified_data_collector_paths.py
           tests/services/test_trajectory_logger_wsm.py
+          tests/test_event_translator_paths.py
