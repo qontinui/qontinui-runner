@@ -22868,9 +22868,12 @@ mod tests {
             "a replayed frame of the SAME attempt must not re-claim after already_consumed \
              — the attempt is sealed, not released"
         );
-        // Documentation, not a falsifier: attempt+1 claims under the plain
-        // monotone rule whatever attempt K holds. The assertions that can fail
-        // are the Sealed check and `!skip_leaves_row_pending`, both above.
+        // The re-drive half of the contract above: coord redelivers the row at
+        // attempt+1, which the plain monotone rule (a WS frame, so no poll-row
+        // pin) claims afresh over the seal. This assertion fails if a seal
+        // ever starts to pin higher attempts too. The Sealed check above fails
+        // if a seal stops pinning the SAME attempt, and
+        // `!skip_leaves_row_pending` fails if a consumed row stays pending.
         assert!(
             claim_gate_dispatch_attempt(funnel_consumed, K + 1),
             "a coord re-drive (attempt+1) claims afresh over the seal"
