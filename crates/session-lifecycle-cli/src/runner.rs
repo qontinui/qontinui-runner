@@ -128,6 +128,89 @@ impl Runner {
         let body = self.get_json("/settings/device-info")?;
         parse_platform(&body)
     }
+
+    /// `GET /settings/device-info` `deviceId`: the journal's `<device>`.
+    pub fn device_id(&self) -> Result<String, DoorError> {
+        let body = self.get_json("/settings/device-info")?;
+        envelope_data(&body)?
+            .get("deviceId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| DoorError::Shape("data.deviceId is not a string".into()))
+    }
+}
+
+impl Runner {
+    /// `POST /terminals/{id}/write` with base64 `{data}`: raw bytes into the
+    /// pane's PTY. Used only by the actuators under [`crate::act`].
+    pub(crate) fn write_terminal(&self, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError> {
+        check_terminal_id(terminal_id)?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let body = self.post_json(
+            &format!("/terminals/{terminal_id}/write"),
+            &serde_json::json!({ "data": data }),
+        )?;
+        require_success(&body)
+    }
+
+    /// `DELETE /terminals/{id}`: removes the pane (and its residual shell).
+    pub(crate) fn delete_terminal(&self, terminal_id: &str) -> Result<(), DoorError> {
+        check_terminal_id(terminal_id)?;
+        let url = format!("{}/terminals/{terminal_id}", self.base);
+        match self.agent.delete(&url).call() {
+            Ok(resp) => {
+                // A 2xx with a body that says `success: false` is a refusal;
+                // an empty or non-JSON 2xx body is a delete the status proves.
+                let mut raw = Vec::new();
+                let _ = resp
+                    .into_reader()
+                    .take(MAX_BODY_BYTES)
+                    .read_to_end(&mut raw);
+                match serde_json::from_slice::<Value>(&raw) {
+                    Ok(v) if v.get("success").and_then(Value::as_bool) == Some(false) => {
+                        Err(DoorError::Shape("envelope success is false".into()))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => Err(DoorError::Status(code)),
+            Err(ureq::Error::Transport(t)) => Err(DoorError::Transport(t.to_string())),
+        }
+    }
+
+    /// `POST /sessions/{id}/finish {"finished": <bool>}`: the finish door;
+    /// `false` is its undo (the revival remedy's first half).
+    pub(crate) fn set_finished(&self, session_id: &str, finished: bool) -> Result<(), DoorError> {
+        check_terminal_id(session_id)?;
+        let body = self.post_json(
+            &format!("/sessions/{session_id}/finish"),
+            &serde_json::json!({ "finished": finished }),
+        )?;
+        require_success(&body)
+    }
+
+    /// `POST /control/sessions/resume {ids}`: carries no prompt, effort or
+    /// ultracode (O8-3), which is why the remedy reports both as not applied.
+    pub(crate) fn resume_sessions(&self, ids: &[String]) -> Result<(), DoorError> {
+        for id in ids {
+            check_terminal_id(id)?;
+        }
+        let body = self.post_json(
+            "/control/sessions/resume",
+            &serde_json::json!({ "ids": ids }),
+        )?;
+        require_success(&body)
+    }
+}
+
+/// A write door's answer must say `success: true`; a 2xx that does not is not
+/// a delivered write.
+fn require_success(body: &Value) -> Result<(), DoorError> {
+    if body.get("success").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(DoorError::Shape("envelope success is not true".into()))
+    }
 }
 
 fn read_json(result: Result<ureq::Response, ureq::Error>) -> Result<Value, DoorError> {
