@@ -3203,7 +3203,10 @@ pub(in crate::agent_worktree) mod tests {
         holder.lock().expect("exclusive lock, as cargo takes it");
         // Falsifier for the old probe: the write-open succeeds.
         assert!(std::fs::OpenOptions::new().write(true).open(&lock).is_ok());
-        assert!(cargo_lock_held(&target), "a LockFileEx-held lock must read as held");
+        assert!(
+            cargo_lock_held(&target),
+            "a LockFileEx-held lock must read as held"
+        );
         assert_eq!(
             probe_building_for_census(dir.path()).building,
             Some(true),
