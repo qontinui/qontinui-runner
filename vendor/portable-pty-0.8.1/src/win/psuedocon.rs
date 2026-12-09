@@ -1,7 +1,7 @@
 use super::WinChild;
 use crate::cmdbuilder::CommandBuilder;
 use crate::win::procthreadattr::ProcThreadAttributeList;
-use anyhow::{bail, ensure, Error};
+use anyhow::{ensure, Error};
 use filedescriptor::{FileDescriptor, OwnedHandle};
 use lazy_static::lazy_static;
 use shared_library::shared_library;
@@ -157,7 +157,12 @@ impl PsuedoCon {
                 err
             );
             log::error!("{}", msg);
-            bail!("{}", msg);
+            // qontinui patch: return the OS error TYPED (with the message as
+            // context) rather than `bail!`ing a string, so a caller can read
+            // its raw code (ERROR_FILE_NOT_FOUND / ERROR_SHARING_VIOLATION
+            // during a CLI reinstall) and retry (pty-holder
+            // `spawn_child_with_retry`, plan 2026-11-24 D7).
+            return Err(Error::new(err).context(msg));
         }
 
         // Make sure we close out the thread handle so we don't leak it;
