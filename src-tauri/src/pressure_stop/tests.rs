@@ -530,6 +530,11 @@ fn no_census_yet_is_unknown_not_zero() {
 // record_into: the switch, and a failing reader
 // ---------------------------------------------------------------------------
 
+/// Instance facts for a test that is not about them.
+fn no_instance() -> serde_json::Map<String, Value> {
+    serde_json::Map::new()
+}
+
 fn a_stop() -> Stop {
     Stop {
         kind: StopKind::RefusedSpawn,
@@ -548,7 +553,7 @@ fn a_stop_s_extra_facts_land_in_box_stats() {
         extra: json!({"observed_is_projection": true, "projected_pending_spawns": 2}),
         ..a_stop()
     };
-    assert!(record_into(&sink, true, stop, known_stats));
+    assert!(record_into(&sink, true, stop, known_stats, &no_instance()));
     let batch = sink.lock().expect("lock").take_batch(1);
     assert_eq!(
         batch[0].box_stats,
@@ -648,9 +653,13 @@ fn clearing_drops_the_queue_the_windows_and_the_pending_loss() {
 #[test]
 fn the_switch_off_fills_nothing_and_never_reads_the_box() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    let queued = record_into(&sink, false, a_stop(), || {
-        panic!("the box must not be read when reporting is off")
-    });
+    let queued = record_into(
+        &sink,
+        false,
+        a_stop(),
+        || panic!("the box must not be read when reporting is off"),
+        &no_instance(),
+    );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
 }
@@ -658,11 +667,21 @@ fn the_switch_off_fills_nothing_and_never_reads_the_box() {
 #[test]
 fn the_switch_on_queues_one_event_with_the_stats_read() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    assert!(record_into(&sink, true, a_stop(), known_stats));
+    assert!(record_into(
+        &sink,
+        true,
+        a_stop(),
+        known_stats,
+        &no_instance()
+    ));
     // Inside the window: counted, not queued, and the box is not read again.
-    assert!(!record_into(&sink, true, a_stop(), || {
-        panic!("a suppressed stop must not read the box")
-    }));
+    assert!(!record_into(
+        &sink,
+        true,
+        a_stop(),
+        || { panic!("a suppressed stop must not read the box") },
+        &no_instance()
+    ));
     let mut em = sink.lock().expect("lock");
     let batch = em.take_batch(usize::MAX);
     assert_eq!(batch.len(), 1);
@@ -673,9 +692,13 @@ fn the_switch_on_queues_one_event_with_the_stats_read() {
 #[test]
 fn a_panicking_reader_queues_nothing_and_does_not_unwind_into_the_guard() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    let queued = record_into(&sink, true, a_stop(), || -> BoxStats {
-        panic!("a gauge read failed")
-    });
+    let queued = record_into(
+        &sink,
+        true,
+        a_stop(),
+        || -> BoxStats { panic!("a gauge read failed") },
+        &no_instance(),
+    );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
 }
@@ -1183,11 +1206,23 @@ fn the_flusher_not_the_republisher_delivers_the_queue() {
 }
 
 /// The spellings an instance gate takes in this codebase.
-const INSTANCE_GATES: [&str; 4] = [
+/// Every instance-identity predicate `instance.rs` / `instance_env.rs` serve,
+/// plus the env vars they read.
+const INSTANCE_GATES: [&str; 14] = [
     "owns_shared_root_state",
     "machine_state_publish_allowed",
     "is_secondary",
     "data_subdir",
+    "instance_name",
+    "instance_root",
+    "primary_port",
+    "runner_kind",
+    "shares_primary_settings",
+    "rooted_instance_id",
+    "get_mcp_api_port",
+    "QONTINUI_INSTANCE_NAME",
+    "QONTINUI_INSTANCE_ROOT",
+    "QONTINUI_PRIMARY_PORT",
 ];
 
 #[test]
@@ -1264,23 +1299,41 @@ fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
 // Which instance refused
 // ---------------------------------------------------------------------------
 
+/// The scope every instance declares — the primary's counts are its own
+/// process's too.
+fn counts_scope() -> Value {
+    json!({
+        "instance": [
+            "session_count_terminal",
+            "session_count_live_claude",
+            "active_ci_runners",
+            "ci_jobs_queued",
+            "thread_count",
+        ],
+        "box": ["free_commit_bytes"],
+    })
+}
+
 #[test]
-fn a_primary_names_itself_and_claims_no_instance_scope() {
+fn a_primary_names_itself_and_scopes_its_counts_to_its_process() {
     let facts = instance_box_stats(true, None);
     assert_eq!(
         Value::Object(facts),
-        json!({"instance": {"kind": "primary", "id": null}})
+        json!({
+            "instance": {"kind": "primary", "id": null},
+            "counts_scope": counts_scope(),
+        })
     );
 }
 
 #[test]
-fn a_secondary_names_its_subdir_and_marks_its_counts_per_instance() {
+fn a_secondary_names_its_subdir_and_scopes_its_counts_the_same_way() {
     let facts = instance_box_stats(false, Some("instance-spawn-test-1".to_string()));
     assert_eq!(
         Value::Object(facts),
         json!({
             "instance": {"kind": "secondary", "id": "instance-spawn-test-1"},
-            "counts_scope": "instance",
+            "counts_scope": counts_scope(),
         })
     );
 }
@@ -1289,7 +1342,9 @@ fn a_secondary_names_its_subdir_and_marks_its_counts_per_instance() {
 fn collect_box_stats_reads_the_instance_from_the_allowlisted_token() {
     let src = include_str!("../pressure_stop.rs");
     let body = code_of(fn_body(src, "pub(crate) fn collect_box_stats("));
-    assert!(body.contains("map.extend(this_instance_box_stats());"));
+    // The instance facts are merged by `record` (last), not read here.
+    let record = code_of(fn_body(src, "pub(crate) fn record("));
+    assert!(record.contains("&this_instance_box_stats(),"));
     let here = code_of(fn_body(src, "pub(crate) fn this_instance_box_stats("));
     let flat = here.split_whitespace().collect::<Vec<_>>().join("");
     assert!(flat.contains(
@@ -1299,10 +1354,71 @@ fn collect_box_stats_reads_the_instance_from_the_allowlisted_token() {
     // supervisor-bug `error!` on every call.
     assert!(!flat.contains("instance::data_subdir()"));
     // Never the raw name or root path.
-    for body in [&body, &here] {
+    for body in [&body, &here, &record] {
         assert!(!body.contains("instance_name"));
         assert!(!body.contains("instance_root"));
         assert!(!body.contains("QONTINUI_INSTANCE_NAME"));
+    }
+}
+
+#[test]
+fn an_extra_cannot_override_the_instance_facts_on_either_path() {
+    let forged = json!({
+        "instance": {"kind": "primary", "id": null},
+        "counts_scope": "box",
+        "observed_is_projection": true,
+    });
+    let secondary = instance_box_stats(false, Some("instance-spawn-test-3".to_string()));
+    let stop = Stop {
+        extra: forged,
+        ..a_stop()
+    };
+
+    // Measured: record_into.
+    let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    assert!(record_into(
+        &sink,
+        true,
+        stop.clone(),
+        known_stats,
+        &secondary
+    ));
+    let measured = sink.lock().expect("lock").take_batch(1);
+
+    // Trailing: the same stop coalesced, then its window expires.
+    let mut em = Emitter::new(QUEUE_CAP);
+    let t0 = Instant::now();
+    assert_eq!(
+        em.admit(&stop, t0, fixed_instant()),
+        Admit::Post { suppressed: 0 }
+    );
+    assert_eq!(
+        em.admit(&stop, t0 + Duration::from_secs(5), fixed_instant()),
+        Admit::Suppressed
+    );
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), &secondary),
+        1
+    );
+    let trailing = em.take_batch(1);
+
+    for (path, ev) in [("measured", &measured[0]), ("trailing", &trailing[0])] {
+        assert_eq!(
+            ev.box_stats["instance"],
+            json!({"kind": "secondary", "id": "instance-spawn-test-3"}),
+            "{path}: the extra's `instance` must not win"
+        );
+        assert_eq!(
+            ev.box_stats["counts_scope"],
+            counts_scope(),
+            "{path}: the extra's `counts_scope` must not win"
+        );
+        // The rest of the extra still lands.
+        assert_eq!(
+            ev.box_stats["observed_is_projection"],
+            json!(true),
+            "{path}"
+        );
     }
 }
 
@@ -1336,9 +1452,9 @@ fn a_trailing_event_names_its_instance_too() {
         ev.box_stats["instance"],
         json!({"kind": "secondary", "id": "instance-spawn-test-9"})
     );
-    assert_eq!(ev.box_stats["counts_scope"], json!("instance"));
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
 
-    // A primary's: its instance, and no per-instance claim.
+    // A primary's: its instance, and the same per-process scope.
     let mut em = Emitter::new(QUEUE_CAP);
     storm(&mut em, t0);
     let primary = instance_box_stats(true, None);
@@ -1351,7 +1467,7 @@ fn a_trailing_event_names_its_instance_too() {
         ev.box_stats["instance"],
         json!({"kind": "primary", "id": null})
     );
-    assert!(ev.box_stats.get("counts_scope").is_none());
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
 
     // And the process-level door carries this process's facts.
     let mut em = Emitter::new(QUEUE_CAP);
@@ -1494,23 +1610,24 @@ mod fake_coord {
         );
     }
 
-    /// A stop queued on a SECONDARY, as `record_into` builds it from the
-    /// instance facts `collect_box_stats` adds.
+    /// A local emitter holding one stop tagged with a SECONDARY's instance
+    /// facts, merged by `record_into` exactly as `record` merges this
+    /// process's.
     fn secondary_sink() -> std::sync::Mutex<Emitter> {
         let sink = std::sync::Mutex::new(Emitter::new(QUEUE_CAP));
-        let mut stats = unknown_stats();
-        if let Value::Object(map) = &mut stats.box_stats {
-            map.extend(instance_box_stats(
-                false,
-                Some("instance-spawn-test-7".to_string()),
-            ));
-        }
-        assert!(record_into(&sink, true, a_stop(), move || stats));
+        let secondary = instance_box_stats(false, Some("instance-spawn-test-7".to_string()));
+        assert!(record_into(
+            &sink,
+            true,
+            a_stop(),
+            unknown_stats,
+            &secondary
+        ));
         sink
     }
 
     #[tokio::test]
-    async fn a_secondary_delivers_its_own_queued_stop_to_coord() {
+    async fn flush_to_posts_a_secondary_tagged_stop_to_the_devices_route() {
         let _amb = crate::test_env::isolated_ambient();
         let rec = Arc::new(TokMutex::new(Recorder::default()));
         let base = spawn(rec.clone()).await;
@@ -1530,7 +1647,7 @@ mod fake_coord {
             sent["box_stats"]["instance"],
             json!({"kind": "secondary", "id": "instance-spawn-test-7"})
         );
-        assert_eq!(sent["box_stats"]["counts_scope"], json!("instance"));
+        assert_eq!(sent["box_stats"]["counts_scope"], counts_scope());
 
         // Nothing left: the next tick posts nothing.
         assert_eq!(flush_to(&sink, &client, &url).await, 0);
@@ -1538,9 +1655,11 @@ mod fake_coord {
     }
 
     #[tokio::test]
-    async fn a_secondary_with_no_bearer_keeps_its_stops_and_backs_off() {
-        // The fixture points secure storage at an empty dir: no device JWT,
-        // exactly a rooted subject runner's position.
+    async fn flush_to_requeues_a_secondary_tagged_stop_refused_for_no_bearer() {
+        // The fixture points secure storage at an empty dir, so no device JWT
+        // resolves — the position a runner with no bearer (a rooted subject,
+        // say) is in. The fake answers a bearer-less POST 401, as coord's
+        // `FleetPrincipal` extractor does.
         let _amb = crate::test_env::isolated_ambient();
         let rec = Arc::new(TokMutex::new(Recorder {
             require_bearer: true,
@@ -1582,9 +1701,12 @@ mod fake_coord {
     /// `$COORD_HTTP_URL`, the process-global emitter, and the POST.
     ///
     /// The global emitter is shared with every test in this binary that runs
-    /// a guard refusal, so this test finds ITS event by id rather than
-    /// counting the batch. The fixture's env lock serialises it against every
-    /// other fixture test (the env it writes, and any other global flush).
+    /// a guard refusal, so this test never drains it and never counts a batch:
+    /// it pushes ITS event at the back, flushes until the fake has recorded
+    /// that id (FIFO, so bounded by how many batches a full queue takes), and
+    /// checks the queue no longer holds it with a non-draining read. The
+    /// fixture's env lock serialises it against every other fixture test (the
+    /// env it writes, and any other global flush).
     #[tokio::test]
     async fn flush_delivers_the_global_queue_to_the_devices_stop_route() {
         let amb = crate::test_env::isolated_ambient();
@@ -1606,28 +1728,44 @@ mod fake_coord {
         let id = format!("flush-e2e-{}", uuid::Uuid::new_v4());
         lock_emitter().push(event(&id));
 
-        flush().await;
+        let posted = |bodies: &[Value]| -> usize {
+            bodies
+                .iter()
+                .filter_map(|b| b["events"].as_array())
+                .flatten()
+                .filter(|e| e["client_event_id"] == json!(id))
+                .count()
+        };
+        // Events other tests queued ahead of ours go first; a full queue
+        // empties in QUEUE_CAP / MAX_BATCH rounds.
+        let max_rounds = QUEUE_CAP.div_ceil(MAX_BATCH) + 1;
+        let mut rounds = 0;
+        while posted(&rec.lock().await.bodies) == 0 {
+            assert!(
+                rounds < max_rounds,
+                "flush() never posted the queued event in {max_rounds} rounds"
+            );
+            flush().await;
+            rounds += 1;
+        }
 
         let bodies = rec.lock().await.bodies.clone();
-        let sent: Vec<&Value> = bodies
+        assert_eq!(posted(&bodies), 1, "flush() posted the queued event once");
+        let sent = bodies
             .iter()
             .filter_map(|b| b["events"].as_array())
             .flatten()
-            .filter(|e| e["client_event_id"] == json!(id))
-            .collect();
-        assert_eq!(sent.len(), 1, "flush() posted the queued event once");
-        assert_eq!(sent[0]["stop_kind"], json!("refused_spawn"));
+            .find(|e| e["client_event_id"] == json!(id))
+            .expect("the event");
+        assert_eq!(sent["stop_kind"], json!("refused_spawn"));
         assert!(
-            lock_emitter()
-                .take_batch(usize::MAX)
-                .iter()
-                .all(|e| e.client_event_id != id),
+            !lock_emitter().holds(&id),
             "a stored event leaves the queue"
         );
-        // The route the recorder answers is the device's own.
-        assert_eq!(
-            rec.lock().await.paths,
-            vec![format!("/coord/devices/{device_id}/resource-stop")]
-        );
+        // Every POST went to the device's own route.
+        let route = format!("/coord/devices/{device_id}/resource-stop");
+        let paths = rec.lock().await.paths.clone();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|p| *p == route), "{paths:?}");
     }
 }
