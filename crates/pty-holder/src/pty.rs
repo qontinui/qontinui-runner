@@ -1851,9 +1851,9 @@ mod tests {
         assert_eq!(crate::transient::transient_kind(&ctx.error), Some("enoent"));
         assert!(ctx.text.contains("CreateProcessW"));
 
-        let dup = attempt_error_from_spawn(anyhow::Error::new(Dup(
-            io::Error::from_raw_os_error(emfile),
-        )));
+        let dup = attempt_error_from_spawn(anyhow::Error::new(Dup(io::Error::from_raw_os_error(
+            emfile,
+        ))));
         assert_eq!(dup.error.raw_os_error(), Some(emfile));
         #[cfg(unix)]
         assert!(crate::transient::is_fd_exhaustion(&dup.error));

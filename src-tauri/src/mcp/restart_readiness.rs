@@ -1733,12 +1733,11 @@ pub async fn restart_readiness_handler(
         use tauri::Manager;
         // `try_state`: an unmanaged TerminalManager reports UNKNOWN through
         // the same fail-closed path as an unreadable registry, never panics.
-        let holder_states = match app
-            .try_state::<std::sync::Arc<crate::terminal::TerminalManager>>()
-        {
-            Some(tm) => tm.holder_states(),
-            None => Err("terminal manager is not managed by this app".to_string()),
-        };
+        let holder_states =
+            match app.try_state::<std::sync::Arc<crate::terminal::TerminalManager>>() {
+                Some(tm) => tm.holder_states(),
+                None => Err("terminal manager is not managed by this app".to_string()),
+            };
         attach_holder_states(&mut verdict, holder_states.as_ref().map_err(String::as_str));
     }
     // Fresher than the 600 s background census: the systemd watchdog gate
