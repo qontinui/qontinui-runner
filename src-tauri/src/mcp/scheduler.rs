@@ -1464,7 +1464,11 @@ mod tests {
         let validated = create
             .find("validate_schedule(&request.schedule)")
             .expect("create validates the schedule");
-        refuses(&create[validated..]);
+        refuses(
+            create
+                .get(validated..)
+                .expect("find returns a char boundary"),
+        );
         assert!(
             validated
                 < create
@@ -1476,7 +1480,11 @@ mod tests {
         let validated = managed
             .find("validate_schedule(&request.schedule)")
             .expect("the managed upsert validates the schedule");
-        refuses(&managed[validated..]);
+        refuses(
+            managed
+                .get(validated..)
+                .expect("find returns a char boundary"),
+        );
         assert!(
             validated
                 < managed

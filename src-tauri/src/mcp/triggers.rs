@@ -597,7 +597,9 @@ mod tests {
                     .expect("create writes")
         );
         // The statement must refuse: a call whose result is dropped stores the row.
-        let statement = create[validated..]
+        let statement = create
+            .get(validated..)
+            .expect("find returns a char boundary")
             .split_once(';')
             .expect("statement ends")
             .0;
