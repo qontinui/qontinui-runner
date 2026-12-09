@@ -166,10 +166,11 @@ over a device-sourced frame would be incoherent. Fetch `discover` from the
 device, not the runner:
 
 ```bash
+# envelope-ok: `data` is taken only from a single JSON object that has the key; any other body falls to the UNKNOWN branch below and nothing is posted. The analyze/assert doors below print their reply for a human to read
 # Snapshot AND frame from the same target (the device serves both).
 #
 # ⚠️ DO NOT run this one through the projection script — this is the ONE place
-# in this skill where `| jq '.data'` is correct. The React Native SDK on :8087
+# in this skill where the raw `.data` payload is posted unprojected. The React Native SDK on :8087
 # emits the runner-native vision-core shape ALREADY: `bbox {x,y,w,h}` at top
 # level, `fg_color` / `font_size_px`, and a truthful `interactable`. It is an
 # ElementSnapshot on arrival, by design — see ui-bridge
@@ -180,21 +181,46 @@ device, not the runner:
 # The projector reads the WEB shape (`state.rect`, `state.computedStyles`), so
 # projecting a native payload DROPS every one of those fields — measured: 0
 # with geometry, and every element marked interactable by `inferActions`.
-SNAP=$(curl -sS "http://<device-ip>:8087/ui-bridge/control/discover" | jq '.data')
+#
+# Over `adb forward tcp:8087 tcp:8087`. A phone's LAN IP stops working once the
+# app runs @qontinui/ui-bridge-native 0.11.0: an unsigned off-device caller
+# then gets 401 PAIRING_REQUIRED (PAIRING_UNCONFIGURED with no pairing store)
+# on control/discover unless the app sets allowUnauthenticatedNetwork, and
+# adb forward is admitted only if the app's server adapter passes the socket's
+# remoteAddress (see page-health's note).
+#
+# To drive a 0.11.0 phone over Wi-Fi, pair the runner with it and go through the
+# runner instead of curling the phone: `POST http://127.0.0.1:9876/ui-bridge/devices/{id}/pair`
+# (`{}` over a USB cable, `{"code": "123456"}` from the app's Settings on Wi-Fi,
+# plus `"replace": true` after a revoke; prefer the cable, a Wi-Fi pairing is
+# plain HTTP), then `POST /ui-bridge/devices/{id}/connect` (`authPath` reads
+# `device-signed`), then the runner's `/ui-bridge/sdk/*` routes. See page-health's note.
+#
+# `data` is read only when the body has it: a 401 PAIRING_REQUIRED body (or
+# any body with no `data` key) is UNKNOWN, named by its `code`, never a
+# snapshot. STOP there: an empty or `null` SNAP must not be posted on to the
+# analyzer.
+BODY=$(curl -sS "http://localhost:8087/ui-bridge/control/discover")
+SNAP=$(printf '%s' "$BODY" | jq -cs 'if length == 1 and (.[0] | type) == "object" and (.[0] | has("data")) then .[0].data else empty end' 2>/dev/null)
+if [ -z "$SNAP" ]; then
+  echo "discover: UNKNOWN, no snapshot ($(printf '%s' "$BODY" | jq -rs 'if length == 1 and (.[0] | type) == "object" then (.[0].code // "no data key") else "not one JSON object" end' 2>/dev/null || echo "body is not JSON")); nothing posted" >&2
+elif [ "$SNAP" = null ]; then
+  echo "discover: the body's \`data\` is null; nothing posted" >&2
+else
+  # -sS, not -fsS: an unknown `target` 500s with `unknown vision target '<id>'`
+  # in the RESPONSE BODY, which the paragraph below tells you to read. `-f`
+  # discards the body and prints only curl's own exit-22 line, which cannot
+  # distinguish a typo'd id from an offline device.
+  curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/analyze \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --argjson s "$SNAP" '{analyzer:"layout", snapshot:$s, target:"<device-id>"}')" \
+    | jq '.data.findings[]'
 
-# -sS, not -fsS: an unknown `target` 500s with `unknown vision target '<id>'`
-# in the RESPONSE BODY, which the paragraph below tells you to read. `-f`
-# discards the body and prints only curl's own exit-22 line, which cannot
-# distinguish a typo'd id from an offline device.
-curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/analyze \
-  -H "Content-Type: application/json" \
-  -d "$(jq -nc --argjson s "$SNAP" '{analyzer:"layout", snapshot:$s, target:"<device-id>"}')" \
-  | jq '.data.findings[]'
-
-# assert + baseline take `target` the same way
-curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
-  -H "Content-Type: application/json" \
-  -d "$(jq -nc --argjson s "$SNAP" '{snapshot:$s, target:"<device-id>", assertions:[{"type":"no_clipping"}]}')"
+  # assert + baseline take `target` the same way
+  curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --argjson s "$SNAP" '{snapshot:$s, target:"<device-id>", assertions:[{"type":"no_clipping"}]}')"
+fi
 ```
 
 `target` resolves against a registered physical device → registered app → adb
