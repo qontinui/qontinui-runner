@@ -6656,6 +6656,7 @@ dependencies = [
 name = "qontinui-pty-holder"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "libc",
  "portable-pty",
  "qontinui-runner-win32",
