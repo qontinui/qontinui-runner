@@ -23143,7 +23143,7 @@ mod tests {
         );
         // Documentation, not a falsifier: attempt+1 claims under the plain
         // monotone rule whatever attempt K holds. The assertions that can fail
-        // are the Sealed check above and `!skip_leaves_row_pending` below.
+        // are the Sealed check and `!skip_leaves_row_pending`, both above.
         assert!(
             claim_gate_dispatch_attempt(funnel_consumed, K + 1),
             "a coord re-drive (attempt+1) claims afresh over the seal"
