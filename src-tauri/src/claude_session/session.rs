@@ -1340,17 +1340,23 @@ impl ClaudeSession {
 
             // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-
             // per-device-session-load, Phase 4): the process exit is the
-            // agentic run's observed end — unless a rate-limit restart above
-            // registered a live successor under the same id, which carries
-            // the SAME run on (its own exit ends it).
-            let successor_live = is_rate_limited && {
+            // agentic run's observed end — unless ANOTHER live session holds
+            // this id, which carries the SAME run on (its own exit ends it).
+            // The run is keyed by the id, so ending it here would leave that
+            // session running with no run. Two exits find a holder: a
+            // rate-limit restart above registered a successor under the id,
+            // and a resume attempt that lost the id (`SessionManager::register`
+            // refused it, the attempt's session was dropped, and so closed,
+            // and its CLI exited) finds the session that already held it. This
+            // session's own state is Closed by now, so it never counts as its
+            // own holder.
+            let holder_live = {
                 use tauri::Manager;
                 app_handle_for_waiter
                     .try_state::<Arc<crate::claude_session::SessionManager>>()
-                    .and_then(|sm| sm.get(&session_id_for_waiter))
-                    .is_some_and(|s| s.state().is_active())
+                    .is_some_and(|sm| sm.holds_live_session(&session_id_for_waiter))
             };
-            if !successor_live {
+            if !holder_live {
                 crate::session::run_record_emitter::agentic_process_exited(&session_id_for_waiter);
             }
 
