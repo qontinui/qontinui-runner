@@ -340,9 +340,6 @@ impl DeferClass {
     /// The class whose [`Self::code`] is `code` — the reading a caller of a
     /// spawn door needs to tell the door's drain-gate deferral (a 409 whose
     /// body carries this code) from any other refusal.
-    // Its first non-test caller is the spec flywheel's execute path, which
-    // lands in the PR stacked on this one.
-    #[allow(dead_code)]
     pub fn from_code(code: &str) -> Option<DeferClass> {
         Self::ALL.into_iter().find(|class| class.code() == code)
     }
