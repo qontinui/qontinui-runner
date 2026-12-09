@@ -24765,18 +24765,13 @@ mod tests {
     fn every_capped_spawn_path_admits_before_setup_and_holds_the_slot_until_start() {
         let source = include_str!("agent_runtime.rs");
         let (prod, _) = source
-            .split_once(
-                "#[cfg(test)]\nmod tests",
-            )
+            .split_once("#[cfg(test)]\nmod tests")
             .expect("the test module marker");
         let body_of = |signature: &str| -> &str {
             let (_, rest) = prod
                 .split_once(signature)
                 .unwrap_or_else(|| panic!("{signature} exists"));
-            rest.split_once(
-                "\n}\n",
-            )
-            .map_or(rest, |(body, _)| body)
+            rest.split_once("\n}\n").map_or(rest, |(body, _)| body)
         };
         let launch = body_of("fn spawn_run_task(");
         let admit = launch
