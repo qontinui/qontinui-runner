@@ -553,7 +553,7 @@ fn a_stop_s_extra_facts_land_in_box_stats() {
         extra: json!({"observed_is_projection": true, "projected_pending_spawns": 2}),
         ..a_stop()
     };
-    assert!(record_into(&sink, true, stop, known_stats, &no_instance()));
+    assert!(record_into(&sink, true, stop, known_stats, no_instance));
     let batch = sink.lock().expect("lock").take_batch(1);
     assert_eq!(
         batch[0].box_stats,
@@ -658,7 +658,7 @@ fn the_switch_off_fills_nothing_and_never_reads_the_box() {
         false,
         a_stop(),
         || panic!("the box must not be read when reporting is off"),
-        &no_instance(),
+        || panic!("the instance must not be read when reporting is off"),
     );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
@@ -667,20 +667,14 @@ fn the_switch_off_fills_nothing_and_never_reads_the_box() {
 #[test]
 fn the_switch_on_queues_one_event_with_the_stats_read() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    assert!(record_into(
-        &sink,
-        true,
-        a_stop(),
-        known_stats,
-        &no_instance()
-    ));
+    assert!(record_into(&sink, true, a_stop(), known_stats, no_instance));
     // Inside the window: counted, not queued, and the box is not read again.
     assert!(!record_into(
         &sink,
         true,
         a_stop(),
         || { panic!("a suppressed stop must not read the box") },
-        &no_instance()
+        || panic!("a suppressed stop must not read the instance")
     ));
     let mut em = sink.lock().expect("lock");
     let batch = em.take_batch(usize::MAX);
@@ -697,7 +691,7 @@ fn a_panicking_reader_queues_nothing_and_does_not_unwind_into_the_guard() {
         true,
         a_stop(),
         || -> BoxStats { panic!("a gauge read failed") },
-        &no_instance(),
+        no_instance,
     );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
@@ -1213,10 +1207,10 @@ fn the_flusher_not_the_republisher_delivers_the_queue() {
     assert!(flusher.contains("resource_sample::jittered_sleep(sample_secs)"));
 }
 
-/// The spellings an instance gate takes in this codebase.
-/// Every instance-identity predicate `instance.rs` / `instance_env.rs` serve,
-/// plus the env vars they read.
-const INSTANCE_GATES: [&str; 14] = [
+/// The spellings an instance gate takes in this codebase: every
+/// instance-identity predicate `instance.rs` / `instance_env.rs` serve, plus
+/// the env vars they read.
+const INSTANCE_GATES: [&str; 15] = [
     "owns_shared_root_state",
     "machine_state_publish_allowed",
     "is_secondary",
@@ -1231,10 +1225,64 @@ const INSTANCE_GATES: [&str; 14] = [
     "QONTINUI_INSTANCE_NAME",
     "QONTINUI_INSTANCE_ROOT",
     "QONTINUI_PRIMARY_PORT",
+    "QONTINUI_PORT",
 ];
 
+/// [`code_of`] with every log-macro invocation (`trace!`/`debug!`/`info!`/
+/// `warn!`/`error!`, to its matching `)`) removed: a log line may NAME the
+/// instance, and naming is not gating.
+fn gate_code_of(body: &str) -> String {
+    let code = code_of(body);
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code.as_str();
+    loop {
+        let next = ["trace!(", "debug!(", "info!(", "warn!(", "error!("]
+            .iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+            .min_by_key(|(i, _)| *i);
+        let Some((at, len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(rest.get(..at).unwrap_or(""));
+        let args = rest.get(at + len..).unwrap_or("");
+        let mut depth = 1usize;
+        let mut end = args.len();
+        for (i, c) in args.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = args.get(end..).unwrap_or("");
+    }
+}
+
 #[test]
-fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
+fn gate_code_of_drops_log_lines_and_keeps_code() {
+    let body = concat!(
+        "info!(\n    instance = ?data_subdir_quiet(),\n    \"a (b)\"\n);\n",
+        "if is_secondary() {\n    warn!(\"x\");\n}",
+    );
+    let code = gate_code_of(body);
+    assert!(!code.contains("data_subdir_quiet"));
+    assert!(!code.contains("warn!"));
+    assert!(code.contains("if is_secondary() {"));
+}
+
+/// The claim is LITERAL: no instance gate is spelled in the flusher's three
+/// bodies or between the fleet-heartbeat thread's start and the call that
+/// starts it (log lines aside — naming is not gating). A gate reached
+/// transitively, inside a callee, is outside a source scan's reach.
+#[test]
+fn no_literal_instance_gate_in_the_flusher_or_at_its_start_site() {
     let src = include_str!("../pressure_stop.rs");
     // The loop, and the delivery it runs each tick: a gate in any of the three
     // would silence every secondary again.
@@ -1243,7 +1291,7 @@ fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
         "pub(crate) async fn flush(",
         "pub(crate) async fn flush_to(",
     ] {
-        let body = code_of(fn_body(src, signature));
+        let body = gate_code_of(fn_body(src, signature));
         for gate in INSTANCE_GATES {
             assert!(!body.contains(gate), "`{signature}` is gated on {gate}");
         }
@@ -1294,7 +1342,7 @@ fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
         .find("fleet::spawn_budget_republisher(fleet::MachineRole::Agent);")
         .expect("the republisher start");
     assert!(thread < republisher_start && republisher_start < start);
-    let between = code_of(main.get(thread..start).unwrap_or(""));
+    let between = gate_code_of(main.get(thread..start).unwrap_or(""));
     for gate in INSTANCE_GATES {
         assert!(
             !between.contains(gate),
@@ -1347,12 +1395,13 @@ fn a_secondary_names_its_subdir_and_scopes_its_counts_the_same_way() {
 }
 
 #[test]
-fn collect_box_stats_reads_the_instance_from_the_allowlisted_token() {
+fn record_merges_this_instance_from_the_allowlisted_token() {
     let src = include_str!("../pressure_stop.rs");
     let body = code_of(fn_body(src, "pub(crate) fn collect_box_stats("));
     // The instance facts are merged by `record` (last), not read here.
+    assert!(!body.contains("this_instance_box_stats"));
     let record = code_of(fn_body(src, "pub(crate) fn record("));
-    assert!(record.contains("&this_instance_box_stats(),"));
+    assert!(record.contains("this_instance_box_stats,"));
     let here = code_of(fn_body(src, "pub(crate) fn this_instance_box_stats("));
     let flat = here.split_whitespace().collect::<Vec<_>>().join("");
     assert!(flat.contains(
@@ -1384,13 +1433,9 @@ fn an_extra_cannot_override_the_instance_facts_on_either_path() {
 
     // Measured: record_into.
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    assert!(record_into(
-        &sink,
-        true,
-        stop.clone(),
-        known_stats,
-        &secondary
-    ));
+    assert!(record_into(&sink, true, stop.clone(), known_stats, || {
+        secondary.clone()
+    }));
     let measured = sink.lock().expect("lock").take_batch(1);
 
     // Trailing: the same stop coalesced, then its window expires.
@@ -1405,7 +1450,7 @@ fn an_extra_cannot_override_the_instance_facts_on_either_path() {
         Admit::Suppressed
     );
     assert_eq!(
-        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), &secondary),
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || secondary.clone()),
         1
     );
     let trailing = em.take_batch(1);
@@ -1451,7 +1496,7 @@ fn a_trailing_event_names_its_instance_too() {
     storm(&mut em, t0);
     let secondary = instance_box_stats(false, Some("instance-spawn-test-9".to_string()));
     assert_eq!(
-        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), &secondary),
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || secondary.clone()),
         1
     );
     let ev = &em.take_batch(usize::MAX)[0];
@@ -1467,7 +1512,7 @@ fn a_trailing_event_names_its_instance_too() {
     storm(&mut em, t0);
     let primary = instance_box_stats(true, None);
     assert_eq!(
-        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), &primary),
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || primary.clone()),
         1
     );
     let ev = &em.take_batch(usize::MAX)[0];
@@ -1483,6 +1528,31 @@ fn a_trailing_event_names_its_instance_too() {
     assert_eq!(queue_trailing(&mut em, t0 + Duration::from_secs(60)), 1);
     let ev = &em.take_batch(usize::MAX)[0];
     assert!(ev.box_stats["instance"]["kind"].is_string());
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
+    // A trailing event classifies thread_count / free_commit_bytes, so it
+    // carries them: null, with the reason.
+    assert_eq!(ev.box_stats["thread_count"], Value::Null);
+    assert_eq!(ev.box_stats["free_commit_bytes"], Value::Null);
+    assert!(ev.box_stats["unknown"]["thread_count"].is_string());
+    assert!(ev.box_stats["unknown"]["free_commit_bytes"].is_string());
+
+    // The reader runs only when a window trails, and a panicking one costs
+    // the instance facts (null), never the trailing count.
+    let mut em = Emitter::new(QUEUE_CAP);
+    assert_eq!(
+        queue_trailing_for(&mut em, t0, || panic!("nothing trails: not read")),
+        0
+    );
+    storm(&mut em, t0);
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || {
+            panic!("instance read failed")
+        }),
+        1
+    );
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert_eq!(ev.box_stats["instance"], Value::Null);
+    assert_eq!(ev.suppressed_count, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1505,8 +1575,9 @@ mod fake_coord {
         bodies: Vec<Value>,
         /// Answer 404 (route not deployed) while this is true.
         route_absent: bool,
-        /// Answer 401 to a request with no `Authorization` header, as coord's
-        /// `FleetPrincipal` extractor does.
+        /// Answer 403 `auth_required` to a request with no `Authorization`
+        /// header, as coord's `FleetPrincipal` extractor does
+        /// (qontinui-coord `fleet_principal.rs`, `no_auth_rejects_403_auth_required`).
         require_bearer: bool,
         /// Whether each request carried an `Authorization` header.
         authorized: Vec<bool>,
@@ -1530,7 +1601,11 @@ mod fake_coord {
                         let has_bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
                         g.authorized.push(has_bearer);
                         if g.require_bearer && !has_bearer {
-                            return (AxumStatus::UNAUTHORIZED, "no principal").into_response();
+                            return (
+                                AxumStatus::FORBIDDEN,
+                                Json(json!({"error": "auth_required"})),
+                            )
+                                .into_response();
                         }
                         if g.route_absent {
                             return (AxumStatus::NOT_FOUND, "no route").into_response();
@@ -1624,13 +1699,9 @@ mod fake_coord {
     fn secondary_sink() -> std::sync::Mutex<Emitter> {
         let sink = std::sync::Mutex::new(Emitter::new(QUEUE_CAP));
         let secondary = instance_box_stats(false, Some("instance-spawn-test-7".to_string()));
-        assert!(record_into(
-            &sink,
-            true,
-            a_stop(),
-            unknown_stats,
-            &secondary
-        ));
+        assert!(record_into(&sink, true, a_stop(), unknown_stats, || {
+            secondary
+        }));
         sink
     }
 
@@ -1666,8 +1737,8 @@ mod fake_coord {
     async fn flush_to_requeues_a_secondary_tagged_stop_refused_for_no_bearer() {
         // The fixture points secure storage at an empty dir, so no device JWT
         // resolves — the position a runner with no bearer (a rooted subject,
-        // say) is in. The fake answers a bearer-less POST 401, as coord's
-        // `FleetPrincipal` extractor does.
+        // say) is in. The fake answers a bearer-less POST 403
+        // `auth_required`, as coord's `FleetPrincipal` extractor does.
         let _amb = crate::test_env::isolated_ambient();
         let rec = Arc::new(TokMutex::new(Recorder {
             require_bearer: true,
@@ -1689,7 +1760,7 @@ mod fake_coord {
             assert!(g.bodies.is_empty(), "coord stored nothing anonymously");
         }
         let mut em = sink.lock().expect("lock");
-        assert_eq!(em.len(), 1, "a 401 requeues the stop, it does not drop it");
+        assert_eq!(em.len(), 1, "a 403 requeues the stop, it does not drop it");
         assert_eq!(em.pending_dropped(), 0, "and it is not counted as a loss");
         assert!(
             em.backing_off(Instant::now()),

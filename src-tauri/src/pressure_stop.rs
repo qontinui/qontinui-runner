@@ -990,11 +990,11 @@ pub(crate) fn this_instance_box_stats() -> serde_json::Map<String, Value> {
 ///   counts this process's own `TerminalManager`.
 /// - `session_count_live_claude`: `tracking_health::latest`'s
 ///   `live_claude_total`, the live `claude` processes in this runner's
-///   inclusive process subtree.
+///   process subtree plus its own PTY-holder panes.
 /// - `active_ci_runners`, `ci_jobs_queued`: `ci_node::admission::occupancy`,
 ///   this process's CI admission state.
-/// - `thread_count`: `health_monitor::thread_count_reading`, the threads of
-///   this process's own PID.
+/// - `thread_count`: `health_monitor::thread_count_reading_memoized` (over
+///   `thread_count_reading`), the threads of this process's own PID.
 pub(crate) const PER_INSTANCE_COUNTS: [&str; 5] = [
     "session_count_terminal",
     "session_count_live_claude",
@@ -1110,7 +1110,7 @@ pub(crate) fn record(stop: Stop) {
         enabled(),
         stop,
         collect_box_stats,
-        &this_instance_box_stats(),
+        this_instance_box_stats,
     );
 }
 
@@ -1158,11 +1158,15 @@ pub(crate) fn trailing_stats() -> BoxStats {
         fleet_calibration: fleet_calibration_snapshot(),
         box_stats: json!({
             "trailing": true,
+            "thread_count": null,
+            "free_commit_bytes": null,
             "unknown": {
                 "session_count_terminal": why,
                 "session_count_live_claude": why,
                 "active_ci_runners": why,
                 "ci_jobs_queued": why,
+                "thread_count": why,
+                "free_commit_bytes": why,
             },
         }),
     }
@@ -1173,21 +1177,32 @@ pub(crate) fn trailing_stats() -> BoxStats {
 /// Each carries THIS instance's facts ([`this_instance_box_stats`]), like
 /// every measured event.
 pub(crate) fn queue_trailing(em: &mut Emitter, now: Instant) -> usize {
-    queue_trailing_for(em, now, &this_instance_box_stats())
+    queue_trailing_for(em, now, this_instance_box_stats)
 }
 
-/// [`queue_trailing`] with the instance facts given, so a secondary's trailing
-/// event is testable from any process.
+/// [`queue_trailing`] with the instance reader given, so a secondary's
+/// trailing event is testable from any process. The reader runs once, only
+/// when a window actually trails, behind `catch_unwind`: a reader that panics
+/// leaves `instance` null (UNKNOWN) rather than losing the trailing count.
 pub(crate) fn queue_trailing_for(
     em: &mut Emitter,
     now: Instant,
-    instance: &serde_json::Map<String, Value>,
+    instance: impl FnOnce() -> serde_json::Map<String, Value>,
 ) -> usize {
     let trailing = em.take_trailing(now);
     let n = trailing.len();
+    if n == 0 {
+        return 0;
+    }
+    let instance = catch_unwind(AssertUnwindSafe(instance)).unwrap_or_else(|_| {
+        warn!("pressure_stop: reading this instance's facts panicked — trailing events carry none");
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("instance".into(), Value::Null);
+        unknown
+    });
     for (stop, at, others) in trailing {
         let stats = BoxStats {
-            box_stats: finish_box_stats(trailing_stats().box_stats, &stop.extra, instance),
+            box_stats: finish_box_stats(trailing_stats().box_stats, &stop.extra, &instance),
             ..trailing_stats()
         };
         em.push(build_event(
@@ -1206,16 +1221,18 @@ pub(crate) fn queue_trailing_for(
 }
 
 /// [`record`] over an explicit emitter, switch, stats reader and instance
-/// facts (merged last, [`finish_box_stats`]), so the off-switch, the
-/// coalescing and a failing reader are testable without the process globals. Returns whether an event was queued. Never panics: a
-/// reader (or anything else here) that panics queues nothing and returns
-/// `false`.
+/// reader (its facts merged last, [`finish_box_stats`]), so the off-switch,
+/// the coalescing and a failing reader are testable without the process
+/// globals. Both readers run only for a stop that will post — never when the
+/// switch is off, never for a suppressed stop — and inside the same
+/// `catch_unwind`. Returns whether an event was queued. Never panics: a reader
+/// (or anything else here) that panics queues nothing and returns `false`.
 pub(crate) fn record_into(
     sink: &Mutex<Emitter>,
     enabled: bool,
     stop: Stop,
     collect: impl FnOnce() -> BoxStats,
-    instance: &serde_json::Map<String, Value>,
+    instance: impl FnOnce() -> serde_json::Map<String, Value>,
 ) -> bool {
     if !enabled {
         return false;
@@ -1228,14 +1245,16 @@ pub(crate) fn record_into(
         let Admit::Post { suppressed } = admit else {
             return false;
         };
-        // Stats are read OUTSIDE the emitter lock: they take other locks. A
-        // read that panics gives the carried count back to the window.
-        let Ok(stats) = catch_unwind(AssertUnwindSafe(collect)) else {
+        // Stats (and the instance facts) are read OUTSIDE the emitter lock:
+        // they take other locks. A read that panics gives the carried count
+        // back to the window.
+        let Ok((stats, instance)) = catch_unwind(AssertUnwindSafe(|| (collect(), instance())))
+        else {
             lock().restore_suppressed(&stop, suppressed);
             return false;
         };
         let stats = BoxStats {
-            box_stats: finish_box_stats(stats.box_stats, &stop.extra, instance),
+            box_stats: finish_box_stats(stats.box_stats, &stop.extra, &instance),
             ..stats
         };
         let event = build_event(
@@ -1427,7 +1446,10 @@ fn log_lines(lines: Vec<(LogLevel, String)>) {
 /// the first tick. Supervised, so a panic rebuilds the loop.
 pub(crate) fn spawn_flusher() {
     let sample_secs = crate::fleet::resource_sample::sample_interval_secs();
-    info!("pressure_stop::flusher: starting, interval={sample_secs}s");
+    info!(
+        instance = ?crate::instance::data_subdir_quiet(),
+        "pressure_stop::flusher: starting, interval={sample_secs}s"
+    );
     crate::worker_supervisor::spawn_supervised_with_heartbeat(
         "pressure_stop.flusher",
         move |hb| async move {
