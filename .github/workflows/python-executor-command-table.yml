@@ -24,10 +24,11 @@ name: Python executor command table
 # install -- never the `ml` extra) and multistate, and runs the whole suite
 # under xvfb-run, so tests/test_event_translator_paths.py -- which imports
 # qontinui.reporting, and through it pynput, which needs an X display -- runs
-# here too. Measured on the nawa host 2026-12-09 with /usr/bin/time -v: the
-# added install took 1:54 wall at 182 MB peak RSS, and the 285-test run 6.6 s
-# at 160 MB, so ram-2g holds and timeout-minutes went from 10 to 15 for a cold
-# pip cache.
+# here too. Measured on the nawa host 2026-12-09 with /usr/bin/time -v, on the
+# runner's own toolcache Python 3.12.16 with no pip cache: the whole install
+# took 56 s wall at 186 MB peak RSS (1:54 on a slower first try), and the
+# 285-test run 6.0 s at 167 MB, so ram-2g holds and timeout-minutes went from
+# 10 to 15 to cover a slow cold install.
 #
 # The TESTS are hermetic (no network, no credentials); setup fetches the pip
 # packages and the qontinui-schemas, qontinui and multistate siblings with the
@@ -139,6 +140,12 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m venv "$RUNNER_TEMP/venv"
+          # pynput (a qontinui dependency) pulls evdev on Linux, which ships no
+          # wheel and compiles a C extension. setup-python's interpreter names
+          # clang as its compiler, and the self-hosted host has gcc only, so the
+          # build fails with "No such file or directory: 'clang'". gcc is on
+          # both lanes.
+          export CC=gcc
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/python" -m pip install pytest numpy pillow \
             "opencv-python-headless==4.13.0.92" "requests==2.34.2" "truststore==0.10.4" \
