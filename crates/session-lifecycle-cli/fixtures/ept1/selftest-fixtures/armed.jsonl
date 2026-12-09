@@ -1,0 +1,3 @@
+{"type": "user", "timestamp": "2026-11-26T10:00:00Z", "message": {"content": "hi"}}
+{"type": "assistant", "timestamp": "2026-11-26T10:00:02Z", "isApiErrorMessage": true, "error": "rate_limit", "quotaLimits": {"resetsAt": 1795690200, "rateLimitType": "five_hour"}}
+{"type": "system", "subtype": "informational", "timestamp": "2026-11-26T10:00:03Z", "content": "Usage limit reached \u00b7 continuing automatically at 10:50"}

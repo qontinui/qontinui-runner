@@ -1,0 +1,123 @@
+{
+ "id": "E-CR1",
+ "cell": "keep4",
+ "title": "E-CR1 cell keep4: S reads armed exactly when work is scheduled",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CR1",
+  "note": "the keep4 cell's S reconstruction from its content-free trim (keepalive off, launch-env.txt); the session is set finished and attended so S alone decides: armed -> D13 finished_yet_armed, empty -> Close. Armed samples 2 s before the first and last fire; the end sample at the end event + the record's needed window.",
+  "files": [
+   {
+    "path": "experiments/E-CR1/keep4/transcript.trim.jsonl",
+    "sha256": "7c976853211cc47733092192ddb76ddabafc1f5001fbf3a88b450faf4c91c4d6"
+   },
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   },
+   {
+    "path": "experiments/E-CR1/results.json",
+    "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+   },
+   {
+    "path": "experiments/E-CR1/launch-env.txt",
+    "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 2.642633,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 24.25865,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "t0_ms": 1795738219886,
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -1
+   ],
+   "keepalive_flag": "false",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": 1.0,
+     "origin": "human"
+    },
+    {
+     "r": "wakeup",
+     "at": 1.039567,
+     "target": 2.668567,
+     "stop": false
+    },
+    {
+     "r": "turn_end",
+     "at": 1.058083,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 2.675967
+    },
+    {
+     "r": "queue",
+     "at": 2.676,
+     "id": "q1"
+    },
+    {
+     "r": "queue",
+     "at": 2.67615,
+     "id": "q1",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 2.676883,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 2.691983,
+     "loop": true
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "NoKeepaliveFlagGate"
+   ],
+   "why": "armed regardless of the flag: the ended loop reads armed"
+  },
+  {
+   "mutations": [
+    "NoFireConsume"
+   ],
+   "why": "the fired wakeup reads armed after the end"
+  }
+ ],
+ "widening": {
+  "reviewed_against": "architecture §2.4 keepalive row and §2.1 S; the 2.1.332 bundle's useScheduledTasks arming (CR-1)",
+  "evidence": "E-CR1 keep, keep2, keep4 (typed or flag-off declines arm nothing; mutations typed_tick_arms, no_flag_gate caught)"
+ }
+}

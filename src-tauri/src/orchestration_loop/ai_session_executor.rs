@@ -564,7 +564,10 @@ pub async fn dispatch_subtask(
                 .unwrap_or_else(|_| ".".to_string());
             // Still provisioned, as `acquire_for_terminal` did for this arm:
             // the cwd `.mcp.json` is how a worker reaches the coord-mcp proxy.
-            crate::agent_worktree::isolated_edit::provision_session_cwd(&cwd, false, None);
+            crate::agent_worktree::isolated_edit::provision_session_cwd_off_worker(
+                &cwd, false, None,
+            )
+            .await;
             (cwd, None)
         }
         Some(repo) => {
@@ -651,8 +654,9 @@ pub async fn dispatch_subtask(
     let joined = spawn_blocking_tracked(move || -> Result<(), WorkerSpawnFailure> {
         // AiSessionContext tags this worker's output events with the
         // task_run_id so the tab + transcript bind to this worker. Mirrors
-        // `create_ai_session`'s `AiSessionContext::setup`.
-        let session_ctx = crate::execution_context::AiSessionContext::setup(&trid, &task_name);
+        // `create_ai_session`'s `AiSessionContext::for_session`.
+        let session_ctx =
+            crate::execution_context::AiSessionContext::for_session(&trid, &task_name);
 
         // Pin the CLI session id to the task_run_id for a deterministic
         // transcript path (restart-resume parity with create_ai_session).
@@ -905,7 +909,10 @@ fn teardown_unbound_worker(app_handle: &tauri::AppHandle, task_run_id: Uuid) -> 
     if let Some(store) = app_handle
         .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
     {
-        store.record_close(&trid, "orchestration dispatch could not bind the worker");
+        store.record_close(
+            &trid,
+            crate::session::session_lifecycle_store::CLOSE_REASON_WORKER_BIND_FAILED,
+        );
         closed.push("lifecycle record");
     }
     if let Some(registrar) =

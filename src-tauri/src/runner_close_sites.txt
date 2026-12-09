@@ -9,7 +9,7 @@
 #   TerminalManager::close_all    `.close_all(`
 #   TerminalManager::graceful_exit   `.graceful_exit(` (and the session-level graceful_exit_then /
 #                                 graceful_exit_driven it drives)
-#   a session-level close         `.close_with_deadline(`, `.close_kill_only(`,
+#   a session-level close         `.close_with_deadline(`, `.close_kill_only(`, `.close_for_handoff(`,
 #                                 `.close_after_graceful_exit(`, and `session.close()` / `self.close()`
 #                                 under terminal/ — every one `pub(super)`, so callable from
 #                                 crate::terminal only (NC6-3)
@@ -69,7 +69,7 @@
 
 # ── the graceful-exit primitive's callers — all refused `no_close_authority` on a live claude (R0a)
 session/wind_down_executor.rs | wind_down_exit | helper | wind_down_exit(
-session/wind_down_executor.rs | wind_down_one | product | the wind-down executor's ONE pane reach, for both arms — the drain arm and runner#2426's finished_close — through `TerminalManager::graceful_exit` with no CloseAuthority; refused on a live claude until the Closer (Phase 93)
+session/wind_down_executor.rs | wind_down_one | product | the wind-down executor's ONE pane reach, for both arms — the drain arm and runner#2426's finished_close — through `TerminalManager::graceful_exit`; the finished_close arm presents a CloseAuthority minted from a guard Close, the drain arm presents none and is refused on a live claude
 mcp/steward.rs | stop_at_boundary | helper | stop_at_boundary(
 mcp/steward.rs | steward_stop_handler | agent | POST /steward/{kind}/stop: the default arm is the `TerminalManager::close` kill; `?at=boundary` is the graceful exit (`stop_at_boundary`), refused `no_close_authority` on a live claude
 mcp/debug_graceful_exit.rs | graceful_exit_door | helper | graceful_exit_door(
@@ -86,7 +86,6 @@ mcp/backend_relay.rs | deliver_create_reply | exempt | a terminal never handed t
 mcp/backend_relay.rs | settle_remote_registration | exempt | a terminal never handed to a session: when a remote create's coord registration fails, it calls the `close_terminal` closure that `handle_terminal_create` passes it (a parameter that shares the reaper helper's `close_terminal(` token), and the create is refused before any reply
 mcp/remote_create_reaper.rs | close_terminal | helper | close_terminal(
 mcp/remote_create_reaper.rs | close_through | exempt | a terminal never handed to a session: a remote create no source attached to within the deadline, closed (through `ReapTarget::close_terminal`) ONLY after this fn's probe finds a bare shell; a live or unprovable claude is HELD, never closed (m5-2)
-mcp/backend_relay.rs | register_remote_created_session | exempt | the remote-create pane's on-exit hook closes its coord registry row once the PTY has exited; the row is External (`register_external_confirmed`), so `close_by_id` reaches no terminal
 mcp/backend_relay.rs | terminal_gone_after_confirm | exempt | closes the coord registry row of a remote-create terminal that already exited during confirmation; External row — reaches no terminal
 
 # ── the source side of a relay end (the `remote_terminal_end` frame)
@@ -94,12 +93,13 @@ mcp/remote_terminal.rs | end | helper | client().end(
 commands/remote_end.rs | end_remote_session | helper | end_remote_session(
 commands/remote_end.rs | remote_session_end | webview | the plain `remote_session_end` Tauri command (the single-session end flow and the bulk "Close all finished"); its end arrives at the target as a `relay` end (`handle_terminal_end`), where a graceful end is refused `no_close_authority` on a live claude
 commands/remote_create.rs | terminal_create_remote | webview | the plain `terminal_create_remote` Tauri command: on an attach-stage failure it sends one forced `remote_terminal_end` under the create grant it just spent (`EndGrant::Create`), closing the orphan it spawned; it arrives at the target as a `relay` end (`end_under_create_grant`), refused unless the tombstone binds that terminal and nothing ever attached
-mcp/tauri_proxy.rs | dispatch | agent | POST /ui-bridge/tauri/invoke, which any local process reaches: its `terminal_close` arm (`tm.close`) and its `remote_session_end` arm (`end_remote_session`, force passed through)
+mcp/tauri_proxy.rs | dispatch | agent | POST /ui-bridge/tauri/invoke, which any local process reaches: its `terminal_close` arm (`tm.close`), its `remote_session_end` arm (`end_remote_session`, force passed through), and its `terminal_migrate_session_account` arm, which reaches the Migrator's closes in `terminal/respawn_liveness.rs` — `hand_off`, `retire` and `end_failed` (exempt), `abort_for_closed_old` and `drop` (product) through `run_session_migration` → `migrate_session_off_runtime`
 
 # ── local closes
 commands/terminal.rs | terminal_close | webview | the plain `terminal_close` Tauri command — every webview close today, gestures included, until R0b-1's `operator_terminal_close` twin splits off the operator's
 commands/session.rs | session_close | webview | the `session_close` Tauri command (SessionContext `closeSession`): closes a registry session by id, which kills a PTY-hosted session's pane through its transport
 mcp/terminals.rs | close_terminal_handler | agent | DELETE /terminals/{id} — any local process; never the operator's tab close (N5-1)
+mcp/test_fixtures/pending_message_seam.rs | close_seam_terminal | agent | POST /ui-bridge/test/clear-injected and the seam's TTL (debug builds): closes only a pane POST /ui-bridge/test/open-bound-terminal opened, a bare shell no claude ever ran in
 mcp/steward.rs | reap_emptied_panes | exempt | no live claude in the pane: a steward pane already emptied of its claude (`steward_pane_is_emptied` over the process table), reaped before its kind restarts
 mcp/steward.rs | start_steward | exempt | a terminal never handed to a session: the steward pane just created, closed when its metadata could not be recorded, before the detached launch task types `claude`
 looping_agent_supervisor.rs | supervise_one | product | the looping-agent supervisor's Relaunch kills a live idle claude at a cycle boundary with no probe, and its loop continues in the fresh instance it spawns (state in the journal); the same fn also closes a tab whose process already EXITED (no live claude). NOT in architecture §3.8's inventory, so its door class is an open question for R0b-1 (Phase 15) to settle before doors are recorded at runtime
@@ -119,7 +119,10 @@ session/transport/claude_cli.rs | close | helper | transport.close(
 session/mod.rs | close_by_id | helper | close_by_id(
 agent_runtime.rs | run_continuation_terminal | exempt | a never-started gate-continuation pane: closes its coord registry row after the start verdict saw no session start; an External row (terminal panes register external), so it reaches no terminal
 agent_runtime.rs | run_condition_check_terminal | exempt | a never-started condition-check pane: closes its coord registry row after the start verdict saw no session start; External row — reaches no terminal
-commands/terminal/coord_wiring.rs | bind_registered_coord_session | exempt | the on-exit hook every terminal create door installs (Tauri command, invoke proxy, POST /terminals, steward start, backend spawn) closes the pane's coord registry row once the PTY has exited; External row — reaches no terminal
+commands/terminal/coord_wiring.rs | close_session | exempt | `SessionRegistry`'s `CoordExitTarget` arm: the ONE coord exit hook every terminal create door installs (Tauri command, invoke proxy, POST /terminals, steward start, backend spawn, relay remote create) and the boot sweep's holder-pane adoption closes the pane's coord registry row once the PTY has really exited — never on a handoff detach; External row — reaches no terminal
+commands/terminal/coord_wiring.rs | wire_coord_session_decided | exempt | closes the pane's coord registry row when its PTY exited between the create's liveness read and the bind's on-exit hook; External row — reaches no terminal
+commands/terminal/coord_wiring.rs | close_unbound_pane | exempt | closes the coord registry row of a pane that exited or was closed during the create's waits (the tenant decision, a resume probe), before any on-exit hook was installed, after draining its buffered output; External row — reaches no terminal
+commands/terminal.rs | adoption_bind_resumed | exempt | an adopted holder pane that really exited (its exit snapshot recorded) before its coord exit hook was installed: closes the coord registry row the adoption just resumed; External row — reaches no terminal
 
 # ── runner exit
 mcp/ai_session.rs | run_teardown | runner_exit | `TerminalManager::close_all` at shutdown, under the teardown budget (NC5-7)

@@ -30,8 +30,9 @@
 //! 4. Append each line to a per-agent log file AND POST to
 //!    `/agents/:agent_id/log` (Phase 5 endpoint).
 //! 5. Heartbeat the claim every 30s via `/claims/heartbeat`.
-//! 6. On subprocess exit, POST `spawn-failed` (non-zero) or
-//!    `spawn-complete` (clean exit). Restart up to 3× on crash.
+//! 6. `spawn-complete` once the child has started; on subprocess exit, POST
+//!    `spawn-failed` (non-zero, stopped, blocked) or `spawn-exited` (clean
+//!    exit, see [`terminal_report`]). Restart up to 3× on crash.
 //!
 //! ## Identity
 //!
@@ -84,7 +85,14 @@ use crate::continuation_spawn_readiness::{ClaimSent, DeferredStampPost};
 /// `launch_effort` / `launch_settings`) and how this runner applies it — plan
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` D6.
 mod launch_frame;
+mod pending_launches;
 use launch_frame::{AppliedLaunch, LaunchFrame, LaunchSeam};
+// The ACP arm of the headless continuation (plan
+// `2026-11-13-acp-client-lane-for-acp-native-clis`): request parsing, refusal,
+// skill inlining and the continuation verdict live beside this file so the
+// 23k-line runtime only carries the dispatch.
+mod acp_continuation;
+use acp_continuation::{deserialize_lenient_harness, HarnessRequest};
 
 // =============================================================================
 // Wire shapes (mirror of qontinui-coord/src/agents_spawn.rs)
@@ -174,6 +182,11 @@ pub struct LaunchPayload {
     /// [`LaunchFrame::resolve`], which drops any value outside the vocabularies.
     #[serde(flatten)]
     pub launch: LaunchFrame,
+    /// Same key and semantics as [`GateContinuationPayload::harness`], for the
+    /// `/agents/spawn` door: `{"acp": "<agent id>"}` runs the spawn under an ACP
+    /// agent.
+    #[serde(default, deserialize_with = "deserialize_lenient_harness")]
+    pub harness: Option<HarnessRequest>,
 }
 
 impl LaunchPayload {
@@ -253,6 +266,15 @@ pub struct GateContinuationPayload {
     /// The gate anchor that cleared (for logging / correlation).
     #[serde(default)]
     pub anchor_key: Option<String>,
+    /// Lowercase sha256 hex of the normalized skill + args of the work this
+    /// continuation carries (coord computes it; never of the hint). The
+    /// duplicate-anchor guard keys on `(anchor_key, work_identity)` so two
+    /// gates sharing a `(unit, phase)` anchor but carrying DIFFERENT work both
+    /// spawn. Absent on a coord that predates it - that frame alone falls back
+    /// to anchor-only dedup, and its deferral stamp says so
+    /// ([`duplicate_anchor_stamp_reason`]).
+    #[serde(default)]
+    pub work_identity: Option<String>,
     /// Intent-derived display name coord stamps for this spawn (e.g.
     /// `post-merge-runner#1863`). Becomes `claude --name`, the tab title and the
     /// commit `Session-Name` trailer. Absent on a coord that predates it.
@@ -374,6 +396,35 @@ pub struct GateContinuationPayload {
     /// [`LaunchFrame::resolve`], which drops any value outside the vocabularies.
     #[serde(flatten)]
     pub launch: LaunchFrame,
+    /// The harness this continuation asks to run under: `{"acp": "<agent id>"}`
+    /// runs the HEADLESS arm under that ACP agent (`acp_agents` setting) instead
+    /// of `claude -p`. Absent = Claude, which is every coord that predates the
+    /// key.
+    ///
+    /// **Without this field an older runner drops the key silently** — this
+    /// struct has no `deny_unknown_fields` — and would run Claude where an ACP
+    /// agent was asked for. That hole is closed on the placement side instead:
+    /// coord implies `required_capabilities += ["acp:<id>"]` from the same
+    /// key, and a runner too old to read it advertises no `acp:*` token, so it
+    /// is never placed.
+    ///
+    /// Lenient in ONE direction only: an unreadable value is carried as
+    /// [`HarnessRequest::Unreadable`] and REFUSED (`spawn_failed:
+    /// harness_unreadable: ...`), never read as "no harness".
+    #[serde(default, deserialize_with = "deserialize_lenient_harness")]
+    pub harness: Option<HarnessRequest>,
+    /// The `dispatched_at` coord served beside this row in
+    /// `pending-continuations` — the dispatch EPISODE the consume record names
+    /// (plan `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
+    /// D1 correction). Stamped by [`poll_pending_continuations`] only, and
+    /// echoed verbatim on the outcome post.
+    ///
+    /// `serde(skip)`, never read off the frame: a WS frame's own keys are not
+    /// the row's `continuation_dispatched_at`, and a mismatched value would make
+    /// coord's episode guard drop a genuine record. `None` (every WS delivery)
+    /// omits the field, which is coord's pre-guard behaviour.
+    #[serde(skip)]
+    pub dispatched_at: Option<String>,
 }
 
 /// The typed half of coord's re-delivery annotation. See
@@ -1130,9 +1181,11 @@ fn agent_log_path(agent_id: uuid::Uuid) -> Option<PathBuf> {
 /// `coord_url` — the shipped end-user configuration — the gate passed, then
 /// this returned `None`, the subscriber loop exited `Ok(())`, and
 /// `spawn_supervised_forever` read that as a restart. The result was a
-/// permanent 5s→300s respawn loop with agent-spawn delivery dead (there is no
-/// poll backstop for `events.agent.spawn_requested`) while the logs claimed
-/// the runtime was up. The gate and the resolver must read the same fact.
+/// permanent 5s→300s respawn loop with agent-spawn push delivery dead while the
+/// logs claimed the runtime was up. (A launch published in that state is now
+/// recovered by the `pending-launches` replay, [`pending_launches`], on the
+/// backstop tick; the push path still has to come back for the fast path.) The
+/// gate and the resolver must read the same fact.
 ///
 /// [`connected_coord_base`] hands back the coord HTTP base with any `/ws`
 /// suffix already stripped by `profiles::coord_ws_to_http` (so the shipped
@@ -1573,7 +1626,8 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 20;
 /// once replay backstop for Fix (c)'s lost-frame defect: the WS is the fast
 /// path, the poll is the catch-up. Dedup against the process-wide
 /// [`dispatched_gate_ids`] set keeps a frame delivered by BOTH paths from
-/// double-spawning.
+/// double-spawning. The same pass replays coord-dispatched AGENT launches
+/// ([`pending_launches`]), deduped by `agent_id` at [`deliver_launch`].
 async fn connect_and_pump(
     ws_url: &str,
     device_id: uuid::Uuid,
@@ -1727,7 +1781,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
                 }
             } else {
                 match parse_envelope_payload(&value) {
-                    Some(payload) => spawn_run_task(payload),
+                    Some(payload) => spawn_live_launch(payload),
                     None => {
                         warn!(
                         "agent_runtime: spawn envelope on {channel} had no parseable payload/body"
@@ -1763,7 +1817,7 @@ async fn handle_message(txt: &str, device_id: uuid::Uuid) -> anyhow::Result<()> 
         if payload.target_device_id != device_id {
             return Ok(());
         }
-        spawn_run_task(payload);
+        spawn_live_launch(payload);
     }
     Ok(())
 }
@@ -1924,12 +1978,18 @@ impl Drop for LaunchStop {
 ///
 /// The duplicate check and the insert happen under ONE hold of the
 /// [`agent_stops`] lock, so two deliveries of the same agent_id cannot both
-/// register. `None` means the agent_id is already live on this runner (coord
-/// re-dispatches on reconnect): the caller must not start it and must not
-/// report it, because the original run is alive. The entry lives exactly as
-/// long as the returned guard, which outlives the launch's admitted slot — so
-/// an agent_id holding a slot always holds an entry, and this check alone is
-/// the launch path's duplicate gate.
+/// register. `None` means the agent_id is already registered on this runner
+/// (coord re-dispatches on reconnect, and the `pending-launches` replay
+/// re-lists a row until its `consumed` lands): the caller must not start it
+/// and must not report it, because the original delivery owns it.
+///
+/// The entry is held from delivery until the run task has fully settled what
+/// it owes coord: a refusal's `spawn-failed` report (delivered or spooled), and
+/// for a launch that started, its `consumed` ack (delivered, refused, or
+/// spooled). So a second delivery can never slip in between a launch's end and
+/// its report reaching coord or the spool; after the entry is released, a
+/// spooled `consumed` bars the agent ([`deliver_launch`]) and a spooled refusal
+/// is withdrawn by any later admission of it.
 fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
     let mut stops = lock_recover(agent_stops(), "agent_stops");
     if stops.contains_key(&agent_id) {
@@ -1943,6 +2003,324 @@ fn register_launch_stop(agent_id: uuid::Uuid) -> Option<LaunchStop> {
         token,
         cancel,
     })
+}
+
+/// What this process knows about one ADMITTED launch, from admission until its
+/// run task ends: whether its agent process has started (the only state in
+/// which `consumed` may be sent), and whether that ack has been SETTLED —
+/// delivered, refused by coord, spooled, or lost with no store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AdmittedLaunch {
+    started: bool,
+    ack_settled: bool,
+}
+
+/// The launches this process has ADMITTED and whose run task has not yet
+/// ended. A refused, load-deferred or drain-stopped launch is never recorded.
+///
+/// Bounded (review findings A2, A4, A5): an entry is removed in exactly one
+/// place, [`note_launch_run_ended`], when the run task ends — whatever became
+/// of the ack, and whether or not the launch ever started — while the launch's
+/// stop entry is still held. Nothing else removes one, so no late ack answer
+/// can reopen a window. Past the run's end, the duty to bar a re-launch belongs
+/// to coord's closed ledger row or, until it is closed, to the spooled ack.
+#[allow(clippy::type_complexity)]
+fn admitted_launches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>> {
+    static ADMITTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AdmittedLaunch>>,
+    > = std::sync::OnceLock::new();
+    ADMITTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record that `agent_id` was admitted. Called while the launch's stop entry
+/// is held (see [`register_launch_stop`]).
+fn note_launch_admitted(agent_id: uuid::Uuid) {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .entry(agent_id)
+        .or_default();
+}
+
+/// Apply `update` to an admitted entry. No-op for an id not recorded.
+fn update_admitted(agent_id: uuid::Uuid, update: impl FnOnce(&mut AdmittedLaunch)) {
+    if let Some(entry) = lock_recover(admitted_launches(), "admitted_launches").get_mut(&agent_id) {
+        update(entry);
+    }
+}
+
+/// The admitted launch's agent process has spawned for the first time.
+fn note_launch_started(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.started = true);
+}
+
+/// The started launch's `consumed` ack has settled, whatever the outcome.
+fn note_launch_ack_settled(agent_id: uuid::Uuid) {
+    update_admitted(agent_id, |e| e.ack_settled = true);
+}
+
+/// Has the admitted `agent_id` started? `false` for an id not recorded.
+fn launch_has_started(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .get(&agent_id)
+        .is_some_and(|e| e.started)
+}
+
+/// Is an ack still owed and unsettled for `agent_id` — started, not settled?
+fn launch_ack_pending(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches")
+        .get(&agent_id)
+        .is_some_and(|e| e.started && !e.ack_settled)
+}
+
+/// The admitted launch's run task is done: remove its entry (and any
+/// supersession mark). The ONLY removal (see [`admitted_launches`]); called
+/// while the stop entry is still held.
+fn note_launch_run_ended(agent_id: uuid::Uuid) {
+    let mut admitted = lock_recover(admitted_launches(), "admitted_launches");
+    let ended = admitted.remove(&agent_id);
+    lock_recover(superseded_launches(), "superseded_launches").remove(&agent_id);
+    drop(admitted);
+    if ended.is_some_and(|e| e.started) {
+        note_launch_recently_ended(agent_id, std::time::Instant::now());
+    }
+}
+
+/// How long a STARTED launch whose run has ended stays barred from a fresh
+/// delivery ([`deliver_launch`]). Covers the window in which coord may still
+/// list or re-publish it — an ack still in the drain, a ledger row not yet
+/// read as closed — without holding the id forever.
+const RECENT_END_BAR: Duration = Duration::from_secs(600);
+
+/// Started launches whose run ended within [`RECENT_END_BAR`], with when.
+fn recently_ended_launches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>> {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    RECENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Is an end at `ended_at` still inside the bar at `now`?
+fn recent_end_bars(ended_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(ended_at) < RECENT_END_BAR
+}
+
+/// Record a started launch's run end, pruning ends already past the bar.
+fn note_launch_recently_ended(agent_id: uuid::Uuid, now: std::time::Instant) {
+    let mut recent = lock_recover(recently_ended_launches(), "recently_ended_launches");
+    recent.retain(|_, ended_at| recent_end_bars(*ended_at, now));
+    recent.insert(agent_id, now);
+}
+
+/// Did `agent_id` start and end its run on this runner within the bar?
+fn launch_recently_ended(agent_id: uuid::Uuid) -> bool {
+    let now = std::time::Instant::now();
+    lock_recover(recently_ended_launches(), "recently_ended_launches")
+        .get(&agent_id)
+        .is_some_and(|ended_at| recent_end_bars(*ended_at, now))
+}
+
+/// Launches coord SUPERSEDED while this runner was starting them late (it had
+/// read them as not started and revoked their tokens). Held until the run
+/// task ends, so the run's stop path and tree cleanup read it.
+fn superseded_launches() -> &'static std::sync::Mutex<std::collections::HashSet<uuid::Uuid>> {
+    static SUPERSEDED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
+    > = std::sync::OnceLock::new();
+    SUPERSEDED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// coord superseded `agent_id`'s launch (`why` names the answer that said so:
+/// `spawn-complete`'s 409 or `consumed`'s `already_refused`). Mark it, log it,
+/// and stop the agent through the coord-stop path: its stop token is
+/// cancelled, so the run loop kills the child and does not restart, and the
+/// launch's trees are then removed as for a refused launch.
+///
+/// Acts ONLY while the launch is admitted — between its admission and the end
+/// of its run task, the span its registration is held for — so the mark is
+/// never permanent and never cancels a later registration of the same id. The
+/// admitted lock is held across the mark and the stop request, so this cannot
+/// interleave with [`note_launch_run_ended`]. Returns whether it acted.
+fn note_launch_superseded(agent_id: uuid::Uuid, why: &str) -> bool {
+    let admitted = lock_recover(admitted_launches(), "admitted_launches");
+    if !admitted.contains_key(&agent_id) {
+        info!(
+            "agent_runtime: agent_id={agent_id}: coord closed the launch ({why}), but it is not admitted on this runner — nothing to stop"
+        );
+        return false;
+    }
+    lock_recover(superseded_launches(), "superseded_launches").insert(agent_id);
+    let running_here = request_agent_stop(agent_id);
+    drop(admitted);
+    warn!(
+        "agent_runtime: agent_id={agent_id} SUPERSEDED by coord ({why}) — it read the launch as not started and revoked its tokens; stopping the agent (running_here={running_here})"
+    );
+    true
+}
+
+/// The drain's hook for a SPOOLED `consumed` ack that coord answered
+/// `already_refused`: stop the agent only when this process holds a live
+/// registration for it (an admitted launch whose run task has not ended).
+/// An ack spooled by an earlier process, or whose run already ended, has no
+/// agent here to stop and is dropped. Returns whether it acted.
+pub(crate) fn on_spooled_ack_superseded(agent_id: uuid::Uuid) -> bool {
+    let registered = lock_recover(agent_stops(), "agent_stops").contains_key(&agent_id);
+    registered
+        && note_launch_superseded(agent_id, "a spooled consumed ack answered already_refused")
+}
+
+/// The stop reason a launch coord closed carries, wherever its run loop sees
+/// the stop.
+const COORD_CLOSED_LAUNCH_REASON: &str =
+    "coord had closed this launch (superseded, refused or reclaimed)";
+
+/// Did coord supersede `agent_id`'s launch during its current run?
+fn launch_was_superseded(agent_id: uuid::Uuid) -> bool {
+    lock_recover(superseded_launches(), "superseded_launches").contains(&agent_id)
+}
+
+/// Is `agent_id` recorded as admitted (its run task not yet ended)?
+#[cfg(test)]
+fn launch_was_admitted(agent_id: uuid::Uuid) -> bool {
+    lock_recover(admitted_launches(), "admitted_launches").contains_key(&agent_id)
+}
+
+/// How long a run task that has ended waits for its started launch's
+/// `consumed` ack to settle before releasing its stop entry. The settle is
+/// bounded by three 5 s POSTs and 6 s of backoff, so this only waits out an
+/// ack still in flight from a run that ended within seconds of starting.
+const LAUNCH_ACK_SETTLE_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait (bounded by `limit`) until `agent_id` owes no unsettled ack. Polls the
+/// admitted entry; returns at once for a launch that never started.
+async fn await_launch_ack_settled(agent_id: uuid::Uuid, limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    while launch_ack_pending(agent_id) {
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                "agent_runtime: agent_id={agent_id}'s consumed ack had not settled {}s after its run ended; releasing the launch anyway",
+                limit.as_secs()
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Which delivery carried a coord agent launch to [`spawn_run_task`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchDelivery {
+    /// The `events.agent.spawn_requested.<device_id>` WS frame.
+    LiveFrame,
+    /// A `GET /coord/agents/pending-launches` row ([`pending_launches`]).
+    PendingReplay,
+}
+
+impl LaunchDelivery {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LiveFrame => "live frame",
+            Self::PendingReplay => "pending-launches replay",
+        }
+    }
+}
+
+/// What [`deliver_launch`] did with one delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchDeliveryOutcome {
+    /// Registered and handed to `start`: this delivery owns the launch.
+    Started,
+    /// Another delivery of the same agent_id is registered and has not
+    /// started its agent (being authorized, held by the drain, materialising,
+    /// or settling a refusal report). Left untouched, and owed no ack.
+    InFlight,
+    /// Another delivery of the same agent_id is registered and its agent
+    /// process has started. Not launched again; the caller re-sends `consumed`.
+    Running,
+    /// A `consumed` ack for this agent_id is waiting in the spool: it started
+    /// on this device (in this process or before a restart) and coord has not
+    /// yet been told. Not launched again.
+    AckSpooled,
+    /// This agent_id started and ended its run on this runner within
+    /// [`RECENT_END_BAR`]. Not launched again, and owed no ack.
+    RecentlyEnded,
+}
+
+/// The ONE dedupe seam both deliveries of a coord agent launch go through.
+/// `ack_spooled` is whether the spool holds an undelivered `consumed` for this
+/// agent (read by the caller: once per pass for the replay, per frame for the
+/// live path). Only when it does not, and the agent_id registers
+/// ([`register_launch_stop`]), is the payload handed to `start`. A live frame
+/// and a replayed `pending-launches` row for one agent_id therefore launch
+/// once, whichever arrives first, however close together, and across a
+/// restart while the ack is spooled. Synchronous and free of I/O, so the dedupe
+/// is tested exactly as both paths run it.
+///
+/// Both bars — `ack_spooled` and the recent-end bar — are applied only AFTER
+/// the registration succeeds, and a delivery they bar drops it again. A run
+/// task records its end, and settles (and if need be spools) its ack, while it
+/// still holds its registration, so a delivery that registers after that
+/// release always sees the record. `ack_spooled` may come from a snapshot taken
+/// earlier in the pass; an ack spooled after that snapshot belongs to a launch
+/// that started, which the recent-end bar (read here, after registering)
+/// covers for [`RECENT_END_BAR`].
+fn deliver_launch<S>(
+    payload: LaunchPayload,
+    delivery: LaunchDelivery,
+    ack_spooled: bool,
+    start: S,
+) -> LaunchDeliveryOutcome
+where
+    S: FnOnce(LaunchPayload, LaunchStop),
+{
+    let agent_id = payload.agent_id;
+    match register_launch_stop(agent_id) {
+        // Registered first, then barred: both bars are read while THIS
+        // delivery holds the registration, so neither can race a run task that
+        // records its end (or spools its ack) and then drops its own
+        // registration — a run releases only after both are recorded.
+        Some(registration) if ack_spooled => {
+            drop(registration);
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} already started on this device (its consumed ack is spooled, awaiting delivery) — not launched again",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::AckSpooled
+        }
+        Some(registration) if launch_recently_ended(agent_id) => {
+            drop(registration);
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} started and ended on this runner within the last {}s — not launched again",
+                delivery.label(),
+                RECENT_END_BAR.as_secs()
+            );
+            LaunchDeliveryOutcome::RecentlyEnded
+        }
+        Some(registration) => {
+            info!(
+                "agent_runtime: spawn-request received agent_id={} worktrees={} via {}",
+                agent_id,
+                payload.worktrees.len(),
+                delivery.label()
+            );
+            start(payload, registration);
+            LaunchDeliveryOutcome::Started
+        }
+        None if launch_has_started(agent_id) => {
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is already running on this runner — not launched again",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::Running
+        }
+        None => {
+            info!(
+                "agent_runtime: coord spawn-request agent_id={agent_id} via {} is a duplicate delivery of a launch already registered on this runner — ignored, original left untouched",
+                delivery.label()
+            );
+            LaunchDeliveryOutcome::InFlight
+        }
+    }
 }
 
 /// Per-agent teardown owed once a launch has been ADMITTED (it may have
@@ -2056,26 +2434,40 @@ where
     }
 }
 
-fn spawn_run_task(payload: LaunchPayload) {
+fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery, ack_spooled: bool) {
+    // A DUPLICATE delivery of a launch this runner already holds is refused in
+    // [`deliver_launch`], atomically with the stop registration: a second
+    // insert would overwrite the live run's stop token and make it
+    // unstoppable. It is NOT reported as spawn-failed: the original delivery
+    // owns the launch, and a failure post would tell coord otherwise. A
+    // delivery of a launch whose agent is RUNNING re-sends `consumed`, so a
+    // lost ack is healed by the next replay pass rather than re-listed.
     let agent_id = payload.agent_id;
-    info!(
-        "agent_runtime: spawn-request received agent_id={} worktrees={}",
-        agent_id,
-        payload.worktrees.len()
-    );
-    // A DUPLICATE delivery of a launch this runner is already running (coord
-    // re-dispatches on reconnect) is refused HERE, atomically with the stop
-    // registration: a second insert would overwrite the live run's stop token
-    // and make it unstoppable. It is NOT reported as spawn-failed: the original
-    // run is alive, and a failure post would tell coord otherwise.
-    let Some(stop_registration) = register_launch_stop(agent_id) else {
-        info!(
-            "agent_runtime: coord spawn-request agent_id={agent_id} is a duplicate delivery \
-             of a launch already live or finishing on this runner — ignored, original run \
-             left untouched"
-        );
-        return;
-    };
+    let outcome = deliver_launch(payload, delivery, ack_spooled, start_launch_task);
+    if outcome == LaunchDeliveryOutcome::Running {
+        // One live attempt and no spool: the start already settled (and, if it
+        // had to, spooled) this ack; this only shortcuts a lost one.
+        tokio::spawn(async move {
+            if pending_launches::post_launch_consumed(agent_id).await == ConsumedAnswer::Superseded
+            {
+                note_launch_superseded(agent_id, "consumed answered already_refused");
+            }
+        });
+    }
+}
+
+/// A live `spawn_requested` frame's launch: reads the spool for this one agent
+/// (live frames are rare enough to read it per frame), then the shared seam.
+fn spawn_live_launch(payload: LaunchPayload) {
+    let spooled = pending_launches::spooled_ack_agents_now();
+    let ack_spooled = spooled.contains(&payload.agent_id);
+    spawn_run_task(payload, LaunchDelivery::LiveFrame, ack_spooled);
+}
+
+/// The run task for a launch [`deliver_launch`] registered: authorize (holding
+/// through a drain), admit under machine load, ack `consumed`, run.
+fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
+    let agent_id = payload.agent_id;
     let stop = stop_registration.cancel.clone();
     tokio::spawn(async move {
         // Owned by the task: its drop removes the stop entry on every exit
@@ -2146,8 +2538,9 @@ fn spawn_run_task(payload: LaunchPayload) {
                 authz.reason().unwrap_or("no reason recorded")
             );
             warn!("agent_runtime: coord spawn-request agent_id={agent_id} NOT launched — {reason}");
-            drop(stop_registration);
-            // Report a TERMINAL outcome to coord. `run_agent_subprocess` is the
+            // Report a TERMINAL outcome to coord, and only THEN release the
+            // registration: until the report is delivered or spooled a second
+            // delivery of this agent reads `InFlight` rather than racing it. `run_agent_subprocess` is the
             // only thing that posts spawn_complete/spawn_failed, so returning
             // silently would leave coord's agent row in `spawning` forever and
             // re-dispatch the same request on every reconnect — an endless
@@ -2156,6 +2549,7 @@ fn spawn_run_task(payload: LaunchPayload) {
             // it, and here is why". (A LOAD refusal, below, is not standing and
             // is reported differently.)
             report_spawn_failed(agent_id, &reason, None, 0, None).await;
+            drop(stop_registration);
             return;
         }
         // Machine-load backstop (plan
@@ -2186,10 +2580,31 @@ fn spawn_run_task(payload: LaunchPayload) {
                 "agent_runtime: coord spawn-request agent_id={agent_id} deferred under \
                  machine load, NOT launched — {reason}"
             );
-            drop(stop_registration);
+            // Settled (delivered or spooled) BEFORE the registration is
+            // released, so a second delivery cannot start between the two;
+            // a later admission withdraws the spooled report.
             report_launch_deferral(agent_id, &reason).await;
+            drop(stop_registration);
             return;
         }
+        // ADMITTED. Recorded while the stop entry is still held, so no later
+        // delivery of this agent_id — live frame or replay — launches it again
+        // in this process (`register_launch_stop`). Any refusal of this agent
+        // spooled earlier (a `deferred_load:` report still in the outbox) is
+        // withdrawn: it is superseded, and replaying it now would tell coord a
+        // running agent never started (review finding A2).
+        //
+        // The `consumed` ack is NOT sent here. Admission is not a start: the
+        // worktree materialisation inside `run_agent_subprocess` is where most
+        // launches fail (12 of 21 in Phase 0, coord finding
+        // cb6af09b-4c16-4e75-85b5-aff1474b9e77), that failure must reach coord
+        // as `spawn-failed`, and coord ignores a `spawn-failed` that arrives
+        // after `consumed`. The ack
+        // is sent from `run_agent_subprocess` once the agent process has
+        // actually spawned ([`ack_launch_started`]).
+        note_launch_admitted(agent_id);
+        let spool = crate::session::closeout_spool::global();
+        withdraw_spooled_refusals(agent_id, spool.as_deref());
         // Armed from admission on: `run_agent_subprocess` may register a proxy
         // nonce, a live agent token and daemons, and a panic inside it must not
         // leak them. See [`AgentRunTeardown`].
@@ -2204,8 +2619,171 @@ fn spawn_run_task(payload: LaunchPayload) {
         // registering; otherwise it could strip a newer run's token, nonces and
         // daemons.
         drop(teardown);
+        // Still under the stop entry: a started launch's `consumed` ack must
+        // settle (delivered, refused or spooled) before the registration goes,
+        // then the admitted entry is removed — its only removal.
+        await_launch_ack_settled(agent_id, LAUNCH_ACK_SETTLE_WAIT).await;
+        note_launch_run_ended(agent_id);
         drop(stop_registration);
     });
+}
+
+/// Settle the launch-ledger `consumed` ack for a launch that has STARTED: its
+/// worktrees are materialised and its agent process has spawned (the point the
+/// `spawn-complete` report also marks). Bounded retry, then the durable spool
+/// ([`settle_launch_consumed`]); whatever the outcome, the admitted entry is
+/// marked settled so the run task's end can release the launch.
+///
+/// Only ever called from `run_agent_subprocess` on the first successful spawn —
+/// never at admission. coord treats `consumed` as final and ignores a later
+/// `spawn-failed`, so an ack sent before the start would swallow a
+/// materialisation failure (a worktree `add` refused with `invalid reference`
+/// was 12 of 21 launch failures in the plan's Phase 0 — coord finding
+/// `cb6af09b-4c16-4e75-85b5-aff1474b9e77`, from coord CloudWatch
+/// 2026-11-16..30), which must instead reach coord as `spawn-failed`.
+async fn ack_launch_started(agent_id: uuid::Uuid) {
+    note_launch_started(agent_id);
+    let spool = crate::session::closeout_spool::global();
+    let ack = settle_launch_consumed(
+        agent_id,
+        LAUNCH_CONSUMED_ATTEMPTS,
+        launch_deferral_retry_delay,
+        || pending_launches::post_launch_consumed(agent_id),
+        spool.as_deref(),
+    )
+    .await;
+    debug!("agent_runtime: agent_id={agent_id} consumed ack settled: {ack:?}");
+    on_ack_settled(agent_id, ack);
+}
+
+/// Record a settled ack, and stop the agent when coord answered that it had
+/// already superseded the launch.
+fn on_ack_settled(agent_id: uuid::Uuid, ack: LaunchAckSettlement) {
+    if ack == LaunchAckSettlement::Superseded {
+        note_launch_superseded(agent_id, "consumed answered already_refused");
+    }
+    note_launch_ack_settled(agent_id);
+}
+
+/// Live attempts for a started launch's `consumed` ack before it is spooled.
+/// The same bound (and 2 s / 4 s backoff) as a launch deferral report: at most
+/// three 5 s POSTs and 6 s of backoff, off the spawn path.
+const LAUNCH_CONSUMED_ATTEMPTS: u32 = 3;
+
+/// One `consumed` POST's answer
+/// ([`pending_launches::post_launch_consumed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumedAnswer {
+    /// 2xx: the ledger row is closed.
+    Delivered,
+    /// 2xx `already_refused`: coord superseded the launch. Not a delivery.
+    Superseded,
+    /// 404/409/422, or 403 naming `not_target_device`: coord's verdict on the
+    /// ack.
+    Rejected,
+    /// Anything else: retry, then spool.
+    Undelivered,
+}
+
+/// What finally became of an admitted launch's `consumed` ack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAckSettlement {
+    /// coord took it (2xx): the ledger row is closed.
+    Delivered,
+    /// coord answered `already_refused`: it superseded this launch. Never
+    /// retried, never spooled, never counted as delivered; the agent is
+    /// stopped ([`note_launch_superseded`]).
+    Superseded,
+    /// coord refused it — a 404 (a coord predating the ledger has no route),
+    /// 409, 422, or a 403 naming `not_target_device`. Its verdict; never
+    /// spooled.
+    Rejected,
+    /// Undelivered after every live attempt and written to the session outbox;
+    /// the `CoordSync` drain delivers it, and until then it bars a re-launch
+    /// across a restart.
+    Spooled,
+    /// Undelivered and no durable store (no spool installed, or its write
+    /// failed). Logged at warn.
+    Lost,
+}
+
+/// Post the `consumed` ack up to `attempts` times (retrying only the
+/// undelivered class), then settle it: still UNDELIVERED → spooled
+/// ([`crate::session::launch_consumed_spool`]). Never a single fire-and-forget
+/// POST: an ack that is neither delivered nor durably kept is what lets a
+/// restarted runner launch the same agent again.
+async fn settle_launch_consumed<P, Fut>(
+    agent_id: uuid::Uuid,
+    attempts: u32,
+    retry_delay: fn(u32) -> Duration,
+    mut post: P,
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+) -> LaunchAckSettlement
+where
+    P: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ConsumedAnswer>,
+{
+    let mut outcome = ConsumedAnswer::Undelivered;
+    for attempt in 0..attempts {
+        outcome = post().await;
+        if outcome != ConsumedAnswer::Undelivered {
+            break;
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(retry_delay(attempt)).await;
+        }
+    }
+    match outcome {
+        ConsumedAnswer::Delivered => LaunchAckSettlement::Delivered,
+        ConsumedAnswer::Superseded => LaunchAckSettlement::Superseded,
+        ConsumedAnswer::Rejected => LaunchAckSettlement::Rejected,
+        ConsumedAnswer::Undelivered => {
+            let Some(spool) = spool else {
+                warn!(
+                    "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) and NO durable spool is installed — a runner restart before coord hears it may re-launch this agent"
+                );
+                return LaunchAckSettlement::Lost;
+            };
+            match crate::session::launch_consumed_spool::spool_launch_consumed(spool, agent_id) {
+                Ok(spooled) => {
+                    warn!(
+                        "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) — spooled to the session outbox (lane {}, seq {}); the coord drain delivers it",
+                        spooled.session_id, spooled.seq
+                    );
+                    LaunchAckSettlement::Spooled
+                }
+                Err(e) => {
+                    warn!(
+                        "agent_runtime: launch consumed agent_id={agent_id} NOT delivered after {attempts} attempt(s) and the outbox spool FAILED ({e}) — a runner restart before coord hears it may re-launch this agent"
+                    );
+                    LaunchAckSettlement::Lost
+                }
+            }
+        }
+    }
+}
+
+/// Withdraw any spooled `spawn-failed` report for an agent being admitted
+/// ([`crate::session::spawn_report_spool::withdraw_spawn_failed`]). Best
+/// effort: a failed withdraw is logged and the stale report may still reach
+/// coord. coord's rule that `refused_at` is stamped only while `consumed_at` is
+/// unset helps only if this launch's `consumed` lands first.
+fn withdraw_spooled_refusals(
+    agent_id: uuid::Uuid,
+    spool: Option<&crate::session::closeout_spool::CloseoutSpool>,
+) {
+    let Some(spool) = spool else {
+        return;
+    };
+    match crate::session::spawn_report_spool::withdraw_spawn_failed(spool, agent_id) {
+        Ok(0) => {}
+        Ok(n) => info!(
+            "agent_runtime: agent_id={agent_id} admitted — withdrew {n} spooled spawn-failed report(s) it supersedes"
+        ),
+        Err(e) => warn!(
+            "agent_runtime: agent_id={agent_id} admitted, but withdrawing its spooled spawn-failed report(s) failed ({e})"
+        ),
+    }
 }
 
 // =============================================================================
@@ -2223,8 +2801,9 @@ fn spawn_run_task(payload: LaunchPayload) {
 struct PendingContinuation {
     gate_id: uuid::Uuid,
     payload: GateContinuationPayload,
+    /// Threaded onto the payload ([`GateContinuationPayload::dispatched_at`])
+    /// so the outcome post names the episode it consumes.
     #[serde(default)]
-    #[allow(dead_code)]
     dispatched_at: Option<String>,
     /// Coord's `coord.gates.continuation_spawn_attempts` for this row: the
     /// counter coord's re-drive CAS (`continuation_spawn_retry::REDRIVE_SQL`)
@@ -2404,6 +2983,11 @@ struct ContinuationConsumedBody {
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_code_session_id: Option<String>,
+    /// The dispatch episode ([`GateContinuationPayload::dispatched_at`]),
+    /// echoed verbatim on the OUTCOME shape only; coord records nothing (200,
+    /// null echo) when it names a different episode than the row's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<String>,
 }
 
 impl ContinuationConsumedBody {
@@ -2414,6 +2998,7 @@ impl ContinuationConsumedBody {
             outcome: None,
             detail: None,
             claude_code_session_id: None,
+            dispatched_at: None,
         }
     }
 
@@ -2435,7 +3020,15 @@ impl ContinuationConsumedBody {
             outcome: Some(outcome.wire()),
             detail,
             claude_code_session_id,
+            dispatched_at: None,
         }
+    }
+
+    /// Name the dispatch episode this outcome consumes (`None` = unknown,
+    /// omitted from the body).
+    fn at_episode(mut self, dispatched_at: Option<String>) -> Self {
+        self.dispatched_at = dispatched_at;
+        self
     }
 }
 
@@ -2480,6 +3073,38 @@ enum SpawnDecision {
     SkipRerouted {
         target_device_id: Option<uuid::Uuid>,
     },
+    /// Claim refused (HTTP 409 `{"error":"already_consumed","consumed_by",
+    /// "consumed_at","consumed_outcome"}`) → ANOTHER device already claimed
+    /// this continuation, and our claim is the loser's (typically a replayed
+    /// frame this device still held). The row is consumed on coord and belongs
+    /// to that device: SKIP the spawn, post NO outcome (coord's `consumed_by`
+    /// guard would refuse it) and NO deferral (coord stamps a deferral only on
+    /// an unconsumed row), and SEAL the local dispatch attempt exactly as the
+    /// [`SpawnDecision::Spawn`] arm does, so no replayed copy of this attempt
+    /// spawns. A legitimate coord re-drive (which increments the attempt) is
+    /// claimed afresh by the poll row at that newer attempt; a WS frame
+    /// carries no retry, so it claims at attempt 0, meets the seal and is
+    /// dropped, and the re-drive lands up to one backstop poll tick later —
+    /// the same as after an accepted `Spawn` seal. Carries the consumer device when the body names
+    /// one as a UUID, for the INFO log only.
+    ///
+    /// Plan `2026-11-21-a-continuation-claim-from-a-second-device-is-answered-consumed-so-both-devices-spawn`,
+    /// D2.
+    SkipAlreadyConsumed { consumed_by: Option<uuid::Uuid> },
+    /// Claim refused (HTTP 409 with a JSON body whose `error` is a string this
+    /// build does not name — `expired`, or any refusal coord adds later) → every 409 the consume route answers is a refusal by
+    /// contract, so a structured one this build cannot name is still a
+    /// refusal: SKIP the spawn, post NO outcome and NO deferral, and RELEASE
+    /// the local dispatch claim, because the row's state behind an unnamed
+    /// refusal is unknown and coord's stall watcher, not the runner, owns a row
+    /// that is refused forever. Carries the `error` string for the WARN log.
+    /// An empty or non-JSON 409 is NOT this: the runner cannot tell a refusal
+    /// from a proxy or transport artefact there, so it stays
+    /// [`SpawnDecision::SpawnDespiteClaimError`].
+    ///
+    /// Plan `2026-11-21-a-continuation-claim-from-a-second-device-is-answered-consumed-so-both-devices-spawn`,
+    /// D3.
+    SkipRefused { error: String },
     /// Claim refused (HTTP 409 `{"error":"wrong_device","target_device_id"}`)
     /// → the continuation is `pin: "strict"` and this device is NOT its pin:
     /// "this device or nothing", for work that is local to the pinned device
@@ -2533,7 +3158,7 @@ impl SpawnDecision {
 /// PURE: fold the device drain into a claim decision. Only the "spawn anyway"
 /// arm changes; a clean `Spawn` (coord accepted the claim while the drain was
 /// clear enough to reach it) and every coord refusal (`SkipCancelled`,
-/// `SkipSuperseded`, `SkipRerouted`, `SkipWrongDevice`) are left alone — a refusal spawns nothing,
+/// `SkipSuperseded`, `SkipRerouted`, `SkipAlreadyConsumed`, `SkipRefused`, `SkipWrongDevice`) are left alone — a refusal spawns nothing,
 /// so there is nothing for the drain to pause.
 #[cfg(test)]
 fn apply_drain_to_claim(
@@ -2623,12 +3248,24 @@ fn continuation_drain_admission_for(
 ///   [`SpawnDecision::SkipRerouted`] (new target from `target_device_id`, when
 ///   it parses as a UUID). Without this arm the rerouted refusal fell into the
 ///   "any other 409" spawn-anyway branch below and double-spawned.
+/// - 409 with a JSON body whose `error == "already_consumed"` →
+///   [`SpawnDecision::SkipAlreadyConsumed`] (consumer from `consumed_by`, when
+///   it parses as a UUID). Another device won the first-claim-wins race.
 /// - 409 with a JSON body whose `error == "wrong_device"` →
 ///   [`SpawnDecision::SkipWrongDevice`] (the pin from `target_device_id`, when
 ///   it parses as a UUID): a strict-pinned continuation claimed from a device
 ///   that is not its pin.
-/// - any other status (incl. a 409 that is NONE of those shapes) →
-///   [`SpawnDecision::SpawnDespiteClaimError`] (availability over consistency).
+/// - 409 with a JSON body whose `error` is any OTHER string (`expired`, a
+///   refusal coord adds later) →
+///   [`SpawnDecision::SkipRefused`]. Every 409 on the consume route is a
+///   refusal by contract, so an unnamed structured one is still a refusal.
+/// - 409 with an empty / non-JSON body, or a JSON body with no string `error`,
+///   and any other non-2xx status → [`SpawnDecision::SpawnDespiteClaimError`]
+///   (availability over consistency: the runner cannot tell a refusal from a
+///   proxy or transport artefact there).
+///
+/// Plan `2026-11-21-a-continuation-claim-from-a-second-device-is-answered-consumed-so-both-devices-spawn`
+/// Phase 2 added the last two 409 arms.
 ///
 /// `status` is the HTTP status code; `body` is the response body text (may be
 /// empty / non-JSON — handled gracefully).
@@ -2665,6 +3302,16 @@ fn decide_spawn(status: u16, body: &str) -> SpawnDecision {
                     .and_then(|s| uuid::Uuid::parse_str(s).ok());
                 return SpawnDecision::SkipRerouted { target_device_id };
             }
+            // The lost-race shape: `{"error":"already_consumed","consumed_by":
+            // <uuid>,"consumed_at":<ts>,"consumed_outcome":<string>}`. Another
+            // device consumed the row first.
+            if v.get("error").and_then(|e| e.as_str()) == Some("already_consumed") {
+                let consumed_by = v
+                    .get("consumed_by")
+                    .and_then(|c| c.as_str())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                return SpawnDecision::SkipAlreadyConsumed { consumed_by };
+            }
             // The strict-pin shape: `{"error":"wrong_device",
             // "target_device_id":<uuid>}` - this device is not the pin. Without
             // this arm it fell into the spawn-anyway branch below.
@@ -2675,16 +3322,22 @@ fn decide_spawn(status: u16, body: &str) -> SpawnDecision {
                     .and_then(|s| uuid::Uuid::parse_str(s).ok());
                 return SpawnDecision::SkipWrongDevice { target_device_id };
             }
+            // Any other structured refusal (`expired`, or one coord adds
+            // after this build): still a refusal, so skip.
+            if let Some(error) = v.get("error").and_then(|e| e.as_str()) {
+                return SpawnDecision::SkipRefused {
+                    error: error.to_string(),
+                };
+            }
         }
-        // A 409 that is none of the cancelled / superseded / rerouted /
-        // wrong_device contracts
-        // (e.g. some other conflict): proceed rather than silently drop the
-        // continuation.
+        // A 409 with no JSON body carrying a string `error` (empty, non-JSON,
+        // a proxy artefact): it cannot be told from a non-refusal, so proceed
+        // rather than silently drop the continuation.
         // coord answered, so the POST reached a server: `Unknown`, never
         // `NotSent`.
         return SpawnDecision::SpawnDespiteClaimError {
             cause: format!(
-                "claim returned 409 without a cancelled, superseded, rerouted or wrong_device body: {body}"
+                "claim returned 409 without a structured refusal body (no string `error`): {body}"
             ),
             claim_sent: ClaimSent::Unknown,
         };
@@ -3228,6 +3881,22 @@ fn release_local_dispatch_claim(consume_target: ConsumeTarget) {
 ///   the new target: the same availability-over-consistency trade every
 ///   claim-error path already makes, and reachable only through an in-flight
 ///   duplicate or a frame-only offline republish.
+/// * [`SpawnDecision::SkipAlreadyConsumed`] → **false**. Another device
+///   consumed the row, so it is not pending for us, and the arm SEALS the
+///   attempt rather than keeping or releasing it (see
+///   [`settle_claim_decision`]). The claim set is keyed by ATTEMPT and coord's
+///   re-drive increments it, so a legitimate re-delivery is claimed afresh
+///   by the poll row at the newer attempt (a WS frame carries no retry and is
+///   dropped against the seal until that poll tick). Releasing would instead re-open
+///   this attempt to every replayed duplicate frame — the incident's own
+///   shape — and any such re-claim that then failed at transport would become
+///   [`SpawnDecision::SpawnDespiteClaimError`] and double-spawn (plan
+///   `2026-11-21-a-continuation-claim-from-a-second-device-is-answered-consumed-so-both-devices-spawn`
+///   D2).
+/// * [`SpawnDecision::SkipRefused`] → **true**. The refusal is one this build
+///   cannot name, so the row's state behind it is unknown; releasing costs at
+///   most one more claim coord refuses again, and coord's stall watcher owns a
+///   row refused forever (same plan, D3).
 ///
 /// The remaining decisions spawn or defer, so none is a skip: `false`.
 fn skip_leaves_row_pending(decision: &SpawnDecision) -> bool {
@@ -3235,6 +3904,7 @@ fn skip_leaves_row_pending(decision: &SpawnDecision) -> bool {
         decision,
         SpawnDecision::SkipSuperseded { .. }
             | SpawnDecision::SkipRerouted { .. }
+            | SpawnDecision::SkipRefused { .. }
             | SpawnDecision::SkipWrongDevice { .. }
     )
 }
@@ -3393,6 +4063,29 @@ fn settle_claim_decision(
             settle_skipped_claim(decision, consume_target);
             ClaimOutcome::Skip
         }
+        SpawnDecision::SkipAlreadyConsumed { consumed_by } => {
+            info!(
+                "agent_runtime: SkipAlreadyConsumed — continuation already consumed by \
+                 another device — skipping spawn, the row is not ours \
+                 (gate_id={gate_id} consumed_by={})",
+                consumed_by
+                    .as_ref()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "(not named)".to_string())
+            );
+            // SEALS, as the Spawn arm does: the row is consumed on coord, so
+            // no replayed copy of this attempt may spawn; a re-drive arrives
+            // as a newer attempt. `skip_leaves_row_pending` is false, so the
+            // settle below releases nothing — it is called so every skip arm
+            // goes through the one settle point. No outcome (the consumer's
+            // guard would refuse it) and no deferral (coord stamps one only on
+            // an unconsumed row).
+            if let ConsumeTarget::Gate(g, attempt) = consume_target {
+                seal_gate_dispatch_attempt(g, attempt);
+            }
+            settle_skipped_claim(decision, consume_target);
+            ClaimOutcome::Skip
+        }
         SpawnDecision::SkipWrongDevice { target_device_id } => {
             info!(
                 "agent_runtime: continuation is strict-pinned to another device - skipping \
@@ -3406,6 +4099,19 @@ fn settle_claim_decision(
             // RELEASES (`skip_leaves_row_pending`). No outcome and no deferred
             // stamp: coord wrote nothing, and a deferral from this device would
             // put its pressure on a row only the pin may run.
+            settle_skipped_claim(decision, consume_target);
+            ClaimOutcome::Skip
+        }
+        SpawnDecision::SkipRefused { error } => {
+            // WARN: an unnamed refusal means this build predates a coord
+            // contract — the skip is right, but the build is behind.
+            warn!(
+                "agent_runtime: continuation claim refused by coord with an error this \
+                 build does not name ({error}) — skipping spawn, row released locally \
+                 (gate_id={gate_id})"
+            );
+            // RELEASES: the row's state behind an unnamed refusal is unknown.
+            // No outcome and no deferral.
             settle_skipped_claim(decision, consume_target);
             ClaimOutcome::Skip
         }
@@ -3465,6 +4171,10 @@ struct ContinuationSession {
     /// row. Anything that needs to address a gate uses [`Self::gate_id`], which
     /// is CARRIED rather than derived.
     anchor_key: Option<String>,
+    /// The work identity the continuation was spawned with (see
+    /// [`GateContinuationPayload::work_identity`]); with `anchor_key` it is the
+    /// dedup slot ([`AnchorSlot`]). `None` = an old coord's frame.
+    work_identity: Option<String>,
     /// The `coord.gates` row this continuation reports its outcome to, when
     /// there is one — carried from `payload.gate_id` at spawn so the exit hook
     /// can POST the terminal outcome without a lookup that does not exist.
@@ -3598,7 +4308,7 @@ struct ContinuationRegistry {
     /// to take a THIRD dispatch's, and putting two sessions on one anchor by
     /// the other route. Carrying the token makes every removal a no-op unless
     /// the remover holds the entry it names.
-    pending_anchors: std::collections::HashMap<String, AnchorReservationToken>,
+    pending_anchors: std::collections::HashMap<AnchorSlot, AnchorReservationToken>,
     /// How many continuations have passed [`evaluate_continuation_guard`] with
     /// `Proceed` and are not yet registered (or given up): each is charged
     /// against the resource lanes as a PROJECTED cost
@@ -3647,6 +4357,7 @@ impl ContinuationRegistry {
         &mut self,
         terminal_id: String,
         anchor_key: Option<String>,
+        work_identity: Option<String>,
         gate_id: Option<uuid::Uuid>,
         consuming_device_id: Option<uuid::Uuid>,
         shell_hosted: bool,
@@ -3656,6 +4367,7 @@ impl ContinuationRegistry {
             ContinuationSession {
                 terminal_id,
                 anchor_key,
+                work_identity,
                 gate_id,
                 registered_at: std::time::Instant::now(),
                 consuming_device_id,
@@ -3737,11 +4449,12 @@ impl ContinuationRegistry {
         // never assigned over a live permit, whose `Drop` would re-lock the
         // non-reentrant mutex this borrow already holds (the hazard
         // `evaluate_continuation_guard` documents at length).
-        let reservation = match session.anchor_key.as_deref() {
-            Some(anchor) => match self.pending_anchors.entry(anchor.to_string()) {
-                std::collections::hash_map::Entry::Occupied(_) => {
+        let reservation = match session.slot() {
+            Some(slot) => match self.pending_slot_holder(&slot) {
+                Some(_) => {
                     tracing::warn!(
-                        anchor = %anchor,
+                        anchor = %slot.anchor,
+                        work_identity = ?slot.work_identity,
                         terminal_id = %terminal_id,
                         "continuation lift found the anchor already reserved by another holder — \
                          leaving that reservation intact and carrying no permit across the hop. \
@@ -3752,10 +4465,10 @@ impl ContinuationRegistry {
                     );
                     AnchorReservation::none()
                 }
-                std::collections::hash_map::Entry::Vacant(slot) => {
+                None => {
                     let token = next_anchor_reservation_token();
-                    slot.insert(token);
-                    AnchorReservation::owning(anchor.to_string(), token)
+                    self.pending_anchors.insert(slot.clone(), token);
+                    AnchorReservation::owning(slot, token)
                 }
             },
             // An anchor-less continuation holds nothing to hold.
@@ -3782,10 +4495,72 @@ impl ContinuationRegistry {
     /// what keeps any future remover from becoming one. One comparison means
     /// `stale_reservation_drop_cannot_steal_a_foreign_reservation` covers both
     /// paths, and making it unconditional fails that test.
-    fn release_owned(&mut self, anchor: &str, token: AnchorReservationToken) {
-        if self.pending_anchors.get(anchor) == Some(&token) {
-            self.pending_anchors.remove(anchor);
+    fn release_owned(&mut self, slot: &AnchorSlot, token: AnchorReservationToken) {
+        if self.pending_anchors.get(slot) == Some(&token) {
+            self.pending_anchors.remove(slot);
         }
+    }
+
+    /// The live session whose slot conflicts with `slot`, if any
+    /// ([`AnchorSlot::conflicts_with`]).
+    fn live_slot_holder(&self, slot: &AnchorSlot) -> Option<&ContinuationSession> {
+        self.live
+            .values()
+            .find(|s| s.slot().is_some_and(|held| held.conflicts_with(slot)))
+    }
+
+    /// The pending reservation whose slot conflicts with `slot`, if any.
+    fn pending_slot_holder(&self, slot: &AnchorSlot) -> Option<AnchorReservationToken> {
+        self.pending_anchors
+            .iter()
+            .find(|(held, _)| held.conflicts_with(slot))
+            .map(|(_, token)| *token)
+    }
+}
+
+impl ContinuationSession {
+    /// This session's dedup slot, or `None` for an anchor-less continuation.
+    fn slot(&self) -> Option<AnchorSlot> {
+        self.anchor_key.as_ref().map(|anchor| AnchorSlot {
+            anchor: anchor.clone(),
+            work_identity: self.work_identity.clone(),
+        })
+    }
+}
+
+/// The duplicate-anchor dedup key: the gate anchor AND the identity of the work
+/// the continuation carries. An anchor is one-to-many over gates, and two gates
+/// on one `(unit, phase)` anchor may carry different work (different skill or
+/// args) - keyed on the anchor alone the second was refused as a duplicate of
+/// work it does not duplicate. There is deliberately no anchor-only form: a
+/// frame from a coord that sends no `work_identity` is the slot with
+/// `work_identity: None`, which [`Self::conflicts_with`] treats as "identity
+/// unknown, so assume the same work" - the old behaviour, for that frame only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AnchorSlot {
+    anchor: String,
+    work_identity: Option<String>,
+}
+
+impl AnchorSlot {
+    /// Build a slot from a frame's `anchor_key` and `work_identity`; `None`
+    /// when the frame has no anchor (nothing to dedup).
+    fn new(anchor_key: Option<&str>, work_identity: Option<&str>) -> Option<Self> {
+        anchor_key.map(|anchor| Self {
+            anchor: anchor.to_string(),
+            work_identity: work_identity.map(str::to_string),
+        })
+    }
+
+    /// Two slots are the same work when the anchors match and the identities
+    /// match; an unknown identity on either side (an old coord) cannot prove
+    /// the work differs, so it conflicts with any identity on that anchor.
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.anchor == other.anchor
+            && match (&self.work_identity, &other.work_identity) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
     }
 }
 
@@ -3922,10 +4697,11 @@ fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
     }
     // Only `live` is reaped: a pending anchor has no terminal to test and is
     // released by the dispatch that holds it (`AnchorReservation`).
-    let reaped: Vec<ContinuationSession> = {
+    let reaped: Vec<ExitedContinuation> = {
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
         dead.iter()
             .filter_map(|tid| registry.live.remove(tid))
+            .map(ExitedContinuation::left_live)
             .collect()
     };
 
@@ -3946,7 +4722,8 @@ fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
         return;
     };
     let local_device_id = load_local_device_id();
-    for session in &reaped {
+    for exited in &reaped {
+        let session = &exited.session;
         let snapshot = pane_exit_facts(&session.terminal_id);
         let detail = continuation_exit_detail(
             session,
@@ -3958,7 +4735,7 @@ fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
         if let Some(device_id) = outcome_device_for(session, local_device_id) {
             spawn_work_unreported_fallback(
                 &handle,
-                session.gate_id,
+                exited.report_to(),
                 device_id,
                 &session.terminal_id,
                 detail,
@@ -4130,6 +4907,7 @@ enum ContinuationGuard {
 /// different trip points, chosen by the caller that bears the cost.
 fn evaluate_continuation_guard(
     anchor_key: Option<&str>,
+    work_identity: Option<&str>,
     is_live: &dyn Fn(&str) -> bool,
     load_reading: &dyn Fn() -> crate::resource_guard::AdmissionReading,
 ) -> (ContinuationGuard, AnchorReservation) {
@@ -4159,13 +4937,10 @@ fn evaluate_continuation_guard(
     let reservation = {
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
 
-        if let Some(anchor) = anchor_key {
-            // P3: a LIVE session already exists for this anchor_key → dedup.
-            if let Some(existing) = registry
-                .live
-                .values()
-                .find(|s| s.anchor_key.as_deref() == Some(anchor))
-            {
+        if let Some(slot) = AnchorSlot::new(anchor_key, work_identity) {
+            // P3: a LIVE session already holds this (anchor_key, work_identity)
+            // slot -> dedup.
+            if let Some(existing) = registry.live_slot_holder(&slot) {
                 return (
                     ContinuationGuard::DuplicateAnchor(AnchorHolder::Live(
                         existing.terminal_id.clone(),
@@ -4179,23 +4954,19 @@ fn evaluate_continuation_guard(
             // BEFORE the lock drops, so a second evaluation racing this one
             // cannot also read the anchor as free. `AnchorReservation` carries
             // it from here.
-            match registry.pending_anchors.entry(anchor.to_string()) {
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    return (
-                        ContinuationGuard::DuplicateAnchor(AnchorHolder::Reserved),
-                        AnchorReservation::none(),
-                    );
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    let token = next_anchor_reservation_token();
-                    slot.insert(token);
-                    // The permit leaves this critical section as an owned RAII
-                    // value. Nothing else can mint one for this anchor, and
-                    // nothing else can remove the entry it names (see
-                    // `ContinuationRegistry::pending_anchors`).
-                    AnchorReservation::owning(anchor.to_string(), token)
-                }
+            if registry.pending_slot_holder(&slot).is_some() {
+                return (
+                    ContinuationGuard::DuplicateAnchor(AnchorHolder::Reserved),
+                    AnchorReservation::none(),
+                );
             }
+            let token = next_anchor_reservation_token();
+            registry.pending_anchors.insert(slot.clone(), token);
+            // The permit leaves this critical section as an owned RAII
+            // value. Nothing else can mint one for this slot, and
+            // nothing else can remove the entry it names (see
+            // `ContinuationRegistry::pending_anchors`).
+            AnchorReservation::owning(slot, token)
         } else {
             // An anchor-less continuation reserves nothing and releases
             // nothing — a permit over no anchor, whose drop is a no-op
@@ -4323,6 +5094,26 @@ fn admit_launch(
     let pending = lock_recover(continuation_sessions(), "continuation_sessions").reserved_spawns;
     let (decision, shadowed) = launch_admission(&reading, pending);
     crate::resource_guard::note_admission_shadowed_lane(shadowed.as_ref());
+    if decision.is_err() {
+        // The same projection the decision was taken from (pure arithmetic),
+        // re-read for the tripped lane's observation: the decision itself
+        // carries only the stamp string.
+        let (projected, _) = reading.projected(pending);
+        if let Some((severity, observation)) = projected.tripped() {
+            crate::pressure_stop::record_observation(
+                crate::pressure_stop::StopKind::DeferredLaunch,
+                severity,
+                crate::pressure_stop::WhatClass::CoordLaunch,
+                observation,
+                // The reading is charged with admitted, not-yet-running
+                // continuations: a projection whenever any are pending.
+                serde_json::json!({
+                    "observed_is_projection": pending > 0,
+                    "projected_pending_spawns": pending,
+                }),
+            );
+        }
+    }
     decision
 }
 
@@ -4371,10 +5162,12 @@ pub(crate) fn launch_admission(
 /// [`crate::health_monitor::THREAD_READING_TTL`].
 fn evaluate_continuation_guard_live(
     anchor_key: Option<&str>,
+    work_identity: Option<&str>,
     is_live: &dyn Fn(&str) -> bool,
 ) -> (ContinuationGuard, AnchorReservation) {
     evaluate_continuation_guard(
         anchor_key,
+        work_identity,
         is_live,
         &crate::resource_guard::AdmissionReading::live,
     )
@@ -4532,7 +5325,7 @@ fn register_continuation_session(
     anchor_key: Option<String>,
     gate_id: Option<uuid::Uuid>,
 ) {
-    register_continuation_session_with_device(terminal_id, anchor_key, gate_id, None);
+    register_continuation_session_with_device(terminal_id, anchor_key, None, gate_id, None);
 }
 
 /// The production registration path (the test-only `register_continuation_session` wraps it), carrying the continuation's CONSUMING
@@ -4542,12 +5335,14 @@ fn register_continuation_session(
 fn register_continuation_session_with_device(
     terminal_id: String,
     anchor_key: Option<String>,
+    work_identity: Option<String>,
     gate_id: Option<uuid::Uuid>,
     consuming_device_id: Option<uuid::Uuid>,
 ) {
     register_continuation_session_hosted(
         terminal_id,
         anchor_key,
+        work_identity,
         gate_id,
         consuming_device_id,
         false,
@@ -4559,6 +5354,7 @@ fn register_continuation_session_with_device(
 fn register_continuation_session_hosted(
     terminal_id: String,
     anchor_key: Option<String>,
+    work_identity: Option<String>,
     gate_id: Option<uuid::Uuid>,
     consuming_device_id: Option<uuid::Uuid>,
     shell_hosted: bool,
@@ -4566,6 +5362,7 @@ fn register_continuation_session_hosted(
     lock_recover(continuation_sessions(), "continuation_sessions").insert_live(
         terminal_id,
         anchor_key,
+        work_identity,
         gate_id,
         consuming_device_id,
         shell_hosted,
@@ -4582,7 +5379,7 @@ fn register_continuation_session_hosted(
 /// the one the caller took (see [`ContinuationRegistry::pending_anchors`]). It
 /// is not written here — it is [`ContinuationRegistry::release_owned`], the
 /// single comparison this path shares with the hand-over.
-fn release_anchor_reservation(held: Option<(&str, AnchorReservationToken)>) {
+fn release_anchor_reservation(held: Option<(&AnchorSlot, AnchorReservationToken)>) {
     let Some((anchor, token)) = held else {
         return;
     };
@@ -4635,7 +5432,7 @@ pub(crate) struct AnchorReservation {
     /// The anchor this reservation owns, with the token that proves the
     /// ownership. `None` holds nothing: an anchor-less continuation, or an
     /// evaluation that took no permit.
-    held: Option<(String, AnchorReservationToken)>,
+    held: Option<(AnchorSlot, AnchorReservationToken)>,
     /// Whether this permit holds one [`ContinuationRegistry::reserved_spawns`]
     /// unit, given back exactly once when the permit settles. Set only by
     /// [`evaluate_continuation_guard`] on `Proceed`, in the critical section
@@ -4657,9 +5454,9 @@ impl AnchorReservation {
     /// dispatch path, [`ContinuationRegistry::take_live_reserving_anchor`] on
     /// the migration lift. Minted with the entry and never from a
     /// key alone, which is what makes ownership checkable.
-    fn owning(anchor_key: String, token: AnchorReservationToken) -> Self {
+    fn owning(slot: AnchorSlot, token: AnchorReservationToken) -> Self {
         Self {
-            held: Some((anchor_key, token)),
+            held: Some((slot, token)),
             counted: false,
         }
     }
@@ -4685,9 +5482,19 @@ impl AnchorReservation {
         // is a no-op: one removal, not two.
         let held = self.held.take();
         let counted = std::mem::take(&mut self.counted);
-        let anchor_key = held.as_ref().map(|(anchor, _)| anchor.clone());
+        let anchor_key = held.as_ref().map(|(slot, _)| slot.anchor.clone());
+        let work_identity = held
+            .as_ref()
+            .and_then(|(slot, _)| slot.work_identity.clone());
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
-        registry.insert_live(terminal_id, anchor_key, gate_id, consuming_device_id, false);
+        registry.insert_live(
+            terminal_id,
+            anchor_key,
+            work_identity,
+            gate_id,
+            consuming_device_id,
+            false,
+        );
         if let Some((anchor, token)) = held {
             // Owner-checked like every other removal, through the SAME
             // comparison — `release_owned` is the only remover there is, so
@@ -4719,11 +5526,7 @@ impl Drop for AnchorReservation {
             }
             return;
         }
-        release_anchor_reservation(
-            self.held
-                .as_ref()
-                .map(|(anchor, token)| (anchor.as_str(), *token)),
-        );
+        release_anchor_reservation(self.held.as_ref().map(|(slot, token)| (slot, *token)));
     }
 }
 
@@ -4773,7 +5576,7 @@ pub(crate) fn notify_continuation_terminal_exit(
     rt_handle: Option<&tokio::runtime::Handle>,
     exit: Option<crate::terminal::session::PaneExitFacts>,
 ) {
-    let Some(session) = deregister_exited_continuation(terminal_id) else {
+    let Some(exited) = deregister_exited_continuation(terminal_id) else {
         return;
     };
     let (exit, exited_at) = match exit {
@@ -4783,12 +5586,12 @@ pub(crate) fn notify_continuation_terminal_exit(
             None => (None, None),
         },
     };
-    let detail = continuation_exit_detail(&session, exit, exited_at);
+    let detail = continuation_exit_detail(&exited.session, exit, exited_at);
     let local_device_id = load_local_device_id();
     // The outcome goes out under the continuation's CONSUMING device (a
     // boot-restored session's may not be this boot's — plan 2026-10-03 D3);
     // the capacity re-poll below is this device's own business.
-    let outcome_device_id = outcome_device_for(&session, local_device_id);
+    let outcome_device_id = outcome_device_for(&exited.session, local_device_id);
     if outcome_device_id.is_none() {
         return;
     }
@@ -4812,7 +5615,7 @@ pub(crate) fn notify_continuation_terminal_exit(
         // future relaxation of that guard cannot post under a missing id.
         spawn_work_unreported_fallback(
             handle,
-            session.gate_id,
+            exited.report_to(),
             outcome_device_id,
             terminal_id,
             detail,
@@ -4837,18 +5640,83 @@ pub(crate) fn notify_continuation_terminal_exit(
 /// failed) or which exited before its post-spawn `register` landed.
 fn spawn_work_unreported_fallback(
     handle: &tokio::runtime::Handle,
-    gate_id: Option<uuid::Uuid>,
+    gate: Option<ExitedGate>,
     device_id: uuid::Uuid,
     terminal_id: &str,
     detail: String,
 ) {
-    let Some(gate_id) = gate_id else {
+    let Some(gate) = gate else {
         return;
     };
     let terminal_id = terminal_id.to_string();
+    // The episode is MOVED into the task, already taken: the task may first
+    // run after a fresh claim of the same gate has remembered its own.
     handle.spawn(async move {
-        post_work_unreported_fallback(gate_id, device_id, &terminal_id, detail).await;
+        post_work_unreported_fallback(gate, device_id, &terminal_id, detail).await;
     });
+}
+
+/// The gate an ended continuation reports `work_unreported` to, and the
+/// dispatch episode it was claimed under (`None` = unknown).
+///
+/// The episode is taken from the episode book in the same step that removes
+/// the registration from `live` ([`ExitedContinuation::left_live`]), never
+/// later in the posting task: a fresh claim of the same gate can remember its
+/// own episode before that task is first polled, and the old run's outcome
+/// would then be posted under the new run's episode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExitedGate {
+    gate_id: uuid::Uuid,
+    dispatched_at: Option<String>,
+}
+
+/// A gate whose dispatch episode is unknown — coord applies its pre-guard
+/// behaviour to an outcome that names none.
+impl From<uuid::Uuid> for ExitedGate {
+    fn from(gate_id: uuid::Uuid) -> Self {
+        Self {
+            gate_id,
+            dispatched_at: None,
+        }
+    }
+}
+
+/// A registration that has just left `live` — through the PTY exit hook or the
+/// liveness reaper — with its gate's episode already taken from the book.
+#[derive(Debug)]
+struct ExitedContinuation {
+    session: ContinuationSession,
+    /// The episode the gate was claimed under, taken as the entry left `live`.
+    episode: Option<String>,
+}
+
+impl ExitedContinuation {
+    /// Wrap a registration just removed from `live`, taking its gate's
+    /// episode in the same step. Called with the registry lock held.
+    fn left_live(session: ContinuationSession) -> Self {
+        let episode = session
+            .gate_id
+            .and_then(crate::session::continuation_outcome_outbox::take_episode);
+        Self { session, episode }
+    }
+
+    /// The gate to report to, with the episode — `None` when the session had
+    /// no gate (a work-unit dispatch, or a legacy frame).
+    fn report_to(&self) -> Option<ExitedGate> {
+        self.session.gate_id.map(|gate_id| ExitedGate {
+            gate_id,
+            dispatched_at: self.episode.clone(),
+        })
+    }
+}
+
+/// Reads through to the registration that left `live`.
+impl std::ops::Deref for ExitedContinuation {
+    type Target = ContinuationSession;
+
+    fn deref(&self) -> &ContinuationSession {
+        &self.session
+    }
 }
 
 /// How a continuation session that STARTED ended — the `exit=` class of the
@@ -4882,8 +5750,9 @@ impl WorkExit {
     /// Classify the waiter's facts. A requested close wins over the code — a
     /// killed child exits non-zero, and reading that as a crash would re-deliver
     /// work its operator (or its runner's shutdown and durable restore) ended
-    /// on purpose. The close verdict is the waiter's own
-    /// (`mark_exited_was_runner_initiated`). `pane_io` reports the process's
+    /// on purpose. The close verdict is the waiter's own (the `CloseIntent`
+    /// a runner-initiated close records before its kill, read in
+    /// `terminal::session::Waiter::settled`). `pane_io` reports the process's
     /// real exit status (a signal death reads as 1 on unix, with no signal
     /// attribution), so exit 130 — the conventional interrupted-by-user status
     /// — is read as a deliberate end. A misread costs a retry, never a double.
@@ -4970,23 +5839,37 @@ fn session_lifetime(
 ///
 /// Never fails the exit path: every arm logs and returns.
 async fn post_work_unreported_fallback(
-    gate_id: uuid::Uuid,
+    gate: impl Into<ExitedGate>,
     device_id: uuid::Uuid,
     terminal_id: &str,
     detail: String,
 ) {
+    let ExitedGate {
+        gate_id,
+        dispatched_at: episode,
+    } = gate.into();
     // The detail is [`work_unreported_detail`]'s one line — HOW the session
     // ended, which is what lets coord re-deliver a crash and leave a deliberate
     // end alone. Coord persists `work_unreported: <detail>`.
-    match post_continuation_outcome(
+    // Durable (a real outcome on a consumed row), on the same per-gate lane
+    // as `spawned`, so a queued `spawned` stays ahead of it. Names the episode
+    // the session was claimed under, when the poll told us — taken from the
+    // book when the registration left `live` (see [`ExitedGate`]), so this
+    // post is its only use. Where the post is written ahead, a NoVerdict leaves
+    // the queued row carrying the episode in its own payload; with no coord
+    // configured ([`OutcomeDoor::live`] is `None`) nothing is written ahead and
+    // the episode goes with the outcome, which is not recorded at all.
+    let ack = post_continuation_outcome(
         gate_id,
         device_id,
         ContinuationOutcome::WorkUnreported,
         Some(detail),
         None,
+        episode,
+        true,
     )
-    .await
-    {
+    .await;
+    match ack {
         OutcomeAck::Recorded => {
             info!(
                 "agent_runtime: continuation terminal_id={terminal_id} gate_id={gate_id} exited \
@@ -5051,6 +5934,10 @@ pub(crate) async fn post_runner_restart_unreported(
         // A runner-restart report is the runner's own voice about a session
         // that is gone; like the in-process fallback it names no session.
         None,
+        // No episode: the crashed process's book died with it.
+        None,
+        // Durable: a real outcome on a consumed row.
+        true,
     )
     .await
     {
@@ -5115,6 +6002,7 @@ pub(crate) fn register_restored_continuation(
     register_continuation_session_hosted(
         terminal_id,
         None,
+        None,
         Some(gate_id),
         consuming_device_id,
         true,
@@ -5178,7 +6066,7 @@ fn marker_matches(marker: &str, recorded: &str) -> bool {
 /// Pure over the registry (the only side effect is the removal), so the
 /// capacity-freed re-poll decision is unit-testable without a tokio runtime or a
 /// live `TerminalManager`. Operator tabs are never in the registry → `None`.
-fn deregister_exited_continuation(terminal_id: &str) -> Option<ContinuationSession> {
+fn deregister_exited_continuation(terminal_id: &str) -> Option<ExitedContinuation> {
     // `lock_recover`, not a bare `.lock()` + `unwrap_or(None)`: a poisoned lock
     // must not silently leak the cap slot AND permanently disable the
     // work-outcome fallback for every later continuation. The other two writers
@@ -5187,6 +6075,7 @@ fn deregister_exited_continuation(terminal_id: &str) -> Option<ContinuationSessi
     lock_recover(continuation_sessions(), "continuation_sessions")
         .live
         .remove(terminal_id)
+        .map(ExitedContinuation::left_live)
 }
 
 /// A continuation registration lifted off one terminal so it can be re-pinned
@@ -5206,6 +6095,8 @@ fn deregister_exited_continuation(terminal_id: &str) -> Option<ContinuationSessi
 pub(crate) struct CarriedContinuation {
     /// The anchor this continuation was spawned for (P3 dedup key).
     pub anchor_key: Option<String>,
+    /// The work identity it was spawned with (the second half of the dedup slot).
+    pub work_identity: Option<String>,
     /// The gate it reports its work outcome to, if any.
     pub gate_id: Option<uuid::Uuid>,
     /// The device that claimed that gate, when it may not be this boot's (a
@@ -5259,6 +6150,7 @@ pub(crate) fn take_continuation_registration(
         (
             CarriedContinuation {
                 anchor_key: session.anchor_key,
+                work_identity: session.work_identity,
                 gate_id: session.gate_id,
                 consuming_device_id: session.consuming_device_id,
                 shell_hosted: session.shell_hosted,
@@ -5315,11 +6207,15 @@ pub(crate) fn restore_continuation_registration(
     // take `migration_lift_does_not_displace_a_foreign_reservation` down with
     // it. The claim checked here is "IF a permit came back, its anchor is this
     // session's" — never "a permit always came back".
-    if let Some((held_anchor, _)) = reservation.held.as_ref() {
+    if let Some((held_slot, _)) = reservation.held.as_ref() {
         debug_assert_eq!(
-            Some(held_anchor.as_str()),
+            Some(held_slot.anchor.as_str()),
             carried.anchor_key.as_deref(),
             "the permit's anchor must be the one the lift took off this terminal",
+        );
+        debug_assert_eq!(
+            held_slot.work_identity, carried.work_identity,
+            "the permit's work identity must be the one the lift took off this terminal",
         );
     }
     if reservation.held.is_some() {
@@ -5337,6 +6233,7 @@ pub(crate) fn restore_continuation_registration(
         register_continuation_session_hosted(
             terminal_id,
             carried.anchor_key,
+            carried.work_identity,
             carried.gate_id,
             carried.consuming_device_id,
             carried.shell_hosted,
@@ -6119,8 +7016,9 @@ impl ReplayTrigger {
     }
 }
 
-/// One pass over the pending lists: the gate-continuation list, then the
-/// work-unit dispatches. The only place either poll is called; every caller goes
+/// One pass over the pending lists: the gate-continuation list, the work-unit
+/// dispatches, then the agent launches ([`pending_launches`]). The only place
+/// any of the three polls is called; every caller goes
 /// through [`request_pending_replay`], except the backstop's wedge arm.
 ///
 /// Each poll, and each row inside one, notes a step on [`PENDING_REPLAY`], so
@@ -6130,6 +7028,8 @@ async fn pending_list_pass(device_id: uuid::Uuid) {
     poll_pending_continuations(device_id).await;
     PENDING_REPLAY.note_progress();
     poll_pending_unit_dispatches(device_id).await;
+    PENDING_REPLAY.note_progress();
+    pending_launches::poll_pending_launches(device_id).await;
 }
 
 /// How long a trigger waits for the pass it asked for, and how long the
@@ -6202,8 +7102,18 @@ async fn fetch_pending_list<T: serde::de::DeserializeOwned>(
     url: &str,
     timeout: Duration,
 ) -> Result<T, PendingListFetchError> {
-    let resp = client
-        .get(url)
+    fetch_pending_request(client.get(url), timeout).await
+}
+
+/// [`fetch_pending_list`] over a caller-built GET, for a pending list whose
+/// route needs a credential the anonymous sibling routes do not
+/// ([`pending_launches`] attaches the device JWT). Same bound, same read/parse
+/// split.
+async fn fetch_pending_request<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<T, PendingListFetchError> {
+    let resp = request
         .timeout(timeout)
         .send()
         .await
@@ -6303,6 +7213,7 @@ fn poll_row_delivery(
     };
     let mut payload = row.payload;
     payload.gate_id = Some(row.gate_id);
+    payload.dispatched_at = row.dispatched_at;
     (payload, delivery)
 }
 
@@ -6569,6 +7480,9 @@ async fn poll_pending_unit_dispatches(device_id: uuid::Uuid) {
 /// - 409 `{"error":"cancelled", cancel_reason}` → [`SpawnDecision::SkipCancelled`].
 /// - 409 `{"error":"superseded", winner_gate_id, …}` → [`SpawnDecision::SkipSuperseded`].
 /// - 409 `{"error":"rerouted", target_device_id, …}` → [`SpawnDecision::SkipRerouted`].
+/// - 409 `{"error":"already_consumed", consumed_by, …}` → [`SpawnDecision::SkipAlreadyConsumed`].
+/// - 409 with any other string `error` (`expired`, …) →
+///   [`SpawnDecision::SkipRefused`].
 /// - 409 `{"error":"wrong_device", target_device_id}` → [`SpawnDecision::SkipWrongDevice`].
 /// - 5s timeout / network failure / any other non-2xx →
 ///   [`SpawnDecision::SpawnDespiteClaimError`] (availability over consistency —
@@ -6641,8 +7555,14 @@ async fn send_continuation_claim(request: reqwest::RequestBuilder) -> SpawnDecis
             let text = resp.text().await.unwrap_or_default();
             decide_spawn(status, &text)
         }
+        // The cause CHAIN with a `[timeout]` / `[connect]` tag: a bare `{e:#}`
+        // on a reqwest error printed only "error sending request for url (…)",
+        // which left the 2026-10-22 incident unable to say which fault it was.
         Err(e) => SpawnDecision::SpawnDespiteClaimError {
-            cause: format!("claim POST failed: {e:#}"),
+            cause: format!(
+                "claim POST failed: {}",
+                crate::session::coord_sync::transport_error(&e)
+            ),
             claim_sent: crate::continuation_spawn_readiness::classify_claim_send_error(
                 e.is_connect(),
                 e.url(),
@@ -6652,11 +7572,46 @@ async fn send_continuation_claim(request: reqwest::RequestBuilder) -> SpawnDecis
     }
 }
 
-/// POST the consume OUTCOME (`{device_id, outcome, detail?}`) after the spawn
-/// attempt resolves, or after the spawned session's PTY exits without having
-/// reported. Best-effort, 5s timeout — a failure `warn!`s once and is
-/// swallowed (coord already recorded the claim; a missed outcome only leaves
-/// `continuation_consumed_outcome` NULL). NEVER crashes the caller.
+/// Where a consume OUTCOME post goes: coord's base URL, the HTTP client, and
+/// the durable store's install point. Production resolves one per post
+/// ([`OutcomeDoor::live`]); the wiring tests build one over a fake coord.
+struct OutcomeDoor<'a> {
+    base: String,
+    /// `None` = the runner has no shared coord client; the write-ahead copy is
+    /// left for the drain, which has its own.
+    client: Option<&'a reqwest::Client>,
+    installer: &'a crate::session::continuation_outcome_outbox::Installer,
+}
+
+impl OutcomeDoor<'static> {
+    /// The live door, or `None` when no coord is configured (nothing to post
+    /// to and nothing to retry against).
+    fn live() -> Option<Self> {
+        Some(Self {
+            base: connected_coord_base()?,
+            client: crate::coord_http::coord_client(),
+            installer: crate::session::continuation_outcome_outbox::installer(),
+        })
+    }
+}
+
+/// POST the consume OUTCOME (`{device_id, outcome, detail?, dispatched_at?}`)
+/// after the spawn attempt resolves, or after the spawned session's PTY exits
+/// without having reported. NEVER crashes the caller.
+///
+/// **Durable** (plan
+/// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
+/// Phase 2). It is NOT safe to assume "coord already recorded the claim": on
+/// the [`SpawnDecision::SpawnDespiteClaimError`] path this post is the ONLY
+/// record of the consume, and the 2026-10-22 brownout saw hundreds of these
+/// posts fail. So when `durable`, the record is written to the session outbox
+/// (kind `gate_continuation_outcome`) BEFORE the one direct 5 s attempt; the
+/// direct answer then ACKs it (a confirmed 2xx, or a 400/404/409/422 refusal)
+/// or leaves it for the `coord_sync` drain, which retries until coord answers.
+/// A gate with a record already pending is written behind it and not posted
+/// directly, so the lane's order holds. All of that lives in
+/// [`crate::session::continuation_outcome_outbox`]; `durable` is that module's
+/// `durable_retry_applies` for this post.
 ///
 /// **Verifies by read.** The route answers 200 for a REFUSED outcome write as
 /// well as an accepted one — the consume ack is recorded either way, and only
@@ -6672,18 +7627,76 @@ async fn post_continuation_outcome(
     outcome: ContinuationOutcome,
     detail: Option<String>,
     claude_code_session_id: Option<String>,
+    dispatched_at: Option<String>,
+    durable: bool,
 ) -> OutcomeAck {
-    let Some(base) = connected_coord_base() else {
+    let Some(door) = OutcomeDoor::live() else {
         return OutcomeAck::NoVerdict;
     };
-    let url = format!("{base}/coord/gates/{gate_id}/continuation-consumed");
-    let Some(client) = crate::coord_http::coord_client() else {
-        warn!("agent_runtime: continuation-outcome: no shared coord client gate_id={gate_id}");
-        return OutcomeAck::NoVerdict;
-    };
+    post_continuation_outcome_via(
+        &door,
+        gate_id,
+        device_id,
+        outcome,
+        detail,
+        claude_code_session_id,
+        dispatched_at,
+        durable,
+    )
+    .await
+}
+
+/// [`post_continuation_outcome`] through an explicit [`OutcomeDoor`] — the
+/// seam the wiring tests drive.
+#[allow(clippy::too_many_arguments)]
+async fn post_continuation_outcome_via(
+    door: &OutcomeDoor<'_>,
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    outcome: ContinuationOutcome,
+    detail: Option<String>,
+    claude_code_session_id: Option<String>,
+    dispatched_at: Option<String>,
+    durable: bool,
+) -> OutcomeAck {
+    use crate::session::continuation_outcome_outbox as outbox;
     let token = outcome.wire();
+    // Capped once, so the direct body and the queued row carry the same text
+    // (a `spawn_failed` detail is an error chain; the row is trim-exempt).
+    let detail = detail.map(outbox::bound_detail);
+    let record = outbox::ContinuationOutcomeRecord {
+        gate_id,
+        device_id,
+        outcome: token.to_string(),
+        detail: detail.clone(),
+        claude_code_session_id: claude_code_session_id.clone(),
+        dispatched_at: dispatched_at.clone(),
+    };
+    // Write-ahead: on disk (or in the pre-install buffer) before the network.
+    // `_hold` keeps the drain off this gate's lane until the direct attempt
+    // below is settled (dropped at return), so the row is posted once at a time.
+    let (written, _hold) = door.installer.write_ahead_held(&record, durable);
+    if !written.posts_directly() {
+        // Behind a pending record for this gate, or already pending: the
+        // drain posts the lane in order.
+        return OutcomeAck::NoVerdict;
+    }
+    let url = format!(
+        "{}/coord/gates/{gate_id}/continuation-consumed",
+        door.base.trim_end_matches('/')
+    );
+    let Some(client) = door.client else {
+        outbox::handle_direct_failure(
+            door.installer,
+            &written,
+            &outbox::DirectFailure::NoClient,
+            &record,
+        );
+        return OutcomeAck::NoVerdict;
+    };
     let body =
-        ContinuationConsumedBody::outcome(device_id, outcome, detail, claude_code_session_id);
+        ContinuationConsumedBody::outcome(device_id, outcome, detail, claude_code_session_id)
+            .at_episode(dispatched_at);
     // coord-tenant-scope(device): ContinuationConsumedBody::outcome(device_id, ..); same device-keyed route — coord resolves the gate row from the path gate_id plus the verified claiming device, and the optional claude_code_session_id is a value it STAMPS onto that row, never a key it scopes or looks up by.
     match crate::auth::attach_device_auth(client.post(&url))
         .timeout(Duration::from_secs(5))
@@ -6692,7 +7705,10 @@ async fn post_continuation_outcome(
         .await
     {
         Ok(resp) if resp.status().is_success() => {
+            let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
+            // ACK the written-ahead copy only when coord confirmed the consume.
+            outbox::handle_direct_answer(door.installer, &written, &record, status, &text);
             let ack = classify_outcome_ack(outcome, &text);
             debug!(
                 "agent_runtime: continuation-outcome posted gate_id={gate_id} \
@@ -6721,18 +7737,25 @@ async fn post_continuation_outcome(
             }
             ack
         }
+        // A non-2xx: coord's own answer is logged by the module, and the
+        // written-ahead copy is dropped only on a content refusal.
         Ok(resp) => {
-            warn!(
-                "agent_runtime: continuation-outcome POST gate_id={gate_id} outcome={token} \
-                 returned {} (continuing)",
-                resp.status()
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            outbox::handle_direct_failure(
+                door.installer,
+                &written,
+                &outbox::DirectFailure::Status { status, body },
+                &record,
             );
             OutcomeAck::NoVerdict
         }
         Err(e) => {
-            warn!(
-                "agent_runtime: continuation-outcome POST gate_id={gate_id} outcome={token} \
-                 failed (continuing): {e:#}"
+            outbox::handle_direct_failure(
+                door.installer,
+                &written,
+                &outbox::DirectFailure::Transport(crate::session::coord_sync::transport_error(&e)),
+                &record,
             );
             OutcomeAck::NoVerdict
         }
@@ -6809,9 +7832,61 @@ async fn post_spawn_outcome(
     detail: Option<String>,
     // The pinned Claude session uuid — `Some` only on a `Spawned` outcome.
     claude_code_session_id: Option<String>,
+    // The dispatch episode this run was claimed under (`None` = unknown).
+    dispatched_at: Option<String>,
+    // Whether coord CONFIRMED the consume claim (a 200). Decides whether a
+    // failed `spawn_failed` earns a durable retry; `spawned` always does.
+    claim_confirmed: bool,
 ) {
-    if let OutcomeAck::Superseded(standing) =
-        post_continuation_outcome(gate_id, device_id, outcome, detail, claude_code_session_id).await
+    // A failed spawn never reaches the PTY exit fallback, so the episode it
+    // was remembered under for that fallback is forgotten here.
+    if outcome == ContinuationOutcome::SpawnFailed {
+        crate::session::continuation_outcome_outbox::take_episode(gate_id);
+    }
+    let Some(door) = OutcomeDoor::live() else {
+        return;
+    };
+    post_spawn_outcome_via(
+        &door,
+        gate_id,
+        device_id,
+        outcome,
+        detail,
+        claude_code_session_id,
+        dispatched_at,
+        claim_confirmed,
+    )
+    .await;
+}
+
+/// [`post_spawn_outcome`] through an explicit [`OutcomeDoor`] — the seam the
+/// wiring tests drive, so the `claim_confirmed` gate is covered.
+#[allow(clippy::too_many_arguments)]
+async fn post_spawn_outcome_via(
+    door: &OutcomeDoor<'_>,
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    outcome: ContinuationOutcome,
+    detail: Option<String>,
+    claude_code_session_id: Option<String>,
+    dispatched_at: Option<String>,
+    claim_confirmed: bool,
+) {
+    let durable = crate::session::continuation_outcome_outbox::durable_retry_applies(
+        outcome.wire(),
+        claim_confirmed,
+    );
+    if let OutcomeAck::Superseded(standing) = post_continuation_outcome_via(
+        door,
+        gate_id,
+        device_id,
+        outcome,
+        detail,
+        claude_code_session_id,
+        dispatched_at,
+        durable,
+    )
+    .await
     {
         warn!(
             "agent_runtime: continuation-outcome gate_id={gate_id} REFUSED — posted {} but \
@@ -6921,14 +7996,23 @@ struct ContinuationDeferredBody {
 /// one mirrored a string that had already been inlined into a `warn!`, and so
 /// pinned the wording of a log line while advertising itself as a wire
 /// contract). Each arm below calls one of these; the test calls the same ones.
-fn duplicate_anchor_stamp_reason(holder: &AnchorHolder) -> String {
+fn duplicate_anchor_stamp_reason(holder: &AnchorHolder, work_identity: Option<&str>) -> String {
+    // The detail names WHICH work holds the anchor. A slot conflicts only on the
+    // same identity, or when either side's identity is unknown, so the deferred
+    // frame's own identity is the contested one. A frame from a coord that sends
+    // none was deduped on the anchor alone, and the stamp says so rather than
+    // letting the missing field read as "different work".
+    let work = match work_identity {
+        Some(id) => format!("work_identity={}", id.chars().take(12).collect::<String>()),
+        None => "work_identity=none:anchor_only".to_string(),
+    };
     match holder {
         AnchorHolder::Live(existing_terminal_id) => {
-            format!("duplicate_anchor:{existing_terminal_id}")
+            format!("duplicate_anchor:{existing_terminal_id}:{work}")
         }
         // A reservation has no terminal id; the detail names the holder's
         // kind instead so the class parser still finds a non-empty detail.
-        AnchorHolder::Reserved => "duplicate_anchor:reserved".to_string(),
+        AnchorHolder::Reserved => format!("duplicate_anchor:reserved:{work}"),
     }
 }
 
@@ -6966,6 +8050,9 @@ fn commit_pressure_stamp_reason(
 /// [`thread_pressure_stamp_reason`] (a wire class coord and the web already
 /// group on), the memory lane stamps [`commit_pressure_stamp_reason`]. The lane
 /// is read off the observation's METRIC, never re-derived from the severity.
+///
+/// `pub(crate)` so `pressure_stop` records the same grammar as a stop event's
+/// `reason` rather than spelling it a second time.
 pub(crate) fn load_pressure_stamp_reason(
     severity: &str,
     observation: &crate::resource_guard::GateObservation,
@@ -7163,7 +8250,7 @@ fn spawn_authorization_stamp_reason(label: &str) -> String {
 ///
 /// | reason | stamped by | constructor |
 /// |---|---|---|
-/// | `duplicate_anchor:<terminal_id>` \| `duplicate_anchor:reserved` | a live session already owns the anchor \| a permit holder has reserved it (an in-flight dispatch, or a session mid-account-migration) | [`duplicate_anchor_stamp_reason`] |
+/// | `duplicate_anchor:<terminal_id>:work_identity=<first 12 hex or none:anchor_only>` \| `duplicate_anchor:reserved:work_identity=...` | a live session already owns the anchor \| a permit holder has reserved it (an in-flight dispatch, or a session mid-account-migration) | [`duplicate_anchor_stamp_reason`] |
 /// | `thread_pressure:<severity>:<observed>_over_<limit>` | the machine is out of OS threads (`severity` = `warn` \| `critical`) | [`thread_pressure_stamp_reason`] |
 /// | `commit_pressure:<severity>:<observed>_under_<limit>` | the machine is short of free memory (bytes of free commit; `MemAvailable` off Windows) | [`commit_pressure_stamp_reason`] |
 /// | `device_drain:<class>` | coord holds this device drained | [`drain_stamp_reason`] |
@@ -7348,7 +8435,7 @@ pub(crate) fn first_line(msg: &str) -> String {
 ///
 /// `reason` is the machine-matchable stamp string, built by one of the
 /// constructors in [`post_continuation_deferred`]'s table — never spelled
-/// inline. All follow `<class>:<detail>` (`duplicate_anchor:<tid>`,
+/// inline. All follow `<class>:<detail>` (`duplicate_anchor:<tid>:work_identity=...`,
 /// `thread_pressure:<severity>:<observed>_over_<limit>`,
 /// `commit_pressure:<severity>:<observed>_under_<limit>`, `device_drain:<class>`)
 /// except `spawn_authorization_<label>`, which predates the grammar. Callers log their own
@@ -7503,8 +8590,11 @@ async fn run_gate_continuation_inner(
     // worktree failure, a presentation fn's early return — gives the anchor
     // back. The
     // two spawn successes disarm it explicitly inside the presentation fns.
-    let (guard_verdict, reservation) =
-        evaluate_continuation_guard_live(payload.anchor_key.as_deref(), &live_terminal_predicate());
+    let (guard_verdict, reservation) = evaluate_continuation_guard_live(
+        payload.anchor_key.as_deref(),
+        payload.work_identity.as_deref(),
+        &live_terminal_predicate(),
+    );
     match guard_verdict {
         ContinuationGuard::Proceed => {}
         ContinuationGuard::DuplicateAnchor(holder) => {
@@ -7547,7 +8637,7 @@ async fn run_gate_continuation_inner(
             defer_continuation_unclaimed(
                 consume_target,
                 device_id,
-                duplicate_anchor_stamp_reason(&holder),
+                duplicate_anchor_stamp_reason(&holder, payload.work_identity.as_deref()),
             )
             .await;
             return Ok(());
@@ -7577,6 +8667,16 @@ async fn run_gate_continuation_inner(
                  — re-delivered by the next poll (anchor_key={:?})",
                 observation.clause(severity),
                 payload.anchor_key
+            );
+            crate::pressure_stop::record_observation(
+                crate::pressure_stop::StopKind::DeferredContinuation,
+                severity,
+                crate::pressure_stop::WhatClass::GateContinuation,
+                &observation,
+                // The guard judges a reading charged with admitted,
+                // not-yet-running spawns, and the verdict does not carry the
+                // pending count: say the number may be a projection.
+                serde_json::json!({"observed_may_be_projection": true}),
             );
             // The stamp reason names the lane and the REAL numbers, in the
             // `<class>:<detail>` shape coord-side grouping keys on:
@@ -7652,12 +8752,22 @@ async fn run_gate_continuation_inner(
     // file falls back to the bare name, which `execvp` resolves past), so the
     // probe reads THAT string for headless; the terminal arm execs the
     // resolved path itself.
+    //
+    // A continuation that names a `harness` never execs `claude` (an ACP agent
+    // runs it, or step 2b refuses it as a recorded `spawn_failed`), so the CLI
+    // probe does not gate it: deferring it on a missing `claude` would park an
+    // ACP continuation forever on a binary it does not use.
     let headless = matches!(payload.presentation, Presentation::Headless);
+    let probes_claude_cli = payload.harness.is_none();
     let (claude_bin, cli_readiness) = spawn_blocking_tracked(move || {
         let bin = resolve_claude_bin();
-        let readiness = crate::continuation_spawn_readiness::probe_claude_cli(
-            &continuation_probe_target(headless, &bin),
-        );
+        let readiness = if probes_claude_cli {
+            crate::continuation_spawn_readiness::probe_claude_cli(
+                &continuation_probe_target(headless, &bin),
+            )
+        } else {
+            crate::continuation_spawn_readiness::CliReadiness::Ready
+        };
         (bin, readiness)
     })
     .await
@@ -7666,9 +8776,13 @@ async fn run_gate_continuation_inner(
         // through the SAME per-presentation mapping, so a headless spawn is
         // judged on what it will exec.
         let bin = claude_bin_path();
-        let readiness = crate::continuation_spawn_readiness::probe_claude_cli(
-            &continuation_probe_target(headless, &bin),
-        );
+        let readiness = if probes_claude_cli {
+            crate::continuation_spawn_readiness::probe_claude_cli(
+                &continuation_probe_target(headless, &bin),
+            )
+        } else {
+            crate::continuation_spawn_readiness::CliReadiness::Ready
+        };
         (bin, readiness)
     });
     // Posted AFTER the #469 guards pass and AWAITED — the claim's result
@@ -7678,17 +8792,81 @@ async fn run_gate_continuation_inner(
     // per-decision behaviour lives in fns the unit tests drive. A deferral or a
     // skip drops `reservation` inside it, giving back the anchor and its counted
     // `reserved_spawns` unit. `claim_sent` is how far an ERRORED claim provably
-    // got — step 4 reads it (D5).
-    let Some((claim_sent, reservation)) = pre_claim_step(
+    // got — step 4 reads it (D5). `claim_confirmed` carries coord's 200 to
+    // step 4: a failed `spawn_failed` is durably retried only on a CONFIRMED
+    // claim (see `continuation_outcome_outbox::durable_retry_applies`).
+    let Some((claim_sent, claim_confirmed, reservation)) = pre_claim_step(
         consume_target,
         device_id,
         &claude_bin,
         &cli_readiness,
+        payload.dispatched_at.as_deref(),
         reservation,
     )
     .await
     else {
         return Ok(());
+    };
+
+    // Step 2b: which harness this continuation runs under. Resolved AFTER the
+    // claim (a refusal below is a recorded `spawn_failed`, and an outcome can
+    // only be posted against a claimed gate) and BEFORE the worktree acquire, so
+    // a refusal costs no tree. No `harness` key = Claude, untouched. An unknown
+    // or unlaunchable agent id, an unreadable `harness`, or an ACP harness on a
+    // terminal presentation is REFUSED — never a spawn of the wrong harness.
+    let acp_agent = {
+        let harness = payload.harness.clone();
+        let presentation = payload.presentation;
+        let resolved = spawn_blocking_tracked(move || {
+            acp_continuation::resolve_harness_request(
+                harness.as_ref(),
+                presentation,
+                &crate::settings::get_ai_settings().acp_agents,
+                crate::acp_session::resolve_program,
+            )
+        })
+        .await;
+        match resolved {
+            Ok(Ok(agent)) => agent,
+            Ok(Err(refusal)) => {
+                let detail = refusal.detail();
+                warn!(
+                    "agent_runtime: gate-continuation refused: {detail} (anchor_key={:?})",
+                    payload.anchor_key
+                );
+                if let ConsumeTarget::Gate(gate_id, _) = consume_target {
+                    post_spawn_outcome(
+                        gate_id,
+                        device_id,
+                        ContinuationOutcome::SpawnFailed,
+                        Some(first_line(&detail)),
+                        None,
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
+                    )
+                    .await;
+                }
+                return Err(anyhow::anyhow!(detail));
+            }
+            Err(join) => {
+                // The resolver panicked or the pool is gone: UNKNOWN, so refuse
+                // rather than guess a harness.
+                let detail = format!("harness_unresolvable: {join}");
+                if let ConsumeTarget::Gate(gate_id, _) = consume_target {
+                    post_spawn_outcome(
+                        gate_id,
+                        device_id,
+                        ContinuationOutcome::SpawnFailed,
+                        Some(first_line(&detail)),
+                        None,
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
+                    )
+                    .await;
+                }
+                return Err(anyhow::anyhow!(detail));
+            }
+        }
     };
 
     // Step 3: acquire a device-local worktree (+ claim heartbeat). The `ctx`
@@ -7764,6 +8942,8 @@ async fn run_gate_continuation_inner(
                         &e.to_string(),
                     ))),
                     None,
+                    payload.dispatched_at.clone(),
+                    claim_confirmed,
                 )
                 .await;
             }
@@ -7785,6 +8965,9 @@ async fn run_gate_continuation_inner(
     // STARTED and had already exited by its start verdict, whose exit path is
     // fired below only after `spawned` is posted.
     let mut exited_terminal: Option<String> = None;
+    // Set when the ACP arm already posted `spawned` (at session start) and its
+    // own verdict: Step 4 must not post a second `spawned` over it.
+    let mut acp_arm_reported = false;
     let result: anyhow::Result<Option<uuid::Uuid>> = match payload.presentation {
         Presentation::Terminal => {
             info!("agent_runtime: gate-continuation presentation=terminal agent_id={agent_id}");
@@ -7824,22 +9007,62 @@ async fn run_gate_continuation_inner(
                 &workdir,
                 no_worktree_cause.as_deref(),
             );
-            // Known lag, accepted: the headless fn returns only after the child
-            // EXITS, so on this presentation the `spawned` outcome — and the
-            // session id with it — reaches coord at exit rather than at spawn.
-            // Headless continuations are rare and the binding is still correct,
-            // just late; when `spawned` is posted is deliberately unchanged.
-            let res = run_continuation_headless(
-                agent_id,
-                &workdir,
-                &headless_prompt,
-                reservation,
-                pinned_session_id,
-                ctx,
-                &payload.launch,
-                claude_bin.clone(),
-            )
-            .await;
+            // The gate this continuation reports its outcome against: a real
+            // gate row only (a work-unit dispatch has none).
+            let gate_identity = reportable_gate_id(&payload).map(|gate_id| {
+                crate::commands::terminal::GateIdentity {
+                    gate_id,
+                    consuming_device_id: device_id,
+                }
+            });
+            let harness = match acp_agent.as_ref() {
+                None => HeadlessHarness::ClaudeCli,
+                Some(agent) => acp_continuation::select_headless_harness(
+                    Some(agent),
+                    &workdir,
+                    acp_continuation::acp_launch_env(agent, gate_identity).await,
+                ),
+            };
+            let res = match harness {
+                // Known lag, accepted: the headless fn returns only after the
+                // child EXITS, so on this presentation the `spawned` outcome —
+                // and the session id with it — reaches coord at exit rather
+                // than at spawn. Headless continuations are rare and the
+                // binding is still correct, just late; when `spawned` is posted
+                // is deliberately unchanged.
+                HeadlessHarness::ClaudeCli => {
+                    run_continuation_headless(
+                        agent_id,
+                        &workdir,
+                        &headless_prompt,
+                        reservation,
+                        pinned_session_id,
+                        ctx,
+                        &payload.launch,
+                        claude_bin.clone(),
+                    )
+                    .await
+                }
+                // The ACP arm posts `spawned` itself at SESSION START (an ACP
+                // agent does not exit at `end_turn`, so "at exit" would be
+                // never) and its own verdict at the end.
+                HeadlessHarness::Acp(launch) => {
+                    acp_continuation::run_continuation_acp(
+                        acp_continuation::AcpArm {
+                            agent_id,
+                            workdir: workdir.clone(),
+                            prompt: headless_prompt.clone(),
+                            acp_id: acp_agent.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
+                            launch,
+                            gate: gate_identity,
+                        },
+                        reservation,
+                        ctx,
+                    )
+                    .await
+                }
+            };
+            acp_arm_reported = matches!(res, Ok(HeadlessExit::Acp));
             presentation_bindable_session(PresentationResult::Headless(res), pinned_session_id)
         }
     };
@@ -7857,12 +9080,25 @@ async fn run_gate_continuation_inner(
 
     // Step 4: ack (best-effort) from the actual result, per consume target.
     match consume_target {
+        // The ACP arm posted `spawned` at session start and its own verdict at
+        // the end; posting `spawned` again over a `work_unreported` is refused.
+        ConsumeTarget::Gate(gate_id, _) if acp_arm_reported => {
+            // The ACP arm posts under its own identity and never reads the
+            // episode book; drop the entry so it does not linger.
+            crate::session::continuation_outcome_outbox::take_episode(gate_id);
+        }
         ConsumeTarget::Gate(gate_id, _) => {
             // ONE statement ([`ack_gate_spawn_result`], driven by the unit
             // tests): a spawn whose claim never left this box and that the seam
             // then refused for a retriable local reason defers UNCLAIMED (D5);
             // anything else posts the outcome, a CLI refusal's detail led by
             // `claude_cli_unavailable:<kind>: ` so coord re-drives it (Phase 4).
+            //
+            // A headless child has already exited here and has no PTY exit
+            // hook, so nothing will read the episode remembered for it.
+            if payload.presentation == Presentation::Headless {
+                crate::session::continuation_outcome_outbox::take_episode(gate_id);
+            }
             let ack = ack_gate_spawn_result(
                 gate_id,
                 &result,
@@ -7876,6 +9112,8 @@ async fn run_gate_continuation_inner(
                         resolution.outcome,
                         resolution.detail,
                         resolution.claude_code_session_id,
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
                     )
                 },
                 |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
@@ -7884,6 +9122,8 @@ async fn run_gate_continuation_inner(
             if ack == GateAck::DeferredUnclaimed {
                 // Not a failure: the row is pending again and the local claim
                 // released. The presentation already cleaned up on its `Err`.
+                // The next claim remembers its own episode; drop this one.
+                crate::session::continuation_outcome_outbox::take_episode(gate_id);
                 return Ok(());
             }
         }
@@ -7929,16 +9169,20 @@ async fn run_gate_continuation_inner(
 /// skip, the drain deferral — drops it here, which gives back both the anchor
 /// and its counted `reserved_spawns` unit (`AnchorReservation`'s drop).
 ///
-/// `Some((claim_sent, reservation))` proceeds; `claim_sent` is
+/// `Some((claim_sent, claim_confirmed, reservation))` proceeds; `claim_sent` is
 /// [`SpawnDecision::errored_claim_sent`] of the claim's decision (`None` for an
-/// accepted claim, and for the targets that post none). `None` returns.
+/// accepted claim, and for the targets that post none), and `claim_confirmed`
+/// is whether coord answered the claim 200. An accepted claim also remembers
+/// the dispatch episode (`dispatched_at`) for the PTY exit fallback. `None`
+/// returns.
 async fn pre_claim_step(
     consume_target: ConsumeTarget,
     device_id: uuid::Uuid,
     claude_bin: &str,
     cli_readiness: &crate::continuation_spawn_readiness::CliReadiness,
+    dispatched_at: Option<&str>,
     reservation: AnchorReservation,
-) -> Option<(Option<ClaimSent>, AnchorReservation)> {
+) -> Option<(Option<ClaimSent>, bool, AnchorReservation)> {
     use crate::continuation_spawn_readiness::{claim_if_spawn_ready, PreClaim};
     let pre_claim = claim_if_spawn_ready(
         consume_target,
@@ -7950,14 +9194,14 @@ async fn pre_claim_step(
     .await;
     let decision = match pre_claim {
         PreClaim::Deferred { .. } => return None,
-        PreClaim::Ready { decision: None } => return Some((None, reservation)),
+        PreClaim::Ready { decision: None } => return Some((None, false, reservation)),
         PreClaim::Ready {
             decision: Some(decision),
         } => decision,
     };
     let ConsumeTarget::Gate(gate_id, _) = consume_target else {
         // `claim_if_spawn_ready` posts a claim for a gate target only.
-        return Some((None, reservation));
+        return Some((None, false, reservation));
     };
     // Every per-decision behaviour — which skip releases the local claim,
     // which decision proceeds, and what each logs — lives in
@@ -7966,7 +9210,18 @@ async fn pre_claim_step(
     // that fn: `defer_continuation_unclaimed` is async and posts to coord, so
     // only the await lands here.
     match settle_claim_decision(&decision, consume_target, gate_id) {
-        ClaimOutcome::Spawn => Some((decision.errored_claim_sent(), reservation)),
+        ClaimOutcome::Spawn => {
+            // The PTY exit fallback knows only the gate id; let it name the
+            // same dispatch episode this run was claimed under. A poll that
+            // named none FORGETS an earlier claim's episode, so this run's
+            // fallback cannot post under a stale one.
+            crate::session::continuation_outcome_outbox::remember_episode(
+                gate_id,
+                dispatched_at,
+            );
+            let claim_confirmed = decision == SpawnDecision::Spawn;
+            Some((decision.errored_claim_sent(), claim_confirmed, reservation))
+        }
         ClaimOutcome::Skip => None,
         ClaimOutcome::DeferUnclaimed(class) => {
             defer_continuation_unclaimed(consume_target, device_id, drain_stamp_reason(class))
@@ -8127,13 +9382,17 @@ enum HeadlessExit {
     /// A non-zero exit — the child did not exit cleanly; it still counts as
     /// `spawned`, but its id is NOT bound on coord.
     NonZero,
+    /// The run was an ACP agent's (`HeadlessHarness`). The arm posted `spawned`
+    /// at session start and its own verdict at the end, so Step 4 posts nothing,
+    /// and there is no Claude session id to bind: the agent minted its own.
+    Acp,
 }
 
 /// The session id the `spawned` outcome may bind for a headless child.
 fn headless_bindable_session(exit: HeadlessExit, pinned: uuid::Uuid) -> Option<uuid::Uuid> {
     match exit {
         HeadlessExit::Clean => Some(pinned),
-        HeadlessExit::NonZero => None,
+        HeadlessExit::NonZero | HeadlessExit::Acp => None,
     }
 }
 
@@ -8185,10 +9444,12 @@ pub(crate) fn build_continuation_claude_command(
     // by [`LaunchFrame::resolve`]). Bound into `LaunchSpec.model`, which
     // renders exactly one `--model` and drops any template `--model`, in
     // either the `--model <m>` or the attached `--model=<m>` spelling. `None`
-    // keeps the template / account default — today's argv. The effort half is
-    // `LaunchSpec::effort`, owned by qontinui-runner#2569 (plan
-    // `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` V8).
+    // keeps the template / account default — today's argv.
     launch_model: Option<String>,
+    // The reasoning effort coord decided for this spawn (`launch_effort`),
+    // bound into `LaunchSpec.effort`: one `--effort`, any template `--effort`
+    // dropped. `None` keeps the template / account default.
+    launch_effort: Option<String>,
 ) -> Vec<String> {
     use crate::claude_session::launch_spec::{render_argv, LaunchSpec, PermissionMode};
 
@@ -8236,6 +9497,7 @@ pub(crate) fn build_continuation_claude_command(
         session_id: Some(pinned_session_id.to_string()),
         name: session_name.map(str::to_string),
         model: launch_model,
+        effort: launch_effort,
         extra_required,
         ..Default::default()
     };
@@ -8457,8 +9719,8 @@ async fn run_continuation_terminal(
     let mut ctx = ctx;
     let mut attempt: u32 = 1;
     // coord's launch decision, validated and logged once for every attempt
-    // below. The model binds into `LaunchSpec.model`; the effort waits on
-    // `LaunchSpec::effort` (qontinui-runner#2569) and the line says so.
+    // below. The model binds into `LaunchSpec.model`, the effort into
+    // `LaunchSpec.effort`.
     let launch = payload.launch.resolve();
     launch.log(
         LaunchSeam::Terminal,
@@ -8482,14 +9744,27 @@ async fn run_continuation_terminal(
         // Manual default) keeps the prior behavior. RISK note: the id resolver
         // scans config dirs first-hit-wins, but worktree paths are
         // per-continuation-unique, so cross-account binding stays low-probability.
-        // Page distribution: pick a page with room at create-time, counting the
-        // rows a boot restore is about to bring back (`terminal::page_placement`),
-        // and persist it in the durable record so a restart re-lands on the same
-        // page.
-        let target_page = crate::terminal::page_placement::pick_page_for_new_session(
-            &terminal_manager,
-            crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+        // Page placement: the continuation lands on its KIND's page
+        // (`post-merge-<n>`, `impl-<n>`, `fixer-<n>`, …; see
+        // `terminal::spawn_pages`), opening the next page of that kind when the
+        // current one is full. A page's load is `terminal::page_placement`'s
+        // (live terminals plus the rows a boot restore is about to bring back).
+        // The page id is persisted in the durable record, so a restart re-lands
+        // the session on the same page. The placement is a reservation until the
+        // create below returns.
+        let placement = crate::terminal::spawn_pages::place(
+            crate::terminal::spawn_pages::SpawnGroup::classify(
+                spawn_name.as_deref(),
+                Some(payload.initial_prompt.as_str()),
+            ),
+            || {
+                crate::terminal::page_placement::page_loads(
+                    &terminal_manager,
+                    crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+                )
+            },
         );
+        let target_page = placement.page_id().to_string();
 
         let mut capture_hint = crate::commands::terminal::SessionCaptureHint {
             config_dir: selected_config_dir.clone(),
@@ -8602,6 +9877,7 @@ async fn run_continuation_terminal(
             crate::session::claude_hook::spawn_settings_args(reportable_gate.is_some()),
             &launch_cfg,
             launch.spec_model(),
+            launch.spec_effort(),
         );
         // ...unless an operator template put a replacement prompt in the final
         // argv (the uniform rule, `spawn_prompt::argv_carries_replacement_prompt`).
@@ -8610,11 +9886,21 @@ async fn run_continuation_terminal(
         let command = Some(argv);
 
         // Bundle /vet-plan and /implement-plan into the session cwd so they resolve
-        // as project slash commands regardless of the device's ~/.claude.
-        crate::fleet_commands::provision_fleet_commands_for_session(workdir);
-        // Same for the fleet SKILLS (.claude/skills/<name>/SKILL.md) — a device with
-        // no qontinui-claude-config checkout has no skills dir at all.
-        crate::fleet_skills::provision_fleet_skills_for_session(workdir);
+        // as project slash commands regardless of the device's ~/.claude. Then do
+        // the same for the fleet SKILLS (.claude/skills/<name>/SKILL.md): a device
+        // with no qontinui-claude-config checkout has no skills dir at all. Both
+        // run on the blocking pool. Each pass joins a registry fetch and polls a
+        // `git ls-files` child, and on 2026-10-27 twenty of them ran one after
+        // another, each holding a worker (plan
+        // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
+        {
+            let wd = workdir.to_string();
+            crate::spawn_off_worker::run_provisioning_off_worker(workdir, move || {
+                crate::fleet_commands::provision_fleet_commands_for_session(&wd);
+                crate::fleet_skills::provision_fleet_skills_for_session(&wd);
+            })
+            .await;
+        }
         // And the named-subagent defs (embedded floor + checkout overlay). Off
         // the async worker: the ownership probe may run git per destination.
         {
@@ -8629,30 +9915,61 @@ async fn run_continuation_terminal(
         // and leave an unattended, interactive `claude` facing the trust dialog).
         crate::claude_session::trust_gate::warm_dial().await;
 
-        let result = crate::commands::terminal::create_tracked_terminal_session_backend(
-            &terminal_manager,
-            &session_registry,
-            app.clone(),
-            title.clone(),
-            workdir.to_string(),
-            payload.anchor_key.clone(),
-            payload.anchor_key.clone(),
-            intent_repo.clone(),
-            command,
-            ctx.take(),
-            capture_hint,
-            Some(target_page),
-            // UNATTENDED spawn — resource_override: false, i.e. this path RESPECTS
-            // the critical floor. A gate continuation is brand-new autonomous work
-            // with nobody at the keyboard to answer a dialog, and it is exactly the
-            // class of spawn that piled `claude` + `rustc` onto an already-starved
-            // box on the night of the incident. Refusing here is NOT a silent
-            // forever-refusal: the `Err` arm below calls `report_spawn_failed`, so
-            // coord learns the continuation did not start and can re-dispatch it
-            // once the box breathes — the same defer-don't-reject posture
-            // `ci_node::admission` takes for CI work.
-            false,
-        );
+        // The create is SYNCHRONOUS (ConPTY open, `CreateProcess`, coord row
+        // registration). One was measured at 38 s on 2026-10-27. So it runs on the
+        // blocking pool instead of holding an async worker for that whole time
+        // (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap,
+        // D2). Everything it needs is moved in: the managers are `Arc` clones and
+        // the `AppHandle` is a handle clone. (Boot resume, account migration and
+        // the respawn receiver keep their create inline for cancel safety; see
+        // `resume_door.rs`.)
+        let result = {
+            let (tm, sr, app, title, workdir) = (
+                terminal_manager.clone(),
+                session_registry.clone(),
+                app.clone(),
+                title.clone(),
+                workdir.to_string(),
+            );
+            let (slug, topic, repo, isolated) = (
+                payload.anchor_key.clone(),
+                payload.anchor_key.clone(),
+                intent_repo.clone(),
+                ctx.take(),
+            );
+            crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+                crate::commands::terminal::create_tracked_terminal_session_backend(
+                    &tm,
+                    &sr,
+                    app,
+                    title,
+                    workdir,
+                    slug,
+                    topic,
+                    repo,
+                    command,
+                    isolated,
+                    capture_hint,
+                    Some(target_page),
+                    // UNATTENDED spawn — resource_override: false, i.e. this path
+                    // RESPECTS the critical floor. A gate continuation is brand-new
+                    // autonomous work with nobody at the keyboard to answer a
+                    // dialog, and it is exactly the class of spawn that piled
+                    // `claude` + `rustc` onto an already-starved box on the night
+                    // of the incident. Refusing here is NOT a silent
+                    // forever-refusal: the `Err` arm below calls
+                    // `report_spawn_failed`, so coord learns the continuation did
+                    // not start and can re-dispatch it once the box breathes — the
+                    // same defer-don't-reject posture `ci_node::admission` takes
+                    // for CI work.
+                    false,
+                )
+            })
+            .await
+        };
+        // The terminal is listed by the manager now (or the create failed), so the
+        // reservation would only double-count it.
+        placement.release();
 
         let (terminal_id, coord_session_id) = match result {
             Ok(created) => created,
@@ -9628,7 +10945,7 @@ async fn run_condition_check_terminal(
     );
     // coord's launch decision for this check (`conditions/dispatch.rs`
     // `spawn_frame` stamps the same `launch_*` keys): model via
-    // `LaunchSpec.model`; effort waits on qontinui-runner#2569.
+    // `LaunchSpec.model`, effort via `LaunchSpec.effort`.
     let launch = payload.launch.resolve();
     launch.log(
         LaunchSeam::Terminal,
@@ -9679,6 +10996,7 @@ async fn run_condition_check_terminal(
         crate::session::claude_hook::direct_spawn_settings_args(),
         &launch_cfg,
         launch.spec_model(),
+        launch.spec_effort(),
     );
     // Withheld when an operator template adds a replacement prompt.
     let policy_delivery =
@@ -9697,11 +11015,18 @@ async fn run_condition_check_terminal(
         return Err(anyhow::anyhow!(reason));
     }
 
-    // Spread across pages with room (the one page-capacity rule, as the gate path).
-    let target_page = crate::terminal::page_placement::pick_page_for_new_session(
-        &terminal_manager,
-        crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+    // Condition checks share the `checks-<n>` pages (see `terminal::spawn_pages`),
+    // under the restore-aware loads of `terminal::page_placement`.
+    let placement = crate::terminal::spawn_pages::place(
+        crate::terminal::spawn_pages::SpawnGroup::Check,
+        || {
+            crate::terminal::page_placement::page_loads(
+                &terminal_manager,
+                crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+            )
+        },
     );
+    let target_page = placement.page_id().to_string();
 
     // Kept for the start verdict below: the transcript probe looks in the
     // selected account's config dir first.
@@ -9742,27 +11067,43 @@ async fn run_condition_check_terminal(
     let held_secrets =
         crate::condition_secrets::register(&payload.run_id, &payload.target_url, &payload.secrets);
 
-    let result = crate::commands::terminal::create_tracked_terminal_session_backend(
-        &terminal_manager,
-        &session_registry,
-        app.clone(),
-        title,
-        workdir,
-        None, // work_unit_slug — a condition check is not work-unit-scoped
-        None, // correlation_topic
-        None, // intent_repo — no repo edited
-        command,
-        None, // isolated_ctx — no worktree acquired
-        capture_hint,
-        Some(target_page),
-        // UNATTENDED spawn — respect the critical floor (see the gate-
-        // continuation site above for the full rationale). A condition check is
-        // the *cheapest* thing to drop when the box is out of commit: it edits
-        // nothing, commits nothing, and coord re-issues the check on its next
-        // pass, so a refusal here costs one deferred probe rather than a lost
-        // session.
-        false,
-    );
+    // Synchronous create, run on the blocking pool for the same reason as the
+    // gate-continuation site above (plan
+    // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
+    let result = {
+        let (tm, sr, app) = (
+            terminal_manager.clone(),
+            session_registry.clone(),
+            app.clone(),
+        );
+        crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+            crate::commands::terminal::create_tracked_terminal_session_backend(
+                &tm,
+                &sr,
+                app,
+                title,
+                workdir,
+                None, // work_unit_slug — a condition check is not work-unit-scoped
+                None, // correlation_topic
+                None, // intent_repo — no repo edited
+                command,
+                None, // isolated_ctx — no worktree acquired
+                capture_hint,
+                Some(target_page),
+                // UNATTENDED spawn — respect the critical floor (see the gate-
+                // continuation site above for the full rationale). A condition
+                // check is the *cheapest* thing to drop when the box is out of
+                // commit: it edits nothing, commits nothing, and coord re-issues
+                // the check on its next pass, so a refusal here costs one
+                // deferred probe rather than a lost session.
+                false,
+            )
+        })
+        .await
+    };
+    // The terminal is listed by the manager now (or the create failed), so the
+    // reservation would only double-count it.
+    placement.release();
 
     match result {
         Ok((terminal_id, coord_session_id)) => {
@@ -10173,6 +11514,23 @@ fn headless_continuation_bound_port(resolve: impl FnOnce() -> Option<u16>) -> Op
         ),
     }
     port
+}
+
+/// Which harness a HEADLESS gate continuation runs under, chosen in the headless
+/// arm of `run_gate_continuation_inner` beside [`spawn_claude_child`].
+///
+/// `ClaudeCli` is the default, so behaviour is unchanged unless a continuation
+/// asked for an ACP agent (`harness: {"acp": "<id>"}`). An `Acp` harness paired
+/// with `Presentation::Terminal` is refused before it ever gets here
+/// ([`acp_continuation::resolve_harness_request`]).
+///
+/// Phase 4 of plan `2026-11-13-acp-client-lane-for-acp-native-clis` folds this
+/// into `CliProfile.structured_lane` once runner PR #1990 lands.
+enum HeadlessHarness {
+    /// `claude -p` as a tokio child ([`run_continuation_headless`]).
+    ClaudeCli,
+    /// An ACP-native agent CLI over stdio ([`acp_continuation::run_continuation_acp`]).
+    Acp(crate::acp_session::AcpLaunch),
 }
 
 /// Run a gate continuation as a headless `claude` child (the existing
@@ -10894,6 +12252,35 @@ async fn run_agent_subprocess(
     }
     let pinned_config_dir = pinned_account.as_ref().map(|a| a.config_dir.clone());
 
+    // Step 0a: the harness this spawn asks for (`{"acp": "<id>"}`), refused
+    // here — before any credential mint or worktree — when this device cannot
+    // run it. Never a silent Claude fallback. An agent spawn is always headless.
+    let acp_agent = {
+        let harness = payload.harness.clone();
+        let resolved = spawn_blocking_tracked(move || {
+            acp_continuation::resolve_harness_request(
+                harness.as_ref(),
+                Presentation::Headless,
+                &crate::settings::get_ai_settings().acp_agents,
+                crate::acp_session::resolve_program,
+            )
+        })
+        .await;
+        let refusal = match resolved {
+            Ok(Ok(agent)) => Ok(agent),
+            Ok(Err(refusal)) => Err(refusal.detail()),
+            Err(join) => Err(format!("harness_unresolvable: {join}")),
+        };
+        match refusal {
+            Ok(agent) => agent,
+            Err(detail) => {
+                warn!("agent_runtime: agent_id={agent_id} NOT launched — {detail}");
+                report_spawn_failed(agent_id, &detail, None, 0, primary_push_ref.as_deref()).await;
+                return Err(anyhow::anyhow!(detail));
+            }
+        }
+    };
+
     // Step 0b: mint this agent's credential against coord's credential door —
     // BEFORE materializing anything, so a refused credential costs no
     // worktrees, and before the token slot below is registered, so nothing
@@ -11042,6 +12429,10 @@ async fn run_agent_subprocess(
     // briefing gates its memory clause on. Assigned on every path through the
     // block, so no seeded default can mask a branch that forgets to set it.
     let coord_mcp;
+    // The refreshing per-agent token slot, kept past the block so the
+    // clean-exit report can present the agent's OWN credential (see
+    // [`exit_report_credential`]).
+    let agent_token_slot;
     {
         let slot = std::sync::Arc::new(tokio::sync::RwLock::new(crate::agent_token::TokenSlot {
             token: credential.token.clone(),
@@ -11054,6 +12445,7 @@ async fn run_agent_subprocess(
             ..Default::default()
         }));
         crate::coord_mcp::register_agent_token(payload.agent_id, slot.clone());
+        agent_token_slot = slot.clone();
         // This `match` already discriminates the two per-session outcomes the
         // briefing needs, so it settles `coord_mcp` too rather than leaving the
         // spawn below to re-derive it (plan
@@ -11106,25 +12498,32 @@ async fn run_agent_subprocess(
         }
     }
 
-    // Provision the named-subagent defs into the spawned worktree's cwd so the
-    // headless `claude` can resolve subagents the spawn prompt references
-    // (merge-specialist, repo-auditor, ...). Fail-soft: a copy error here must
-    // not abort an otherwise-launchable spawn — the agent just lacks subagents.
-    // Off the async worker: the ownership probe may run git per destination.
+    // Provision the session cwd, all of it on the blocking pool: the copies, the
+    // registry fetches and the `git ls-files` probes are synchronous and would
+    // otherwise hold an async worker (plan
+    // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
     {
-        let wt = primary_wt.clone();
-        let _ = spawn_blocking_tracked(move || provision_agent_definitions_recorded(&wt)).await;
+        let wd = primary_wt.clone();
+        crate::spawn_off_worker::run_provisioning_off_worker(&primary_wt, move || {
+            // The named-subagent defs, so the headless `claude` can resolve
+            // subagents the spawn prompt references (merge-specialist,
+            // repo-auditor, ...). Fail-soft: a copy error here must not abort an
+            // otherwise-launchable spawn — the agent just lacks subagents.
+            provision_agent_definitions_recorded(&wd);
+            // /vet-plan and /implement-plan, so they resolve as project slash
+            // commands regardless of the device's ~/.claude.
+            crate::fleet_commands::provision_fleet_commands_for_session(&wd);
+            // The fleet SKILLS. Unlike the skills, the agent defs above need a
+            // resolved workspace root even for their embedded floor. With
+            // nothing declared, no runner checkout above the executable and no
+            // `<home>/qontinui-root`, that root is the folder holding the main
+            // working tree of the checkout this cwd is the top level of (a
+            // linked worktree's main checkout, here); otherwise the defs stay
+            // absent.
+            crate::fleet_skills::provision_fleet_skills_for_session(&wd);
+        })
+        .await;
     }
-    // Bundle /vet-plan and /implement-plan into the spawned worktree cwd so they
-    // resolve as project slash commands regardless of the device's ~/.claude.
-    crate::fleet_commands::provision_fleet_commands_for_session(&primary_wt);
-    // Same for the fleet SKILLS. Unlike the skills, the agent defs above need a
-    // resolved workspace root even for their embedded floor. With nothing
-    // declared, no runner checkout above the executable and no
-    // `<home>/qontinui-root`, that root is the folder holding the main working
-    // tree of the checkout this cwd is the top level of (a linked worktree's
-    // main checkout, here); otherwise the defs stay absent.
-    crate::fleet_skills::provision_fleet_skills_for_session(&primary_wt);
 
     let log_path = agent_log_path(payload.agent_id);
 
@@ -11149,6 +12548,10 @@ async fn run_agent_subprocess(
     // hand its added trees to the remover: a child that ran, even one that
     // exited at once, may have written in them.
     let mut child_ever_started = false;
+    // Set by every operator-stop exit (both loop breaks and the ACP `Stopped`
+    // arm); [`terminal_report`] reads it so a stop
+    // keeps its `spawn-failed` report whatever the last attempt's exit code was.
+    let mut stop_requested = false;
 
     // Select the most-available account once before the (re)spawn loop. On a
     // mid-run rate-limit the inference path rotates via
@@ -11175,7 +12578,47 @@ async fn run_agent_subprocess(
         // Stop requested during a restart back-off (or before the first spawn):
         // bail without (re)spawning.
         if stop.is_cancelled() {
-            final_reason = Some("stopped by operator before (re)spawn".to_string());
+            final_reason = Some(if launch_was_superseded(payload.agent_id) {
+                COORD_CLOSED_LAUNCH_REASON.to_string()
+            } else {
+                "stopped by operator before (re)spawn".to_string()
+            });
+            stop_requested = true;
+            // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
+            break;
+        }
+        // An ACP spawn runs ONCE under the ACP arm: no Claude session pin, no
+        // restart loop (a partially-run agent session is not safely replayable).
+        if let Some(agent) = acp_agent.as_ref() {
+            match acp_continuation::run_agent_spawn_acp(
+                payload.agent_id,
+                &primary_wt,
+                &payload.initial_prompt,
+                agent,
+                coord_mcp,
+                primary_push_ref.as_deref(),
+                &stop,
+            )
+            .await
+            {
+                acp_continuation::AcpSpawnEnd::Clean => {
+                    child_ever_started = true;
+                    final_exit_code = Some(0);
+                }
+                acp_continuation::AcpSpawnEnd::Stopped => {
+                    child_ever_started = true;
+                    final_reason =
+                        Some("stopped by operator (events.agent.stop_requested)".to_string());
+                    stop_requested = true;
+                }
+                acp_continuation::AcpSpawnEnd::Failed {
+                    reason,
+                    child_started,
+                } => {
+                    child_ever_started |= child_started;
+                    final_reason = Some(reason);
+                }
+            }
             // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             break;
         }
@@ -11199,6 +12642,14 @@ async fn run_agent_subprocess(
         .await
         {
             Ok((mut child, preconditions)) => {
+                // The launch has STARTED — worktrees materialised, agent
+                // process spawned — for the first time: settle coord's
+                // launch-ledger `consumed` ack now, and never earlier (see
+                // [`ack_launch_started`]). Detached, so the child's stdout pump
+                // is never held behind the ack's bounded retry.
+                if !child_ever_started {
+                    tokio::spawn(ack_launch_started(payload.agent_id));
+                }
                 child_ever_started = true;
                 let pid = child.id().map(|p| p as i64);
                 // Exempt this headless child from the session-tracking health
@@ -11218,8 +12669,21 @@ async fn run_agent_subprocess(
                     tokio::spawn(report_session_launched(payload.agent_id, session));
                 }
                 if restarts == 0 {
-                    report_spawn_complete(payload.agent_id, pid, None, primary_push_ref.as_deref())
-                        .await;
+                    let superseded = report_spawn_complete(
+                        payload.agent_id,
+                        pid,
+                        None,
+                        primary_push_ref.as_deref(),
+                    )
+                    .await;
+                    if superseded {
+                        // Cancels `stop`: the select below kills the child and
+                        // breaks without a restart, as for a coord stop.
+                        note_launch_superseded(
+                            payload.agent_id,
+                            "spawn-complete answered 409 superseded",
+                        );
+                    }
                 } else {
                     info!(
                         "agent_runtime: restart {restarts} succeeded agent_id={}",
@@ -11254,8 +12718,12 @@ async fn run_agent_subprocess(
                         if let Some(p) = health_pid {
                             crate::session::tracking_health::unregister_headless_claude_pid(p);
                         }
-                        final_reason =
-                            Some("stopped by operator (events.agent.stop_requested)".to_string());
+                        final_reason = Some(if launch_was_superseded(payload.agent_id) {
+                            COORD_CLOSED_LAUNCH_REASON.to_string()
+                        } else {
+                            "stopped by operator (events.agent.stop_requested)".to_string()
+                        });
+                        stop_requested = true;
                         // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
                         break;
                     }
@@ -11322,10 +12790,34 @@ async fn run_agent_subprocess(
 
     hb_task.abort();
 
-    if final_exit_code == Some(0) {
-        // Clean exit was already reported via spawn-complete; nothing
-        // more to send. The runner can release the claim explicitly via
-        // a follow-up POST if desired.
+    // A supersede can also land asynchronously (the consumed-ack settle or the
+    // spool drain) after the child already exited 0, without ever cancelling
+    // the loop's stop token. Treat it as a stop so a launch coord superseded is
+    // never reported as a clean exit — the failure tail below reads the same
+    // flag.
+    let stopped_or_superseded = stop_requested || launch_was_superseded(payload.agent_id);
+    if let Some(body) = clean_exit_report(
+        final_exit_code,
+        stopped_or_superseded,
+        final_phase,
+        restarts,
+        primary_push_ref.as_deref(),
+    ) {
+        // A clean exit is REPORTED, not left silent: `spawn-complete` only
+        // said the child started, so without this coord cannot tell a fixer
+        // that finished from one that is still running (plan
+        // `2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer`
+        // Phase 4). The token read is a local RwLock, and the POST itself is
+        // spawned, so the report never delays or fails this loop.
+        let credential = {
+            let slot = agent_token_slot.read().await;
+            exit_report_credential(
+                &slot.token,
+                slot.is_rejected(),
+                slot.ttl_secs(chrono::Utc::now().timestamp()) <= 0,
+            )
+        };
+        tokio::spawn(report_spawn_exited(payload.agent_id, body, credential));
         // door-scan: keep(post-child) a child ran and exited cleanly
         return Ok(());
     }
@@ -11339,7 +12831,12 @@ async fn run_agent_subprocess(
     // holding nothing but the runner's provisioning.
     remove_unspawned_launch_trees(
         payload.agent_id,
-        launch_trees_to_remove(added_trees, child_ever_started),
+        // A superseded launch's trees are removed as a refused launch's are
+        // (the remover still keeps any tree with a commit or dirty work).
+        launch_trees_to_remove(
+            added_trees,
+            child_ever_started && !launch_was_superseded(payload.agent_id),
+        ),
         false,
         final_reason,
     )
@@ -11873,7 +13370,17 @@ fn provision_agent_definitions_layers(
     // Deliberately NOT fatal: if the embedded write fails we warn and continue
     // to the checkout overlay, because a checkout present on this device is a
     // complete answer on its own.
-    let embedded_report = match crate::fleet_agents::provision_fleet_agents_into(&dst_dir, &keep) {
+    //
+    // Both layers name what they WROTE and what they DISOWNED (kept as a
+    // person's file), relative to `dst_dir`, for the exclude pass at the end.
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut disowned: Vec<PathBuf> = Vec::new();
+    let embedded_report = match crate::fleet_agents::provision_fleet_agents_into(
+        &dst_dir,
+        &keep,
+        &mut written,
+        &mut disowned,
+    ) {
         Ok(report) => report,
         Err(e) => {
             warn!(
@@ -11934,6 +13441,8 @@ fn provision_agent_definitions_layers(
             &candidates,
             floor,
             retired,
+            &mut written,
+            &mut disowned,
         ),
         // No root: no overlay to read. The row states why (the typed error) and
         // which copy the floor left serving.
@@ -11982,6 +13491,41 @@ fn provision_agent_definitions_layers(
         retired,
         &mut report,
     );
+    // A retired copy the pass KEPT because somebody edited it, or because it
+    // could not be read (so nothing shows it is the runner's), is disowned like
+    // a layer's operator-authored keep: a line an earlier pass wrote for it,
+    // before the definition was retired, must not keep hiding it. A shipped
+    // copy kept for any other reason (tracked, behind a symlink, a failed
+    // removal) is still the runner's own or the repository's.
+    disowned.extend(
+        report
+            .retained_retired
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.reason,
+                    capability_manifest::RetainedReason::LocallyModified(_)
+                        | capability_manifest::RetainedReason::ReadFailed(_)
+                )
+            })
+            .map(|r| PathBuf::from(&r.unit)),
+    );
+
+    // EXCLUDED LAST: what either layer wrote is kept out of the checkout's
+    // `git status`, one anchored line per definition (never a blanket
+    // `.claude/agents/` line: a repository may author agents of its own), and
+    // the block's stale lines are pruned. It runs after the retirement pass, so
+    // a definition removed above loses its line in this same pass (its path is
+    // now absent). `tracked` is the probe both layers' keep decisions were
+    // taken from, before either wrote. Best-effort, as for commands and skills:
+    // it never fails the spawn.
+    crate::provision_exclude::exclude_written_paths(
+        "fleet_agents",
+        &dst_dir,
+        &written,
+        &disowned,
+        &tracked,
+    );
     report
 }
 
@@ -12012,6 +13556,14 @@ struct FloorOutcome<'a> {
 /// `src_dir` again, so a definition that appeared there since has no decision;
 /// such a name gets the same [`crate::fleet_agents::foreign_destination_reason`]
 /// check here, before its copy, so no name reaches the write unchecked.
+///
+/// Every file name it copies is pushed onto `written`, and every name it keeps
+/// because a person owns the file there (an `OperatorAuthored` keep: foreign,
+/// edited or uninspectable, or a symlink) onto `disowned`, as one-component
+/// paths relative to `dst_dir`, exactly as
+/// [`crate::fleet_agents::provision_fleet_agents_into`] does. A retired name, a
+/// tracked or root-versioned keep, a destination served in place and a failed
+/// copy are in neither. An early return or `Err` leaves what was pushed so far.
 fn overlay_checkout_agent_definitions(
     src_dir: &Path,
     dst_dir: &Path,
@@ -12019,6 +13571,8 @@ fn overlay_checkout_agent_definitions(
     decided: &[String],
     floor: FloorOutcome<'_>,
     retired: &[&str],
+    written: &mut Vec<PathBuf>,
+    disowned: &mut Vec<PathBuf>,
 ) -> anyhow::Result<ProvisionReport> {
     let embedded = floor.written;
     let retired_names = crate::fleet_agents::retired_agent_names(retired);
@@ -12126,6 +13680,9 @@ fn overlay_checkout_agent_definitions(
                 dst.display(),
                 reason.describe()
             );
+            if matches!(reason, capability_manifest::SkipReason::OperatorAuthored(_)) {
+                disowned.push(PathBuf::from(name));
+            }
             report.skip(unit, reason.clone());
             continue;
         }
@@ -12140,6 +13697,7 @@ fn overlay_checkout_agent_definitions(
                     dst.display(),
                     reason.describe()
                 );
+                disowned.push(PathBuf::from(name));
                 report.skip(unit, reason);
                 continue;
             }
@@ -12154,6 +13712,7 @@ fn overlay_checkout_agent_definitions(
                 dst.display(),
                 reason.describe()
             );
+            disowned.push(PathBuf::from(name));
             report.skip(unit, reason);
             continue;
         }
@@ -12190,6 +13749,7 @@ fn overlay_checkout_agent_definitions(
             continue;
         }
         report.record_written();
+        written.push(PathBuf::from(name));
         copied += 1;
     }
     info!(
@@ -12453,6 +14013,18 @@ pub(crate) fn finalize_headless_child_env(
     // silently regresses. See `credential_helper::non_interactive_git_env`.
     crate::credential_helper::apply_non_interactive_git_env_tokio(cmd);
     crate::terminal::apply_python_utf8_default_tokio(cmd);
+
+    // The same base PATH the PTY plane composes from: the runner's own entries,
+    // then the user's toolchain dirs (plan
+    // 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path, Phase 1).
+    // Before it, a headless child inherited the systemd unit's PATH verbatim,
+    // with no `~/.cargo/bin`. A runner with no PATH leaves the child's alone.
+    if let Some(base) = crate::terminal::child_path::child_base_path() {
+        cmd.env(
+            "PATH",
+            crate::terminal::child_path::compose_child_path(Some(&base), &[]),
+        );
+    }
 
     crate::terminal::scrub_credential_env_tokio(cmd);
 }
@@ -13062,14 +14634,316 @@ fn continuation_dispatch_allocation(
         .filter(|id| *id != own_agent_id)
 }
 
+/// Which terminal lifecycle POST the subprocess loop sends once it stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalReport {
+    /// `POST /agents/:id/spawn-exited` — the child exited 0 on its own.
+    SpawnExited,
+    /// `POST /agents/:id/spawn-failed` in the loop's recorded phase — a
+    /// non-zero exit, a pump or spawn failure, a trust-gate block, or an
+    /// operator stop.
+    SpawnFailed,
+}
+
+/// The terminal-report decision of the agent subprocess loop, kept pure so
+/// every arm is unit-tested.
+///
+/// Only a clean exit (code 0) that was neither stopped nor blocked reports
+/// `spawn-exited`; every other ending keeps the `spawn-failed` report it has
+/// always sent. A stop or a block is checked first so that neither can ever be
+/// reported as a clean exit, even if a later change let an exit code of 0
+/// coexist with either.
+fn terminal_report(
+    final_exit_code: Option<i64>,
+    stop_requested: bool,
+    final_phase: SpawnPhase,
+) -> TerminalReport {
+    if stop_requested || final_phase == SpawnPhase::Blocked {
+        return TerminalReport::SpawnFailed;
+    }
+    if final_exit_code == Some(0) {
+        TerminalReport::SpawnExited
+    } else {
+        TerminalReport::SpawnFailed
+    }
+}
+
+/// The `spawn-exited` body the subprocess loop sends, or `None` when it must
+/// fall through to its unchanged `spawn-failed` report.
+///
+/// The whole decide-and-build step of the clean-exit arm, kept pure so the call
+/// site is covered: the loop only spawns what this returns.
+fn clean_exit_report(
+    final_exit_code: Option<i64>,
+    stop_requested: bool,
+    final_phase: SpawnPhase,
+    restarts: u32,
+    push_ref: Option<&str>,
+) -> Option<SpawnExitedBody> {
+    if terminal_report(final_exit_code, stop_requested, final_phase) != TerminalReport::SpawnExited
+    {
+        return None;
+    }
+    Some(SpawnExitedBody {
+        exit_code: 0,
+        restarts,
+        push_ref: push_ref.map(str::to_string),
+    })
+}
+
+/// Body of `POST /agents/:id/spawn-exited`. `push_ref` is omitted, not sent as
+/// `null`, when the spawn carried none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SpawnExitedBody {
+    exit_code: i64,
+    restarts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push_ref: Option<String>,
+}
+
+/// The credential a `spawn-exited` report presents.
+///
+/// `Debug` is hand-written so a JWT never reaches a log line.
+#[derive(Clone, PartialEq, Eq)]
+enum ExitReportCredential {
+    /// The agent's own coord JWT. coord's reporter check
+    /// (`credential_speaks_for_allocation`) accepts it when the JWT's
+    /// `device_id` is one of the allocation's devices — which holds for the
+    /// device this runner launched the agent on, whichever tenant binding is
+    /// this device's default.
+    Agent(String),
+    /// The default binding's device JWT — verified only when that binding is
+    /// one of the allocation's paired devices.
+    Device,
+}
+
+impl std::fmt::Debug for ExitReportCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agent(_) => f.write_str("Agent(<redacted>)"),
+            Self::Device => f.write_str("Device"),
+        }
+    }
+}
+
+/// Prefer the agent's own token; fall back to the device token when the agent
+/// token is empty, latched rejected by coord, or past the slot's expiry.
+///
+/// The red-main evidence reader ignores an exit row whose reporter is not
+/// verified, so on a device whose DEFAULT binding is not the allocation's
+/// paired device, a device-token report would leave the exit looking silent.
+/// A token coord has rejected, or one past expiry, would fail the reporter
+/// check outright, so the device token is the better of two imperfect choices.
+/// `expired` comes from the slot's bookkeeping `exp`, which in a release build
+/// is the JWT's own; a debug-build compression of it only moves the choice to
+/// the device token, never to a dead bearer.
+fn exit_report_credential(
+    agent_token: &str,
+    rejected: bool,
+    expired: bool,
+) -> ExitReportCredential {
+    let token = agent_token.trim();
+    if token.is_empty() || rejected || expired {
+        ExitReportCredential::Device
+    } else {
+        ExitReportCredential::Agent(token.to_string())
+    }
+}
+
+/// What one `spawn-exited` response means for the reporter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitReportResponse {
+    Delivered,
+    /// A transient refusal coord marked `retryable: true`: retry once.
+    RetryOnce,
+    /// `404`/`405` before any `spawn-exited` was delivered by this process: a
+    /// coord predating the route. Logged once at info.
+    RouteAbsent,
+    /// `404` after a delivery in this process proved the route exists: the
+    /// agent is unknown to coord. Logged at warn.
+    UnknownAgent,
+    Failed,
+}
+
+/// Classify a `spawn-exited` response. `route_seen` is whether this process has
+/// already had one delivered, which is what separates an absent route from an
+/// unknown agent — both answer `404`.
+fn classify_exit_report_response(
+    status: u16,
+    retryable: bool,
+    route_seen: bool,
+) -> ExitReportResponse {
+    match status {
+        200..=299 => ExitReportResponse::Delivered,
+        503 if retryable => ExitReportResponse::RetryOnce,
+        404 if route_seen => ExitReportResponse::UnknownAgent,
+        404 | 405 => ExitReportResponse::RouteAbsent,
+        _ => ExitReportResponse::Failed,
+    }
+}
+
+/// The delay before the single retry of a `retryable` 503.
+const SPAWN_EXITED_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+/// Set once the first `404`/`405` from a coord without the `spawn-exited`
+/// route has been logged, so an older coord costs one info line per process.
+static SPAWN_EXITED_ROUTE_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Set once coord has accepted a `spawn-exited` in this process, so a later
+/// `404` reads as an unknown agent rather than an absent route.
+static SPAWN_EXITED_ROUTE_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// One `spawn-exited` request, carrying `credential`.
+fn spawn_exited_request(
+    client: &reqwest::Client,
+    url: &str,
+    credential: &ExitReportCredential,
+) -> reqwest::RequestBuilder {
+    match credential {
+        ExitReportCredential::Agent(token) => {
+            // coord-auth-exempt(agent-jwt): presents the per-agent coord JWT of
+            // the agent whose exit this reports. coord's reporter check
+            // (`credential_speaks_for_allocation`) accepts it when its
+            // `device_id` is one of the allocation's devices, as this launching
+            // device is; the default binding's device JWT matches only when that
+            // binding is the allocation's device.
+            client.post(url).bearer_auth(token)
+        }
+        ExitReportCredential::Device => {
+            // coord-tenant-scope(session-noop): agent_id sits in the path; coord
+            // resolves and persists the tenant from agent_id server-side, and
+            // verifies the reporter as spawn-failed does; nothing to thread
+            // from here. Terminal.
+            crate::auth::attach_device_auth(client.post(url))
+        }
+    }
+}
+
+/// Tell coord that `agent_id`'s child exited cleanly (code 0).
+///
+/// Same client and 5 s timeout as [`report_spawn_complete`], best-effort: the
+/// agent loop has already finished, so an undelivered report costs coord's
+/// visibility, never work. A `503` coord marks `retryable` is retried once
+/// after [`SPAWN_EXITED_RETRY_DELAY`]. A `404`/`405` from a coord that predates
+/// the route is logged once at info and dropped; a `404` after this process
+/// has had a report delivered means coord does not know the agent, and is
+/// logged at warn.
+async fn report_spawn_exited(
+    agent_id: uuid::Uuid,
+    body: SpawnExitedBody,
+    credential: ExitReportCredential,
+) {
+    let Some(base) = connected_coord_base() else {
+        return;
+    };
+    let Some(client) = crate::coord_http::coord_client() else {
+        return;
+    };
+    let url = format!("{base}/agents/{agent_id}/spawn-exited");
+    let credential_kind = match credential {
+        ExitReportCredential::Agent(_) => "agent",
+        ExitReportCredential::Device => "device",
+    };
+    for attempt in 0..2u8 {
+        let resp = match spawn_exited_request(client, &url, &credential)
+            .timeout(Duration::from_secs(5))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("agent_runtime: spawn-exited POST agent_id={agent_id} failed: {e:#}");
+                return;
+            }
+        };
+        let status = resp.status();
+        let reply: Option<serde_json::Value> = if status.is_success() || status.as_u16() == 503 {
+            resp.json::<serde_json::Value>().await.ok()
+        } else {
+            None
+        };
+        let retryable = reply
+            .as_ref()
+            .and_then(|v| v.get("retryable"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let route_seen = SPAWN_EXITED_ROUTE_SEEN.load(Ordering::Relaxed);
+        match classify_exit_report_response(status.as_u16(), retryable, route_seen) {
+            ExitReportResponse::Delivered => {
+                SPAWN_EXITED_ROUTE_SEEN.store(true, Ordering::Relaxed);
+                let verified = reply
+                    .as_ref()
+                    .and_then(|v| v.get("reporter_device_verified"))
+                    .and_then(serde_json::Value::as_bool);
+                if verified == Some(false) {
+                    warn!(
+                        "agent_runtime: spawn-exited for agent_id={agent_id} was recorded \
+                         reporter_device_verified=false (credential={credential_kind}) — \
+                         coord's red-main evidence ignores unverified rows, so this clean \
+                         exit may still read as silent"
+                    );
+                } else {
+                    info!(
+                        "agent_runtime: spawn-exited posted agent_id={agent_id} restarts={} \
+                         credential={credential_kind} reporter_device_verified={}",
+                        body.restarts,
+                        verified.map_or("unknown", |v| if v { "true" } else { "false" })
+                    );
+                }
+                return;
+            }
+            ExitReportResponse::RetryOnce if attempt == 0 => {
+                info!(
+                    "agent_runtime: spawn-exited agent_id={agent_id} got a retryable 503; \
+                     retrying once in {}s",
+                    SPAWN_EXITED_RETRY_DELAY.as_secs()
+                );
+                tokio::time::sleep(SPAWN_EXITED_RETRY_DELAY).await;
+            }
+            ExitReportResponse::RouteAbsent => {
+                if !SPAWN_EXITED_ROUTE_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                    info!(
+                        "agent_runtime: coord answered {status} to spawn-exited for \
+                         agent_id={agent_id} — a coord predating the route, or an unknown \
+                         agent; clean exits may not be reported to it (logged once)"
+                    );
+                }
+                return;
+            }
+            ExitReportResponse::UnknownAgent => {
+                warn!(
+                    "agent_runtime: coord answered 404 to spawn-exited for agent_id={agent_id} \
+                     although the route answered earlier in this process — coord does not \
+                     know this agent"
+                );
+                return;
+            }
+            ExitReportResponse::RetryOnce | ExitReportResponse::Failed => {
+                warn!(
+                    "agent_runtime: spawn-exited POST agent_id={agent_id} returned {status} \
+                     (attempt {})",
+                    attempt + 1
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Returns `true` only when coord answered `409 {"error":"superseded"}`: it had
+/// already read this launch as not started, superseded it and revoked its
+/// tokens ([`spawn_complete_superseded`]). The coord-launch caller then stops
+/// the agent ([`note_launch_superseded`]); the gate-continuation callers have
+/// no launch ledger row and ignore it.
 async fn report_spawn_complete(
     agent_id: uuid::Uuid,
     pid: Option<i64>,
     note: Option<&str>,
     push_ref: Option<&str>,
-) {
+) -> bool {
     let Some(base) = connected_coord_base() else {
-        return;
+        return false;
     };
     let (phase, pr_context) = if spawn_outcome_enrichment_enabled() {
         (
@@ -13087,7 +14961,7 @@ async fn report_spawn_complete(
     };
     let url = format!("{base}/agents/{agent_id}/spawn-complete");
     let Some(client) = crate::coord_http::coord_client() else {
-        return;
+        return false;
     };
     // coord-tenant-scope(session-noop): agent_id is a parameter; spawn-complete only flips agent_worktrees.status by agent_id, persists no tenant and takes no auth extractor. Nothing to thread. Terminal.
     match crate::auth::attach_device_auth(client.post(&url))
@@ -13098,15 +14972,28 @@ async fn report_spawn_complete(
     {
         Ok(resp) if resp.status().is_success() => {
             info!("agent_runtime: spawn-complete posted agent_id={agent_id}");
+            false
         }
         Ok(resp) => {
-            warn!(
-                "agent_runtime: spawn-complete POST agent_id={agent_id} returned {}",
-                resp.status()
-            );
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!("agent_runtime: spawn-complete POST agent_id={agent_id} returned {status}");
+            spawn_complete_superseded(status.as_u16(), &body)
         }
-        Err(e) => warn!("agent_runtime: spawn-complete POST agent_id={agent_id} failed: {e:#}"),
+        Err(e) => {
+            warn!("agent_runtime: spawn-complete POST agent_id={agent_id} failed: {e:#}");
+            false
+        }
     }
+}
+
+/// Is this `spawn-complete` answer coord's supersession of the launch —
+/// exactly `409` with `{"error":"superseded"}`? Any other 409 (or body) is not.
+fn spawn_complete_superseded(status: u16, body: &str) -> bool {
+    status == 409
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|v| v.get("error").and_then(|e| e.as_str()) == Some("superseded"))
 }
 
 /// Report a spawn that produced **no output at all** inside the bounded window,
@@ -13422,7 +15309,10 @@ async fn post_spawn_failed(agent_id: uuid::Uuid, body: &SpawnFailedBody) -> Spaw
             }
         }
         Err(e) => {
-            // The FULL source chain, tagged `[timeout]` / `[connect]`:
+            // The FULL source chain, tagged by the one runner classifier
+            // (`outbound_net::failure_kind`): `[timeout]` (reqwest's timer OR
+            // an OS connect timeout in the chain), `[connect]`, `[dns]`,
+            // `[tls]`, `[body]` or `[other]`:
             // reqwest's own Display is only "error sending request for url
             // (…)", which on 2026-11-14 hid whether 296 failures on spaceship
             // were timeouts (plan
@@ -13574,6 +15464,101 @@ fn spool_undelivered_report(
 
 #[cfg(test)]
 mod tests {
+    /// ARMING TEST (plan
+    /// 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
+    /// Phase 1.3): a launch coord lists on `GET /coord/agents/pending-launches`
+    /// is LAUNCHED by the runner's pending-list pass — the one entry every
+    /// replay trigger (WS connect, backstop tick, runtime-ready,
+    /// capacity-freed) reaches. Entered exactly where the population enters:
+    /// `request_pending_replay` (the WS-connect trigger, through the
+    /// coalescer), against a local stand-in for coord that serves one
+    /// pending launch row for this device. The launch registers its stop token
+    /// the moment the pass hands it to the launch seam, so a stop request for
+    /// the listed agent finds it. Without the replay the pass never asks for
+    /// pending launches, nothing registers, and the stop finds no agent.
+    #[tokio::test]
+    async fn a_pending_launch_row_is_launched_by_the_pending_list_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let amb = crate::test_env::isolated_ambient();
+        let device = uuid::Uuid::now_v7();
+        let agent = uuid::Uuid::now_v7();
+        let row = serde_json::json!({
+            "pending": [{
+                "agent_id": agent,
+                "payload": {
+                    "agent_id": agent,
+                    "target_device_id": device,
+                    "worktrees": [],
+                    "jwt": "",
+                    "jwt_exp": 0,
+                    "initial_prompt": "arming probe",
+                    "claim_token": format!("agent:{agent}"),
+                },
+            }],
+            "total": 1,
+        })
+        .to_string();
+
+        // A stand-in coord: the pending-launches route serves the row, every
+        // other pending list is empty, and any report is accepted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let launches_served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = launches_served.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let row = row.clone();
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = if target.starts_with("/coord/agents/pending-launches") {
+                        served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        row
+                    } else if target.starts_with("/coord/agents/pending-") {
+                        r#"{"pending":[],"total":0}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        std::env::set_var("COORD_HTTP_URL", format!("http://{addr}"));
+
+        // The WS-connect trigger, through the one coalescer every trigger uses;
+        // wait (bounded) for the pass it asked for to finish.
+        request_pending_replay(
+            device,
+            ReplayTrigger::Connect,
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(60), PENDING_REPLAY.idle())
+            .await
+            .expect("the replay settled");
+
+        let registered = request_agent_stop(agent);
+        let served = launches_served.load(std::sync::atomic::Ordering::SeqCst);
+        drop(amb);
+        assert!(
+            registered,
+            "the pending launch row was not launched by the pass (pending-launches served {served} time(s))"
+        );
+    }
+
     /// Serve one HTTP response, `head` then `tail` after `gap`, on an ephemeral
     /// port, and return its URL.
     async fn serve_in_two_parts(
@@ -13790,9 +15775,21 @@ mod tests {
                 "{poll} notes a step per row: {loop_body}"
             );
         }
+        assert_eq!(
+            pass.matches("PENDING_REPLAY.note_progress();").count(),
+            2,
+            "pending_list_pass notes a step between each of its three polls: {pass}"
+        );
+        // The agent-launch poll lives in its own module; it runs only inside
+        // the pass (its per-row step is pinned in that module's tests).
         assert!(
-            pass.contains("PENDING_REPLAY.note_progress();"),
-            "pending_list_pass notes a step between its polls: {pass}"
+            pass.contains("pending_launches::poll_pending_launches(device_id).await"),
+            "the agent-launch replay runs inside pending_list_pass: {pass}"
+        );
+        assert_eq!(
+            calls("poll_pending_launches"),
+            1,
+            "poll_pending_launches is called outside pending_list_pass"
         );
         assert_eq!(
             calls("pending_list_pass"),
@@ -14110,6 +16107,198 @@ mod tests {
     }
 
     #[test]
+    fn terminal_report_clean_exit_posts_spawn_exited() {
+        assert_eq!(
+            terminal_report(Some(0), false, SpawnPhase::Exited),
+            TerminalReport::SpawnExited
+        );
+    }
+
+    #[test]
+    fn terminal_report_non_zero_exit_posts_spawn_failed() {
+        for code in [1, 2, 137, -1] {
+            assert_eq!(
+                terminal_report(Some(code), false, SpawnPhase::Exited),
+                TerminalReport::SpawnFailed,
+                "exit code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_report_no_exit_code_posts_spawn_failed() {
+        // A pump or spawn failure records no exit code.
+        assert_eq!(
+            terminal_report(None, false, SpawnPhase::Exited),
+            TerminalReport::SpawnFailed
+        );
+    }
+
+    #[test]
+    fn terminal_report_stop_requested_posts_spawn_failed() {
+        // Unchanged: a stop is reported as spawn-failed whatever the last
+        // attempt's exit code, including none and an earlier 0.
+        for code in [None, Some(0), Some(1)] {
+            assert_eq!(
+                terminal_report(code, true, SpawnPhase::Exited),
+                TerminalReport::SpawnFailed,
+                "exit code {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_report_blocked_posts_spawn_failed() {
+        for code in [None, Some(0)] {
+            assert_eq!(
+                terminal_report(code, false, SpawnPhase::Blocked),
+                TerminalReport::SpawnFailed,
+                "exit code {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_exit_report_builds_the_body_only_for_a_clean_exit() {
+        assert_eq!(
+            clean_exit_report(
+                Some(0),
+                false,
+                SpawnPhase::Exited,
+                2,
+                Some("refs/heads/agent/x")
+            ),
+            Some(SpawnExitedBody {
+                exit_code: 0,
+                restarts: 2,
+                push_ref: Some("refs/heads/agent/x".to_string()),
+            })
+        );
+        assert_eq!(
+            clean_exit_report(Some(0), false, SpawnPhase::Exited, 0, None),
+            Some(SpawnExitedBody {
+                exit_code: 0,
+                restarts: 0,
+                push_ref: None,
+            })
+        );
+        // Every other ending falls through to spawn-failed (unchanged).
+        assert_eq!(
+            clean_exit_report(Some(1), false, SpawnPhase::Exited, 3, None),
+            None
+        );
+        assert_eq!(
+            clean_exit_report(None, false, SpawnPhase::Exited, 1, None),
+            None
+        );
+        assert_eq!(
+            clean_exit_report(Some(0), true, SpawnPhase::Exited, 0, None),
+            None
+        );
+        assert_eq!(
+            clean_exit_report(None, false, SpawnPhase::Blocked, 0, None),
+            None
+        );
+    }
+
+    #[test]
+    fn exit_report_credential_prefers_a_healthy_agent_token() {
+        assert_eq!(
+            exit_report_credential("agent.jwt.tok", false, false),
+            ExitReportCredential::Agent("agent.jwt.tok".to_string())
+        );
+        // Empty, rejected or expired -> the device token.
+        assert_eq!(
+            exit_report_credential("", false, false),
+            ExitReportCredential::Device
+        );
+        assert_eq!(
+            exit_report_credential("   ", false, false),
+            ExitReportCredential::Device
+        );
+        assert_eq!(
+            exit_report_credential("agent.jwt.tok", true, false),
+            ExitReportCredential::Device
+        );
+        assert_eq!(
+            exit_report_credential("agent.jwt.tok", false, true),
+            ExitReportCredential::Device
+        );
+        assert_eq!(
+            exit_report_credential("agent.jwt.tok", true, true),
+            ExitReportCredential::Device
+        );
+    }
+
+    #[test]
+    fn exit_report_credential_debug_never_prints_the_token() {
+        let shown = format!(
+            "{:?}",
+            ExitReportCredential::Agent("eyJhbGciOi.secret.sig".to_string())
+        );
+        assert_eq!(shown, "Agent(<redacted>)");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(format!("{:?}", ExitReportCredential::Device), "Device");
+    }
+
+    #[test]
+    fn classify_exit_report_response_covers_every_arm() {
+        use ExitReportResponse as R;
+        assert_eq!(
+            classify_exit_report_response(200, false, false),
+            R::Delivered
+        );
+        assert_eq!(
+            classify_exit_report_response(201, false, true),
+            R::Delivered
+        );
+        assert_eq!(
+            classify_exit_report_response(503, true, false),
+            R::RetryOnce
+        );
+        assert_eq!(classify_exit_report_response(503, false, false), R::Failed);
+        assert_eq!(
+            classify_exit_report_response(404, false, false),
+            R::RouteAbsent
+        );
+        assert_eq!(
+            classify_exit_report_response(405, false, false),
+            R::RouteAbsent
+        );
+        assert_eq!(
+            classify_exit_report_response(404, false, true),
+            R::UnknownAgent
+        );
+        assert_eq!(
+            classify_exit_report_response(405, false, true),
+            R::RouteAbsent
+        );
+        assert_eq!(classify_exit_report_response(500, false, false), R::Failed);
+        assert_eq!(classify_exit_report_response(401, false, false), R::Failed);
+    }
+
+    #[test]
+    fn spawn_exited_body_shape_omits_unknown_push_ref() {
+        let without = serde_json::to_value(SpawnExitedBody {
+            exit_code: 0,
+            restarts: 2,
+            push_ref: None,
+        })
+        .unwrap();
+        assert_eq!(without, serde_json::json!({"exit_code": 0, "restarts": 2}));
+        let with = serde_json::to_value(SpawnExitedBody {
+            exit_code: 0,
+            restarts: 0,
+            push_ref: Some("refs/heads/agent/x".to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            with,
+            serde_json::json!({"exit_code": 0, "restarts": 0, "push_ref": "refs/heads/agent/x"})
+        );
+    }
+
+    #[test]
     fn append_sibling_notes_lists_each_note_and_leaves_empty_alone() {
         assert_eq!(super::append_sibling_notes("CTX".to_string(), &[]), "CTX");
         let out = super::append_sibling_notes(
@@ -14206,6 +16395,76 @@ mod tests {
     }
 
     use super::*;
+
+    // ── D2 of plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-
+    //    continuation-cap: the PTY create runs off the async workers ──
+
+    /// The continuation PTY create must not hold an async worker. It goes
+    /// through `spawn_off_worker::run_terminal_create_off_worker`. The pin
+    /// `spawn_off_worker::tests::continuation_terminal_create_sites_all_run_off_the_async_workers`
+    /// holds `run_continuation_terminal` and every other unattended create site
+    /// to that seam. This test is the seam's latency.
+    ///
+    /// Four stand-in creates block 2 s each (one real create was measured at
+    /// 38 s on 2026-10-27) on a 2-worker runtime. An unrelated 50 ms timer must
+    /// still finish within 50 + 500 ms. There are four creates rather than one
+    /// because a single blocked worker of two leaves the other free, and the
+    /// test could then not fail.
+    ///
+    /// Mutation check: make the seam call `create()` inline instead of through
+    /// `spawn_blocking_tracked`. Then both workers stay blocked, the timer is
+    /// about 2 s late, and this test fails.
+    #[test]
+    fn continuation_terminal_create_runs_off_the_async_workers() {
+        use crate::spawn_off_worker::test_support::{timer_delay_while_blocked, MAX_EXTRA_DELAY};
+        use std::sync::atomic::Ordering;
+
+        let (extra, outs) = timer_delay_while_blocked(4, |i, entered| async move {
+            crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+                entered.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Ok::<_, String>((format!("terminal-{i}"), None::<uuid::Uuid>))
+            })
+            .await
+        });
+        assert!(
+            extra <= MAX_EXTRA_DELAY,
+            "four 2 s terminal creates delayed a 50 ms timer by {extra:?} (bound 500ms) — the \
+             create ran on the async workers"
+        );
+        let expected: Vec<Result<(String, Option<uuid::Uuid>), String>> = (0..4)
+            .map(|i| Ok((format!("terminal-{i}"), None)))
+            .collect();
+        assert_eq!(outs, expected);
+    }
+
+    /// The seam returns the create's own refusal unchanged, so the site's
+    /// classifier (`classify_pty_spawn_error`) still sees the prefix it keys
+    /// on. A create that panics becomes an `Err` that the site's spawn-failed
+    /// arm reports, rather than a panic of the continuation task.
+    #[tokio::test]
+    async fn continuation_terminal_create_off_worker_keeps_the_create_error_and_reports_a_panic() {
+        let refused: Result<(), String> =
+            crate::spawn_off_worker::run_terminal_create_off_worker(|| {
+                Err("resource_guard:critical: threads 401 >= 400".to_string())
+            })
+            .await;
+        assert_eq!(
+            refused,
+            Err("resource_guard:critical: threads 401 >= 400".to_string())
+        );
+
+        let panicked: Result<(), String> =
+            crate::spawn_off_worker::run_terminal_create_off_worker(|| {
+                panic!("stand-in create panic")
+            })
+            .await;
+        let msg = panicked.expect_err("a panicked create must be an Err");
+        assert!(
+            msg.starts_with("terminal create task did not complete: "),
+            "{msg}"
+        );
+    }
 
     // ── presentation boot readiness (plan 2026-09-17-a-gate-continuation-
     //    delivered-before-the-runner-finishes-booting-…, Phase 1) ──
@@ -14864,7 +17123,7 @@ mod tests {
     /// frame up, correctly named `:9877`.
     #[test]
     fn headless_finalize_child_env_stamps_the_bound_port_not_the_configured_one() {
-        use crate::install_effects_producer::intercept::{set_bound_port, BoundPortRestore};
+        use crate::mcp::types::{set_bound_port, BoundPortRestore};
         let _env_lock = env_lock();
         // `runner_context` reads the process-global plan-capture level AND the
         // briefing-document cache, whose only serializer is this pin (its `Drop`
@@ -15103,6 +17362,7 @@ mod tests {
                 Vec::new(),
                 &crate::claude_session::launch_spec::LaunchConfig::default(),
                 None,
+                None,
             )
         };
         let without = build(None);
@@ -15131,6 +17391,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(
             cmd.join("|"),
@@ -15158,6 +17419,7 @@ mod tests {
             None,
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         assert_eq!(
@@ -15190,6 +17452,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(
             cmd.join("|"),
@@ -15215,6 +17478,7 @@ mod tests {
             )),
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         // The prompt stays the trailing positional behind `--`.
@@ -15273,6 +17537,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         let flag = cmd
             .iter()
@@ -15314,6 +17579,7 @@ mod tests {
             ],
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(cmd.last().map(String::as_str), Some("do the thing"));
         assert_eq!(cmd.get(cmd.len() - 2).map(String::as_str), Some("--"));
@@ -15347,6 +17613,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         assert_eq!(
             cmd.join("|"),
@@ -15372,6 +17639,7 @@ mod tests {
             )),
             vec!["--settings".to_string(), "C:/hooks/s.json".to_string()],
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         assert_eq!(
@@ -15404,6 +17672,7 @@ mod tests {
             Some(carrier),
             vec!["--settings".to_string(), "C:/hooks/s.json".to_string()],
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
             None,
         );
         assert_eq!(
@@ -15444,6 +17713,7 @@ mod tests {
                     account_command: None,
                     ..Default::default()
                 },
+                None,
                 None,
             )
         };
@@ -15488,6 +17758,7 @@ mod tests {
                     ..Default::default()
                 },
                 launch.resolve().spec_model(),
+                launch.resolve().spec_effort(),
             )
         };
         let model_values = |argv: &[String]| -> Vec<String> {
@@ -15598,6 +17869,7 @@ mod tests {
                 vec!["--settings".to_string(), "/h/s.json".to_string()],
                 &crate::claude_session::launch_spec::LaunchConfig::default(),
                 None,
+                None,
             );
             let flags: Vec<usize> = cmd
                 .iter()
@@ -15640,6 +17912,7 @@ mod tests {
             correlation_topic: Some("my-coordination-topic".to_string()),
             account: None,
             launch: LaunchFrame::default(),
+            harness: None,
         };
         let serialized = serde_json::to_value(serde_json::json!({
             "channel": format!("events.agent.spawn_requested.{}", payload.target_device_id),
@@ -16821,6 +19094,7 @@ mod tests {
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
+            None,
         );
         let flag = cmd
             .iter()
@@ -17071,6 +19345,7 @@ mod tests {
             write_failure: None,
         };
 
+        let (mut written, mut disowned) = (Vec::new(), Vec::new());
         let report = overlay_checkout_agent_definitions(
             &src,
             &dst,
@@ -17078,6 +19353,8 @@ mod tests {
             &[],
             floor,
             &[],
+            &mut written,
+            &mut disowned,
         )
         .unwrap();
 
@@ -17086,6 +19363,12 @@ mod tests {
             b"# the operator's own\n"
         );
         assert_eq!(std::fs::read(dst.join("fresh.md")).unwrap(), b"# fresh\n");
+        assert_eq!(written, vec![PathBuf::from("fresh.md")]);
+        assert_eq!(
+            disowned,
+            vec![PathBuf::from("late.md")],
+            "the operator's late.md is disowned, so no exclude line may hide it"
+        );
         assert!(
             report.skipped.iter().any(|u| u.unit == "late.md"
                 && matches!(
@@ -17116,6 +19399,7 @@ mod tests {
             write_failure: None,
         };
 
+        let (mut written, mut disowned) = (Vec::new(), Vec::new());
         let report = overlay_checkout_agent_definitions(
             &src,
             &dst,
@@ -17123,8 +19407,14 @@ mod tests {
             &["linked.md".to_string()],
             floor,
             &[],
+            &mut written,
+            &mut disowned,
         )
         .unwrap();
+        assert!(
+            written.is_empty() && disowned.is_empty(),
+            "served in place is neither written nor disowned: {written:?} {disowned:?}"
+        );
 
         assert_eq!(std::fs::read(src.join("linked.md")).unwrap(), b"# linked\n");
         assert!(
@@ -18906,6 +21196,107 @@ mod tests {
         }
     }
 
+    /// `overlay_absent_statement` names one of four outcomes. The provisioning
+    /// tests above reach three of them on disk. The fourth, "unsupported", needs
+    /// a floor with nothing to write, which only an empty embedded bundle
+    /// produces, so no provisioning test can reach it. This test calls the pure
+    /// statement for each outcome, with and without a write failure where the
+    /// outcome can carry one, and at the `> 0` boundary of each count. It checks
+    /// that each arm keeps the shared headline, and that only the last arm says
+    /// this installation lacks the capability.
+    #[test]
+    fn overlay_absent_statement_names_each_of_its_four_outcomes() {
+        const SIBLING: &str = "qontinui-claude-config";
+        const SERVED: &str = "This capability is served from the copy built into the application";
+        const UNSUPPORTED: &str = "This capability is not supported in this installation";
+        let headline = format!(
+            "{} ({SIBLING}).",
+            qontinui_types::refusal::RefusalCode::SiblingCheckoutAbsent.headline()
+        );
+        let dst = std::path::PathBuf::from("wt")
+            .join(".claude")
+            .join("agents");
+
+        // 1. The floor wrote definitions: the built-in copy serves them.
+        let embedded = overlay_absent_statement(2, 1, None, &dst);
+        assert!(embedded.starts_with(&headline), "{embedded}");
+        assert!(embedded.contains(SERVED), "{embedded}");
+        assert!(
+            embedded.contains("Embedded default(s) written: 2; existing definition(s) kept: 1."),
+            "{embedded}"
+        );
+        assert!(!embedded.contains(UNSUPPORTED), "{embedded}");
+        assert!(!embedded.contains("failed:"), "{embedded}");
+        // A partial write still says the built-in copy serves, and names the failure.
+        let partial = overlay_absent_statement(1, 0, Some("disk full"), &dst);
+        assert!(partial.contains(SERVED), "{partial}");
+        assert!(
+            partial.ends_with(&format!(
+                " Writing the built-in copy into {} failed: disk full.",
+                dst.display()
+            )),
+            "{partial}"
+        );
+
+        // 2. It only kept definitions: the repository's own copies serve them.
+        let kept = overlay_absent_statement(0, 1, None, &dst);
+        assert!(kept.starts_with(&headline), "{kept}");
+        assert!(
+            kept.contains("The 1 existing agent definition(s) on disk"),
+            "{kept}"
+        );
+        assert!(!kept.contains(SERVED), "{kept}");
+        assert!(!kept.contains(UNSUPPORTED), "{kept}");
+        assert!(!kept.contains("failed:"), "{kept}");
+        // Kept definitions still serve when another write failed, and the
+        // failure is named. The outcome stays "kept", not "not on disk here".
+        let kept_failed = overlay_absent_statement(0, 2, Some("read-only"), &dst);
+        assert!(
+            kept_failed.contains("The 2 existing agent definition(s) on disk"),
+            "{kept_failed}"
+        );
+        assert!(kept_failed.contains("were kept"), "{kept_failed}");
+        assert!(
+            kept_failed.ends_with(&format!(
+                " Writing the built-in copy into {} failed: read-only.",
+                dst.display()
+            )),
+            "{kept_failed}"
+        );
+        assert!(
+            !kept_failed.contains("is not on disk here"),
+            "{kept_failed}"
+        );
+        assert!(!kept_failed.contains(UNSUPPORTED), "{kept_failed}");
+
+        // 3. It wrote nothing and its write failed: a local fault, not a missing
+        //    capability.
+        let failed = overlay_absent_statement(0, 0, Some("permission denied"), &dst);
+        assert!(failed.starts_with(&headline), "{failed}");
+        assert!(failed.contains("is not on disk here"), "{failed}");
+        assert!(
+            failed.ends_with(&format!(
+                " Writing the built-in copy into {} failed: permission denied.",
+                dst.display()
+            )),
+            "{failed}"
+        );
+        assert!(!failed.contains(SERVED), "{failed}");
+        assert!(!failed.contains(UNSUPPORTED), "{failed}");
+
+        // 4. It had nothing to write and nothing failed: the one arm that says the
+        //    capability is unsupported, rendered as the shared refusal.
+        //    Spelled out in full, so the expected value is not the same
+        //    expression the function returns.
+        let unsupported = overlay_absent_statement(0, 0, None, &dst);
+        assert_eq!(
+            unsupported,
+            format!("{headline} Nothing you can do will change this outcome. {UNSUPPORTED}.")
+        );
+        assert!(!unsupported.contains(SERVED), "{unsupported}");
+        assert!(!unsupported.contains("failed:"), "{unsupported}");
+    }
+
     /// The rendered `WorkspaceRootUnresolved` a `require_workspace_root` caller
     /// passes in, standing in for the real sentence so the tests stay pure.
     const UNRESOLVED: &str = "the workspace root sentence";
@@ -19348,6 +21739,7 @@ mod tests {
             presentation: Presentation::Terminal,
             source: GATE_CONTINUATION_SOURCE.to_string(),
             anchor_key: Some("anchor-z".to_string()),
+            work_identity: None,
             session_name: None,
             gate_id: None,
             dispatch_id: None,
@@ -19356,6 +21748,8 @@ mod tests {
             retry: None,
             allocation: None,
             launch: LaunchFrame::default(),
+            harness: None,
+            dispatched_at: None,
         };
         let workdir = std::env::temp_dir().to_string_lossy().to_string();
         let res = run_continuation_terminal(
@@ -20667,7 +23061,7 @@ mod tests {
         // …and the WIRING: `settle_claim_decision` is the whole of step 2's
         // decision handling, so this drives the fn `run_gate_continuation_inner`
         // actually calls rather than a copy of a match arm. Outcome AND claim
-        // state, for six variants (`SkipWrongDevice` is covered by
+        // state, for eight variants (`SkipWrongDevice` is covered by
         // `a_wrong_device_refusal_skips_and_releases_the_claim`) — the superseded release is no longer a
         // deletable statement at an untested call site.
         let gate = uuid::Uuid::now_v7();
@@ -20735,6 +23129,85 @@ mod tests {
             "the rerouted id must be claimable again after the funnel settles it"
         );
         release_gate_dispatch(funnel_rerouted);
+
+        // The lost-race refusal (plan
+        // `2026-11-21-a-continuation-claim-from-a-second-device-is-answered-consumed-so-both-devices-spawn`
+        // D2): another device consumed the row. It must SKIP, and it SEALS the
+        // attempt like an accepted claim — a replayed copy of the SAME attempt
+        // is not re-claimable, while a re-drive at attempt+1 is.
+        let consumer = uuid::Uuid::now_v7();
+        let already_consumed = decide_spawn(
+            409,
+            &format!(r#"{{"error":"already_consumed","consumed_by":"{consumer}"}}"#),
+        );
+        assert_eq!(
+            already_consumed,
+            SpawnDecision::SkipAlreadyConsumed {
+                consumed_by: Some(consumer)
+            }
+        );
+        assert!(
+            !skip_leaves_row_pending(&already_consumed),
+            "an already-consumed row is not pending for this device"
+        );
+        let funnel_consumed = uuid::Uuid::now_v7();
+        const K: u32 = 3;
+        assert!(claim_gate_dispatch_attempt(funnel_consumed, K));
+        assert_eq!(
+            settle_claim_decision(
+                &already_consumed,
+                ConsumeTarget::Gate(funnel_consumed, K),
+                gate
+            ),
+            ClaimOutcome::Skip,
+            "an already-consumed claim refusal must not spawn"
+        );
+        // A later error-path release must not re-open a seal.
+        release_gate_dispatch_attempt(funnel_consumed, K);
+        assert_eq!(
+            try_claim_gate_dispatch_attempt(funnel_consumed, K),
+            GateClaimAttempt::Lost {
+                held_attempt: K,
+                held_state: GateClaimState::Sealed,
+                after_listing: false,
+            },
+            "a replayed frame of the SAME attempt must not re-claim after already_consumed \
+             — the attempt is sealed, not released"
+        );
+        // Documentation, not a falsifier: attempt+1 claims under the plain
+        // monotone rule whatever attempt K holds. The assertions that can fail
+        // are the Sealed check above and `!skip_leaves_row_pending` below.
+        assert!(
+            claim_gate_dispatch_attempt(funnel_consumed, K + 1),
+            "a coord re-drive (attempt+1) claims afresh over the seal"
+        );
+        release_gate_dispatch_attempt(funnel_consumed, K + 1);
+
+        // The unnamed structured refusal (same plan, D3): skips and RELEASES,
+        // because the row's state behind it is unknown.
+        let refused = decide_spawn(409, r#"{"error":"expired","expired_reason":"stale"}"#);
+        assert_eq!(
+            refused,
+            SpawnDecision::SkipRefused {
+                error: "expired".into()
+            }
+        );
+        assert!(
+            skip_leaves_row_pending(&refused),
+            "an unnamed refusal releases: the row's state is unknown"
+        );
+        let funnel_refused = uuid::Uuid::now_v7();
+        assert!(claim_gate_dispatch(funnel_refused));
+        assert_eq!(
+            settle_claim_decision(&refused, ConsumeTarget::Gate(funnel_refused, 0), gate),
+            ClaimOutcome::Skip,
+            "a structured refusal must not spawn"
+        );
+        assert!(
+            claim_gate_dispatch(funnel_refused),
+            "the refused id must be claimable again after the funnel settles it"
+        );
+        release_gate_dispatch(funnel_refused);
 
         // The two decisions that are not skips: both reach the spawn, and
         // neither releases — the claim they hold is the dedupe for the spawn
@@ -20940,7 +23413,7 @@ mod tests {
         let gate = uuid::Uuid::now_v7();
         assert!(claim_gate_dispatch(gate), "the dispatcher's claim");
         let (verdict, reservation) =
-            evaluate_continuation_guard(Some("cli-deferral-anchor"), &live_none, &reading);
+            evaluate_continuation_guard(Some("cli-deferral-anchor"), None, &live_none, &reading);
         assert_eq!(verdict, ContinuationGuard::Proceed);
         assert_eq!(
             reserved_spawns_now(),
@@ -20952,6 +23425,7 @@ mod tests {
             uuid::Uuid::now_v7(),
             "/opt/claude",
             &CliReadiness::Unlaunchable(CliKind::Known("enoent")),
+            None,
             reservation,
         )
         .await;
@@ -20973,16 +23447,18 @@ mod tests {
         let gate = uuid::Uuid::now_v7();
         assert!(claim_gate_dispatch(gate));
         let (_, reservation) =
-            evaluate_continuation_guard(Some("cli-ready-anchor"), &live_none, &reading);
+            evaluate_continuation_guard(Some("cli-ready-anchor"), None, &live_none, &reading);
         let proceed = pre_claim_step(
             ConsumeTarget::Gate(gate, 0),
             uuid::Uuid::now_v7(),
             "/opt/claude",
             &CliReadiness::Ready,
+            None,
             reservation,
         )
         .await;
-        let (claim_sent, reservation) = proceed.expect("a ready CLI proceeds");
+        let (claim_sent, claim_confirmed, reservation) = proceed.expect("a ready CLI proceeds");
+        assert!(claim_confirmed, "no coord configured reads as an accepted claim");
         assert_eq!(claim_sent, None, "an accepted claim carries no send state");
         assert_eq!(reserved_spawns_now(), before + 1);
         assert!(
@@ -21066,6 +23542,8 @@ mod tests {
             None,
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
+            None,
         );
         assert_eq!(argv.first(), Some(&probed));
     }
@@ -21857,7 +24335,7 @@ mod tests {
         is_live: &dyn Fn(&str) -> bool,
         load_reading: &dyn Fn() -> crate::resource_guard::AdmissionReading,
     ) -> ContinuationGuard {
-        evaluate_continuation_guard(anchor_key, is_live, load_reading).0
+        evaluate_continuation_guard(anchor_key, None, is_live, load_reading).0
     }
 
     /// The REAL thread verdict for an injected reading, folded through the same
@@ -21975,6 +24453,194 @@ mod tests {
         );
     }
 
+    // ---- (anchor_key, work_identity) dedup slot (plan
+    // `2026-11-23-a-deferred-plan-continuation-duplicates-work-its-re-arm-already-holds`
+    // Phase 4, runner half) ----
+
+    const WORK_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const WORK_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Two gates on ONE `(unit, phase)` anchor carrying DIFFERENT work both
+    /// spawn; the same work is deferred as `duplicate_anchor:<tid>`. Reverting
+    /// the guard to key on the anchor alone fails the first assertion.
+    #[test]
+    fn same_anchor_different_work_identity_both_spawn_same_identity_defers() {
+        let _env_lock = env_lock();
+        let _restore = crate::test_env::EnvVarRestore::capture(CAP_ENV_KEYS);
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let anchor = "unit:u-wi:phase-1";
+
+        // First gate: spawns and registers live.
+        let (v1, p1) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_A), &live_all, &calm_reading);
+        assert_eq!(v1, ContinuationGuard::Proceed);
+        p1.handed_to_registry("term-a".to_string(), None, None);
+
+        // Second gate, same anchor, DIFFERENT work: also spawns (live holder
+        // does not block it) and registers live.
+        let (v2, p2) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_B), &live_all, &calm_reading);
+        assert_eq!(
+            v2,
+            ContinuationGuard::Proceed,
+            "different work on the same anchor must not be refused as a duplicate"
+        );
+        // While it is only RESERVED (not yet live), a third gate with ITS
+        // identity is refused as Reserved, and another identity proceeds.
+        let (v3, p3) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_B), &live_all, &calm_reading);
+        assert_eq!(
+            v3,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Reserved)
+        );
+        drop(p3);
+        p2.handed_to_registry("term-b".to_string(), None, None);
+
+        // Same identity as a live holder: deferred, naming that terminal.
+        let (v4, _p4) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_A), &live_all, &calm_reading);
+        let holder = match v4 {
+            ContinuationGuard::DuplicateAnchor(h) => h,
+            other => panic!("same work identity must defer, got {other:?}"),
+        };
+        assert_eq!(holder, AnchorHolder::Live("term-a".to_string()));
+        let stamp = duplicate_anchor_stamp_reason(&holder, Some(WORK_A));
+        assert!(stamp.starts_with("duplicate_anchor:term-a:"), "{stamp}");
+        assert!(stamp.contains("work_identity=aaaaaaaaaaaa"), "{stamp}");
+
+        clear_continuation_registry();
+    }
+
+    /// A frame with no `work_identity` (an old coord) keeps anchor-only dedup
+    /// for that frame, in both directions, and its stamp says so.
+    #[test]
+    fn frame_without_work_identity_falls_back_to_anchor_only_and_says_so() {
+        let _env_lock = env_lock();
+        let _restore = crate::test_env::EnvVarRestore::capture(CAP_ENV_KEYS);
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let anchor = "unit:u-wi:phase-legacy";
+
+        let (v1, p1) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_A), &live_all, &calm_reading);
+        assert_eq!(v1, ContinuationGuard::Proceed);
+        p1.handed_to_registry("term-a".to_string(), None, None);
+
+        // Identity-less frame vs an identified holder: deduped on the anchor.
+        let (v2, _p2) = evaluate_continuation_guard(Some(anchor), None, &live_all, &calm_reading);
+        let holder = match v2 {
+            ContinuationGuard::DuplicateAnchor(h) => h,
+            other => panic!("identity-less frame must dedup on the anchor, got {other:?}"),
+        };
+        assert_eq!(holder, AnchorHolder::Live("term-a".to_string()));
+        assert_eq!(
+            duplicate_anchor_stamp_reason(&holder, None),
+            "duplicate_anchor:term-a:work_identity=none:anchor_only",
+            "the stamp must say the dedup fell back to the anchor alone"
+        );
+
+        // And an identity-less HOLDER blocks an identified frame the same way.
+        clear_continuation_registry();
+        register_continuation_session("term-old".to_string(), Some(anchor.into()), None);
+        assert_eq!(
+            guard_verdict(Some(anchor), &live_all, &calm_reading),
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Live("term-old".to_string()))
+        );
+        let (v3, _p3) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_B), &live_all, &calm_reading);
+        assert_eq!(
+            v3,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Live("term-old".to_string())),
+            "an unknown holder identity cannot prove the work differs"
+        );
+
+        clear_continuation_registry();
+    }
+
+    /// The migration hop carries the work identity: the lifted slot holds only
+    /// THAT work, different work on the anchor proceeds, and the re-pin keeps
+    /// the identity on the live row.
+    #[test]
+    fn migration_hop_holds_the_slot_with_its_work_identity() {
+        let _env_lock = env_lock();
+        let _restore = crate::test_env::EnvVarRestore::capture(CAP_ENV_KEYS);
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let anchor = "claim:pr:qontinui/x#wi";
+
+        register_continuation_session_with_device(
+            "term-old".to_string(),
+            Some(anchor.into()),
+            Some(WORK_A.into()),
+            None,
+            None,
+        );
+        let (carried, permit) =
+            take_continuation_registration("term-old").expect("the live entry must be liftable");
+        assert_eq!(carried.work_identity.as_deref(), Some(WORK_A));
+
+        let (same, _hold) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_A), &live_all, &calm_reading);
+        assert_eq!(
+            same,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Reserved),
+            "same work inside the migration window is deferred"
+        );
+        let (other, other_permit) =
+            evaluate_continuation_guard(Some(anchor), Some(WORK_B), &live_all, &calm_reading);
+        assert_eq!(
+            other,
+            ContinuationGuard::Proceed,
+            "different work is not held by the migrating session's slot"
+        );
+        drop(other_permit);
+
+        restore_continuation_registration("term-new".to_string(), carried, permit);
+        let registry = continuation_sessions()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let live = registry.live.get("term-new").expect("re-pinned");
+        assert_eq!(live.work_identity.as_deref(), Some(WORK_A));
+        assert_eq!(live.anchor_key.as_deref(), Some(anchor));
+        drop(registry);
+
+        clear_continuation_registry();
+    }
+
+    /// The stamp truncates an untrusted wire string by characters, never bytes:
+    /// a multi-byte identity must not panic the deferral arm.
+    #[test]
+    fn stamp_truncation_survives_a_multibyte_work_identity() {
+        let reason =
+            duplicate_anchor_stamp_reason(&AnchorHolder::Reserved, Some("ééééééééééééééééé"));
+        assert_eq!(
+            reason,
+            "duplicate_anchor:reserved:work_identity=éééééééééééé"
+        );
+    }
+
+    /// `work_identity` is an optional wire field: present parses, absent (an
+    /// old coord) is `None`.
+    #[test]
+    fn work_identity_is_an_optional_wire_field() {
+        let base = serde_json::json!({
+            "target_device_id": uuid::Uuid::now_v7(),
+            "initial_prompt": "go",
+            "source": "gate_continuation",
+            "anchor_key": "unit:u:phase-1",
+        });
+        let old: GateContinuationPayload = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(old.work_identity, None);
+        let mut with = base;
+        with["work_identity"] = serde_json::json!(WORK_A);
+        let new: GateContinuationPayload = serde_json::from_value(with).unwrap();
+        assert_eq!(new.work_identity.as_deref(), Some(WORK_A));
+    }
+
     /// P3: a live continuation for an anchor_key dedups a second dispatch with
     /// the SAME anchor_key (the re-cleared-gate / legacy-no-gate_id case the
     /// gate_id set can't catch). A different anchor proceeds. The guard prunes
@@ -22047,7 +24713,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .pending_anchors
-            .contains_key(anchor)
+            .keys()
+            .any(|slot| slot.anchor == anchor)
     }
 
     /// Phase 4 of plan
@@ -22067,7 +24734,7 @@ mod tests {
         let live_all = |_id: &str| true;
 
         let (verdict, _held) =
-            evaluate_continuation_guard(Some("unit:u1:phase-2"), &live_all, &calm_reading);
+            evaluate_continuation_guard(Some("unit:u1:phase-2"), None, &live_all, &calm_reading);
         assert_eq!(verdict, ContinuationGuard::Proceed);
         assert!(
             anchor_is_reserved("unit:u1:phase-2"),
@@ -22110,7 +24777,7 @@ mod tests {
         // 1. Proceed reserves; the twin is deduped; the dispatch gives up
         //    (worktree failure, claim refused, …) → its reservation drops.
         let (verdict, reservation) =
-            evaluate_continuation_guard(Some(anchor), &live_all, &calm_reading);
+            evaluate_continuation_guard(Some(anchor), None, &live_all, &calm_reading);
         assert_eq!(verdict, ContinuationGuard::Proceed);
         assert!(
             anchor_is_reserved(anchor),
@@ -22128,7 +24795,7 @@ mod tests {
 
         // 2. The third evaluation — a re-delivery — proceeds again.
         let (verdict, reservation) =
-            evaluate_continuation_guard(Some(anchor), &live_all, &calm_reading);
+            evaluate_continuation_guard(Some(anchor), None, &live_all, &calm_reading);
         assert_eq!(
             verdict,
             ContinuationGuard::Proceed,
@@ -22154,7 +24821,8 @@ mod tests {
         //    remove this entry anyway — see
         //    `stale_reservation_drop_cannot_steal_a_foreign_reservation`).
         let x1_dead = |id: &str| id != "term-x1";
-        let (verdict, later) = evaluate_continuation_guard(Some(anchor), &x1_dead, &calm_reading);
+        let (verdict, later) =
+            evaluate_continuation_guard(Some(anchor), None, &x1_dead, &calm_reading);
         assert_eq!(verdict, ContinuationGuard::Proceed);
         assert!(
             anchor_is_reserved(anchor),
@@ -22191,7 +24859,7 @@ mod tests {
 
         // A continuation is live on the anchor — the session about to migrate.
         let (verdict, reservation) =
-            evaluate_continuation_guard(Some(anchor), &live_all, &calm_reading);
+            evaluate_continuation_guard(Some(anchor), None, &live_all, &calm_reading);
         assert_eq!(verdict, ContinuationGuard::Proceed);
         reservation.handed_to_registry("term-old".to_string(), Some(gate), None);
 
@@ -22223,7 +24891,7 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner());
             registry
                 .pending_anchors
-                .insert(anchor.to_string(), foreign_token);
+                .insert(AnchorSlot::new(Some(anchor), None).unwrap(), foreign_token);
         }
 
         // The respawn lands and the migration re-pins, settling ITS permit.
@@ -22238,7 +24906,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pending_anchors
-                .get(anchor)
+                .get(&AnchorSlot::new(Some(anchor), None).unwrap())
                 .copied(),
             Some(foreign_token),
             "the entry left behind must be the FOREIGN one, untouched"
@@ -22415,7 +25083,7 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner());
             registry
                 .pending_anchors
-                .insert(anchor.to_string(), foreign_token);
+                .insert(AnchorSlot::new(Some(anchor), None).unwrap(), foreign_token);
         }
 
         let (carried, permit) =
@@ -22425,7 +25093,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pending_anchors
-                .get(anchor)
+                .get(&AnchorSlot::new(Some(anchor), None).unwrap())
                 .copied(),
             Some(foreign_token),
             "the lift must not overwrite a reservation another holder owns"
@@ -22443,7 +25111,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pending_anchors
-                .get(anchor)
+                .get(&AnchorSlot::new(Some(anchor), None).unwrap())
                 .copied(),
             Some(foreign_token),
             "and the re-pin still removes nothing it does not own"
@@ -22465,7 +25133,8 @@ mod tests {
         let live_all = |_id: &str| true;
         let anchor = "unit:u9:phase-1";
 
-        let (verdict, stale) = evaluate_continuation_guard(Some(anchor), &live_all, &calm_reading);
+        let (verdict, stale) =
+            evaluate_continuation_guard(Some(anchor), None, &live_all, &calm_reading);
         assert_eq!(verdict, ContinuationGuard::Proceed);
 
         // Force the state the token exists for: this anchor's entry now belongs
@@ -22478,7 +25147,7 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner());
             registry
                 .pending_anchors
-                .insert(anchor.to_string(), foreign_token);
+                .insert(AnchorSlot::new(Some(anchor), None).unwrap(), foreign_token);
         }
 
         drop(stale);
@@ -22521,7 +25190,8 @@ mod tests {
                 // registry is read with the permit still alive, which is exactly
                 // the state `run_gate_continuation_inner`'s load arm is in while
                 // it awaits `defer_continuation_unclaimed`'s network POST.
-                let (verdict, held) = evaluate_continuation_guard(Some(anchor), &live_all, loaded);
+                let (verdict, held) =
+                    evaluate_continuation_guard(Some(anchor), None, &live_all, loaded);
                 assert!(
                     matches!(verdict, ContinuationGuard::LoadPressure { .. }),
                     "a loaded machine must defer on every evaluation, got {verdict:?}"
@@ -22837,7 +25507,8 @@ mod tests {
         let mut deferred = 0;
         for i in 0..20 {
             let anchor = format!("burst-{i}");
-            let (verdict, permit) = evaluate_continuation_guard(Some(&anchor), &live_all, &reading);
+            let (verdict, permit) =
+                evaluate_continuation_guard(Some(&anchor), None, &live_all, &reading);
             match verdict {
                 ContinuationGuard::Proceed => held.push(permit),
                 ContinuationGuard::LoadPressure { observation, .. } => {
@@ -22878,7 +25549,7 @@ mod tests {
         // 200 graded threads, 256 warn ceiling, 10 threads per projected
         // session: pending 0..=5 project <= 250; pending 6 projects 260 > 256.
         let held: Vec<_> = (0..20)
-            .map(|_| evaluate_continuation_guard(None, &live_all, &reading))
+            .map(|_| evaluate_continuation_guard(None, None, &live_all, &reading))
             .filter(|(v, _)| *v == ContinuationGuard::Proceed)
             .map(|(_, permit)| permit)
             .collect();
@@ -22908,7 +25579,7 @@ mod tests {
                     let reading = || commit_reading(free_with_headroom_for(3));
                     barrier.wait();
                     let anchor = format!("concurrent-{i}");
-                    evaluate_continuation_guard(Some(&anchor), &live_all, &reading)
+                    evaluate_continuation_guard(Some(&anchor), None, &live_all, &reading)
                 })
             })
             .collect();
@@ -22942,9 +25613,10 @@ mod tests {
         let live_all = |_id: &str| true;
 
         let (v1, terminal) =
-            evaluate_continuation_guard(Some("settle-a"), &live_all, &calm_reading);
-        let (v2, headless) = evaluate_continuation_guard(None, &live_all, &calm_reading);
-        let (v3, dropped) = evaluate_continuation_guard(Some("settle-c"), &live_all, &calm_reading);
+            evaluate_continuation_guard(Some("settle-a"), None, &live_all, &calm_reading);
+        let (v2, headless) = evaluate_continuation_guard(None, None, &live_all, &calm_reading);
+        let (v3, dropped) =
+            evaluate_continuation_guard(Some("settle-c"), None, &live_all, &calm_reading);
         assert_eq!(
             (v1, v2, v3),
             (
@@ -22980,7 +25652,7 @@ mod tests {
         );
 
         let (refused, permit) =
-            evaluate_continuation_guard(Some("settle-d"), &live_all, &|| commit_reading(GIB));
+            evaluate_continuation_guard(Some("settle-d"), None, &live_all, &|| commit_reading(GIB));
         assert!(matches!(refused, ContinuationGuard::LoadPressure { .. }));
         assert_eq!(
             reserved_spawns_now(),
@@ -23014,7 +25686,8 @@ mod tests {
         );
         let held: Vec<_> = (0..2)
             .map(|i| {
-                evaluate_continuation_guard(Some(&format!("launch-{i}")), &live_all, &reading).1
+                evaluate_continuation_guard(Some(&format!("launch-{i}")), None, &live_all, &reading)
+                    .1
             })
             .collect();
         assert_eq!(reserved_spawns_now(), 2);
@@ -23670,6 +26343,7 @@ mod tests {
                 presentation: Presentation::Terminal,
                 source: GATE_CONTINUATION_SOURCE.to_string(),
                 anchor_key: Some("unit:00000000-0000-0000-0000-000000000000:phase-1".to_string()),
+                work_identity: None,
                 session_name: None,
                 gate_id,
                 dispatch_id,
@@ -23680,6 +26354,8 @@ mod tests {
                 retry: None,
                 allocation: None,
                 launch: LaunchFrame::default(),
+                harness: None,
+                dispatched_at: None,
             }
         }
         let gate = uuid::Uuid::now_v7();
@@ -23889,13 +26565,73 @@ mod tests {
         );
     }
 
-    /// 409 that is NOT the cancelled contract (e.g. `already_consumed`) →
-    /// proceed rather than silently drop (availability over consistency).
+    /// 409 `already_consumed` → SkipAlreadyConsumed. Another device won the
+    /// first-claim-wins race; spawning here (what the old catch-all did, and
+    /// what this test used to pin) is the double spawn of gate `3450eb08`.
+    /// The consumer is carried only when it parses as a UUID — the refusal is
+    /// authoritative either way (plan
+    /// `2026-11-21-a-continuation-claim-from-a-second-device-is-answered-consumed-so-both-devices-spawn`).
     #[test]
-    fn decide_spawn_on_409_non_cancelled_proceeds() {
-        match decide_spawn(409, r#"{"error":"already_consumed"}"#) {
-            SpawnDecision::SpawnDespiteClaimError { .. } => {}
-            other => panic!("expected SpawnDespiteClaimError, got {other:?}"),
+    fn decide_spawn_on_409_already_consumed_skips() {
+        let winner = uuid::Uuid::now_v7();
+        assert_eq!(
+            decide_spawn(
+                409,
+                &format!(
+                    r#"{{"error":"already_consumed","consumed_by":"{winner}","consumed_at":"2026-11-21T00:53:43Z","consumed_outcome":"spawned"}}"#
+                )
+            ),
+            SpawnDecision::SkipAlreadyConsumed {
+                consumed_by: Some(winner)
+            }
+        );
+        for body in [
+            r#"{"error":"already_consumed"}"#,
+            r#"{"error":"already_consumed","consumed_by":42}"#,
+            r#"{"error":"already_consumed","consumed_by":null}"#,
+            r#"{"error":"already_consumed","consumed_by":"not-a-uuid"}"#,
+        ] {
+            assert_eq!(
+                decide_spawn(409, body),
+                SpawnDecision::SkipAlreadyConsumed { consumed_by: None },
+                "{body}"
+            );
+        }
+    }
+
+    /// 409 with a structured refusal this build does not name → SkipRefused,
+    /// with the `error` string preserved. Every 409 on the consume route is a
+    /// refusal by contract, so `expired` (which double-spawned before this
+    /// arm) and any later refusal all skip. (`wrong_device` has its own
+    /// variant, `SkipWrongDevice`.)
+    #[test]
+    fn decide_spawn_on_409_structured_unknown_refusal_skips() {
+        for (body, error) in [
+            (
+                r#"{"error":"expired","expired_reason":"stale","target_device_id":null}"#,
+                "expired",
+            ),
+            (r#"{"error":"some_future_refusal"}"#, "some_future_refusal"),
+        ] {
+            assert_eq!(
+                decide_spawn(409, body),
+                SpawnDecision::SkipRefused {
+                    error: error.to_string()
+                },
+                "{body}"
+            );
+        }
+    }
+
+    /// 409 whose JSON body carries no STRING `error` → proceed: it cannot be
+    /// told from a non-refusal artefact, so availability over consistency.
+    #[test]
+    fn decide_spawn_on_409_json_without_string_error_proceeds() {
+        for body in [r#"{"error":42}"#, "{}", r#"{"error":null}"#, "[]"] {
+            match decide_spawn(409, body) {
+                SpawnDecision::SpawnDespiteClaimError { .. } => {}
+                other => panic!("{body}: expected SpawnDespiteClaimError, got {other:?}"),
+            }
         }
     }
 
@@ -24046,6 +26782,7 @@ mod tests {
         let mut s = ContinuationSession {
             terminal_id: "t".into(),
             anchor_key: None,
+            work_identity: None,
             gate_id: Some(uuid::Uuid::now_v7()),
             registered_at: std::time::Instant::now(),
             consuming_device_id: Some(claimer),
@@ -24067,6 +26804,7 @@ mod tests {
         let mut s = ContinuationSession {
             terminal_id: "t".into(),
             anchor_key: None,
+            work_identity: None,
             gate_id: Some(uuid::Uuid::now_v7()),
             registered_at: std::time::Instant::now(),
             consuming_device_id: None,
@@ -24109,7 +26847,13 @@ mod tests {
         clear_continuation_registry();
         let gate = uuid::Uuid::now_v7();
         register_restored_continuation("term-restored-sh".into(), gate, None);
-        register_continuation_session_with_device("term-direct-sh".into(), None, Some(gate), None);
+        register_continuation_session_with_device(
+            "term-direct-sh".into(),
+            None,
+            None,
+            Some(gate),
+            None,
+        );
         let reg = lock_recover(continuation_sessions(), "continuation_sessions");
         assert!(
             reg.live
@@ -24159,6 +26903,56 @@ mod tests {
                 .get("term-r-new")
                 .expect("re-pinned")
                 .shell_hosted
+        );
+        clear_continuation_registry();
+    }
+
+    /// Leaving `live` takes the gate's episode in the same step — through the
+    /// exit hook's deregister and through the reaper — so a fresh claim of the
+    /// gate that remembers its own episode before the old run's fallback task
+    /// first runs keeps it, and the old run reports under the old one.
+    #[test]
+    fn leaving_live_takes_the_gate_episode_at_once() {
+        use crate::session::continuation_outcome_outbox::{remember_episode, take_episode};
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let gate = uuid::Uuid::now_v7();
+
+        register_continuation_session(
+            "term-ep-1".to_string(),
+            Some("anchor-ep-1".into()),
+            Some(gate),
+        );
+        remember_episode(gate, Some("e1"));
+        let exited = deregister_exited_continuation("term-ep-1").expect("registered");
+        // A fresh claim of the same gate lands before the fallback task runs.
+        remember_episode(gate, Some("e2"));
+        assert_eq!(
+            exited.report_to(),
+            Some(ExitedGate {
+                gate_id: gate,
+                dispatched_at: Some("e1".into()),
+            }),
+            "the exited run carries the episode it was claimed under"
+        );
+        assert_eq!(
+            take_episode(gate).as_deref(),
+            Some("e2"),
+            "the fresh claim's episode is left for its own run"
+        );
+
+        register_continuation_session(
+            "term-ep-2".to_string(),
+            Some("anchor-ep-2".into()),
+            Some(gate),
+        );
+        remember_episode(gate, Some("e3"));
+        // No runtime here, so the reaper reaps and posts nothing.
+        prune_dead_continuations(&|tid| tid != "term-ep-2");
+        assert_eq!(
+            take_episode(gate),
+            None,
+            "the reaper took the episode as it removed the entry"
         );
         clear_continuation_registry();
     }
@@ -24382,7 +27176,7 @@ mod tests {
                 "evaluate_continuation_guard_live",
                 body_of("fn evaluate_continuation_guard_live("),
             ),
-            ("spawn_run_task", body_of("fn spawn_run_task(")),
+            ("start_launch_task", body_of("fn start_launch_task(")),
         ] {
             assert!(
                 body.contains("crate::resource_guard::AdmissionReading::live"),
@@ -24577,12 +27371,12 @@ mod tests {
         // 1. Dedup: the class, then the terminal id that won the anchor — or
         //    `reserved` when the winner is a dispatch that has not spawned yet.
         assert_eq!(
-            duplicate_anchor_stamp_reason(&AnchorHolder::Live("term-tid-1".to_string())),
-            "duplicate_anchor:term-tid-1"
+            duplicate_anchor_stamp_reason(&AnchorHolder::Live("term-tid-1".to_string()), None),
+            "duplicate_anchor:term-tid-1:work_identity=none:anchor_only"
         );
         assert_eq!(
-            duplicate_anchor_stamp_reason(&AnchorHolder::Reserved),
-            "duplicate_anchor:reserved"
+            duplicate_anchor_stamp_reason(&AnchorHolder::Reserved, Some("0123456789abcdef")),
+            "duplicate_anchor:reserved:work_identity=0123456789ab"
         );
 
         // 2. Thread pressure: class, severity, and the REAL numbers. Built from
@@ -24664,8 +27458,8 @@ mod tests {
         // The `<class>:<detail>` reasons share the grammar: exactly one leading
         // class, split on the first colon, and a non-empty detail after it.
         for reason in [
-            duplicate_anchor_stamp_reason(&AnchorHolder::Live("t1".to_string())),
-            duplicate_anchor_stamp_reason(&AnchorHolder::Reserved),
+            duplicate_anchor_stamp_reason(&AnchorHolder::Live("t1".to_string()), None),
+            duplicate_anchor_stamp_reason(&AnchorHolder::Reserved, Some("0123456789abcdef")),
             thread_pressure_stamp_reason(severity, observation),
             commit_pressure_stamp_reason(mem_severity, mem_observation),
         ] {
@@ -24804,6 +27598,17 @@ mod drain_claim_tests {
                 apply_drain_to_claim(decide_spawn(409, r#"{"error":"rerouted"}"#), &state),
                 SpawnDecision::SkipRerouted {
                     target_device_id: None
+                }
+            );
+            // Nor the lost-race or unnamed refusals: both spawn nothing.
+            assert_eq!(
+                apply_drain_to_claim(decide_spawn(409, r#"{"error":"already_consumed"}"#), &state),
+                SpawnDecision::SkipAlreadyConsumed { consumed_by: None }
+            );
+            assert_eq!(
+                apply_drain_to_claim(decide_spawn(409, r#"{"error":"expired"}"#), &state),
+                SpawnDecision::SkipRefused {
+                    error: "expired".into()
                 }
             );
             // Same for a strict-pin wrong_device refusal: the row is held at
@@ -25025,6 +27830,12 @@ mod gateway_spawn_refusal_tests {
 /// continuation's gateway refusal, driven end to end through the remover.
 #[cfg(test)]
 mod headless_refusal_tests;
+
+/// Plan `2026-11-26-runner-provisioned-subagent-definitions-dirty-every-tree-they-are-written-into`
+/// Phase 1: the subagent-definitions pass excludes what it writes from
+/// `git status`, in a file of its own so an arming proof can isolate it.
+#[cfg(test)]
+mod agent_defs_exclude_tests;
 
 /// Plan `2026-11-08-a-spawn-refused-after-its-worktree-allocation-leaves-the-tree-on-disk`
 /// Phase 3: what the gate-continuation and coord-launch doors hand the remover.
@@ -25363,6 +28174,410 @@ mod bin_override_tests {
         assert!(
             err.to_string().starts_with(&format!("spawn `{bin}` in ")),
             "the failure must name the override as the exec'd program: {err:#}"
+        );
+    }
+}
+
+// The `agent_runtime` half of plan
+// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`
+// Phase 2: the outcome post's wiring to the durable store, driven through the
+// [`OutcomeDoor`] seam against the shared raw-TCP fake coord.
+#[cfg(test)]
+mod outcome_wiring_tests {
+    use super::*;
+    use crate::session::continuation_outcome_outbox::fake_coord::{self, Reply};
+    use crate::session::continuation_outcome_outbox::{
+        lane, ContinuationOutcomeOutbox, ContinuationOutcomeRecord, Installer,
+    };
+    use crate::session::local_store::OutboxWriter;
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    const SERVED_AT: &str = "2026-10-22T18:48:46.123456+00:00";
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        outbox: Arc<OutboxWriter>,
+        installer: Installer,
+        client: reqwest::Client,
+        base: String,
+    }
+
+    fn door(rig: &Rig) -> OutcomeDoor<'_> {
+        OutcomeDoor {
+            base: rig.base.clone(),
+            client: Some(&rig.client),
+            installer: &rig.installer,
+        }
+    }
+
+    fn pending_for(rig: &Rig, gate: uuid::Uuid) -> Vec<serde_json::Value> {
+        rig.outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.session_id == lane(gate))
+            .map(|r| r.payload)
+            .collect()
+    }
+
+    fn rig(base: String) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        let installer = Installer::new();
+        assert!(installer.install(Arc::new(ContinuationOutcomeOutbox::new(
+            outbox.clone(),
+            uuid::Uuid::new_v4()
+        ))));
+        Rig {
+            _dir: dir,
+            outbox,
+            installer,
+            client: reqwest::Client::new(),
+            base,
+        }
+    }
+
+    async fn post(rig: &Rig, gate: uuid::Uuid, outcome: ContinuationOutcome) -> OutcomeAck {
+        post_continuation_outcome_via(
+            &door(rig),
+            gate,
+            uuid::Uuid::from_u128(0xeb21_55ed),
+            outcome,
+            None,
+            None,
+            Some(SERVED_AT.to_string()),
+            true,
+        )
+        .await
+    }
+
+    /// A direct post whose connection drops leaves the written-ahead record
+    /// queued for the drain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_direct_post_is_queued_for_the_drain() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([Reply::Drop]));
+        assert_eq!(
+            post(&r, gate, ContinuationOutcome::Spawned).await,
+            OutcomeAck::NoVerdict
+        );
+        assert_eq!(script.lock().await.answered(gate), vec![0]);
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 1, "the dropped post is durably queued");
+        assert_eq!(queued[0]["outcome"], json!("spawned"));
+        assert_eq!(queued[0]["dispatched_at"], json!(SERVED_AT));
+    }
+
+    /// A direct 409 is coord's verdict on the row: nothing stays queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_409_is_not_queued() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script.lock().await.replies.insert(
+            gate,
+            VecDeque::from([Reply::Status(409, json!({"error": "cancelled"}))]),
+        );
+        assert_eq!(
+            post(&r, gate, ContinuationOutcome::Spawned).await,
+            OutcomeAck::NoVerdict
+        );
+        assert_eq!(script.lock().await.answered(gate), vec![409]);
+        assert!(pending_for(&r, gate).is_empty(), "a 409 is not queued");
+    }
+
+    /// A confirmed direct post carries the episode verbatim, is `Recorded`,
+    /// and leaves nothing queued (the write-ahead row is ACKed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_post_carries_the_episode_and_leaves_nothing_queued() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        assert_eq!(
+            post(&r, gate, ContinuationOutcome::Spawned).await,
+            OutcomeAck::Recorded
+        );
+        let s = script.lock().await;
+        assert_eq!(s.answered(gate), vec![200]);
+        let (_, body, _) = s.seen.iter().find(|(g, _, _)| *g == gate).unwrap();
+        assert_eq!(
+            body["dispatched_at"],
+            json!(SERVED_AT),
+            "at_episode carried"
+        );
+        assert_eq!(body["outcome"], json!("spawned"));
+        assert!(pending_for(&r, gate).is_empty());
+    }
+
+    /// `spawn_failed` after an UNCONFIRMED claim is never queued; after a
+    /// confirmed one it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_failed_is_queued_only_after_a_confirmed_claim() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let unconfirmed = uuid::Uuid::new_v4();
+        let confirmed = uuid::Uuid::new_v4();
+        {
+            let mut s = script.lock().await;
+            s.replies.insert(unconfirmed, VecDeque::from([Reply::Drop]));
+            s.replies.insert(confirmed, VecDeque::from([Reply::Drop]));
+        }
+        for (gate, claim_confirmed) in [(unconfirmed, false), (confirmed, true)] {
+            post_spawn_outcome_via(
+                &door(&r),
+                gate,
+                uuid::Uuid::from_u128(0xeb21_55ed),
+                ContinuationOutcome::SpawnFailed,
+                Some("spawn failed".into()),
+                None,
+                Some(SERVED_AT.to_string()),
+                claim_confirmed,
+            )
+            .await;
+        }
+        assert!(
+            pending_for(&r, unconfirmed).is_empty(),
+            "spawn_failed on an unconfirmed claim is left for the replay backstop"
+        );
+        assert_eq!(pending_for(&r, confirmed).len(), 1);
+        let s = script.lock().await;
+        assert_eq!(s.answered(unconfirmed), vec![0], "still posted directly");
+        assert_eq!(s.answered(confirmed), vec![0]);
+    }
+
+    /// An outcome for a gate with a record already queued is written behind
+    /// it and NOT posted directly; with no client the record stays queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_post_behind_a_queued_record_or_with_no_client_stays_queued() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        r.installer
+            .store()
+            .unwrap()
+            .enqueue(&ContinuationOutcomeRecord {
+                gate_id: gate,
+                device_id: uuid::Uuid::from_u128(0xeb21_55ed),
+                outcome: "spawned".into(),
+                detail: None,
+                claude_code_session_id: None,
+                dispatched_at: Some(SERVED_AT.to_string()),
+            })
+            .unwrap();
+        post(&r, gate, ContinuationOutcome::WorkUnreported).await;
+        assert!(
+            script.lock().await.answered(gate).is_empty(),
+            "nothing overtakes the queued spawned"
+        );
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[1]["outcome"], json!("work_unreported"));
+
+        let lone = uuid::Uuid::new_v4();
+        let door = OutcomeDoor {
+            base: r.base.clone(),
+            client: None,
+            installer: &r.installer,
+        };
+        post_continuation_outcome_via(
+            &door,
+            lone,
+            uuid::Uuid::from_u128(0xeb21_55ed),
+            ContinuationOutcome::Spawned,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            pending_for(&r, lone).len(),
+            1,
+            "no client: left for the drain"
+        );
+        assert!(script.lock().await.answered(lone).is_empty());
+    }
+
+    /// A long `spawn_failed` detail is capped at 300 characters, the same text
+    /// on the wire and in the queued row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_spawn_failed_detail_is_capped_on_the_wire_and_in_the_row() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([Reply::Drop]));
+        post_spawn_outcome_via(
+            &door(&r),
+            gate,
+            uuid::Uuid::from_u128(0xeb21_55ed),
+            ContinuationOutcome::SpawnFailed,
+            Some("e".repeat(5000)),
+            None,
+            Some(SERVED_AT.to_string()),
+            true,
+        )
+        .await;
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 1);
+        let row_detail = queued[0]["detail"].as_str().unwrap().to_string();
+        assert_eq!(
+            row_detail.chars().count(),
+            301,
+            "300 chars plus the ellipsis"
+        );
+        let s = script.lock().await;
+        let (_, body, _) = s.seen.iter().find(|(g, _, _)| *g == gate).unwrap();
+        assert_eq!(
+            body["detail"],
+            json!(row_detail),
+            "the wire carries the same text"
+        );
+    }
+}
+
+// Arming tests for plan
+// 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+// Phase 2. Each enters where the population enters — the claim post a
+// delivered continuation makes, and the work-outcome fallback an ended
+// continuation fires — against a raw-TCP coord configured the way production
+// finds one (`COORD_HTTP_URL`). Written so they compile against the pre-change
+// runtime too.
+#[cfg(test)]
+mod continuation_consume_arming {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A coord that counts the requests whose request line names a
+    // continuation-consumed route, then answers `reply` — or, with `None`,
+    // drops the connection unanswered (a transport failure).
+    async fn counting_coord(reply: Option<(u16, &'static str)>) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let request = read_request(&mut sock).await;
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    if line.contains("/continuation-consumed") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let Some((status, body)) = reply else {
+                        return;
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    // Read one HTTP/1.1 request: headers, then `content-length` body bytes.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            got.extend_from_slice(&buf[..n]);
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let want = String::from_utf8_lossy(&got[..end])
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + want {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    // coord's TTL-expired refusal, answered to a non-target device, is a
+    // refusal: the continuation is NOT spawned (before, it fell into the
+    // "any other 409" branch and spawned an unrecorded run).
+    #[tokio::test]
+    async fn a_claim_refused_as_expired_is_not_spawned() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, hits) = counting_coord(Some((
+            409,
+            r#"{"error":"expired","expired_reason":"ttl_7d_elapsed","target_device_id":null}"#,
+        )))
+        .await;
+        std::env::set_var("COORD_HTTP_URL", &base);
+        let decision = post_continuation_claim(uuid::Uuid::new_v4(), uuid::Uuid::new_v4()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the claim reached coord");
+        assert!(
+            !matches!(
+                decision,
+                SpawnDecision::Spawn
+                    | SpawnDecision::SpawnDespiteClaimError { .. }
+                    | SpawnDecision::DeferClaimErrorByDrain { .. }
+            ),
+            "an expired refusal must not spawn: {decision:?}"
+        );
+        assert!(
+            format!("{decision:?}").starts_with("SkipRefused"),
+            "{decision:?}"
+        );
+    }
+
+    // A work outcome whose post coord never answered is HELD: the gate's next
+    // identical outcome is not put on the wire again (before, every post was a
+    // fresh fire-and-forget attempt). What holds it HERE is the process-wide
+    // pre-install buffer, not the installed store, and the drain never runs:
+    // the store is installed once per process by `main.rs`, and this test must
+    // also build against the pre-change runtime, which has neither, so it can
+    // name neither. The installed store's dedupe and the drain have their own
+    // wiring and drain tests. The held record
+    // stays in that buffer for the rest of the process; its gate is fresh, so
+    // no other test's lane is behind it.
+    #[tokio::test]
+    async fn an_unanswered_work_outcome_is_held_rather_than_reposted() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, hits) = counting_coord(None).await;
+        std::env::set_var("COORD_HTTP_URL", &base);
+        let gate = uuid::Uuid::new_v4();
+        let device = uuid::Uuid::new_v4();
+        for terminal in ["t-arming-1", "t-arming-2"] {
+            post_work_unreported_fallback(gate, device, terminal, "exit=crashed".into()).await;
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the unanswered outcome is held once, not posted twice"
         );
     }
 }

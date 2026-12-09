@@ -51,6 +51,22 @@ impl Canon {
         let path = tmp.path().join("canon");
         std::fs::create_dir_all(&path).unwrap();
         git(&path, &["init", "-q", "-b", "main"]);
+        // Hermetic ignore rules: a machine-global ignore (`core.excludesFile`,
+        // or the XDG `git/ignore` default) can hide files these tests create
+        // (e.g. `.claude/settings.local.json`), making `status --porcelain`
+        // empty and the restore proceed. A repo-local `core.excludesFile`
+        // pointing at an empty file overrides both, and is seen by the
+        // production git calls under test as well as by this helper.
+        let empty_excludes = tmp.path().join("empty-excludes");
+        std::fs::write(&empty_excludes, "").unwrap();
+        git(
+            &path,
+            &[
+                "config",
+                "core.excludesFile",
+                &empty_excludes.to_string_lossy().replace('\\', "/"),
+            ],
+        );
         std::fs::write(path.join("README.md"), "hello\n").unwrap();
         git(&path, &["add", "README.md"]);
         git(&path, &["commit", "-q", "-m", "init"]);
@@ -75,6 +91,7 @@ impl Canon {
             origin: Some("requested".to_string()),
             sibling_store_sha: None,
             parent_sha_provenance: ParentShaProvenance::default(),
+            stacked_on: None,
         };
         let mut out = checkout_shared_branches(&[(&row, &self.path)]).expect("switch");
         assert_eq!(out.len(), 1);
@@ -368,6 +385,8 @@ fn provision_like_a_session(dir: &Path) {
     let agents = crate::fleet_agents::provision_fleet_agents_into(
         &claude.join("agents"),
         &crate::provision_guard::KeepDecisions::default(),
+        &mut Vec::new(),
+        &mut Vec::new(),
     )
     .expect("agents");
     assert!(agents.written > 0, "the agent definitions were written");
@@ -417,7 +436,7 @@ fn shared_branch_context(
 /// excludes the switch applies), never in the restore.
 #[tokio::test]
 async fn a_refused_shared_branch_spawn_puts_the_canonical_back_despite_provisioning() {
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let c = Canon::new();
     let sb = c.switch();
     provision_like_a_session(&c.path);
@@ -453,7 +472,7 @@ async fn a_refused_shared_branch_spawn_puts_the_canonical_back_despite_provision
 async fn the_restore_runs_before_drop_releases_the_shared_branch_claim() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let c = Canon::new();
     let sb = c.switch();
     let mut ctx = shared_branch_context(&c, &sb, "sb-order-agent");
@@ -556,6 +575,7 @@ fn a_switch_rollback_removes_the_block() {
         origin: Some("requested".to_string()),
         sibling_store_sha: None,
         parent_sha_provenance: ParentShaProvenance::default(),
+        stacked_on: None,
     };
     let (r1, r2) = (row(&first), row(&second));
 
@@ -566,7 +586,7 @@ fn a_switch_rollback_removes_the_block() {
 
 #[tokio::test]
 async fn a_shared_branch_context_dropping_normally_removes_the_block() {
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let c = Canon::new();
     seed_operator_line(&c);
     let sb = c.switch();
@@ -605,7 +625,7 @@ fn a_shared_branch_context_dropped_with_no_runtime_still_removes_the_block() {
 
 #[tokio::test]
 async fn release_repo_removes_the_block() {
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let c = Canon::new();
     seed_operator_line(&c);
     let sb = c.switch();
@@ -861,7 +881,7 @@ fn the_sweep_removes_a_block_whose_branch_is_gone() {
 #[tokio::test]
 async fn the_wired_sweep_spares_this_process_live_allocation_and_reaps_a_forgotten_one() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

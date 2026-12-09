@@ -1039,7 +1039,7 @@ pub async fn steward_start_handler(
     Path(kind): Path<String>,
     Json(request): Json<StewardStartRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
-    start_steward(
+    start_steward_detached(
         state.app_handle.clone(),
         kind,
         request,
@@ -1060,7 +1060,7 @@ pub async fn steward_start(
     mode: Option<String>,
     interval: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    match start_steward(
+    match start_steward_detached(
         app_handle,
         kind,
         StewardStartRequest { mode, interval },
@@ -1106,7 +1106,7 @@ pub(crate) async fn restart_after_drain(
     app_handle: tauri::AppHandle,
     kind: &str,
 ) -> Result<RestartOutcome, String> {
-    match start_steward(
+    match start_steward_detached(
         app_handle,
         kind.to_string(),
         StewardStartRequest {
@@ -1174,6 +1174,20 @@ pub(crate) enum RestartOutcome {
     /// undrain decision and this call. Nothing was started and the kind is
     /// STILL OWED: no tab is left to close, so nothing else will re-record it.
     Deferred(String),
+}
+
+/// Run [`start_steward`] detached from the caller's future, so a disconnecting
+/// client cannot cancel a start whose PTY has already opened.
+async fn start_steward_detached(
+    app_handle: tauri::AppHandle,
+    kind: String,
+    request: StewardStartRequest,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    // Detached, so a client that disconnects while the create runs off-worker
+    // cannot drop this start after the PTY opened: the steward would never be
+    // recorded, `stop` could not find it, and a retry would open a second pane.
+    crate::spawn_off_worker::run_detached(start_steward(app_handle, kind, request, origin)).await
 }
 
 /// The shared start path behind the HTTP route and the Tauri command. `origin`
@@ -1284,38 +1298,62 @@ async fn start_steward(
         spec.skill, mode, interval
     );
 
+    // Every steward shares the `stewards-<n>` pages with the looping agents
+    // (see `terminal::spawn_pages`) instead of landing on the operator's page,
+    // under the restore-aware loads of `terminal::page_placement`.
+    let placement = crate::terminal::spawn_pages::place(
+        crate::terminal::spawn_pages::SpawnGroup::Steward,
+        || {
+            crate::terminal::page_placement::page_loads(
+                &terminal_manager,
+                crate::terminal::page_placement::lifecycle_store(&app_handle).as_deref(),
+            )
+        },
+    );
     // `create` consumes `app_handle`; the post-create coord wiring needs it.
     let wiring_handle = app_handle.clone();
-    match terminal_manager.create(
-        Some(spec.skill.to_string()),
-        None, // working_dir — default to workspace root
-        None, // page_id — placed by the page picker (terminal::page_placement)
-        None, // cols — default
-        None, // rows — default
-        app_handle,
-        None, // command override — interactive shell, we type the command in
-        // The shared session-env contribution. No isolated edit context here
-        // (a steward runs in the shared checkout), so `QONTINUI_SESSION_WORKTREES`
-        // is omitted exactly as before — but a steward is an agent session and
-        // must still learn where the plans live. See `agent_worktree::session_env`.
-        // No tenant key either: a steward runs under the machine default tenant
-        // (`None` below), so it reads the device-default directories.
-        crate::agent_worktree::session_env::session_extra_env(None, None),
-        // UNATTENDED spawn — respect the critical floor. A steward is a
-        // long-running autonomous agent session; starting one on a box
-        // that is already out of commit is how the incident's `claude`-inside-a-
-        // terminal deaths happened. The refusal returns as this endpoint's error
-        // body (with lane/headroom/floor), and stewards are explicitly
-        // restartable, so a refusal defers the steward rather than losing it.
-        false,
-        // Interactive shell; the skill command is typed in afterwards and the
-        // account is chosen then, so the every-account mint applies.
-        crate::terminal::TrustArm::AccountChosenLater,
-        // A steward session runs under the machine default tenant.
-        None,
-        // `Steward` from the HTTP door, `OperatorTerminal` from the runner UI.
-        origin,
-    ) {
+    // Off the API runtime's workers: this create can block for seconds to
+    // minutes (see `spawn_off_worker`).
+    let created = {
+        let terminal_manager = terminal_manager.clone();
+        let page_id = placement.page_id().to_string();
+        crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+            terminal_manager.create(
+                Some(spec.skill.to_string()),
+                None, // working_dir — default to workspace root
+                Some(page_id),
+                None, // cols — default
+                None, // rows — default
+                app_handle,
+                None, // command override — interactive shell, we type the command in
+                // The shared session-env contribution. No isolated edit context here
+                // (a steward runs in the shared checkout), so `QONTINUI_SESSION_WORKTREES`
+                // is omitted exactly as before — but a steward is an agent session and
+                // must still learn where the plans live. See `agent_worktree::session_env`.
+                // No tenant key either: a steward runs under the machine default tenant
+                // (`None` below), so it reads the device-default directories.
+                crate::agent_worktree::session_env::session_extra_env(None, None),
+                // UNATTENDED spawn — respect the critical floor. A steward is a
+                // long-running autonomous agent session; starting one on a box
+                // that is already out of commit is how the incident's `claude`-inside-a-
+                // terminal deaths happened. The refusal returns as this endpoint's error
+                // body (with lane/headroom/floor), and stewards are explicitly
+                // restartable, so a refusal defers the steward rather than losing it.
+                false,
+                // Interactive shell; the skill command is typed in afterwards and the
+                // account is chosen then, so the every-account mint applies.
+                crate::terminal::TrustArm::AccountChosenLater,
+                // A steward session runs under the machine default tenant.
+                None,
+                // `Steward` from the HTTP door, `OperatorTerminal` from the runner UI.
+                origin,
+            )
+        })
+        .await
+    };
+    // Listed by the manager now (or failed): the reservation would double-count.
+    placement.release();
+    match created {
         Ok(info) => {
             info!("HTTP: Created {} terminal: {}", spec.skill, info.id);
 

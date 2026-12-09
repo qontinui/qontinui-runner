@@ -79,7 +79,7 @@ STUB
 chmod +x "$HERE/bin/python3"
 
 run_case () {
-  local name="$1" want_rc="$2" want_comment="$3" want_text="${4:-}"
+  local name="$1" want_rc="$2" want_comment="$3" want_text="${4:-}" forbid_text="${5:-}"
   rm -f "$FIXTURE/comment.log"
   export RUNNER_TEMP="$FIXTURE/tmp"; mkdir -p "$RUNNER_TEMP"
   export GITHUB_STEP_SUMMARY="$FIXTURE/summary.md"; : > "$GITHUB_STEP_SUMMARY"
@@ -99,6 +99,9 @@ run_case () {
 $(cat "$GITHUB_STEP_SUMMARY" 2>/dev/null)"
   if [ -n "$want_text" ] && ! grep -qF -- "$want_text" <<< "$out"; then
     ok=0; why="$why; missing text '$want_text'"
+  fi
+  if [ -n "$forbid_text" ] && grep -qF -- "$forbid_text" <<< "$out"; then
+    ok=0; why="$why; forbidden text '$forbid_text' present"
   fi
   if [ "$ok" -eq 1 ]; then
     echo "  PASS  $name"; PASS=$((PASS+1))
@@ -171,6 +174,36 @@ run_case "D additive change, undeclared -> RED" 1 no "without declaring it"
 
 printf 'ci:gate-change=declared\n' > "$FIXTURE/labels.txt"
 run_case "E additive change, declared -> green + notification" 0 yes "purely additive"
+
+# --- the undeclared remedy must be the one that will actually pass ------------
+# qontinui-runner#2485: an undeclared PR altering a composite action's `runs:`
+# was told to apply `declared`. That remedy can only produce a second red.
+new_fixture
+printf '.github/workflows/ci.yml\n' > "$FIXTURE/files.txt"
+run_case "D1 undeclared + additive -> remedy is the weak label" 1 no \
+  "--add-label 'ci:gate-change=declared'" "alters-a-gate"
+
+finding CHANGED ".github/workflows/ci.yml" "ci#security"
+run_case "D2 undeclared + altered -> remedy is the strong label" 1 no \
+  "--add-label 'ci:gate-change=alters-a-gate'" "--add-label 'ci:gate-change=declared'"
+run_case "D3 undeclared + altered -> remedy names the body line" 1 no \
+  "Gate-Change: ci#security"
+
+finding REMOVED ".github/workflows/ci.yml" "ci#seam-gate"
+run_case "D4 undeclared + removal -> remedy names Gate-Removal" 1 no \
+  "Gate-Removal: ci#seam-gate"
+
+new_fixture
+printf '.github/workflows/ci.yml\n' > "$FIXTURE/files.txt"
+printf 'ci:gate-change=declared\n' > "$FIXTURE/labels.txt"
+finding CHANGED ".github/workflows/ci.yml" "ci#security"
+printf 'Gate-Change: ci#security\n' > "$FIXTURE/body.txt"
+run_case "D5 following the printed body line without the strong label stays RED" 1 no \
+  "alters an existing gate"
+
+new_fixture
+printf '.github/workflows/ci.yml\n' > "$FIXTURE/files.txt"
+printf 'ci:gate-change=declared\n' > "$FIXTURE/labels.txt"
 
 # --- altered-surface path ----------------------------------------------------
 finding CHANGED ".github/workflows/ci.yml" "ci#security"
@@ -302,19 +335,68 @@ printf 'ci:gate-change=declared
 ' > "$FIXTURE/labels.txt"
 run_case "X7 a truncated file list is a hard error, not a pass" 1 no "cannot certify anything"
 
-# A gating file that uses YAML anchors at head cannot be certified: PyYAML
-# resolves them and Actions does not support them, so an anchored rewrite
+# A gating file that uses a YAML merge key at head cannot be certified: the
+# merge key is not documented as supported by Actions, and it is refused
+# because the guard's parser (PyYAML) resolves it, so a merge-key rewrite
 # digests as unchanged while the gate may stop running. Declaring it must not
-# help -- there is nothing trustworthy to declare against.
+# help -- there is nothing trustworthy to declare against. (Anchors and aliases
+# are certified normally: Actions resolves them as PyYAML does.)
 new_fixture
 printf '.github/workflows/ci.yml
 ' > "$FIXTURE/files.txt"
-finding '!ALIAS' ".github/workflows/ci.yml" "-"
+finding '!MERGE' ".github/workflows/ci.yml" "-"
 printf 'ci:gate-change=alters-a-gate
 ' > "$FIXTURE/labels.txt"
 printf 'Gate-Change: anything
 ' > "$FIXTURE/body.txt"
-run_case "X8 anchored gating file -> RED even when fully declared" 1 no "anchors, aliases or a merge key"
+run_case "X8 merge-key gating file -> RED even when fully declared" 1 no "uses a YAML merge key"
+
+# A gating file whose aliases expand past the guard's node budget is refused by
+# name: digesting it would walk every alias in full (exponential in the nesting).
+new_fixture
+printf '.github/workflows/ci.yml
+' > "$FIXTURE/files.txt"
+finding '!ALIASBOMB' ".github/workflows/ci.yml" "-"
+printf 'ci:gate-change=alters-a-gate
+' > "$FIXTURE/labels.txt"
+printf 'Gate-Change: anything
+' > "$FIXTURE/body.txt"
+run_case "X8b alias-bomb gating file -> RED even when fully declared" 1 no "expand past the guard's budget"
+
+# A gating file with a plain scalar YAML 1.1 (this check) and YAML 1.2 (Actions)
+# read differently -- e.g. the trigger key respelled `yes:` -- is refused by
+# name: it can digest as unchanged while Actions never triggers it.
+new_fixture
+printf '.github/workflows/ci.yml
+' > "$FIXTURE/files.txt"
+finding '!YAML11' ".github/workflows/ci.yml" "-"
+printf 'ci:gate-change=alters-a-gate
+' > "$FIXTURE/labels.txt"
+printf 'Gate-Change: anything
+' > "$FIXTURE/body.txt"
+run_case "X8c YAML 1.1 respelling -> RED even when fully declared" 1 no "YAML 1.1 and 1.2 read differently"
+
+# two keys of one mapping build equal (last-wins; on/True == 1): refused by name.
+new_fixture
+printf '.github/workflows/ci.yml
+' > "$FIXTURE/files.txt"
+finding '!DUPKEY' ".github/workflows/ci.yml" "-"
+printf 'ci:gate-change=alters-a-gate
+' > "$FIXTURE/labels.txt"
+printf 'Gate-Change: anything
+' > "$FIXTURE/body.txt"
+run_case "X8d duplicate key -> RED even when fully declared" 1 no "two keys in one mapping that read as equal"
+
+# a gating file is not valid UTF-8 (a lossy decode could read two files as one): refused by name.
+new_fixture
+printf '.github/workflows/ci.yml
+' > "$FIXTURE/files.txt"
+finding '!UTF8' ".github/workflows/ci.yml" "head"
+printf 'ci:gate-change=alters-a-gate
+' > "$FIXTURE/labels.txt"
+printf 'Gate-Change: anything
+' > "$FIXTURE/body.txt"
+run_case "X8e invalid UTF-8 -> RED even when fully declared, naming the side" 1 no ".github/workflows/ci.yml (at the PR head)"
 
 # An unreadable file count must FAIL, not skip the truncation guard. `set -e`
 # does not fire for a failing command in an `if` CONDITION, so a non-numeric

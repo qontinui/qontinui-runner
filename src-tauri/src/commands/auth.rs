@@ -1144,6 +1144,12 @@ pub struct CognitoSignInResponse {
     pub tenant_id: Option<String>,
     /// The paired device id.
     pub device_id: String,
+    /// `true` only when secure storage holds the device machine key (`dmk_`)
+    /// the pair returned, confirmed by read-back
+    /// (`pair::PairingPersisted::dmk_stored`). The same observable the
+    /// pair-code door (`redeem_pair_code`) and the CLI door
+    /// (`qontinui_profile device pair`) report.
+    pub dmk_stored: bool,
 }
 
 /// Sign in to the runner with a **Cognito** account via RFC 8252 (system
@@ -1207,6 +1213,31 @@ pub fn cognito_cancel_sign_in(attempt_id: u64) -> bool {
     qontinui_runner_lib::cognito::cancel_pending_sign_in(attempt_id)
 }
 
+/// Refuse a sign-in `base` THIS build would never dial.
+///
+/// A release build drops a machine-local (loopback or bind-all `0.0.0.0`/`::`)
+/// persisted `backend_url` at read time —
+/// [`crate::api_config::persisted_backend_url_refused`] is the single
+/// expression of that rule, and this asks it rather than restating it. Signing
+/// in against such a base pairs the device with a backend the runner never
+/// dials, and `finalize_signed_in` would then write that base BACK into
+/// `web_integration.backend_url`, re-persisting the value the read path had
+/// been ignoring. Refusing here, before any browser opens or network call,
+/// closes that write-back for every caller.
+///
+/// `is_debug` is a parameter so both build settings are unit-testable; live
+/// callers pass `cfg!(debug_assertions)`.
+fn refuse_undialable_sign_in_base(base: &str, is_debug: bool) -> Result<(), AppError> {
+    if crate::api_config::persisted_backend_url_refused(base, is_debug) {
+        return Err(AppError::Raw(format!(
+            "Cannot sign in to {base}: this release build does not dial \
+             machine-local backends (loopback such as 127.0.0.1/localhost/::1, \
+             or bind-all 0.0.0.0/::). Use a remote backend URL."
+        )));
+    }
+    Ok(())
+}
+
 async fn cognito_sign_in_impl(
     backend_url: String,
     identity_provider: Option<String>,
@@ -1215,6 +1246,7 @@ async fn cognito_sign_in_impl(
     if base.is_empty() {
         return Err(AppError::Raw("backend_url is required".to_string()));
     }
+    refuse_undialable_sign_in_base(&base, cfg!(debug_assertions))?;
 
     // 1. RFC-8252 PKCE login (blocking — browser + loopback). Run on a
     //    worker thread so it doesn't block the tokio runtime.
@@ -1261,8 +1293,9 @@ async fn cognito_sign_in_impl(
 ///   4. Binds device→user via the existing web-backend `pair-cli` flow,
 ///      presenting the Cognito access token + `sub`.
 ///   5. Persists the minted coord device JWT + paired-user file.
-///   6. Promotes the runner to Tier 2, stages the backend URL, and kicks the
-///      cloud relay + device-JWT refresher.
+///   6. Promotes the runner to Tier 2, stages the backend URL, emits
+///      `web-integration-changed`, and kicks the cloud relay + device-JWT
+///      refresher.
 ///
 /// Factored out so the two sign-in entry points cannot diverge. The
 /// `runner-tier-changed` window event is dispatched by the FRONTEND on success
@@ -1357,18 +1390,19 @@ async fn finalize_signed_in(
     // 5. Persist the device JWT + paired-user file.
     //    Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
     let pair_resp_for_persist = pair_resp.clone();
-    spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
-        .await
-        .map_err(|e| {
-            error!("finalize_signed_in: persist_pairing task panicked: {e}");
-            AppError::Raw(format!("persist pairing task panicked: {e}"))
-        })?
-        .map_err(|e| {
-            error!(
+    let persisted =
+        spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
+            .await
+            .map_err(|e| {
+                error!("finalize_signed_in: persist_pairing task panicked: {e}");
+                AppError::Raw(format!("persist pairing task panicked: {e}"))
+            })?
+            .map_err(|e| {
+                error!(
                 "finalize_signed_in: step 5 (persist_pairing) failed AFTER a successful pair: {e}"
             );
-            AppError::Raw(format!("persist pairing: {e}"))
-        })?;
+                AppError::Raw(format!("persist pairing: {e}"))
+            })?;
     crate::commands::web_integration::notify_tenant_bindings_changed();
 
     // 5a. A NEW credential is in `tenant_id`'s slot (and in the legacy slot when
@@ -1407,9 +1441,12 @@ async fn finalize_signed_in(
     };
 
     // 6. Promote to Tier 2 + stage backend, then kick the relay/refresher.
+    //    A secondary runner writes nothing to settings.json, neither in memory
+    //    nor on disk: it shares the primary's, which is the primary's to write.
+    //    (6b's user-level profiles.json write still runs on both arms.)
     {
         if crate::instance::shares_primary_settings() {
-            warn!("finalize_signed_in: secondary runner — applying in-memory only, skipping save_settings");
+            warn!("finalize_signed_in: secondary runner — skipping the settings write (shared primary settings.json)");
         } else {
             let base_for_write = base.clone();
             let sub = login.sub.clone();
@@ -1442,6 +1479,13 @@ async fn finalize_signed_in(
         );
     }
 
+    // 6c. Tell the UI. Every `web-integration-changed` listener re-reads
+    //     (status, tier, `device_jwt_present`, posture, tenants, coord mode),
+    //     so this comes after both the step-6 write and 6b's `coord_url`, and
+    //     on BOTH arms of step 6: a secondary runner wrote no settings, but the
+    //     sign-in still landed its credentials, which those listeners show.
+    crate::commands::web_integration::notify_web_integration_changed();
+
     tokio::spawn(async {
         crate::mcp::backend_relay::commands::kick_cloud_relay().await;
         crate::mcp::device_jwt_refresher::commands::kick_device_jwt_refresher().await;
@@ -1449,8 +1493,8 @@ async fn finalize_signed_in(
 
     let resp_device_id = pair_resp.device_id.clone().unwrap_or(device_id);
     info!(
-        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}) — Tier 2 active",
-        login.sub
+        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}, dmk_stored={}) — Tier 2 active",
+        login.sub, persisted.dmk_stored
     );
 
     Ok(CognitoSignInResponse {
@@ -1458,6 +1502,7 @@ async fn finalize_signed_in(
         email: login.email,
         tenant_id: tenant_id_str,
         device_id: resp_device_id,
+        dmk_stored: persisted.dmk_stored,
     })
 }
 
@@ -1499,6 +1544,7 @@ async fn cognito_sign_in_password_impl(
     if base.is_empty() {
         return Err(AppError::Raw("backend_url is required".to_string()));
     }
+    refuse_undialable_sign_in_base(&base, cfg!(debug_assertions))?;
     let email = email.trim().to_string();
     if email.is_empty() {
         return Err(AppError::Raw("email is required".to_string()));
@@ -1594,7 +1640,7 @@ pub async fn qontinui_sign_out() -> Result<(), String> {
 
     if crate::instance::shares_primary_settings() {
         warn!(
-            "qontinui_sign_out: secondary runner — applying in-memory only, skipping save_settings"
+            "qontinui_sign_out: secondary runner — skipping the settings write (shared primary settings.json)"
         );
     } else {
         settings::update_settings(|s| {
@@ -2271,6 +2317,52 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sign_in_refuses_machine_local_base_only_in_release() {
+        for local in [
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+            "http://[::1]:8000",
+            "http://0.0.0.0:8000",
+            "http://[::]:8000",
+        ] {
+            let err = refuse_undialable_sign_in_base(local, false)
+                .expect_err("a release build must refuse a machine-local sign-in base");
+            let msg = err.to_string();
+            assert!(msg.contains(local), "error must name the URL: {msg}");
+            assert!(
+                msg.contains("release build"),
+                "error must state the rule: {msg}"
+            );
+            assert!(
+                refuse_undialable_sign_in_base(local, true).is_ok(),
+                "a debug build must accept {local}"
+            );
+        }
+        for is_debug in [false, true] {
+            assert!(
+                refuse_undialable_sign_in_base("https://api.example.com", is_debug).is_ok(),
+                "a remote base is accepted at is_debug={is_debug}"
+            );
+        }
+    }
+
+    /// `finalize_signed_in`'s result reaches the FE and the UI-Bridge through
+    /// serde; `dmk_stored` must cross as `dmkStored`, like the pair-code door's.
+    #[test]
+    fn cognito_sign_in_response_serializes_dmk_stored_camel_case() {
+        let v = serde_json::to_value(CognitoSignInResponse {
+            user_id: "u".into(),
+            email: None,
+            tenant_id: None,
+            device_id: "d".into(),
+            dmk_stored: false,
+        })
+        .unwrap();
+        assert_eq!(v["dmkStored"], serde_json::json!(false));
+        assert_eq!(v["deviceId"], serde_json::json!("d"));
+    }
+
     /// Every [`RefreshClass`], as an array the tests iterate.
     ///
     /// Paired with [`expected_code`]'s wildcard-free `match`, this is a
@@ -2570,9 +2662,11 @@ mod device_token_door_tests {
     /// tests would overwrite the runner's own keychain backup, the documented
     /// recovery when the `.enc` store will not decrypt. On Linux the keyring
     /// call fails and is swallowed as `debug!`, which is why it stays invisible
-    /// until Windows. `isolated_ambient` captures the key but sets neither it
-    /// nor a removal, so the guard belongs here; it is safe inside the fixture,
-    /// which holds `env_lock` and has already captured the key for restore.
+    /// until Windows. `isolated_ambient` now sets the key itself
+    /// (`ambient::test_support::KEYS_SET_TO_ONE`), so this `set_var` is
+    /// redundant belt-and-braces. Call this ONLY while a fixture is held: the
+    /// fixture holds `env_lock` and has captured the key for restore, and
+    /// outside one this write would leak to every later test.
     ///
     /// Every `AuthManager` in this module comes from here, so the ordering
     /// (guard BEFORE the first `store_tokens`) is enforced rather than

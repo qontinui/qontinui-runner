@@ -22,7 +22,16 @@ fn smoke_evaluate_returns_full_match_on_matching_fixture() {
     assert_eq!(result.result_schema_version, 1);
     assert_eq!(result.spec_version, "1.0");
     assert_eq!(result.page_id, "smoke-page");
-    assert!(result.spec_content_hash.starts_with("sha256-"));
+    let v = serde_json::to_value(&result).unwrap();
+    let hash = v
+        .as_object()
+        .and_then(|o| {
+            o.iter()
+                .find(|(k, _)| k.to_lowercase().replace('_', "") == "speccontenthash")
+        })
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    assert!(hash.starts_with("sha256-"));
 
     // One state, three assertions, all passing.
     assert_eq!(result.state_results.len(), 1);

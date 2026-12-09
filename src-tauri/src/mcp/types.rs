@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 
 use crate::action_service::UnifiedActionService;
@@ -16,7 +17,7 @@ use crate::commands::rag::RAGState;
 use crate::commands::AppState;
 use crate::config_storage::ConfigStorage;
 use crate::doctor::DoctorHandle;
-use crate::reflection::graph_engine::KnowledgeGraph;
+use crate::memory::graph::graph_engine::KnowledgeGraph;
 
 /// Cached result of the last successful UI Bridge discover call.
 ///
@@ -68,9 +69,84 @@ pub fn get_mcp_api_port() -> u16 {
         .unwrap_or(MCP_API_PORT)
 }
 
+/// Process-global bound runner API port. `0` = not yet bound.
+///
+/// Set once by `mcp_api::start_server` immediately after the listener binds,
+/// at the same place `app_state.api_port` lands. It exists for readers that
+/// have no `app_state`: the install-interception shim's terminal env-seam
+/// (`TerminalManager::create` → `TerminalSession::spawn` does not carry it),
+/// and the health monitor's `/livez` self-probe, which runs on its own OS
+/// thread from before `AppState` exists (plan
+/// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`,
+/// D3 — it moved here from `install_effects_producer::intercept` for that
+/// second reader). The bind can fall back off the configured port
+/// (`instance::api_ports_to_try`), so once this is set the configured port is
+/// the wrong one to dial.
+static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Record the actually-bound runner API port. Called from `mcp_api.rs` right
+/// after `app_state.api_port.store(...)`.
+///
+/// This is the plain atomic store its name says, and nothing else. The
+/// OUT-of-process breadcrumb (plan
+/// `2026-07-17-universal-coord-device-identity-for-any-session` §4) is
+/// published one line later by the only production caller, the bind-success
+/// arm of `mcp_api::start_server`, together with the per-port loopback
+/// handshake key path the record must name. With no side effect here, the bin
+/// crate's unit tests can call this with synthetic ports safely. See
+/// `qontinui_runner_lib::runner_breadcrumb`.
+pub fn set_bound_port(port: u16) {
+    BOUND_PORT.store(port, Ordering::Relaxed);
+}
+
+/// The port the listener actually bound, or `None` before the bind.
+///
+/// The raw reading, for a caller whose question is "has the listener bound
+/// yet?" — the never-answered wedge arm tells `never_bound` from
+/// `bound_never_answered` with it. A caller that wants a port to dial uses
+/// [`bound_port`].
+pub fn recorded_bound_port() -> Option<u16> {
+    match BOUND_PORT.load(Ordering::Relaxed) {
+        0 => None,
+        p => Some(p),
+    }
+}
+
+/// The bound runner API port, falling back to the bootstrap port
+/// ([`get_mcp_api_port`]) before the bind has recorded one.
+pub fn bound_port() -> u16 {
+    recorded_bound_port().unwrap_or_else(get_mcp_api_port)
+}
+
+/// Test-only RAII restore for [`BOUND_PORT`].
+///
+/// Captures the RAW atomic, which [`bound_port`] cannot give back: that reader
+/// substitutes the bootstrap port when the atomic is `0`, so "save the current
+/// value and put it back" via `bound_port()` writes a fabricated non-zero port
+/// over the genuine not-yet-bound state and destroys it for the rest of the
+/// test binary. Restoring on `Drop` also covers the unwind path — a failing
+/// assertion would otherwise leave a scratch port behind and turn one real
+/// failure into a cascade of unrelated ones.
+#[cfg(test)]
+pub(crate) struct BoundPortRestore(u16);
+
+#[cfg(test)]
+impl BoundPortRestore {
+    pub(crate) fn capture() -> Self {
+        Self(BOUND_PORT.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+impl Drop for BoundPortRestore {
+    fn drop(&mut self) {
+        BOUND_PORT.store(self.0, Ordering::Relaxed);
+    }
+}
+
 /// The ONE address the runner's HTTP API listens on: the IPv4 loopback.
 ///
-/// `mcp_api::try_bind_port` binds exactly this address, and every URL the
+/// `mcp_api::serve::api_addr` names exactly this address, and every URL the
 /// runner builds for its own API (or a sibling runner's) names it through
 /// [`runner_loopback_base`] — so the address a self-call dials IS the address
 /// the listener binds, and the two cannot drift apart.
@@ -415,10 +491,18 @@ pub struct ApiResponse<T: Serialize> {
     /// envelope plan.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    /// Optional human-readable recovery suggestions surfaced to callers
-    /// alongside `code`. Absent when no actionable guidance is available.
+    /// The shared refusal envelope (`qontinui_types::refusal::Refusal`):
+    /// the refusal class, the runner code as its discriminator, the typed
+    /// next action and the diagnostic detail — under the same top-level
+    /// `refusal` key qontinui-web nests it in. Additive: `code` and
+    /// `error_detail` are kept beside it (only `error_detail.recovery`
+    /// changed shape, to the same `NextAction` object). A constructor that knows more than
+    /// the code (a typed workspace-root miss, a request type's shape hints)
+    /// sets it; every other error has it stamped by the envelope middleware
+    /// (`crate::mcp::refusal_envelope`), so no enveloped error leaves the
+    /// runner without one. Absent on success responses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub suggestions: Option<Vec<String>>,
+    pub refusal: Option<qontinui_types::refusal::Refusal>,
 }
 
 impl<T: Serialize> ApiResponse<T> {
@@ -430,7 +514,7 @@ impl<T: Serialize> ApiResponse<T> {
             error_detail: None,
             hint: None,
             code: None,
-            suggestions: None,
+            refusal: None,
         }
     }
 
@@ -442,7 +526,7 @@ impl<T: Serialize> ApiResponse<T> {
             error_detail: None,
             hint: None,
             code: None,
-            suggestions: None,
+            refusal: None,
         }
     }
 
@@ -457,7 +541,7 @@ impl<T: Serialize> ApiResponse<T> {
             error_detail: Some(detail),
             hint: None,
             code: None,
-            suggestions: None,
+            refusal: None,
         }
     }
 
@@ -473,18 +557,37 @@ impl<T: Serialize> ApiResponse<T> {
             error_detail: None,
             hint: None,
             code: Some(code.into()),
-            suggestions: None,
+            refusal: None,
+        }
+    }
+
+    /// An error with a canonical `code` AND the shared refusal a producer
+    /// built because it knows more than the code (a typed next action, a
+    /// target, folded hints). Not a free-text constructor: the refusal is the
+    /// structured half `expect_ratchet.rs`'s free-text count exists to grow.
+    pub fn error_with_refusal(
+        message: impl Into<String>,
+        code: impl Into<String>,
+        refusal: qontinui_types::refusal::Refusal,
+    ) -> Self {
+        Self {
+            success: false,
+            data: None,
+            error: Some(message.into()),
+            error_detail: None,
+            hint: None,
+            code: Some(code.into()),
+            refusal: Some(refusal),
         }
     }
 
     /// The error envelope for a surface that needed the workspace root and got
     /// the typed [`WorkspaceRootUnresolved`](qontinui_types::paths::WorkspaceRootUnresolved)
-    /// instead — the same `error`/`code` as `/api-surface/scan`; `hint` carries
-    /// the full Refusal envelope. `error` is the error's one operator sentence
-    /// (never a re-wording), `code` is `workspace_root_unresolved`, and `hint`
-    /// is the shared refusal envelope (discriminator, next action, the
-    /// probe-order detail) for a reader that renders refusals itself — where
-    /// `/api-surface/scan` puts a plain string. Pair it with `422`.
+    /// instead — the same `error`/`code` as `/api-surface/scan`. `error` is the
+    /// error's one operator sentence (never a re-wording), `code` is
+    /// `workspace_root_unresolved`, and `refusal` is the shared refusal
+    /// envelope (discriminator, next action, the probe-order detail) for a
+    /// reader that renders refusals itself. Pair it with `422`.
     pub fn workspace_root_unresolved(
         unresolved: &qontinui_types::paths::WorkspaceRootUnresolved,
     ) -> Self {
@@ -497,27 +600,9 @@ impl<T: Serialize> ApiResponse<T> {
             data: None,
             error: Some(unresolved.to_string()),
             error_detail: None,
-            hint: serde_json::to_value(&refusal).ok(),
-            code: Some(refusal.code.as_str().to_string()),
-            suggestions: None,
-        }
-    }
-
-    /// Like `error_with_code` but also attaches a list of human-readable
-    /// recovery suggestions surfaced to callers alongside the `code`.
-    pub fn error_with_code_and_suggestions(
-        message: impl Into<String>,
-        code: impl Into<String>,
-        suggestions: Vec<String>,
-    ) -> Self {
-        Self {
-            success: false,
-            data: None,
-            error: Some(message.into()),
-            error_detail: None,
             hint: None,
-            code: Some(code.into()),
-            suggestions: Some(suggestions),
+            code: Some(refusal.code.as_str().to_string()),
+            refusal: Some(refusal),
         }
     }
 }
@@ -531,7 +616,7 @@ pub fn api_error(message: impl Into<String>) -> ApiResponse<()> {
         error_detail: None,
         hint: None,
         code: None,
-        suggestions: None,
+        refusal: None,
     }
 }
 
@@ -547,7 +632,7 @@ pub fn api_error_detailed(
         error_detail: Some(detail),
         hint: None,
         code: None,
-        suggestions: None,
+        refusal: None,
     }
 }
 
@@ -569,7 +654,7 @@ pub fn api_error_with_hint(
         error_detail: Some(detail),
         hint: Some(hint),
         code: None,
-        suggestions: None,
+        refusal: None,
     }
 }
 
@@ -1077,5 +1162,100 @@ mod loopback_base_url_tests {
             crate::api_config::get_ipc_response_url(),
             "http://127.0.0.1:9877/ui-bridge/ipc-response"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_response_shape_tests {
+    //! The wire shape of the error envelope: `refusal` is additive beside
+    //! `code` / `error_detail`, nested under the top-level `refusal` key
+    //! (qontinui-web's `REFUSAL_KEY`), and the retired free-text
+    //! `suggestions` field is gone.
+    use super::*;
+    use qontinui_types::refusal::{
+        NextAction, NextActionKind, Refusal, RefusalCode, RefusalSource,
+    };
+
+    #[test]
+    fn success_carries_no_error_fields() {
+        let v = serde_json::to_value(ApiResponse::success(1)).unwrap();
+        assert_eq!(v, serde_json::json!({"success": true, "data": 1}));
+    }
+
+    #[test]
+    fn refusal_rides_beside_code_and_error_detail() {
+        let detail = crate::mcp::ui_bridge::UiBridgeError::element_not_found("#x");
+        let refusal = Refusal::new(
+            RefusalCode::NotFound,
+            NextAction::new(NextActionKind::Resnapshot),
+            RefusalSource::Runner,
+            "2026-11-21T00:00:00Z",
+        )
+        .with_discriminator("ELEMENT_NOT_FOUND");
+        let mut resp = api_error_detailed("No element found", detail);
+        resp.refusal = Some(refusal);
+        resp.code = Some("ELEMENT_NOT_FOUND".to_string());
+        let v = serde_json::to_value(&resp).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            ["code", "error", "error_detail", "refusal", "success"]
+        );
+        assert_eq!(v["error_detail"]["code"], "ELEMENT_NOT_FOUND");
+        assert_eq!(
+            v["error_detail"]["recovery"],
+            serde_json::json!({"kind": "resnapshot"})
+        );
+        assert_eq!(v["error_detail"]["context"]["selector"], "#x");
+        assert_eq!(v["refusal"]["code"], "not_found");
+        assert_eq!(v["refusal"]["discriminator"], "ELEMENT_NOT_FOUND");
+        assert_eq!(v["refusal"]["next_action"]["kind"], "resnapshot");
+        assert_eq!(v["refusal"]["glossary_terms"], serde_json::json!([]));
+        assert_eq!(v["refusal"]["source"], "runner");
+        assert!(v.get("suggestions").is_none());
+    }
+
+    #[test]
+    fn workspace_root_refusal_is_on_the_refusal_key_not_hint() {
+        use qontinui_types::paths::{
+            RejectedRoot, RootRejection, RootSource, WorkspaceRootUnresolved,
+        };
+        let unresolved = WorkspaceRootUnresolved {
+            rejected: RejectedRoot {
+                source: RootSource::Probes,
+                reason: RootRejection::NothingConfigured,
+            },
+        };
+        let v = serde_json::to_value(ApiResponse::<()>::workspace_root_unresolved(&unresolved))
+            .unwrap();
+        assert!(v.get("hint").is_none(), "{v}");
+        assert_eq!(v["code"], "workspace_root_unresolved");
+        assert_eq!(v["refusal"]["code"], "workspace_root_unresolved");
+        let refusal: Refusal = serde_json::from_value(v["refusal"].clone()).unwrap();
+        assert!(!refusal.render().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bound_port_tests {
+    use super::*;
+
+    #[test]
+    fn bound_port_roundtrips_and_falls_back() {
+        // `BOUND_PORT` is process-global and the fallback arm reads
+        // `QONTINUI_PORT`; the env lock serializes the tests that assert a
+        // specific port value (they opt in to it).
+        let _env_lock = crate::test_env::env_lock();
+        let _restore = BoundPortRestore::capture();
+
+        set_bound_port(54321);
+        assert_eq!(bound_port(), 54321);
+        assert_eq!(recorded_bound_port(), Some(54321));
+        set_bound_port(0);
+        assert_eq!(recorded_bound_port(), None);
+        // Falls back to the bootstrap port (non-zero) when unset.
+        assert_ne!(bound_port(), 0);
     }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useMemo, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useUIComponent } from "@qontinui/ui-bridge";
 import { createLogger } from "@/lib/logger";
 import { TerminalNotification } from "./TerminalNotification";
@@ -22,6 +23,11 @@ import { usePromptLibraryCommands } from "./commands/usePromptLibraryCommands";
 import { deliverApprovals } from "./approveAll";
 import { writeToTerminalById } from "./writeToTerminalById";
 import { buildSessionCloseRecord } from "./useTerminalManager";
+import {
+  listenForHandoffs,
+  paneExitDisposition,
+  type TerminalHandedOffEvent,
+} from "./terminalHandoff";
 import { buildTerminalSessionRoster } from "./terminalSessionRoster";
 import { compareByUsageHeadroom } from "../settings/types";
 import { ZoneMinimap } from "./ZoneMinimap";
@@ -52,6 +58,7 @@ import {
   planMaximizeZone,
   planToggleMaximizeZone,
   buildMaximizeResult,
+  buildZoneViewState,
 } from "./zone-grid/maximizeActions";
 import {
   applyWorkModeRequest,
@@ -90,7 +97,6 @@ import { useZoneActions } from "./useZoneActions";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
 import { setTerminalSessions, type TerminalSessionEntry } from "@/lib/terminal-sessions-registry";
 import { UIBridgeComponentScope } from "@qontinui/ui-bridge";
-import { useCommitState } from "./useCommitState";
 import { useTabSessionIdCapture } from "./useTabSessionIdCapture";
 import { useSessionBoundEvents } from "./useSessionBoundEvents";
 import {
@@ -100,7 +106,7 @@ import {
   recordedZoneLedgerFor,
   type SessionOrigin,
 } from "./sessionRecordArgs";
-import { useRecordedZoneBackstop } from "./useRecordedZoneBackstop";
+import { useRecordedZoneBackstop, zoneSyncRestoreComplete } from "./useRecordedZoneBackstop";
 import { buildAiLaunchCommandForTab } from "./aiLaunchCommand";
 import {
   getActiveProjectHint,
@@ -259,6 +265,7 @@ function TerminalPageInner({
     setMaximizedZone: zoneLayout.setMaximizedZone,
     layoutId: zoneLayout.layoutId,
     workMode: zoneLayout.workMode,
+    pageId,
   });
   useEffect(() => {
     zoneMaximizeRef.current = {
@@ -267,6 +274,7 @@ function TerminalPageInner({
       setMaximizedZone: zoneLayout.setMaximizedZone,
       layoutId: zoneLayout.layoutId,
       workMode: zoneLayout.workMode,
+      pageId,
     };
   }, [
     zoneLayout.maximizedZone,
@@ -274,6 +282,7 @@ function TerminalPageInner({
     zoneLayout.setMaximizedZone,
     zoneLayout.layoutId,
     zoneLayout.workMode,
+    pageId,
   ]);
 
   // Plan `2026-10-11-runner-terminal-tmux-work-mode`, Phase 4 — the work-mode
@@ -530,15 +539,25 @@ function TerminalPageInner({
         id: "get-zone-view-state",
         label: "Get Zone View State",
         description:
-          "Return { maximizedZone, zoneCount, layoutId } — the read that lets a caller assert the maximized view without inferring it from a DOM snapshot.",
-        // `read` — a query.
+          "Return { maximizedZone, zoneCount, layoutId, pageId, assignments, workMode } — the read that lets a caller assert the maximized view without inferring it from a DOM snapshot. `pageId` is the terminal page this view shows (a terminal created with that `page_id` mounts here); `assignments` is the grid's zone map, zone index → terminal id; `workMode` is 'grid' or 'tmux' (in tmux one viewport is not a grid).",
+        // `read` — a query. It is the eval-free door to the page id and the
+        // zone map: a page-evaluate read of the persisted keys is refused by
+        // the webview CSP (`script-src 'self'`), so the session-info oracle
+        // (`scripts/uibridge-session-info.test.mjs`) builds its fixtures from
+        // this envelope. `assignments` is read from `assignmentsRef` at
+        // invocation — the map `recordSessionOpen` resolves zones from — not
+        // duplicated into `zoneMaximizeRef`.
         effect: "read",
         signature: GET_ZONE_VIEW_STATE_SIGNATURE,
-        handler: () => ({
-          maximizedZone: zoneMaximizeRef.current.maximizedZone,
-          zoneCount: zoneMaximizeRef.current.zoneCount,
-          layoutId: zoneMaximizeRef.current.layoutId,
-        }),
+        handler: () =>
+          buildZoneViewState({
+            maximizedZone: zoneMaximizeRef.current.maximizedZone,
+            zoneCount: zoneMaximizeRef.current.zoneCount,
+            layoutId: zoneMaximizeRef.current.layoutId,
+            pageId: zoneMaximizeRef.current.pageId,
+            assignments: assignmentsRef.current,
+            workMode: zoneMaximizeRef.current.workMode,
+          }),
       },
       // ── tmux work mode, drivable and assertable ──
       //
@@ -812,14 +831,16 @@ function TerminalPageInner({
     return holderTab?.claudeSessionId;
   }, [showWaitingBanner, activeLockState?.counterpartyName, tabs]);
 
-  // Per-tab commit-readiness state (Plan §3) — drives the
-  // CommitTrafficLight badge that previously rendered inside the
-  // TerminalTabBar tab strip. Phase 9c removed that consumer; the hook
-  // still runs because its file-system polling side effects (PG
-  // recent-editors snapshot) are load-bearing for other consumers.
-  useCommitState(tabs);
+  // `useCommitState` is deliberately NOT called here. Its only consumer, the
+  // CommitTrafficLight badge in the tab strip, was removed in Phase 9c, and
+  // the hook has no side effect anyone reads: `get_session_commit_state` is a
+  // pure read (a PG tracker SELECT plus `git status` per repo). Calling it
+  // anyway spent 3-7+ `git` spawns per tab every 30 s for a value nothing
+  // rendered — the poll plan 2026-10-01-resource-guard-floors-follow-ups
+  // Phase 4 gates. A future badge mounts the hook where it renders.
+  //
   // Per-tab registry-awareness counts (pty-launched-ai-tabs-warning-plan
-  // Phase 2). Same situation as commitStates above — the hook's side
+  // Phase 2). Its consumer is gone too, but unlike commit state the hook's side
   // effect (HTTP polling of /file-registry/probe-conflicts) feeds the
   // global registry; the per-tab badge consumer in TerminalTabBar is
   // gone, but other surfaces (HoldingLockBanner / SuggestionChip) read
@@ -930,16 +951,6 @@ function TerminalPageInner({
   // The registry record was already written backend-side — this is UI-only.
   useSessionBoundEvents({ tabs, updateTab });
 
-  // Zone re-resolution backstop (`useRecordedZoneBackstop`): keeps each
-  // session's durable recorded zone in step with its zone in the grid, and
-  // stands down in tmux work mode, whose one viewport is not a grid.
-  useRecordedZoneBackstop({
-    workMode: zoneLayout.workMode,
-    assignments: zoneLayout.assignments,
-    tabs,
-    pageId,
-    recordedZones,
-  });
   const {
     labelsAndTags,
     eventHistory,
@@ -1107,6 +1118,19 @@ function TerminalPageInner({
       },
     });
 
+  // Zone re-resolution backstop (`useRecordedZoneBackstop`): keeps each
+  // session's durable recorded zone in step with its zone in the grid, and
+  // stands down in tmux work mode, whose one viewport is not a grid. It waits
+  // for this page's restore before syncing a session it never wrote.
+  useRecordedZoneBackstop({
+    workMode: zoneLayout.workMode,
+    assignments: zoneLayout.assignments,
+    tabs,
+    pageId,
+    recordedZones,
+    restoreComplete: zoneSyncRestoreComplete(restoreCompletePages, restoreDeferredPages, pageId),
+  });
+
   // Operator-clickable retry for a restored tab whose resume verification
   // failed (Phase 3, #548): re-run the same type-and-verify path. The durable
   // restore-pending marker is still set from the restore, so the liveness
@@ -1151,8 +1175,34 @@ function TerminalPageInner({
     [updateTab],
   );
 
+  // Handoff restart (plan 2026-10-21-graceful-runner-restart-detaches-holder-
+  // panes-instead-of-killing-them): a `terminal-handed-off` pane's process is
+  // still running in its PTY holder for the next runner to adopt — record it,
+  // so `handleExit` below never treats it as an exit.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void listenForHandoffs((event, handler) => listen<TerminalHandedOffEvent>(event, handler)).then(
+      (fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      },
+    );
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const handleExit = useCallback(
     (terminalId: string, exitCode: number | null) => {
+      // A handed-off pane did not exit: no record-close (it would close the
+      // record the adoption needs, queue a coord Closed and maybe revoke the
+      // workdir's coord-mcp nonce) and no tab update.
+      if (paneExitDisposition(terminalId) === "handed-off") {
+        logger.info(`terminal ${terminalId} was handed off to its PTY holder — not an exit`);
+        return;
+      }
       // Record the durable session CLOSE when a pty backing a Claude session
       // exits. Read the latest tab from the ref so this stays identity-stable.
       //
@@ -1339,7 +1389,7 @@ function TerminalPageInner({
           tabId,
           { configDir, isWindows, sessionId: crypto.randomUUID() },
           {
-            disposeTab: closeTerminal,
+            disposeTab: (id) => closeTerminal(id, { immediate: true }),
             notify: (message) => workflowGen.setNotification({ message, type: "error" }),
           },
         );

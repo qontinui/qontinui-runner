@@ -84,10 +84,12 @@ use crate::terminal::graceful_exit::PaneLook;
 use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
-/// The per-tick repair that writes a record's `config_dir` from its own pane's
-/// provider row (D2 of plan
-/// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`).
-pub mod config_dir_repair;
+/// The per-tick repair that writes a record's identity — its `config_dir`, and
+/// its session id when the pane runs another — from its own pane's provider row
+/// (D2 of plan
+/// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`;
+/// the re-key: plan `2026-11-27-coord-message-to-cross-account-pane-never-pushed`).
+pub mod identity_repair;
 
 /// One live PTY the reconcile considers, projected from
 /// [`crate::terminal::manager::TerminalManager::list`].
@@ -228,7 +230,9 @@ const START_ANCHOR_SKEW_SECS: i64 = 5;
 /// them lets two same-second launches converge across ticks (each terminal claims
 /// one, disambiguating the other). `cmdline_id_live_owner` is the terminal of the
 /// OPEN record for `cmdline_session_id`, when that terminal is live in this pass
-/// AND still hosts a claude anchor (a pane whose claude exited does not count).
+/// AND still hosts a claude anchor (a pane whose claude exited does not count)
+/// whose own argv does not name a DIFFERENT session (a pane reused for another
+/// session does not count either).
 pub fn decide_bind_for_live_pty(
     pty: &LivePty,
     existing: Option<&TerminalSessionRecord>,
@@ -346,7 +350,7 @@ pub fn decide_bind_for_live_pty(
 /// reconcile re-wrote a session migrated to `.claude-erik` back to `~/.claude`
 /// (roster index 0), and the next migration carried that root's stale copy.
 /// Which root a live session runs under is pid-exact evidence, the pane's
-/// provider row, which [`config_dir_repair`] applies from the next tick on (a
+/// provider row, which [`identity_repair`] applies from the next tick on (a
 /// record this tick wrote is past that tick's pre-evidence snapshot).
 ///
 /// Spellings of one root (separators, a trailing slash, Windows case) are one
@@ -516,10 +520,17 @@ pub fn run_reconcile<I: TranscriptIndex>(
     // can be the live OWNER the rung-2 guard defers to: a pane whose claude
     // exited (its shell lives on) no longer runs the session, so a real
     // `--resume` elsewhere must still be able to take the row.
-    let anchored_terminal_ids: HashSet<&str> = live
+    //
+    // Keyed to the anchor pid so the guard can also read the owner's OWN argv:
+    // a live, anchored owner whose claude now names a DIFFERENT session (the
+    // pane was reused for another `claude --resume`) no longer runs this one,
+    // and must not hold its row hostage. An owner whose argv names nothing
+    // (no typed id, or the cmdline query missed it) still counts as live —
+    // absence of evidence is not evidence of a switch, and the f0a0c310
+    // re-point is the costlier error.
+    let anchored_terminal_pids: HashMap<&str, u32> = live
         .iter()
-        .filter(|p| p.ai_pid.is_some())
-        .map(|p| p.terminal_id.as_str())
+        .filter_map(|p| p.ai_pid.map(|pid| (p.terminal_id.as_str(), pid)))
         .collect();
     // Session ids already owned by a CONFIRMED open row can't be re-bound to a
     // different live terminal — seed the claim set so the uniqueness gate sees
@@ -583,7 +594,16 @@ pub fn run_reconcile<I: TranscriptIndex>(
         // already have moved the row.
         let cmdline_id_live_owner: Option<String> = cmdline_sid
             .and_then(|sid| store.get(sid))
-            .filter(|r| r.state == "open" && anchored_terminal_ids.contains(r.terminal_id.as_str()))
+            .filter(|r| {
+                r.state == "open"
+                    && anchored_terminal_pids
+                        .get(r.terminal_id.as_str())
+                        .is_some_and(|owner_pid| {
+                            cmdline_ids
+                                .get(owner_pid)
+                                .is_none_or(|owner_sid| Some(owner_sid.as_str()) == cmdline_sid)
+                        })
+            })
             .map(|r| r.terminal_id);
         let action = decide_bind_for_live_pty(
             pty,
@@ -1203,7 +1223,7 @@ pub fn refresh_titles_pass(
 /// STRICT [`provider_row_validity`](crate::session::claude_activity::provider_row_validity)
 /// verdict for each live PTY's claude anchor pid. Computed once per tick (off
 /// the async executor) and handed to the bind pass's rung-2 pre-emption, to
-/// the coord re-key and to [`config_dir_repair`], so all three read the same
+/// the coord re-key and to [`identity_repair`], so all three read the same
 /// answer.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProviderRows {
@@ -1369,6 +1389,17 @@ fn anchor_live_ptys(live: &[LivePty], look: &PaneLook) -> Vec<LivePty> {
         }
     }
     out
+}
+
+/// Claude anchor pid -> terminal id for every live PTY in `live` whose anchor
+/// resolves from `look` ([`anchor_live_ptys`], the resolution the provider-row
+/// read uses). The session census's pid-exact "is this claude one of our
+/// panes?" probe.
+pub fn claude_anchor_terminals(live: &[LivePty], look: &PaneLook) -> HashMap<u32, String> {
+    anchor_live_ptys(live, look)
+        .into_iter()
+        .filter_map(|p| Some((p.ai_pid?, p.terminal_id)))
+        .collect()
 }
 
 /// Run ONE reconcile/bind pass against an ALREADY-TAKEN process snapshot: resolve
@@ -3119,7 +3150,7 @@ mod tests {
     /// B, and neither this tick's repair nor the next one writes A.
     #[test]
     fn a_settle_window_bind_from_the_old_pane_leaves_the_row_and_its_config_dir() {
-        use super::config_dir_repair::{repair_config_dirs, AnchorArgvIds, PreEvidenceSnapshot};
+        use super::identity_repair::{repair_identities, AnchorArgvIds, PreEvidenceSnapshot};
         let dir = tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         store.record_open(rec_under("d1-c", "term-new", ROOT_B, true));
@@ -3156,9 +3187,9 @@ mod tests {
                 },
             ]
         );
-        assert!(repair_config_dirs(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
+        assert!(repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
         // The next tick's repair, from a fresh snapshot.
-        assert!(repair_config_dirs(
+        assert!(repair_identities(
             &store,
             &PreEvidenceSnapshot::take(&store),
             &rows,
@@ -3198,6 +3229,69 @@ mod tests {
         assert_eq!(store.get("d1-x").unwrap().terminal_id, "term-resume");
     }
 
+    /// A row left open on a live, anchored pane whose claude now runs a
+    /// DIFFERENT session (its argv names another id) does not block a real
+    /// `claude --resume <sid>` in another pane: that owner no longer runs
+    /// `sid`, so the rung-2 bind moves the row to the resuming pane.
+    #[test]
+    fn a_row_on_a_pane_now_running_another_session_does_not_block_a_resume_elsewhere() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(rec_under("d1-y", "term-reused", ROOT_B, false));
+        let cmdlines: HashMap<u32, String> =
+            HashMap::from([(444, "d1-other".to_string()), (555, "d1-y".to_string())]);
+
+        run_reconcile(
+            &store,
+            // The resuming pane first: in the other order the reused pane's own
+            // rung-2 bind of `d1-other` supersedes the unconfirmed `d1-y` row
+            // before the guard is ever consulted, and the test would not reach
+            // the owner-argv check.
+            &[
+                pty_anchored("term-resume", 555, 1_000, "/repo"),
+                pty_anchored("term-reused", 444, 1_000, "/repo"),
+            ],
+            &ProcessSnapshot::default(),
+            &two_root_index("d1-y"),
+            &cmdlines,
+        );
+
+        assert_eq!(store.get("d1-y").unwrap().terminal_id, "term-resume");
+    }
+
+    /// An anchored owner whose argv names NO id (a bare `claude`, or a cmdline
+    /// the query missed) still counts as live: absence is not a switch, so a
+    /// rung-2 bind elsewhere leaves the row where it is. (The owner pane is
+    /// processed first and re-binds `d1-z` at rung 3 in the same pass; the
+    /// guard is what then refuses `term-other`, and the test fails if the guard
+    /// treats a missing owner argv as a switch.)
+    #[test]
+    fn an_anchored_owner_with_no_argv_id_still_holds_its_row() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(rec_under("d1-z", "term-owner", ROOT_B, false));
+        let cmdlines: HashMap<u32, String> = HashMap::from([(777, "d1-z".to_string())]);
+
+        let actions = run_reconcile(
+            &store,
+            &[
+                pty_anchored("term-owner", 666, 1_000, "/repo"),
+                pty_anchored("term-other", 777, 1_000, "/repo"),
+            ],
+            &ProcessSnapshot::default(),
+            &two_root_index("d1-z"),
+            &cmdlines,
+        );
+
+        assert!(
+            actions.contains(&ReconcileAction::LeaveAlone {
+                terminal_id: "term-other".to_string()
+            }),
+            "{actions:?}"
+        );
+        assert_eq!(store.get("d1-z").unwrap().terminal_id, "term-owner");
+    }
+
     /// The boot replay up to the repair: the boot driver's snapshot holds
     /// `pre` for the session on its old pane, and it lists only the old pane
     /// (the new one did not exist yet). The migration then moves the row to
@@ -3208,9 +3302,9 @@ mod tests {
         store: &SessionLifecycleStore,
         sid: &str,
         pre: TerminalSessionRecord,
-    ) -> super::config_dir_repair::PreEvidenceSnapshot {
+    ) -> super::identity_repair::PreEvidenceSnapshot {
         store.record_open(pre);
-        let snapshot = super::config_dir_repair::PreEvidenceSnapshot::take(store);
+        let snapshot = super::identity_repair::PreEvidenceSnapshot::take(store);
 
         // The migration, after the snapshot: the row moves to the new pane.
         store.record_open(rec_under(sid, "term-new", ROOT_B, true));
@@ -3254,7 +3348,7 @@ mod tests {
     /// the record now holds B, so the compare-and-set does.
     #[test]
     fn a_boot_bind_that_moves_a_migrated_row_does_not_let_the_repair_write_the_old_account() {
-        use super::config_dir_repair::{repair_config_dirs, AnchorArgvIds};
+        use super::identity_repair::{repair_identities, AnchorArgvIds};
         let dir = tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         let pre = TerminalSessionRecord {
@@ -3264,7 +3358,7 @@ mod tests {
         let snapshot = boot_replay(&store, "d1-boot", pre);
 
         let rows = ProviderRows::from_pairs([old_pane_row_a("d1-boot")]);
-        assert!(repair_config_dirs(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
+        assert!(repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
         assert_eq!(
             store.get("d1-boot").unwrap().config_dir.as_deref(),
             Some(ROOT_B)
@@ -3279,7 +3373,7 @@ mod tests {
     /// guard keeps B.
     #[test]
     fn the_tick_after_a_boot_replay_does_not_write_the_old_account() {
-        use super::config_dir_repair::{repair_config_dirs, AnchorArgvIds, PreEvidenceSnapshot};
+        use super::identity_repair::{repair_identities, AnchorArgvIds, PreEvidenceSnapshot};
         let dir = tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         let boot_snapshot = boot_replay(
@@ -3289,7 +3383,7 @@ mod tests {
         );
         let boot_rows = ProviderRows::from_pairs([old_pane_row_a("d1-tick")]);
         let boot_argv = AnchorArgvIds::from_pairs([("term-old", "d1-tick")]);
-        assert!(repair_config_dirs(&store, &boot_snapshot, &boot_rows, &boot_argv).is_empty());
+        assert!(repair_identities(&store, &boot_snapshot, &boot_rows, &boot_argv).is_empty());
 
         // The next tick: both panes are live and anchored.
         let rows = ProviderRows::from_pairs([
@@ -3298,7 +3392,7 @@ mod tests {
         ]);
         let argv = AnchorArgvIds::from_pairs([("term-old", "d1-tick"), ("term-new", "d1-tick")]);
         let snapshot = PreEvidenceSnapshot::take(&store);
-        assert!(repair_config_dirs(&store, &snapshot, &rows, &argv).is_empty());
+        assert!(repair_identities(&store, &snapshot, &rows, &argv).is_empty());
         assert_eq!(
             store.get("d1-tick").unwrap().config_dir.as_deref(),
             Some(ROOT_B)

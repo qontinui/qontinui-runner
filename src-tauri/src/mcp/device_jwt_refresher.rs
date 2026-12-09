@@ -709,9 +709,11 @@ pub(crate) struct CoordCredentialBag {
     pub exp: Option<i64>,
     /// How old this report may get before a reader must stop trusting it:
     /// [`COORD_CREDENTIAL_STALE_AFTER_PASSES`] × [`REFRESH_CHECK_INTERVAL`], in
-    /// seconds. Coord's status upsert replaces `details` wholesale and stamps
-    /// `updated_at`, so the row's age IS this bag's age — and a runner that went
-    /// offline while `ok: true` would otherwise read `live` forever. Declared
+    /// seconds. Coord's status upsert MERGES `details` per top-level key and
+    /// stamps each key it receives into `_coord_received_at`, so this bag's
+    /// age is that stamp, not the row's `updated_at` (which any other poster
+    /// advances) — and a runner that went offline while `ok: true` would
+    /// otherwise read `live` forever. Declared
     /// here, beside the cadence it is derived from, so the console keeps no
     /// constant of its own (the fleet-health `sample_stale_after_secs` pattern).
     pub stale_after_secs: u64,
@@ -793,7 +795,7 @@ fn slot_jwt_is_expired_or_absent(auth_manager: &crate::auth::AuthManager) -> boo
 /// the runner:
 ///   - coord base: `COORD_HTTP_URL` env → active profile (`coord_base_url`),
 ///   - device_id: `QONTINUI_MACHINE_ID` env → `machine.json::device_id`,
-///   - tenant_id: `resolve_active_tenant_id()` (machine.json::active_tenant_id),
+///   - tenant_id: `tenant_pin::resolve_tenant_pin().pinned()` (machine.json::active_tenant_id),
 ///     falling back to the outgoing device-JWT's `tenant_id` claim.
 ///
 /// A publish failure ONLY `warn!`s — it must never break the refresher loop
@@ -831,14 +833,16 @@ async fn publish_coord_credential_status(
     // the wire (coord's StatusUpsert.tenant_id is Option), but we send it
     // when known so the row is tenant-scoped — the explicit-tenant_id
     // publisher posture D2 site 16b/Phase 8 item 7 asks for.
-    let tenant_id = crate::session::dual_write::resolve_active_tenant_id().or_else(|| {
-        auth_manager
-            .get_access_token()
-            .ok()
-            .as_deref()
-            .and_then(qontinui_runner_lib::pair::tenant_id_from_oauth_claim)
-            .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
-    });
+    let tenant_id = crate::session::tenant_pin::resolve_tenant_pin()
+        .pinned()
+        .or_else(|| {
+            auth_manager
+                .get_access_token()
+                .ok()
+                .as_deref()
+                .and_then(qontinui_runner_lib::pair::tenant_id_from_oauth_claim)
+                .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        });
 
     let (base, _coord_base_source) = crate::coord_mcp::coord_base_url_with_source();
     let url = format!("{base}/coord/status");
@@ -867,7 +871,7 @@ async fn publish_coord_credential_status(
     // Tenant-scoped: when `tenant_id` made it onto the body the status row is
     // written under that tenant, so the bearer comes from that tenant's slot.
     // Safe on this surface because the tenant IS the device default
-    // (`resolve_active_tenant_id`, falling back to the JWT's own claim), so the
+    // (`tenant_pin::resolve_tenant_pin().pinned()`, falling back to the JWT's own claim), so the
     // two agree by construction — which is exactly why the absent case is
     // `TenantScope::Device` and not `Unresolved`: nothing failed to resolve, so
     // the D2 degrade must not arm on a device-status publish. A non-default
@@ -1131,7 +1135,7 @@ pub(crate) async fn try_refresh_once(
     //      forwarding a hint ("coord is the authority on tenant_id"),
     //   3. `machine_tenant` — `~/.qontinui/machine.json::active_tenant_id`,
     //      resolved by the CALLER (the refresher loop passes
-    //      `session::dual_write::resolve_active_tenant_id()`; tests inject
+    //      `session::tenant_pin::resolve_tenant_pin().pinned()`; tests inject
     //      `Some`/`None` directly so they stay hermetic on any host).
     // Only if ALL THREE are absent/malformed do we keep the existing JWT.
     let outgoing_jwt = auth_manager.get_access_token().ok();
@@ -2943,10 +2947,11 @@ pub(crate) fn binding_gaps() -> BindingGapReport {
 //
 // The safe headless seed is a coord door that mints for an EXISTING binding
 // without creating one (the plan's Phase 6), consumed here by Phase 7.
-// Phase 7 consumes that door ([`seed_tenant_slot`]): ONCE per tenant per
-// lapse, attempt recorded BEFORE the call, falling back to ONE durable ask
-// per tenant per lapse when it does not put a slot there (and to NO ask when
-// coord answers `not_bound`). Coord finding
+// Phase 7 consumes that door ([`seed_tenant_slot`]): once per tenant per
+// lapse, re-armed with a backoff only when an attempt ends TRANSIENTLY
+// ([`SeedOutcome::is_transient`]), every attempt recorded BEFORE the call,
+// falling back to ONE durable ask per tenant per lapse when it does not put a
+// slot there (and to NO ask when coord answers `not_bound`). Coord finding
 // `f2dce2cb-b7a8-473b-b1bf-f5631954427b` records the
 // decision and how to reverse it — do not reverse it by calling `pair-cli`.
 //
@@ -2954,10 +2959,13 @@ pub(crate) fn binding_gaps() -> BindingGapReport {
 //
 // Tauri `emit` has no replay and nothing guarantees a listener at emit time,
 // so an ask that exists only as an event is spent on nobody. The persisted
-// lapse record (`binding_gap_asks.json`) IS the ask: it carries the reason,
-// [`open_binding_gap_asks`] serves it to the UI by pull
-// (`get_binding_gap_asks`), and [`AUTONOMY_BINDING_GAP_EVENT`] is only a
-// nudge to re-read.
+// lapse record (`binding_gap_asks.json`, a [`GapAskRecord`] per tenant in an
+// open lapse) IS the ask: [`open_binding_gap_asks`] serves the opened asks
+// that still hold to the UI by pull (`get_binding_gap_asks`), and
+// [`AUTONOMY_BINDING_GAP_EVENT`] is only a nudge to re-read. Of the ask's
+// reason, the record holds only the seed attempt's outcome sentence, when
+// there was one. [`binding_gap_ask_reason`] builds the reason from today's
+// [`BINDING_GAP_ASK_REASON`] and that sentence each time the ask is served.
 //
 // ## And never on UNKNOWN, nor on a sidecar too stale to act on
 //
@@ -2999,8 +3007,10 @@ pub(crate) const BINDING_GAP_PAIR_CAVEAT: &str = "pairing binds this tenant to t
 
 /// The ask's operator-facing reason: today's [`BINDING_GAP_ASK_REASON`],
 /// plus what this lapse's seed attempt came to when there was one. Built each
-/// time the ask is shown rather than stored, so correcting the text corrects
-/// asks that are already open.
+/// time the ask is shown rather than stored, so correcting
+/// [`BINDING_GAP_ASK_REASON`] corrects asks that are already open. The
+/// `seed_outcome` sentence is stored on the record, so it keeps the wording of
+/// the build that ran the seed.
 pub(crate) fn binding_gap_ask_reason(seed_outcome: &str) -> String {
     if seed_outcome.is_empty() {
         BINDING_GAP_ASK_REASON.to_string()
@@ -3021,9 +3031,11 @@ pub(crate) fn binding_gap_ask_reason(seed_outcome: &str) -> String {
 ///
 /// Unknown fields are ignored on read, so a record written by an older build
 /// (which also carried `mint_attempted`, or a stored `reason`) still loads.
-/// The reason is not stored: [`binding_gap_ask_reason`] builds it when the
-/// ask is shown, so an ask opened by an older build shows today's text.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The full reason is not stored: [`binding_gap_ask_reason`] builds it when
+/// the ask is shown, so an ask opened by an older build shows today's
+/// [`BINDING_GAP_ASK_REASON`], followed by its stored `seed_outcome` when it
+/// has one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GapAskRecord {
     /// True once the ask for this tenant in this lapse has been RECORDED —
     /// which, since the record is what the UI reads, is the same as asked.
@@ -3034,7 +3046,8 @@ pub(crate) struct GapAskRecord {
     pub first_seen: i64,
     /// True once the Phase 7 seed attempt for this tenant in this lapse has
     /// been RECORDED — written BEFORE the network call, so a crash mid-call
-    /// or a refusal can never produce a second attempt in the same lapse.
+    /// or a terminal refusal can never produce a second attempt in the same
+    /// lapse. A transient outcome re-arms it through `seed_retry_after`.
     #[serde(default)]
     pub seed_attempted: bool,
     /// What the seed attempt came to, in operator words; empty until the
@@ -3049,6 +3062,102 @@ pub(crate) struct GapAskRecord {
     /// closes on its own once the sidecar stops naming the tenant.
     #[serde(default)]
     pub seed_not_bound: bool,
+    /// Set when the last seed attempt ended TRANSIENTLY
+    /// ([`SeedOutcome::is_transient`]): the seed is re-armed and becomes due
+    /// again on the first pass at or after this unix second. `None` means no
+    /// re-attempt is armed — the first attempt has not concluded yet, it
+    /// succeeded, or it ended terminally. Coord finding
+    /// `f080c7b9-b438-4873-83da-85ad876d3225`: a `NoPresenter` used to consume
+    /// the seed for the whole lapse, and the slot stayed empty after a
+    /// presenter came back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_retry_after: Option<i64>,
+    /// Consecutive transient seed failures in this lapse that REACHED for coord
+    /// (a `NoPresenter` makes no request and is not counted, so a long wait for
+    /// a presenter does not inflate the backoff of the first real failure);
+    /// drives the backoff and is reset by a non-transient outcome. `None`
+    /// means the record was written by a build that predates the retry (see
+    /// [`legacy_seed_outcome_is_transient`]), which is the one case where a
+    /// re-arm is inferred from the stored outcome text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_transient_failures: Option<u32>,
+}
+
+/// Hand-written so that a record built in code is new-shape
+/// (`seed_transient_failures: Some(0)`): `None` there means "written by a
+/// pre-retry build" and must only ever come from deserializing such a file.
+impl Default for GapAskRecord {
+    fn default() -> Self {
+        Self {
+            notified: false,
+            first_seen: 0,
+            seed_attempted: false,
+            seed_outcome: String::new(),
+            seed_not_bound: false,
+            seed_retry_after: None,
+            seed_transient_failures: Some(0),
+        }
+    }
+}
+
+impl GapAskRecord {
+    /// Is a RE-attempt of the seed due at `now`? Never for a `not_bound`
+    /// lapse, never before the first attempt was made, and never while the
+    /// backoff runs.
+    fn seed_retry_due(&self, now: i64) -> bool {
+        if self.seed_not_bound || !self.seed_attempted {
+            return false;
+        }
+        match self.seed_retry_after {
+            Some(at) => now >= at,
+            None => {
+                self.seed_transient_failures.is_none()
+                    && legacy_seed_outcome_is_transient(&self.seed_outcome)
+            }
+        }
+    }
+}
+
+/// A record written by a build that predates the transient re-arm stores only
+/// the outcome TEXT. Re-arm it once when that text is one only a transient
+/// outcome produces, so a box already stuck in the f080c7b9 state heals after
+/// upgrade. Anything else (a terminal refusal, an empty or unknown text) stays
+/// consumed, the conservative direction.
+///
+/// Accepted bound: the stored text of a RE-attempt that crashed mid-call is
+/// the previous transient outcome, so if a pre-retry build then rewrites the
+/// file (dropping `seed_transient_failures`) the next upgrade re-arms it once.
+/// That is at most one extra request per downgrade/upgrade cycle.
+fn legacy_seed_outcome_is_transient(outcome: &str) -> bool {
+    outcome == SeedOutcome::NoPresenter.describe()
+        || outcome.starts_with("request failed: ")
+        || outcome.starts_with("unusable response: ")
+        || outcome.starts_with("credential store write failed: ")
+        || outcome.starts_with("refused (HTTP 5")
+        || outcome.starts_with("refused (HTTP 401")
+        || outcome.starts_with("refused (HTTP 408")
+        || outcome.starts_with("refused (HTTP 429")
+}
+
+/// Base of the transient-seed backoff: the first re-attempt after a network
+/// failure waits one refresher interval.
+pub(crate) const SEED_RETRY_BASE_SECS: i64 = 300;
+/// Ceiling of the transient-seed backoff.
+pub(crate) const SEED_RETRY_MAX_SECS: i64 = 6 * 3600;
+
+/// How long after the `failures`-th consecutive transient failure the seed is
+/// re-armed. `NoPresenter` re-arms for the very next pass: no request is made
+/// without a presenter, so a re-check costs a local store read and must not
+/// delay the seed once a presenter is usable again. Everything else that
+/// reached (or tried to reach) coord backs off exponentially, capped.
+pub(crate) fn seed_retry_backoff_secs(outcome: &SeedOutcome, failures: u32) -> i64 {
+    if matches!(outcome, SeedOutcome::NoPresenter) {
+        return 0;
+    }
+    let shift = failures.saturating_sub(1).min(16);
+    SEED_RETRY_BASE_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(SEED_RETRY_MAX_SECS)
 }
 
 /// The on-disk lapse record, keyed by stringified tenant UUID.
@@ -3082,6 +3191,8 @@ impl GapAskState {
                 seed_attempted: false,
                 seed_outcome: String::new(),
                 seed_not_bound: false,
+                seed_retry_after: None,
+                seed_transient_failures: Some(0),
             })
     }
 
@@ -3354,6 +3465,7 @@ fn lapses_report_scoped(
                 "seed_attempted": r.seed_attempted,
                 "seed_outcome": (!r.seed_outcome.is_empty()).then(|| r.seed_outcome.clone()),
                 "seed_not_bound": r.seed_not_bound,
+                "seed_retry_after": r.seed_retry_after,
                 "asked": r.notified,
             })
         })
@@ -3448,9 +3560,11 @@ pub(crate) enum GapAction {
     /// Already asked in this lapse.
     Silent(uuid::Uuid),
     /// Phase 7: the seed attempt for this tenant is due. The attempt is
-    /// already RECORDED (`seed_attempted`) by the time this is returned, and
-    /// no ask has been opened — the ask is the fallback, on the next pass,
-    /// if the attempt does not put a slot there.
+    /// already RECORDED (`seed_attempted`) by the time this is returned. On a
+    /// lapse's FIRST attempt no ask has been opened — the ask is the fallback,
+    /// on the next pass, if the attempt does not put a slot there. A
+    /// RE-attempt (armed by a transient outcome) may come with the lapse's
+    /// one ask in the same pass, or after it.
     SeedDue(uuid::Uuid),
     /// A MEASURED report stopped naming this tenant: the lapse closed and its
     /// record was cleared. `slot_now_held` says whether the reason is that a
@@ -3496,6 +3610,29 @@ pub(crate) fn plan_gap_actions_at(
     now: i64,
     seed_enabled: bool,
 ) -> Vec<GapAction> {
+    plan_gap_actions_with(
+        &mut |p, s| save_gap_ask_state(p, s),
+        state_path,
+        ask_report,
+        tenant_slots,
+        account,
+        now,
+        seed_enabled,
+    )
+}
+
+/// [`plan_gap_actions_at`] with the record writer injected, so the gate can
+/// fail the attempt-recording write alone and check what the pass's final
+/// write then puts on disk.
+fn plan_gap_actions_with(
+    save: &mut dyn FnMut(&std::path::Path, &GapAskState) -> bool,
+    state_path: &std::path::Path,
+    ask_report: &BindingGapReport,
+    tenant_slots: Option<&[uuid::Uuid]>,
+    account: Option<&str>,
+    now: i64,
+    seed_enabled: bool,
+) -> Vec<GapAction> {
     // No signed-in, paired account (see [`binding_gap_ask_account`]): there is
     // nobody to ask on behalf of, and the record is left exactly as it is.
     let Some(account) = account.map(str::trim).filter(|a| !a.is_empty()) else {
@@ -3526,18 +3663,21 @@ pub(crate) fn plan_gap_actions_at(
         })
         .collect();
 
-    // Phase 7: the seed attempt comes first, once per tenant per lapse. The
-    // attempt is PERSISTED here, before any `SeedDue` is returned: a record
-    // that cannot be written would re-arm the seed on every pass (one coord
-    // mint per pass), so on a failed write no seed is due and the tenant goes
-    // straight to the ask, which is harmless to repeat.
+    // Phase 7: the seed attempt comes first, once per tenant per lapse, plus
+    // a RE-attempt whenever the previous one ended transiently and its backoff
+    // has run (`seed_retry_after`). Each attempt is PERSISTED here, before any
+    // `SeedDue` is returned, and consumes the re-arm: a record that cannot be
+    // written would re-arm the seed on every pass (one coord mint per pass),
+    // so on a failed write no seed is due and the tenant goes straight to the
+    // ask, which is harmless to repeat. A crash mid-call leaves no re-arm, so
+    // it never produces a further attempt.
     //
     // A lapse already ASKED with no seed on record (`notified` without
     // `seed_attempted`) stays silent until it closes; the next lapse seeds.
     // A pre-Phase-7 build writes that shape, and so does a pass whose seed
     // write failed but whose ask write then landed: that lapse forgoes its
     // seed, the conservative direction.
-    let due: Vec<uuid::Uuid> = if seed_enabled {
+    let first_due: Vec<uuid::Uuid> = if seed_enabled {
         gaps.iter()
             .copied()
             .filter(|t| {
@@ -3549,40 +3689,75 @@ pub(crate) fn plan_gap_actions_at(
     } else {
         Vec::new()
     };
+    let retry_due: Vec<uuid::Uuid> = if seed_enabled {
+        gaps.iter()
+            .copied()
+            .filter(|t| state.record(t).is_some_and(|r| r.seed_retry_due(now)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let due: Vec<uuid::Uuid> = first_due.iter().chain(&retry_due).copied().collect();
     let seeds_recorded = !due.is_empty() && {
+        let before: Vec<(uuid::Uuid, Option<GapAskRecord>)> =
+            due.iter().map(|t| (*t, state.record(t).cloned())).collect();
         for t in &due {
-            state.entry(t, now).seed_attempted = true;
+            let rec = state.entry(t, now);
+            rec.seed_attempted = true;
+            rec.seed_retry_after = None;
+            // A legacy record re-armed from its outcome text counts as one
+            // transient failure, and is new-shape from here on.
+            rec.seed_transient_failures = Some(rec.seed_transient_failures.unwrap_or(1));
         }
-        let saved = save_gap_ask_state(state_path, &state) && {
+        let saved = save(state_path, &state) && {
             let back = load_gap_ask_state(state_path);
-            due.iter()
-                .all(|t| back.record(t).is_some_and(|r| r.seed_attempted))
+            due.iter().all(|t| {
+                back.record(t)
+                    .is_some_and(|r| r.seed_attempted && r.seed_retry_after.is_none())
+            })
         };
         if !saved {
             warn!(
                 "device_jwt_refresher: the binding-gap lapse record could not be written, so \
                  no seed is attempted this pass (an unrecorded attempt would repeat every pass)"
             );
-            for t in &due {
-                state.entry(t, now).seed_attempted = false;
+            for (t, prev) in before {
+                match prev {
+                    Some(r) => {
+                        state.tenants.insert(t.to_string(), r);
+                    }
+                    None => {
+                        state.entry(&t, now).seed_attempted = false;
+                    }
+                }
             }
         }
         saved
     };
 
     for tenant in gaps {
-        if state.record(&tenant).is_some_and(|r| r.notified) {
-            actions.push(GapAction::Silent(tenant));
-            continue;
-        }
-        if seeds_recorded && due.contains(&tenant) {
+        let seed_due = seeds_recorded && due.contains(&tenant);
+        if seed_due {
             actions.push(GapAction::SeedDue(tenant));
+            // The FIRST attempt withholds the ask until it has concluded. A
+            // re-attempt does not: the ask opens once, on the pass after the
+            // first failure, whether or not a retry is armed.
+            if first_due.contains(&tenant) {
+                continue;
+            }
+        }
+        if state.record(&tenant).is_some_and(|r| r.notified) {
+            if !seed_due {
+                actions.push(GapAction::Silent(tenant));
+            }
             continue;
         }
         // Coord's door said the binding is gone: asking a human to pair would
         // re-create it. Stay silent for the rest of this lapse.
         if state.record(&tenant).is_some_and(|r| r.seed_not_bound) {
-            actions.push(GapAction::Silent(tenant));
+            if !seed_due {
+                actions.push(GapAction::Silent(tenant));
+            }
             continue;
         }
         let (first_seen, reason) = {
@@ -3600,7 +3775,7 @@ pub(crate) fn plan_gap_actions_at(
         });
     }
 
-    let _ = save_gap_ask_state(state_path, &state);
+    let _ = save(state_path, &state);
     actions
 }
 
@@ -3729,13 +3904,16 @@ fn settle_binding_gap_actions(
 // seed Phase 4 removed `pair-cli` for being unable to do safely.
 //
 // Rules this arm keeps:
-//   * once per tenant per lapse — the attempt is persisted by
-//     [`plan_gap_actions_at`] BEFORE [`seed_tenant_slot`] is called;
-//   * every non-success is a fall-back to the ask, never a retry: coord's
-//     `403 not_bound` / `403 presenter_not_device_owner` / `403 …` /
-//     `400` same-tenant / `409 binding_has_no_pairing_user` / `503`, a
-//     transport failure and an unusable body all end in
-//     [`SeedOutcome::describe`] text on the ask record;
+//   * every attempt is persisted by [`plan_gap_actions_at`] BEFORE
+//     [`seed_tenant_slot`] is called, and one call is one request;
+//   * every non-success falls back to the ask (opened once per lapse, and
+//     never for `403 not_bound`), with [`SeedOutcome::describe`] text on it;
+//   * a TERMINAL outcome ([`SeedOutcome::is_transient`] false — any 403,
+//     400, 404, 409, other 4xx, or a tenant mismatch) consumes the seed for
+//     the lapse; a TRANSIENT one (no presenter, transport, unusable body,
+//     store failure, 5xx / 401 / 408 / 429) re-arms it after
+//     [`seed_retry_backoff_secs`] — coord finding
+//     `f080c7b9-b438-4873-83da-85ad876d3225`;
 //   * the write is per-tenant and refuses a cross-tenant claim
 //     ([`crate::auth::AuthManager::store_tenant_device_jwt_expecting`]);
 //   * no `pair-cli`, no `machine-credential/exchange`, no Cognito bearer.
@@ -3768,6 +3946,36 @@ pub(crate) enum SeedOutcome {
 impl SeedOutcome {
     pub(crate) fn succeeded(&self) -> bool {
         matches!(self, SeedOutcome::Seeded | SeedOutcome::SlotAlreadyHeld)
+    }
+
+    /// Could a later attempt of the same seed succeed without anyone acting?
+    /// True re-arms the seed after [`seed_retry_backoff_secs`]; false consumes
+    /// it for the lapse (one ask, no further requests).
+    ///
+    /// * `NoPresenter` — the presenter slot may be refreshed later.
+    /// * `Transport`, 5xx, 408, 429 — coord or the path was unavailable.
+    /// * 401 — coord rejected the presenter credential, which the refresher
+    ///   replaces on its own; the backoff bounds the cost meanwhile.
+    /// * `BadResponse` — a 2xx with no usable token: a coord fault, nothing
+    ///   stored, so a backed-off re-attempt is safe.
+    /// * `PersistFailed` — the local store failed to read or write; a later
+    ///   pass may find it working. The backoff bounds the discarded mints.
+    ///
+    /// Terminal: every other refusal — any 403 (`not_bound`,
+    /// `presenter_not_device_owner`, `binding_user_not_device_owner`, …),
+    /// 400s, 404, 409 — and `TenantMismatch`, which repeating would not fix.
+    pub(crate) fn is_transient(&self) -> bool {
+        match self {
+            SeedOutcome::Seeded | SeedOutcome::SlotAlreadyHeld => false,
+            SeedOutcome::NoPresenter
+            | SeedOutcome::Transport(_)
+            | SeedOutcome::BadResponse(_)
+            | SeedOutcome::PersistFailed(_) => true,
+            SeedOutcome::Refused { status, .. } => {
+                *status >= 500 || matches!(*status, 401 | 408 | 429)
+            }
+            SeedOutcome::TenantMismatch { .. } => false,
+        }
     }
 
     /// Coord answered `403 not_bound`: the device is not bound to the tenant.
@@ -3978,16 +4186,35 @@ pub(crate) async fn seed_tenant_slot(
 }
 
 /// Persist what a seed attempt came to on the tenant's lapse record, so the
-/// fallback ask can say why. Best-effort; touches no other field.
+/// fallback ask can say why, and re-arm the seed when the outcome was
+/// transient ([`SeedOutcome::is_transient`]). Best-effort: a failed write
+/// leaves no re-arm, the conservative direction. Touches no ask field.
 pub(crate) fn record_seed_outcome_at(
     path: &std::path::Path,
     tenant: &uuid::Uuid,
     outcome: &SeedOutcome,
+    now: i64,
 ) {
     let mut state = load_gap_ask_state(path);
     if let Some(rec) = state.tenants.get_mut(&tenant.to_string()) {
         rec.seed_outcome = outcome.describe();
         rec.seed_not_bound = outcome.is_not_bound();
+        let prior = rec.seed_transient_failures.unwrap_or(0);
+        if outcome.is_transient() {
+            // A missing presenter made no request, so it does not lengthen
+            // the backoff of the next real failure.
+            let failures = if matches!(outcome, SeedOutcome::NoPresenter) {
+                prior
+            } else {
+                prior.saturating_add(1)
+            };
+            rec.seed_transient_failures = Some(failures);
+            rec.seed_retry_after =
+                Some(now.saturating_add(seed_retry_backoff_secs(outcome, failures)));
+        } else {
+            rec.seed_transient_failures = Some(0);
+            rec.seed_retry_after = None;
+        }
         let _ = save_gap_ask_state(path, &state);
     }
 }
@@ -4001,6 +4228,7 @@ async fn run_due_seeds(
     device_id: &str,
     actions: &[GapAction],
     state_path: Option<&std::path::Path>,
+    now: i64,
 ) -> Vec<(uuid::Uuid, SeedOutcome)> {
     let mut results = Vec::new();
     for action in actions {
@@ -4015,16 +4243,35 @@ async fn run_due_seeds(
                  per-binding door ({})",
                 outcome.describe()
             );
+        } else if outcome.is_transient() {
+            // A missing presenter is re-checked every pass; say so once per
+            // streak rather than every five minutes.
+            let repeat_no_presenter = matches!(outcome, SeedOutcome::NoPresenter)
+                && state_path
+                    .map(load_gap_ask_state)
+                    .and_then(|s| s.record(tenant).map(|r| r.seed_outcome.clone()))
+                    .is_some_and(|prev| prev == SeedOutcome::NoPresenter.describe());
+            let msg = format!(
+                "device_jwt_refresher: seeding bound tenant {tenant} through coord's \
+                 per-binding door did not succeed — {}; the outcome is transient, so the \
+                 seed is re-armed (the operator ask, if not yet open, follows on the next pass)",
+                outcome.describe()
+            );
+            if repeat_no_presenter {
+                debug!("{msg}");
+            } else {
+                warn!("{msg}");
+            }
         } else {
             warn!(
                 "device_jwt_refresher: seeding bound tenant {tenant} through coord's \
-                 per-binding door did not succeed — {}; the operator ask follows on the \
-                 next pass (no retry this lapse)",
+                 per-binding door did not succeed — {}; the refusal is terminal, so the \
+                 operator ask follows on the next pass (no retry this lapse)",
                 outcome.describe()
             );
         }
         if let Some(path) = state_path {
-            record_seed_outcome_at(path, tenant, &outcome);
+            record_seed_outcome_at(path, tenant, &outcome, now);
         }
         results.push((*tenant, outcome));
     }
@@ -5954,6 +6201,133 @@ pub(crate) async fn refresh_tenant_slots(
     outcomes
 }
 
+/// The refusal a failed `machine-credential/exchange` names, read from web's
+/// 4xx body.
+///
+/// Since qontinui-web#2156 web keeps its own `code` (`coord_mint_rejected` when
+/// coord refused the mint) and adds coord's refusal as `coord_code` and
+/// `coord_reason`. Web's deployed error handler spreads those `detail` fields
+/// to the TOP level of the body. A FastAPI app without that handler nests them
+/// under `detail`. Both shapes are read, the top level first.
+///
+/// Only a code-shaped value (`[a-z][a-z0-9_]{0,63}`) is kept, so an upstream
+/// sentence or a proxy's HTML page never reaches the log as a code.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ExchangeRefusal {
+    /// Web's own refusal code (`coord_mint_rejected`, `device_credential_revoked`,
+    /// ...), from `code`, else from `error`.
+    pub(crate) code: Option<String>,
+    /// Coord's refusal code, when web relayed one (`owner_not_member`, ...).
+    pub(crate) coord_code: Option<String>,
+    /// Coord's refusal reason, when web relayed one (`no_membership`, ...).
+    pub(crate) coord_reason: Option<String>,
+}
+
+/// A body larger than this is not a refusal envelope; it is not parsed.
+const EXCHANGE_REFUSAL_BODY_MAX: usize = 16 * 1024;
+
+fn is_refusal_code(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Read an [`ExchangeRefusal`] from a failed exchange's body. A body that is
+/// not JSON, too large, or carries no code-shaped field yields the default
+/// (every field `None`), never an error.
+pub(crate) fn parse_exchange_refusal(body: &str) -> ExchangeRefusal {
+    if body.len() > EXCHANGE_REFUSAL_BODY_MAX {
+        return ExchangeRefusal::default();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ExchangeRefusal::default();
+    };
+    let objects: Vec<&serde_json::Map<String, serde_json::Value>> = [
+        value.as_object(),
+        value.get("detail").and_then(|d| d.as_object()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let field = |name: &str| {
+        objects.iter().find_map(|o| {
+            o.get(name)
+                .and_then(|v| v.as_str())
+                .filter(|v| is_refusal_code(v))
+                .map(str::to_owned)
+        })
+    };
+    ExchangeRefusal {
+        // `error` carries the same code on every web refusal; a body whose
+        // `detail` was a plain string (a 503) has only `error`.
+        code: field("code").or_else(|| field("error")),
+        coord_code: field("coord_code"),
+        coord_reason: field("coord_reason"),
+    }
+}
+
+/// The log line for a failed exchange: `(is_warning, message)`.
+///
+/// `owner_not_member` is a WARNING with its remedy, because it cannot be
+/// repaired from this device: coord refuses to mint for a device whose owner
+/// is no longer a member of its tenant. Every other refusal is INFO, as
+/// before, with whichever codes the body named.
+pub(crate) fn exchange_refusal_log(
+    status: reqwest::StatusCode,
+    refusal: &ExchangeRefusal,
+) -> (bool, String) {
+    let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_owned());
+    if refusal.coord_code.as_deref() == Some("owner_not_member") {
+        (
+            true,
+            format!(
+                "device_jwt_refresher: dmk exchange got HTTP {status} (code={}, \
+                 coord_code=owner_not_member, coord_reason={}) — the device owner is no \
+                 longer a member of this device's tenant; a tenant admin must restore that \
+                 membership (existing JWT preserved)",
+                shown(&refusal.code),
+                shown(&refusal.coord_reason),
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "device_jwt_refresher: dmk exchange got HTTP {status} (code={}, coord_code={}, \
+                 coord_reason={}) — no recovery this path (existing JWT preserved)",
+                shown(&refusal.code),
+                shown(&refusal.coord_code),
+                shown(&refusal.coord_reason),
+            ),
+        )
+    }
+}
+
+/// Read a failed exchange's body, at most [`EXCHANGE_REFUSAL_BODY_MAX`] + 1
+/// bytes, so a misbehaving upstream cannot make the runner buffer an
+/// unbounded body. An over-cap or unreadable body comes back as `""`, which
+/// [`parse_exchange_refusal`] reads as no refusal codes.
+async fn read_exchange_refusal_body(mut resp: reqwest::Response) -> String {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > EXCHANGE_REFUSAL_BODY_MAX as u64)
+    {
+        return String::new();
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        buf.extend_from_slice(&chunk);
+        if buf.len() > EXCHANGE_REFUSAL_BODY_MAX {
+            return String::new();
+        }
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
 /// `POST {web_base}/api/v1/devices/{device_id}/machine-credential/exchange`
 /// (header `X-Device-Machine-Key: <dmk_>`, no body). This is what lets a
 /// runner offline longer than BOTH the device-JWT TTL (so 4a self-refresh is
@@ -6033,12 +6407,15 @@ pub(crate) async fn try_device_machine_key_exchange(
     if !resp.status().is_success() {
         // 401/403 (revoked/expired/mismatch), 503 (web COORD_ADMIN_SECRET
         // unset), anything else → no recovery this path. REPLACE-not-REVOKE:
-        // the existing JWT is left untouched.
-        info!(
-            "device_jwt_refresher: dmk exchange got HTTP {} — no recovery this path \
-             (existing JWT preserved)",
-            resp.status()
-        );
+        // the existing JWT is left untouched. The body names WHICH refusal it
+        // was (web's `code`, and coord's `coord_code` / `coord_reason` when
+        // coord refused the mint), and the remedies differ, so log them.
+        let status = resp.status();
+        let refusal = parse_exchange_refusal(&read_exchange_refusal_body(resp).await);
+        match exchange_refusal_log(status, &refusal) {
+            (true, line) => warn!("{line}"),
+            (false, line) => info!("{line}"),
+        }
         return None;
     }
     let body: DeviceRefreshResponse = match resp.json().await {
@@ -6732,6 +7109,7 @@ async fn refresher_loop(
                 did,
                 &gap_actions,
                 binding_gap_ask_path().as_deref(),
+                chrono::Utc::now().timestamp(),
             )
             .await;
         }
@@ -7075,7 +7453,7 @@ async fn refresher_loop(
                     DEAD_SLOT_SKIP_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
 
-                let machine_tenant = crate::session::dual_write::resolve_active_tenant_id();
+                let machine_tenant = crate::session::tenant_pin::resolve_tenant_pin().pinned();
                 let dmk_device_id = std::env::var("QONTINUI_MACHINE_ID")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -8084,7 +8462,7 @@ mod try_refresh_once_tests {
         // device-JWT has no tenant claim, AND the caller-injected
         // `machine_tenant` is `None`. (`try_refresh_once` no longer reads
         // `~/.qontinui` itself — the prod loop passes
-        // `resolve_active_tenant_id()`, tests inject directly — so this is
+        // `tenant_pin::resolve_tenant_pin().pinned()`, tests inject directly — so this is
         // hermetic on any host.) All three sources absent → the refresher MUST
         // bail with KeptExisting: no HTTP call, JWT untouched — the same
         // warn-and-keep path as before the fallback chain.
@@ -8632,10 +9010,13 @@ mod tenant_slot_refresh_tests {
         qontinui_runner_lib::pair::CoordBoundTenantsRead::Unknown("test: sidecar not read")
     }
 
+    /// A distinct test tenant per `n` in 0..16. 0..=5 keep their historical
+    /// `a`..`f` spelling; 6..=15 continue with the hex digits `0`..`9`.
     fn tenant(n: u8) -> uuid::Uuid {
+        assert!(n < 16, "tenant(n) supports n in 0..16, got {n}");
+        let c = char::from_digit((u32::from(n) + 10) % 16, 16).expect("hex digit");
         uuid::Uuid::parse_str(&format!(
-            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}",
-            c = (b'a' + n) as char
+            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}"
         ))
         .expect("valid uuid")
     }
@@ -13573,7 +13954,8 @@ mod tenant_slot_refresh_tests {
     /// The lapse record round-trips, a corrupt one fails SOFT toward "nobody
     /// asked yet", and a record written by an older build (one that carried
     /// `mint_attempted`, or a stored `reason` with since-corrected text) still
-    /// loads and serves TODAY's reason.
+    /// loads and serves TODAY's [`BINDING_GAP_ASK_REASON`] in place of that
+    /// stored `reason`, followed by the record's own `seed_outcome`.
     #[test]
     fn a_corrupt_or_legacy_lapse_record_fails_soft() {
         let path = gap_state_path("corrupt");
@@ -13615,7 +13997,8 @@ mod tenant_slot_refresh_tests {
         assert_eq!(
             open[0]["reason"],
             serde_json::json!(binding_gap_ask_reason("refused")),
-            "an open ask shows today's reason, not the text stored by the build that opened it"
+            "an open ask shows today's BINDING_GAP_ASK_REASON, not the reason stored by the \
+             build that opened it"
         );
     }
 
@@ -14303,6 +14686,157 @@ mod device_machine_key_exchange_tests {
             mgr.get_access_token().unwrap(),
             existing,
             "REPLACE-not-REVOKE: existing JWT must be UNCHANGED after a 403"
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_owner_not_member_returns_none_and_preserves_jwt() {
+        // qontinui-web#2156: coord's `owner_not_member` refusal reaches the
+        // runner in the body. The exchange still fails closed: None, and the
+        // existing JWT is untouched. The body is in web's deployed shape, with
+        // the `detail` fields spread to the top level.
+        let existing = synth_jwt(chrono::Utc::now().timestamp() + 30 * 60);
+        let mgr = setup("dmk_owner_not_member", Some("dmk_live"), Some(&existing));
+        let body = serde_json::json!({
+            "error": "coord_mint_rejected",
+            "code": "coord_mint_rejected",
+            "coord_code": "owner_not_member",
+            "coord_reason": "no_membership",
+            "message": "The device owner is not a member of the device's tenant.",
+        })
+        .to_string();
+        let (base, cap, _shutdown) = spawn_mock(StatusCode::FORBIDDEN, body);
+
+        let got = try_device_machine_key_exchange(&mgr, &base, DID, None).await;
+        assert!(got.is_none(), "owner_not_member → None");
+        assert_eq!(*cap.hits.lock().unwrap(), 1, "attempted exactly once");
+        assert_eq!(
+            mgr.get_access_token().unwrap(),
+            existing,
+            "REPLACE-not-REVOKE: existing JWT must be UNCHANGED after owner_not_member"
+        );
+    }
+
+    #[test]
+    fn refusal_reads_web_spread_top_level_shape() {
+        let body = r#"{"error":"coord_mint_rejected","code":"coord_mint_rejected","coord_code":"owner_not_member","coord_reason":"no_membership","message":"x","timestamp":1.0,"path":"/p"}"#;
+        assert_eq!(
+            parse_exchange_refusal(body),
+            ExchangeRefusal {
+                code: Some("coord_mint_rejected".into()),
+                coord_code: Some("owner_not_member".into()),
+                coord_reason: Some("no_membership".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_reads_nested_detail_shape() {
+        let body = r#"{"detail":{"error":"coord_mint_rejected","code":"coord_mint_rejected","coord_code":"revoked"}}"#;
+        assert_eq!(
+            parse_exchange_refusal(body),
+            ExchangeRefusal {
+                code: Some("coord_mint_rejected".into()),
+                coord_code: Some("revoked".into()),
+                coord_reason: None,
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_reads_web_own_code_without_coord_fields() {
+        let body = r#"{"error":"device_credential_revoked","code":"device_credential_revoked","message":"Revoked."}"#;
+        assert_eq!(
+            parse_exchange_refusal(body),
+            ExchangeRefusal {
+                code: Some("device_credential_revoked".into()),
+                coord_code: None,
+                coord_reason: None,
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_drops_values_that_are_not_code_shaped() {
+        // A sentence, an upper-case token, an over-long token and a non-string
+        // are never logged as a code.
+        let long = "a".repeat(65);
+        let body = serde_json::json!({
+            "code": "Coord rejected the mint.",
+            "coord_code": long,
+            "coord_reason": 42,
+            "detail": { "coord_code": "NOT_A_CODE" },
+        })
+        .to_string();
+        assert_eq!(parse_exchange_refusal(&body), ExchangeRefusal::default());
+    }
+
+    #[test]
+    fn refusal_of_a_non_json_or_oversized_body_is_empty() {
+        assert_eq!(
+            parse_exchange_refusal("<html>502 Bad Gateway</html>"),
+            ExchangeRefusal::default()
+        );
+        assert_eq!(parse_exchange_refusal(""), ExchangeRefusal::default());
+        let oversized = format!(
+            r#"{{"code":"coord_mint_rejected","pad":"{}"}}"#,
+            "x".repeat(EXCHANGE_REFUSAL_BODY_MAX)
+        );
+        assert_eq!(
+            parse_exchange_refusal(&oversized),
+            ExchangeRefusal::default()
+        );
+    }
+
+    #[test]
+    fn owner_not_member_logs_a_warning_naming_the_remedy() {
+        let refusal = ExchangeRefusal {
+            code: Some("coord_mint_rejected".into()),
+            coord_code: Some("owner_not_member".into()),
+            coord_reason: Some("no_membership".into()),
+        };
+        let (warn, line) = exchange_refusal_log(StatusCode::FORBIDDEN, &refusal);
+        assert!(warn, "owner_not_member is a warning");
+        assert!(line.contains("HTTP 403"), "{line}");
+        assert!(line.contains("code=coord_mint_rejected"), "{line}");
+        assert!(line.contains("coord_reason=no_membership"), "{line}");
+        assert!(
+            line.contains("a tenant admin must restore that membership"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn other_refusals_log_info_with_their_codes() {
+        let refusal = ExchangeRefusal {
+            code: Some("coord_mint_rejected".into()),
+            coord_code: Some("revoked".into()),
+            coord_reason: None,
+        };
+        let (warn, line) = exchange_refusal_log(StatusCode::FORBIDDEN, &refusal);
+        assert!(!warn, "a revoked refusal stays info");
+        assert!(
+            line.contains("code=coord_mint_rejected, coord_code=revoked, coord_reason=-"),
+            "{line}"
+        );
+        assert!(!line.contains("tenant admin"), "{line}");
+
+        let (warn, line) =
+            exchange_refusal_log(StatusCode::SERVICE_UNAVAILABLE, &ExchangeRefusal::default());
+        assert!(!warn);
+        assert!(
+            line.contains("HTTP 503") && line.contains("code=-, coord_code=-, coord_reason=-"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn refusal_code_falls_back_to_error() {
+        // A 503 whose `detail` was a plain string carries only `error`.
+        let body = r#"{"error":"service_unavailable","message":"Coord bridge disabled."}"#;
+        assert_eq!(
+            parse_exchange_refusal(body).code.as_deref(),
+            Some("service_unavailable")
         );
     }
 
@@ -15043,10 +15577,13 @@ mod tenant_seed_arm_tests {
         chrono::Utc::now().timestamp() + 3600
     }
 
+    /// A distinct test tenant per `n` in 0..16. 0..=5 keep their historical
+    /// `a`..`f` spelling; 6..=15 continue with the hex digits `0`..`9`.
     fn tenant(n: u8) -> uuid::Uuid {
+        assert!(n < 16, "tenant(n) supports n in 0..16, got {n}");
+        let c = char::from_digit((u32::from(n) + 10) % 16, 16).expect("hex digit");
         uuid::Uuid::parse_str(&format!(
-            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}",
-            c = (b'a' + n) as char
+            "{c}{c}{c}{c}{c}{c}{c}{c}-{c}{c}{c}{c}-4{c}{c}{c}-8{c}{c}{c}-{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}"
         ))
         .expect("valid uuid")
     }
@@ -15194,6 +15731,7 @@ mod tenant_seed_arm_tests {
                 status: 503,
                 code: "bindings_unreadable".into(),
             },
+            now,
         );
         let second = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 60, true);
         let asks = notified(&second);
@@ -15202,7 +15740,7 @@ mod tenant_seed_arm_tests {
         assert!(reason.contains("per-binding door"), "{reason}");
         assert!(reason.contains("HTTP 503"), "{reason}");
 
-        // And never a second seed or a second ask in the same lapse.
+        // And no second seed inside the backoff, nor a second ask.
         let third = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 120, true);
         assert_eq!(third, vec![GapAction::Silent(t)]);
     }
@@ -15236,6 +15774,7 @@ mod tenant_seed_arm_tests {
                 status: 403,
                 code: "not_bound".into(),
             },
+            now,
         );
         for k in 1..4 {
             let pass = plan_gap_actions_at(
@@ -15454,7 +15993,7 @@ mod tenant_seed_arm_tests {
         assert_eq!(planned, vec![GapAction::SeedDue(ok_t)]);
 
         let (base, seen, stop) = spawn_mock(200, None);
-        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path)).await;
+        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path), 1_800_000_000).await;
         let _ = stop.send(());
         assert_eq!(results, vec![(ok_t, SeedOutcome::Seeded)]);
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -15487,7 +16026,7 @@ mod tenant_seed_arm_tests {
             403,
             Some(r#"{"code":"not_bound","error":"not_bound"}"#.into()),
         );
-        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path)).await;
+        let results = run_due_seeds(&mgr, &base, DID, &planned, Some(&path), 1_800_000_000).await;
         let _ = stop.send(());
         assert!(results[0].1.is_not_bound(), "{results:?}");
         assert!(upstream_signal_for(Some(&nb_t.to_string())).consecutive_rejections > 0);
@@ -15496,7 +16035,15 @@ mod tenant_seed_arm_tests {
 
         // Actions with no SeedDue make no request.
         let (base, seen, stop) = spawn_mock(200, None);
-        let none = run_due_seeds(&mgr, &base, DID, &[GapAction::Silent(nb_t)], Some(&path)).await;
+        let none = run_due_seeds(
+            &mgr,
+            &base,
+            DID,
+            &[GapAction::Silent(nb_t)],
+            Some(&path),
+            1_800_000_000,
+        )
+        .await;
         let _ = stop.send(());
         assert!(none.is_empty());
         assert!(seen.lock().unwrap().is_empty());
@@ -15537,6 +16084,447 @@ mod tenant_seed_arm_tests {
         assert_eq!(seed_refusal_code(&other), "unparsed");
         assert_eq!(seed_refusal_code(r#"{"code":"not_bound"}"#), "not_bound");
         assert_eq!(seed_refusal_code(r#"{"error":"forced"}"#), "forced");
+    }
+
+    // ---- transient re-arm (coord finding f080c7b9) ----
+
+    fn seed_dues(actions: &[GapAction]) -> usize {
+        actions
+            .iter()
+            .filter(|a| matches!(a, GapAction::SeedDue(_)))
+            .count()
+    }
+
+    /// The incident: the first seed found no presenter, the ask fired, and the
+    /// presenter came back later. The seed must be re-attempted on the first
+    /// pass where a usable presenter exists, and put a token for exactly the
+    /// requested tenant in its slot.
+    #[tokio::test]
+    async fn a_no_presenter_seed_is_retried_once_a_presenter_exists() {
+        let (presenter_t, want) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mgr = test_auth_manager("retry_no_presenter");
+        let path = gap_state_path("retry_no_presenter");
+        let (base, seen, stop) = spawn_mock(200, None);
+        let now = 1_800_000_000;
+
+        let p1 = plan_gap_actions_at(&path, &gaps(&[want]), Some(&[]), Some(ACCT), now, true);
+        assert_eq!(p1, vec![GapAction::SeedDue(want)]);
+        let r1 = run_due_seeds(&mgr, &base, DID, &p1, Some(&path), now).await;
+        assert_eq!(r1, vec![(want, SeedOutcome::NoPresenter)]);
+        let rec = load_gap_ask_state(&path).tenants[&want.to_string()].clone();
+        assert_eq!(
+            rec.seed_retry_after,
+            Some(now),
+            "re-armed for the next pass"
+        );
+
+        // Next pass, still no presenter: the ask opens ONCE, and the seed is
+        // re-checked behind it without a request.
+        let p2 = plan_gap_actions_at(
+            &path,
+            &gaps(&[want]),
+            Some(&[]),
+            Some(ACCT),
+            now + 300,
+            true,
+        );
+        assert_eq!(seed_dues(&p2), 1, "{p2:?}");
+        assert_eq!(notified(&p2).len(), 1, "{p2:?}");
+        let r2 = run_due_seeds(&mgr, &base, DID, &p2, Some(&path), now + 300).await;
+        assert_eq!(r2, vec![(want, SeedOutcome::NoPresenter)]);
+        assert!(seen.lock().unwrap().is_empty(), "no presenter, no request");
+
+        // The presenter's slot is refreshed.
+        let presenter = jwt_for(Some(presenter_t), future(), "presenter");
+        mgr.store_tenant_device_jwt(&presenter_t, &presenter)
+            .expect("presenter slot");
+
+        let p3 = plan_gap_actions_at(
+            &path,
+            &gaps(&[want]),
+            Some(&[]),
+            Some(ACCT),
+            now + 600,
+            true,
+        );
+        assert_eq!(p3, vec![GapAction::SeedDue(want)], "no second ask");
+        let r3 = run_due_seeds(&mgr, &base, DID, &p3, Some(&path), now + 600).await;
+        let _ = stop.send(());
+        assert_eq!(r3, vec![(want, SeedOutcome::Seeded)]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![(DID.to_string(), presenter, want.to_string())],
+            "exactly one request, presenting the other tenant's credential"
+        );
+        let stored = mgr.get_tenant_device_jwt(&want).unwrap().expect("seeded");
+        assert_eq!(crate::auth::jwt_tenant_claim(&stored), Some(want));
+        assert_eq!(
+            load_gap_ask_state(&path).tenants[&want.to_string()].seed_retry_after,
+            None,
+            "a success disarms the retry"
+        );
+
+        // The slot now exists, so the next measured report closes the lapse.
+        let closed = plan_gap_actions_at(
+            &path,
+            &gaps(&[]),
+            Some(&[want]),
+            Some(ACCT),
+            now + 900,
+            true,
+        );
+        assert_eq!(
+            closed,
+            vec![GapAction::LapseClosed {
+                tenant: want,
+                slot_now_held: true
+            }]
+        );
+    }
+
+    /// A terminal refusal keeps today's behaviour: no re-seed, however long
+    /// the lapse lasts.
+    #[tokio::test]
+    async fn a_terminal_not_bound_is_never_reseeded() {
+        let (presenter_t, want) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let (mgr, _) = store_with_presenter("terminal_not_bound", presenter_t);
+        let path = gap_state_path("terminal_not_bound");
+        let (base, seen, stop) = spawn_mock(
+            403,
+            Some(r#"{"code":"not_bound","error":"not_bound"}"#.into()),
+        );
+        let now = 1_800_000_000;
+        let p1 = plan_gap_actions_at(&path, &gaps(&[want]), Some(&[]), Some(ACCT), now, true);
+        let r1 = run_due_seeds(&mgr, &base, DID, &p1, Some(&path), now).await;
+        assert!(r1[0].1.is_not_bound(), "{r1:?}");
+        for k in 1..6 {
+            let pass = plan_gap_actions_at(
+                &path,
+                &gaps(&[want]),
+                Some(&[]),
+                Some(ACCT),
+                now + k * SEED_RETRY_MAX_SECS,
+                true,
+            );
+            assert_eq!(pass, vec![GapAction::Silent(want)], "pass {k}");
+            run_due_seeds(&mgr, &base, DID, &pass, Some(&path), now).await;
+        }
+        let _ = stop.send(());
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request for the lapse");
+        let rec = load_gap_ask_state(&path).tenants[&want.to_string()].clone();
+        assert_eq!(rec.seed_retry_after, None);
+        assert!(!rec.notified, "not_bound opens no ask");
+    }
+
+    /// Other terminal refusals: one ask, then silence, no re-seed.
+    #[test]
+    fn terminal_refusals_ask_once_and_never_reseed() {
+        for (status, code) in [
+            (403, "presenter_not_device_owner"),
+            (403, "binding_user_not_device_owner"),
+            (400, "requested_tenant_is_presenters"),
+            (409, "binding_has_no_pairing_user"),
+            (404, "unparsed"),
+        ] {
+            let path = gap_state_path("terminal_refusals");
+            let t = tenant(6);
+            let now = 1_800_000_000;
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            let outcome = SeedOutcome::Refused {
+                status,
+                code: code.into(),
+            };
+            assert!(!outcome.is_transient(), "{status} {code}");
+            record_seed_outcome_at(&path, &t, &outcome, now);
+            let asked =
+                plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 60, true);
+            assert_eq!(seed_dues(&asked), 0, "{status} {code}: {asked:?}");
+            assert_eq!(notified(&asked).len(), 1, "{status} {code}: {asked:?}");
+            let later = plan_gap_actions_at(
+                &path,
+                &gaps(&[t]),
+                Some(&[]),
+                Some(ACCT),
+                now + 10 * SEED_RETRY_MAX_SECS,
+                true,
+            );
+            assert_eq!(later, vec![GapAction::Silent(t)], "{status} {code}");
+        }
+        let mismatch = SeedOutcome::TenantMismatch {
+            returned: Some(tenant(1)),
+        };
+        assert!(!mismatch.is_transient());
+    }
+
+    #[test]
+    fn transient_outcomes_are_classified_and_back_off_exponentially() {
+        for o in [
+            SeedOutcome::NoPresenter,
+            SeedOutcome::Transport("x".into()),
+            SeedOutcome::BadResponse("x".into()),
+            SeedOutcome::PersistFailed("x".into()),
+            SeedOutcome::Refused {
+                status: 503,
+                code: "tenant_token_state_unreadable".into(),
+            },
+            SeedOutcome::Refused {
+                status: 500,
+                code: "unparsed".into(),
+            },
+            SeedOutcome::Refused {
+                status: 401,
+                code: "token_revoked".into(),
+            },
+            SeedOutcome::Refused {
+                status: 429,
+                code: "rate_limited".into(),
+            },
+        ] {
+            assert!(o.is_transient(), "{o:?}");
+        }
+        assert!(!SeedOutcome::Seeded.is_transient());
+        assert!(!SeedOutcome::SlotAlreadyHeld.is_transient());
+
+        let t = SeedOutcome::Transport("x".into());
+        assert_eq!(seed_retry_backoff_secs(&SeedOutcome::NoPresenter, 7), 0);
+        assert_eq!(seed_retry_backoff_secs(&t, 1), SEED_RETRY_BASE_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, 2), 2 * SEED_RETRY_BASE_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, 3), 4 * SEED_RETRY_BASE_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, 40), SEED_RETRY_MAX_SECS);
+        assert_eq!(seed_retry_backoff_secs(&t, u32::MAX), SEED_RETRY_MAX_SECS);
+    }
+
+    /// A 503 is re-attempted once its backoff has run, never before, and a
+    /// second 503 doubles the wait.
+    #[test]
+    fn a_5xx_seed_is_retried_after_its_backoff() {
+        let path = gap_state_path("retry_503");
+        let t = tenant(7);
+        let now = 1_800_000_000;
+        let busy = SeedOutcome::Refused {
+            status: 503,
+            code: "tenant_token_state_unreadable".into(),
+        };
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        record_seed_outcome_at(&path, &t, &busy, now);
+
+        let early = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 60, true);
+        assert_eq!(seed_dues(&early), 0, "{early:?}");
+        assert_eq!(notified(&early).len(), 1, "the ask still opens once");
+
+        let due_at = now + SEED_RETRY_BASE_SECS;
+        let before =
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at - 1, true);
+        assert_eq!(before, vec![GapAction::Silent(t)]);
+        let retry = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at, true);
+        assert_eq!(retry, vec![GapAction::SeedDue(t)]);
+        // The re-attempt is consumed when planned: a crash mid-call does not
+        // repeat it.
+        let again =
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at + 1, true);
+        assert_eq!(again, vec![GapAction::Silent(t)]);
+
+        record_seed_outcome_at(&path, &t, &busy, due_at);
+        let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+        assert_eq!(rec.seed_transient_failures, Some(2));
+        assert_eq!(
+            rec.seed_retry_after,
+            Some(due_at + 2 * SEED_RETRY_BASE_SECS)
+        );
+
+        // A terminal answer on the re-attempt disarms it for good.
+        let p = plan_gap_actions_at(
+            &path,
+            &gaps(&[t]),
+            Some(&[]),
+            Some(ACCT),
+            due_at + 2 * SEED_RETRY_BASE_SECS,
+            true,
+        );
+        assert_eq!(p, vec![GapAction::SeedDue(t)]);
+        record_seed_outcome_at(
+            &path,
+            &t,
+            &SeedOutcome::Refused {
+                status: 409,
+                code: "binding_has_no_pairing_user".into(),
+            },
+            due_at + 2 * SEED_RETRY_BASE_SECS,
+        );
+        let later = plan_gap_actions_at(
+            &path,
+            &gaps(&[t]),
+            Some(&[]),
+            Some(ACCT),
+            now + 100 * SEED_RETRY_MAX_SECS,
+            true,
+        );
+        assert_eq!(later, vec![GapAction::Silent(t)]);
+    }
+
+    /// A record written by a build that predates the re-arm (no
+    /// `seed_retry_after` / `seed_transient_failures`) loads, and is re-armed
+    /// once only when its stored outcome is a transient one.
+    #[test]
+    fn a_pre_retry_record_is_rearmed_only_for_a_transient_outcome() {
+        let t = tenant(8);
+        let now = 1_800_000_000;
+        let write = |path: &std::path::Path, outcome: &str, not_bound: bool| {
+            let body = serde_json::json!({
+                "account": ACCT,
+                "tenants": { t.to_string(): {
+                    "notified": true,
+                    "first_seen": 7,
+                    "seed_attempted": true,
+                    "seed_outcome": outcome,
+                    "seed_not_bound": not_bound,
+                }}
+            });
+            std::fs::write(path, body.to_string()).expect("legacy record");
+        };
+
+        for outcome in [
+            SeedOutcome::NoPresenter.describe(),
+            SeedOutcome::Transport("connection refused".into()).describe(),
+            SeedOutcome::Refused {
+                status: 503,
+                code: "x".into(),
+            }
+            .describe(),
+        ] {
+            let path = gap_state_path("legacy_transient");
+            write(&path, &outcome, false);
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            assert_eq!(p, vec![GapAction::SeedDue(t)], "{outcome}");
+            let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+            assert_eq!(rec.seed_transient_failures, Some(1), "{outcome}");
+            assert!(rec.notified, "the open ask is kept");
+            // Consumed: not re-armed again from the same text.
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 1, true);
+            assert_eq!(p, vec![GapAction::Silent(t)], "{outcome}");
+        }
+
+        for (outcome, not_bound) in [
+            (
+                SeedOutcome::Refused {
+                    status: 403,
+                    code: "not_bound".into(),
+                }
+                .describe(),
+                true,
+            ),
+            (
+                SeedOutcome::Refused {
+                    status: 409,
+                    code: "x".into(),
+                }
+                .describe(),
+                false,
+            ),
+            (String::new(), false),
+        ] {
+            let path = gap_state_path("legacy_terminal");
+            write(&path, &outcome, not_bound);
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            assert_eq!(p, vec![GapAction::Silent(t)], "{outcome:?}");
+        }
+    }
+
+    /// A long wait for a presenter must not inflate the backoff of the first
+    /// real failure once one exists (review A1).
+    #[test]
+    fn a_no_presenter_streak_does_not_lengthen_the_next_backoff() {
+        let path = gap_state_path("no_presenter_streak");
+        let t = tenant(10);
+        let mut now = 1_800_000_000;
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        for _ in 0..10 {
+            record_seed_outcome_at(&path, &t, &SeedOutcome::NoPresenter, now);
+            now += 300;
+            let p = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+            assert_eq!(seed_dues(&p), 1, "{p:?}");
+        }
+        let busy = SeedOutcome::Refused {
+            status: 503,
+            code: "x".into(),
+        };
+        record_seed_outcome_at(&path, &t, &busy, now);
+        let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+        assert_eq!(rec.seed_transient_failures, Some(1));
+        assert_eq!(rec.seed_retry_after, Some(now + SEED_RETRY_BASE_SECS));
+    }
+
+    /// A planning pass whose record write fails seeds nothing and leaves an
+    /// armed retry armed, so it is attempted once the record can be written.
+    #[test]
+    fn a_failed_planning_write_keeps_an_armed_retry_and_seeds_nothing() {
+        let path = gap_state_path("rollback");
+        let t = tenant(11);
+        let now = 1_800_000_000;
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        record_seed_outcome_at(&path, &t, &SeedOutcome::Transport("x".into()), now);
+        let due_at = now + SEED_RETRY_BASE_SECS;
+
+        // Only the attempt-recording write fails; the pass's final write
+        // lands, so what it writes is what the rollback restored.
+        let mut calls = 0;
+        let mut saver = |p: &std::path::Path, st: &GapAskState| {
+            calls += 1;
+            calls > 1 && save_gap_ask_state(p, st)
+        };
+        let blocked = plan_gap_actions_with(
+            &mut saver,
+            &path,
+            &gaps(&[t]),
+            Some(&[]),
+            Some(ACCT),
+            due_at,
+            true,
+        );
+        assert_eq!(calls, 2, "the attempt write and the final write");
+        assert_eq!(seed_dues(&blocked), 0, "{blocked:?}");
+        assert_eq!(notified(&blocked).len(), 1, "the ask still opens");
+
+        let rec = load_gap_ask_state(&path).tenants[&t.to_string()].clone();
+        assert!(rec.notified, "the final write landed");
+        assert_eq!(rec.seed_retry_after, Some(due_at), "still armed");
+        assert_eq!(rec.seed_transient_failures, Some(1));
+        let retry =
+            plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), due_at + 1, true);
+        assert_eq!(retry, vec![GapAction::SeedDue(t)]);
+    }
+
+    /// A re-armed record round-trips, and `seed_retry_after` is omitted from
+    /// disk once nothing is armed (older builds ignore both fields either way).
+    #[test]
+    fn the_rearm_fields_round_trip_and_stay_off_disk_when_unset() {
+        let path = gap_state_path("rearm_shape");
+        let t = tenant(9);
+        let now = 1_800_000_000;
+        plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true);
+        record_seed_outcome_at(&path, &t, &SeedOutcome::Transport("x".into()), now);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rec = &raw["tenants"][t.to_string()];
+        assert_eq!(
+            rec["seed_retry_after"],
+            serde_json::json!(now + SEED_RETRY_BASE_SECS)
+        );
+        assert_eq!(rec["seed_transient_failures"], serde_json::json!(1));
+        let state = load_gap_ask_state(&path);
+        assert!(save_gap_ask_state(&path, &state));
+        assert_eq!(load_gap_ask_state(&path), state);
+
+        record_seed_outcome_at(&path, &t, &SeedOutcome::Seeded, now + 300);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            raw["tenants"][t.to_string()]
+                .get("seed_retry_after")
+                .is_none(),
+            "{raw}"
+        );
     }
 
     /// The arm must never reach for `pair-cli` (it re-creates bindings an
@@ -15607,6 +16595,7 @@ mod tenant_seed_arm_tests {
             seed_attempted,
             seed_outcome: outcome.to_string(),
             seed_not_bound: not_bound,
+            ..Default::default()
         }
     }
 

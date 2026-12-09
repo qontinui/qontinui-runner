@@ -51,19 +51,19 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::session::observation_epoch::{ObservationEpoch, Observed};
 use crate::session::restore_record_emitter::RestoreRecordEmitter;
 use crate::session::snapshot_history::{SnapshotHistory, SnapshotSession, TranscriptProbe};
 
 mod identity_cas;
-pub use identity_cas::IdentityCas;
+pub use identity_cas::{IdentityCas, RekeyOutcome};
 
 /// The runner's own app-data root, `~/.qontinui/runner`, keeping the existing
 /// "." fallback for a home-less environment. Base for the instance-scoped
@@ -110,7 +110,7 @@ pub fn snapshot_history_path() -> PathBuf {
 }
 
 /// Closed records older than this are pruned (24h in millis).
-const CLOSED_RETENTION_MS: i64 = 86_400_000;
+pub(crate) const CLOSED_RETENTION_MS: i64 = 86_400_000;
 /// Open records not seen for this long are pruned (7d in millis).
 const OPEN_STALE_MS: i64 = 604_800_000;
 /// A record closed with reason `"pty-exit"` (its PTY died) is still restorable
@@ -240,6 +240,47 @@ fn normalize_origin(origin: Option<String>) -> Option<String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// `close_reason` vocabulary — every value a runner writer records.
+//
+// The two FRONTEND reasons arrive through the `terminal_session_record_close`
+// Tauri command (`FrontendSessionCloseReason` in
+// `src/components/terminal/sessionRecordArgs.ts`); the rest are minted by the
+// backend alone. `crate::session::stop_reason` maps each of these to a stop
+// code, a next action and glossary terms, and renders any other string as
+// `unknown` with the raw value — so a writer that records a new reason must
+// add it here AND there, or it surfaces as `unknown`, never as a guess.
+// ---------------------------------------------------------------------------
+
+/// The operator closed the session's tab (frontend).
+pub const CLOSE_REASON_EXPLICIT: &str = "explicit";
+/// The session's process exited while its tab was live (frontend).
+pub const CLOSE_REASON_PTY_EXIT: &str = "pty-exit";
+/// The liveness poll found no agent in the terminal for the full debounce.
+pub const CLOSE_REASON_POLL_DEAD: &str = "poll-dead";
+/// A tile a restore brought back terminal-only idled out with no agent — see
+/// [`close_reason_for_dead_shell`].
+pub const CLOSE_REASON_TERMINAL_ONLY_IDLE: &str = "terminal-only-idle";
+/// A provisional record whose provider never started (a bare shell).
+pub const CLOSE_REASON_NEVER_STARTED: &str = "never-started";
+/// The record's terminal no longer exists (an orphan row).
+pub const CLOSE_REASON_NO_TERMINAL: &str = "no-terminal";
+/// An UNCONFIRMED record evicted when a new session bound its terminal.
+pub const CLOSE_REASON_SUPERSEDED: &str = "superseded";
+/// A CONFIRMED record retired because its terminal now hosts a newer
+/// confirmed session.
+pub const CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE: &str = "superseded-terminal-reuse";
+/// The orchestration loop could not bind its worker and tore it down
+/// (`orchestration_loop::ai_session_executor::teardown_unbound_worker`).
+pub const CLOSE_REASON_WORKER_BIND_FAILED: &str =
+    "orchestration dispatch could not bind the worker";
+/// A death close (`poll-dead` / `pty-exit`) of a pane whose Claude CLI never
+/// launched, rewritten on positive evidence by
+/// `terminal::launch_failure::close_reason_for_launch` (plan
+/// `2026-11-10-migration-holds-for-missing-claude-cli`, D3). Restorable.
+/// `terminal::launch_failure::LAUNCH_FAILED` is this constant.
+pub const CLOSE_REASON_LAUNCH_FAILED: &str = "launch-failed";
+
 /// [`TerminalSessionRecord::wind_down_outcome`] — the graceful exit landed and
 /// the pane was closed.
 pub const WIND_DOWN_CLOSED: &str = "closed";
@@ -267,9 +308,12 @@ pub const WIND_DOWN_NOT_ATTEMPTED: &str = "exit_not_submitted";
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). Nothing was
 /// written and nothing was closed. The session is STILL RUNNING.
 ///
-/// Until the lifecycle Closer mints authorities (Phase 93), this is what EVERY
-/// wind-down close of a live session records, whichever arm attempted it.
-/// It is the read-back that the gate is armed on a box that restarted into it.
+/// What a wind-down close of a live session records when no close authority
+/// was presented: every drain-arm close, and a `finished_close` close the
+/// close guard did not answer `Close` for. A guard `Close` mints its authority
+/// (plan `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
+/// Phase 2) and is not refused here. It is the read-back that the gate is armed
+/// on a box that restarted into it.
 pub const WIND_DOWN_NO_CLOSE_AUTHORITY: &str = "no_close_authority";
 
 /// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the
@@ -416,6 +460,39 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// Carry a session's own fields from `occupant` — a record keyed by the same
+/// session id, left on a pane that no longer exists — onto `rec`, the record
+/// re-keyed to that id over it ([`SessionLifecycleStore::rekey_where`]).
+///
+/// The occupant is the session's earlier record, so what belongs to the
+/// SESSION (its name, fleet handle, tenant, task run, gate continuation and
+/// first-open time) comes from it when it has a value; what belongs to the
+/// PANE (terminal, page, zone, title, account, grade) stays `rec`'s. Without
+/// this the eviction would drop a continuation's gate identity, and the
+/// session could no longer report it.
+pub(crate) fn inherit_session_fields(
+    rec: &mut TerminalSessionRecord,
+    occupant: &TerminalSessionRecord,
+) {
+    fn prefer<T: Clone>(slot: &mut Option<T>, from: &Option<T>) {
+        if from.is_some() {
+            *slot = from.clone();
+        }
+    }
+    prefer(&mut rec.session_name, &occupant.session_name);
+    prefer(&mut rec.name_source, &occupant.name_source);
+    prefer(&mut rec.handle, &occupant.handle);
+    prefer(&mut rec.tenant_id, &occupant.tenant_id);
+    prefer(&mut rec.task_run_id, &occupant.task_run_id);
+    prefer(&mut rec.gate_id, &occupant.gate_id);
+    prefer(
+        &mut rec.gate_consuming_device_id,
+        &occupant.gate_consuming_device_id,
+    );
+    prefer(&mut rec.gate_bound_boot_ms, &occupant.gate_bound_boot_ms);
+    rec.opened_at = rec.opened_at.min(occupant.opened_at);
+}
+
 /// [`TerminalSessionRecord::name_source`] value meaning "an operator chose this
 /// name" (a `/rename`, or a launch-time name).
 pub const NAME_SOURCE_OPERATOR: &str = "operator";
@@ -458,16 +535,24 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|s| !s.trim().is_empty())
 }
 
-/// The `finished_at` a RESTAMP gets ([`SessionLifecycleStore::set_finished`]
-/// re-finishing an already-finished mark): `now`, unless that EQUALS the old
-/// stamp (two finishes inside one millisecond), in which case one past it.
+/// The `finished_at` a new mark gets when an earlier stamp of the same session
+/// exists — a RESTAMP ([`SessionLifecycleStore::set_finished`] re-finishing an
+/// already-finished mark) or a re-mark after an unmark. `prev` is the highest
+/// such stamp. The answer is `now`, unless `now` is at `prev` or less than one
+/// second behind it, in which case it is one past `prev`.
 ///
-/// The ACK matcher ([`SessionLifecycleStore::mark_finish_synced`]) needs the
-/// two stamps only to DIFFER, so a late ACK of the old row can never sync the
-/// new mark. Taking `now` otherwise — rather than `max(now, prev + 1)` — keeps
-/// a clock stepped backwards from dating the new finish in the future. Pure.
+/// The ACK matcher ([`SessionLifecycleStore::mark_finish_synced`]) compares
+/// stamps for equality, so a late ACK of an old mark must never match the
+/// new one. That needs every new stamp to clear EVERY earlier one, not only
+/// differ from the last: a rule that only avoided equality with `prev` let a
+/// burst inside one millisecond cycle t, t+1, t, so a late ACK of the first
+/// mark synced the third. The one-second bound keeps a clock stepped well
+/// backwards from dating the new finish in the future. The accepted cost: a
+/// stamp may run up to ~1 s ahead of the wall clock, which can put a pane bound
+/// inside that window on the wrong side of a `finished_at` comparison such as
+/// the re-offer's revival guard. Pure.
 fn restamp_at(prev: i64, now: i64) -> i64 {
-    if now == prev {
+    if now <= prev && prev - now < 1_000 {
         prev.saturating_add(1)
     } else {
         now
@@ -502,7 +587,7 @@ pub struct SessionIdentityUpdate {
     /// Whether this session runs with provider permissions bypassed.
     pub bypass_permissions: Option<bool>,
     /// The account root the live process runs under, from pid-exact evidence
-    /// (the pane's own provider row — `session::reconcile::config_dir_repair`).
+    /// (the pane's own provider row — `session::reconcile::identity_repair`).
     pub config_dir: Option<String>,
 }
 
@@ -743,6 +828,11 @@ pub struct TerminalSessionRecord {
     /// Coord tenant this session was spawned under (`Intent.tenant_id`, stamped
     /// from `terminal_create`). Already carried on the frontend `TerminalTab`;
     /// durable here so a restart still knows it. Sticky.
+    ///
+    /// CALLER-CHOSEN ONLY: never write a resolved or default tenant here —
+    /// `policy_tenant::live_read_then_recorded` promotes it to `Owned` on a
+    /// multi-bound device. The device default sampled at spawn goes to
+    /// [`Self::spawn_device_default`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     /// Orchestration task-run id — present only for WORKER sessions (the
@@ -837,8 +927,10 @@ pub struct TerminalSessionRecord {
     /// different statement from "it tried and failed" and must not be collapsed
     /// into it.
     ///
-    /// Sticky, like every field around it. `#[serde(default)]`: every record
-    /// already on disk predates the field.
+    /// Sticky for the life of one run; cleared (with
+    /// [`Self::wind_down_at`]) when a CLOSED record re-opens, because a resumed
+    /// session is a new run. `#[serde(default)]`: every record already on disk
+    /// predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_down_outcome: Option<String>,
     /// Unix millis when [`Self::wind_down_outcome`] was recorded.
@@ -867,6 +959,11 @@ pub struct TerminalSessionRecord {
     /// contradicts **only when it is synced**, because an unsynced mark is a
     /// write coord has not seen yet and reverting it would silently undo the
     /// operator's action.
+    ///
+    /// **This is a runner-local ACK flag, not coord's state**: stamped only by
+    /// the outbox drain on an observed ack or by the finish heal sweep. `false`
+    /// or absent is NOT evidence coord is unfinished; coord's row is the
+    /// authority — read it via `coord.observed` on `GET /sessions/{id}`.
     ///
     /// `false` on a finished record therefore means "coord write still owed".
     /// The write is enqueued when the mark is made, again when a re-finish
@@ -1214,6 +1311,15 @@ pub struct SessionLifecycleStore {
     /// lock is taken — a close "landing" at exactly that instant.
     #[cfg(test)]
     release_hook: Mutex<Option<ReleaseHook>>,
+    /// Terminals a HANDOFF close detached from their PTY holder (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+    /// Phase 0 probe 6): the process is still running and the next runner's
+    /// boot sweep adopts it under the SAME record, so a close for one of them —
+    /// a webview `pty-exit`, a late poll — is answered
+    /// [`CloseOutcome::TerminalHandedOff`]: no mutation, no coord `Closed`, no
+    /// workdir nonce revocation. Process-local and NOT consumed: this runner is
+    /// exiting, and every close it still sees for such a terminal is wrong.
+    handed_off_terminals: Mutex<HashSet<String>>,
     /// Process-local ORDER of provider SessionStart hooks: a monotonic counter
     /// and, per session id, the counter value of the most recent hook that
     /// reported it ([`Self::note_session_start_hook`]). It answers "which of the
@@ -1319,6 +1425,36 @@ pub struct SessionLifecycleStore {
     /// this same lock, so a late delivery cannot land its `Finished` after a
     /// concurrent unmark's `working` either.
     finish_forward: Mutex<()>,
+    /// The highest `finished_at` an UNMARK cleared, per Claude session, so the
+    /// next mark of that session is stamped past it ([`restamp_at`]). Without
+    /// it an unmark and a re-mark inside one millisecond give the new mark the OLD stamp, and a late ACK of the old
+    /// mark (the ACK matcher compares `finished_at`) would sync the new one.
+    /// Consumed by the next mark. Process-local by design: it only needs to
+    /// outlive a sub-millisecond window. Taken only while the `map` lock is
+    /// held (lock order `map` then this).
+    unmarked_stamps: Mutex<HashMap<String, i64>>,
+    /// Whether, and how, this store's snapshot is DEGRADED ([`load_map`]):
+    /// this load, or an earlier one whose marker file
+    /// ([`degraded_marker_path`]) is still on disk, could not read the
+    /// snapshot in full — the read failed, the file was not a JSON object, or
+    /// a malformed row was dropped. Each starts the map without records the
+    /// file held, so an id the map does not hold may still be a live session.
+    /// Durable by the marker: a compaction that rewrites the snapshot from the
+    /// partial map, or a restart, does not clear it — only deleting the marker
+    /// does ([`Self::clear_degraded_marker`], or by hand). An encoded
+    /// `Option<DegradedLoad>` ([`DegradedLoad::encode`]). Written only under
+    /// the `map` lock (or before the store exists), and read under it by
+    /// [`Self::get_checked`], so the cause it answers is the cause that held
+    /// when the record was found missing. Set at [`Self::open`] and re-set by
+    /// [`Self::reload_from_disk`].
+    load_degraded: AtomicU8,
+    /// Whether this process may write the snapshot. `false` when a degraded
+    /// load could not PRESERVE the original snapshot (the marker or the
+    /// quarantine copy failed — [`quarantine_degraded_snapshot`]): writing the
+    /// partial map over a snapshot whose read failed would destroy the very
+    /// records the load could not read. While `false`, [`Self::compact`] and
+    /// [`Self::reload_from_disk`] keep the WAL and never touch the snapshot.
+    snapshot_writable: AtomicBool,
 }
 
 /// What [`SessionLifecycleStore::redirect_finish`] did.
@@ -1423,6 +1559,60 @@ pub enum SetFinishedError {
     Unavailable,
 }
 
+/// The registry could not be read (its lock is poisoned) — returned by the
+/// `_checked` readers so "unreadable" is never collapsed into "no record".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryUnavailable;
+
+/// How a DEGRADED snapshot stands ([`load_map`]) — what an operator may and
+/// may not do with the files beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradedLoad {
+    /// This load could not read the snapshot in full and PRESERVED the
+    /// original as a `.quarantine-<ms>` sibling, beside the `.degraded` marker.
+    Quarantined,
+    /// This load could not read the snapshot in full and could NOT preserve it
+    /// (the marker or the quarantine failed). The snapshot on disk is the
+    /// ONLY copy of the rows the load lost, and the store will not write it.
+    OnlyCopy,
+    /// This load read the snapshot in full, but an earlier load's `.degraded`
+    /// marker is still on disk. Whatever that load preserved is a
+    /// `.quarantine-<ms>` sibling, if anything is.
+    FromEarlierLoad,
+}
+
+impl DegradedLoad {
+    fn encode(state: Option<Self>) -> u8 {
+        match state {
+            None => 0,
+            Some(Self::Quarantined) => 1,
+            Some(Self::OnlyCopy) => 2,
+            Some(Self::FromEarlierLoad) => 3,
+        }
+    }
+
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Quarantined),
+            2 => Some(Self::OnlyCopy),
+            3 => Some(Self::FromEarlierLoad),
+            _ => None,
+        }
+    }
+}
+
+/// Why [`SessionLifecycleStore::get_checked`] cannot say whether it holds a
+/// record — decided under the store's lock, so the cause is the one that held
+/// when the record was found missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordUnknown {
+    /// The store's lock is poisoned: nothing can be read.
+    Poisoned,
+    /// The snapshot is DEGRADED and does not hold the id: the record may be
+    /// one a load lost.
+    Degraded(DegradedLoad),
+}
+
 /// The result of a [`SessionLifecycleStore::set_finished`] call on a KNOWN
 /// session: the record as it now stands, what changed, and whether coord was
 /// told.
@@ -1478,6 +1668,11 @@ impl FinishOutcome {
                 "finishSynced".to_string(),
                 serde_json::Value::Bool(self.record.finish_synced),
             );
+            // What the flag is, so no reader takes it for coord's state.
+            obj.insert(
+                "finishSyncedIs".to_string(),
+                serde_json::Value::String("runner_local_ack_flag".to_string()),
+            );
         }
         serde_json::json!({
             "success": true,
@@ -1514,7 +1709,7 @@ impl SessionLifecycleStore {
             std::fs::create_dir_all(parent)?;
         }
         let wal_path = wal_path_for(&path);
-        let mut map = load_map(&path);
+        let (mut map, load_degraded, snapshot_writable) = load_map(&path);
         let replay = replay_wal(&wal_path, &mut map);
         // A held row is unbound by rule; a file written before the rule (or by
         // hand) may still carry its old terminal id.
@@ -1528,6 +1723,7 @@ impl SessionLifecycleStore {
             held_sessions: Mutex::new(HashMap::new()),
             #[cfg(test)]
             release_hook: Mutex::new(None),
+            handed_off_terminals: Mutex::new(HashSet::new()),
             session_start_hooks: Mutex::new((0, HashMap::new())),
             snapshot_history: OnceLock::new(),
             observation_epoch: OnceLock::new(),
@@ -1538,6 +1734,9 @@ impl SessionLifecycleStore {
             finish_observer: OnceLock::new(),
             boot_ms: AtomicI64::new(default_boot_ms()),
             finish_forward: Mutex::new(()),
+            unmarked_stamps: Mutex::new(HashMap::new()),
+            load_degraded: AtomicU8::new(DegradedLoad::encode(load_degraded)),
+            snapshot_writable: AtomicBool::new(snapshot_writable),
         };
         if replay.applied > 0 || replay.damaged {
             info!(
@@ -1986,6 +2185,16 @@ impl SessionLifecycleStore {
             if entry.spawn_device_default.is_none() {
                 entry.spawn_device_default = rec.spawn_device_default.or(inherited_spawn_default);
             }
+            // A CLOSED record re-opening (a resume under the same id) starts a
+            // new run: the previous run's wind-down outcome is not this run's,
+            // and leaving it would let a later close read as "wound down".
+            // An already-open record keeps it (`exit_stuck` / `not_attempted`
+            // are recorded on open records).
+            if entry.state == "closed" {
+                entry.wind_down_outcome = None;
+                entry.wind_down_at = None;
+                entry.wind_down_arm = None;
+            }
             entry.state = "open".to_string();
             entry.closed_at = None;
             entry.close_reason = None;
@@ -2051,7 +2260,7 @@ impl SessionLifecycleStore {
                     if other.confirmed_at.is_none() {
                         other.state = "closed".to_string();
                         other.closed_at = Some(now);
-                        other.close_reason = Some("superseded".to_string());
+                        other.close_reason = Some(CLOSE_REASON_SUPERSEDED.to_string());
                         // A closed record's restore can never be retried — see
                         // `reap_restore_marker_on_close`.
                         reap_restore_marker_on_close(other);
@@ -2065,7 +2274,8 @@ impl SessionLifecycleStore {
                     } else if new_is_confirmed {
                         other.state = "closed".to_string();
                         other.closed_at = Some(now);
-                        other.close_reason = Some("superseded-terminal-reuse".to_string());
+                        other.close_reason =
+                            Some(CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE.to_string());
                         // A closed record's restore can never be retried — see
                         // `reap_restore_marker_on_close`.
                         reap_restore_marker_on_close(other);
@@ -2213,6 +2423,44 @@ impl SessionLifecycleStore {
             .filter_map(|t| arrivals.get(t.trim()))
             .find(|c| c.is_user_close())
             .cloned()
+    }
+
+    /// Record that `terminal_id` was HANDED OFF — detached, its process left
+    /// running for the next runner (see `handed_off_terminals`). Called by
+    /// the handoff close BEFORE the detach, so no close the detach provokes
+    /// can land first.
+    pub fn mark_terminal_handed_off(&self, terminal_id: &str) {
+        let t = terminal_id.trim();
+        if t.is_empty() {
+            return;
+        }
+        match self.handed_off_terminals.lock() {
+            Ok(mut set) => {
+                set.insert(t.to_string());
+            }
+            Err(e) => warn!(
+                error = %e,
+                terminal_id = %t,
+                "session_lifecycle_store: lock poisoned on mark_terminal_handed_off — a close \
+                 for this handed-off terminal would NOT be refused"
+            ),
+        }
+    }
+
+    /// Withdraw a [`Self::mark_terminal_handed_off`]: the handoff turned out
+    /// to hand nothing off (the holder was gone), or the terminal id is live in
+    /// this runner again — either way a close of it is a real close.
+    pub fn unmark_terminal_handed_off(&self, terminal_id: &str) {
+        if let Ok(mut set) = self.handed_off_terminals.lock() {
+            set.remove(terminal_id.trim());
+        }
+    }
+
+    fn is_terminal_handed_off(&self, terminal_id: &str) -> bool {
+        self.handed_off_terminals
+            .lock()
+            .map(|set| set.contains(terminal_id.trim()))
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -2546,6 +2794,37 @@ impl SessionLifecycleStore {
                     terminal_id: t.to_string(),
                 };
             }
+        }
+
+        // A close for a HANDED-OFF terminal — named by the caller, or (no
+        // expectation) the terminal the named record is open on. Its process
+        // is alive in its holder and the next runner adopts this very record:
+        // closing it would retire the session, queue a coord `Closed`, and on
+        // the workdir's last record revoke the coord-mcp nonce the live
+        // `claude` still uses.
+        let handed_off_terminal = match expect {
+            Some(t) => self.is_terminal_handed_off(t).then(|| t.to_string()),
+            None => self
+                .map
+                .lock()
+                .ok()
+                .and_then(|m| m.get(claude_session_id).cloned())
+                .filter(|r| r.state == "open" && self.is_terminal_handed_off(&r.terminal_id))
+                .map(|r| r.terminal_id),
+        };
+        if let Some(t) = handed_off_terminal {
+            info!(
+                claude_session_id = %claude_session_id,
+                terminal_id = %t,
+                reason = %reason,
+                "session-close: terminal was HANDED OFF to its PTY holder — its process lives on \
+                 for the next runner; close refused (no record close, no coord Closed, no nonce \
+                 revocation)"
+            );
+            return CloseOutcome::TerminalHandedOff {
+                requested: claude_session_id.to_string(),
+                terminal_id: t,
+            };
         }
 
         // A close of a session a respawn is still moving is held, not
@@ -2988,6 +3267,95 @@ impl SessionLifecycleStore {
         self.snapshot_change(std::iter::once(changed));
     }
 
+    /// Make an OPEN record's `zone_index` follow the grid zone its LIVE
+    /// terminal is rendered in — and change nothing else.
+    ///
+    /// Both backend writers that record a `POST /terminals` session (the
+    /// spawn-time identity seam in `terminal/session.rs` and the typed-line
+    /// sniff in `terminal/claude_resume_sniff.rs`) have no view of the grid,
+    /// so they write `zone_index: 0`. The frontend's zone backstop
+    /// (`useRecordedZoneBackstop`) is the only party that sees where the tab
+    /// actually landed, and it never wrote these records, so it must not
+    /// re-assert them with `record_open` (that refreshes `last_seen_at`, which
+    /// is what made ghost rows immortal). Measured 2026-11-08 on a temp runner
+    /// (coord finding `898efce4`): three sessions created over
+    /// `POST /terminals`, rendered in zones 0, 1 and 2, all recorded zone 0.
+    ///
+    /// The write happens only when ALL of these hold:
+    /// - the record exists and is `open` (a closed row is not a restore
+    ///   target and must not be edited back into relevance);
+    /// - its `terminal_id` EQUALS `terminal_id` — the caller's observation is
+    ///   of that live terminal, so a record still pointing at a dead
+    ///   pre-restart terminal (an auto-resume row before its verified
+    ///   re-record) is never moved by a zone it does not occupy;
+    /// - the zone differs (same zone → no write, no flush).
+    ///
+    /// Unlike [`Self::rebind_terminal`] it NEVER re-points the terminal, and
+    /// unlike that command's wrapper it never stamps a restore tier.
+    /// `last_seen_at`, `confirmed_at`, `origin`, `state`,
+    /// `restore_pending_at` and every other field are left untouched.
+    ///
+    /// Returns `updated` (a write happened) and `previous_zone`: the zone the
+    /// matching open record carried at call time, or `None` when no open
+    /// record on that terminal was found (absent, closed, or bound to another
+    /// terminal).
+    pub fn sync_zone(
+        &self,
+        claude_session_id: &str,
+        terminal_id: &str,
+        zone_index: i32,
+    ) -> SyncZoneOutcome {
+        const NOOP: SyncZoneOutcome = SyncZoneOutcome {
+            updated: false,
+            previous_zone: None,
+        };
+        let (changed, previous_zone) = {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on sync_zone");
+                    return NOOP;
+                }
+            };
+            // Same swapped-argument tell as `rebind_terminal`, checked while
+            // the (non-reentrant) guard is already held.
+            debug_assert!(
+                !m.contains_key(terminal_id),
+                "sync_zone: terminal_id {terminal_id:?} is a claude_session_id key in the \
+                 lifecycle store — the two id arguments look swapped (expected \
+                 sync_zone(claude_session_id, terminal_id, ..), got \
+                 claude_session_id={claude_session_id:?})"
+            );
+            let Some(rec) = m.get_mut(claude_session_id) else {
+                return NOOP; // unknown session
+            };
+            if rec.state != "open" || rec.terminal_id != terminal_id {
+                return NOOP; // not a live record of THIS terminal
+            }
+            let previous_zone = rec.zone_index;
+            if previous_zone == zone_index {
+                return SyncZoneOutcome {
+                    updated: false,
+                    previous_zone: Some(previous_zone),
+                }; // already current — no write, no flush
+            }
+            rec.zone_index = zone_index;
+            let changed = rec.clone();
+            self.persist(
+                m,
+                &[LifecycleDelta::Upsert {
+                    rec: Box::new(changed.clone()),
+                }],
+            );
+            (changed, previous_zone)
+        };
+        self.snapshot_change(std::iter::once(changed));
+        SyncZoneOutcome {
+            updated: true,
+            previous_zone: Some(previous_zone),
+        }
+    }
+
     /// Mirror a terminal-page move into the durable registry, resolved by
     /// `terminal_id`. The `POST /terminals/{id}/move` surface mutates the
     /// in-memory `TerminalSession.page_id`; without this flush the durable
@@ -3311,10 +3679,20 @@ impl SessionLifecycleStore {
         }
 
         if finished {
-            rec.finished_at = Some(match rec.finished_at {
-                None => now,
+            // The stamp a preceding unmark cleared, if any: a re-mark after an
+            // unmark must differ from it just as a restamp must.
+            let unmarked = self
+                .unmarked_stamps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(claude_session_id);
+            rec.finished_at = Some(match (rec.finished_at, unmarked) {
+                (None, None) => now,
                 // A RESTAMP (a re-finish that carried a reason).
-                Some(prev) => restamp_at(prev, now),
+                (Some(prev), hwm) => restamp_at(hwm.map_or(prev, |h| h.max(prev)), now),
+                // A re-mark after an unmark: past every stamp an unmark of
+                // this session has cleared in this window.
+                (None, Some(hwm)) => restamp_at(hwm, now),
             });
             // A fresh or restamped mark is unsynced by definition — the outbox
             // owes coord a write, and the boot reconcile must not revert it
@@ -3327,6 +3705,16 @@ impl SessionLifecycleStore {
             // for ([`awaiting_account_hold`] also refuses a finished row).
             rec.awaiting_account_since = None;
         } else {
+            if let Some(prev) = rec.finished_at {
+                // Keep the HIGHEST cleared stamp, so two unmark/re-mark cycles
+                // in one millisecond (t, t+1, ...) never come back to t.
+                let mut stamps = self
+                    .unmarked_stamps
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let hwm = stamps.entry(claude_session_id.to_string()).or_insert(prev);
+                *hwm = (*hwm).max(prev);
+            }
             rec.finished_at = None;
             rec.finish_reason = None;
             rec.finish_synced = false;
@@ -4143,42 +4531,69 @@ impl SessionLifecycleStore {
     /// `claude_session_id` is the MAP KEY ([`record_open`] does
     /// `m.entry(rec.claude_session_id.clone())`, and the in-place refresh block
     /// only touches non-key fields). An adapter that reports a CORRECTED id can
-    /// therefore not change the key by re-recording — it must re-key. This helper
-    /// is the defensive primitive for that.
+    /// therefore not change the key by re-recording — it must re-key.
     ///
     /// No-op (no write) when: `old_id == new_id`; `old_id` is absent; or `new_id`
     /// is ALREADY present (re-keying onto a live row would clobber it — refuse
-    /// rather than lose data). NOTE: no shipped adapter triggers this today (the
-    /// audit refuted Claude id-rotation); it exists so a future adapter that does
-    /// report a corrected id has a correct primitive and never leaves a
-    /// permanently-stale row. Launch-failure liveness is NOT carried: it lives in
-    /// `terminal::launch_failure::registry()`, keyed by the old id, until the
-    /// poll's next KeepAlive notes the new one — a caller that wires this up
-    /// should re-note it there.
-    pub fn rekey_session(&self, old_id: &str, new_id: &str) {
+    /// rather than lose data). The production caller is the reconcile's
+    /// identity repair, through [`Self::rekey_identity_if_unchanged`], which
+    /// re-keys a pane whose claude runs another id than its spawn pin (an
+    /// account shortcut typed into the pane). Launch-failure liveness is NOT
+    /// carried: it lives in `terminal::launch_failure::registry()`, keyed by
+    /// the old id — a caller carries it with `registry().carry_alive`.
+    pub fn rekey_session(&self, old_id: &str, new_id: &str) -> RekeyOutcome {
+        self.rekey_where(old_id, new_id, |_| true, |_| false, |_| {})
+    }
+
+    /// The one re-key primitive: under the store's lock, re-key `old_id` to
+    /// `new_id` only when `admit` accepts the record as it stands, applying
+    /// `mutate` to it in the same persisted write (one `Remove` + one `Upsert`
+    /// delta, so a reader never sees the id change without the rest).
+    ///
+    /// A record already keyed by `new_id` refuses the re-key
+    /// ([`RekeyOutcome::Occupied`]) unless `evict_occupant` accepts it. An
+    /// evicted occupant is replaced by the re-keyed record in the same write,
+    /// which first inherits the occupant's session-scoped fields
+    /// ([`inherit_session_fields`]).
+    pub(crate) fn rekey_where(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        admit: impl FnOnce(&TerminalSessionRecord) -> bool,
+        evict_occupant: impl FnOnce(&TerminalSessionRecord) -> bool,
+        mutate: impl FnOnce(&mut TerminalSessionRecord),
+    ) -> RekeyOutcome {
         if old_id == new_id {
-            return;
+            return RekeyOutcome::Missing;
         }
         let rekeyed = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
                     warn!(error = %e, "session_lifecycle_store: lock poisoned on rekey_session");
-                    return;
+                    return RekeyOutcome::Unavailable;
                 }
             };
-            if m.contains_key(new_id) {
-                warn!(
-                    old_id,
-                    new_id,
-                    "session_lifecycle_store: rekey target already present — refusing to clobber"
-                );
-                return;
-            }
-            let Some(mut rec) = m.remove(old_id) else {
-                return; // old id absent — nothing to re-key
+            let Some(current) = m.get(old_id) else {
+                return RekeyOutcome::Missing; // old id absent — nothing to re-key
             };
+            if !admit(current) {
+                return RekeyOutcome::Stale;
+            }
+            let evicting = match m.get(new_id) {
+                None => false,
+                Some(occupant) if evict_occupant(occupant) => true,
+                Some(_) => return RekeyOutcome::Occupied,
+            };
+            let Some(mut rec) = m.remove(old_id) else {
+                return RekeyOutcome::Missing;
+            };
+            let evicted = if evicting { m.remove(new_id) } else { None };
             rec.claude_session_id = new_id.to_string();
+            if let Some(occupant) = &evicted {
+                inherit_session_fields(&mut rec, occupant);
+            }
+            mutate(&mut rec);
             m.insert(new_id.to_string(), rec.clone());
             self.persist(
                 m,
@@ -4193,7 +4608,8 @@ impl SessionLifecycleStore {
             );
             rec
         };
-        self.snapshot_change(std::iter::once(rekeyed));
+        self.snapshot_change(std::iter::once(rekeyed.clone()));
+        RekeyOutcome::Rekeyed(Box::new(rekeyed))
     }
 
     /// Remove a record outright (session-restore-redesign Phase 4 reconcile
@@ -4412,6 +4828,47 @@ impl SessionLifecycleStore {
         }
     }
 
+    /// [`Self::get`] for a caller that must tell "no record" from "the store
+    /// could not be read": `Err(`[`RecordUnknown`]`)` where `get` answers
+    /// `None` without knowing the record is absent. An authorization decision
+    /// reads this one (`POST /sessions/transcript-bind`'s hosting check), so an
+    /// unreadable store refuses instead of reading as "no terminal hosts this
+    /// session". Two shapes are unreadable:
+    ///
+    /// - the lock is poisoned — every id is `Err`, as in
+    ///   [`Self::all_records_checked`];
+    /// - the snapshot is DEGRADED ([`load_map`]: a read error, a file that is
+    ///   not a JSON object, or a dropped malformed row, in this load or in an
+    ///   earlier one whose marker is still on disk) — an id the map does not
+    ///   hold is `Err`, because the record may be one a load lost, while an
+    ///   id it does hold is still `Ok(Some)`.
+    ///
+    /// The `Err` names which ([`RecordUnknown`]), and for a degraded snapshot
+    /// whether its original was preserved, read under the same lock as the
+    /// map — so a caller describing the files to an operator describes the
+    /// state that actually held.
+    ///
+    /// Only this reader distinguishes a degraded load; every other reader
+    /// answers from the map as it stands.
+    pub fn get_checked(
+        &self,
+        claude_session_id: &str,
+    ) -> Result<Option<TerminalSessionRecord>, RecordUnknown> {
+        match self.map.lock() {
+            Ok(m) => match m.get(claude_session_id) {
+                Some(rec) => Ok(Some(rec.clone())),
+                None => match DegradedLoad::decode(self.load_degraded.load(Ordering::Acquire)) {
+                    Some(how) => Err(RecordUnknown::Degraded(how)),
+                    None => Ok(None),
+                },
+            },
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on get_checked");
+                Err(RecordUnknown::Poisoned)
+            }
+        }
+    }
+
     /// Clone of every record whose `state == "open"`.
     pub fn open_records(&self) -> Vec<TerminalSessionRecord> {
         match self.map.lock() {
@@ -4436,6 +4893,32 @@ impl SessionLifecycleStore {
                 Vec::new()
             }
         }
+    }
+
+    /// [`Self::all_records`] for a reader that must not answer "not found"
+    /// from an unreadable registry: a poisoned lock is
+    /// `Err(RegistryUnavailable)`, never an empty `Vec`. `GET
+    /// /sessions/{id}/stop-reason` reads through this so a poisoned lock is a
+    /// 503, not a 404 for a session that may well exist.
+    pub fn all_records_checked(&self) -> Result<Vec<TerminalSessionRecord>, RegistryUnavailable> {
+        match self.map.lock() {
+            Ok(m) => Ok(m.values().cloned().collect()),
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on all_records_checked");
+                Err(RegistryUnavailable)
+            }
+        }
+    }
+
+    /// Poison the registry lock, for tests of a reader's unreadable-registry
+    /// arm.
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = self.map.lock();
+            panic!("poisoning the session lifecycle registry for a test");
+        }));
+        assert!(self.map.is_poisoned());
     }
 
     /// Run `f` over [`Self::unsynced_finished_records`] with `finish_forward`
@@ -4867,7 +5350,7 @@ impl SessionLifecycleStore {
                     if let Some(rec) = m.get_mut(id.as_str()) {
                         rec.state = "closed".to_string();
                         rec.closed_at = Some(now);
-                        rec.close_reason = Some("superseded-terminal-reuse".to_string());
+                        rec.close_reason = Some(CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE.to_string());
                         // A closed record's restore can never be retried — see
                         // `reap_restore_marker_on_close`.
                         reap_restore_marker_on_close(rec);
@@ -5005,7 +5488,10 @@ impl SessionLifecycleStore {
             .wal
             .lock()
             .map_err(|_| std::io::Error::other("session lifecycle WAL lock poisoned"))?;
-        let mut fresh = load_map(&self.path);
+        let (mut fresh, degraded, writable) = load_map(&self.path);
+        self.load_degraded
+            .store(DegradedLoad::encode(degraded), Ordering::Release);
+        self.snapshot_writable.store(writable, Ordering::Release);
         let replay = replay_wal(&self.wal_path, &mut fresh);
         // Same rule as `open`: a held row is unbound. The rewrite below
         // persists it.
@@ -5022,6 +5508,16 @@ impl SessionLifecycleStore {
         }
         *m = fresh;
         let count = m.len();
+        if !writable {
+            // The snapshot's read failed and could not be preserved: never
+            // write over it, and keep the WAL — it is the only durable record
+            // of the reloaded state.
+            warn!(
+                path = %self.path.display(),
+                "session_lifecycle_store: reload skipped the snapshot rewrite — an unreadable snapshot could not be preserved"
+            );
+            return Ok(count);
+        }
         if let Err(e) = write_map(&self.path, &m) {
             warn!(error = %e, "session_lifecycle_store: reload snapshot rewrite failed");
         }
@@ -5040,6 +5536,56 @@ impl SessionLifecycleStore {
             ),
         }
         Ok(count)
+    }
+
+    /// Whether this store's snapshot is DEGRADED (see the `load_degraded`
+    /// field): a load could not read it in full, now or in an earlier process
+    /// whose marker is still on disk. While `true`, [`Self::get_checked`]
+    /// answers an id the map does not hold UNKNOWN.
+    pub fn is_load_degraded(&self) -> bool {
+        self.degraded_load().is_some()
+    }
+
+    /// How this store's snapshot is DEGRADED, or `None` when it is not. A
+    /// diagnostic read; [`Self::get_checked`] decides its answer under the
+    /// map lock instead.
+    pub fn degraded_load(&self) -> Option<DegradedLoad> {
+        DegradedLoad::decode(self.load_degraded.load(Ordering::Acquire))
+    }
+
+    /// The MAINTENANCE action that ends a degraded state in a running store:
+    /// remove the marker file ([`degraded_marker_path`]) and stop answering
+    /// unheld ids UNKNOWN. Call it only once the preserved original
+    /// (`<snapshot>.quarantine-<ms>`, beside the snapshot) has been inspected
+    /// and whatever it held that matters has been restored or given up. A
+    /// compaction or a restart never clears the state: either would launder a
+    /// lost record into "unhosted". The only other ways the marker goes are by
+    /// hand — deleting the file, which takes effect on the next open or
+    /// [`Self::reload_from_disk`] — and the test-fixture clear seam
+    /// (`clear_lifecycle_store_at` in `mcp/test_fixtures.rs`), which removes it
+    /// with the snapshot and the WAL. No production route calls this yet.
+    ///
+    /// It does NOT re-enable snapshot writes that a failed preservation
+    /// disabled; a reopen or [`Self::reload_from_disk`] re-decides that.
+    pub fn clear_degraded_marker(&self) -> std::io::Result<()> {
+        // Under the map lock, so a concurrent `reload_from_disk` (which
+        // re-decides the state under the same lock) cannot interleave.
+        let _map = self
+            .map
+            .lock()
+            .map_err(|_| std::io::Error::other("session lifecycle map lock poisoned"))?;
+        match std::fs::remove_file(degraded_marker_path(&self.path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.load_degraded
+            .store(DegradedLoad::encode(None), Ordering::Release);
+        info!(
+            path = %self.path.display(),
+            "session_lifecycle_store: degraded marker cleared by maintenance"
+        );
+        Ok(())
     }
 
     /// Fold the WAL into the JSON snapshot and truncate it.
@@ -5066,6 +5612,16 @@ impl SessionLifecycleStore {
                 return;
             }
         };
+        if !self.snapshot_writable.load(Ordering::Acquire) {
+            // A degraded load could not preserve the snapshot it failed to
+            // read; rewriting it from the partial map would destroy what it
+            // still holds. The WAL stays the durable record.
+            debug!(
+                path = %self.path.display(),
+                "session_lifecycle_store: compaction skipped — the unreadable snapshot is unpreserved"
+            );
+            return;
+        }
         if let Err(e) = write_map(&self.path, &m) {
             warn!(
                 error = %e,
@@ -5132,7 +5688,8 @@ pub struct HeldClose {
 
 /// The close reason the frontend sends when the USER closes a tab
 /// (`FrontendSessionCloseReason` in `sessionRecordArgs.ts`).
-pub const USER_CLOSE_REASON: &str = "explicit";
+/// The same string as [`CLOSE_REASON_EXPLICIT`], by construction.
+pub const USER_CLOSE_REASON: &str = CLOSE_REASON_EXPLICIT;
 
 impl HeldClose {
     /// The user closed the pane — not a child exit, not a poll.
@@ -5157,6 +5714,18 @@ struct SessionHold {
     /// Per terminal, the close that arrived (an explicit close wins over any
     /// other reason).
     arrivals: HashMap<String, HeldClose>,
+}
+
+/// Typed outcome of [`SessionLifecycleStore::sync_zone`], serialized into
+/// `CommandResponse.data` as `{updated, previousZone}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncZoneOutcome {
+    /// A write happened: the record's `zone_index` moved.
+    pub updated: bool,
+    /// The zone the matching OPEN record carried at call time; `None` when no
+    /// open record bound to the given terminal was found.
+    pub previous_zone: Option<i32>,
 }
 
 /// Typed outcome of [`SessionLifecycleStore::record_close_checked`].
@@ -5226,6 +5795,15 @@ pub enum CloseOutcome {
     /// by the respawn once it has decided who owns the row.
     #[serde(rename_all = "camelCase")]
     HeldInFlight {
+        requested: String,
+        terminal_id: String,
+    },
+    /// The named terminal was HANDED OFF — detached from its PTY holder by a
+    /// handoff restart, its process still running for the next runner to
+    /// adopt. Benign no-op: nothing mutated, no observer, the workdir nonce
+    /// kept. See [`SessionLifecycleStore::mark_terminal_handed_off`].
+    #[serde(rename_all = "camelCase")]
+    TerminalHandedOff {
         requested: String,
         terminal_id: String,
     },
@@ -5796,15 +6374,45 @@ fn dedupe_open_by_terminal(records: Vec<TerminalSessionRecord>) -> Vec<TerminalS
         .collect()
 }
 
-fn load_map(path: &Path) -> HashMap<String, TerminalSessionRecord> {
+/// Load the JSON snapshot at `path`, and say whether the load was DEGRADED:
+/// `true` when the file exists but could not be read in full — the read
+/// failed, the file is not a JSON object, or at least one malformed row was
+/// dropped — and also whenever an earlier degraded load's MARKER is still on
+/// disk ([`degraded_marker_path`]), since the snapshot may since have been
+/// rewritten from that load's partial map. An absent file with no marker is a
+/// fresh install, not a degraded load.
+///
+/// Every degraded load PRESERVES the original before anything can overwrite
+/// it ([`quarantine_degraded_snapshot`]). The third value says whether the
+/// snapshot may be written: `false` only when that preservation failed.
+fn load_map(
+    path: &Path,
+) -> (
+    HashMap<String, TerminalSessionRecord>,
+    Option<DegradedLoad>,
+    bool,
+) {
+    let marked = degraded_marker_path(path).exists();
+    let earlier = marked.then_some(DegradedLoad::FromEarlierLoad);
     if !path.exists() {
-        return HashMap::new();
+        if marked {
+            report_still_degraded(path);
+        }
+        return (HashMap::new(), earlier, true);
     }
-    let bytes = match std::fs::read(path) {
+    let read = std::fs::read(path);
+    #[cfg(test)]
+    let read = match FORCE_READ_ERROR_FOR_TEST.with(|f| f.get()) {
+        Some(kind) => Err(std::io::Error::new(kind, "test seam: forced read error")),
+        None => read,
+    };
+    let bytes = match read {
         Ok(b) => b,
         Err(e) => {
             warn!(error = %e, "session_lifecycle_store: read failed — starting empty");
-            return HashMap::new();
+            let writable =
+                quarantine_degraded_snapshot(path, Original::Unreadable(e.kind()), "read failed");
+            return (HashMap::new(), Some(preservation(writable)), writable);
         }
     };
     // Two-stage parse so ONE malformed record can't discard the whole store.
@@ -5824,7 +6432,9 @@ fn load_map(path: &Path) -> HashMap<String, TerminalSessionRecord> {
                 path = %path.display(),
                 "session_lifecycle_store: corrupt map file (not a JSON object) — starting empty"
             );
-            return HashMap::new();
+            let writable =
+                quarantine_degraded_snapshot(path, Original::Read(&bytes), "not a JSON object");
+            return (HashMap::new(), Some(preservation(writable)), writable);
         }
     };
 
@@ -5852,7 +6462,14 @@ fn load_map(path: &Path) -> HashMap<String, TerminalSessionRecord> {
         }
     }
 
-    if !dropped.is_empty() {
+    let dropped_any = !dropped.is_empty();
+    let mut writable = true;
+    if dropped_any {
+        writable = quarantine_degraded_snapshot(
+            path,
+            Original::Read(&bytes),
+            "malformed record(s) dropped",
+        );
         warn!(
             dropped = dropped.len(),
             kept = map.len(),
@@ -5879,7 +6496,321 @@ fn load_map(path: &Path) -> HashMap<String, TerminalSessionRecord> {
         }
     }
 
-    map
+    if marked && !dropped_any {
+        report_still_degraded(path);
+    }
+    let state = if dropped_any {
+        Some(preservation(writable))
+    } else {
+        earlier
+    };
+    (map, state, writable)
+}
+
+/// The degraded state a load that could not read the snapshot in full is in,
+/// from whether [`quarantine_degraded_snapshot`] preserved the original.
+fn preservation(preserved: bool) -> DegradedLoad {
+    if preserved {
+        DegradedLoad::Quarantined
+    } else {
+        DegradedLoad::OnlyCopy
+    }
+}
+
+/// The once-per-load ERROR for a snapshot that reads cleanly now but whose
+/// marker an earlier degraded load left: the state persists until
+/// maintenance clears it, and the operator needs the paths to do so.
+fn report_still_degraded(path: &Path) {
+    error!(
+        marker = %degraded_marker_path(path).display(),
+        snapshot = %path.display(),
+        "session_lifecycle_store: snapshot is still DEGRADED from an earlier load — sessions it does not hold read UNKNOWN. A `.quarantine-<ms>` sibling of the snapshot holds what that load preserved, if anything; that load's log line says which. To end the state by hand: delete the marker; it takes effect on the next open or reload"
+    );
+}
+
+/// The marker file that keeps a degraded snapshot degraded across a
+/// compaction and a restart: `<snapshot>` with the extension `json.degraded`.
+/// Removed by [`SessionLifecycleStore::clear_degraded_marker`], by the
+/// test-fixture clear seam (`clear_lifecycle_store_at` in
+/// `mcp/test_fixtures.rs`), or by hand — nothing else.
+pub(crate) fn degraded_marker_path(path: &Path) -> PathBuf {
+    path.with_extension("json.degraded")
+}
+
+/// What a degraded load had of the original snapshot.
+enum Original<'a> {
+    /// The bytes it read (a file that is not a JSON object, or one with a
+    /// malformed row).
+    Read(&'a [u8]),
+    /// Nothing: the read failed with this kind.
+    Unreadable(std::io::ErrorKind),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: make the quarantine step fail AFTER the marker is written,
+    /// on this thread only.
+    pub(crate) static FAIL_QUARANTINE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: make the snapshot read fail with this kind, on this thread
+    /// only.
+    static FORCE_READ_ERROR_FOR_TEST: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+    /// Test seam: make [`copy_synced`] fail AFTER it created the destination
+    /// (and wrote part of it), on this thread only.
+    static FAIL_COPY_AFTER_CREATE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write `bytes` to `path` and fsync the file. `create_new` refuses an
+/// existing file (`AlreadyExists`) instead of replacing it.
+fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let mut f = opts.open(path)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    if let Err(e) = written {
+        if create_new {
+            // This call created the file: a half-written one must not be
+            // left behind under its name.
+            drop(f);
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                Err(rm) => warn!(
+                    error = %rm,
+                    path = %path.display(),
+                    "session_lifecycle_store: failed to remove a partially written file"
+                ),
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// fsync an EXISTING file. A write handle first: on Windows `sync_all` is
+/// `FlushFileBuffers`, which requires write access, so a read-only handle
+/// always fails there. Only on Unix, where `fsync` works on a read-only
+/// descriptor, does a `PermissionDenied` open fall back to one, so a
+/// read-only file (mode 0444, another owner) can still be made durable. On
+/// Windows any failure is an `Err`.
+fn fsync_existing(p: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).open(p) {
+        Ok(f) => f.sync_all(),
+        #[cfg(unix)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::File::open(p)?.sync_all()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// fsync the directory holding `path`, so the names created in it (the marker,
+/// the quarantine copy) are durable before anything is published after them.
+/// Not done off Unix.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Why [`copy_synced`] did not preserve the file.
+enum CopyFailure {
+    /// The destination already existed (`create_new`): nothing was written
+    /// and nothing is removed.
+    Collision(std::io::Error),
+    /// The copy itself failed; any partial file THIS call created is gone.
+    Copy(std::io::Error),
+}
+
+/// Copy `src` to a NEW file `dst` and fsync it. The destination is created
+/// with `create_new`, so an existing file is never touched; a copy that fails
+/// after creating it removes the partial file it created (a partial
+/// "preserved original" is worse than none), and only that one.
+fn copy_synced(src: &Path, dst: &Path) -> Result<(), CopyFailure> {
+    let mut from = std::fs::File::open(src).map_err(CopyFailure::Copy)?;
+    let mut to = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(CopyFailure::Collision(e))
+        }
+        Err(e) => return Err(CopyFailure::Copy(e)),
+    };
+    let copied = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if FAIL_COPY_AFTER_CREATE_FOR_TEST.with(|f| f.get()) {
+            to.write_all(b"partial")?;
+            return Err(std::io::Error::other("test seam: copy failed after create"));
+        }
+        std::io::copy(&mut from, &mut to)?;
+        to.sync_all()
+    })();
+    if let Err(e) = copied {
+        drop(to);
+        match std::fs::remove_file(dst) {
+            Ok(()) => {}
+            Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+            Err(rm) => warn!(
+                error = %rm,
+                path = %dst.display(),
+                "session_lifecycle_store: failed to remove a partial quarantine copy"
+            ),
+        }
+        return Err(CopyFailure::Copy(e));
+    }
+    Ok(())
+}
+
+/// An earlier quarantine copy of `path` holding exactly `bytes`, if any — a
+/// repeat of the same degraded load preserves nothing new.
+fn existing_quarantine_with(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let prefix = format!("{}.quarantine-", path.file_name()?.to_string_lossy());
+    let parent = path.parent()?;
+    std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+        })
+        .find(|p| std::fs::read(p).is_ok_and(|b| b == bytes))
+}
+
+/// Make a degraded load durable, and preserve the snapshot it could not read
+/// in full, BEFORE any compaction can rewrite it from the partial map
+/// (`write_map`'s fsynced rename is what would publish that partial map):
+///
+/// 1. write the marker ([`degraded_marker_path`]) with `create_new` and fsync
+///    it — first, so a crash after the original is moved aside still reopens
+///    degraded. An existing marker is KEPT, so the first degradation's reason
+///    and time survive a repeat;
+/// 2. preserve the original as `<snapshot>.quarantine-<ms>`, fsynced: the
+///    bytes this load read (skipped when an earlier quarantine already holds
+///    exactly those bytes and can be fsynced), else a copy ([`copy_synced`]),
+///    else — only for a file this process
+///    may not read (`PermissionDenied`) or a directory (`IsADirectory`) — a
+///    rename, which needs no read. Any other read error leaves the file where
+///    it is, unpreserved;
+/// 3. on Unix, fsync the directory, so both NAMES are durable.
+///
+/// Returns whether the snapshot may now be written. `false` when any step,
+/// any fsync included, failed: then the original is the only copy of what the
+/// load lost, and the store must not write over it
+/// ([`SessionLifecycleStore::compact`]).
+fn quarantine_degraded_snapshot(path: &Path, original: Original<'_>, reason: &str) -> bool {
+    let now = Utc::now().timestamp_millis();
+    let marker = degraded_marker_path(path);
+    let marker_body = format!("{{\"reason\":{reason:?},\"degraded_at_ms\":{now}}}\n");
+    match write_synced(&marker, marker_body.as_bytes(), true) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file() => {}
+        Err(e) => {
+            error!(
+                error = %e,
+                reason,
+                marker = %marker.display(),
+                snapshot = %path.display(),
+                "session_lifecycle_store: snapshot DEGRADED and UNPRESERVED (the marker could not be written) — the snapshot is the ONLY copy of the lost rows: do not modify or delete it; the store will not rewrite it"
+            );
+            return false;
+        }
+    }
+    let quarantine = path.with_extension(format!("json.quarantine-{now}"));
+    let preserved = (|| -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        if FAIL_QUARANTINE_FOR_TEST.with(|f| f.get()) {
+            return Err(std::io::Error::other(
+                "test seam: quarantine forced to fail",
+            ));
+        }
+        match original {
+            Original::Read(b) => {
+                // An earlier copy holding exactly these bytes is relied on only
+                // once IT is durable ([`fsync_existing`]). On Unix a read-only
+                // quarantine (mode 0444, another owner) is fsynced through a
+                // read-only handle and still counts. Wherever the fsync fails,
+                // a fresh copy is written instead of giving up.
+                let durable_same =
+                    existing_quarantine_with(path, b).filter(|same| fsync_existing(same).is_ok());
+                if let Some(same) = durable_same {
+                    sync_parent_dir(path)?;
+                    return Ok(same);
+                }
+                write_synced(&quarantine, b, true)?;
+            }
+            Original::Unreadable(kind) => match copy_synced(path, &quarantine) {
+                Ok(()) => {}
+                // The quarantine name was already taken: nothing of ours is
+                // there, and preservation failed — as on the write path.
+                Err(CopyFailure::Collision(e)) => return Err(e),
+                Err(CopyFailure::Copy(copy_err)) => {
+                    if matches!(
+                        kind,
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory
+                    ) {
+                        std::fs::rename(path, &quarantine)?;
+                        // The rename moved the original: nothing is left at
+                        // `path`, so an `Err` here would tell the operator the
+                        // snapshot "is the only copy" at a path that no longer
+                        // exists. The rows sit under one of the two names
+                        // whatever a crash does to the un-fsynced rename, so it
+                        // is preserved; say the directory fsync failed instead.
+                        if let Err(e) = sync_parent_dir(path) {
+                            warn!(
+                                error = %e,
+                                quarantine = %quarantine.display(),
+                                "session_lifecycle_store: quarantine renamed into place but its directory fsync failed; the original's bytes are under the quarantine name (or, after a crash, still under the snapshot name)"
+                            );
+                        }
+                        return Ok(quarantine.clone());
+                    } else {
+                        return Err(copy_err);
+                    }
+                }
+            },
+        }
+        sync_parent_dir(path)?;
+        Ok(quarantine.clone())
+    })();
+    match preserved {
+        Ok(kept) => {
+            error!(
+                reason,
+                marker = %marker.display(),
+                quarantine = %kept.display(),
+                snapshot = %path.display(),
+                "session_lifecycle_store: snapshot DEGRADED — original preserved; sessions it does not hold read UNKNOWN. To end the state by hand once the quarantine is dealt with: delete the marker; it takes effect on the next open or reload"
+            );
+            true
+        }
+        Err(e) => {
+            error!(
+                error = %e,
+                reason,
+                marker = %marker.display(),
+                snapshot = %path.display(),
+                "session_lifecycle_store: snapshot DEGRADED and UNPRESERVED — the snapshot is the ONLY copy of the lost rows: do not modify or delete it; the store will not rewrite it"
+            );
+            false
+        }
+    }
 }
 
 fn write_map(path: &Path, map: &HashMap<String, TerminalSessionRecord>) -> std::io::Result<()> {
@@ -6630,9 +7561,9 @@ pub fn poll_holds_unmatched_row(
 /// rewrites `"terminal-only-idle"`.
 pub fn close_reason_for_dead_shell(restore_tier: Option<&str>) -> &'static str {
     if restore_tier == Some(RESTORE_TIER_TERMINAL_ONLY) {
-        "terminal-only-idle"
+        CLOSE_REASON_TERMINAL_ONLY_IDLE
     } else {
-        "poll-dead"
+        CLOSE_REASON_POLL_DEAD
     }
 }
 
@@ -6945,6 +7876,509 @@ mod tests {
         let mut m: HashMap<String, TerminalSessionRecord> = serde_json::from_slice(&raw).unwrap();
         edit(&mut m);
         std::fs::write(path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+    }
+
+    /// `get_checked` keeps apart what `get` collapses: a record, no record,
+    /// and a store that cannot be read (a poisoned lock). The third is never
+    /// `Ok(None)`, so the transcript-bind door refuses on it rather than
+    /// reading the session as unhosted.
+    #[test]
+    fn get_checked_tells_an_unreadable_store_from_a_missing_record() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        store.record_open(rec("present"));
+        assert_eq!(
+            store
+                .get_checked("present")
+                .unwrap()
+                .map(|r| r.claude_session_id),
+            Some("present".to_string())
+        );
+        assert!(store.get_checked("absent").unwrap().is_none());
+
+        store.poison_for_test();
+        assert_eq!(
+            store.get_checked("present").unwrap_err(),
+            RecordUnknown::Poisoned
+        );
+        assert!(
+            store.get("present").is_none(),
+            "get still collapses an unreadable store to None"
+        );
+    }
+
+    /// A store whose snapshot was loaded DEGRADED cannot say an id it does not
+    /// hold is absent — the load may have lost that very record — so
+    /// `get_checked` answers it `Err`, for each of the three degraded shapes.
+    /// An id it does hold (loaded, or recorded since) is still `Ok(Some)`, and
+    /// every other reader is unchanged (`get` answers `None`).
+    #[test]
+    fn get_checked_answers_an_unheld_id_unknown_after_a_degraded_load() {
+        // A file that is not a JSON object.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[]").unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert!(matches!(
+            store.get_checked("absent"),
+            Err(RecordUnknown::Degraded(_))
+        ));
+        assert!(store.get("absent").is_none(), "get is unchanged");
+        store.record_open(rec("recorded-since"));
+        assert_eq!(
+            store
+                .get_checked("recorded-since")
+                .unwrap()
+                .map(|r| r.claude_session_id),
+            Some("recorded-since".to_string())
+        );
+        // A reload from a snapshot that now reads in full is STILL degraded:
+        // the marker outlives the bad file. Only maintenance clears it.
+        std::fs::write(&path, b"{}").unwrap();
+        store.reload_from_disk().unwrap();
+        assert!(store.is_load_degraded());
+        assert!(matches!(
+            store.get_checked("absent"),
+            Err(RecordUnknown::Degraded(_))
+        ));
+        store.clear_degraded_marker().unwrap();
+        assert!(!store.is_load_degraded());
+        assert!(store.get_checked("absent").unwrap().is_none());
+        drop(store);
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert!(
+            store.get_checked("absent").unwrap().is_none(),
+            "a cleared marker stays cleared across a reopen"
+        );
+
+        // A dropped malformed row: the good row is held, an unheld id is UNKNOWN.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let good = serde_json::to_value(rec("good")).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "good": good, "bad": 42 })).unwrap(),
+        )
+        .unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert_eq!(
+            store
+                .get_checked("good")
+                .unwrap()
+                .map(|r| r.claude_session_id),
+            Some("good".to_string())
+        );
+        assert!(matches!(
+            store.get_checked("bad"),
+            Err(RecordUnknown::Degraded(_))
+        ));
+        assert!(matches!(
+            store.get_checked("absent"),
+            Err(RecordUnknown::Degraded(_))
+        ));
+
+        // A read error: the snapshot path is a directory.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::create_dir(&path).unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert!(matches!(
+            store.get_checked("absent"),
+            Err(RecordUnknown::Degraded(_))
+        ));
+
+        // The control: an absent snapshot is a fresh install, not degraded.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        assert!(store.get_checked("absent").unwrap().is_none());
+    }
+
+    /// The files a degraded load preserved beside `path`
+    /// (`<snapshot>.quarantine-<ms>`).
+    fn quarantined(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut out: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.quarantine-"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Open `path` (degraded), record a session, COMPACT — which rewrites the
+    /// snapshot from the partial map — drop, and reopen. The reopened store
+    /// must still answer an unheld id UNKNOWN: the record the first load lost
+    /// is not "unhosted" because a compaction happened in between.
+    fn degraded_survives_compaction_and_reopen(path: &std::path::Path) {
+        let store = SessionLifecycleStore::open(path).unwrap();
+        assert!(store.is_load_degraded());
+        let marker_before = std::fs::read(degraded_marker_path(path)).unwrap();
+        store.record_open(rec("recorded-since"));
+        store.compact();
+        // The compaction published a CLEAN snapshot of the partial map.
+        let on_disk: HashMap<String, TerminalSessionRecord> =
+            serde_json::from_slice(&std::fs::read(path).unwrap())
+                .expect("the compacted snapshot parses cleanly");
+        assert!(on_disk.contains_key("recorded-since"));
+        drop(store);
+        let store = SessionLifecycleStore::open(path).unwrap();
+        assert!(
+            store.is_load_degraded(),
+            "the compaction rewrote a clean snapshot, and the reopen must not read it as clean"
+        );
+        assert_eq!(
+            std::fs::read(degraded_marker_path(path)).unwrap(),
+            marker_before,
+            "the first degradation's marker is kept, not rewritten"
+        );
+        assert_eq!(
+            store.get_checked("absent").unwrap_err(),
+            RecordUnknown::Degraded(DegradedLoad::FromEarlierLoad),
+            "the reopen read the compacted snapshot in full; the marker is an earlier load's"
+        );
+        assert!(store.get_checked("recorded-since").unwrap().is_some());
+    }
+
+    /// M1 (round-2 review): the degraded state is DURABLE. For each degraded
+    /// shape the original snapshot is preserved byte-for-byte before the
+    /// compaction can overwrite it, and the state survives compaction and a
+    /// restart.
+    #[test]
+    fn a_degraded_load_survives_compaction_and_restart_and_keeps_the_original() {
+        // Not a JSON object.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[\"not-an-object\"]").unwrap();
+        degraded_survives_compaction_and_reopen(&path);
+        let q = quarantined(&path);
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert_eq!(std::fs::read(&q[0]).unwrap(), b"[\"not-an-object\"]");
+
+        // A dropped malformed row.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "good": serde_json::to_value(rec("good")).unwrap(),
+            "bad": 42,
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+        degraded_survives_compaction_and_reopen(&path);
+        let q = quarantined(&path);
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert_eq!(std::fs::read(&q[0]).unwrap(), original);
+
+        // A read error (the snapshot path is a directory): there are no bytes
+        // to copy, so the original is moved aside whole.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"kept").unwrap();
+        degraded_survives_compaction_and_reopen(&path);
+        let q = quarantined(&path);
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert_eq!(std::fs::read(q[0].join("inside")).unwrap(), b"kept");
+    }
+
+    /// The read-error shape that happens in the field: a snapshot FILE this
+    /// process cannot read. It is moved aside (a rename needs no read), and
+    /// its bytes survive the compaction untouched.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_snapshot_is_moved_aside_with_its_bytes_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "lost": serde_json::to_value(rec("lost")).unwrap(),
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Running as a user permissions do not bind (root): no read error
+            // can be produced this way.
+            eprintln!("skipped: this user can read a mode-000 file");
+            return;
+        }
+        degraded_survives_compaction_and_reopen(&path);
+        let q = quarantined(&path);
+        assert_eq!(q.len(), 1, "{q:?}");
+        std::fs::set_permissions(&q[0], std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&q[0]).unwrap(), original);
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert!(
+            matches!(store.get_checked("lost"), Err(RecordUnknown::Degraded(_))),
+            "the record the unreadable snapshot held is UNKNOWN, never unhosted"
+        );
+    }
+
+    /// A repeat of the same degraded load (the snapshot was never rewritten)
+    /// keeps the FIRST marker — its reason and time — and writes no second
+    /// quarantine copy of identical bytes.
+    #[test]
+    fn a_repeated_degraded_load_keeps_the_first_marker_and_one_quarantine() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[]").unwrap();
+        drop(SessionLifecycleStore::open(&path).unwrap());
+        let first = std::fs::read(degraded_marker_path(&path)).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("not a JSON object"));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(SessionLifecycleStore::open(&path).unwrap());
+        assert_eq!(std::fs::read(degraded_marker_path(&path)).unwrap(), first);
+        assert_eq!(quarantined(&path).len(), 1);
+    }
+
+    /// The marker is written but the QUARANTINE step fails: the original is
+    /// unpreserved, so the snapshot is never overwritten, and the marker
+    /// still makes the next open degraded.
+    #[test]
+    fn a_failed_quarantine_after_the_marker_never_overwrites_the_snapshot() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[]").unwrap();
+        FAIL_QUARANTINE_FOR_TEST.with(|f| f.set(true));
+        let store = SessionLifecycleStore::open(&path);
+        FAIL_QUARANTINE_FOR_TEST.with(|f| f.set(false));
+        let store = store.unwrap();
+        assert_eq!(
+            store.get_checked("absent").unwrap_err(),
+            RecordUnknown::Degraded(DegradedLoad::OnlyCopy)
+        );
+        assert!(
+            degraded_marker_path(&path).is_file(),
+            "the marker was written"
+        );
+        assert!(quarantined(&path).is_empty(), "the quarantine failed");
+        store.record_open(rec("recorded-since"));
+        store.compact();
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]", "never overwritten");
+        drop(store);
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert!(store.is_load_degraded());
+        assert!(store.get_checked("recorded-since").unwrap().is_some());
+    }
+
+    /// Read-error arm, rename branch: a DIRECTORY at the snapshot path cannot
+    /// be read or copied, so it is moved aside whole — the snapshot path is
+    /// then free, and the moved directory keeps its contents.
+    #[test]
+    fn an_unreadable_snapshot_directory_is_renamed_aside() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"kept").unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert_eq!(
+            store.get_checked("absent").unwrap_err(),
+            RecordUnknown::Degraded(DegradedLoad::Quarantined)
+        );
+        assert!(!path.exists(), "the directory was moved, not copied");
+        let q = quarantined(&path);
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert_eq!(std::fs::read(q[0].join("inside")).unwrap(), b"kept");
+    }
+
+    /// Read-error arm, NO rename: a read error that is neither
+    /// `PermissionDenied` nor `IsADirectory` (forced through the seam) on a
+    /// snapshot that also cannot be copied (a directory) leaves it where it
+    /// is, unpreserved — the only copy — and the store never writes it.
+    #[test]
+    fn another_read_error_leaves_the_snapshot_in_place_and_unwritable() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"kept").unwrap();
+        FORCE_READ_ERROR_FOR_TEST.with(|f| f.set(Some(std::io::ErrorKind::Interrupted)));
+        let store = SessionLifecycleStore::open(&path);
+        FORCE_READ_ERROR_FOR_TEST.with(|f| f.set(None));
+        let store = store.unwrap();
+        assert_eq!(
+            store.get_checked("absent").unwrap_err(),
+            RecordUnknown::Degraded(DegradedLoad::OnlyCopy)
+        );
+        assert!(path.is_dir(), "left in place");
+        assert!(
+            quarantined(&path).is_empty(),
+            "no partial quarantine left behind"
+        );
+        store.record_open(rec("recorded-since"));
+        store.compact();
+        assert!(path.is_dir(), "never overwritten");
+        assert_eq!(std::fs::read(path.join("inside")).unwrap(), b"kept");
+    }
+
+    /// A1 (round-5 review): an earlier quarantine that is READ-ONLY (mode
+    /// 0444) still dedupes — its fsync goes through a read-only handle — so
+    /// the load is Quarantined, never OnlyCopy.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_earlier_quarantine_still_counts_as_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let older = path.with_extension("json.quarantine-1");
+        std::fs::write(&older, b"[]").unwrap();
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&older).is_ok() {
+            // A user permissions do not bind (root) can write a 0444 file, so
+            // the read-only case cannot be produced this way.
+            eprintln!("skipped: this user can write a mode-0444 file");
+            return;
+        }
+        std::fs::write(&path, b"[]").unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert_eq!(
+            store.get_checked("absent").unwrap_err(),
+            RecordUnknown::Degraded(DegradedLoad::Quarantined)
+        );
+        assert_eq!(
+            quarantined(&path),
+            vec![older],
+            "deduped onto the read-only copy"
+        );
+    }
+
+    /// `fsync_existing` on an ordinary writable file succeeds on every OS —
+    /// the case the quarantine dedupe relies on.
+    #[test]
+    fn fsync_existing_syncs_a_writable_file() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("plain");
+        std::fs::write(&f, b"bytes").unwrap();
+        fsync_existing(&f).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"bytes");
+    }
+
+    /// Unix: a file this user may not open for writing (mode 0444) is
+    /// fsynced through the read-only fallback.
+    #[cfg(unix)]
+    #[test]
+    fn fsync_existing_falls_back_to_a_read_only_handle_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("read-only");
+        std::fs::write(&f, b"bytes").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&f).is_ok() {
+            eprintln!("skipped: this user can write a mode-0444 file");
+            return;
+        }
+        fsync_existing(&f).unwrap();
+    }
+
+    /// A5 (round-5 review): a copy that fails AFTER creating its destination
+    /// removes the partial file it created — no half-written "preserved
+    /// original" is left behind.
+    #[test]
+    fn a_copy_failing_after_create_leaves_no_partial_quarantine() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"{}").unwrap();
+        // The read "fails" with a kind that has no rename fallback, so the
+        // copy is the only preservation attempted.
+        FORCE_READ_ERROR_FOR_TEST.with(|f| f.set(Some(std::io::ErrorKind::Interrupted)));
+        FAIL_COPY_AFTER_CREATE_FOR_TEST.with(|f| f.set(true));
+        let store = SessionLifecycleStore::open(&path);
+        FAIL_COPY_AFTER_CREATE_FOR_TEST.with(|f| f.set(false));
+        FORCE_READ_ERROR_FOR_TEST.with(|f| f.set(None));
+        let store = store.unwrap();
+        assert!(
+            quarantined(&path).is_empty(),
+            "the partial copy was removed"
+        );
+        assert_eq!(
+            store.get_checked("absent").unwrap_err(),
+            RecordUnknown::Degraded(DegradedLoad::OnlyCopy)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}", "left in place");
+    }
+
+    /// A copy whose destination name is already TAKEN is a failed
+    /// preservation, and the existing file is not removed.
+    #[test]
+    fn a_quarantine_name_collision_is_a_failed_preservation() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"someone else's").unwrap();
+        assert!(matches!(
+            copy_synced(&src, &dst),
+            Err(CopyFailure::Collision(_))
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"someone else's");
+    }
+
+    /// The quarantine dedupe compares BYTES: an earlier quarantine holding
+    /// different bytes is not a copy of this snapshot, so a second one is
+    /// written.
+    #[test]
+    fn a_quarantine_of_different_bytes_does_not_dedupe() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let older = path.with_extension("json.quarantine-1");
+        std::fs::write(&older, b"[\"older\"]").unwrap();
+        std::fs::write(&path, b"[]").unwrap();
+        drop(SessionLifecycleStore::open(&path).unwrap());
+        let q = quarantined(&path);
+        assert_eq!(q.len(), 2, "{q:?}");
+        assert!(q.iter().any(|f| std::fs::read(f).unwrap() == b"[]"));
+        assert_eq!(std::fs::read(&older).unwrap(), b"[\"older\"]");
+    }
+
+    /// `reload_from_disk` on an unpreserved snapshot neither rewrites it nor
+    /// truncates the WAL — the WAL is the only durable record of the state.
+    #[test]
+    fn reload_of_an_unpreserved_snapshot_keeps_the_wal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[]").unwrap();
+        std::fs::create_dir(degraded_marker_path(&path)).unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.record_open(rec("recorded-since"));
+        let wal = wal_path_for(&path);
+        let wal_before = std::fs::read(&wal).unwrap();
+        assert!(
+            !wal_before.is_empty(),
+            "precondition: the mutation reached the WAL"
+        );
+        store.reload_from_disk().unwrap();
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the WAL is kept");
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]", "never overwritten");
+        assert!(store.get_checked("recorded-since").unwrap().is_some());
+    }
+
+    /// A4 (reviewer): when a degraded load cannot PRESERVE the original (here
+    /// the marker cannot be written, because a directory sits at its path),
+    /// the store never writes over the snapshot — a compaction keeps the WAL
+    /// and leaves the original bytes exactly as they were.
+    #[test]
+    fn an_unpreserved_degraded_snapshot_is_never_overwritten() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        std::fs::write(&path, b"[]").unwrap();
+        std::fs::create_dir(path.with_extension("json.degraded")).unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.record_open(rec("recorded-since"));
+        store.compact();
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+        assert!(quarantined(&path).is_empty());
+        drop(store);
+        // The WAL kept the mutation.
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert!(store.get_checked("recorded-since").unwrap().is_some());
+        assert!(matches!(
+            store.get_checked("absent"),
+            Err(RecordUnknown::Degraded(_))
+        ));
     }
 
     // ── Write-ahead log (Phase 6, B1) ───────────────────────────────────────
@@ -8877,6 +10311,92 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
+    /// Phase 0 probe 6 of plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`:
+    /// a record-close for a HANDED-OFF terminal — the webview's `pty-exit`
+    /// naming it, or a session-only close of a record open on it — closes
+    /// nothing, fires no coord `Closed` observer, and leaves the workdir's
+    /// coord-mcp nonce valid; the same close for a terminal NOT handed off
+    /// does all three (the non-vacuous baseline).
+    #[test]
+    fn a_handed_off_terminal_close_neither_closes_the_record_nor_revokes_the_nonce() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        {
+            let fired = fired.clone();
+            store.attach_close_observer(move |_| {
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let wd = format!("D:/handoff-wt-{}", uuid::Uuid::now_v7());
+        let mut handed = auth_on("handed", "term-handed");
+        handed.working_dir = Some(wd.clone());
+        store.record_open(handed);
+        let nonce = crate::coord_mcp::register_proxy_nonce(&wd, None, None);
+        assert!(crate::coord_mcp::proxy_nonce_is_valid(&nonce));
+
+        store.mark_terminal_handed_off("term-handed");
+        assert_eq!(
+            store.record_close_checked("handed", Some("term-handed"), "pty-exit"),
+            CloseOutcome::TerminalHandedOff {
+                requested: "handed".to_string(),
+                terminal_id: "term-handed".to_string(),
+            }
+        );
+        // A session-only close (no terminal named) is refused too.
+        store.record_close("handed", "no-terminal");
+        let live = store.get("handed").unwrap();
+        assert_eq!(
+            live.state, "open",
+            "the next runner adopts this very record"
+        );
+        assert!(live.close_reason.is_none());
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "no coord Closed");
+        assert!(
+            crate::coord_mcp::proxy_nonce_is_valid(&nonce),
+            "the live claude's coord-mcp nonce must survive the handoff"
+        );
+        // Withdrawn (the terminal is live here again): a close is real again,
+        // checked below once the D5 read is done.
+        // D5: the adopted pane's row is still the ONE restore candidate for its
+        // session — not closed, so not dropped, and not duplicated.
+        let offered: Vec<String> = store
+            .restorable_records(None, false)
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        assert_eq!(offered.iter().filter(|id| *id == "handed").count(), 1);
+        store.unmark_terminal_handed_off("term-handed");
+        assert_eq!(
+            store.record_close_checked("handed", Some("term-handed"), "explicit"),
+            CloseOutcome::Closed {
+                claude_session_id: "handed".to_string()
+            },
+            "an unmarked terminal's close is a real close"
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!crate::coord_mcp::proxy_nonce_is_valid(&nonce));
+
+        // Baseline: the same close for a terminal that was NOT handed off.
+        let wd2 = format!("D:/kill-wt-{}", uuid::Uuid::now_v7());
+        let mut killed = auth_on("killed", "term-killed");
+        killed.working_dir = Some(wd2.clone());
+        store.record_open(killed);
+        let nonce2 = crate::coord_mcp::register_proxy_nonce(&wd2, None, None);
+        assert_eq!(
+            store.record_close_checked("killed", Some("term-killed"), "pty-exit"),
+            CloseOutcome::Closed {
+                claude_session_id: "killed".to_string()
+            }
+        );
+        assert_eq!(store.get("killed").unwrap().state, "closed");
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+        assert!(!crate::coord_mcp::proxy_nonce_is_valid(&nonce2));
+    }
+
     /// The register is keyed by terminal id alone: a superseded entry must not
     /// intercept a close that names a DIFFERENT terminal; a blank id is never
     /// registered; and `unmark` withdraws an entry that will never be consumed
@@ -9052,6 +10572,35 @@ mod tests {
         store.record_open(rec("sess-1"));
         store.record_close("sess-1", "poll-dead");
         assert_eq!(fired.load(Ordering::SeqCst), 2);
+    }
+
+    /// A resume under the same id starts a new run: the previous run's
+    /// wind-down outcome is cleared when the CLOSED record re-opens, and kept
+    /// when an already-open record is re-recorded.
+    #[test]
+    fn reopening_a_closed_record_clears_its_wind_down_outcome() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(rec("sess-1"));
+        store.set_wind_down_outcome("sess-1", WIND_DOWN_EXIT_STUCK, WIND_DOWN_ARM_DRAIN, 1_000);
+        store.record_open(rec("sess-1"));
+        assert_eq!(
+            store.get("sess-1").unwrap().wind_down_outcome.as_deref(),
+            Some(WIND_DOWN_EXIT_STUCK)
+        );
+        store.set_wind_down_outcome(
+            "sess-1",
+            WIND_DOWN_CLOSED,
+            WIND_DOWN_ARM_FINISHED_CLOSE,
+            2_000,
+        );
+        store.record_close("sess-1", CLOSE_REASON_EXPLICIT);
+        store.record_open(rec("sess-1"));
+        let r = store.get("sess-1").unwrap();
+        assert_eq!(r.wind_down_outcome, None);
+        assert_eq!(r.wind_down_at, None);
+        assert_eq!(r.wind_down_arm, None);
     }
 
     #[test]
@@ -9298,6 +10847,48 @@ mod tests {
         );
     }
 
+    /// An unmark then a re-mark is stamped through `restamp_at` like a direct
+    /// re-finish, so the new mark never carries the stamp the unmark cleared.
+    #[test]
+    fn a_re_mark_after_an_unmark_never_reuses_the_cleared_stamp() {
+        // Back-to-back mark/unmark/re-mark lands inside one millisecond on most
+        // iterations, which is exactly the window where the re-mark used to
+        // take the cleared stamp again (CI, qontinui-runner#3139 run
+        // 44964663935). Many iterations make that window near-certain.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(rec("s"));
+        // Every stamp, not only the previous one: two cycles in one
+        // millisecond must not come back to an earlier mark's stamp.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let at = store
+                .set_finished("s", true, None)
+                .unwrap()
+                .record
+                .finished_at
+                .unwrap();
+            assert!(seen.insert(at), "a re-mark reused an earlier stamp {at}");
+            store.set_finished("s", false, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_stamp_clears_every_earlier_one_and_never_runs_far_ahead() {
+        assert_eq!(restamp_at(1_000, 1_000), 1_001, "equal-now moves past it");
+        assert_eq!(restamp_at(1_001, 1_000), 1_002, "behind the high-water too");
+        assert_eq!(
+            restamp_at(1_000, 5_000),
+            5_000,
+            "a later clock is taken as-is"
+        );
+        assert_eq!(
+            restamp_at(10_000, 400),
+            400,
+            "a clock stepped far back is not dated into the future"
+        );
+    }
+
     /// Review round 2, L-a: every observer hand-off — a fresh mark, the
     /// no-op retry's snapshot, an unmark — runs with `finish_forward` held,
     /// so a concurrent unmark cannot enqueue between a snapshot and its
@@ -9359,12 +10950,12 @@ mod tests {
         );
     }
 
-    /// A restamp only has to DIFFER from the old stamp (that is all the ACK
-    /// matcher needs): two finishes inside one millisecond still differ, and a
-    /// clock stepped backwards dates the new finish at `now` rather than
-    /// pushing it past the old one into the future.
+    /// A restamp always clears the old stamp: two finishes inside one
+    /// millisecond, or a clock less than a second behind, give one past it;
+    /// a clock stepped back a second or more dates the new finish at `now`
+    /// rather than pushing it far into the future.
     #[test]
-    fn a_restamp_always_differs_and_never_runs_ahead_of_the_clock() {
+    fn a_restamp_always_differs_and_never_runs_far_ahead_of_the_clock() {
         assert_eq!(restamp_at(1_000, 1_000), 1_001, "equal-now still differs");
         assert_eq!(
             restamp_at(1_000, 5_000),
@@ -9373,8 +10964,13 @@ mod tests {
         );
         assert_eq!(
             restamp_at(1_000, 400),
+            1_001,
+            "a clock less than a second behind still clears the old stamp"
+        );
+        assert_eq!(
+            restamp_at(5_000, 400),
             400,
-            "a clock stepped back is not pushed into the future"
+            "a clock stepped far back is not pushed into the future"
         );
         for (prev, now) in [(1_000, 1_000), (1_000, 5_000), (1_000, 400)] {
             assert_ne!(restamp_at(prev, now), prev);
@@ -13078,7 +14674,7 @@ mod tests {
         drop(store);
         // Read the RAW file, not a reopened store: a reopen detaches again at
         // load, so it could not tell a persisted detach from a re-derived one.
-        let on_disk = load_map(&path);
+        let (on_disk, _, _) = load_map(&path);
         assert_eq!(on_disk["held"].terminal_id, "", "the detach was persisted");
         assert_eq!(on_disk["expired"].terminal_id, "term-expired");
     }
@@ -14383,3 +15979,7 @@ mod gate_continuation_tests {
         assert!(!NON_RESTORABLE_CLOSE_REASONS.contains(&"pty-exit"));
     }
 }
+
+#[cfg(test)]
+#[path = "session_lifecycle_store_sync_zone_tests.rs"]
+mod sync_zone_tests;

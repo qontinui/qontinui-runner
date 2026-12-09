@@ -7,6 +7,7 @@
  */
 
 import type { ResourceGuardSource } from "@/lib/resourceGuard";
+import type { CloseTerminalOptions } from "./useTerminalManager";
 
 /**
  * What a restart attempt actually did.
@@ -20,7 +21,15 @@ import type { ResourceGuardSource } from "@/lib/resourceGuard";
  */
 export type RestartOutcome =
   | { restarted: true; tabId: string; retiredTabId: string | null }
-  | { restarted: false; reason: "not-restartable" | "spawn-failed"; state?: string };
+  | {
+      restarted: false;
+      /** `remote-session`: the zone holds a REMOTE tab. A restart spawns a LOCAL
+       *  terminal and retires the old tab, which for a remote pane only detaches
+       *  it. Refused; the tab's own reattach control is the remote path
+       *  (`remoteParity.ts`, row `restart`). */
+      reason: "not-restartable" | "spawn-failed" | "remote-session";
+      state?: string;
+    };
 
 /** The page state and actions a restart reads and drives. */
 export interface RestartInZoneDeps {
@@ -32,7 +41,7 @@ export interface RestartInZoneDeps {
     /** `useZoneLayout().cosmeticZoneFor`: whose label a zone shows. */
     cosmeticZoneFor: (zoneIdx: number) => number | null;
   };
-  tabs: readonly { id: string; title?: string; workingDir?: string | null }[];
+  tabs: readonly { id: string; title?: string; workingDir?: string | null; remote?: unknown }[];
   sessionStates: Readonly<Record<string, string>>;
   zoneLabels: Readonly<Record<number, string>>;
   setZoneLabel: (zone: number, label: string) => void;
@@ -42,7 +51,7 @@ export interface RestartInZoneDeps {
     tenantId?: string,
     spawnSource?: ResourceGuardSource,
   ) => Promise<string | null>;
-  closeTerminal: (tabId: string) => void;
+  closeTerminal: (tabId: string, options?: CloseTerminalOptions) => void;
 }
 
 /**
@@ -79,6 +88,9 @@ export async function restartInZone(
   const oldTabId = zoneLayout.assignments[zoneIdx];
   const oldTab = deps.tabs.find((t) => t.id === oldTabId);
   const state = oldTabId ? (deps.sessionStates[oldTabId] ?? "idle") : "idle";
+  if (oldTab?.remote != null) {
+    return { restarted: false, reason: "remote-session", state };
+  }
   if (!oldTabId || (state !== "completed" && state !== "error")) {
     return { restarted: false, reason: "not-restartable", state };
   }
@@ -100,6 +112,8 @@ export async function restartInZone(
   if (label && labelZone !== null) deps.setZoneLabel(labelZone, label);
   // Retire the pane just replaced — after its place points at the
   // replacement, so the zone is never momentarily empty.
-  deps.closeTerminal(oldTabId);
+  // `immediate`: a restart REPLACES the pane, so the retirement is not an
+  // operator close and must not hold the old PTY open for the Undo window.
+  deps.closeTerminal(oldTabId, { immediate: true });
   return { restarted: true, tabId, retiredTabId: oldTabId };
 }

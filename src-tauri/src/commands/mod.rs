@@ -222,6 +222,7 @@ pub mod task_sync; // renamed from ai_task_reporting
 pub mod tenant; // Plan 2026-05-22-coord-native-session-coordination §D12 / Phase 4 — active tenant resolver + per-machine pin
 pub mod terminal;
 pub mod terminal_analysis; // Terminal session analysis (session summary, architecture, change impact, etc.)
+pub mod terminal_pages; // The webview registers its tab labels + order (plan 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days, D2)
 pub mod terminal_windows; // Pop-out terminal windows: open/close/move-session + assignment events (Phase 1)
 pub mod test_orchestrator; // AI-driven multi-step API test orchestration
 pub mod testing;
@@ -369,7 +370,7 @@ pub struct AppState {
     /// Whether the HTTP API server's actual bound address is LAN-reachable
     /// (i.e. it bound a non-loopback interface). Set by
     /// `mcp_api::start_server` from the listener's real local address at
-    /// bind time — currently always `false` because `try_bind_port`
+    /// bind time — currently always `false` because `mcp_api::serve::api_addr`
     /// intentionally binds `127.0.0.1` only — but DERIVED rather than
     /// hardcoded so a future non-loopback bind flips it automatically.
     /// Forwarded on backend heartbeats as `lan_reachable` so the fleet
@@ -463,6 +464,10 @@ pub struct AppState {
     /// critical path — a pre-fetch failure leaves this empty and the task
     /// proceeds unchanged.
     pub prehydration_cache: Arc<crate::unified_workflow_executor::prehydration::PrehydrationCache>,
+    /// The [`crate::terminal::CloseMode`] a `close-request` asked for, carried
+    /// one-shot to the `CloseRequested` worker that runs the teardown (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1).
+    pub pending_close_mode: crate::terminal::PendingCloseMode,
 }
 
 impl AppState {
@@ -667,6 +672,7 @@ impl AppState {
             prehydration_cache: Arc::new(
                 crate::unified_workflow_executor::prehydration::PrehydrationCache::new(),
             ),
+            pending_close_mode: crate::terminal::PendingCloseMode::default(),
         })
     }
 }

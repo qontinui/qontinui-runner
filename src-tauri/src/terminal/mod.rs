@@ -14,7 +14,9 @@ pub mod account_migration;
 pub mod agent_status_sideband;
 pub mod auto_response;
 pub mod auto_response_fleet;
+pub mod child_path; // The base PATH every hosted-session child is composed from (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path)
 pub mod claude_resume_sniff;
+pub(crate) mod cli_availability; // An account migration holds for a stably launchable `claude` (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 4)
 pub mod close_authority;
 pub mod commit_report;
 pub mod context_watcher;
@@ -28,9 +30,13 @@ pub mod holder_boot_sweep;
 pub mod holder_census;
 #[cfg(test)]
 mod idle_chrome_replay;
+pub mod input_funnel; // The pane's input funnel exposed: draft state + writer-tagged input history (plan 2026-10-28-one-session-lifecycle-authority, Phase 80)
 pub mod interceptor;
 pub mod launch_failure; // The identity shim's launch-failure reports (plan 2026-11-10-migration-holds-for-missing-claude-cli)
-pub(crate) mod limit_stop; // transcript-read usage-limit stop classifier (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 1); first caller lands in Phase 2
+pub mod layout; // The terminal↔confirmed-session join + registered tab labels behind terminal_list, GET /terminal-pages and GET /terminal-layout
+pub(crate) mod limit_hint; // the usage-limit hint's decision path behind an injectable env (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 2)
+pub(crate) mod limit_reset; // continue-in-place / park a session stopped at a usage limit (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 2)
+pub(crate) mod limit_stop; // transcript-read usage-limit stop classifier and the park list (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phases 1-2)
 pub mod manager;
 pub mod operator_touch_watch; // Trigger 1 (idle_at_prompt, riding the context_watcher grid-scan tick) + the Notification-hook landing pad for triggers 2/3 (permission_prompt) (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_scan;
@@ -39,11 +45,13 @@ pub mod pane_io;
 pub mod pane_output;
 pub mod phantom_turn;
 pub mod remote_pane_io;
+pub(crate) mod respawn_launch; // Did a respawn attempt ever launch the CLI? The cap-refund evidence (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 5)
 pub mod respawn_liveness; // Is the resumed CLI alive? The proof + retry-then-rollback every `--resume` respawn passes (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 mod scan_gate;
 pub mod scan_interval;
 pub mod session;
 pub mod session_carry;
+pub(crate) mod spawn_pages;
 pub mod spawn_refusal;
 pub mod transcript;
 pub mod transcript_watcher;
@@ -55,7 +63,7 @@ pub mod usage_limit;
 pub mod visibility;
 pub mod vt_sanitize;
 
-pub use manager::{TerminalManager, TrustArm};
+pub use manager::{CloseMode, HandoffSummary, PendingCloseMode, TerminalManager, TrustArm};
 
 /// Environment variables that carry a credential VALUE and must never be
 /// inherited by a runner-spawned session.
@@ -183,7 +191,7 @@ pub(crate) const CREDENTIAL_VALUE_ENV_VARS: &[&str] = &[
 /// worse than an absent one. A briefing is the opposite case — it is prose that
 /// must always render, and withholding the port would delete the session's only
 /// pointer at the runner. So this reads
-/// [`crate::install_effects_producer::intercept::bound_port`], the process-global
+/// [`crate::mcp::types::bound_port`], the process-global
 /// recorded in `mcp_api.rs` at the instant the listener binds, which already
 /// carries exactly this bound-else-bootstrap contract and already serves the two
 /// identity/install seams in `session.rs`. It was built for "the terminal
@@ -194,7 +202,7 @@ pub(crate) const CREDENTIAL_VALUE_ENV_VARS: &[&str] = &[
 /// window no session spawn can be inside, since the API server binds during
 /// startup and every seam here runs on a live runner.
 pub(crate) fn spawn_seam_api_port() -> u16 {
-    crate::install_effects_producer::intercept::bound_port()
+    crate::mcp::types::bound_port()
 }
 
 /// Strip [`CREDENTIAL_VALUE_ENV_VARS`] from a PTY child's environment.
@@ -2384,7 +2392,7 @@ If context runs low, act BEFORE exhaustion: request a handoff (coord_request_han
     /// assertion would have failed.
     #[test]
     fn spawn_seam_api_port_prefers_the_bound_port_over_the_configured_one() {
-        use crate::install_effects_producer::intercept::{set_bound_port, BoundPortRestore};
+        use crate::mcp::types::{set_bound_port, BoundPortRestore};
         // `BOUND_PORT` and `QONTINUI_PORT` are both process-global; hold the
         // bin-wide env lock so a sibling test that also takes it cannot observe
         // or clobber either mid-assertion. Both restores are RAII, so a failing
@@ -2409,7 +2417,7 @@ If context runs low, act BEFORE exhaustion: request a handoff (coord_request_han
     /// here would delete the session's only pointer at its runner.
     #[test]
     fn spawn_seam_api_port_falls_back_when_no_bind_has_been_recorded() {
-        use crate::install_effects_producer::intercept::{set_bound_port, BoundPortRestore};
+        use crate::mcp::types::{set_bound_port, BoundPortRestore};
         let _env_lock = crate::test_env::env_lock();
         let _env = crate::test_env::EnvVarRestore::capture(&["QONTINUI_PORT"]);
         let _bound = BoundPortRestore::capture();

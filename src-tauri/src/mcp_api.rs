@@ -89,10 +89,18 @@ mod serve;
 mod vcs_pr;
 
 use drain::drain_handler;
-pub(crate) use serve::lan_reachable_for_bound_addr;
-pub use serve::start_server;
 use serve::{not_found_handler, runner_panic_handler};
+pub use serve::{start_early_api_if_inherited, start_server};
 use vcs_pr::vcs_create_pull_request_handler;
+
+/// Test-only seams shared with other modules' tests: heartbeat.rs tests derive
+/// `lan_reachable` through the same seam [`start_server`] uses. A braced module
+/// rather than a gated `use`, because [`production_files`] skips a column-0
+/// `#[cfg(test)]` only by a braced `mod`/`fn` or an out-of-line `mod name;`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::serve::lan_reachable_for_bound_addr;
+}
 
 /// Every source file of the `mcp_api` module, as `(path relative to src/, text)`:
 /// this root file first, then every `*.rs` under `src/mcp_api/` (recursive),
@@ -2308,18 +2316,25 @@ async fn health(
     let fd_pressure = crate::ui_error::classify_fd_pressure(fd_inputs, ping_now_ms);
     let false_death_suppressed = crate::ui_error::false_death_suppressed_count();
     let fd_starved_suppressed = crate::ui_error::fd_starved_suppressed_count();
-    let native_ui = crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
-        probe_wedged: crate::ui_error::native_ui_probe_verdict(),
-        window_getter_unresponsive: window_visible_probe == "event_loop_unresponsive",
-        last_pong,
-        pong_age_ms,
-        last_event_pong: crate::ui_error::last_event_pong(),
-        event_pong_age_ms: crate::ui_error::last_event_pong_age_ms(),
-        // From the SAME snapshot (`last_ping_emit_ok`) and clock reading the
-        // `pingDelivery` verdict beside it was classified with, so the verdict
-        // and the published `lastPingEmitOk` come from one read.
-        ping: crate::ui_error::ping_ask_from(last_ping_emit_ok, ping_now_ms),
-    });
+    // Plan 2026-10-19-runner-ui-wedge-signal-…-process-spawns, Phase 3: read
+    // ONCE, so the native verdict and `derived_status` agree on it.
+    let app_runtime_starved = crate::ui_error::app_runtime_starved_now();
+    let native_ui = crate::ui_error::apply_app_runtime_starvation(
+        crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
+            probe_wedged: crate::ui_error::native_ui_probe_verdict(),
+            window_getter_unresponsive: window_visible_probe == "event_loop_unresponsive",
+            last_pong,
+            pong_age_ms,
+            last_event_pong: crate::ui_error::last_event_pong(),
+            event_pong_age_ms: crate::ui_error::last_event_pong_age_ms(),
+            // From the SAME snapshot (`last_ping_emit_ok`) and clock reading the
+            // `pingDelivery` verdict beside it was classified with, so the verdict
+            // and the published `lastPingEmitOk` come from one read.
+            ping: crate::ui_error::ping_ask_from(last_ping_emit_ok, ping_now_ms),
+        }),
+        app_runtime_starved,
+        crate::ui_error::app_runtime_starved_since_last_event_pong_ms(),
+    );
     let derived_status = crate::ui_error::compute_derived_status(&crate::ui_error::HealthInputs {
         has_ui_error: ui_error_snapshot.is_some(),
         has_recent_crash: recent_crash_snapshot.is_some(),
@@ -2333,6 +2348,8 @@ async fn health(
         // no refresher pass has concluded — UNKNOWN, never health.
         coord_credential_can_answer: crate::mcp::device_jwt_refresher::coord_credential_posture()
             .map(|s| s.posture.can_answer()),
+        // A starved `app-rt` is DEGRADED, never errored (no recovery).
+        app_runtime_starved,
     });
 
     // `frontendReady` is DERIVED, not latched (2026-08-05).
@@ -2734,6 +2751,15 @@ async fn health(
         // the deferral stamp the pre-check would write. Read through the same
         // `resource_guard::lane_verdicts` the gate uses. There is no count cap.
         "spawnAdmission": crate::agent_runtime::spawn_admission_health_json(),
+        // Plan 2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-
+        // creation-latency, Phase 4: kernel pool, kernel Token/Process objects,
+        // handles, live processes, boot instant, the top pool tags and the OS
+        // spawn-probe latency, as the `os-health` thread last read them. Served
+        // on EVERY instance (a temp runner included), read from the cell and
+        // never blocking on a fresh read. `readings: null` before the first
+        // tick is UNKNOWN, never healthy; a `null` reading named in
+        // `notApplicable` does not exist on this OS. Phase 5 adds `verdict`.
+        "osHealth": crate::os_health::health_json(),
         // Same plan, Phase 0: the transcript-tail population — live, parked,
         // started/ended since boot, and the last cohort wake (>25 tails woken
         // inside 250 ms), which is the log line Evidence 5 of that plan was
@@ -2747,6 +2773,17 @@ async fn health(
         // since boot. `lastSurfaceAt` / `lastTabOnlySurfaceAt: null` = no such
         // surface since boot.
         "focusCoalescer": crate::terminal::focus_coalescer::health_json(),
+        // Plan 2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-
+        // starved-by-process-spawns, Phase 0: is each tokio runtime actually
+        // being scheduled? One row per registered runtime (`app-rt`,
+        // `mcp-api-rt`, `fleet-hb-rt`, `fleet-pub-rt`), measured by an OS
+        // thread, so a starved `app-rt` reads `starved: true` here while this
+        // handler runs on `mcp-api-rt`. `lastTickAgeMs` / `starved` are `null`
+        // for a runtime that has never ticked (UNKNOWN, never 0 / false);
+        // `starved` is derived from tick age at read time. `episodes` /
+        // `currentEpisodeMs` / `longestEpisodeMs` are `null` (UNKNOWN) while
+        // the probe's watch thread is not live.
+        "runtimes": qontinui_runner_lib::runtime_lag::runtime_lag_report(),
         "ai": {
             "configured": ai_configured,
             "running": ai_running,
@@ -2774,6 +2811,12 @@ async fn health(
         // For "is this runner out of date", use `buildDrift` below — it is
         // the only field here that can change while the window is open.
         "buildId": env!("RUNNER_BUILD_ID"),
+        // The vision frame sources this BINARY can acquire pixels from, from
+        // the one const beside the resolver. `websocket_relay` means
+        // `/ui-bridge/vision/*` captures a WebSocket-transport app over its
+        // socket; a build that predates that arm serves no field at all (plan
+        // 2026-11-21-vision-capture-cannot-frame-a-websocket-transport-app, D5).
+        "visionFrameSources": crate::mcp::ui_bridge::vision_frame_source::VISION_FRAME_SOURCES,
         // Which cargo profile DIRECTORY this binary was built into (`debug`,
         // `release-checked`, …), read from the build's own `OUT_DIR`; `null`
         // when unmeasured, never a defaulted `"debug"`. The opt-level and the
@@ -2781,6 +2824,14 @@ async fn health(
         // 2026-10-19-primary-runner-is-a-debug-build-and-nothing-shows-it,
         // Phase 2). Compile-time, like `buildId`.
         "buildProfile": qontinui_runner_lib::build_provenance::build_profile_json(),
+        // How the API listener was obtained (plan
+        // 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback,
+        // Phase 2). `supported`: this build can adopt an inherited listener on
+        // this OS — the socket-unit installer refuses a build without it, since
+        // such a build would fail to bind under a socket unit. `api`:
+        // `"inherited"` (taken from LISTEN_FDS, so it was never unbound across a
+        // restart) or `"bound"`; `null` before the listener was acquired.
+        "listenerInheritance": qontinui_runner_lib::listeners::health_json(),
         // WHAT TREE STATE the two build halves came from, as content hashes
         // (gitDirty, treeHash, rustSrcHash, frontendSrcHash, halvesAgree) —
         // compile-time constants, like `gitSha`/`buildId` above. Compare them
@@ -2898,6 +2949,13 @@ async fn health(
         // snapshot that gated it. `notifySocket: false` = inert (every
         // desktop/dev runner); `lastDecision: null` = UNKNOWN, not healthy.
         "sdNotify": crate::sd_notify::health_json(),
+        // The runner-owned Claude CLI updater (plan 2026-11-26-runner-cli-
+        // updater-fails-silently-on-a-read-only-install-dir, Phase 2): the last
+        // tick's decision and versions, the last install's outcome (persisted,
+        // so a restart serves it as `fromPriorProcess`), and `inProgress`.
+        // `null` = the updater has not ticked yet (UNKNOWN);
+        // `{"updaterRunsHere": false}` = no updater in this process (secondary).
+        "cliUpdate": crate::claude_cli_update::health_json(),
         // The six per-tenant egress switches (plan
         // 2026-10-10-spec-front-end-phase-9-generic-boundary, Phase 7): for
         // each flow, whether it may send right now, which rung decided it
@@ -3007,6 +3065,8 @@ async fn health(
         // the response root without descending into `data`. Same provenance
         // semantics — and same non-semantics — as `data.buildId` above.
         "buildId": env!("RUNNER_BUILD_ID"),
+        // Top-level mirror of `data.visionFrameSources`, for the same consumers.
+        "visionFrameSources": crate::mcp::ui_bridge::vision_frame_source::VISION_FRAME_SOURCES,
         // Top-level mirror of `data.buildProfile`, for the same consumers.
         "buildProfile": qontinui_runner_lib::build_provenance::build_profile_json(),
         // Top-level mirror of `data.provenance`, for the same consumers.
@@ -5986,6 +6046,42 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 /// title declaration. Without that door, when the title recorded nothing, only the
 /// gate's registrant could move it, and no operator twin of the re-point exists.
 ///
+/// `coord_attest_intent_carried` and its undo `coord_retract_intent_attestation`
+/// are IN beside it (plan
+/// `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished`
+/// Phase 3). They cover the case the declaration above cannot settle: a PR closed
+/// unmerged whose landed successor carries the same intent with DIFFERENT content,
+/// so ancestry, patch-id and tree equality all fail. The tool records an
+/// independently reviewed attestation of that, as a `coord.pr_events` row on the
+/// predecessor. The row names both PRs, the duplicate head sha, the successor land
+/// sha, the reviewer's `independence` object, and the coord finding that holds the
+/// review. The retract writes a newer row, because the newest row per pair wins,
+/// so nothing is deleted. coord reads a live attestation as a fourth `ClosedWork`
+/// evidence form. It counts only when the attested head is the PR's CURRENT head,
+/// the successor's land is `terminal` AT the attested land sha, and the cited
+/// finding still resolves with a body containing both full shas. A record that
+/// fails one of those contributes nothing. One whose successor land or finding
+/// cannot be read, or one read on a card with no head, reads `unknown`.
+/// coord refuses the write when the PR is not closed-unlanded, the successor has
+/// not landed, the caller's tenant does not own both repos, the head does not
+/// match, the finding does not resolve or lacks a sha, or `independence` is
+/// missing or blank.
+///
+/// What a caller can do with it: turn a closed PR's `not_watched` verdict, and
+/// its `failed` `pr_merged` gate's, into `retired`. That is a FINISH input, so it
+/// is not a read. It lands nothing, closes nothing, and clears or moves no gate.
+/// What coord checks mechanically is that the review is bound to those two heads.
+/// The reviewer's independence is recorded, not proven: a session holding this
+/// proxy's nonce can also post the finding (`coord_post_finding` is forwarded
+/// here). coord's grant (`mcp/agent_tool_access.rs`, beside
+/// `coord_declare_supersession`) is the authority on who may call it, and this
+/// list only forwards. The coord half is the same plan's Phase 2 and was not on
+/// coord `origin/main` `674ddb8d7` (read 2026-11-27) when these entries were
+/// written. Until it deploys, coord answers both names as unknown tools, so
+/// forwarding them early is harmless.
+/// Re-verify the tool names against coord `origin/main` when editing this
+/// paragraph.
+///
 /// `coord_correct_gate` is IN for the same gate-verb family's reason (plan
 /// `2026-09-21-a-cleared-gate-is-uncorrectable-and-every-repair-mints-another-false-green-row`
 /// Phase 8). It does NOT correct a gate's predicate or outcome: it records a
@@ -6202,6 +6298,36 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 /// an anonymously minted bootstrap credential on its own side. Forwarding it
 /// ahead of the coord half landing is harmless (coord answers an unknown tool).
 ///
+/// `coord_publish_prompt_document` and `coord_adopt_upstream_prompt_document`
+/// (plan `2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy`
+/// Phase 3) are the MCP halves of two AGENT doors on coord,
+/// `POST /coord/agent-prompt-documents/:kind/:name/publish` and
+/// `POST /coord/agent-prompt-documents/:kind/:name/upstream-adopt` — the agent
+/// twins of the operator's `POST /coord/prompt-documents/:kind/:name/publish`
+/// and `.../upstream-adopt`. The coord half is the same plan's Phases 1-2, a
+/// separate qontinui-coord change; as of coord `origin/main` `499c2440b` (read
+/// 2026-11-23) neither tool exists there, and until that change deploys coord
+/// answers both as unknown tools, so forwarding them early is harmless. As
+/// that change is written it grants both on coord's `DEVICE_DEFAULT_TOOLS` and
+/// lists both on its `BOOTSTRAP_DENIED_TOOLS`; re-verify against coord
+/// `origin/main` when editing this paragraph.
+///
+/// Both WRITE, and the proxy's operation classifier
+/// (`session::coord_transport_rung::operation_for_call`) already answers WRITE
+/// for an unlisted tool. What a leaked proxy nonce reaches through them is the
+/// grant of the principal the nonce is bound to (the device's credential, or a
+/// bound agent's own JWT), narrowed by coord. As that change is written, the
+/// publish answers only the system tenant and refuses, among others, a stale
+/// `expected_version`, a `deny` tier, a refusing `policy_write` dial, a `never`
+/// mode, a held body without the exact acknowledged token set, and any call
+/// without a `notification_ref`; a publish it accepts reaches every tenant
+/// through coord's fan-out. The adopt takes only the latest publication into a
+/// copy whose body is already byte-identical to it. Neither is undone by a
+/// withdraw: a publication is immutable (coord has deliberately no withdraw
+/// route) and is corrected by publishing again; an adopt is one version
+/// snapshot, restorable from the document's history. A box rebuilt from a sha
+/// containing these entries forwards both the moment coord deploys.
+///
 /// **Landed is not delivered** (plan `2026-09-03-coord-mcp-403-names-its-own-cause`
 /// Phase 3). This list is compiled into the binary, so a PR that edits it is
 /// NOT in effect on any box until that box rebuilds from a sha containing the
@@ -6219,7 +6345,22 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_ack_message",
     "coord_adopt_pr",
+    // Plan 2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy
+    // Phase 3: the agent upstream-adopt (identical body, latest publication only).
+    "coord_adopt_upstream_prompt_document",
+    // The operator's agent-action exception list, read-only (coord plan
+    // `2026-11-27-every-action-is-agent-performable-unless-on-the-operator-exception-list`
+    // Phase 2).
+    "coord_agent_action_exceptions",
     "coord_agent_registry_effective",
+    // Plan 2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type
+    // Phase 4: admits the report the agent-spawn guard hook is to send (plan
+    // Phase 5) for an agent type it found no registry row for, so the admin
+    // catalog (Phase 3b, coord) can list it as `observed`. Designed as a
+    // best-effort background call on an `UNKNOWN_AGENT` miss that never blocks
+    // the spawn; until coord serves the tool, a call answers an error the hook
+    // ignores. It confers no spawn authority.
+    "coord_agent_registry_observe",
     "coord_alert_claim",
     "coord_alert_queue",
     "coord_alert_release",
@@ -6227,6 +6368,12 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_answer_agent_question",
     "coord_ask_question",
     "coord_attest_gate",
+    // Plan 2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished
+    // Phase 3: the reviewed intent attestation for a closed duplicate whose
+    // landed successor carries its intent with different content. coord
+    // verifies every precondition and its grant is the authority; this list
+    // only forwards. Risk and limits: the doc comment above.
+    "coord_attest_intent_carried",
     // Plan 2026-11-02-publishing-state-is-unreadable-to-agents-and-to-anchors
     // Phase 1: the auto-publish status read (twin `GET
     // /coord/agent-prompt-documents/auto-publish/status`), served by
@@ -6341,6 +6488,17 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_list_dossiers",
     "coord_list_prompt_documents",
     "coord_list_worktrees",
+    // Plan 2026-12-02-machine-ci-quiesce-agent-runnable-and-census-backed
+    // Phase 2b: the maintenance-window twins and the host link, on coord's
+    // device floor beside the drain tools they compose. The window's `ci`
+    // lever (GitHub routing labels) is gated INSIDE coord on a verified
+    // notification finding (decision_record/fleet-drain-ci-lever-agent-authority);
+    // coord, not this list, is the gate.
+    "coord_machine_link_ci_host",
+    "coord_maintenance_window_close",
+    "coord_maintenance_window_open",
+    "coord_maintenance_window_status",
+    "coord_maintenance_window_update",
     // Plan 2026-09-17-findings-carry-a-triage-stamp-and-the-steward-reads-since-last-run
     // Phase 2: the triage-stamp door. coord's `agent_tool_access::DEVICE_DEFAULT_TOOLS`
     // is the grant authority; this list only forwards.
@@ -6390,6 +6548,9 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // 2026-09-20-what-is-the-state-of-my-projects-and-what-needs-me-is-answerable-from-one-screen,
     // Phase 3) — read-only; without it a runner-proxied session is refused it.
     "coord_project_state",
+    // Plan 2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy
+    // Phase 3: the agent publish of a system-tenant prompt document.
+    "coord_publish_prompt_document",
     // Plan 2026-09-20-trust-calibration-and-independent-verification-coverage-are-measured-continuously
     // Phase 4: the post-land re-verification lane's three coord tools. This one
     // is also covered by the `coord_query_` read-family prefix; it is named here
@@ -6426,8 +6587,22 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_resolve_origin",
     "coord_resolve_pr_author_session",
     "coord_resolve_session",
+    // Plan 2026-11-29-a-failed-gate-whose-pr-reopened-blocks-its-registrants-finish
+    // Phase 4: the registrant's evidence-checked soft-archive retire verb.
+    "coord_retire_gate",
+    // Plan 2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished
+    // Phase 3: the undo of `coord_attest_intent_carried`. It writes a
+    // retraction row (the newest row per pair wins) and never deletes one.
+    "coord_retract_intent_attestation",
     "coord_secret_presence",
     "coord_send_message",
+    // The sender's read-back of the messages it sent (delivered_at /
+    // delivered_via / read_at / acked_at / blocked_reason per message): the
+    // messaging family's other sender-side read beside `coord_message_status`.
+    // Read-only, scoped by coord to the caller session it proves from the
+    // injected header; coord's own `send_message` answers name it as the way
+    // to confirm a delivery, so withheld here that advice answered -32601.
+    "coord_sent_messages",
     // Plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account
     // Phase 3: the cross-account session census read (coord grants it via
     // DEVICE_DEFAULT_TOOLS; this list only forwards).
@@ -6436,6 +6611,11 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_session_worktrees",
     "coord_sessions_unfinished",
     "coord_set_gate_audience",
+    // Plan 2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to
+    // Phase 6, allowlisted ahead of coord: the tool itself is that plan's coord
+    // Phase 3 (set the session's default tenant for resource-less calls,
+    // admitted against `may_act_in`). Until it lands coord answers unknown-tool.
+    "coord_set_session_tenant",
     "coord_signature",
     "coord_slo_metrics",
     "coord_snooze_gate",
@@ -6472,6 +6652,15 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // release / reclaim.
     "coord_unbind_repo_tenant",
     "coord_unmute_gate",
+    // Plan 2026-10-09-coord-knows-which-box-holds-which-credential Phase 3: the
+    // credential-probe catalogue AGENT write (twin `PUT
+    // /coord/agent-credential-probe-specs`, qontinui-coord#4484). coord's
+    // `agent_tool_access::DEVICE_DEFAULT_TOOLS` grants it; the handler's
+    // `credential_probes::authorize_agent_writer` (possession + tenant-admin
+    // user) is the authorization. This list only forwards. Without it, this
+    // proxy refused the seed the door exists for (coord-revive.sh read it as
+    // METHOD_NOT_ALLOWED cause=drift), forcing the HTTP twin.
+    "coord_upsert_credential_probe_spec",
     // Plan 2026-09-20-trust-calibration-… Phase 4: the lane's queue read.
     "coord_verification_queue",
     "coord_watch_verdict",
@@ -7770,6 +7959,10 @@ async fn post_coord_mcp_drift_finding(coord_base: String, bearer: String, drifte
         ),
         "kind": "caveat",
         "topic": "coord-mcp",
+        // Every occurrence names its dossier, so the findings steward folds it
+        // by slug (route c) instead of by key overlap, and coord's
+        // `findings_held_on_at_cap_dossier_head_2d` count can see it.
+        "dossier_slug": "coord-mcp-allowlist-drift",
         "resource_keys": ["qontinui-runner/src-tauri/src/mcp_api.rs"],
     });
     let client = match reqwest::Client::builder()
@@ -9733,6 +9926,20 @@ async fn coord_mcp_apply_tenant_verdict(
                 None,
             ),
         };
+    // A routed answer (plan 2026-11-29-a-session-acts-in-the-tenant-each-
+    // operation-belongs-to Phase 6) is judged against the tenants this device
+    // holds. That read touches secure storage, so it is made only when an
+    // answer actually carries a ROUTED `acting_tenant` stamp — coord also
+    // stamps `source: claim` on most resource-naming calls, which never
+    // consult the held set.
+    let held = if crate::coord_mcp_tenant::response_has_routed_answer(&response) {
+        coord_mcp_held_tenants().await
+    } else {
+        crate::coord_mcp_tenant::HeldTenants {
+            held: std::collections::BTreeSet::new(),
+            unread: Some("not read: the answer carries no routed acting_tenant stamp".to_string()),
+        }
+    };
     let key = nonce.unwrap_or("").to_string();
     let mut claim_first_notice = || crate::coord_mcp_tenant::claim_unverified_notice(&key);
     let (out, verdicts) = crate::coord_mcp_tenant::apply_tenant_verdict(
@@ -9740,23 +9947,61 @@ async fn coord_mcp_apply_tenant_verdict(
         response,
         &expected,
         caller_named.as_ref(),
+        &held,
         &mut claim_first_notice,
     );
     for v in &verdicts {
-        if let crate::coord_mcp_tenant::TenantVerdict::Mismatch { expected, answered } = &v.verdict
-        {
-            warn!(
-                verdict = "mismatch",
-                expected_tenant = %expected.label(),
-                expected_source = %expected.source,
-                answered_tenant = ?answered.tenant_id,
-                "coord-mcp proxy: a coord answer came from a different tenant than this \
-                 session's working directory implies — annotated TENANT MISMATCH"
-            );
+        match &v.verdict {
+            crate::coord_mcp_tenant::TenantVerdict::Mismatch { expected, answered } => {
+                warn!(
+                    verdict = "mismatch",
+                    expected_tenant = %expected.label(),
+                    expected_source = %expected.source,
+                    answered_tenant = ?answered.tenant_id,
+                    "coord-mcp proxy: a coord answer came from a different tenant than this \
+                     session's working directory implies — annotated TENANT MISMATCH"
+                );
+            }
+            crate::coord_mcp_tenant::TenantVerdict::Routed {
+                answered,
+                source,
+                held: crate::coord_mcp_tenant::RoutedHeld::Unheld { held },
+            } => {
+                warn!(
+                    verdict = "mismatch",
+                    routed_source = %source,
+                    answered_tenant = ?answered.tenant_id,
+                    held_tenants = ?held,
+                    "coord-mcp proxy: coord routed a call to a tenant this device holds no \
+                     credential for — annotated TENANT MISMATCH (a coord routing defect)"
+                );
+            }
+            _ => {}
         }
     }
     crate::coord_mcp_tenant::record_verdicts(nonce, &verdicts);
     out
+}
+
+/// The tenants this device holds a credential for, as a routed answer's
+/// verdict reads them ([`crate::coord_mcp_tenant::HeldTenants`], composed by
+/// [`crate::auth::HeldDeviceTenants::positively_held`]). Read on the blocking
+/// pool, since it touches secure storage. A route that could not be read is
+/// named in `unread`, so "not held" is never inferred from it.
+async fn coord_mcp_held_tenants() -> crate::coord_mcp_tenant::HeldTenants {
+    let read = tokio::task::spawn_blocking(|| {
+        let (held, unread) = crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new())
+            .positively_held();
+        crate::coord_mcp_tenant::HeldTenants {
+            held,
+            unread: unread.map(|e| e.to_string()),
+        }
+    })
+    .await;
+    read.unwrap_or_else(|e| crate::coord_mcp_tenant::HeldTenants {
+        held: std::collections::BTreeSet::new(),
+        unread: Some(format!("the held-tenant read did not complete ({e})")),
+    })
 }
 
 /// The ONLY coord READ routes the nonce-gated read passthrough may reach:
@@ -13003,17 +13248,38 @@ pub fn create_router(
                     )
                 })
             };
+            // On a blocking thread, like its neighbours: per workdir it reads
+            // the config and may run bounded git spawns (the workdir-artifact
+            // exclude), none of which belongs on a tokio worker. A panicked
+            // pass reports zero counts rather than taking the boot task down.
             let session_counts = if workdirs.is_empty() {
                 Default::default()
             } else {
-                crate::coord_mcp::reconcile_session_configs(workdirs, reconcile_bound_port)
+                let session_reconcile = move || {
+                    crate::coord_mcp::reconcile_session_configs(workdirs, reconcile_bound_port)
+                };
+                tokio::task::spawn_blocking(session_reconcile)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("coord_mcp: boot session reconcile task failed ({e}); counts unknown, reported as zero");
+                    Default::default()
+                })
             };
 
             // Plan 2026-07-07 Change 1 secondary gap: root self-heal ALWAYS runs,
             // independent of session presence. Change 1 core fix: on a same-port
             // restart this ADOPTS the on-disk nonce (no file rewrite) instead of
             // minting a fresh one that would strand a live client's cached nonce.
-            let root_action = crate::coord_mcp::reconcile_root_config(reconcile_bound_port);
+            // Blocking thread for the same reason as the session pass above. A
+            // panicked pass reads as `Leave` (nothing applied), with a warning.
+            let root_reconcile =
+                move || crate::coord_mcp::reconcile_root_config(reconcile_bound_port);
+            let root_action = tokio::task::spawn_blocking(root_reconcile)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("coord_mcp: boot root reconcile task failed ({e}); reported as Leave");
+                    crate::coord_mcp::RootReconcileAction::Leave
+                });
 
             // Change 2 observability: one structured summary of restore vs
             // self-heal so a future silent rotation (restored=0 → root Rewrite) is
@@ -13253,361 +13519,36 @@ pub fn create_router(
 
     // Physical device USB scanner (30-second interval)
     // Discovers ADB-attached Android devices and registers them with PhysicalDeviceRegistry.
-    {
-        let state = api_state.clone();
-        tokio::spawn(async move {
-            // Wait for ADB and other services to initialize
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    // Supervised; the transport it drives is published into AppState::usb_transport before
+    // the spawn, so a restarted run and the shutdown release_all share one transport.
+    crate::mcp::transport::usb_scanner::spawn_adb_scanner(
+        api_state.app_state.clone(),
+        api_state.physical_device_registry.clone(),
+        crate::mcp::transport::usb_scanner::ADB_SCANNER_START_DELAY,
+        crate::mcp::transport::usb_scanner::ADB_SCANNER_PERIOD,
+    );
 
-            let mobile_settings = crate::settings::get_mobile_settings();
-            let usb_transport = crate::mcp::transport::usb::UsbTransport::new();
-
-            // Publish for the CloseRequested shutdown handler in main.rs, which
-            // calls release_all so this process's `adb forward` entries don't
-            // linger. Graceful-only — supervisor force-kill (taskkill /F) still
-            // leaks. See plan adb-forwarder-port.md §1.6a.
-            if state
-                .app_state
-                .usb_transport
-                .set(usb_transport.clone())
-                .is_err()
-            {
-                tracing::warn!("UsbTransport OnceCell already populated; scanner task restarted?");
-            }
-
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-
-            loop {
-                interval.tick().await;
-
-                let devices = usb_transport.scan_devices().await;
-                let registry = &state.physical_device_registry;
-
-                // Register newly connected physical devices.
-                //
-                // Re-establishment after transport eviction: the dedup below
-                // skips a device only when it already has a live USB transport
-                // entry in the registry. If the health monitor removed the
-                // USB transport (3 consecutive failures → `remove_transport`
-                // leaves the device entry with `transports: []` and
-                // `health_state: Unreachable`), the next scanner pass must
-                // retry `establish_forward` — otherwise the device is
-                // permanently dead in the registry while still being a live
-                // adb target. Previously the dedup checked `get_device(...).is_some()`,
-                // which also matched the empty-transport "stuck" state and
-                // produced `transports: []` + `healthState: unreachable`
-                // responses on /ui-bridge/devices even though raw probes to
-                // localhost:<ui_bridge_port> succeeded.
-                for (device_id, status, model) in &devices {
-                    if status != "device" {
-                        continue;
-                    }
-                    if device_id.starts_with("emulator-") {
-                        continue; // Skip emulators — handled by app_discovery
-                    }
-
-                    // Reverse the runner HTTP API port back to the device so the
-                    // qontinui-mobile app's data path can reach the runner at
-                    // `localhost:<port>` on the phone. Without this, USB-attached
-                    // phones see "Network request failed". This is independent of
-                    // UI Bridge discovery below — the data path is needed whenever
-                    // a physical device is attached, registered or not — so it runs
-                    // before the already-registered skip. Idempotent + only logged
-                    // on first install per serial (re-runs are skipped via the
-                    // active_reverses map).
-                    if usb_transport
-                        .active_reverses
-                        .lock()
-                        .await
-                        .get(device_id)
-                        .is_none()
-                    {
-                        let runner_port = state.app_state.api_port.load(Ordering::Relaxed);
-                        if let Err(e) = usb_transport
-                            .establish_reverse(device_id, runner_port)
-                            .await
-                        {
-                            tracing::debug!(
-                                "Failed to establish ADB reverse for {} (port {}): {}",
-                                device_id,
-                                runner_port,
-                                e
-                            );
-                        }
-                    }
-
-                    // Skip devices that already have a live USB transport.
-                    // A device entry with empty `transports` (or only
-                    // non-USB transports) falls through to re-establishment.
-                    if registry
-                        .has_transport_kind(device_id, crate::mcp::transport::TransportKind::Usb)
-                        .await
-                    {
-                        continue;
-                    }
-
-                    // Attempt ADB port forward to the UI Bridge port
-                    match usb_transport
-                        .establish_forward(device_id, mobile_settings.ui_bridge_port)
-                        .await
-                    {
-                        Ok(local_port) => {
-                            // Quick health check, direct: the port is this machine's.
-                            let client = reqwest::Client::builder()
-                                .no_proxy()
-                                .timeout(std::time::Duration::from_secs(2))
-                                .build()
-                                .unwrap_or_else(|_| reqwest::Client::new());
-                            let base_url = format!("http://127.0.0.1:{}", local_port);
-                            let url = format!("{base_url}/ui-bridge/health");
-                            if let Ok(resp) = client.get(&url).send().await {
-                                // Over the forward the phone admits this runner as on the
-                                // phone itself, and so hands over its pairing token with no
-                                // code: fetch it now, so the same phone is reachable over
-                                // Wi-Fi once the cable is out.
-                                let gate = resp.json::<serde_json::Value>().await.ok().and_then(
-                                    |health| {
-                                        crate::mcp::transport::pairing::DeviceGate::from_health(
-                                            &health,
-                                        )
-                                    },
-                                );
-                                if let Some(gate) = gate.filter(|gate| gate.admits_as_local()) {
-                                    if let Some(ui_bridge_id) = gate.device_id {
-                                        crate::mcp::transport::pairing::spawn_token_fetch(
-                                            base_url.clone(),
-                                            ui_bridge_id,
-                                            true,
-                                        );
-                                    }
-                                }
-                                let now = chrono::Utc::now().timestamp_millis();
-                                let info = crate::mcp::physical_device::PhysicalDeviceInfo {
-                                    id: device_id.clone(),
-                                    os: crate::mcp::transport::DeviceOs::Android,
-                                    device_kind: "physical".to_string(),
-                                    model: model.clone(),
-                                    app_id: None,
-                                    ui_bridge_version: None,
-                                    first_seen_at: now,
-                                };
-                                let transport = crate::mcp::physical_device::ActiveTransport {
-                                    kind: crate::mcp::transport::TransportKind::Usb,
-                                    proxy_url: format!("http://127.0.0.1:{}", local_port),
-                                    established_at: now,
-                                    last_healthy_at: now,
-                                    fail_count: 0,
-                                };
-                                registry.register(info, transport).await;
-                                tracing::info!(
-                                    "USB device registered: {} (local port {})",
-                                    device_id,
-                                    local_port
-                                );
-                            } else {
-                                // No UI Bridge on device — release the forward
-                                let _ = usb_transport.release_forward(device_id).await;
-                                tracing::debug!(
-                                    "USB device {} reachable via ADB but no UI Bridge (port {})",
-                                    device_id,
-                                    local_port
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to establish ADB forward for {}: {}",
-                                device_id,
-                                e
-                            );
-                        }
-                    }
-                }
-
-                // Clean up devices that are no longer connected via USB
-                let registered = registry.list_all().await;
-                for device in registered {
-                    let has_usb = device
-                        .transports
-                        .iter()
-                        .any(|t| t.kind == crate::mcp::transport::TransportKind::Usb);
-                    if !has_usb {
-                        continue;
-                    }
-                    let still_connected = devices
-                        .iter()
-                        .any(|(id, status, _)| id == &device.info.id && status == "device");
-                    if !still_connected {
-                        registry
-                            .remove_transport(
-                                &device.info.id,
-                                crate::mcp::transport::TransportKind::Usb,
-                            )
-                            .await;
-                        let _ = usb_transport.release_forward(&device.info.id).await;
-                        tracing::info!("USB device disconnected: {}", device.info.id);
-                    }
-                }
-
-                // Tear down ADB reverses for devices no longer attached. Reverses
-                // are installed for every physical device (even those without a UI
-                // Bridge, which never register in the registry above), so they need
-                // their own disconnect sweep keyed off the live `adb devices` list.
-                let reversed_serials: Vec<String> = {
-                    let reverses = usb_transport.active_reverses.lock().await;
-                    reverses.keys().cloned().collect()
-                };
-                for serial in reversed_serials {
-                    let still_connected = devices
-                        .iter()
-                        .any(|(id, status, _)| id == &serial && status == "device");
-                    if !still_connected {
-                        let _ = usb_transport.release_reverse(&serial).await;
-                        tracing::info!("USB device reverse released (disconnected): {}", serial);
-                    }
-                }
-            }
-        });
-    }
-
-    // Physical device health monitor (15-second interval)
-    // Checks liveness of registered devices and removes unhealthy transports.
-    {
-        let registry = api_state.physical_device_registry.clone();
-        tokio::spawn(async move {
-            // Wait for USB scanner to do its first pass
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(2))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
-
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            // Intentionally leaked — monitor runs for the entire app lifetime
-            std::mem::forget(shutdown_tx);
-
-            registry.start_health_monitor(client, shutdown_rx);
-        });
-    }
+    // Physical device health monitor (15-second interval, first pass after 10 s)
+    // Checks liveness of registered devices and removes unhealthy transports. Supervised.
+    crate::mcp::physical_device::spawn_health_monitor(
+        api_state.physical_device_registry.clone(),
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new()),
+        crate::mcp::physical_device::HEALTH_MONITOR_START_DELAY,
+        crate::mcp::physical_device::HEALTH_MONITOR_PERIOD,
+    );
 
     // Cloud device registry poller (if cloud device bridge is enabled)
-    // Polls the qontinui.io backend for remotely registered devices.
-    {
-        let state = api_state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-
-            let cloud_settings =
-                crate::config_facade::get_setting::<crate::settings::CloudRelaySettings>();
-            if !cloud_settings.device_bridge_enabled {
-                tracing::debug!("Cloud device bridge disabled, skipping registry poller");
-                return;
-            }
-
-            let poller = crate::mcp::discovery::cloud_registry::CloudRegistryPoller::new(
-                cloud_settings.backend_url.clone(),
-                cloud_settings.cloud_registry_poll_secs,
-            );
-            // Use localhost for the tunnel WS connection — runner is co-located
-            // with the backend. The tunnel URL (Cloudflare) may reject WS upgrades.
-            let cloud_transport =
-                std::sync::Arc::new(crate::mcp::transport::cloud::CloudTransport::new(
-                    crate::api_config::get_api_base_url(),
-                ));
-
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                cloud_settings.cloud_registry_poll_secs,
-            ));
-
-            loop {
-                interval.tick().await;
-
-                // Refresh auth token on each poll cycle
-                let token = crate::auth::AuthManager::new().get_access_token().ok();
-                if let Some(token) = token {
-                    match poller.poll(&token).await {
-                        Ok(devices) => {
-                            let registry = &state.physical_device_registry;
-                            for device in devices {
-                                tracing::debug!(
-                                    "Cloud device available: {} ({})",
-                                    device.device_id,
-                                    device.display_name
-                                );
-                                // Skip a device that already has a cloud tunnel. One known
-                                // only over LAN or USB still gets one: a phone on Wi-Fi that
-                                // requires pairing this runner has not done is reached over
-                                // the relay instead, which its pairing gate does not cover.
-                                if registry
-                                    .has_transport_kind(
-                                        &device.device_id,
-                                        crate::mcp::transport::TransportKind::Cloud,
-                                    )
-                                    .await
-                                {
-                                    continue;
-                                }
-                                // Open a cloud tunnel for this device so the registry
-                                // has a working proxy URL. The tunnel stays open for
-                                // the device's lifetime in the registry.
-                                match cloud_transport.open_tunnel(&device.device_id, &token).await {
-                                    Ok(local_port) => {
-                                        let os = match device.platform.to_lowercase().as_str() {
-                                            "ios" => crate::mcp::transport::DeviceOs::Ios,
-                                            _ => crate::mcp::transport::DeviceOs::Android,
-                                        };
-                                        let now = chrono::Utc::now().timestamp_millis();
-                                        let info =
-                                            crate::mcp::physical_device::PhysicalDeviceInfo {
-                                                id: device.device_id.clone(),
-                                                os,
-                                                device_kind: "physical".to_string(),
-                                                model: None,
-                                                app_id: if device.app_id.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(device.app_id.clone())
-                                                },
-                                                ui_bridge_version: None,
-                                                first_seen_at: now,
-                                            };
-                                        let transport =
-                                            crate::mcp::physical_device::ActiveTransport {
-                                                kind: crate::mcp::transport::TransportKind::Cloud,
-                                                proxy_url: format!(
-                                                    "http://127.0.0.1:{}",
-                                                    local_port
-                                                ),
-                                                established_at: now,
-                                                last_healthy_at: now,
-                                                fail_count: 0,
-                                            };
-                                        registry.register(info, transport).await;
-                                        tracing::info!(
-                                            "Cloud device registered: {} via tunnel on port {}",
-                                            device.device_id,
-                                            local_port
-                                        );
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "Failed to open cloud tunnel for {}: {}",
-                                            device.device_id,
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!("Cloud registry poll failed: {}", e);
-                        }
-                    }
-                }
-            }
-        });
-    }
+    // Polls the qontinui.io backend for remotely registered devices. Supervised, and
+    // started only when the bridge is enabled, so a disabled bridge is absent from
+    // /health rather than `exited`.
+    crate::mcp::discovery::cloud_registry::spawn_registry_poller(
+        api_state.physical_device_registry.clone(),
+        &crate::config_facade::get_setting::<crate::settings::CloudRelaySettings>(),
+        crate::mcp::discovery::cloud_registry::CLOUD_REGISTRY_POLLER_START_DELAY,
+    );
 
     // mDNS LAN discovery (if enabled)
     // Discovers UI Bridge instances advertising themselves on the local network.
@@ -13690,8 +13631,9 @@ pub fn create_router(
         });
     }
 
-    // Start cascade event buffer (collects cascade detection events for /cascade/events)
-    crate::mcp::cascade::start_buffer_task(&api_state);
+    // Start cascade event buffer (collects cascade detection events for /cascade/events).
+    // Supervised; each run subscribes to the broadcast channel afresh.
+    crate::mcp::cascade::spawn_buffer_task(api_state.app_state.event_broadcast.clone());
 
     // Build GraphQL schema with ApiState as context data
     let graphql_schema = crate::graphql::build_schema(api_state.clone());
@@ -13730,6 +13672,14 @@ pub fn create_router(
         // `/health` answers a much richer and much more blockable question.
         .route("/livez", get(livez))
         .route("/health", get(health))
+        // The session-message poller's last tick, per terminal: each pending
+        // coord message this runner could not push, with its block reason
+        // (the zone header's pending-message badge reads the same view from
+        // the poller's Tauri event).
+        .route(
+            "/session-messages/pending-view",
+            get(crate::mcp::session_message_poller::pending_view_handler),
+        )
         // What can this binary actually DO here? `/health` says WHAT this
         // binary is (`gitSha`, `buildId`, `buildDrift`); this says which RUNG
         // answered for each capability it delivers, so a development build's
@@ -14048,6 +13998,7 @@ pub fn create_router(
         .merge(crate::mcp::auto_continue::routes())
         .merge(crate::mcp::backup_restore::routes())
         .merge(crate::mcp::playwright_collection::routes())
+        .merge(crate::mcp::model_gateway_read::routes())
         .merge(crate::mcp::models::routes())
         .merge(crate::mcp::monitors::routes())
         .merge(crate::mcp::orchestration_loop_api::routes())
@@ -14087,6 +14038,10 @@ pub fn create_router(
         .merge(crate::mcp::task_runs::routes())
         .merge(crate::mcp::tenant::routes())
         .merge(crate::mcp::terminals::routes())
+        // `GET /terminal-layout` — kept out of `terminals::routes()` because
+        // it is relayed (as a read only) and every route there is refused
+        // over the relay by construction; see the module docs.
+        .merge(crate::mcp::terminal_layout::routes())
         .merge(crate::mcp::steward::routes())
         .merge(crate::mcp::testing::routes())
         .merge(crate::mcp::triggers::routes())
@@ -17712,6 +17667,37 @@ mod coord_mcp_body_gate_tests {
         assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
     }
 
+    /// Plan `2026-10-09-coord-knows-which-box-holds-which-credential` Phase 3:
+    /// the catalogue's agent WRITE forwards too, in sorted position, so a
+    /// proxied session can seed a spec instead of falling back to the HTTP twin.
+    #[test]
+    fn coord_upsert_credential_probe_spec_is_allowed_and_parses_from_source() {
+        assert!(coord_mcp_tool_is_allowed(
+            "coord_upsert_credential_probe_spec"
+        ));
+        assert!(
+            COORD_MCP_ALLOWED_TOOLS
+                .binary_search(&"coord_upsert_credential_probe_spec")
+                .is_ok(),
+            "membership is a binary_search, so the entry must sit in sorted position"
+        );
+        assert!(
+            !COORD_MCP_DELIBERATE_EXCLUSIONS.contains(&"coord_upsert_credential_probe_spec"),
+            "a tool cannot be both forwarded and deliberately excluded"
+        );
+        let parsed = working_tree_tool_policy();
+        assert_eq!(
+            parsed
+                .allowed
+                .iter()
+                .filter(|t| t.as_str() == "coord_upsert_credential_probe_spec")
+                .count(),
+            1,
+            "the parser must read the entry exactly once: {:?}",
+            parsed.allowed
+        );
+    }
+
     /// Plan `2026-11-02-publishing-state-is-unreadable-to-agents-and-to-anchors`
     /// Phase 1: coord#4238 put `coord_auto_publish_status` on coord's device
     /// floor; without this entry every runner-proxied session got `-32601`.
@@ -17731,6 +17717,85 @@ mod coord_mcp_body_gate_tests {
                 .iter()
                 .filter(|t| t.as_str() == "coord_auto_publish_status")
                 .count(),
+            1,
+            "the parser must read the entry exactly once: {:?}",
+            parsed.allowed
+        );
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+    }
+
+    /// Plan `2026-11-23-agents-can-publish-a-prompt-document-and-adopt-an-equal-upstream-copy`
+    /// Phase 3: the coord half of the same plan (not yet on coord main) grants
+    /// the agent publish and upstream-adopt tools on its device floor; without
+    /// these entries every runner-proxied session would get `-32601` for them.
+    /// Both are writes, and the proxy's classifier must say so (pinned below
+    /// through `operation_for_call`). Sorted ORDER is `allowlist_tables_are_sorted`'s
+    /// to pin: a `binary_search` over an unsorted slice is unspecified, so no
+    /// per-name assertion here can be relied on to catch a mis-sort.
+    #[test]
+    fn agent_publish_and_adopt_tools_are_allowed_and_parse_from_source() {
+        let parsed = working_tree_tool_policy();
+        for tool in [
+            "coord_publish_prompt_document",
+            "coord_adopt_upstream_prompt_document",
+        ] {
+            // Present at all (a linear scan, so a removed name is named as
+            // missing), then forwarded by the proxy's own membership check.
+            assert!(
+                COORD_MCP_ALLOWED_TOOLS.contains(&tool),
+                "{tool} is missing from COORD_MCP_ALLOWED_TOOLS"
+            );
+            assert!(coord_mcp_tool_is_allowed(tool), "{tool} must be forwarded");
+            assert_eq!(
+                crate::session::coord_transport_rung::operation_for_call("tools/call", Some(tool)),
+                crate::session::coord_transport_rung::OPERATION_WRITE,
+                "{tool} is a write and the proxy must classify it as one"
+            );
+            assert_eq!(
+                parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
+                1,
+                "the parser must read {tool} exactly once: {:?}",
+                parsed.allowed
+            );
+        }
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+    }
+
+    /// Plan `2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type`
+    /// Phase 4: the guard hook's unknown-agent report forwards, in sorted
+    /// position, is not a deliberate exclusion, passes the body gate, and the
+    /// comment above it does not hide it from the source-text parse.
+    #[test]
+    fn coord_agent_registry_observe_is_allowed_and_parses_from_source() {
+        let tool = "coord_agent_registry_observe";
+        assert!(coord_mcp_tool_is_allowed(tool));
+        assert!(
+            COORD_MCP_ALLOWED_TOOLS.binary_search(&tool).is_ok(),
+            "membership is a binary_search over the sorted table (order pinned by \
+             allowlist_tables_are_sorted)"
+        );
+        // It records an observed name, so it is a write; a later read prefix
+        // (e.g. `coord_agent_registry_`) must not reclassify it.
+        assert_eq!(
+            crate::session::coord_transport_rung::operation_for_call("tools/call", Some(tool)),
+            crate::session::coord_transport_rung::OPERATION_WRITE,
+            "{tool} is a write and the proxy must classify it as one"
+        );
+        assert!(
+            !coord_mcp_withholding_is_deliberate(tool),
+            "{tool} must not also be a deliberate exclusion"
+        );
+        assert!(
+            gate(serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":{"agent_name":"explore"}}
+            }))
+            .is_ok(),
+            "{tool} must be callable through the proxy"
+        );
+        let parsed = working_tree_tool_policy();
+        assert_eq!(
+            parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
             1,
             "the parser must read the entry exactly once: {:?}",
             parsed.allowed
@@ -17823,6 +17888,52 @@ mod coord_mcp_body_gate_tests {
                 1,
                 "the parser must read {tool} exactly once: {:?}",
                 parsed.allowed
+            );
+        }
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+    }
+
+    /// Plan `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished`
+    /// Phase 3: coord's intent-attestation pair forwards. Membership is a
+    /// `binary_search`, so an out-of-place entry would answer `-32601` while
+    /// this list reads as if it were open; sortedness is pinned by
+    /// `allowlist_tables_are_sorted`, not here. Each name passes the proxy's
+    /// body gate as a `tools/call`, is not also a deliberate exclusion, and is
+    /// read back exactly once by the source-text parser `build_drift` runs over
+    /// this file. The comments above the entries name the tools in backticks,
+    /// so they must not add a phantom.
+    /// Both are WRITES: the transport-rung classifier must not file either
+    /// under its read set.
+    #[test]
+    fn intent_attestation_tools_are_allowed_and_parse_from_source() {
+        let parsed = working_tree_tool_policy();
+        for tool in [
+            "coord_attest_intent_carried",
+            "coord_retract_intent_attestation",
+        ] {
+            assert!(coord_mcp_tool_is_allowed(tool), "{tool} must forward");
+            assert!(
+                !coord_mcp_withholding_is_deliberate(tool),
+                "{tool} must not also be a deliberate exclusion"
+            );
+            assert!(
+                gate(serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":tool,"arguments":{}}
+                }))
+                .is_ok(),
+                "{tool} must be callable through the proxy"
+            );
+            assert_eq!(
+                parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
+                1,
+                "the parser must read {tool} exactly once: {:?}",
+                parsed.allowed
+            );
+            assert_eq!(
+                crate::session::coord_transport_rung::operation_for_call("tools/call", Some(tool)),
+                crate::session::coord_transport_rung::OPERATION_WRITE,
+                "{tool} writes a pr_events row and must classify as a write"
             );
         }
         assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
@@ -18030,6 +18141,7 @@ mod coord_mcp_body_gate_tests {
             "coord_inbox",
             "coord_message_status",
             "coord_send_message",
+            "coord_sent_messages",
         ] {
             assert!(coord_mcp_tool_is_allowed(tool), "{tool} must forward");
             assert!(!coord_mcp_withholding_is_deliberate(tool));
@@ -19043,6 +19155,34 @@ mod coord_mcp_body_gate_tests {
                 }))
                 .is_ok(),
                 "{tool} must be callable through the proxy"
+            );
+        }
+    }
+
+    /// Plan `2026-12-02-machine-ci-quiesce-agent-runnable-and-census-backed`
+    /// Phase 2b: the maintenance-window twins and the host link are forwarded
+    /// (coord gates the `ci` lever on a verified notification), so a
+    /// runner-hosted agent can quiesce a machine's GitHub intake in one call.
+    /// Pinned by name, read by the trunk-policy parser too.
+    #[test]
+    fn maintenance_window_tools_are_forwarded() {
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("mcp_api.rs parses");
+        for tool in [
+            "coord_maintenance_window_open",
+            "coord_maintenance_window_update",
+            "coord_maintenance_window_close",
+            "coord_maintenance_window_status",
+            "coord_machine_link_ci_host",
+        ] {
+            assert!(coord_mcp_tool_is_allowed(tool), "{tool} must be forwarded");
+            assert!(
+                !coord_mcp_withholding_is_deliberate(tool),
+                "{tool} must not also read as a deliberate withholding"
+            );
+            assert!(
+                parsed.allows(tool) && !parsed.deliberately_excludes(tool),
+                "the trunk-policy parser must read {tool} as allowed"
             );
         }
     }
@@ -21349,6 +21489,25 @@ mod coord_provision_session_gate_tests {
         );
     }
 
+    /// Plan `2026-11-21-vision-capture-cannot-frame-a-websocket-transport-app`
+    /// Phase 1 (D5): `/health` carries `visionFrameSources` TWICE — under
+    /// `data` beside `buildId`, and at the root beside its mirror — both from
+    /// the frame-source module's one const, which names `websocket_relay`.
+    #[test]
+    fn the_health_handler_emits_vision_frame_sources_in_data_and_at_the_root() {
+        let region = crate::mcp_api::mcp_api_item_source("async fn health(")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let emit = "\"visionFrameSources\": crate::mcp::ui_bridge::vision_frame_source::VISION_FRAME_SOURCES";
+        assert_eq!(region.matches(emit).count(), 2, "{region}");
+        assert!(
+            crate::mcp::ui_bridge::vision_frame_source::VISION_FRAME_SOURCES
+                .contains(&"websocket_relay")
+        );
+    }
+
     /// Plan `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`
     /// Phase 1 (taken from qontinui-runner#2711): `/health` serves the
     /// finish-time repair count (same source-scan technique as the tests
@@ -21442,6 +21601,18 @@ mod coord_provision_session_gate_tests {
             region.contains(
                 "\"threadCeilings\": crate::resource_guard::thread_ceilings_health_json()"
             ),
+            "{region}"
+        );
+        // Plan 2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-
+        // creation-latency, Phase 4: the os-health readings, from the cell.
+        assert!(
+            region.contains("\"osHealth\": crate::os_health::health_json()"),
+            "{region}"
+        );
+        // Plan 2026-10-19-runner-ui-wedge-signal-…-process-spawns, Phase 0:
+        // `/health.runtimes` is the lag probe's only loopback reading.
+        assert!(
+            region.contains("\"runtimes\": qontinui_runner_lib::runtime_lag::runtime_lag_report()"),
             "{region}"
         );
     }
@@ -23599,6 +23770,692 @@ mod supervised_workers_health_tests {
             "create_router must not run a re-check pass outside the supervised loop"
         );
     }
+
+    /// Where a census row's needle sits in `create_router`.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Site {
+        /// The needle keys an inline spawn site (`tokio::spawn(` or a runtime
+        /// handle's `.spawn(`): it lies inside that spawn's body, and every
+        /// spawn site holds exactly one such needle.
+        Spawn,
+        /// The needle is a starter CALL (`::spawn_*(`, `::start_*(`,
+        /// `.spawn_*(`, `.start_*(`) whose task is started by the callee.
+        Call,
+    }
+
+    /// A census spawn site: `::spawn(` / `.spawn(` (tokio, `std::thread`, a
+    /// runtime `Handle`) or a word-boundary bare `spawn(` (a `use`-imported
+    /// spawn). `spawn_blocking(` and other `spawn_*(` starters do not match.
+    fn is_spawn_site(line: &str) -> bool {
+        line.contains("::spawn(")
+            || line.contains(".spawn(")
+            || line.match_indices("spawn(").any(|(at, _)| {
+                !line
+                    .get(..at)
+                    .unwrap_or_default()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
+            })
+    }
+
+    /// The body of the first `fn <name>(` item in `text`, at any indent (an
+    /// item in an inline module is indented): from its declaration line to
+    /// the first later line that is `}` at the declaration's indent. Comment
+    /// lines are dropped.
+    fn fn_item_body(text: &str, name: &str) -> Option<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let decl = format!("fn {name}(");
+        let start = lines.iter().position(|l| {
+            let t = l.trim_start();
+            let t = t
+                .strip_prefix("pub(crate) ")
+                .or(t.strip_prefix("pub "))
+                .unwrap_or(t);
+            let t = t.strip_prefix("async ").unwrap_or(t);
+            t.starts_with(&decl)
+        })?;
+        let indent: String = lines[start]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let close = format!("{indent}}}");
+        let len = lines[start..].iter().position(|l| *l == close)?;
+        Some(
+            lines[start..=start + len]
+                .iter()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// The census of every task `create_router` starts (plan
+    /// `2026-11-12-runner-create-router-starts-six-long-lived-loops-unsupervised`
+    /// Phase 0). Plan `2026-09-03-coord-row-get-panic-class-closed-by-lint-and-supervisor`
+    /// supervised the loops `main.rs` starts and never counted these, so a
+    /// panic ended them silently while `/health` read them as never started.
+    ///
+    /// Closed tables, every row a needle with a reason: `SUPERVISED` (under
+    /// `worker_supervisor`, listed on `/health`), `TASK_SUPERVISED` (under
+    /// `mcp::task_supervisor`), `ONE_SHOT`, `PER_EVENT` and `DEFERRED` (a
+    /// long-lived loop still on a bare spawn). A later phase that supervises a
+    /// loop moves its row from `DEFERRED` to `SUPERVISED` — an inline row's
+    /// needle then becomes the `::spawn_<role>(` call that replaced the body.
+    ///
+    /// Closure: every spawn site in the region (`::spawn(` / `.spawn(` / a
+    /// word-boundary bare `spawn(` — `tokio::spawn`, `std::thread::spawn`, a
+    /// runtime `Handle`'s spawn, or a `use`-imported one) holds exactly one
+    /// `Site::Spawn` needle; every `::spawn_*(` / `::start_*(` / `.spawn_*(` /
+    /// `.start_*(` / `.start(` / `::start(` call (and an unqualified
+    /// `spawn_*(` / `start_*(`) is covered by as many rows as it has
+    /// occurrences; every needle is found exactly once (a moved or renamed
+    /// region goes red instead of passing with nothing counted); registry names
+    /// are unique.
+    ///
+    /// The census boundary — what this test does NOT see:
+    /// - a starter named some other way (not `spawn` / `start` / `spawn_*` /
+    ///   `start_*`, qualified or bare, and not a spawn written inline in the
+    ///   region);
+    /// - tasks a callee starts beneath a classified row:
+    ///   `WrapperState::new_default`'s `spawn_health_loop` / `spawn_idle_reaper`
+    ///   (`wrappers/manager.rs`), the trigger service's nested bridge loop
+    ///   (`trigger_system/service.rs`), the per-device one-shot
+    ///   `pairing::spawn_token_fetch` inside `usb.adb_scanner`'s body
+    ///   (`mcp/transport/usb_scanner.rs`), which left this region when Phase 1
+    ///   moved that body out of it, and the browse `std::thread` that
+    ///   `MdnsScanner::start` (`mcp/discovery/mdns_scanner.rs`) spawns — that
+    ///   call itself IS counted, as the DEFERRED `mdns_scanner.browse_thread`
+    ///   row;
+    /// - the loops `main.rs` starts, classified by `worker_supervisor`'s own
+    ///   `every_phase4_entry_point_is_classified` (its DEFERRED set).
+    ///
+    /// When plan
+    /// `2026-10-04-runner-mcp-api-rs-holds-the-http-composition-root-health-and-five-proxies-in-one-file`
+    /// Phase 7b moves the boot spawns into `router/boot_tasks.rs`, this census
+    /// moves with them and reads `boot_tasks::spawn_all` instead.
+    #[test]
+    fn every_create_router_boot_task_is_classified() {
+        const PHASE2: &str = "migration target of plan \
+            2026-11-12-runner-create-router-starts-six-long-lived-loops-unsupervised Phase 2";
+
+        // (site, needle in create_router, file under src/, entry fn signature
+        // at column 0, worker_supervisor registry name).
+        const SUPERVISED: &[(Site, &str, &str, &str, &str)] = &[
+            (
+                Site::Call,
+                "crate::mcp::sdk_client::spawn_stored_bearer_recheck(",
+                "mcp/sdk_client.rs",
+                "pub fn spawn_stored_bearer_recheck(",
+                "sdk_client.stored_bearer_recheck",
+            ),
+            (
+                Site::Call,
+                "crate::mcp::transport::usb_scanner::spawn_adb_scanner(",
+                "mcp/transport/usb_scanner.rs",
+                "pub fn spawn_adb_scanner(",
+                "usb.adb_scanner",
+            ),
+            (
+                Site::Call,
+                "crate::mcp::physical_device::spawn_health_monitor(",
+                "mcp/physical_device.rs",
+                "pub fn spawn_health_monitor(",
+                "physical_device.health_monitor",
+            ),
+            (
+                Site::Call,
+                "crate::mcp::discovery::cloud_registry::spawn_registry_poller(",
+                "mcp/discovery/cloud_registry.rs",
+                "pub fn spawn_registry_poller(",
+                "cloud_registry.poller",
+            ),
+            (
+                Site::Call,
+                "crate::mcp::cascade::spawn_buffer_task(",
+                "mcp/cascade.rs",
+                "pub fn spawn_buffer_task(",
+                "cascade.buffer",
+            ),
+        ];
+        // (site, needle, reason).
+        const TASK_SUPERVISED_REASON: &str =
+            "under mcp::task_supervisor — restarts on panic or return, no /health registry";
+        const TASK_SUPERVISED: &[(Site, &str, &str)] = &[
+            (
+                Site::Spawn,
+                "crate::mcp::backend_relay::commands::auto_start_cloud_relay(",
+                TASK_SUPERVISED_REASON,
+            ),
+            (
+                Site::Spawn,
+                "crate::mcp::device_jwt_refresher::commands::auto_start_device_jwt_refresher(",
+                TASK_SUPERVISED_REASON,
+            ),
+            (
+                Site::Spawn,
+                "crate::mcp::fleet_policy_poller::commands::auto_start_fleet_policy_poller(",
+                TASK_SUPERVISED_REASON,
+            ),
+            (
+                Site::Spawn,
+                "crate::mcp::session_message_poller::commands::auto_start_session_message_poller(",
+                TASK_SUPERVISED_REASON,
+            ),
+        ];
+        // (site, needle, reason). Each runs once at boot and ends.
+        const ONE_SHOT: &[(Site, &str, &str)] = &[
+            (
+                Site::Spawn,
+                "crate::wrappers::WrapperState::new_default()",
+                "one-shot WrapperState bootstrap into a OnceCell (its own loops are outside \
+                 the census boundary)",
+            ),
+            (
+                Site::Spawn,
+                "crate::ui_bridge_invoke_probe::probe_allowlist_wire_contracts(",
+                "one-shot UI Bridge invoke wire-contract probe after the frontend mounts",
+            ),
+            (
+                Site::Spawn,
+                "crate::unified_workflow_executor::resume_interrupted_workflows(",
+                "one pass over interrupted unified workflows; never supervise — a re-run \
+                 would resume a workflow twice",
+            ),
+            (
+                Site::Spawn,
+                "crate::commands::ai_session::resume_ai_sessions(",
+                "bounded retry; never supervise — resume is not idempotent",
+            ),
+            (
+                Site::Spawn,
+                "crate::coord_mcp::log_rotation_log_path_once()",
+                "one-shot coord-mcp nonce restore and session-config reconcile",
+            ),
+            (
+                Site::Call,
+                "tokio::task::spawn_blocking(crate::coord_mcp::warm_stdio_shim_probe)",
+                "one-shot blocking warm of the stdio-shim selftest cache",
+            ),
+            (
+                Site::Call,
+                "tokio::task::spawn_blocking(move || {",
+                "one-shot blocking census of on-disk .mcp.json configs, awaited by the restore",
+            ),
+            (
+                Site::Call,
+                "tokio::task::spawn_blocking(session_reconcile)",
+                "awaited one-shot blocking reconcile of the session .mcp.json configs (reads \
+                 each config and may run bounded git spawns for the workdir-artifact exclude)",
+            ),
+            (
+                Site::Call,
+                "tokio::task::spawn_blocking(root_reconcile)",
+                "awaited one-shot blocking reconcile of the root .mcp.json config",
+            ),
+            (
+                Site::Call,
+                "let reaped = spawn_blocking_tracked(",
+                "awaited blocking reap of stale session-restore configs (unqualified \
+                 wedge_diagnostics helper)",
+            ),
+            (
+                Site::Spawn,
+                "crate::mcp::web_backend_workflows::sync_workflows_from_backend(",
+                "one-shot workflow sync from the web backend",
+            ),
+            (
+                Site::Spawn,
+                "crate::agent_commands::publish_defaults::publish_embedded_defaults_once()",
+                "one-shot publish of the embedded command defaults",
+            ),
+            (
+                Site::Spawn,
+                ".cleanup_old_audit_events(",
+                "one-shot audit-event retention cleanup",
+            ),
+        ];
+        // (site, needle, reason). Spawned from a Tauri event listener per
+        // event, not at boot.
+        const PER_EVENT: &[(Site, &str, &str)] = &[
+            (
+                Site::Spawn,
+                "crate::mcp::ui_bridge::handle_ui_bridge_response(",
+                "per-response delivery task from the UI Bridge response listener",
+            ),
+            (
+                Site::Spawn,
+                "\"UI Bridge invoke: response for unknown request_id {} (likely timed out)\"",
+                "per-response delivery task from the invoke-proxy listener",
+            ),
+            (
+                Site::Spawn,
+                "store.deliver(&window_label, &request_id, response)",
+                "per-response delivery task from the page/evaluate listener",
+            ),
+            (
+                Site::Spawn,
+                "\"scenarios/current: response for unknown request_id {} (likely timed out)\"",
+                "per-response delivery task from the scenarios/current projection listener",
+            ),
+        ];
+        // (site, needle, planned registry name, reason). Long-lived loops
+        // still on a bare spawn: a panic ends them silently.
+        const DEFERRED: &[(Site, &str, &str, &str)] = &[
+            (
+                Site::Spawn,
+                "crate::helper_tasks::poller::run_forever()",
+                "helper_tasks.poller",
+                PHASE2,
+            ),
+            (
+                Site::Spawn,
+                "cleanup_registry.cleanup_stale(&cleanup_db)",
+                "file_registry.stale_sweep",
+                PHASE2,
+            ),
+            (
+                Site::Spawn,
+                "crate::mcp::discovery::mdns_scanner::MdnsScanner::new()",
+                "mdns_scanner.events",
+                PHASE2,
+            ),
+            (
+                Site::Call,
+                "scanner.start(event_tx)",
+                "mdns_scanner.browse_thread",
+                "MdnsScanner::start spawns a bare std::thread that drains the mdns-sd browse \
+                 receiver into event_tx for the life of the process; a panic in it ends LAN \
+                 discovery silently (event_tx drops with it, so the mdns_scanner.events task \
+                 then returns too). \
+                 worker_supervisor supervises tokio tasks, not threads, so this needs its own \
+                 design — not one-shot, not supervised",
+            ),
+            (
+                Site::Call,
+                "crate::util::egress_context::spawn_baseline_logger()",
+                "egress_context.baseline_logger",
+                PHASE2,
+            ),
+            (
+                Site::Call,
+                "crate::mcp::app_registry::spawn_sweeper(",
+                "app_registry.sweeper",
+                PHASE2,
+            ),
+            (
+                Site::Call,
+                "crate::canonical_corpus::start_refresh_loop()",
+                "canonical_corpus.refresh_loop",
+                PHASE2,
+            ),
+            (
+                Site::Call,
+                "crate::coord_mcp::start_stale_breadcrumb_sweep(",
+                "coord_mcp.stale_breadcrumb_sweep",
+                PHASE2,
+            ),
+            (
+                Site::Call,
+                "crate::zombie_sweep::start_zombie_sweep(",
+                "zombie_sweep.task_run_sweep",
+                PHASE2,
+            ),
+            (
+                Site::Spawn,
+                "crate::trigger_system::start_trigger_service(",
+                "trigger_system.service",
+                "needs its own restart-safety read: start() takes its event_rx once, the \
+                 TRIGGER_SERVICE latch makes a rebuilt start a no-op, and \
+                 register_all_watchers would register twice",
+            ),
+        ];
+
+        let region_text = crate::mcp_api::mcp_api_item_source("fn create_router(")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines: Vec<&str> = region_text.lines().collect();
+
+        // Every row, flattened: (table, site, needle).
+        let mut rows: Vec<(&str, Site, &str)> = Vec::new();
+        rows.extend(SUPERVISED.iter().map(|r| ("SUPERVISED", r.0, r.1)));
+        rows.extend(
+            TASK_SUPERVISED
+                .iter()
+                .map(|r| ("TASK_SUPERVISED", r.0, r.1)),
+        );
+        rows.extend(ONE_SHOT.iter().map(|r| ("ONE_SHOT", r.0, r.1)));
+        rows.extend(PER_EVENT.iter().map(|r| ("PER_EVENT", r.0, r.1)));
+        rows.extend(DEFERRED.iter().map(|r| ("DEFERRED", r.0, r.1)));
+
+        let mut violations: Vec<String> = Vec::new();
+
+        // Non-vacuity: every needle sits exactly once in the region, on one line.
+        let mut needle_line: Vec<Option<usize>> = Vec::new();
+        for (table, _, needle) in &rows {
+            let count = region_text.matches(needle).count();
+            if count != 1 {
+                violations.push(format!(
+                    "{table} needle `{needle}` occurs {count} times in create_router (want \
+                     exactly 1) — re-classify the row"
+                ));
+            }
+            needle_line.push(lines.iter().position(|l| l.contains(needle)));
+        }
+
+        // Spawn sites: a line holding `::spawn(` or `.spawn(` (tokio, a
+        // std::thread, a runtime `Handle`) or a word-boundary bare `spawn(` (a
+        // `use`-imported one). Its body runs to the next line at the same
+        // indent that closes it (rustfmt shape); a site whose line ends in `;`
+        // is one line long.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if !is_spawn_site(line) {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            let end = if line.trim_end().ends_with(';') {
+                i
+            } else {
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .find(|(_, l)| {
+                        let t = l.trim_start();
+                        l.len() - t.len() == indent && (t.starts_with('}') || t.starts_with(')'))
+                    })
+                    .map(|(j, _)| j)
+                    .unwrap_or(lines.len() - 1)
+            };
+            spans.push((i, end));
+        }
+        // Each Site::Spawn needle belongs to the innermost span holding it;
+        // each span must own exactly one.
+        let mut owned: Vec<Vec<&str>> = vec![Vec::new(); spans.len()];
+        for ((table, site, needle), at) in rows.iter().zip(&needle_line) {
+            if *site != Site::Spawn {
+                continue;
+            }
+            let Some(at) = *at else { continue };
+            match spans
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, e))| *s <= at && at <= *e)
+                .max_by_key(|(_, (s, _))| *s)
+            {
+                Some((k, _)) => owned[k].push(needle),
+                None => violations.push(format!(
+                    "{table} needle `{needle}` is Site::Spawn but sits in no spawn body"
+                )),
+            }
+        }
+        for ((start, _), needles) in spans.iter().zip(&owned) {
+            if needles.len() != 1 {
+                violations.push(format!(
+                    "spawn site `{}` holds {} classified Site::Spawn needles {needles:?} (want \
+                     exactly 1) — classify it in a census table",
+                    lines[*start].trim(),
+                    needles.len()
+                ));
+            }
+        }
+        let spawn_rows = rows.iter().filter(|r| r.1 == Site::Spawn).count();
+        if spans.len() != spawn_rows {
+            violations.push(format!(
+                "create_router holds {} spawn sites ({} `tokio::spawn(`) but the census keys {} \
+                 Site::Spawn rows",
+                spans.len(),
+                region_text.matches("tokio::spawn(").count(),
+                spawn_rows
+            ));
+        }
+
+        // A `start` with no suffix is a starter too: `MdnsScanner::start`
+        // spawns a std::thread. Counted like the suffixed tokens below.
+        let mut tokens: std::collections::BTreeMap<String, usize> = Default::default();
+        for token in [".start(", "::start("] {
+            let count = region_text.matches(token).count();
+            if count > 0 {
+                tokens.insert(token.to_string(), count);
+            }
+        }
+
+        // Starter calls: each distinct `::spawn_x(` / `::start_x(` /
+        // `.spawn_x(` / `.start_x(` token is covered by as many rows as it
+        // occurs.
+        for prefix in ["::spawn_", "::start_", ".spawn_", ".start_"] {
+            for (at, _) in region_text.match_indices(prefix) {
+                let rest = region_text.get(at + prefix.len()..).unwrap_or_default();
+                let ident_len = rest
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(rest.len());
+                if ident_len > 0 && rest.get(ident_len..).is_some_and(|r| r.starts_with('(')) {
+                    let token = format!("{prefix}{}(", rest.get(..ident_len).unwrap_or_default());
+                    *tokens.entry(token).or_default() += 1;
+                }
+            }
+        }
+        // Unqualified starter calls too — a `use`-imported `spawn_x(` /
+        // `start_x(` would otherwise start a task the census never counts.
+        // Keyed by the bare `spawn_x(` token; only a row whose needle names it
+        // unqualified covers it.
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut bare: std::collections::BTreeMap<String, usize> = Default::default();
+        for prefix in ["spawn_", "start_"] {
+            for (at, _) in region_text.match_indices(prefix) {
+                let before = region_text
+                    .get(..at)
+                    .unwrap_or_default()
+                    .chars()
+                    .next_back();
+                if before.is_some_and(|c| is_ident(c) || c == ':' || c == '.') {
+                    continue;
+                }
+                let rest = region_text.get(at + prefix.len()..).unwrap_or_default();
+                let ident_len = rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
+                if ident_len > 0 && rest.get(ident_len..).is_some_and(|r| r.starts_with('(')) {
+                    let token = format!("{prefix}{}(", rest.get(..ident_len).unwrap_or_default());
+                    *bare.entry(token).or_default() += 1;
+                }
+            }
+        }
+        let names_bare = |needle: &str, token: &str| {
+            needle.match_indices(token).any(|(at, _)| {
+                !needle
+                    .get(..at)
+                    .unwrap_or_default()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_ident(c) || c == ':' || c == '.')
+            })
+        };
+        for (token, count) in &bare {
+            let covered = rows.iter().filter(|r| names_bare(r.2, token)).count();
+            if covered != *count {
+                violations.push(format!(
+                    "unqualified starter call `{token}` occurs {count} times in create_router but \
+                     {covered} census rows name it — classify it"
+                ));
+            }
+        }
+        for (token, count) in &tokens {
+            let covered = rows.iter().filter(|r| r.2.contains(token.as_str())).count();
+            if covered != *count {
+                violations.push(format!(
+                    "starter call `{token}` occurs {count} times in create_router but {covered} \
+                     census rows name it — classify it"
+                ));
+            }
+        }
+
+        // SUPERVISED: the entry fn goes through worker_supervisor under its
+        // registry name and holds no bare spawn — by the same spawn-site
+        // predicate as the region scan, over every line of the entry fn
+        // (including a factory closure written inline in it). A factory or run
+        // body that lives in a SEPARATE fn the entry fn calls is outside this
+        // check.
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (_, needle, file, signature, name) in SUPERVISED {
+            let fn_name = signature
+                .trim_start_matches("pub fn ")
+                .split('(')
+                .next()
+                .unwrap_or_default();
+            if !needle.ends_with(&format!("{fn_name}(")) {
+                violations.push(format!(
+                    "SUPERVISED needle `{needle}` does not call the entry fn `{fn_name}`"
+                ));
+            }
+            let path = src_root.join(file);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let file_lines: Vec<&str> = text.lines().collect();
+            let Some(start) = file_lines.iter().position(|l| l.starts_with(signature)) else {
+                violations.push(format!(
+                    "{file}: no column-0 line starts with `{signature}`"
+                ));
+                continue;
+            };
+            let Some(len) = file_lines[start..].iter().position(|l| *l == "}") else {
+                violations.push(format!("{file}: `{signature}` never closes at column 0"));
+                continue;
+            };
+            let entry = file_lines[start..=start + len]
+                .iter()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !entry.contains("spawn_supervised") {
+                violations.push(format!(
+                    "{file} `{signature}` does not go through worker_supervisor::spawn_supervised*"
+                ));
+            }
+            if let Some(site) = entry.lines().find(|l| is_spawn_site(l)) {
+                violations.push(format!(
+                    "{file} `{signature}` holds a bare spawn: `{}`",
+                    site.trim()
+                ));
+            }
+            // The name as a literal in the entry fn, or a `const X: &str =
+            // "<name>";` in the file whose X the entry fn uses.
+            let literal = format!("\"{name}\"");
+            let via_const = file_lines.iter().any(|l| {
+                let Some((head, tail)) = l.split_once(": &str = ") else {
+                    return false;
+                };
+                let Some(ident) = head.split_whitespace().last() else {
+                    return false;
+                };
+                head.split_whitespace().any(|w| w == "const")
+                    && tail.trim_end() == format!("{literal};")
+                    && entry.contains(ident)
+            });
+            if !entry.contains(&literal) && !via_const {
+                violations.push(format!(
+                    "{file} `{signature}` does not name registry worker {literal} (literally or \
+                     through a `const …: &str = {literal};` in the file)"
+                ));
+            }
+        }
+
+        // TASK_SUPERVISED: each row's `auto_start_*` fn (an indented item in
+        // the file's `commands` module) still calls its start fn, and that
+        // column-0 start fn still starts the worker through
+        // mcp::task_supervisor — read from the two extracted item bodies, not
+        // the whole file, so a row cannot go on claiming supervision after the
+        // path drops it while some other fn in the file keeps the call.
+        // (file, auto_start fn, start fn it calls).
+        const TASK_SUPERVISED_PATHS: &[(&str, &str, &str)] = &[
+            (
+                "mcp/backend_relay.rs",
+                "auto_start_cloud_relay",
+                "start_relay",
+            ),
+            (
+                "mcp/device_jwt_refresher.rs",
+                "auto_start_device_jwt_refresher",
+                "start_refresher",
+            ),
+            (
+                "mcp/fleet_policy_poller.rs",
+                "auto_start_fleet_policy_poller",
+                "start_poller",
+            ),
+            (
+                "mcp/session_message_poller.rs",
+                "auto_start_session_message_poller",
+                "start_poller",
+            ),
+        ];
+        for (_, needle, _) in TASK_SUPERVISED {
+            if !TASK_SUPERVISED_PATHS
+                .iter()
+                .any(|(_, auto_start, _)| needle.ends_with(&format!("::{auto_start}(")))
+            {
+                violations.push(format!(
+                    "TASK_SUPERVISED needle `{needle}` has no TASK_SUPERVISED_PATHS row"
+                ));
+            }
+        }
+        for (file, auto_start, start_fn) in TASK_SUPERVISED_PATHS {
+            let path = src_root.join(file);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let Some(auto_body) = fn_item_body(&text, auto_start) else {
+                violations.push(format!("{file}: no `fn {auto_start}(` item"));
+                continue;
+            };
+            if !auto_body.contains(&format!(" {start_fn}(")) {
+                violations.push(format!(
+                    "{file} `{auto_start}` no longer calls `{start_fn}(` — its TASK_SUPERVISED \
+                     row is stale; re-classify it"
+                ));
+            }
+            match fn_item_body(&text, start_fn) {
+                Some(start_body) if start_body.contains("task_supervisor::spawn_supervised(") => {}
+                Some(_) => violations.push(format!(
+                    "{file} `{start_fn}` no longer calls task_supervisor::spawn_supervised — the \
+                     TASK_SUPERVISED row for `{auto_start}` is stale; re-classify it"
+                )),
+                None => violations.push(format!("{file}: no `fn {start_fn}(` item")),
+            }
+        }
+
+        // Registry names are unique: two loops on one key fold into one row.
+        let mut names: Vec<&str> = SUPERVISED
+            .iter()
+            .map(|r| r.4)
+            .chain(DEFERRED.iter().map(|r| r.2))
+            .collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        if names.len() != total {
+            violations.push("duplicate registry name across SUPERVISED/DEFERRED".to_string());
+        }
+        for (table, _, reason) in TASK_SUPERVISED
+            .iter()
+            .map(|r| ("TASK_SUPERVISED", r.1, r.2))
+            .chain(ONE_SHOT.iter().map(|r| ("ONE_SHOT", r.1, r.2)))
+            .chain(PER_EVENT.iter().map(|r| ("PER_EVENT", r.1, r.2)))
+            .chain(DEFERRED.iter().map(|r| ("DEFERRED", r.1, r.3)))
+        {
+            if reason.trim().is_empty() {
+                violations.push(format!("{table} row has no reason"));
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "create_router boot-task census drifted:\n{}",
+            violations.join("\n")
+        );
+    }
 }
 
 /// `/health` `uiBridgeBinding` (plan
@@ -24030,9 +24887,60 @@ mod provision_probe_tests {
 
     /// A home directory is not a git work tree, and `~/.claude/agents` holds the
     /// operator's own hand-authored definitions. The git guard cannot catch it.
+    ///
+    /// Hardened against env races (finding `70008d38`, plan
+    /// `2026-11-22-vision-capture-websocket-follow-ups` Phase 3). The test and
+    /// the handler each call `dirs::home_dir()`, and the test used to run
+    /// outside the env lock. On a target where `dirs` reads `HOME`, an
+    /// env-mutating sibling fixture could repoint it between the two reads.
+    /// Now the whole body holds `env_lock()` (through an `IsolatedAmbient`), so
+    /// no fixture can move it between them, and the test resolves the home
+    /// directory the way the handler does, under that lock, and probes exactly
+    /// that. This removes the one race the test itself could have. It is NOT a
+    /// confirmed cause of the recorded failure: that failure's panic named a
+    /// `qontinui-ambient-deflected` path, which is not a HOME value, and on
+    /// Windows `dirs` does not read the environment at all (below).
+    ///
+    /// Where `dirs::home_dir()` reads `HOME` (every non-Windows target), the
+    /// fixture also makes it a known, empty temp dir, and the test asserts that
+    /// as a precondition. On Windows it does NOT: `dirs` answers from the
+    /// `FOLDERID_Profile` known folder, which ignores the `USERPROFILE` the
+    /// fixture sets (measured 2026-11-23: it returned the real profile inside
+    /// the fixture). That answer does not come from the process environment, so
+    /// no sibling fixture can change it and it needs no lock.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_home_directory_is_refused() {
-        let Some(home) = dirs::home_dir() else { return };
+        let _lock = crate::test_env::env_lock();
+        // The fixture's home dir is a `tempfile::tempdir()`; the handler's git
+        // guard runs BEFORE its home guard, so that dir must sit outside every
+        // work tree or the refusal this test asserts is never reached.
+        let outside = tempdir_outside_any_work_tree();
+        let tmp_keys = crate::test_env::EnvVarRestore::capture(&["TMPDIR", "TMP", "TEMP"]);
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            std::env::set_var(key, outside.path());
+        }
+        let ambient = crate::test_env::IsolatedAmbient::new();
+        drop(tmp_keys);
+
+        // Resolved exactly as the handler resolves it, under the same lock.
+        let home = dirs::home_dir()
+            .and_then(|h| std::fs::canonicalize(h).ok())
+            .expect("a home directory resolves (the handler's guard needs one to run)");
+        #[cfg(not(windows))]
+        assert_eq!(
+            home,
+            std::fs::canonicalize(ambient.dir()).expect("the fixture's dir canonicalizes"),
+            "precondition: dirs::home_dir() must resolve to the fixture's HOME, or this \
+             test probes a home directory the fixture does not control"
+        );
+        #[cfg(windows)]
+        let _ = &ambient;
+        assert!(
+            enclosing_git_work_tree(&home).is_none(),
+            "precondition: the home directory {home:?} must sit outside any git work tree, \
+             or the handler's git guard answers before its home guard"
+        );
+
         let (status, body) = probe(&home.display().to_string()).await;
         assert_eq!(
             status,

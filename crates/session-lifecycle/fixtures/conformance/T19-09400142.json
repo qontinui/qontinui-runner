@@ -1,0 +1,67 @@
+{
+ "id": "T19",
+ "cell": "09400142",
+ "title": "finished-criteria's motivating case: five green PRs gated on merge: Close after g (no babysitting)",
+ "source": {
+  "kind": "measured",
+  "sessions": [
+   "09400142"
+  ],
+  "row": "| T19 | `09400142` (the `finished-criteria` motivating case): five green PRs, gated | Close after g (no babysitting) | treat `Pending{merge}` as owed |",
+  "facts": {},
+  "files": [
+   {
+    "path": "fixtures/sessions/gaps14d_T.json",
+    "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+   },
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "items": [
+  {
+   "id": "pr-1",
+   "kind": "pr_watch",
+   "state": "pending"
+  },
+  {
+   "id": "pr-2",
+   "kind": "pr_watch",
+   "state": "pending"
+  },
+  {
+   "id": "pr-3",
+   "kind": "pr_watch",
+   "state": "pending"
+  },
+  {
+   "id": "pr-4",
+   "kind": "pr_watch",
+   "state": "pending"
+  },
+  {
+   "id": "pr-5",
+   "kind": "pr_watch",
+   "state": "pending"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "TreatPendingMergeAsOwed"
+   ],
+   "why": "Pending{merge} read as owed: the finished author is withdrawn to babysit"
+  }
+ ]
+}

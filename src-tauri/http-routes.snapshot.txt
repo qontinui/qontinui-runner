@@ -82,6 +82,7 @@ DELETE /ui-bridge/sdk/render-log handle_clear_render_log
 DELETE /unified-workflows/{id} delete_unified_workflow
 DELETE /wrappers/{id} uninstall_wrapper
 DELETE /wrappers/{id}/credentials/{name} delete_credential
+FALLBACK <closure>
 FALLBACK not_found_handler
 GET /__debug/wedge-ui-thread wedge_status_handler
 GET /action-log/view get_action_log_view_endpoint
@@ -302,6 +303,7 @@ GET /meta-optimizer/recommendations get_recommendations_handler
 GET /meta-optimizer/reflection-fixes get_reflection_fixes_handler
 GET /meta-optimizer/runs get_optimizer_runs_handler
 GET /meta-optimizer/span-events list_span_events_handler
+GET /model-gateway get_model_gateway
 GET /models list_models
 GET /models/disk-usage get_models_disk_usage
 GET /models/{model_id} get_model_status
@@ -422,6 +424,7 @@ GET /screenshots/list list_screenshots_endpoint
 GET /security/audit/events get_audit_events
 GET /security/audit/summary get_audit_summary
 GET /session-briefing session_briefing_handler
+GET /session-messages/pending-view pending_view_handler
 GET /session-repository list_handler
 GET /session-repository/unfinished unfinished_handler
 GET /session-repository/{id} detail_handler
@@ -433,8 +436,10 @@ GET /sessions/idle-status idle_status
 GET /sessions/policy-context-stats policy_context_stats
 GET /sessions/transcript-coverage transcript_coverage
 GET /sessions/tree-resets list_tree_resets
+GET /sessions/{id} get_session
 GET /sessions/{id}/latest-review get_latest_review_for_session
 GET /sessions/{id}/policy-context policy_context
+GET /sessions/{id}/stop-reason get_stop_reason
 GET /sessions/{id}/touched-files get_touched_files
 GET /sessions/{id}/transcript get_transcript
 GET /sessions/{session_id}/file-changes file_changes_handler
@@ -531,6 +536,7 @@ GET /task-runs/{id}/verification-phase-results get_task_run_verification_phase_r
 GET /task-runs/{id}/verification-results get_task_run_verification_results
 GET /task-runs/{id}/workflow-state get_workflow_state
 GET /tenant/active get_active_tenant
+GET /terminal-layout terminal_layout_handler
 GET /terminal-pages list_terminal_pages_handler
 GET /terminals list_terminals_handler
 GET /terminals/transport-stats get_transport_stats_handler
@@ -944,6 +950,7 @@ MERGE memory_consolidation_api::routes
 MERGE meta_optimizer_api::routes
 MERGE misc::routes
 MERGE misc::routes
+MERGE model_gateway_read::routes
 MERGE models::routes
 MERGE monitors::routes
 MERGE network::routes
@@ -1010,6 +1017,7 @@ MERGE task_runs::routes
 MERGE tauri_audit::routes
 MERGE tauri_proxy::routes
 MERGE tenant::routes
+MERGE terminal_layout::routes
 MERGE terminals::routes
 MERGE terminals::routes
 MERGE test_fixtures::routes
@@ -1344,7 +1352,7 @@ POST /task-runs/{id}/rename rename_task_run
 POST /task-runs/{id}/resume resume_task_run_http
 POST /task-runs/{id}/stop stop_task_run
 POST /task-runs/{id}/unpause unpause_task_run
-POST /terminals create_terminal_handler
+POST /terminals create_terminal_detached
 POST /terminals/transport-stats reset_transport_stats_handler
 POST /terminals/{id}/move move_terminal_handler
 POST /terminals/{id}/resize resize_terminal_handler
@@ -1714,8 +1722,10 @@ POST /ui-bridge/test/force-identity-evidence force_identity_evidence_handler
 POST /ui-bridge/test/inject-errors inject_errors_handler
 POST /ui-bridge/test/inject-session inject_session_handler
 POST /ui-bridge/test/list-lifecycle-open list_lifecycle_open_handler
+POST /ui-bridge/test/open-bound-terminal open_bound_terminal_handler
 POST /ui-bridge/test/seed-error-scenario seed_error_scenario_handler
 POST /ui-bridge/test/seed-lifecycle-store seed_lifecycle_store_handler
+POST /ui-bridge/test/seed-pending-message seed_pending_message_handler
 POST /ui-bridge/test/seed-terminal-scenario seed_scenario_handler
 POST /ui-bridge/vision/analyze vision_analyze_handler
 POST /ui-bridge/vision/annotate vision_annotate_handler

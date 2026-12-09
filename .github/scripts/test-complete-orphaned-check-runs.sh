@@ -4,7 +4,8 @@
 # copy, by qontinui-runner's clippy-tiers.yml (clippy-diff). No network: a stub
 # `gh` first on PATH serves fixture responses written by each case, and logs
 # every call. The backoff sleep is injected (COMPLETE_ORPHANS_SLEEP), so the
-# retry cases cost no wall time and the sleeps they asked for are asserted.
+# retry cases cost no wall time (the per-call-timeout case still spends its
+# real call timeout) and the sleeps they asked for are asserted.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +33,8 @@ fi
 # 599. A response file's first line is the HTTP status, the rest is the body.
 # A non-2xx status prints gh's own error shape, "gh: ... (HTTP <code>)", on
 # stderr and exits 1, as the real gh does; the status `neterr` prints a
-# transport error with no HTTP status at all.
+# transport error with no HTTP status at all. The status `hang` sleeps 30 s,
+# longer than any case's call timeout, so only that timeout ends it.
 mkdir -p "$W/stub"
 cat >"$W/stub/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -63,7 +65,7 @@ if [ ! -f "$resp" ]; then
   exit 1
 fi
 code="$(head -n 1 "$resp")"
-[ "$code" = hang ] && { sleep 3; exit 0; }
+[ "$code" = hang ] && exec sleep 30
 tail -n +2 "$resp"
 case "$code" in
   2??) exit 0 ;;
@@ -608,7 +610,13 @@ fresh hang
 respond GET "$(list_path 1)" 1 hang ''
 respond GET "$(list_path 1)" default 200 "$(page_body 1 321,in_progress)"
 orphan 321
-run COMPLETE_ORPHANS_CALL_TIMEOUT=1
+# COMPLETE_ORPHANS_CALL_TIMEOUT bounds every gh call in the run, not only the
+# hung one, so it must outlast an ordinary stub call on a slow CI host. At the
+# old 1 s timeout a second listing call also timed out (qontinui-coord CI job
+# 140839368296, sleeps '2 5'). Only the timeout ends the hang. Any other call
+# that reaches 5 s, or a hung call whose start-up alone reaches 5 s before the
+# stub counts it, still fails this case.
+run COMPLETE_ORPHANS_CALL_TIMEOUT=5
 if [ "$RC" -eq 0 ] && patched 321 && [ "$(sleeps)" = "2" ] && ! warned \
   && printf '%s\n' "$OUT" | grep -q 'listing .* failed (HTTP none): retry 1/3'; then
   ok "a gh call past the per-call timeout is retried"
