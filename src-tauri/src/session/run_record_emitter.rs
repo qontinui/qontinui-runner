@@ -78,7 +78,7 @@
 //! here can fail the store write that triggered it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -639,28 +639,66 @@ pub struct AgenticRunLedger {
 
 impl AgenticRunLedger {
     pub fn open(path: Option<PathBuf>) -> Self {
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<HashMap<String, AgenticRun>>(&s).ok())
-            .unwrap_or_default();
+        let map = path.as_deref().map(Self::load).unwrap_or_default();
         Self {
             path,
             map: Mutex::new(map),
         }
     }
 
+    /// The ledger stored at `path`. A missing file is a first boot. One that
+    /// EXISTS but cannot be read or parsed is a LOST ledger: every `run_seq` it
+    /// held restarts at 1 and collides with coord's
+    /// `(tenant, device, session, run_seq)` key, so it is logged, never silent.
+    fn load(path: &Path) -> HashMap<String, AgenticRun> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "run_record_emitter: agentic run ledger unreadable — starting empty \
+                     (run_seq restarts at 1 for every session it held)"
+                );
+                return HashMap::new();
+            }
+        };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "run_record_emitter: agentic run ledger is not valid JSON — starting empty \
+                 (run_seq restarts at 1 for every session it held)"
+            );
+            HashMap::new()
+        })
+    }
+
+    /// Write the whole ledger, atomically and durably ([`crate::fs_atomic`]: a
+    /// synced temp file renamed over the target, with the Windows rename retry).
+    /// A map that cannot be serialized writes NOTHING — an empty file would read
+    /// back as an empty ledger and restart every `run_seq` at 1.
     fn persist(&self, map: &HashMap<String, AgenticRun>) {
         let Some(path) = self.path.as_ref() else {
             return;
+        };
+        let bytes = match serde_json::to_vec(map) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "run_record_emitter: agentic run ledger not serialized — write skipped (best-effort)"
+                );
+                return;
+            }
         };
         let write = || -> std::io::Result<()> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec(map).unwrap_or_default())?;
-            std::fs::rename(&tmp, path)
+            crate::fs_atomic::atomic_write(path, &bytes)
         };
         if let Err(e) = write() {
             tracing::warn!(
@@ -1063,13 +1101,17 @@ impl RunRecordEmitter {
     /// Agentic plane: the registrar closed the session. No-op when the ledger
     /// holds no open run for it.
     pub fn agentic_end(&self, claude_session_id: &str, coord_session_id: Option<Uuid>) {
-        if !(self.gate)() {
-            return;
-        }
         let now = Utc::now().timestamp_millis();
+        // The ledger run closes whether or not rows may go out. Returning on a
+        // closed consent gate BEFORE this would leave a run the gate-on start
+        // opened open for good: the liveness tick refreshes every open run, so
+        // once consent came back it would keep a finished session alive.
         let Some(run) = self.ledger.close_run(claude_session_id, now) else {
             return;
         };
+        if !(self.gate)() {
+            return;
+        }
         self.emit_snapshot(
             &agentic_snapshot(claude_session_id, &run, coord_session_id),
             RunEvent::End,
@@ -1171,8 +1213,9 @@ pub fn agentic_liveness_tick() {
 
 /// An agentic-plane `ClaudeSession` keyed `session_id` exited — the run's
 /// OBSERVED end. A no-op for an id the agentic ledger holds no open run for
-/// (every session that was not registered as a run: a CLI-generated id, a
-/// terminal session), and for a second exit of the same run.
+/// (every session that was not registered as a run: a workflow phase's session,
+/// a door that never registers one, a terminal session), and for a second exit
+/// of the same run.
 pub fn agentic_process_exited(session_id: &str) {
     if let Some(emitter) = GLOBAL.get() {
         emitter.agentic_end(session_id, None);
@@ -1430,6 +1473,97 @@ pub(crate) mod tests {
         assert_eq!(
             RunSnapshot::from_record(&r, None).unwrap().bind_origin,
             Some(ORIGIN_RECONCILED)
+        );
+    }
+
+    /// A lost ledger is loud and never fatal: a file that cannot be parsed
+    /// loads as empty (and the next write replaces it with a valid one), a
+    /// directory where the file should be reads as empty without a panic, and a
+    /// path that cannot be written keeps counting in memory.
+    #[test]
+    fn a_damaged_agentic_ledger_loads_empty_and_the_next_write_repairs_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("agentic.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let ledger = AgenticRunLedger::open(Some(path.clone()));
+        assert!(
+            ledger.get(SID).is_none(),
+            "an unparseable ledger loads empty"
+        );
+        let (_, run) = ledger.open_run(SID, 1_700_000_000_000, 1_700_000_000_000, None, None);
+        assert_eq!(run.seq, 1);
+        // The write that followed replaced the damaged file with a valid one.
+        let reread = AgenticRunLedger::open(Some(path.clone()));
+        assert_eq!(
+            reread.get(SID).unwrap().seq,
+            1,
+            "the repaired file reads back"
+        );
+        // The write is a synced temp file renamed over the target: nothing else is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["agentic.json".to_string()]);
+
+        // A directory where the file should be: unreadable (not "missing") — empty, no panic.
+        let as_dir = dir.path().join("a-directory");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(AgenticRunLedger::open(Some(as_dir)).get(SID).is_none());
+
+        // A parent that is a FILE: the write cannot land, the in-memory count still advances.
+        let blocked = dir.path().join("agentic.json").join("nested.json");
+        let ledger = AgenticRunLedger::open(Some(blocked));
+        let (_, first) = ledger.open_run(SID, 1_700_000_000_000, 1_700_000_000_000, None, None);
+        ledger.close_run(SID, 1_700_000_001_000);
+        let (_, second) = ledger.open_run(SID, 1_700_000_002_000, 1_700_000_000_000, None, None);
+        assert_eq!((first.seq, second.seq), (1, 2));
+    }
+
+    /// The consent gate guards what LEAVES the box, not the ledger's own
+    /// bookkeeping: a run the gate-on start opened must close when the gate is
+    /// off at its end, or the liveness tick would keep a finished session alive
+    /// the moment consent came back.
+    #[test]
+    fn an_agentic_end_with_consent_withdrawn_still_closes_the_ledger_run() {
+        let dir = tempdir().unwrap();
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        let consent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = consent.clone();
+        let em = RunRecordEmitter::with_parts(
+            outbox.clone(),
+            Uuid::new_v4(),
+            Box::new(|_t: &str| None),
+            Box::new(move || gate.load(std::sync::atomic::Ordering::Relaxed)),
+            AgenticRunLedger::open(None),
+        );
+        em.agentic_start(
+            SID,
+            Some(SpawnFacts::new(SpawnOrigin::OperatorChat)),
+            None,
+            None,
+        );
+        assert_eq!(bodies(&outbox).len(), 1, "the start went out under consent");
+
+        consent.store(false, std::sync::atomic::Ordering::Relaxed);
+        em.agentic_end(SID, None);
+        assert_eq!(
+            bodies(&outbox).len(),
+            1,
+            "nothing leaves the box without consent"
+        );
+        assert!(
+            em.ledger.get(SID).unwrap().closed_at.is_some(),
+            "but the run is closed in the ledger"
+        );
+
+        // Consent returns: no open run is left for the liveness tick to refresh.
+        consent.store(true, std::sync::atomic::Ordering::Relaxed);
+        em.agentic_liveness_tick_at(1_900_000_000_000);
+        assert_eq!(
+            bodies(&outbox).len(),
+            1,
+            "a closed run is not kept alive by a later tick"
         );
     }
 
