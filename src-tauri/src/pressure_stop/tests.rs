@@ -6,6 +6,7 @@ use super::*;
 use crate::ci_node::admission::{headroom_defer_term, headroom_defers, Headroom, HeadroomTerm};
 use crate::fleet::resource_sample::{Saturation, SaturationSource};
 use crate::resource_guard::{GateObservation, LaneMetric};
+use std::cell::Cell;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -652,13 +653,32 @@ fn clearing_drops_the_queue_the_windows_and_the_pending_loss() {
 
 #[test]
 fn the_switch_off_fills_nothing_and_never_reads_the_box() {
+    // Call flags, not panicking readers: a reader's panic is caught inside
+    // `record_into`, so it would look exactly like a reader never called.
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    let box_read = Cell::new(false);
+    let instance_read = Cell::new(false);
     let queued = record_into(
         &sink,
         false,
         a_stop(),
-        || panic!("the box must not be read when reporting is off"),
-        || panic!("the instance must not be read when reporting is off"),
+        || {
+            box_read.set(true);
+            known_stats()
+        },
+        || {
+            instance_read.set(true);
+            no_instance()
+        },
+    );
+    // The flags first: they are what this test exists to prove.
+    assert!(
+        !box_read.get(),
+        "the box is never read when reporting is off"
+    );
+    assert!(
+        !instance_read.get(),
+        "the instance is never read when reporting is off"
     );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
@@ -668,14 +688,30 @@ fn the_switch_off_fills_nothing_and_never_reads_the_box() {
 fn the_switch_on_queues_one_event_with_the_stats_read() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
     assert!(record_into(&sink, true, a_stop(), known_stats, no_instance));
-    // Inside the window: counted, not queued, and the box is not read again.
-    assert!(!record_into(
+    // Inside the window: counted, not queued, and neither the box nor the
+    // instance is read again (call flags: a caught panic would look the same
+    // as no call).
+    let box_read = Cell::new(false);
+    let instance_read = Cell::new(false);
+    let queued = record_into(
         &sink,
         true,
         a_stop(),
-        || { panic!("a suppressed stop must not read the box") },
-        || panic!("a suppressed stop must not read the instance")
-    ));
+        || {
+            box_read.set(true);
+            known_stats()
+        },
+        || {
+            instance_read.set(true);
+            no_instance()
+        },
+    );
+    assert!(!box_read.get(), "a suppressed stop does not read the box");
+    assert!(
+        !instance_read.get(),
+        "a suppressed stop does not read the instance"
+    );
+    assert!(!queued, "a suppressed stop queues nothing");
     let mut em = sink.lock().expect("lock");
     let batch = em.take_batch(usize::MAX);
     assert_eq!(batch.len(), 1);
@@ -695,6 +731,20 @@ fn a_panicking_reader_queues_nothing_and_does_not_unwind_into_the_guard() {
     );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
+}
+
+#[test]
+fn a_panicking_instance_reader_keeps_the_measured_event_with_a_null_instance() {
+    let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    let queued = record_into(&sink, true, a_stop(), known_stats, || {
+        panic!("instance read failed")
+    });
+    assert!(queued, "a failed instance read does not cost the event");
+    let batch = sink.lock().expect("lock").take_batch(usize::MAX);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].box_stats["instance"], Value::Null);
+    assert_eq!(batch[0].box_stats["counts_scope"], counts_scope());
+    assert_eq!(batch[0].box_stats["thread_count"], json!(300));
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,21 +1288,38 @@ fn gate_code_of(body: &str) -> String {
         };
         out.push_str(rest.get(..at).unwrap_or(""));
         let args = rest.get(at + len..).unwrap_or("");
+        // Count parens OUTSIDE string literals (escapes honoured), so a `(`
+        // or `)` inside a message cannot end the macro early or late.
         let mut depth = 1usize;
-        let mut end = args.len();
+        let mut end = None;
+        let mut in_str = false;
+        let mut escaped = false;
         for (i, c) in args.char_indices() {
+            if in_str {
+                match (escaped, c) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
             match c {
+                '"' => in_str = true,
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
-                        end = i + 1;
+                        end = Some(i + 1);
                         break;
                     }
                 }
                 _ => {}
             }
         }
+        // A macro that never closes fails the scan rather than swallowing the
+        // rest of the body (and any gate in it).
+        let end = end.unwrap_or_else(|| panic!("gate scan: an unclosed log macro in:\n{args}"));
         rest = args.get(end..).unwrap_or("");
     }
 }
@@ -1267,6 +1334,25 @@ fn gate_code_of_drops_log_lines_and_keeps_code() {
     assert!(!code.contains("data_subdir_quiet"));
     assert!(!code.contains("warn!"));
     assert!(code.contains("if is_secondary() {"));
+}
+
+#[test]
+fn gate_code_of_skips_parens_and_escaped_quotes_inside_strings() {
+    // An unbalanced `(` and an escaped quote inside the message: the gate
+    // after the log line must still be seen.
+    let body = concat!(
+        "warn!(\"unbalanced ( and a \\\" quote\");\n",
+        "if is_secondary() { return; }",
+    );
+    let code = gate_code_of(body);
+    assert!(!code.contains("unbalanced"));
+    assert!(code.contains("if is_secondary() { return; }"));
+}
+
+#[test]
+#[should_panic(expected = "unclosed log macro")]
+fn gate_code_of_fails_on_a_log_macro_that_never_closes() {
+    gate_code_of("info!(\"never closed\"\nif is_secondary() { return; }");
 }
 
 /// The claim is LITERAL: no instance gate is spelled in the flusher's three
@@ -1396,9 +1482,11 @@ fn record_merges_this_instance_from_the_allowlisted_token() {
     assert!(record.contains("this_instance_box_stats,"));
     let here = code_of(fn_body(src, "pub(crate) fn this_instance_box_stats("));
     let flat = here.split_whitespace().collect::<Vec<_>>().join("");
-    assert!(flat.contains(
-        "instance_box_stats(crate::instance::owns_shared_root_state(),crate::instance::data_subdir_quiet(),"
-    ));
+    let needle = concat!(
+        "instance_box_stats(crate::instance::owns_shared_root_state(),",
+        "crate::instance::data_subdir_quiet(),",
+    );
+    assert!(flat.contains(needle));
     // The quiet resolver: `data_subdir()` re-logs a nameless secondary's
     // supervisor-bug `error!` on every call.
     assert!(!flat.contains("instance::data_subdir()"));
@@ -1528,14 +1616,32 @@ fn a_trailing_event_names_its_instance_too() {
     assert!(ev.box_stats["unknown"]["thread_count"].is_string());
     assert!(ev.box_stats["unknown"]["free_commit_bytes"].is_string());
 
-    // The reader runs only when a window trails, and a panicking one costs
-    // the instance facts (null), never the trailing count.
+    // The reader runs only when a window trails (a call flag: a caught panic
+    // would look the same as no call)…
     let mut em = Emitter::new(QUEUE_CAP);
+    let read = Cell::new(false);
     assert_eq!(
-        queue_trailing_for(&mut em, t0, || panic!("nothing trails: not read")),
+        queue_trailing_for(&mut em, t0, || {
+            read.set(true);
+            no_instance()
+        }),
         0
     );
-    storm(&mut em, t0);
+    assert!(!read.get(), "nothing trails, so the instance is not read");
+
+    // …and a panicking one costs the instance facts (null), never the
+    // trailing event or its count: three suppressed stops trail as one event
+    // carrying the other two.
+    assert_eq!(
+        em.admit(&stop, t0, fixed_instant()),
+        Admit::Post { suppressed: 0 }
+    );
+    for s in [5, 10, 15] {
+        assert_eq!(
+            em.admit(&stop, t0 + Duration::from_secs(s), fixed_instant()),
+            Admit::Suppressed
+        );
+    }
     assert_eq!(
         queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || {
             panic!("instance read failed")
@@ -1544,7 +1650,9 @@ fn a_trailing_event_names_its_instance_too() {
     );
     let ev = &em.take_batch(usize::MAX)[0];
     assert_eq!(ev.box_stats["instance"], Value::Null);
-    assert_eq!(ev.suppressed_count, 0);
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
+    assert_eq!(ev.box_stats["trailing"], json!(true));
+    assert_eq!(ev.suppressed_count, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1797,6 +1905,7 @@ mod fake_coord {
 
         set_enabled(true);
         let id = format!("flush-e2e-{}", uuid::Uuid::new_v4());
+        let dropped_before = lock_emitter().pending_dropped();
         lock_emitter().push(event(&id));
 
         let posted = |bodies: &[Value]| -> usize {
@@ -1812,9 +1921,12 @@ mod fake_coord {
         let max_rounds = QUEUE_CAP.div_ceil(MAX_BATCH) + 1;
         let mut rounds = 0;
         while posted(&rec.lock().await.bodies) == 0 {
+            let dropped_now = lock_emitter().pending_dropped();
             assert!(
                 rounds < max_rounds,
-                "flush() never posted the queued event in {max_rounds} rounds"
+                "flush() never posted the queued event in {max_rounds} rounds \
+                 (pending_dropped {dropped_before} -> {dropped_now}: a rise means \
+                 other tests' stops evicted it at QUEUE_CAP, not a delivery failure)"
             );
             flush().await;
             rounds += 1;
