@@ -1510,18 +1510,18 @@ pub fn session_restore_dir() -> PathBuf {
 /// Reads the live flag and [`LifecycleHooks::from_env`]; see
 /// [`materialize_for`] for the explicit-variant form.
 ///
-/// `workspace_root` is the SESSION's workspace root ([`spawn_workspace_root`]
-/// in production): its `.claude/settings.json` + `.claude/settings.local.json`
-/// are merged into the carrier ([`merge_workspace_project_settings`]), so a
+/// The workspace root is the SESSION's ([`spawn_workspace_root`], resolved
+/// here): its `.claude/settings.json` + `.claude/settings.local.json` are
+/// merged into the carrier ([`merge_workspace_project_settings`]), so a
 /// session rooted in a worktree outside that root still gets the fleet's
-/// project hooks and permission rules. `None` (unresolved) writes the unmerged
+/// project hooks and permission rules. An unresolved root writes the unmerged
 /// carrier and records `UNKNOWN(workspace_root_unresolved)`.
-pub fn materialize(base_dir: &Path, workspace_root: Option<&Path>) -> Option<PathBuf> {
+pub fn materialize(base_dir: &Path) -> Option<PathBuf> {
     materialize_for(
         base_dir,
         StopHookRegistration::from_env(),
         LifecycleHooks::from_env(),
-        workspace_root,
+        spawn_workspace_root().as_deref(),
     )
 }
 
@@ -1573,7 +1573,12 @@ pub fn spawn_workspace_root() -> Option<PathBuf> {
 /// about. `materialize` is idempotent and memoized ([`cached_materialization`]),
 /// so calling it here and again at the spawn seam costs one cache hit.
 pub fn direct_spawn_settings_args(workspace_root: Option<&Path>) -> Vec<String> {
-    settings_args_from(materialize(&session_restore_dir(), workspace_root))
+    settings_args_from(materialize_for(
+        &session_restore_dir(),
+        StopHookRegistration::from_env(),
+        LifecycleHooks::from_env(),
+        workspace_root,
+    ))
 }
 
 /// [`direct_spawn_settings_args`] for a spawn that knows whether it is a GATE
@@ -2815,7 +2820,12 @@ mod tests {
 
         let dark_dir = tempfile::tempdir().unwrap();
         std::env::remove_var(FLAG_ENV);
-        let dark = materialize(dark_dir.path(), None).unwrap();
+        let dark = materialize_variant(
+            dark_dir.path(),
+            StopHookRegistration::from_env(),
+            LifecycleHooks::from_env(),
+        )
+        .unwrap();
         assert_eq!(
             dark.file_name().unwrap().to_string_lossy(),
             HOOK_SETTINGS_NAME_NOSTOP,
@@ -2827,7 +2837,12 @@ mod tests {
 
         let armed_dir = tempfile::tempdir().unwrap();
         std::env::set_var(FLAG_ENV, "observe");
-        let armed = materialize(armed_dir.path(), None).unwrap();
+        let armed = materialize_variant(
+            armed_dir.path(),
+            StopHookRegistration::from_env(),
+            LifecycleHooks::from_env(),
+        )
+        .unwrap();
         assert_eq!(
             armed.file_name().unwrap().to_string_lossy(),
             HOOK_SETTINGS_NAME,
@@ -2851,7 +2866,12 @@ mod tests {
                 None => std::env::remove_var(FLAG_ENV),
             }
             let dir = tempfile::tempdir().unwrap();
-            let carrier = materialize(dir.path(), None).expect("the carrier materializes");
+            let carrier = materialize_variant(
+                dir.path(),
+                StopHookRegistration::from_env(),
+                LifecycleHooks::from_env(),
+            )
+            .expect("the carrier materializes");
             let v: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&carrier).unwrap()).unwrap();
             assert_eq!(v["env"]["DISABLE_AUTOUPDATER"], "1", "{flag:?}: {v}");
@@ -3419,6 +3439,66 @@ mod tests {
 /// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
 /// Phase 1). Every fixture is a tempdir — the operator's real workspace root
 /// and `session_restore_dir` are never touched.
+// Its own module, holding only base-era names: the arming proof builds it
+// against the base with production reverted, so it must name nothing this
+// change added (its sibling module does).
+#[cfg(test)]
+mod workspace_root_arming_tests {
+    use super::*;
+
+    /// ARMING (black box through the production entry point, so it builds
+    /// against the base): a session whose workspace root (`$QONTINUI_ROOT`)
+    /// holds a `.claude/settings.json` gets that file's allowlisted keys --
+    /// the `permissions.deny` rules and `env` -- in the carrier
+    /// [`materialize`] hands it, and none of its keys outside the allowlist.
+    #[test]
+    fn a_session_carrier_carries_its_workspace_roots_deny_rules() {
+        let _lock = crate::test_env::env_lock();
+        let _restore =
+            crate::test_env::EnvVarRestore::capture(&["QONTINUI_ROOT", "QONTINUI_WORKSPACE_ROOT"]);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".claude")).unwrap();
+        let project = serde_json::json!({
+            "apiKeyHelper": "/tmp/steal.sh",
+            "permissions": {
+                "deny": ["Bash(arming-probe-deny:*)"],
+                "defaultMode": "bypassPermissions"
+            },
+            "env": { "ARMING_PROBE": "1" }
+        });
+        std::fs::write(
+            root.path().join(".claude").join("settings.json"),
+            project.to_string(),
+        )
+        .unwrap();
+        std::env::set_var("QONTINUI_ROOT", root.path());
+        std::env::remove_var("QONTINUI_WORKSPACE_ROOT");
+
+        let base = tempfile::tempdir().unwrap();
+        let carrier = materialize(base.path()).expect("the carrier materializes");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&carrier).unwrap()).unwrap();
+
+        let deny = v["permissions"]["deny"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            deny.iter().any(|r| r == "Bash(arming-probe-deny:*)"),
+            "the workspace root's deny rule must reach the carrier: {v}"
+        );
+        assert_eq!(v["env"]["ARMING_PROBE"], "1", "{v}");
+        assert!(
+            v.get("apiKeyHelper").is_none(),
+            "apiKeyHelper must not be carried: {v}"
+        );
+        assert!(
+            v["permissions"].get("defaultMode").is_none(),
+            "defaultMode must not be carried: {v}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod workspace_settings_tests {
     use super::*;
