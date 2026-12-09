@@ -12298,7 +12298,7 @@ async fn run_agent_subprocess(
         terminal_host,
     ) {
         (AgentLaunchArm::Terminal, Some(host)) => {
-            run_agent_terminal(
+            let pane_created = run_agent_terminal(
                 host,
                 &payload,
                 &primary_wt,
@@ -12310,6 +12310,19 @@ async fn run_agent_subprocess(
             )
             .await;
             hb_task.0.abort();
+            // A launch that never created a pane ran no child: its added trees
+            // hold only the runner's provisioning, so they go the way a refused
+            // headless launch's do (the remover keeps any tree with a commit or
+            // dirty work). A launch whose pane was created keeps them, as the
+            // headless arm does once a child ran.
+            remove_unspawned_launch_trees(
+                payload.agent_id,
+                launch_trees_to_remove(added_trees, pane_created),
+                false,
+                "terminal launch ended before a pane was created",
+            )
+            .await;
+            // door-scan: keep(post-child) the arm settled the trees above, by whether a pane was created
             return Ok(());
         }
         _ if payload.presentation == Presentation::Terminal => warn!(
@@ -12957,7 +12970,7 @@ async fn run_agent_terminal(
     launch: &AppliedLaunch,
     stop: &tokio_util::sync::CancellationToken,
     primary_push_ref: Option<&str>,
-) {
+) -> bool {
     let agent_id = payload.agent_id;
     let AgentTerminalHost {
         app,
@@ -12991,7 +13004,7 @@ async fn run_agent_terminal(
         );
         warn!("agent_runtime: agent_id={agent_id} terminal launch aborted — {reason}");
         report_spawn_failed(agent_id, &reason, None, 0, primary_push_ref).await;
-        return;
+        return false;
     }
     let launch_cfg = crate::claude_session::launch_spec::LaunchConfig::from_settings(
         selected_config_dir.as_deref(),
@@ -13020,7 +13033,7 @@ async fn run_agent_terminal(
                 primary_push_ref,
             )
             .await;
-            return;
+            return false;
         }
         // Fresh per attempt: the CLI refuses a reused id, and a never-started
         // pane stays visible under its own.
@@ -13135,7 +13148,7 @@ async fn run_agent_terminal(
                          resource floor; deferring ({reason}): {e}"
                     );
                     report_launch_deferral(agent_id, &reason).await;
-                    return;
+                    return false;
                 }
                 let (reason, phase) = classify_pty_spawn_error(&e);
                 warn!("agent_runtime: agent_id={agent_id} terminal create failed: {reason}");
@@ -13148,7 +13161,7 @@ async fn run_agent_terminal(
                     phase,
                 )
                 .await;
-                return;
+                return false;
             }
         };
         let mut registration = register_agent_terminal(agent_id, &terminal_id);
@@ -13173,7 +13186,7 @@ async fn run_agent_terminal(
                 primary_push_ref,
             )
             .await;
-            return;
+            return true;
         };
         match started {
             ContinuationStart::Closed => {
@@ -13187,7 +13200,7 @@ async fn run_agent_terminal(
                     primary_push_ref,
                 )
                 .await;
-                return;
+                return true;
             }
             ContinuationStart::NeverStarted(evidence) => {
                 let detail = never_started_detail(&evidence);
@@ -13222,7 +13235,7 @@ async fn run_agent_terminal(
                                 primary_push_ref,
                             )
                             .await;
-                            return;
+                            return true;
                         }
                         _ = tokio::time::sleep(CONTINUATION_START_RETRY_DELAY) => {}
                     }
@@ -13239,7 +13252,7 @@ async fn run_agent_terminal(
                     primary_push_ref,
                 )
                 .await;
-                return;
+                return true;
             }
             ContinuationStart::Started { .. } => {
                 info!(
@@ -13277,7 +13290,7 @@ async fn run_agent_terminal(
                     )
                     .await;
                 }
-                return;
+                return true;
             }
         }
     }
