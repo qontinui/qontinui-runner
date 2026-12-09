@@ -3435,10 +3435,6 @@ mod tests {
     }
 }
 
-/// Workspace-root project settings merged into the carrier (plan
-/// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
-/// Phase 1). Every fixture is a tempdir — the operator's real workspace root
-/// and `session_restore_dir` are never touched.
 // Its own module, holding only base-era names: the arming proof builds it
 // against the base with production reverted, so it must name nothing this
 // change added (its sibling module does).
@@ -3453,11 +3449,13 @@ mod workspace_root_arming_tests {
     /// [`materialize`] hands it, and none of its keys outside the allowlist.
     #[test]
     fn a_session_carrier_carries_its_workspace_roots_deny_rules() {
-        let _lock = crate::test_env::env_lock();
-        let _restore =
-            crate::test_env::EnvVarRestore::capture(&["QONTINUI_ROOT", "QONTINUI_WORKSPACE_ROOT"]);
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join(".claude")).unwrap();
+        // A hermetic ambient: config, secure-storage and home dirs point at
+        // the fixture, the keychain is off, and `$QONTINUI_ROOT` is
+        // `<fixture>/root` -- so resolving the workspace root never reads or
+        // writes the operator's real settings.
+        let amb = crate::test_env::isolated_ambient();
+        let root = amb.root();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
         let project = serde_json::json!({
             "apiKeyHelper": "/tmp/steal.sh",
             "permissions": {
@@ -3467,12 +3465,10 @@ mod workspace_root_arming_tests {
             "env": { "ARMING_PROBE": "1" }
         });
         std::fs::write(
-            root.path().join(".claude").join("settings.json"),
+            root.join(".claude").join("settings.json"),
             project.to_string(),
         )
         .unwrap();
-        std::env::set_var("QONTINUI_ROOT", root.path());
-        std::env::remove_var("QONTINUI_WORKSPACE_ROOT");
 
         let base = tempfile::tempdir().unwrap();
         let carrier = materialize(base.path()).expect("the carrier materializes");
@@ -3499,6 +3495,10 @@ mod workspace_root_arming_tests {
     }
 }
 
+/// Workspace-root project settings merged into the carrier (plan
+/// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
+/// Phase 1). Every fixture is a tempdir — the operator's real workspace root
+/// and `session_restore_dir` are never touched.
 #[cfg(test)]
 mod workspace_settings_tests {
     use super::*;
