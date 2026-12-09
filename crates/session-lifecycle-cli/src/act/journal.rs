@@ -1,0 +1,500 @@
+//! The append-only journal `~/.qontinui/lifecycle/journal-<device>.jsonl`.
+//!
+//! Every actuator writes its INTENT here, fsynced, before it asks for a lease
+//! or touches a pane (journal-then-lease), and every step after it. The
+//! journal is what lets a relaunched host tell the residue of its own
+//! interrupted typed exit (T43) from a user's draft.
+//!
+//! Hardening carried from the PR 2 review (flock, shell metacharacters,
+//! TOCTOU):
+//!
+//! - one exclusive advisory lock (`File::lock`) spans the sequence read, the
+//!   write and the fsync, so two hosts never interleave or reuse a `seq`;
+//! - the file and its directory are created owner-only (0600 / 0700);
+//! - the file must be a regular file, and the handle that was opened must be
+//!   the file the path names (device and inode on unix), so a symlink planted
+//!   or swapped in between the check and the open is refused;
+//! - `<device>` is an allow-list of `[A-Za-z0-9._-]` (no leading dot, no
+//!   separator, no shell or path metacharacter), never sanitised-and-used;
+//! - a torn final line (a crash mid-append) is cut off by the next append and
+//!   reported on read; a corrupt line anywhere
+//!   else makes the whole read an error (UNKNOWN), never a shorter history.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A journal line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Strictly increasing within one journal, assigned under the lock.
+    pub seq: u64,
+    pub at_unix: i64,
+    /// What happened, e.g. `exit.intent`, `exit.typed`, `residue.cleared`.
+    pub kind: String,
+    /// One typed exit or remedy: every entry of it carries the same id.
+    pub op_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+#[derive(Debug)]
+pub enum JournalError {
+    Io(String),
+    /// A line other than a torn tail did not parse: the history is unknown.
+    Corrupt {
+        line: usize,
+        why: String,
+    },
+    /// The path is not a regular file we may use.
+    Unsafe(String),
+}
+
+impl std::fmt::Display for JournalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JournalError::Io(e) => write!(f, "journal io: {e}"),
+            JournalError::Corrupt { line, why } => {
+                write!(f, "journal corrupt at line {line}: {why}")
+            }
+            JournalError::Unsafe(e) => write!(f, "journal path refused: {e}"),
+        }
+    }
+}
+
+impl From<io::Error> for JournalError {
+    fn from(e: io::Error) -> Self {
+        JournalError::Io(e.to_string())
+    }
+}
+
+/// What a read found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct History {
+    pub entries: Vec<Entry>,
+    /// The final line was unterminated or unparseable (a crashed append). It
+    /// is not an entry; the next append repairs it.
+    pub torn_tail: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Journal {
+    path: PathBuf,
+}
+
+/// `<device>` allow-list: 1..=64 of `[A-Za-z0-9._-]`, no leading `.` or `-`.
+pub fn check_device(device: &str) -> Result<(), JournalError> {
+    let ok = !device.is_empty()
+        && device.len() <= 64
+        && !device.starts_with('.')
+        && !device.starts_with('-')
+        && device
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(JournalError::Unsafe(format!(
+            "not a device name: {device:?}"
+        )))
+    }
+}
+
+impl Journal {
+    /// `<dir>/journal-<device>.jsonl`.
+    pub fn at(dir: &Path, device: &str) -> Result<Journal, JournalError> {
+        check_device(device)?;
+        Ok(Journal {
+            path: dir.join(format!("journal-{device}.jsonl")),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append one entry: lock, read the last `seq`, repair a torn tail, write
+    /// one line, fsync, unlock. The entry is on disk when this returns `Ok`.
+    pub fn append(
+        &self,
+        now_unix: i64,
+        kind: &str,
+        op_id: &str,
+        terminal_id: Option<&str>,
+        session_id: Option<&str>,
+        detail: Value,
+    ) -> Result<Entry, JournalError> {
+        let mut f = self.open(true)?;
+        lock_exclusive(&f)?;
+        let result = (|| {
+            let mut raw = Vec::new();
+            f.read_to_end(&mut raw)?;
+            let parsed = parse(&raw)?;
+            let entry = Entry {
+                seq: parsed.entries.last().map_or(1, |e| e.seq + 1),
+                at_unix: now_unix,
+                kind: kind.to_string(),
+                op_id: op_id.to_string(),
+                terminal_id: terminal_id.map(str::to_string),
+                session_id: session_id.map(str::to_string),
+                detail,
+            };
+            let mut line =
+                serde_json::to_vec(&entry).map_err(|e| JournalError::Io(e.to_string()))?;
+            line.push(b'\n');
+            // An unterminated final line is either a torn append (not an
+            // entry: cut back to the last newline, under the lock, so it
+            // never sits mid-file as a corrupt line) or a COMPLETE entry that
+            // only lost its newline (kept: the missing newline is added).
+            let mut out = Vec::with_capacity(line.len() + 1);
+            if !raw.is_empty() && raw.last() != Some(&b'\n') {
+                if parsed.torn_tail {
+                    let keep = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                    f.set_len(u64::try_from(keep).map_err(|e| JournalError::Io(e.to_string()))?)?;
+                } else {
+                    out.push(b'\n');
+                }
+            }
+            out.extend_from_slice(&line);
+            f.write_all(&out)?;
+            f.sync_all()?;
+            Ok(entry)
+        })();
+        let _ = f.unlock();
+        result
+    }
+
+    /// Read the whole journal under a shared lock. An absent file is an empty
+    /// history (nothing was ever journaled); an unreadable or corrupt one is
+    /// an error.
+    pub fn read(&self) -> Result<History, JournalError> {
+        match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(History {
+                    entries: Vec::new(),
+                    torn_tail: false,
+                })
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let mut f = self.open(false)?;
+        f.lock_shared()?;
+        let mut raw = Vec::new();
+        let r = f.read_to_end(&mut raw);
+        let _ = f.unlock();
+        r?;
+        parse(&raw)
+    }
+
+    fn open(&self, create: bool) -> Result<File, JournalError> {
+        if let Some(dir) = self.path.parent() {
+            create_private_dir(dir)?;
+        }
+        if let Ok(m) = fs::symlink_metadata(&self.path) {
+            if !m.file_type().is_file() {
+                return Err(JournalError::Unsafe(
+                    "the journal path is a symlink or not a regular file".into(),
+                ));
+            }
+        }
+        let mut o = OpenOptions::new();
+        o.read(true).append(true).create(create);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let f = o.open(&self.path)?;
+        let handle = f.metadata()?;
+        if !handle.is_file() {
+            return Err(JournalError::Unsafe(
+                "opened handle is not a regular file".into(),
+            ));
+        }
+        // TOCTOU: the handle must be the file the path names NOW. A path
+        // swapped for a link after the check above names a different inode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let named = fs::symlink_metadata(&self.path)?;
+            if !named.file_type().is_file()
+                || (named.dev(), named.ino()) != (handle.dev(), handle.ino())
+            {
+                return Err(JournalError::Unsafe(
+                    "the journal path no longer names the opened file".into(),
+                ));
+            }
+        }
+        Ok(f)
+    }
+}
+
+/// How long an append waits for another writer: a stuck lock holder must
+/// fail an actuator closed, never hang it mid-operation.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn lock_exclusive(f: &File) -> Result<(), JournalError> {
+    let start = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= LOCK_WAIT {
+                    return Err(JournalError::Io(
+                        "journal lock held by another writer".into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)?;
+    Ok(())
+}
+
+fn parse(raw: &[u8]) -> Result<History, JournalError> {
+    let text = String::from_utf8_lossy(raw);
+    let terminated = raw.is_empty() || raw.last() == Some(&b'\n');
+    let lines: Vec<&str> = text.split('\n').collect();
+    // `split` leaves a trailing empty piece after a final newline.
+    let body: Vec<&str> = if terminated {
+        lines[..lines.len().saturating_sub(1)].to_vec()
+    } else {
+        lines
+    };
+    let mut entries = Vec::new();
+    let mut torn_tail = false;
+    let last = body.len().saturating_sub(1);
+    for (i, line) in body.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Entry>(line) {
+            Ok(e) => {
+                if let Some(prev) = entries.last().map(|p: &Entry| p.seq) {
+                    if e.seq <= prev {
+                        return Err(JournalError::Corrupt {
+                            line: i + 1,
+                            why: format!("seq {} does not follow {prev}", e.seq),
+                        });
+                    }
+                }
+                entries.push(e);
+            }
+            // Only the final, unterminated line may be torn.
+            Err(_) if i == last && !terminated => torn_tail = true,
+            Err(e) => {
+                return Err(JournalError::Corrupt {
+                    line: i + 1,
+                    why: e.to_string(),
+                })
+            }
+        }
+    }
+    Ok(History { entries, torn_tail })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "qlc-journal-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&d).expect("tmp dir");
+        d
+    }
+
+    fn j(tag: &str) -> Journal {
+        Journal::at(&tmp(tag), "dev-1").expect("journal")
+    }
+
+    #[test]
+    fn appends_are_numbered_and_read_back_in_order() {
+        let j = j("order");
+        for (i, k) in ["a", "b", "c"].iter().enumerate() {
+            let e = j
+                .append(100 + i as i64, k, "op1", Some("t"), None, json!({}))
+                .expect("append");
+            assert_eq!(e.seq, i as u64 + 1);
+        }
+        let r = j.read().expect("read");
+        assert!(!r.torn_tail);
+        assert_eq!(
+            r.entries
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn an_absent_journal_is_an_empty_history_not_an_error() {
+        let r = j("absent").read().expect("read");
+        assert!(r.entries.is_empty() && !r.torn_tail);
+    }
+
+    #[test]
+    fn a_torn_tail_is_reported_and_repaired_by_the_next_append() {
+        let j = j("torn");
+        j.append(1, "a", "o", None, None, json!({})).expect("a");
+        // a crash mid-append: half a line, no newline
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.path())
+            .expect("open");
+        f.write_all(b"{\"seq\":2,\"at_un").expect("write");
+        drop(f);
+        let r = j.read().expect("read");
+        assert!(r.torn_tail);
+        assert_eq!(r.entries.len(), 1);
+        let e = j.append(2, "b", "o", None, None, json!({})).expect("b");
+        assert_eq!(e.seq, 2, "the torn line never counted as an entry");
+        let r = j.read().expect("read");
+        assert!(!r.torn_tail);
+        assert_eq!(r.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_complete_entry_that_lost_only_its_newline_is_never_cut() {
+        let j = j("nonl");
+        j.append(1, "a", "o", None, None, json!({})).expect("a");
+        j.append(2, "b", "o", None, None, json!({})).expect("b");
+        // strip the final newline: the last line is still a whole entry
+        let raw = fs::read(j.path()).expect("read");
+        fs::write(j.path(), &raw[..raw.len() - 1]).expect("write");
+        let e = j.append(3, "c", "o", None, None, json!({})).expect("c");
+        assert_eq!(e.seq, 3, "the unterminated entry kept its seq");
+        let kinds: Vec<String> = j
+            .read()
+            .expect("read")
+            .entries
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, ["a", "b", "c"], "no journaled record was deleted");
+    }
+
+    #[test]
+    fn a_corrupt_middle_line_is_unknown_never_a_shorter_history() {
+        let j = j("corrupt");
+        j.append(1, "a", "o", None, None, json!({})).expect("a");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.path())
+            .expect("open");
+        f.write_all(b"not json\n").expect("write");
+        drop(f);
+        j.append(3, "c", "o", None, None, json!({}))
+            .expect_err("append refuses a corrupt journal");
+        assert!(matches!(
+            j.read(),
+            Err(JournalError::Corrupt { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn device_names_cannot_carry_a_path_or_shell_metacharacter() {
+        let d = tmp("dev");
+        for ok in ["spaceship", "dev-1", "a.b_c", "0"] {
+            assert!(Journal::at(&d, ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", ".hidden", "-rf", "a/b", "..", "a b", "a;b", "a$(x)", "a`x`", "a|b", "a&b", "a\nb",
+            "a'b", "a\"b", "a*b", "a\\b", "ü",
+        ] {
+            assert!(Journal::at(&d, bad).is_err(), "{bad:?}");
+        }
+        assert!(Journal::at(&d, &"x".repeat(65)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only_and_a_symlink_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = tmp("perm");
+        let j = Journal::at(&d.join("sub"), "dev-1").expect("journal");
+        j.append(1, "a", "o", None, None, json!({})).expect("a");
+        let mode = fs::metadata(j.path()).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dmode = fs::metadata(d.join("sub"))
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dmode, 0o700);
+
+        // a planted link where the journal should be
+        let victim = d.join("victim");
+        fs::write(&victim, "").expect("victim");
+        let k = Journal::at(&d.join("sub2"), "dev-1").expect("journal");
+        fs::create_dir_all(d.join("sub2")).expect("dir");
+        symlink(&victim, k.path()).expect("link");
+        assert!(matches!(
+            k.append(1, "a", "o", None, None, json!({})),
+            Err(JournalError::Unsafe(_))
+        ));
+        assert!(matches!(k.read(), Err(JournalError::Unsafe(_))));
+        assert_eq!(
+            fs::read(&victim).expect("read"),
+            b"",
+            "nothing was written through the link"
+        );
+    }
+
+    #[test]
+    fn concurrent_appenders_never_reuse_a_seq_or_tear_a_line() {
+        let d = tmp("conc");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    let j = Journal::at(&d, "dev-1").expect("journal");
+                    for i in 0..10 {
+                        j.append(0, "k", &format!("t{t}"), None, None, json!({"i": i}))
+                            .expect("append");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread");
+        }
+        let r = Journal::at(&d, "dev-1")
+            .expect("journal")
+            .read()
+            .expect("read");
+        assert_eq!(r.entries.len(), 80);
+        let seqs: Vec<u64> = r.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (1..=80).collect::<Vec<_>>());
+    }
+}
