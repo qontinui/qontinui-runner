@@ -100,11 +100,13 @@ async fn serve_with<F>(read: F) -> Json<Value>
 where
     F: FnOnce() -> GatewayState + Send + 'static,
 {
-    let state = tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| {
-        GatewayState::Unknown(format!(
-            "the model gateway state could not be read ({e}); failing closed"
-        ))
-    });
+    let state = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(read)
+        .await
+        .unwrap_or_else(|e| {
+            GatewayState::Unknown(format!(
+                "the model gateway state could not be read ({e}); failing closed"
+            ))
+        });
     Json(gateway_state_json(&state))
 }
 

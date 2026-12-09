@@ -750,6 +750,7 @@ pub async fn open_elevated_terminal() -> Result<(), String> {
             return Err("an elevation prompt is already open".to_string());
         }
         let output = tauri::async_runtime::spawn_blocking(|| {
+            let _slot = qontinui_runner_lib::wedge_diagnostics::BlockingSlot::enter();
             let mut cmd = std::process::Command::new("powershell.exe");
             cmd.args([
                 "-NoProfile",

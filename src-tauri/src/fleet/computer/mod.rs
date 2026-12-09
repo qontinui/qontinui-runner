@@ -2647,7 +2647,7 @@ mod tests {
     fn the_reporter_never_spawns_an_untracked_blocking_body() {
         for (name, src) in REPORTER_SOURCES {
             assert!(
-                !prod_part(src).contains("spawn_blocking("),
+                !prod_part(src).contains(concat!("spawn_", "blocking(")),
                 "{name} spawns an untracked blocking body"
             );
         }

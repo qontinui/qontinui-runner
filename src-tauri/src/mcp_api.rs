@@ -1544,7 +1544,7 @@ async fn bounded_window_visible(
     }
 
     let window = window.clone();
-    let handle = tokio::task::spawn_blocking(move || {
+    let handle = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         let visible = window.is_visible().ok();
         // Released HERE, by the thread that was parked — not by the awaiting
         // task. See the single-flight note above: this is the whole fix.
@@ -2115,9 +2115,11 @@ async fn health(
     // `resolve_tenant_pin` is a synchronous file read (machine.json), so it
     // goes to the blocking pool like every other I/O in this handler. A join
     // error established nothing about the pin — `Unresolvable`, never a guess.
-    let pin = tokio::task::spawn_blocking(crate::session::tenant_pin::resolve_tenant_pin)
-        .await
-        .unwrap_or(crate::session::tenant_pin::TenantPin::Unresolvable);
+    let pin = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
+        crate::session::tenant_pin::resolve_tenant_pin,
+    )
+    .await
+    .unwrap_or(crate::session::tenant_pin::TenantPin::Unresolvable);
     let (active_tenant_id_json, active_tenant_pin) = active_tenant_health_fields(pin);
 
     // AI provider circuit breaker states
@@ -5451,7 +5453,9 @@ fn hand_off_transport_rung(
     // then fails is arm (c), counted by the emitter itself as
     // `outboxWriteFailed`.
     transport_rung_emitted_counter().fetch_add(1, Ordering::Relaxed);
-    tokio::task::spawn_blocking(move || emitter.emit(lane, &obs));
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        emitter.emit(lane, &obs)
+    });
 }
 
 /// The raw `x-qontinui-failure-class` declaration, for
@@ -6979,17 +6983,19 @@ async fn coord_mcp_doctor_handler(
     match doctor_scope_from_request(&headers, &params) {
         Err(body) => (axum::http::StatusCode::BAD_REQUEST, Json(body)).into_response(),
         Ok(scope) => {
-            let report = tokio::task::spawn_blocking(move || match &scope {
-                DoctorRequestScope::Machine => crate::coord_mcp::doctor::report_for(
-                    crate::coord_mcp::doctor::DoctorScope::Machine,
-                ),
-                DoctorRequestScope::Workdir(w) => crate::coord_mcp::doctor::report_for(
-                    crate::coord_mcp::doctor::DoctorScope::Workdir(w),
-                ),
-                DoctorRequestScope::Session(n) => crate::coord_mcp::doctor::report_for(
-                    crate::coord_mcp::doctor::DoctorScope::Session(n),
-                ),
-            })
+            let report = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
+                move || match &scope {
+                    DoctorRequestScope::Machine => crate::coord_mcp::doctor::report_for(
+                        crate::coord_mcp::doctor::DoctorScope::Machine,
+                    ),
+                    DoctorRequestScope::Workdir(w) => crate::coord_mcp::doctor::report_for(
+                        crate::coord_mcp::doctor::DoctorScope::Workdir(w),
+                    ),
+                    DoctorRequestScope::Session(n) => crate::coord_mcp::doctor::report_for(
+                        crate::coord_mcp::doctor::DoctorScope::Session(n),
+                    ),
+                },
+            )
             .await
             .unwrap_or_else(|e| {
                 // A join failure is UNKNOWN about the credential, not a verdict
@@ -9989,7 +9995,7 @@ async fn coord_mcp_apply_tenant_verdict(
 /// pool, since it touches secure storage. A route that could not be read is
 /// named in `unread`, so "not held" is never inferred from it.
 async fn coord_mcp_held_tenants() -> crate::coord_mcp_tenant::HeldTenants {
-    let read = tokio::task::spawn_blocking(|| {
+    let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(|| {
         let (held, unread) = crate::auth::HeldDeviceTenants::read(&crate::auth::AuthManager::new())
             .positively_held();
         crate::coord_mcp_tenant::HeldTenants {
@@ -13237,16 +13243,17 @@ pub fn create_router(
             // Warm the stdio-shim selftest cache off the request path, so the
             // first spawn after boot reads a verdict instead of running the
             // probe inline on a tokio worker (`coord_mcp::cached_stdio_shim_probe`).
-            tokio::task::spawn_blocking(crate::coord_mcp::warm_stdio_shim_probe);
+            spawn_blocking_tracked(crate::coord_mcp::warm_stdio_shim_probe);
             let census_task = {
                 let open = workdirs.clone();
                 let all = all_record_workdirs;
-                tokio::task::spawn_blocking(move || {
+                let census = move || {
                     crate::coord_mcp::census_on_disk_mcp_configs(
                         open.iter().map(String::as_str),
                         all.iter().map(String::as_str),
                     )
-                })
+                };
+                spawn_blocking_tracked(census)
             };
             // On a blocking thread, like its neighbours: per workdir it reads
             // the config and may run bounded git spawns (the workdir-artifact
@@ -13258,7 +13265,7 @@ pub fn create_router(
                 let session_reconcile = move || {
                     crate::coord_mcp::reconcile_session_configs(workdirs, reconcile_bound_port)
                 };
-                tokio::task::spawn_blocking(session_reconcile)
+                spawn_blocking_tracked(session_reconcile)
                 .await
                 .unwrap_or_else(|e| {
                     warn!("coord_mcp: boot session reconcile task failed ({e}); counts unknown, reported as zero");
@@ -13274,7 +13281,7 @@ pub fn create_router(
             // panicked pass reads as `Leave` (nothing applied), with a warning.
             let root_reconcile =
                 move || crate::coord_mcp::reconcile_root_config(reconcile_bound_port);
-            let root_action = tokio::task::spawn_blocking(root_reconcile)
+            let root_action = spawn_blocking_tracked(root_reconcile)
                 .await
                 .unwrap_or_else(|e| {
                     warn!("coord_mcp: boot root reconcile task failed ({e}); reported as Leave");
@@ -21417,9 +21424,12 @@ mod coord_provision_session_gate_tests {
             region.contains("\"activeTenantPin\": active_tenant_pin"),
             "{region}"
         );
+        let squeezed: String = region.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            region.contains("spawn_blocking(crate::session::tenant_pin::resolve_tenant_pin)"),
-            "the pin must be read LIVE from resolve_tenant_pin(), on the blocking pool"
+            squeezed
+                .contains("spawn_blocking_tracked(crate::session::tenant_pin::resolve_tenant_pin"),
+            "the pin must be read LIVE from resolve_tenant_pin(), on the blocking pool \
+             (through the tracked wrapper, so the body counts toward the thread guard)"
         );
         assert!(
             region.contains("active_tenant_health_fields(pin)"),
@@ -23975,23 +23985,23 @@ mod supervised_workers_health_tests {
             ),
             (
                 Site::Call,
-                "tokio::task::spawn_blocking(crate::coord_mcp::warm_stdio_shim_probe)",
+                "spawn_blocking_tracked(crate::coord_mcp::warm_stdio_shim_probe)",
                 "one-shot blocking warm of the stdio-shim selftest cache",
             ),
             (
                 Site::Call,
-                "tokio::task::spawn_blocking(move || {",
+                "spawn_blocking_tracked(census)",
                 "one-shot blocking census of on-disk .mcp.json configs, awaited by the restore",
             ),
             (
                 Site::Call,
-                "tokio::task::spawn_blocking(session_reconcile)",
+                "spawn_blocking_tracked(session_reconcile)",
                 "awaited one-shot blocking reconcile of the session .mcp.json configs (reads \
                  each config and may run bounded git spawns for the workdir-artifact exclude)",
             ),
             (
                 Site::Call,
-                "tokio::task::spawn_blocking(root_reconcile)",
+                "spawn_blocking_tracked(root_reconcile)",
                 "awaited one-shot blocking reconcile of the root .mcp.json config",
             ),
             (

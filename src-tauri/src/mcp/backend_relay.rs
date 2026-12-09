@@ -4062,10 +4062,12 @@ async fn code_mirror_gate(
         async move {
             let wt = match (repo, branch) {
                 (Some(repo), Some(branch)) => {
-                    tokio::task::spawn_blocking(move || branch_worktree_path(&repo, &branch))
-                        .await
-                        .ok()
-                        .flatten()
+                    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                        branch_worktree_path(&repo, &branch)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 }
                 _ => None,
             };
@@ -4090,11 +4092,15 @@ async fn code_mirror_gate(
             // directory component being replaced after the check — that race
             // remains, as for any check-then-open across processes.
             let canonical = match path.clone() {
-                Some(p) => tokio::task::spawn_blocking(move || std::fs::canonicalize(p).ok())
+                Some(p) => {
+                    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                        std::fs::canonicalize(p).ok()
+                    })
                     .await
                     .ok()
                     .flatten()
-                    .map(|c| strip_verbatim_prefix(&c.to_string_lossy())),
+                    .map(|c| strip_verbatim_prefix(&c.to_string_lossy()))
+                }
                 None => None,
             };
             let judged = canonical.as_deref().or(path.as_deref());

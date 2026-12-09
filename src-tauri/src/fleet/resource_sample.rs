@@ -425,7 +425,7 @@ pub(crate) struct ResourceSample {
     /// Per-lane breakdown of THIS runner process's in-flight tracked blocking
     /// bodies — [`qontinui_runner_lib::wedge_diagnostics::tracked_blocking_by_thread`],
     /// keyed by the thread that spawned each body. Bounded to
-    /// `wedge_diagnostics::MAX_BLOCKING_LANES` (15) distinct names plus one
+    /// `wedge_diagnostics::MAX_BLOCKING_LANES` (24) distinct names plus one
     /// `<other-threads>` overflow bucket, so it needs no additional capping
     /// here.
     ///

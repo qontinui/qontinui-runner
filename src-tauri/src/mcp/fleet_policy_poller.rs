@@ -202,6 +202,7 @@
 //! a freshly spawned temp/secondary runner legitimately starts on the builtin
 //! until its first poll. It is not machine-wide state.
 
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -3900,14 +3901,14 @@ async fn poll_egress_once(
     last_logged: &mut std::collections::HashMap<(Option<uuid::Uuid>, crate::egress::Flow), String>,
 ) {
     let (base, _source) = qontinui_runner_lib::profiles::coord_base_with_source();
-    let default_tenant = tokio::task::spawn_blocking(crate::session::resolve_new_session_tenant)
+    let default_tenant = spawn_blocking_tracked(crate::session::resolve_new_session_tenant)
         .await
         .ok()
         .flatten();
     // Every bound tenant, each paired with ITS OWN slot credential (blocking
     // secure-storage reads, so off the async runtime).
     // A join failure is an incomplete enumeration (nothing merged).
-    let (targets, enumeration_complete) = tokio::task::spawn_blocking(|| {
+    let (targets, enumeration_complete) = spawn_blocking_tracked(|| {
         let (tenants, complete) = egress_poll_tenants();
         let targets = tenants
             .into_iter()
@@ -6691,7 +6692,7 @@ mod egress_poll_tests {
         let poll = src.split_once("async fn poll_egress_once(").unwrap().1;
         let poll = poll.split_once("\n}\n").unwrap().0;
         assert!(poll.contains("fetch_fleet_policy_with(domain, &bearer)"));
-        assert!(poll.contains("spawn_blocking(crate::session::resolve_new_session_tenant)"));
+        assert!(poll.contains("spawn_blocking_tracked(crate::session::resolve_new_session_tenant)"));
         assert!(poll.contains("poll_egress_with("));
         let core = src.split_once("async fn poll_egress_with<").unwrap().1;
         let core = core.split_once("\n}\n").unwrap().0;

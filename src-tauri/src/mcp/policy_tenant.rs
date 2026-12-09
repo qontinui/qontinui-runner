@@ -858,7 +858,9 @@ pub(crate) fn resolve_shell_pane_policy_tenant(terminal_id: &str, workdir: &str)
     };
     let decided = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(bounded))
+            qontinui_runner_lib::wedge_diagnostics::block_in_place_tracked(|| {
+                handle.block_on(bounded)
+            })
         }
         Ok(_) => {
             debug!(

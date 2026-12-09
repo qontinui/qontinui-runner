@@ -1021,7 +1021,7 @@ fn deliver_compliance_nudge(
 /// transcript can be tens of MB). A panicked or cancelled read is UNKNOWN.
 async fn read_background(hook_input: &Value) -> BackgroundWork {
     let input = hook_input.clone();
-    tokio::task::spawn_blocking(move || {
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         background::observe(
             &input,
             std::time::SystemTime::now(),

@@ -2389,7 +2389,7 @@ impl CloseEffects for LiveCloseEffects<'_> {
         finished_at_ms: Option<i64>,
     ) -> Result<TranscriptFacts, String> {
         let session_id = session_id.to_string();
-        tokio::task::spawn_blocking(move || {
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
             crate::session::transcript_facts::facts_for_session(
                 &session_id,
                 finished_at_ms,

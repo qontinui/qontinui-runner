@@ -1170,9 +1170,11 @@ pub(crate) async fn path_session_tenant_off_runtime(path: String) -> SessionScop
     if let Some(faked) = test_support::faked_session_tenant(&path) {
         return faked;
     }
-    tokio::task::spawn_blocking(move || path_session_tenant(&path))
-        .await
-        .unwrap_or(SessionScope::Unresolved)
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        path_session_tenant(&path)
+    })
+    .await
+    .unwrap_or(SessionScope::Unresolved)
 }
 
 /// A path in the form ownership is compared in: on Windows without the

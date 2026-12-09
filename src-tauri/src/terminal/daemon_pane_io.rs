@@ -385,7 +385,7 @@ pub fn spawn_holder_pane_or_fallback(
 fn off_the_async_workers<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+            qontinui_runner_lib::wedge_diagnostics::block_in_place_tracked(f)
         }
         _ => f(),
     }

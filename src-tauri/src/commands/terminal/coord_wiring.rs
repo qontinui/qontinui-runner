@@ -379,7 +379,9 @@ pub(crate) fn decide_terminal_tenant_blocking(
     );
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(decide))
+            qontinui_runner_lib::wedge_diagnostics::block_in_place_tracked(|| {
+                handle.block_on(decide)
+            })
         }
         Ok(_) => {
             TerminalTenantDecision::decided(NewSessionTenant::Undetermined, "cannot_wait", None)

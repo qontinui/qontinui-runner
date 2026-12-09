@@ -295,7 +295,7 @@ pub async fn get_full_workflow_state(
     // Get stage names from workflow definition
     let stage_names: Vec<String> = extract_workflow_id_from_task_id(&id)
         .and_then(|wf_id| {
-            tokio::task::block_in_place(|| {
+            qontinui_runner_lib::wedge_diagnostics::block_in_place_tracked(|| {
                 tokio::runtime::Handle::current()
                     .block_on(state.app_state.pg_db.get_unified_workflow(&wf_id))
             })
