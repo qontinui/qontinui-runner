@@ -1261,6 +1261,24 @@ fn continuation_probe_target(headless: bool, claude_bin: &str) -> String {
     }
 }
 
+/// The pre-claim CLI readiness a continuation is judged on. A continuation
+/// that names a `harness` never execs `claude` (an ACP agent runs it, or step
+/// 2b refuses it as a recorded `spawn_failed`), so it reads `Ready` without a
+/// probe: deferring it on a missing `claude` would park it forever on a binary
+/// it does not use. Otherwise `probe` reads [`continuation_probe_target`].
+fn continuation_cli_readiness(
+    probes_claude_cli: bool,
+    headless: bool,
+    claude_bin: &str,
+    probe: impl Fn(&str) -> crate::continuation_spawn_readiness::CliReadiness,
+) -> crate::continuation_spawn_readiness::CliReadiness {
+    if probes_claude_cli {
+        probe(&continuation_probe_target(headless, claude_bin))
+    } else {
+        crate::continuation_spawn_readiness::CliReadiness::Ready
+    }
+}
+
 /// Resolve `claude` to an absolute, directly-launchable executable path for
 /// PTY-spawned continuation terminals (condition-check, gate-continuation).
 ///
@@ -8761,13 +8779,12 @@ async fn run_gate_continuation_inner(
     let probes_claude_cli = payload.harness.is_none();
     let (claude_bin, cli_readiness) = spawn_blocking_tracked(move || {
         let bin = resolve_claude_bin();
-        let readiness = if probes_claude_cli {
-            crate::continuation_spawn_readiness::probe_claude_cli(
-                &continuation_probe_target(headless, &bin),
-            )
-        } else {
-            crate::continuation_spawn_readiness::CliReadiness::Ready
-        };
+        let readiness = continuation_cli_readiness(
+            probes_claude_cli,
+            headless,
+            &bin,
+            crate::continuation_spawn_readiness::probe_claude_cli,
+        );
         (bin, readiness)
     })
     .await
@@ -8776,13 +8793,12 @@ async fn run_gate_continuation_inner(
         // through the SAME per-presentation mapping, so a headless spawn is
         // judged on what it will exec.
         let bin = claude_bin_path();
-        let readiness = if probes_claude_cli {
-            crate::continuation_spawn_readiness::probe_claude_cli(
-                &continuation_probe_target(headless, &bin),
-            )
-        } else {
-            crate::continuation_spawn_readiness::CliReadiness::Ready
-        };
+        let readiness = continuation_cli_readiness(
+            probes_claude_cli,
+            headless,
+            &bin,
+            crate::continuation_spawn_readiness::probe_claude_cli,
+        );
         (bin, readiness)
     });
     // Posted AFTER the #469 guards pass and AWAITED — the claim's result
@@ -9116,14 +9132,19 @@ async fn run_gate_continuation_inner(
                         claim_confirmed,
                     )
                 },
-                |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
+                |stamp| {
+                    // Drop this run's episode BEFORE the deferral releases the
+                    // local claim, so a same-gate re-claim that remembers its
+                    // own episode cannot have it taken by this run.
+                    crate::session::continuation_outcome_outbox::take_episode(gate_id);
+                    defer_continuation_unclaimed(consume_target, device_id, stamp)
+                },
             )
             .await;
             if ack == GateAck::DeferredUnclaimed {
                 // Not a failure: the row is pending again and the local claim
-                // released. The presentation already cleaned up on its `Err`.
-                // The next claim remembers its own episode; drop this one.
-                crate::session::continuation_outcome_outbox::take_episode(gate_id);
+                // released. The presentation already cleaned up on its `Err`,
+                // and the defer closure above already dropped the episode.
                 return Ok(());
             }
         }
@@ -9215,10 +9236,7 @@ async fn pre_claim_step(
             // same dispatch episode this run was claimed under. A poll that
             // named none FORGETS an earlier claim's episode, so this run's
             // fallback cannot post under a stale one.
-            crate::session::continuation_outcome_outbox::remember_episode(
-                gate_id,
-                dispatched_at,
-            );
+            crate::session::continuation_outcome_outbox::remember_episode(gate_id, dispatched_at);
             let claim_confirmed = decision == SpawnDecision::Spawn;
             Some((decision.errored_claim_sent(), claim_confirmed, reservation))
         }
@@ -23425,11 +23443,16 @@ mod tests {
             uuid::Uuid::now_v7(),
             "/opt/claude",
             &CliReadiness::Unlaunchable(CliKind::Known("enoent")),
-            None,
+            Some("episode-deferred"),
             reservation,
         )
         .await;
         assert!(proceed.is_none(), "an unlaunchable CLI must not proceed");
+        assert_eq!(
+            crate::session::continuation_outcome_outbox::take_episode(gate),
+            None,
+            "a deferral posts no claim, so it remembers no episode"
+        );
         assert!(
             claim_gate_dispatch(gate),
             "the local dispatch claim must be released so the re-listed row dispatches"
@@ -23453,12 +23476,20 @@ mod tests {
             uuid::Uuid::now_v7(),
             "/opt/claude",
             &CliReadiness::Ready,
-            None,
+            Some("episode-ready"),
             reservation,
         )
         .await;
         let (claim_sent, claim_confirmed, reservation) = proceed.expect("a ready CLI proceeds");
-        assert!(claim_confirmed, "no coord configured reads as an accepted claim");
+        assert!(
+            claim_confirmed,
+            "no coord configured reads as an accepted claim"
+        );
+        assert_eq!(
+            crate::session::continuation_outcome_outbox::take_episode(gate).as_deref(),
+            Some("episode-ready"),
+            "an accepted claim remembers the dispatch episode for the PTY exit fallback"
+        );
         assert_eq!(claim_sent, None, "an accepted claim carries no send state");
         assert_eq!(reserved_spawns_now(), before + 1);
         assert!(
@@ -23546,6 +23577,28 @@ mod tests {
             None,
         );
         assert_eq!(argv.first(), Some(&probed));
+    }
+
+    /// A continuation that names a `harness` never execs `claude`, so its
+    /// readiness is `Ready` WITHOUT a probe; one that names none is probed.
+    #[test]
+    fn a_harness_continuation_is_not_gated_on_the_claude_cli() {
+        use crate::continuation_spawn_readiness::{CliKind, CliReadiness};
+        let probed = std::cell::Cell::new(0);
+        let probe = |_: &str| {
+            probed.set(probed.get() + 1);
+            CliReadiness::Unlaunchable(CliKind::Known("enoent"))
+        };
+        assert_eq!(
+            continuation_cli_readiness(false, true, "/opt/claude", probe),
+            CliReadiness::Ready
+        );
+        assert_eq!(probed.get(), 0, "a harness continuation must not probe");
+        assert_eq!(
+            continuation_cli_readiness(true, false, "/opt/claude", probe),
+            CliReadiness::Unlaunchable(CliKind::Known("enoent"))
+        );
+        assert_eq!(probed.get(), 1);
     }
 
     /// Test 8: step 4's COMPOSED wiring ([`ack_gate_spawn_result`]) for each
