@@ -747,6 +747,42 @@ fn a_panicking_instance_reader_keeps_the_measured_event_with_a_null_instance() {
     assert_eq!(batch[0].box_stats["thread_count"], json!(300));
 }
 
+#[test]
+fn a_panicking_instance_reader_keeps_the_carried_suppressed_count() {
+    // Seed a window two minutes in the past holding 3 suppressed stops, so it
+    // has expired by the time `record_into` admits at `Instant::now()`.
+    let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    let stop = a_stop();
+    let t0 = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .expect("the monotonic clock has run for two minutes");
+    {
+        let mut em = sink.lock().expect("lock");
+        assert_eq!(
+            em.admit(&stop, t0, fixed_instant()),
+            Admit::Post { suppressed: 0 }
+        );
+        for s in [5, 10, 15] {
+            assert_eq!(
+                em.admit(&stop, t0 + Duration::from_secs(s), fixed_instant()),
+                Admit::Suppressed
+            );
+        }
+        // `admit` only decides; nothing is queued yet.
+        assert_eq!(em.len(), 0);
+    }
+
+    let queued = record_into(&sink, true, stop, known_stats, || {
+        panic!("instance read failed")
+    });
+    assert!(queued, "a failed instance read does not cost the event");
+    let batch = sink.lock().expect("lock").take_batch(usize::MAX);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].suppressed_count, 3, "the carried count survives");
+    assert_eq!(batch[0].box_stats["instance"], Value::Null);
+    assert_eq!(batch[0].box_stats["counts_scope"], counts_scope());
+}
+
 // ---------------------------------------------------------------------------
 // Response triage, per status code
 // ---------------------------------------------------------------------------
@@ -1288,40 +1324,98 @@ fn gate_code_of(body: &str) -> String {
         };
         out.push_str(rest.get(..at).unwrap_or(""));
         let args = rest.get(at + len..).unwrap_or("");
-        // Count parens OUTSIDE string literals (escapes honoured), so a `(`
-        // or `)` inside a message cannot end the macro early or late.
-        let mut depth = 1usize;
-        let mut end = None;
-        let mut in_str = false;
-        let mut escaped = false;
-        for (i, c) in args.char_indices() {
-            if in_str {
-                match (escaped, c) {
-                    (true, _) => escaped = false,
-                    (false, '\\') => escaped = true,
-                    (false, '"') => in_str = false,
-                    _ => {}
-                }
-                continue;
-            }
-            match c {
-                '"' => in_str = true,
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
         // A macro that never closes fails the scan rather than swallowing the
         // rest of the body (and any gate in it).
-        let end = end.unwrap_or_else(|| panic!("gate scan: an unclosed log macro in:\n{args}"));
+        let end = macro_args_end(args)
+            .unwrap_or_else(|| panic!("gate scan: an unclosed log macro in:\n{args}"));
         rest = args.get(end..).unwrap_or("");
     }
+}
+
+/// The byte index just past the `)` closing a macro whose `(` is already
+/// consumed, or `None` when it never closes. Parens are counted OUTSIDE
+/// literals: strings (escapes honoured), raw strings (`r"…"`, `r#"…"#`, any
+/// number of hashes, `b`/`br` prefixes) and char literals (`'x'`, `'\n'`,
+/// `'\''`, `'"'`, `'('`) are opaque spans. A lifetime (`'static`) has no
+/// closing quote and is skipped as a single `'`.
+fn macro_args_end(args: &str) -> Option<usize> {
+    let cs: Vec<(usize, char)> = args.char_indices().collect();
+    let at = |k: usize| cs.get(k).map(|&(_, c)| c);
+    let ident = |k: Option<usize>| {
+        k.and_then(|k| at(k))
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    // `r` begins a raw-string prefix when it starts a token, or follows a
+    // token-starting `b`.
+    let raw_prefix = |k: usize| {
+        !ident(k.checked_sub(1)) || (at(k.wrapping_sub(1)) == Some('b') && !ident(k.checked_sub(2)))
+    };
+    let mut depth = 1usize;
+    let mut k = 0;
+    while let Some(c) = at(k) {
+        match c {
+            '"' => {
+                k += 1;
+                loop {
+                    match at(k)? {
+                        '\\' => k += 2,
+                        '"' => break,
+                        _ => k += 1,
+                    }
+                }
+                k += 1;
+            }
+            'r' if raw_prefix(k) => {
+                let mut j = k + 1;
+                while at(j) == Some('#') {
+                    j += 1;
+                }
+                let hashes = j - k - 1;
+                if at(j) != Some('"') {
+                    k += 1;
+                    continue;
+                }
+                // Find `"` followed by `hashes` `#`s.
+                j += 1;
+                loop {
+                    if at(j)? == '"' && (1..=hashes).all(|h| at(j + h) == Some('#')) {
+                        break;
+                    }
+                    j += 1;
+                }
+                k = j + 1 + hashes;
+            }
+            '\'' => {
+                if at(k + 1) == Some('\\') {
+                    // An escaped char: skip the escape, then to the closing
+                    // quote (`'\u{..}'` included).
+                    let mut j = k + 3;
+                    while at(j)? != '\'' {
+                        j += 1;
+                    }
+                    k = j + 1;
+                } else if at(k + 2) == Some('\'') {
+                    k += 3;
+                } else {
+                    // A lifetime.
+                    k += 1;
+                }
+            }
+            '(' => {
+                depth += 1;
+                k += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return cs.get(k).map(|&(i, c)| i + c.len_utf8());
+                }
+                k += 1;
+            }
+            _ => k += 1,
+        }
+    }
+    None
 }
 
 #[test]
@@ -1347,6 +1441,32 @@ fn gate_code_of_skips_parens_and_escaped_quotes_inside_strings() {
     let code = gate_code_of(body);
     assert!(!code.contains("unbalanced"));
     assert!(code.contains("if is_secondary() { return; }"));
+}
+
+#[test]
+fn gate_code_of_treats_char_literals_and_raw_strings_as_opaque() {
+    // Each log line hides a quote, paren or backslash that a naive matcher
+    // would misread; the gate after it must still be found.
+    let cases: [(&str, &str); 9] = [
+        ("char", r###"info!("MARK {}", 'x');"###),
+        ("escaped char", r###"info!("MARK {}", '\n');"###),
+        ("escaped quote char", r###"info!("MARK {}", '\'');"###),
+        ("double-quote char", r###"info!("MARK {}", '"');"###),
+        ("paren char", r###"info!("MARK {}", '(');"###),
+        ("lifetime", r###"info!("MARK {}", x as &'static str);"###),
+        ("raw string", r###"info!(r"MARK ( \");"###),
+        ("raw string, one hash", r###"info!(r#"MARK " ( "#);"###),
+        ("raw string, two hashes", r###"info!(r##"MARK "# ( "##);"###),
+    ];
+    for (what, line) in cases {
+        let body = format!("{line}\nif is_secondary() {{ return; }}");
+        let code = gate_code_of(&body);
+        assert!(!code.contains("MARK"), "{what}: the log line is dropped");
+        assert!(
+            code.contains("if is_secondary() { return; }"),
+            "{what}: the gate after it is still seen, got {code:?}"
+        );
+    }
 }
 
 #[test]
@@ -1905,7 +2025,6 @@ mod fake_coord {
 
         set_enabled(true);
         let id = format!("flush-e2e-{}", uuid::Uuid::new_v4());
-        let dropped_before = lock_emitter().pending_dropped();
         lock_emitter().push(event(&id));
 
         let posted = |bodies: &[Value]| -> usize {
@@ -1921,12 +2040,14 @@ mod fake_coord {
         let max_rounds = QUEUE_CAP.div_ceil(MAX_BATCH) + 1;
         let mut rounds = 0;
         while posted(&rec.lock().await.bodies) == 0 {
-            let dropped_now = lock_emitter().pending_dropped();
+            // The direct signal: `pending_dropped` cannot tell, because the
+            // push that evicts at QUEUE_CAP zeroes it in the same call.
+            let still_queued = lock_emitter().holds(&id);
             assert!(
                 rounds < max_rounds,
-                "flush() never posted the queued event in {max_rounds} rounds \
-                 (pending_dropped {dropped_before} -> {dropped_now}: a rise means \
-                 other tests' stops evicted it at QUEUE_CAP, not a delivery failure)"
+                "flush() never posted the queued event in {max_rounds} rounds; \
+                 still queued: {still_queued} (false = evicted at QUEUE_CAP or \
+                 taken by another flush; true = queued but not delivered)"
             );
             flush().await;
             rounds += 1;
