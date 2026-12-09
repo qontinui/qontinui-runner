@@ -90,6 +90,7 @@ use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 /// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`;
 /// the re-key: plan `2026-11-27-coord-message-to-cross-account-pane-never-pushed`).
 pub mod identity_repair;
+pub mod resume_adoption;
 
 /// One live PTY the reconcile considers, projected from
 /// [`crate::terminal::manager::TerminalManager::list`].
@@ -738,6 +739,14 @@ impl DiskTranscriptIndex {
         Self {
             config_dirs: crate::terminal::transcript::find_claude_config_dirs(),
         }
+    }
+
+    /// An index over an explicit config-dir set, so a test can point the real
+    /// on-disk stat at a temp dir without touching the process-global
+    /// `CLAUDE_CONFIG_DIR`.
+    #[cfg(test)]
+    pub(crate) fn with_config_dirs(config_dirs: Vec<PathBuf>) -> Self {
+        Self { config_dirs }
     }
 }
 
@@ -1601,9 +1610,15 @@ pub struct SessionBoundPayload {
     /// runner PREDICTED and passed in, so it is worth nothing as a correction:
     /// letting it overwrite would clobber a true id with the guess.
     ///
-    /// Only `POST /control/session-open` — the provider's own SessionStart hook,
-    /// reporting the id it actually adopted — sets this `true`. Everything this
-    /// module produces is an inference and leaves it `false`.
+    /// Three writers set this `true`: `POST /control/session-open` — the provider's
+    /// own SessionStart hook, reporting the id it actually adopted — the identity
+    /// repair's re-key ([`identity_repair`], for a re-key only), and the
+    /// resume adoption ([`resume_adoption`]); the last two read the id from the
+    /// provider's own `<config>/sessions/<pid>.json` for the pane's claude
+    /// process, i.e. what the provider says that process runs NOW (after an
+    /// in-pane `/resume`, which the runner never typed and so never predicted).
+    /// Everything else this module produces is an inference and leaves it
+    /// `false` — including the rung-2 bind and a config-dir-only repair.
     pub provider_reported: bool,
 }
 

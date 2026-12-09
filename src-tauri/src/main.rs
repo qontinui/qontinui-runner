@@ -826,8 +826,8 @@ fn emit_session_bound(handle: &tauri::AppHandle, actions: &[session::reconcile::
     emit_session_bound_payloads(handle, session::reconcile::session_bound_payloads(actions));
 }
 
-/// Emit already-built `session-bound` payloads (the binds' and the config-dir
-/// repairs'). One emitter, so both log a failed emit the same way.
+/// Emit already-built `session-bound` payloads (the binds', the config-dir
+/// repairs' and the resume adoptions'). One emitter, so both log a failed emit the same way.
 fn emit_session_bound_payloads(
     handle: &tauri::AppHandle,
     payloads: Vec<session::reconcile::SessionBoundPayload>,
@@ -5739,6 +5739,31 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             session::reconcile::identity_repair::repair_bound_payloads(&repairs),
                         );
 
+                        // Resume adoption (plan 2026-11-27-in-tab-resume-leaves-
+                        // the-tab-record-on-its-startup-id, Phase 1): an in-tab
+                        // `/resume` swaps the conversation inside the running
+                        // `claude`, the provider's pid file follows, and only a
+                        // best-effort hook POST told the store. Open, confirm and
+                        // stamp the id each pane's OWN valid provider row names,
+                        // by compare-and-set against `pre_evidence`. Outside the
+                        // `needs_reconcile` guard for the repair's reason (the
+                        // pane's row is confirmed, which that guard skips), from
+                        // the same rows and argv read. Each adoption re-keys its
+                        // tab: the payload is provider-reported.
+                        let adoptions = session::reconcile::resume_adoption::adopt_running_ids(
+                            &poll_lifecycle_store,
+                            &pre_evidence,
+                            &provider_rows,
+                            &anchor_argv,
+                            &live_ptys,
+                        );
+                        emit_session_bound_payloads(
+                            &poll_app_handle,
+                            session::reconcile::resume_adoption::adoption_bound_payloads(
+                                &adoptions,
+                            ),
+                        );
+
                         poll_lifecycle_store.prune(
                             chrono::Utc::now().timestamp_millis(),
                             &live_terminal_ids,
@@ -5791,7 +5816,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let provider_rows =
                         session::reconcile::compute_provider_rows(&live, &boot_look).await;
                     let actions =
-                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live).await;
+                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live.clone())
+                            .await;
                     // Config-dir repair (D2), from the same provider rows. A
                     // record the boot bind (or a migration racing it) wrote is
                     // past `pre_evidence`, so it waits for the periodic tick.
@@ -5806,10 +5832,24 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         &provider_rows,
                         &anchor_argv,
                     );
+                    // Resume adoption, from the same rows and argv read: a pane
+                    // resumed in-tab before this runner started is the same
+                    // stranded shape (see the periodic tick).
+                    let adoptions = session::reconcile::resume_adoption::adopt_running_ids(
+                        &reconcile_lifecycle_store,
+                        &pre_evidence,
+                        &provider_rows,
+                        &anchor_argv,
+                        &live,
+                    );
                     emit_session_bound(&reconcile_app_handle, &actions);
                     emit_session_bound_payloads(
                         &reconcile_app_handle,
                         session::reconcile::identity_repair::repair_bound_payloads(&repairs),
+                    );
+                    emit_session_bound_payloads(
+                        &reconcile_app_handle,
+                        session::reconcile::resume_adoption::adoption_bound_payloads(&adoptions),
                     );
                     session::coord_identity::apply_reconcile_tick_in_app(
                         &reconcile_app_handle,
