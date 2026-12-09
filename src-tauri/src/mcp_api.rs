@@ -2642,6 +2642,9 @@ async fn health(
                 // 401 credential waits past their 24 h cap.
                 "credentialWaitExpired": crate::session::coord_sync::SESSION_RUN_DROPPED_CREDENTIAL_WAIT
                     .load(Ordering::Relaxed),
+                // Any other 4xx the shared classifier drops (logged at `error!`).
+                "other4xx": crate::session::coord_sync::SESSION_RUN_DROPPED_OTHER_4XX
+                    .load(Ordering::Relaxed),
             },
         },
         // The coord session outbox drain (qontinui-runner manual-test-loop

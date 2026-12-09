@@ -212,7 +212,8 @@ impl LoopController {
                 // Run ledger (plan 2026-10-23-session-duration-…, Phase 4):
                 // NOT a run. This umbrella row names the workflow, not a
                 // Claude process; its phase sessions are the processes, and
-                // they run under CLI-generated ids the runner never learns.
+                // they run under ids the executor mints itself
+                // (`phases/agentic.rs`) that nothing yet registers as runs.
                 None,
             )
             .await;
