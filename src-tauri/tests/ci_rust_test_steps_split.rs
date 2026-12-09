@@ -245,10 +245,19 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // 2026-10-28-one-session-lifecycle-authority, Phase 37) is a separate
     // workspace member: a bare `cargo test --no-run` from `src-tauri` builds
     // only `qontinui-runner`'s tests, so the kernel's would never run in the
-    // required job nor reach the ingest. Both packages are named.
-    for package in ["-p qontinui-runner", "-p session-lifecycle"] {
+    // required job nor reach the ingest. So is the interim host CLI built on
+    // it (same plan, Phase 40). All three packages are named, each as a whole
+    // token: `-p session-lifecycle` is a prefix of `-p session-lifecycle-cli`,
+    // so a substring test would let the kernel's name go missing unnoticed.
+    let build_tokens: Vec<&str> = build_run.split_whitespace().collect();
+    for package in [
+        "-p qontinui-runner",
+        "-p session-lifecycle",
+        "-p session-lifecycle-cli",
+    ] {
+        let name = package.trim_start_matches("-p ");
         assert!(
-            build_run.contains(package),
+            build_tokens.windows(2).any(|w| w == ["-p", name]),
             "`{BUILD}` must build `{package}`'s tests: the required job runs \
              only the binaries the build half printed, so a package it does \
              not name has no tests in CI at all"
@@ -666,14 +675,29 @@ fn the_memory_sampler_is_gated_to_the_windows_leg() {
 /// GitHub concludes `cancelled`, and the `if: failure()` expiry summariser
 /// never runs — the attribution the build/run split exists to provide is
 /// erased one level up. 150 failed this: 90 + 20 + 49 = 159.
+///
+/// Steps added AFTER that measurement window cannot be inside its 49 minutes,
+/// so their own bounds join the floor (plan
+/// `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
+/// 2.6 and 4.1), read from the workflow so that raising one moves the floor.
 #[test]
 fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
     const MEASURED_OVERHEAD_MAX_MINUTES: u64 = 50; // 49.0 measured, rounded up
+    const BOUNDED_AFTER_THE_MEASUREMENT: [&str; 4] = [
+        UNIX_EXTRACTOR_SENTINEL,
+        PROVISIONING_E2E_UNKNOWN,
+        PROVISIONING_E2E_SETUP,
+        PROVISIONING_E2E,
+    ];
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
     let build_bound = timeout_minutes(find_step(&steps, BUILD), BUILD);
     let run_bound = timeout_minutes(find_step(&steps, RUN), RUN);
-    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES;
+    let added: u64 = BOUNDED_AFTER_THE_MEASUREMENT
+        .iter()
+        .map(|name| timeout_minutes(find_step(&steps, name), name))
+        .sum();
+    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES + added;
     // Both legs run these steps, so both carry the cap (the windows leg is the
     // slower one the overhead was measured on).
     for job in ["test", "test-windows"] {
@@ -689,10 +713,197 @@ fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
             job_cap >= floor,
             "job `{job}` timeout-minutes ({job_cap}) must be >= `{BUILD}` ({build_bound}) \
              + `{RUN}` ({run_bound}) + measured non-Rust overhead ({MEASURED_OVERHEAD_MAX_MINUTES}) \
-             = {floor}. A smaller cap turns a build-bound expiry into a job-level \
-             `cancelled`, which the `if: failure()` expiry summariser never explains."
+             + the bounds of {BOUNDED_AFTER_THE_MEASUREMENT:?} ({added}) = {floor}. A smaller \
+             cap turns a build-bound expiry into a job-level `cancelled`, which the \
+             `if: failure()` expiry summariser never explains."
         );
     }
+}
+
+const UNIX_EXTRACTOR_SENTINEL: &str = "Unix extractor tests ran (ubuntu)";
+const PROVISIONING_E2E_UNKNOWN: &str = "Provisioning env e2e UNKNOWN (self-hosted)";
+const PROVISIONING_E2E_SETUP: &str = "Setup Python (provisioning env e2e)";
+const PROVISIONING_E2E: &str = "Provisioning env e2e";
+
+/// Plan `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
+/// Phase 4: the ubuntu leg fails unless the three Unix-discriminating
+/// extractor tests printed `... ok` in the run half's log. Pinned here because
+/// every way this step can rot is silent: a lost name, a lost `if:`, or a
+/// `continue-on-error` all leave the job green.
+#[test]
+fn the_ubuntu_leg_proves_the_unix_extractor_tests_ran() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let sentinel = find_step(&steps, UNIX_EXTRACTOR_SENTINEL);
+    assert!(
+        position(&steps, RUN) < position(&steps, UNIX_EXTRACTOR_SENTINEL),
+        "`{UNIX_EXTRACTOR_SENTINEL}` must read the log `{RUN}` writes, so it runs after it"
+    );
+    assert_eq!(
+        sentinel.get("if").and_then(|v| v.as_str()),
+        Some("matrix.platform == 'ubuntu-22.04'"),
+        "`{UNIX_EXTRACTOR_SENTINEL}` belongs to the ubuntu leg, the one that runs the Unix arms"
+    );
+    assert!(
+        sentinel.get("continue-on-error").is_none(),
+        "`{UNIX_EXTRACTOR_SENTINEL}` is gating"
+    );
+    timeout_minutes(sentinel, UNIX_EXTRACTOR_SENTINEL);
+    let body = command_lines(sentinel, UNIX_EXTRACTOR_SENTINEL);
+    assert!(
+        body.contains("cargo-test-output.log"),
+        "`{UNIX_EXTRACTOR_SENTINEL}` must read the run half's log"
+    );
+    for name in [
+        "ci_node::tools::tests::two_link_chain_cannot_escape_the_extraction_root",
+        "ci_node::tools::tests::no_symlink_is_ever_created_under_the_destination",
+        "ci_node::tools::tests::a_contained_link_chain_materialises",
+    ] {
+        assert!(
+            body.contains(name),
+            "`{UNIX_EXTRACTOR_SENTINEL}` must name {name} as a literal"
+        );
+    }
+    assert!(
+        body.contains(r#""test $name ... ok""#),
+        "`{UNIX_EXTRACTOR_SENTINEL}` must require each name's `... ok` line"
+    );
+}
+
+/// Plan `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
+/// 2.6: the provisioning-env e2e runs on both hosted legs, after every step
+/// that runs Python (`setup-python` changes what later steps resolve), as a
+/// gating step that requires its one pass and carries its two canaries.
+#[test]
+fn the_provisioning_env_e2e_gates_both_hosted_legs() {
+    const TEST: &str =
+        "ci_node::child_env::tests::provisioning_children_see_only_allowlisted_names";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let setup = find_step(&steps, PROVISIONING_E2E_SETUP);
+    let e2e = find_step(&steps, PROVISIONING_E2E);
+    let setup_at = position(&steps, PROVISIONING_E2E_SETUP);
+
+    assert_eq!(
+        position(&steps, PROVISIONING_E2E),
+        setup_at + 1,
+        "`{PROVISIONING_E2E_SETUP}` must come right before `{PROVISIONING_E2E}`"
+    );
+    assert!(
+        position(&steps, RUN) < setup_at,
+        "`{PROVISIONING_E2E}` runs the binary `{BUILD}` built, after `{RUN}`"
+    );
+    // Nothing after the setup step may run Python: it would get the
+    // setup-python interpreter, PATH and LD_LIBRARY_PATH instead of its own.
+    for (i, step) in steps.iter().enumerate().skip(setup_at + 1) {
+        let label = step_name(step)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("<unnamed step #{i}>"));
+        if label == PROVISIONING_E2E || step.get("run").is_none() {
+            continue;
+        }
+        assert!(
+            !command_lines(step, &label).contains("python"),
+            "`{label}` runs Python after `{PROVISIONING_E2E_SETUP}`; move the setup \
+             step and the e2e below it"
+        );
+    }
+
+    assert!(
+        setup
+            .get("uses")
+            .and_then(|v| v.as_str())
+            .is_some_and(|uses| uses.starts_with("actions/setup-python@")),
+        "`{PROVISIONING_E2E_SETUP}` must use a pinned `actions/setup-python`"
+    );
+    for (name, step) in [(PROVISIONING_E2E_SETUP, setup), (PROVISIONING_E2E, e2e)] {
+        timeout_minutes(step, name);
+        assert!(
+            step.get("if")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cond| cond.contains("runner.environment == 'github-hosted'")),
+            "`{name}` must run on the hosted floor of BOTH legs (no platform gate)"
+        );
+        assert!(
+            step.get("continue-on-error").is_none(),
+            "`{name}` is gating, never continue-on-error"
+        );
+    }
+
+    let env = e2e
+        .get("env")
+        .unwrap_or_else(|| panic!("`{PROVISIONING_E2E}` must set the two canaries"));
+    for canary in ["HTTPS_PROXY", "QONTINUI_E2E_CANARY_PASSWORD"] {
+        assert!(
+            env.get(canary).is_some(),
+            "`{PROVISIONING_E2E}` must set the canary {canary}"
+        );
+    }
+    assert_eq!(
+        e2e.get("shell").and_then(|v| v.as_str()),
+        Some("bash"),
+        "`{PROVISIONING_E2E}` runs a bash body on windows-latest too"
+    );
+    let body = command_lines(e2e, PROVISIONING_E2E);
+    for needle in [
+        "cargo-test-build.log",
+        "cd src-tauri",
+        "--ignored --exact",
+        TEST,
+        r"test result: ok\. 1 passed",
+    ] {
+        assert!(
+            body.contains(needle),
+            "`{PROVISIONING_E2E}` must contain `{needle}`"
+        );
+    }
+}
+
+/// The e2e runs on hosted runners only, and the ubuntu leg routes a same-repo
+/// pull request to the self-hosted Linux pool when its lane says so — so on
+/// such a run the e2e is SKIPPED. That skip must be visible: a bounded step
+/// gated on exactly the complement of the e2e's `if:` prints a `::notice`
+/// naming it UNKNOWN. Pinned because a skip that says nothing reads as a pass.
+#[test]
+fn a_self_hosted_run_says_the_provisioning_env_e2e_did_not_run() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let notice = find_step(&steps, PROVISIONING_E2E_UNKNOWN);
+    assert_eq!(
+        notice.get("if").and_then(|v| v.as_str()),
+        Some("runner.environment != 'github-hosted'"),
+        "`{PROVISIONING_E2E_UNKNOWN}` must run exactly where `{PROVISIONING_E2E}` does not"
+    );
+    assert_eq!(
+        find_step(&steps, PROVISIONING_E2E)
+            .get("if")
+            .and_then(|v| v.as_str()),
+        Some("runner.environment == 'github-hosted'"),
+        "`{PROVISIONING_E2E_UNKNOWN}`'s `if:` is the complement of this one; \
+         change both together"
+    );
+    assert_eq!(
+        timeout_minutes(notice, PROVISIONING_E2E_UNKNOWN),
+        1,
+        "`{PROVISIONING_E2E_UNKNOWN}` only prints, so it is bounded at one minute"
+    );
+    assert!(
+        notice.get("continue-on-error").is_none(),
+        "`{PROVISIONING_E2E_UNKNOWN}` prints a notice and cannot fail"
+    );
+    // Before the setup step: nothing after it may name Python, and the
+    // notice names `setup-python`.
+    assert!(
+        position(&steps, RUN) < position(&steps, PROVISIONING_E2E_UNKNOWN)
+            && position(&steps, PROVISIONING_E2E_UNKNOWN)
+                < position(&steps, PROVISIONING_E2E_SETUP),
+        "`{PROVISIONING_E2E_UNKNOWN}` sits after `{RUN}` and before `{PROVISIONING_E2E_SETUP}`"
+    );
+    let body = command_lines(notice, PROVISIONING_E2E_UNKNOWN);
+    assert!(
+        body.contains("::notice title=Provisioning env e2e UNKNOWN::"),
+        "`{PROVISIONING_E2E_UNKNOWN}` must emit the UNKNOWN notice: {body}"
+    );
 }
 
 #[test]
@@ -753,17 +964,22 @@ fn no_step_after_the_build_half_invokes_cargo_again() {
 fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     const FMT: &str = "Format Rust code check";
     const CLIPPY: &str = "Clippy check";
-    const CLIPPY_LINE: &str = "cargo clippy -p session-lifecycle --all-targets -- -D warnings";
+    // The kernel and the interim host CLI built on it (plan
+    // 2026-10-28-one-session-lifecycle-authority, Phase 40): both are sibling
+    // workspace members, both are gated the same way.
+    const PACKAGES: [&str; 2] = ["session-lifecycle", "session-lifecycle-cli"];
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
 
     let fmt = command_lines(find_step(&steps, FMT), FMT);
-    assert!(
-        fmt.lines()
-            .any(|l| l.trim() == "cargo fmt -p session-lifecycle -- --check"),
-        "`{FMT}` must check the session-lifecycle crate's formatting: `cargo fmt` \
-         from src-tauri does not reach a sibling workspace member. Body was:\n{fmt}"
-    );
+    for package in PACKAGES {
+        let line = format!("cargo fmt -p {package} -- --check");
+        assert!(
+            fmt.lines().any(|l| l.trim() == line),
+            "`{FMT}` must run `{line}`: `cargo fmt` from src-tauri does not reach \
+             a sibling workspace member. Body was:\n{fmt}"
+        );
+    }
 
     let clippy = find_step(&steps, CLIPPY);
     assert_eq!(
@@ -794,11 +1010,14 @@ fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     }
 
     let body = command_lines(clippy, CLIPPY);
-    assert!(
-        body.lines().any(|l| l.trim() == CLIPPY_LINE),
-        "`{CLIPPY}` in the required `test` job must run `{CLIPPY_LINE}`. Body \
-         was:\n{body}"
-    );
+    for package in PACKAGES {
+        let line = format!("cargo clippy -p {package} --all-targets -- -D warnings");
+        assert!(
+            body.lines().any(|l| l.trim() == line),
+            "`{CLIPPY}` in the required `test` job must run `{line}`. Body \
+             was:\n{body}"
+        );
+    }
 
     let elsewhere: Vec<String> = ["holder-crates", "clippy-windows"]
         .into_iter()
@@ -1842,4 +2061,46 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
             );
         }
     }
+}
+
+/// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
+/// `holder-changes` is git + python3 only and waited 42 min on the hosted queue
+/// for a 1 s job, so it runs on the light lane. Two neighbours are pinned HOSTED
+/// on purpose, so a later edit cannot move them without meeting the reason:
+/// `design-guide` installs Chromium's system libraries with `sudo apt`, and the
+/// ubuntu arm of `holder-crates` spawns processes and binds sockets under the
+/// uid-wide `/run/user/<uid>` root.
+#[test]
+fn holder_changes_runs_on_the_light_lane_and_its_two_hosted_neighbours_stay_hosted() {
+    let doc = ci_workflow();
+    assert_eq!(
+        job_runs_on(&doc, "holder-changes"),
+        LIGHT_LANE_RUNS_ON,
+        "`holder-changes` (git + python3 only) must run on the light self-hosted lane at \
+         ram-2g with the ubuntu-latest fallback"
+    );
+    let steps = job_steps(&doc, "holder-changes");
+    assert!(
+        steps
+            .iter()
+            .all(|s| s.get("run").and_then(|r| r.as_str()).is_none_or(|r| {
+                !r.contains("sudo ") && !r.contains("apt-get") && !r.contains("cargo ")
+            })),
+        "`holder-changes` must stay free of sudo, apt and cargo: the light lane has none of them \
+         for a job account"
+    );
+    assert_eq!(
+        job_runs_on(&doc, "design-guide"),
+        "ubuntu-latest",
+        "`design-guide` runs `playwright install-deps` (sudo apt-get), which a pool job account \
+         lacks: it stays hosted until the light hosts carry Chromium's libraries"
+    );
+    let holder = job_runs_on(&doc, "holder-crates");
+    assert!(
+        holder.ends_with("|| '[\"ubuntu-latest\"]') }}")
+            && !holder.contains("qontinui-host-nawa")
+            && !holder.contains("\"Linux\""),
+        "`holder-crates`' ubuntu arm stays hosted until its tests are proven safe on a shared \
+         light host: {holder}"
+    );
 }

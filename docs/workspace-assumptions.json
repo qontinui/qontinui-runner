@@ -121,6 +121,15 @@
     },
     {
       "class": "dev_ports",
+      "file": "src/validation/structured_output.rs",
+      "symbol": "detect_backend",
+      "excerpt": "base_url: \"http://localhost:8000\".to_string(),",
+      "count": 1,
+      "disposition": "unreviewed",
+      "note": "Moved key, not a new assumption: the same row stood unreviewed under src/workflow_generation/structured_output.rs until plan 2026-11-19-delete-the-runner-ai-workflow-loop-engine Phase 1 moved the file verbatim (R100) to src/validation/. Not yet triaged; unreviewed count unchanged."
+    },
+    {
+      "class": "dev_ports",
       "file": "src/workflow_generation/discovery_tools.rs",
       "symbol": "execute_test_api",
       "excerpt": "test_urls.push(format!(\"http://localhost:8000{}\", endpoint));",
@@ -220,14 +229,6 @@
       "file": "src/workflow_generation/specification.rs",
       "symbol": "build_specification_prompt",
       "excerpt": "- `assumptions`: list of assumptions you're making (e.g., \"Project uses TypeScript\", \"Frontend runs on localhost:3001\")",
-      "count": 1,
-      "disposition": "unreviewed"
-    },
-    {
-      "class": "dev_ports",
-      "file": "src/workflow_generation/structured_output.rs",
-      "symbol": "detect_backend",
-      "excerpt": "base_url: \"http://localhost:8000\".to_string(),",
       "count": 1,
       "disposition": "unreviewed"
     },
@@ -400,7 +401,7 @@
       "class": "os_bound_tooling",
       "file": "src/ci_node/tools.rs",
       "symbol": "run_capture_env",
-      "excerpt": "let mut shim = build(\"cmd.exe\", &argv_ref, path_dir, envs);",
+      "excerpt": "let mut shim = build(\"cmd.exe\", &argv_ref, path_dir, policy, envs);",
       "count": 1,
       "disposition": "unreviewed"
     },
@@ -755,6 +756,15 @@
       "excerpt": "From Windows PowerShell spell it `curl.exe` (bare `curl` there is an alias of `Invoke-WebRequest`), or use `Invoke-RestMethod -Method Pos...",
       "count": 1,
       "disposition": "unreviewed"
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/mcp/test_fixtures/pending_message_seam.rs",
+      "symbol": "pane_command",
+      "excerpt": "\"cmd.exe\".to_string(),",
+      "count": 1,
+      "disposition": "dev_only_surface",
+      "note": "The debug-build test seam's bare-shell pane (POST /ui-bridge/test/open-bound-terminal): cmd.exe on Windows, sh elsewhere — a cfg!(windows) branch with a non-Windows sibling, compiled only under debug_assertions / the test-fixtures feature."
     },
     {
       "class": "os_bound_tooling",

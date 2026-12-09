@@ -3957,6 +3957,25 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_node_lockfiles_rejected_before_any_coord_call() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
+        let mut req = req_dry("npm", false);
+        req.repo_path = dir.path().display().to_string();
+        req.package_manager = None;
+        let err = run(req, "http://127.0.0.1:1").unwrap_err();
+        match err {
+            RunError::BadRequest(m) => {
+                assert!(m.contains("pnpm-lock.yaml"), "msg: {m}");
+                assert!(m.contains("package-lock.json"), "msg: {m}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn proceed_runs_install_path() {
         let _amb = crate::test_env::isolated_ambient();
         // Proceed + not dry_run_only ⇒ the install subprocess path is entered.

@@ -175,6 +175,23 @@ fn initial_prompt_for(
     }
 }
 
+/// The `AiSessionContext` a coord-spawned session runs under.
+///
+/// A spawned session is not part of any workflow phase: it carries no phase and
+/// no iteration, and its name is the requested `task_name` verbatim (plan
+/// `2026-11-19-delete-the-runner-ai-workflow-loop-engine` Phase 1 — it used to
+/// be built as a setup-phase session, named "`<name> - Setup`").
+/// `pinned_config_dir` is the per-request account override, when one resolved.
+fn spawned_session_context(
+    task_run_id: &str,
+    task_name: &str,
+    pinned_config_dir: Option<String>,
+) -> AiSessionContext {
+    let mut session_ctx = AiSessionContext::for_session(task_run_id, task_name);
+    session_ctx.pinned_config_dir = pinned_config_dir;
+    session_ctx
+}
+
 /// Resolve the caller's requested `cwd` into the directory the spawned session
 /// should start in.
 ///
@@ -350,10 +367,11 @@ async fn spawn_session(
     let initial_prompt =
         initial_prompt_for(slash_command, req.args.as_deref(), req.prompt.as_deref());
 
-    let mut session_ctx = AiSessionContext::setup(&task_run_id, &req.task_name);
-    if let Some(ref resolved) = resolved_account {
-        session_ctx.pinned_config_dir = Some(resolved.config_dir.clone());
-    }
+    let session_ctx = spawned_session_context(
+        &task_run_id,
+        &req.task_name,
+        resolved_account.as_ref().map(|r| r.config_dir.clone()),
+    );
 
     let dispatched = slash_command.is_some();
     let role_for_response = req.role.clone();
@@ -801,6 +819,15 @@ pub struct FinishSessionRequest {
 ///   while on a synced mark it queues nothing (`reason: "not_requeued"`) —
 ///   read `session.finishSynced` for the current verdict.
 ///
+/// **`finishSynced` is a runner-local ACK flag, not coord's state** (plan
+/// `2026-11-25-a-session-reads-its-own-finished-status-from-one-honest-door`,
+/// Phase 5a). It is stamped only by the outbox drain on an observed ack, or by
+/// the finish heal sweep; the reply says so as `session.finishSyncedIs:
+/// "runner_local_ack_flag"`. `false` or absent is NOT evidence coord is
+/// unfinished, and `true` is not evidence either. Coord's row is
+/// the authority: read it via `coord.observed` on the read-only
+/// `GET /sessions/{id}` ([`get_session`]), which never requeues or restamps.
+///
 /// Honest local-only cases: a session whose harness id changed inside the
 /// provider WITHOUT a SessionStart hook reporting `source: "clear"` — the
 /// in-process `/resume` picker, or an adoption whose hook posted `startup`
@@ -860,6 +887,70 @@ async fn finish_session(
         finish_heal::decorate_read_back(&mut body, &rb, store.get(&id).as_ref());
     }
     Ok(Json(body))
+}
+
+/// `GET /sessions/{id}` — the read-only single-record read of a session's
+/// finish state: `session.{finishSynced, finishedAt, finishReason,
+/// finishCoordSessionId}` plus `coord.observed {sessionStatus, since,
+/// coordSessionId, observedAt, state, startedAt}` read from coord's
+/// work-status row.
+///
+/// Mutates nothing: unlike the reason-less re-`POST /finish` it neither heals,
+/// requeues nor restamps ([`finish_heal::observe`]). A session with no runner
+/// finish mark reports `finishSynced: null` + `finishSyncedReason:
+/// "no_runner_finish"`, never `false`. `finishSynced` is a runner-local ACK
+/// flag; `coord.observed` is the authority. `404` for an id the registry does
+/// not hold, `503` when the registry is unmanaged.
+async fn get_session(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use crate::session::finish_heal;
+    let store = state
+        .app_handle
+        .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>();
+    let registrar = state
+        .app_handle
+        .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>();
+    let port = registrar
+        .as_ref()
+        .map(|r| r.inner().as_ref() as &dyn finish_heal::HealPort);
+    get_session_core(
+        store.as_ref().map(|s| s.inner().as_ref()),
+        port,
+        &id,
+        |id| async move { crate::mcp::session_work_status::fetch(&[id]).await },
+    )
+    .await
+}
+
+/// The whole of [`get_session`] after state extraction, with the coord read
+/// injected, so the route can be driven over HTTP in a test (which cannot
+/// build the `AppHandle` an `ApiState` carries). `None` store (not managed)
+/// is a 503; an unknown id a 404 BEFORE any coord read. Observes only — it
+/// calls `finish_heal::observe_from`, never the healing `read_back_from`.
+async fn get_session_core<F, Fut>(
+    store: Option<&crate::session::session_lifecycle_store::SessionLifecycleStore>,
+    port: Option<&dyn crate::session::finish_heal::HealPort>,
+    id: &str,
+    fetch: F,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = crate::mcp::session_work_status::StatusFetch>,
+{
+    use crate::session::finish_heal;
+    let store = store.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "session lifecycle store unavailable".to_string(),
+    ))?;
+    let rec = store.get(id).ok_or((
+        StatusCode::NOT_FOUND,
+        format!("no session `{id}` in the lifecycle registry"),
+    ))?;
+    let fetched = fetch(id.to_string()).await;
+    let rb = finish_heal::observe_from(store, port, id, &fetched, chrono::Utc::now());
+    Ok(Json(finish_heal::session_status_json(&rec, &rb)))
 }
 
 /// Whether a finish outcome is the READ-BACK: a re-finish that wrote nothing
@@ -1084,8 +1175,9 @@ pub(crate) struct TranscriptBindEnv {
 ///    is not the terminal's credential, or that comes without the terminal's
 ///    proof (or with another's); a terminal whose credential this process
 ///    cannot name (an adopted holder pane holds no recorded delivery and no
-///    grant); a session whose hosting cannot be read (no lifecycle store, or an
-///    unreadable one — UNKNOWN, never "unhosted"); an unhosted session whose
+///    grant); a session whose hosting cannot be read (no lifecycle store, a
+///    poisoned one, or one whose snapshot loaded degraded and does not hold
+///    the session — UNKNOWN, never "unhosted"); an unhosted session whose
 ///    `cwd` differs or is not recorded yet.
 ///    A nonce cannot bind another workdir's session, and a hosted session
 ///    cannot be bound by a peer sharing its directory's key.
@@ -1171,21 +1263,56 @@ fn transcript_bind_env(
         session_tenant: Box::new(|nonce| {
             crate::coord_mcp::session_tenant_or_refuse(Some(nonce)).map_err(|r| r.json_body())
         }),
-        // A runner with no lifecycle store, or one whose store cannot be read,
-        // does not know whether a terminal hosts the session: UNKNOWN, which
-        // refuses. Reading it as "not hosted" would hand every session to the
-        // cwd arm, the one arm a key shared by a whole directory satisfies.
-        // Only an OPEN record with a real terminal hosts a session. A blank
-        // workdir is no workdir: it must never resolve `.mcp.json` against the
-        // runner's own cwd.
+        // A runner with no lifecycle store, or one whose store cannot be read
+        // (a poisoned lock, or a snapshot loaded degraded that does not hold
+        // the session — `get_checked`), does not know whether a terminal hosts
+        // the session: UNKNOWN, which refuses. Reading it as "not hosted" would
+        // hand every session to the cwd arm, the one arm a key shared by a
+        // whole directory satisfies. Only an OPEN record with a real terminal
+        // hosts a session. A workdir that is blank or not absolute is no
+        // workdir: it must never resolve `.mcp.json` against the runner's own
+        // cwd.
         session_host: Box::new(move |csid| {
             let store = lifecycle.as_ref().ok_or("lifecycle_store_unavailable")?;
             Ok(store
-                .try_get(csid)?
+                .get_checked(csid)
+                .map_err(|cause| {
+                    // Name WHERE an operator looks, by file name only (a
+                    // refusal detail never carries a path), and say truthfully
+                    // whether the original survives: the cause is the one the
+                    // store decided under its own lock.
+                    use crate::session::session_lifecycle_store::{DegradedLoad, RecordUnknown};
+                    match cause {
+                        RecordUnknown::Poisoned => {
+                            "lifecycle_store_unreadable: the lifecycle store's lock is poisoned"
+                        }
+                        RecordUnknown::Degraded(DegradedLoad::Quarantined) => {
+                            "lifecycle_store_unreadable: the lifecycle snapshot \
+                             (`terminal-sessions*.json`) is DEGRADED: its `.degraded` marker \
+                             sits beside it and the original is preserved as its \
+                             `.quarantine-<ms>` sibling; the runner log names both paths"
+                        }
+                        RecordUnknown::Degraded(DegradedLoad::OnlyCopy) => {
+                            "lifecycle_store_unreadable: the lifecycle snapshot \
+                             (`terminal-sessions*.json`) is DEGRADED and UNPRESERVED: the \
+                             snapshot is the only copy of the lost rows; do not modify or \
+                             delete it; the runner log names it"
+                        }
+                        RecordUnknown::Degraded(DegradedLoad::FromEarlierLoad) => {
+                            "lifecycle_store_unreadable: the lifecycle snapshot \
+                             (`terminal-sessions*.json`) is DEGRADED by an earlier load: its \
+                             `.degraded` marker sits beside it; a `.quarantine-<ms>` sibling \
+                             holds what that load preserved, if anything; that load's log line \
+                             says which"
+                        }
+                    }
+                })?
                 .filter(|rec| rec.state == "open" && !rec.terminal_id.trim().is_empty())
                 .map(|rec| SessionHost {
                     terminal_id: rec.terminal_id,
-                    working_dir: rec.working_dir.filter(|wd| !wd.trim().is_empty()),
+                    working_dir: rec.working_dir.filter(|wd| {
+                        !wd.trim().is_empty() && std::path::Path::new(wd).is_absolute()
+                    }),
                     origin: rec.origin,
                     confirmed_at: rec.confirmed_at,
                 }))
@@ -2272,7 +2399,9 @@ async fn compliance_coverage() -> Json<crate::mcp::session_compliance::CoverageB
 /// how many panes it reaches, which ids it is dropping for want of a coord
 /// binding (the ones `POST /sessions/transcript-bind` exists to fix), and the
 /// `transcript_holes` / `held_batches` counts that make a lost or deferred
-/// range visible. Until now the report reached only the periodic log line.
+/// range visible, and `sidechain_heartbeats` — the coord heartbeats sent for a
+/// parent session because its subagent sidechain grew. Until now the report
+/// reached only the periodic log line.
 ///
 /// - `200` — the report. Every counter is since this runner process started.
 /// - `503 {"error":"tailer_unavailable"}` — this runner booted without its
@@ -2322,6 +2451,28 @@ fn transcript_coverage_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coord-spawned session is named exactly what was requested — no
+    /// " - Setup" suffix, no phase tag, no iteration — and its session id is the
+    /// task run id. This is the context `create_session` hands to
+    /// `ClaudeSession::spawn`.
+    #[test]
+    fn spawned_session_name_is_verbatim() {
+        let trid = "0b7c6a52-6f0e-4a8e-9a43-3f1d2c5e7a10";
+        let ctx = spawned_session_context(trid, "Fix the flaky merge test", None);
+        assert_eq!(ctx.session_name, "Fix the flaky merge test");
+        assert!(!ctx.session_name.contains("Setup"), "{}", ctx.session_name);
+        assert_eq!(ctx.phase(), None);
+        assert_eq!(ctx.iteration(), None);
+        assert_eq!(ctx.session_id, trid);
+        assert_eq!(ctx.task_run_id(), trid);
+        assert!(ctx.to_json().get("phase").is_none());
+        assert_eq!(ctx.pinned_config_dir, None);
+
+        let pinned = spawned_session_context(trid, "x", Some("/cfg/acct".to_string()));
+        assert_eq!(pinned.pinned_config_dir.as_deref(), Some("/cfg/acct"));
+        assert_eq!(pinned.session_name, "x");
+    }
 
     // =========================================================================
     // POST /sessions/{id}/finish — the response contract
@@ -2612,10 +2763,15 @@ mod tests {
                 "appends_emitted",
                 "transcript_holes",
                 "held_batches",
+                "sidechain_heartbeats",
             ] {
                 assert!(body.get(key).is_some(), "missing {key}: {body}");
             }
             assert_eq!(body["transcript_holes"], 0);
+            // The fleet sentinel for plan
+            // `2026-11-23-coord-closes-a-session-parked-on-background-subagents-and-the-heartbeat-d2-veto-fires-its-net`
+            // Phase 2 reads this counter here.
+            assert_eq!(body["sidechain_heartbeats"], 0);
             assert!(
                 body["transcript_sync_permitted"].is_null(),
                 "no append observed yet"
@@ -3112,7 +3268,7 @@ mod tests {
         }
 
         /// What an `authoritative`, confirmed open record says about a session
-        /// hosted in `terminal`.
+        /// hosted in `terminal` — the one record shape arm 3 can admit.
         fn host(terminal: &str, working_dir: &str) -> SessionHost {
             SessionHost {
                 terminal_id: terminal.to_string(),
@@ -3754,6 +3910,75 @@ mod tests {
             production_wiring(&amb, CwdWriter::Agent, true).await;
         }
 
+        /// A hosting record whose `working_dir` is RELATIVE is no workdir: the
+        /// production host lookup drops it, so the terminal's declared
+        /// credential cannot be read (`no_session_nonce`) and the shared key is
+        /// refused, even with the terminal's own proof. Kept, the relative path
+        /// would resolve `.mcp.json` against the runner process's cwd. The
+        /// workdir is created UNDER that cwd, so its relative spelling reaches
+        /// the real file (keeping it would bind) and shares the cwd's drive on
+        /// Windows.
+        ///
+        /// Needs a WRITABLE cwd (the crate dir under `cargo test`). The tempdir
+        /// guard removes it; only a panic or a killed run leaves a
+        /// `.t10-relative-wd-*` dir, which `src-tauri/.gitignore` ignores. It
+        /// does not chdir into a tempdir instead: nothing serialises the
+        /// process cwd (`terminal/pane_io.rs` relies on no test calling
+        /// `set_current_dir`), so a chdir would race every concurrent test.
+        #[tokio::test]
+        async fn t10_a_relative_hosting_workdir_is_no_workdir() {
+            use crate::session::session_lifecycle_store::{
+                test_open_record, SessionLifecycleStore, ORIGIN_AUTHORITATIVE,
+            };
+            let amb = crate::test_env::isolated_ambient();
+            let _sync_on = route_machine(&amb);
+            let cwd = std::env::current_dir().unwrap();
+            let under_cwd = tempfile::Builder::new()
+                .prefix(".t10-relative-wd-")
+                .tempdir_in(&cwd)
+                .unwrap();
+            let wd = fresh_workdir(under_cwd.path());
+            crate::coord_mcp::write_coord_mcp_proxy_config(&wd, PORT, None);
+            let key = cwd_key(&wd);
+            let a = terminal();
+            crate::coord_mcp::deliver_terminal_coord_mcp(&wd, &a, None, Some(PORT))
+                .expect("a tenant-less spawn into a declared cwd is admitted");
+            let granted_a = grant(&a);
+
+            // `wd`, spelled relative to the process cwd.
+            let rel = std::path::Path::new(&wd)
+                .strip_prefix(&cwd)
+                .expect("the workdir was created under the cwd")
+                .to_path_buf();
+            assert!(!rel.is_absolute());
+            assert!(
+                rel.join(".mcp.json").is_file(),
+                "the relative spelling must reach the declared file, or this test proves nothing"
+            );
+            let rel = rel.to_string_lossy().into_owned();
+
+            let state_dir = amb
+                .dir()
+                .join(format!("state-{}", uuid::Uuid::new_v4().simple()));
+            let store = Arc::new(
+                SessionLifecycleStore::open(state_dir.join("terminal-sessions.json")).unwrap(),
+            );
+            let csid = uuid::Uuid::new_v4().to_string();
+            let mut rec = test_open_record(&csid);
+            rec.terminal_id = a.clone();
+            rec.working_dir = Some(rel.clone());
+            rec.origin = Some(ORIGIN_AUTHORITATIVE.to_string());
+            rec.confirmed_at = Some(1);
+            store.record_open(rec);
+            let watched = vec![config_with(&state_dir, &csid, &wd)];
+            let (t, outbox) = tailer(&state_dir);
+
+            let proof_a = with_proof(bearer(&key), &granted_a.secret);
+            let (status, v) = call_route(&t, Some(&store), &watched, &proof_a, &body(&csid)).await;
+            let detail = refused(status, &v, &outbox, &[wd.as_str(), rel.as_str()]);
+            assert!(detail.contains("no_session_nonce"), "{detail}");
+        }
+
         /// T12: a host lookup that cannot be read is UNKNOWN and refuses — even
         /// where the cwd arm WOULD admit (the session's JSONL `cwd` is the
         /// key's workdir) — for each reason the production lookup gives.
@@ -3781,10 +4006,12 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{v}");
         }
 
-        /// T12 through the production route: a runner with NO lifecycle store
-        /// refuses with the UNKNOWN detail rather than reading every session as
-        /// unhosted. The control: with a store that holds no record for the
-        /// session, the same request is the cwd arm's and binds.
+        /// T12 through the production route: a runner with NO lifecycle store,
+        /// one whose store lock is poisoned, or one whose snapshot loaded
+        /// degraded, refuses with the UNKNOWN detail rather than reading every
+        /// session as unhosted. The control: with a store that loaded cleanly
+        /// and holds no record for the session, the same request is the cwd
+        /// arm's and binds.
         #[tokio::test]
         async fn t12_a_runner_with_no_lifecycle_store_refuses_through_the_route() {
             use crate::session::session_lifecycle_store::SessionLifecycleStore;
@@ -3805,6 +4032,106 @@ mod tests {
             let detail = refused(status, &v, &outbox, &[wd.as_str(), bound.as_str()]);
             assert!(detail.contains("lifecycle_store_unavailable"), "{detail}");
             assert!(detail.contains("UNKNOWN"), "{detail}");
+
+            // A store whose lock is poisoned is UNKNOWN too, through the
+            // production closure's `get_checked` read — never "not hosted".
+            let poisoned = Arc::new(
+                SessionLifecycleStore::open(state_dir.join("poisoned-terminal-sessions.json"))
+                    .unwrap(),
+            );
+            poisoned.poison_for_test();
+            let (status, v) =
+                call_route(&t, Some(&poisoned), &watched, &bearer(&key), &body(&csid)).await;
+            let detail = refused(status, &v, &outbox, &[wd.as_str(), bound.as_str()]);
+            assert!(detail.contains("lifecycle_store_unreadable"), "{detail}");
+            assert!(detail.contains("UNKNOWN"), "{detail}");
+            assert!(detail.contains("lock is poisoned"), "{detail}");
+
+            // So is a store whose snapshot loaded DEGRADED (here: a file that
+            // is not a JSON object, so it starts empty). Its silence about the
+            // session may be a record the load lost, so it is UNKNOWN too.
+            let degraded_path = state_dir.join("degraded-terminal-sessions.json");
+            std::fs::write(&degraded_path, b"[]").unwrap();
+            let degraded = Arc::new(SessionLifecycleStore::open(&degraded_path).unwrap());
+            let (status, v) =
+                call_route(&t, Some(&degraded), &watched, &bearer(&key), &body(&csid)).await;
+            let state_dir_str = state_dir.to_string_lossy().into_owned();
+            let detail = refused(
+                status,
+                &v,
+                &outbox,
+                &[wd.as_str(), bound.as_str(), state_dir_str.as_str()],
+            );
+            assert!(detail.contains("lifecycle_store_unreadable"), "{detail}");
+            assert!(detail.contains("UNKNOWN"), "{detail}");
+            assert!(detail.contains("DEGRADED"), "{detail}");
+            assert!(detail.contains("`.degraded` marker"), "{detail}");
+            assert!(detail.contains("`.quarantine-<ms>`"), "{detail}");
+            assert!(detail.contains("original is preserved"), "{detail}");
+
+            // A degraded snapshot whose preservation FAILED is the only copy
+            // of the lost rows: the refusal must say so, and must not send an
+            // operator to a quarantine that does not exist.
+            let unpreserved_path = state_dir.join("unpreserved-terminal-sessions.json");
+            std::fs::write(&unpreserved_path, b"[]").unwrap();
+            crate::session::session_lifecycle_store::FAIL_QUARANTINE_FOR_TEST.with(|f| f.set(true));
+            let opened = SessionLifecycleStore::open(&unpreserved_path);
+            crate::session::session_lifecycle_store::FAIL_QUARANTINE_FOR_TEST
+                .with(|f| f.set(false));
+            let unpreserved = Arc::new(opened.unwrap());
+            let (status, v) = call_route(
+                &t,
+                Some(&unpreserved),
+                &watched,
+                &bearer(&key),
+                &body(&csid),
+            )
+            .await;
+            let detail = refused(
+                status,
+                &v,
+                &outbox,
+                &[wd.as_str(), bound.as_str(), state_dir_str.as_str()],
+            );
+            assert!(detail.contains("lifecycle_store_unreadable"), "{detail}");
+            assert!(detail.contains("UNPRESERVED"), "{detail}");
+            assert!(
+                detail.contains(
+                    "the snapshot is the only copy of the lost rows; do not modify or delete it; \
+                     the runner log names it"
+                ),
+                "{detail}"
+            );
+            assert!(!detail.contains("quarantine"), "{detail}");
+
+            // A snapshot that reads in full (`{}`) beside an EARLIER load's
+            // marker: the refusal hedges, because this load preserved nothing
+            // and cannot know what that one did.
+            let earlier_path = state_dir.join("earlier-terminal-sessions.json");
+            std::fs::write(&earlier_path, b"{}").unwrap();
+            std::fs::write(
+                crate::session::session_lifecycle_store::degraded_marker_path(&earlier_path),
+                b"{\"reason\":\"read failed\",\"degraded_at_ms\":1}\n",
+            )
+            .unwrap();
+            let earlier = Arc::new(SessionLifecycleStore::open(&earlier_path).unwrap());
+            let (status, v) =
+                call_route(&t, Some(&earlier), &watched, &bearer(&key), &body(&csid)).await;
+            let detail = refused(
+                status,
+                &v,
+                &outbox,
+                &[wd.as_str(), bound.as_str(), state_dir_str.as_str()],
+            );
+            assert!(detail.contains("DEGRADED by an earlier load"), "{detail}");
+            assert!(
+                detail.contains(
+                    "a `.quarantine-<ms>` sibling holds what that load preserved, if anything; \
+                     that load's log line says which"
+                ),
+                "{detail}"
+            );
+            assert!(!detail.contains("original is preserved"), "{detail}");
 
             let store = Arc::new(
                 SessionLifecycleStore::open(state_dir.join("terminal-sessions.json")).unwrap(),
@@ -4254,6 +4581,7 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/sessions/spawn", post(spawn_session))
         .route("/sessions/{id}/message", post(send_message))
         .route("/sessions/history", get(list_history))
+        .route("/sessions/{id}", get(get_session))
         .route("/sessions/compliance-coverage", get(compliance_coverage))
         .route("/sessions/tree-resets", get(list_tree_resets))
         .route("/sessions/{id}/touched-files", get(get_touched_files))
@@ -5096,6 +5424,7 @@ mod permission_prompt_capture_route_tests {
                 "get(permission_prompts_snapshot)",
             ),
             ("\"/sessions/{id}/stop-reason\"", "get(get_stop_reason)"),
+            ("\"/sessions/{id}\"", "get(get_session)"),
         ] {
             let (_, tail) = body
                 .split_once(path)
@@ -5106,5 +5435,142 @@ mod permission_prompt_capture_route_tests {
                 "{path} not routed to {handler}"
             );
         }
+    }
+}
+
+/// `GET /sessions/{id}` over HTTP on its REAL path through
+/// [`get_session_core`] (the handler minus `AppHandle` extraction; that
+/// `routes()` mounts the real handler is pinned by
+/// `both_routes_are_registered_by_routes`).
+#[cfg(test)]
+mod get_session_route_tests {
+    use super::*;
+    use crate::mcp::session_work_status::{fetch_from_body_for_test, StatusFetch};
+    use crate::session::finish_heal::HealPort;
+    use crate::session::session_lifecycle_store::{
+        test_open_record, FinishSync, SessionLifecycleStore, TerminalSessionRecord,
+    };
+    use axum::body::Body;
+    use axum::extract::Path as AxPath;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    const ROW: &str = "01a1ab84-1c55-7a2e-9b41-6c0f3d2e8a17";
+
+    /// A port that resolves the mark's own row and counts any re-send.
+    struct RecordingPort {
+        sent: std::sync::Mutex<u32>,
+    }
+    impl HealPort for RecordingPort {
+        fn own_row(&self, rec: &TerminalSessionRecord) -> Option<uuid::Uuid> {
+            rec.finish_coord_session_id
+                .or_else(|| uuid::Uuid::parse_str(ROW).ok())
+        }
+        fn redeliver(&self, _: &str, _: i64, row: uuid::Uuid) -> Option<FinishSync> {
+            *self.sent.lock().unwrap() += 1;
+            Some(FinishSync::Queued {
+                coord_session_id: row,
+            })
+        }
+        fn finish_queued(&self, _: &str, _: i64, _: uuid::Uuid) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    async fn get_text(app: Router, uri: &str) -> (StatusCode, String) {
+        let resp = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn null_row_fetch(id: &str) -> StatusFetch {
+        fetch_from_body_for_test(
+            serde_json::json!({
+                "statuses": {id: {"session_status": null, "since": null,
+                                   "coord_session_id": ROW, "state": "closed"}},
+                "unknown": [], "invalid": [], "input_truncated": false,
+                "sessionBridgeColumnPresent": true
+            }),
+            1,
+        )
+    }
+
+    fn mount(
+        store: Option<Arc<SessionLifecycleStore>>,
+        port: Option<Arc<RecordingPort>>,
+    ) -> Router {
+        Router::new().route(
+            "/sessions/{id}",
+            get(move |AxPath(id): AxPath<String>| {
+                let store = store.clone();
+                let port = port.clone();
+                async move {
+                    get_session_core(
+                        store.as_deref(),
+                        port.as_deref().map(|p| p as &dyn HealPort),
+                        &id,
+                        |id| async move { null_row_fetch(&id) },
+                    )
+                    .await
+                }
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_synced_mark_over_a_coord_null_row_is_observed_and_never_healed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(SessionLifecycleStore::open(dir.path().join("lifecycle.json")).unwrap());
+        store.record_open(test_open_record("get-ro"));
+        let at = store
+            .set_finished("get-ro", true, Some("done".into()))
+            .unwrap()
+            .record
+            .finished_at
+            .unwrap();
+        store.mark_finish_synced("get-ro", Some(at));
+        let before = store.get("get-ro").unwrap();
+        let port = Arc::new(RecordingPort {
+            sent: Default::default(),
+        });
+
+        let (status, body) = get_text(
+            mount(Some(store.clone()), Some(port.clone())),
+            "/sessions/get-ro",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["coord"]["observed"]["coordSessionId"], ROW);
+        assert_eq!(
+            v["coord"]["observed"]["sessionStatus"],
+            serde_json::Value::Null
+        );
+        assert_eq!(v["coord"]["heal"], serde_json::Value::Null, "{v}");
+
+        let after = store.get("get-ro").unwrap();
+        assert!(after.finish_synced, "the stamp is untouched");
+        assert_eq!(after.finished_at, before.finished_at);
+        assert_eq!(after.finish_reason, before.finish_reason);
+        assert_eq!(*port.sent.lock().unwrap(), 0, "nothing re-sent");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_id_is_404_and_an_unmanaged_store_is_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(SessionLifecycleStore::open(dir.path().join("lifecycle.json")).unwrap());
+        let (status, body) = get_text(mount(Some(store), None), "/sessions/nobody").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let (status, body) = get_text(mount(None, None), "/sessions/nobody").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     }
 }
