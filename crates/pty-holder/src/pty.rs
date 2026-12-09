@@ -526,8 +526,13 @@ fn resolve_program(
     })
 }
 
-/// Windows: portable-pty's own lookup (PATHEXT, `.exe` suffixing) is kept; a
-/// failed `CreateProcessW` still arrives typed and is classified the same way.
+/// Windows: portable-pty's own lookup (PATHEXT, `.exe` suffixing) is kept.
+/// A failed `CreateProcessW` does NOT arrive typed: the vendored portable-pty
+/// formats `last_os_error()` into a string and `bail!`s
+/// (`vendor/portable-pty-0.8.1/src/win/psuedocon.rs`), so the downcast in
+/// `spawn_child_with_retry` fails, the cause reads `other`, and the
+/// reinstall-window retry does not fire on Windows. The retry is unix-only
+/// until that error is returned typed.
 #[cfg(not(unix))]
 fn resolve_program(
     _spec: &ChildSpec,
