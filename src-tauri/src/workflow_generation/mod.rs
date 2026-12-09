@@ -23,6 +23,8 @@ pub mod hardener;
 pub mod import_resolver;
 pub mod investigator;
 pub mod meta_workflow;
+#[cfg(feature = "spec-authoring")]
+pub mod meta_workflow_run;
 pub mod pipeline_artifacts;
 pub mod prm_export;
 pub mod prompt_analysis;
@@ -32,8 +34,6 @@ pub mod revision;
 pub mod schema_context;
 pub mod self_improve;
 pub mod similar_workflows;
-#[cfg(feature = "spec-authoring")]
-pub mod meta_workflow_run;
 pub mod spec_synthesis;
 pub mod specification;
 pub mod step_type_metadata;

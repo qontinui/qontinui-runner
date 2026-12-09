@@ -1062,9 +1062,7 @@ impl Drop for RequeueOnDrop {
     }
 }
 
-fn authoring_error_reason(
-    e: &crate::spec_api::authoring::AuthoringError,
-) -> &'static str {
+fn authoring_error_reason(e: &crate::spec_api::authoring::AuthoringError) -> &'static str {
     use crate::spec_api::authoring::AuthoringError::*;
     match e {
         NoDiscoveryArtifact { .. } => "no-discovery-artifact",
@@ -1116,9 +1114,7 @@ fn deferral_reason(code: &str) -> &'static str {
     }
 }
 
-fn authoring_error_detail(
-    e: &crate::spec_api::authoring::AuthoringError,
-) -> String {
+fn authoring_error_detail(e: &crate::spec_api::authoring::AuthoringError) -> String {
     use crate::spec_api::authoring::AuthoringError::*;
     match e {
         NoDiscoveryArtifact { pathname } => {
