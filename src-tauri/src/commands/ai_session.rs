@@ -1856,12 +1856,13 @@ fn abandon_before_resume_spawn(
 /// refused after its CLI started; a failed registration or initial prompt; a
 /// join error, where the task panicked and how far it got is unknown) unless
 /// `holds_live_session` says a live session holds the task run id. The id keys
-/// the run and the registration, so that session owns them: its own close or
-/// process exit ends them, and ending them here would leave it running with
-/// neither. A resume whose initial prompt failed holds the id itself; a
-/// resume refused because another session already held it does not, and the
-/// session that did keeps it. The predicate is asked only on a failure, once
-/// the attempt's own unregistered session has been dropped (which closes it).
+/// the run and the registration, so that session owns them: its own close ends
+/// them (and its process exit ends the run), and ending them here would leave
+/// it running with neither. A resume whose initial prompt failed holds the id
+/// itself; a resume refused because another session already held it does not,
+/// and the session that did keeps it. The predicate is asked only on a failure,
+/// once the attempt's own unregistered session has been dropped (which closes
+/// it).
 ///
 /// `remove`, `holds_live_session` and `end_registration` are the seams the tests
 /// drive; the resume passes `IsolatedEditContext::remove_unspawned`,
@@ -2317,7 +2318,17 @@ pub async fn resume_ai_sessions(
         let spawn_result = settle_resume_spawn(
             joined,
             |ctx, child_started, message| ctx.remove_unspawned(RESUME_DOOR, child_started, message),
-            || session_manager.holds_live_session(&task_run_id),
+            || {
+                let held = session_manager.holds_live_session(&task_run_id);
+                if held {
+                    info!(
+                        "AI session resume: a live session holds {}, so the failed resume leaves \
+                         its registration and run to that session",
+                        task_run_id
+                    );
+                }
+                held
+            },
             // `register_session_in` ran before the spawn and started this
             // session's run; a resume that did not come up, and that no live
             // session holds the id for, must not leave it open (the liveness
@@ -2980,12 +2991,12 @@ mod failed_task_run_teardown_tests {
     /// teardown cannot make a later assertion vacuous. The rows are the seam's
     /// inputs, each distinct: what the spawn task answered, and what the
     /// `SessionManager` says about the id.
-    /// - a failure, and a panicked task, end the run when no live session holds
-    ///   the id;
+    /// - a failure (whether or not its CLI had started) and a panicked task end
+    ///   the run when no live session holds the id;
     /// - both keep the registration and the run when one does: its own close
-    ///   or process exit ends them. That is a resume whose initial prompt
-    ///   failed on a registered session, and one refused because another
-    ///   session already held the id;
+    ///   ends them, and its process exit ends the run. That is a resume whose
+    ///   initial prompt failed on a registered session, and one refused because
+    ///   another session already held the id;
     /// - a resume that came up never asks.
     ///
     /// Not covered here: which real failure sees which holder answer. That is
@@ -2996,10 +3007,10 @@ mod failed_task_run_teardown_tests {
         let _env = env_lock();
         std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
 
-        fn failure() -> Result<(), ResumeSpawnFailure> {
+        fn failure(child_started: bool) -> Result<(), ResumeSpawnFailure> {
             Err(ResumeSpawnFailure {
                 message: "boom".to_string(),
-                child_started: true,
+                child_started,
                 ctx: None,
             })
         }
@@ -3009,13 +3020,19 @@ mod failed_task_run_teardown_tests {
         let cases = vec![
             (
                 "failure, no live session holds the id",
-                Ok(failure()),
+                Ok(failure(true)),
+                Some(false),
+                true,
+            ),
+            (
+                "failure before its CLI started, no live session holds the id",
+                Ok(failure(false)),
                 Some(false),
                 true,
             ),
             (
                 "failure, a live session holds the id",
-                Ok(failure()),
+                Ok(failure(true)),
                 Some(true),
                 false,
             ),

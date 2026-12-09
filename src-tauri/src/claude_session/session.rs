@@ -1347,24 +1347,36 @@ impl ClaudeSession {
             // rate-limit restart above registered a successor under the id,
             // and a resume attempt that lost the id (`SessionManager::register`
             // refused it, the attempt's session was dropped, and so closed,
-            // and its CLI exited) finds the session that already held it. This
-            // session's own state is Closed by now, so it never counts as its
-            // own holder.
+            // and its CLI exited) finds the session that already held it. A
+            // promotion to a worktree looks like a third exit that finds no
+            // holder (the promote route removes the session from the table
+            // before it closes the CLI), which would end the promoted session's
+            // run here; that is read from the code, not measured, and is
+            // recorded as plan-library follow-up edge
+            // `4e551626-30af-4018-890d-c17a9b5d2ea8`. This session's own state
+            // is Closed by now, so it never counts as its own holder.
             let holder_live = {
                 use tauri::Manager;
                 app_handle_for_waiter
                     .try_state::<Arc<crate::claude_session::SessionManager>>()
                     .is_some_and(|sm| sm.holds_live_session(&session_id_for_waiter))
             };
-            if !holder_live {
+            if holder_live {
+                info!(
+                    "Session {} process exited; another live session holds its task run id, \
+                     so the run stays open",
+                    session_id_for_waiter
+                );
+            } else {
                 crate::session::run_record_emitter::agentic_process_exited(&session_id_for_waiter);
             }
 
             // Review notes sent into this worker are never confirmed from a
             // transcript (worker transcripts are not tailed); with the process
             // gone they can no longer arrive, so settle them `unknown` — unless
-            // a rate-limit restart above already registered a live successor
-            // under the same id. Fire-and-forget.
+            // a live session already holds the id (see above: a rate-limit
+            // restart's successor, or the session a refused duplicate resume
+            // found). Fire-and-forget.
             crate::mcp::session_review::settle_on_task_run_end(
                 app_handle_for_waiter.clone(),
                 session_id_for_waiter.clone(),
