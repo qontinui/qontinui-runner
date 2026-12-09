@@ -43,7 +43,7 @@
 //! Wayland is deliberately out of scope (plan decision D2) — the probes here
 //! describe the X11 stack only.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -160,8 +160,13 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
         if dir.as_os_str().is_empty() {
             continue;
         }
+        // On Windows an extensionless name never matches as-is: `CreateProcess`
+        // cannot run an extensionless file (npm drops a POSIX `node` shell
+        // script beside `node.exe`), and `is_executable` there is only
+        // "is a file", so the bare candidate would shadow the real binary.
         let candidate = dir.join(program);
-        if is_executable(&candidate) {
+        let bare_runnable = !cfg!(windows) || Path::new(program).extension().is_some();
+        if bare_runnable && is_executable(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
