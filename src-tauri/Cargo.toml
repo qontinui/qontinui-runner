@@ -374,7 +374,7 @@ test-fixtures = []
 # is not a safe gate for a hook that must not ship in the primary.
 debug-hooks = []
 # Stream E (Flywheel) — the spec coverage-growth loop. Gates
-# `workflow_generation::spec_authoring` / `meta_workflow_run` and the proposals
+# `spec_api::authoring` / `workflow_generation::meta_workflow_run` and the proposals
 # routes (`/apps/{app_id}/spec/proposals/*`, `/spec/proposals/metrics`). In
 # `default` since f4c3de749 (2026-07-02), so every release build carries it.
 # Nothing schedules these routes today: qontinui-supervisor#297 deleted the
