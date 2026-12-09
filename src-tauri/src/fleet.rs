@@ -1475,9 +1475,8 @@ pub fn spawn_budget_republisher(role: MachineRole) {
             // same gated loop — no timer or gate of its own. Rebuilt per
             // supervised run; its durable state lives on disk.
             let mut reporter = computer::Reporter::new();
-            // The pressure-stop switch as SET, from this loop's first moment;
-            // `flush` re-reads it every tick and discards the queue when off.
-            crate::pressure_stop::refresh_enabled_from_settings();
+            // Pressure stops are NOT delivered here: they are per-instance, so
+            // `pressure_stop::spawn_flusher` runs on every instance, ungated.
             loop {
                 tokio::time::sleep(resource_sample::jittered_sleep(sample_secs)).await;
                 hb.tick();
@@ -1487,10 +1486,6 @@ pub fn spawn_budget_republisher(role: MachineRole) {
                 // out its journal lookahead, then reads under a 5 s deadline
                 // (`slice_oom::collect_from`).
                 let _ = resource_sample::publish_once().await;
-                // Pressure-stop events the resource guard queued since the
-                // last tick (plan 2026-11-24-pressure-stops-record-box-stats-
-                // in-coord Phase 3): one batch, same gate, same cadence.
-                crate::pressure_stop::flush().await;
                 reporter.tick().await;
 
                 // The CI node sizes its concurrency from coord's capacity

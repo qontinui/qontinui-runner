@@ -598,7 +598,8 @@ static AT_REST_WINDOW: Mutex<Option<AtRestWindow>> = Mutex::new(None);
 /// ## Where this does NOT run, stated rather than discovered
 ///
 /// That publish path is gated: `fleet::spawn_budget_republisher` returns early
-/// on a SECONDARY instance, and `resource_sample::publish_once` returns before
+/// on a SECONDARY instance (pressure stops are NOT on that path — every
+/// instance delivers its own queue from `pressure_stop::spawn_flusher`), and `resource_sample::publish_once` returns before
 /// `collect()` when `~/.qontinui/machine.json` is absent, when no coord base is
 /// configured, or when no device JWT resolves. On any such machine no sample is
 /// ever recorded, the baseline stays `None` and the shift stays **zero** — i.e.

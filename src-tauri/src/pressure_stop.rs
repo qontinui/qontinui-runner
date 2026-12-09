@@ -30,7 +30,7 @@
 //! - **It never blocks or panics the guard.** [`record_observation`] takes one
 //!   short in-process lock to decide coalescing, reads cached or cheap gauges
 //!   (each behind `catch_unwind`), and pushes onto an in-memory queue. Delivery
-//!   happens elsewhere ([`flush`], on the fleet republisher tick).
+//!   happens elsewhere ([`flush`], on the [`spawn_flusher`] tick).
 //! - **A storm is one event per minute per kind.** The looping-agent supervisor
 //!   retries every tick with no backoff, so the emitter coalesces per
 //!   `(stop_kind, lane, what_class)`: the first stop posts, further ones inside
@@ -56,6 +56,25 @@
 //! numeric stamp grammar the continuation stamps already use. No command
 //! lines, paths, branch names or prompts. The per-machine switch
 //! `Settings.report_pressure_stops` (default on) turns filling the queue off.
+//!
+//! ## Every instance delivers its own queue
+//!
+//! The queue is per PROCESS, and so is the stream: each runner instance's
+//! guard refuses its own spawns. [`spawn_flusher`] therefore runs on EVERY
+//! instance — the primary, a named runner and a `spawn-test` temp runner alike
+//! (plan `2026-12-09-pressure-stops-from-secondary-runners-never-reach-coord`).
+//! It is deliberately NOT the fleet budget republisher, which stays gated to
+//! the instance that owns shared machine-wide state: the budget and the
+//! resource samples are machine-wide and are published once, a stop is not.
+//!
+//! A secondary posts under the machine's `device_id` (`machine.json` is not
+//! instance-scoped) with the shared device JWT when it has one; a rooted
+//! subject with no bearer gets coord's 401/403, which [`triage`] requeues as
+//! class `auth` — nothing is ever recorded anonymously. Every event says which
+//! instance refused in `box_stats.instance`, and a secondary's per-process
+//! counts are marked `box_stats.counts_scope = "instance"`
+//! ([`instance_box_stats`]). Duplicates cannot arise: each process owns its own
+//! static emitter, and coord keys on `(device_id, client_event_id)`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -926,7 +945,7 @@ pub(crate) fn collect_box_stats() -> BoxStats {
         );
     }
 
-    BoxStats {
+    let mut stats = BoxStats {
         session_count_terminal,
         session_count_live_claude,
         active_ci_runners,
@@ -940,7 +959,45 @@ pub(crate) fn collect_box_stats() -> BoxStats {
             "live_claude_census_max_age_ms": u64::try_from(CENSUS_MAX_AGE.as_millis()).ok(),
             "unknown": Value::Object(unknown),
         }),
+    };
+    // Which runner refused, and whether its counts are the box's.
+    if let Value::Object(map) = &mut stats.box_stats {
+        map.extend(instance_box_stats(
+            crate::instance::owns_shared_root_state(),
+            crate::instance::data_subdir(),
+        ));
     }
+    stats
+}
+
+/// The instance facts every event's `box_stats` carries:
+///
+/// - `instance: {"kind": "primary" | "secondary", "id": <data subdir>}` — the
+///   id is the allowlisted `instance::data_subdir()` token (`null` for the
+///   primary, `instance-<sanitized>` otherwise), never the raw instance name
+///   or root path.
+/// - `counts_scope: "instance"` on a SECONDARY only. There
+///   `session_count_terminal`, `active_ci_runners` and `ci_jobs_queued` come
+///   from this process's terminal manager and CI admission state, so they are
+///   one runner's counts, not the box's.
+pub(crate) fn instance_box_stats(
+    owns_shared_root_state: bool,
+    data_subdir: Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let kind = if owns_shared_root_state {
+        "primary"
+    } else {
+        "secondary"
+    };
+    out.insert(
+        "instance".into(),
+        json!({ "kind": kind, "id": data_subdir }),
+    );
+    if !owns_shared_root_state {
+        out.insert("counts_scope".into(), json!("instance"));
+    }
+    out
 }
 
 // ===========================================================================
@@ -948,7 +1005,7 @@ pub(crate) fn collect_box_stats() -> BoxStats {
 // ===========================================================================
 
 /// `Settings.report_pressure_stops`, cached. Starts ON (the shipped default)
-/// and is read from settings when the republisher starts, on every flush tick
+/// and is read from settings when the flusher starts, on every flush tick
 /// and on save; an unreadable settings file keeps the last known value. A stop
 /// queued while the cache still said ON on a box whose setting is OFF never
 /// leaves the machine: [`flush`] re-reads the switch BEFORE posting and
@@ -980,7 +1037,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Re-read the switch; a non-authoritative (unreadable) settings load leaves
-/// the cached value as it was. Called when the republisher starts, so the
+/// the cached value as it was. Called when the flusher starts, so the
 /// cache reflects the setting from the loop's first moment.
 pub(crate) fn refresh_enabled_from_settings() {
     if let Some(v) = crate::settings::get_report_pressure_stops() {
@@ -1237,7 +1294,7 @@ pub(crate) fn record_ci_headroom(term: crate::ci_node::admission::HeadroomTerm) 
 }
 
 // ===========================================================================
-// Delivery — one batch per fleet republisher tick
+// Delivery — one batch per flusher tick, on every instance
 // ===========================================================================
 
 /// `POST {base}/coord/devices/{device_id}/resource-stop`.
@@ -1285,10 +1342,40 @@ fn log_lines(lines: Vec<(LogLevel, String)>) {
     }
 }
 
-/// Deliver one batch of queued stops. Called from the fleet republisher loop
-/// beside `resource_sample::publish_once`, so it rides that loop's
-/// primary-only gate and cadence. Best-effort: no device, no coord base or no
-/// client leaves the queue as it is.
+/// Start the pressure-stop delivery loop on THIS instance. Called on every
+/// instance — primary and secondary alike, never behind the machine-state
+/// gate (see the module doc, "Every instance delivers its own queue").
+///
+/// Same cadence and shape as the fleet republisher it used to ride: the
+/// jittered resource-sample interval, a sleep per iteration (a slow tick
+/// delays the next, never a catch-up burst), and the switch read as SET before
+/// the first tick. Supervised, so a panic rebuilds the loop.
+pub(crate) fn spawn_flusher() {
+    let sample_secs = crate::fleet::resource_sample::sample_interval_secs();
+    info!(
+        instance = ?crate::instance::instance_name(),
+        "pressure_stop::flusher: starting on this instance, interval={sample_secs}s"
+    );
+    crate::worker_supervisor::spawn_supervised_with_heartbeat(
+        "pressure_stop.flusher",
+        move |hb| async move {
+            // The pressure-stop switch as SET, from this loop's first moment;
+            // `flush` re-reads it every tick and discards the queue when off.
+            refresh_enabled_from_settings();
+            loop {
+                tokio::time::sleep(crate::fleet::resource_sample::jittered_sleep(sample_secs))
+                    .await;
+                hb.tick();
+                flush().await;
+            }
+        },
+    );
+}
+
+/// Deliver one batch of THIS process's queued stops. Called from
+/// [`spawn_flusher`]'s loop, which every instance runs, so a secondary
+/// delivers its own queue. Best-effort: no device, no coord base or no client
+/// leaves the queue as it is.
 pub(crate) async fn flush() {
     refresh_enabled_from_settings();
     if !enabled() {
@@ -1307,20 +1394,30 @@ pub(crate) async fn flush() {
     let Some(client) = crate::coord_http::coord_client() else {
         return;
     };
+    let url = stop_url(&base, &device.device_id);
+    flush_to(emitter(), client, &url).await;
+}
+
+/// The posting half of [`flush`], once the target is resolved: take one batch
+/// from `sink` (unless it is backing off), POST it, and apply coord's answer
+/// to the queue. Returns how many events were sent (0 when nothing was).
+pub(crate) async fn flush_to(sink: &Mutex<Emitter>, client: &reqwest::Client, url: &str) -> usize {
+    let lock = || sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let batch = {
-        let mut em = lock_emitter();
+        let mut em = lock();
         if em.backing_off(Instant::now()) {
-            return;
+            return 0;
         }
         em.take_batch(MAX_BATCH)
     };
     if batch.is_empty() {
-        return;
+        return 0;
     }
-    let url = stop_url(&base, &device.device_id);
-    let delivery = send_batch(client, &url, &batch).await;
-    let lines = lock_emitter().apply(delivery, batch, Instant::now());
+    let sent = batch.len();
+    let delivery = send_batch(client, url, &batch).await;
+    let lines = lock().apply(delivery, batch, Instant::now());
     log_lines(lines);
+    sent
 }
 
 #[cfg(test)]
