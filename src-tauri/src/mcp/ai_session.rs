@@ -4011,13 +4011,21 @@ mod tests {
 ///
 /// # Consent — design decision 3
 ///
-/// Force-exit is permitted **only** downstream of an explicit user/operator
-/// close action. [`request_force_close`] is called from exactly one place:
-/// `POST /ui-bridge/control/page/force-close`. No detector calls it, and the
-/// native-hang rung in `health_monitor` deliberately detects and surfaces
-/// without ever exiting — a user who clicked X consented to losing the window,
-/// nobody consented to losing 102 live agent sessions because a background
-/// probe timed out.
+/// Force-exit is permitted **only** downstream of a decision, already made
+/// elsewhere, that this process ends — never on a detector's say-so.
+/// [`request_force_close`] is called from three doors, each carrying such a
+/// decision: `POST /ui-bridge/control/page/force-close` (an operator's
+/// explicit close); the runner upgrade's handoff exit (`runner_upgrade::routes`,
+/// when its window close fails or does not end the process — the upgrade, which
+/// may run unattended, has already committed to replacing this process); and a
+/// SIGTERM / SIGHUP delivered to the process (`crate::shutdown_signals` — a
+/// service stop, the upgrade guard's rollback, or an operator's `kill`: the
+/// sender chose to end the process, and this only makes the end clean). The
+/// upgrade and signal doors quit in handoff mode, so neither ends a
+/// holder-backed session. No detector calls it, and the native-hang rung in
+/// `health_monitor` deliberately detects and surfaces without ever exiting — a
+/// user who clicked X consented to losing the window, nobody consented to
+/// losing 102 live agent sessions because a background probe timed out.
 ///
 /// # Relationship to `main.rs`'s Phase 2 shutdown worker
 ///
