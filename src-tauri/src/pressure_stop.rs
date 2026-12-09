@@ -1034,11 +1034,32 @@ pub(crate) fn instance_box_stats(
         "instance".into(),
         json!({ "kind": kind, "id": data_subdir }),
     );
-    out.insert(
-        "counts_scope".into(),
-        json!({ "instance": PER_INSTANCE_COUNTS, "box": BOX_WIDE_READINGS }),
-    );
+    out.insert("counts_scope".into(), counts_scope());
     out
+}
+
+/// `counts_scope`: a constant, so it is emitted even when the instance read
+/// fails.
+fn counts_scope() -> Value {
+    json!({ "instance": PER_INSTANCE_COUNTS, "box": BOX_WIDE_READINGS })
+}
+
+/// Run an instance reader behind `catch_unwind`. A reader that panics costs
+/// the same on the measured and the trailing path: the event is kept, with
+/// `instance: null` (UNKNOWN) and the constant `counts_scope`.
+pub(crate) fn read_instance(
+    instance: impl FnOnce() -> serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    catch_unwind(AssertUnwindSafe(instance)).unwrap_or_else(|_| {
+        warn!(
+            "pressure_stop: reading this instance's facts panicked — the event carries \
+             instance: null"
+        );
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("instance".into(), Value::Null);
+        unknown.insert("counts_scope".into(), counts_scope());
+        unknown
+    })
 }
 
 /// The one merge order for an event's `box_stats`, measured or trailing: the
@@ -1194,12 +1215,7 @@ pub(crate) fn queue_trailing_for(
     if n == 0 {
         return 0;
     }
-    let instance = catch_unwind(AssertUnwindSafe(instance)).unwrap_or_else(|_| {
-        warn!("pressure_stop: reading this instance's facts panicked — trailing events carry none");
-        let mut unknown = serde_json::Map::new();
-        unknown.insert("instance".into(), Value::Null);
-        unknown
-    });
+    let instance = read_instance(instance);
     for (stop, at, others) in trailing {
         let stats = BoxStats {
             box_stats: finish_box_stats(trailing_stats().box_stats, &stop.extra, &instance),
@@ -1224,9 +1240,11 @@ pub(crate) fn queue_trailing_for(
 /// reader (its facts merged last, [`finish_box_stats`]), so the off-switch,
 /// the coalescing and a failing reader are testable without the process
 /// globals. Both readers run only for a stop that will post — never when the
-/// switch is off, never for a suppressed stop — and inside the same
-/// `catch_unwind`. Returns whether an event was queued. Never panics: a reader
-/// (or anything else here) that panics queues nothing and returns `false`.
+/// switch is off, never for a suppressed stop — each behind `catch_unwind`.
+/// Returns whether an event was queued. Never panics: a stats reader (or
+/// anything else here) that panics queues nothing and returns `false`; an
+/// instance reader that panics keeps the event with `instance: null`
+/// ([`read_instance`]), exactly as on the trailing path.
 pub(crate) fn record_into(
     sink: &Mutex<Emitter>,
     enabled: bool,
@@ -1245,14 +1263,15 @@ pub(crate) fn record_into(
         let Admit::Post { suppressed } = admit else {
             return false;
         };
-        // Stats (and the instance facts) are read OUTSIDE the emitter lock:
-        // they take other locks. A read that panics gives the carried count
-        // back to the window.
-        let Ok((stats, instance)) = catch_unwind(AssertUnwindSafe(|| (collect(), instance())))
-        else {
+        // Stats are read OUTSIDE the emitter lock: they take other locks. A
+        // read that panics gives the carried count back to the window. The
+        // instance facts are read after them: a failed instance read keeps
+        // the event, with `instance: null` ([`read_instance`]).
+        let Ok(stats) = catch_unwind(AssertUnwindSafe(collect)) else {
             lock().restore_suppressed(&stop, suppressed);
             return false;
         };
+        let instance = read_instance(instance);
         let stats = BoxStats {
             box_stats: finish_box_stats(stats.box_stats, &stop.extra, &instance),
             ..stats
