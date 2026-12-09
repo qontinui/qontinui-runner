@@ -105,10 +105,11 @@
 //! counts — coord pacing this runner is not coord refusing the row). The kinds
 //! that retry a 429 are `output_chunk` (any 429 whose body `error` is not
 //! `warm_quota_exceeded` or `transcript_sync_disabled` — those two are standing
-//! tenant answers and ACK-drop the chunk) and the session LIFECYCLE kinds
+//! tenant answers and ACK-drop the chunk), the session LIFECYCLE kinds
 //! `started` / `state_change` / `closed` / `finished` ([`is_lifecycle_kind`]),
-//! whose loss would leave coord's row wrong for good;
-//! every other kind treats a 429 as coord refusing the row and ACK-drops it:
+//! whose loss would leave coord's row wrong for good, and `session_run` (a run's
+//! start or end is the only record of that run); every other kind treats a 429
+//! as coord refusing the row and ACK-drops it:
 //! its rows move to the `<outbox>.quarantine.jsonl` sidecar with a `warn!`,
 //! and stop being retried. Only a row coord itself took counts as "taking" —
 //! a locally ACK-dropped row (spent best-effort budget, a 4xx) does not — so
@@ -1176,8 +1177,8 @@ pub(crate) static SESSION_RUN_DROPPED_CREDENTIAL_WAIT: AtomicU64 = AtomicU64::ne
 
 /// `session_run` rows ACK-dropped on a 4xx no arm above names (the shared
 /// classifier maps every other 4xx to `PermanentFailure`; 429 is retried, 401 waits).
-/// Each is also logged at `error!`. `GET /health` `sessionRuns.drainDropped.other4xx`,
-/// so no drop of a run row is uncounted.
+/// The drain logs each one at `error!`; this is the total `GET /health`
+/// `sessionRuns.drainDropped.other4xx` reads, so no drop of a run row is uncounted.
 pub(crate) static SESSION_RUN_DROPPED_OTHER_4XX: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a `session_run` row's missing bearer is PERMANENT: the drain's
@@ -2298,10 +2299,10 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         {
             entry.unconfirmed_finish = None;
         }
-        // A 429 on a kind that retries it (`output_chunk`, and the lifecycle
-        // kinds of `is_lifecycle_kind`: `started` / `state_change` / `closed`
-        // / `finished`) is coord pacing this runner, not
-        // refusing the row — it never counts toward quarantine.
+        // A 429 on a kind that retries it (`output_chunk`, `session_run`, and
+        // the lifecycle kinds of `is_lifecycle_kind`: `started` /
+        // `state_change` / `closed` / `finished`) is coord pacing this runner,
+        // not refusing the row — it never counts toward quarantine.
         let (fail_kind, fail_status) = classify_push_failure(&err, false);
         let rate_limited = fail_kind == "rate_limited";
         // An unconfirmed finish has its own bound (below): it never counts
@@ -3233,8 +3234,6 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             if (is_lifecycle_kind(kind) || kind == "session_run")
                 && status == StatusCode::TOO_MANY_REQUESTS
             {
-                // (A `session_run` row is the same: a run's start or end is the
-                // only record of that run, so a 429 keeps it too.)
                 // A rate-limited lifecycle row is coord PACING this runner,
                 // not refusing the row. Dropping it would leave coord's
                 // session row wrong for good (never created, stuck in a
@@ -3250,7 +3249,8 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 // `classify_coord_write_status`, whose closeout-spool caller
                 // deliberately keeps 429 permanent. The drain's quarantine
                 // accounting reads the `429` prefix as `rate_limited` and never
-                // counts it.
+                // counts it. A `session_run` row is kept the same way: a run's
+                // start or end is the only record of that run.
                 let detail = resp.text().await.unwrap_or_default();
                 return PushOutcome::Transport(format!("{status}: {detail}"));
             }
