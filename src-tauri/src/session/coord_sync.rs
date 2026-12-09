@@ -1174,6 +1174,12 @@ pub(crate) static SESSION_RUN_DROPPED_NO_CREDENTIAL: AtomicU64 = AtomicU64::new(
 /// `sessionRuns.drainDropped.credentialWaitExpired`.
 pub(crate) static SESSION_RUN_DROPPED_CREDENTIAL_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// `session_run` rows ACK-dropped on a 4xx no arm above names (the shared
+/// classifier maps every other 4xx to `PermanentFailure`; 429 is retried, 401 waits).
+/// Each is also logged at `error!`. `GET /health` `sessionRuns.drainDropped.other4xx`,
+/// so no drop of a run row is uncounted.
+pub(crate) static SESSION_RUN_DROPPED_OTHER_4XX: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a `session_run` row's missing bearer is PERMANENT: the drain's
 /// resolver refused an unresolved owning tenant on a multi-bound device, which
 /// no credential refresh can change. Re-asks the same cause-carrying resolver
@@ -1194,7 +1200,9 @@ const SESSION_RUN_CREDENTIAL_WAIT_MAX_MS: i64 = 24 * 3600 * 1000;
 
 /// Marks a retried failure that waits on this device's CREDENTIAL (a 401 on a
 /// `session_run` row) — kept and retried on the lane's backoff, and never
-/// counted toward quarantine.
+/// counted toward quarantine. A label for the logs and `/health`'s last failure
+/// only: the drain decides a credential wait from the row's kind and status
+/// ([`is_credential_wait`]), never by searching an error that carries coord's body.
 const CREDENTIAL_WAIT_MARK: &str = "[credential-wait]";
 
 /// Rows Ack-dropped on any OTHER 4xx — a status the shared classifier
@@ -1505,11 +1513,25 @@ fn is_quarantine_exempt_kind(kind: &str) -> bool {
 }
 
 /// A retried request-level 4xx (anything 4xx but 429) on an
-/// [`is_quarantine_exempt_kind`] row. Its retry is about the request — the
-/// device credential, a proxy — not about whether coord is serving, so it must
-/// not trip the tick-wide abort that puts the whole drain on outage backoff.
+/// [`is_quarantine_exempt_kind`] row, or a [`is_credential_wait`] 401. Its retry
+/// is about the request — the device credential, a proxy — not about whether
+/// coord is serving, so it must not trip the tick-wide abort that puts the
+/// whole drain on outage backoff.
 fn is_exempt_request_refusal(kind: &str, status: Option<u16>) -> bool {
-    is_quarantine_exempt_kind(kind) && status.is_some_and(|s| (400..500).contains(&s) && s != 429)
+    (is_quarantine_exempt_kind(kind) && status.is_some_and(|s| (400..500).contains(&s) && s != 429))
+        || is_credential_wait(kind, status)
+}
+
+/// A `session_run` row retried on a 401: it WAITS on this device's credential
+/// (an expired or not-yet-minted device JWT) and is bounded by
+/// [`SESSION_RUN_CREDENTIAL_WAIT_MAX_MS`], after which it is dropped and
+/// counted instead of retried. It is decided from the row's kind and the
+/// failure's own status, never from the error text, which embeds coord's
+/// response body. It counts toward neither quarantine nor the tick-wide abort:
+/// a credential state says nothing about whether coord is serving, and one
+/// lane's first 401 must not stop every other lane's chain for the tick.
+fn is_credential_wait(kind: &str, status: Option<u16>) -> bool {
+    kind == SessionEventKind::SessionRun.as_str() && status == Some(401)
 }
 
 /// How many per-session push chains run at once (plan
@@ -2280,7 +2302,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         // kinds of `is_lifecycle_kind`: `started` / `state_change` / `closed`
         // / `finished`) is coord pacing this runner, not
         // refusing the row — it never counts toward quarantine.
-        let fail_kind = classify_push_failure(&err, false).0;
+        let (fail_kind, fail_status) = classify_push_failure(&err, false);
         let rate_limited = fail_kind == "rate_limited";
         // An unconfirmed finish has its own bound (below): it never counts
         // toward the whole-session quarantine either.
@@ -2294,7 +2316,9 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         // Nor does a run row waiting on a credential (a 401 `session_run`
         // keeps its row): that is this device's JWT state, not coord refusing
         // the row, and quarantining it would stop the retry it exists for.
-        let credential_wait = err.contains(CREDENTIAL_WAIT_MARK);
+        let credential_wait = blocked_row
+            .as_ref()
+            .is_some_and(|r| is_credential_wait(&r.event_kind, fail_status));
         if serving && !rate_limited && !unconfirmed && !quarantine_exempt && !credential_wait {
             entry.serving_failures += 1;
         }
@@ -3206,7 +3230,11 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 }
                 return PushOutcome::Acked;
             }
-            if is_lifecycle_kind(kind) && status == StatusCode::TOO_MANY_REQUESTS {
+            if (is_lifecycle_kind(kind) || kind == "session_run")
+                && status == StatusCode::TOO_MANY_REQUESTS
+            {
+                // (A `session_run` row is the same: a run's start or end is the
+                // only record of that run, so a 429 keeps it too.)
                 // A rate-limited lifecycle row is coord PACING this runner,
                 // not refusing the row. Dropping it would leave coord's
                 // session row wrong for good (never created, stuck in a
@@ -3496,6 +3524,9 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                         super::coord_identity::DeclineKind::Rejected,
                     );
                 }
+            }
+            if kind == "session_run" && matches!(outcome, PushOutcome::PermanentFailure(_)) {
+                SESSION_RUN_DROPPED_OTHER_4XX.fetch_add(1, Ordering::Relaxed);
             }
             if kind == "coord-transport-rung" && matches!(outcome, PushOutcome::PermanentFailure(_))
             {
@@ -6132,6 +6163,71 @@ mod tests {
                 .all(|a| a.is_some()),
             "the retried requests carried a bearer"
         );
+    }
+
+    /// A credential wait is retried, but it is about this device's JWT and not
+    /// about coord being up: the first lane's 401 must not trip the tick-wide
+    /// abort that reads as an outage and puts EVERY lane on outage backoff.
+    #[tokio::test]
+    async fn a_401_on_a_session_run_row_is_not_an_outage() {
+        let amb = crate::test_env::isolated_ambient();
+        let t = install_one_tenant_bearer(&amb);
+        let (outbox, rec, coord, _dir) =
+            start_session_run_drain_for(1, &[], Some(401), Some(t)).await;
+        let mut state = DrainState::default();
+        let tick = drain_tick(&coord.inner, &mut state).await;
+        assert_eq!(
+            rec.lock().await.session_runs.len(),
+            1,
+            "the row was attempted"
+        );
+        assert_eq!(
+            outbox.pending().unwrap().len(),
+            1,
+            "a 401 keeps the row for retry"
+        );
+        assert!(
+            !tick.outage,
+            "a credential wait put the whole drain on outage backoff"
+        );
+    }
+
+    /// A 429 is coord pacing this runner, not refusing the row: a run's start or
+    /// end is the only record of that run, so it is kept and retried on the
+    /// lane's backoff (as a lifecycle 429 is) and delivered once coord relents.
+    #[tokio::test]
+    async fn session_run_429_is_kept_and_retried() {
+        let (outbox, rec, coord, _dir) = start_session_run_drain(1, &[429, 429], None).await;
+        let _registry = build_registry(coord.clone());
+        let _drain = coord.start_drain_task();
+        wait_until(Duration::from_secs(15), || {
+            outbox.pending().map(|p| p.is_empty()).unwrap_or(false)
+        })
+        .await;
+        assert!(
+            outbox.pending().unwrap().is_empty(),
+            "delivered once coord stopped pacing"
+        );
+        assert_eq!(
+            rec.lock().await.session_runs.len(),
+            3,
+            "429, 429, then the 2xx: never dropped"
+        );
+    }
+
+    /// A 4xx no arm names (a malformed row, a refused route) is ACK-dropped by
+    /// the shared classifier — and COUNTED, so a dropped run row is never silent.
+    #[tokio::test]
+    async fn session_run_other_4xx_is_counted_not_silent() {
+        for status in [400u16, 403, 422] {
+            let before = SESSION_RUN_DROPPED_OTHER_4XX.load(Ordering::Relaxed);
+            let posted = drain_one_session_run(Some(status)).await;
+            assert_eq!(posted.len(), 1, "{status}: attempted once, not retried");
+            assert!(
+                SESSION_RUN_DROPPED_OTHER_4XX.load(Ordering::Relaxed) > before,
+                "{status}: the drop is counted"
+            );
+        }
     }
 
     /// A row that can NEVER succeed — its owning tenant is unresolved on a
@@ -12849,6 +12945,34 @@ mod continuation_outcome_drain_tests {
         ] {
             assert!(!is_quarantine_exempt_kind(kind.as_str()), "{kind:?}");
         }
+    }
+
+    /// A `session_run` 401 is a credential wait, decided from the row's kind and
+    /// the failure's status alone — and a credential wait never trips the
+    /// tick-wide abort. Nothing else shares either property.
+    #[test]
+    fn a_session_run_401_is_a_credential_wait_and_nothing_else_is() {
+        let run = SessionEventKind::SessionRun.as_str();
+        assert!(is_credential_wait(run, Some(401)));
+        assert!(
+            is_exempt_request_refusal(run, Some(401)),
+            "a credential wait must not trip the tick-wide abort"
+        );
+        for status in [None, Some(400), Some(403), Some(404), Some(429), Some(500)] {
+            assert!(!is_credential_wait(run, status), "{status:?}");
+            assert!(!is_exempt_request_refusal(run, status), "{status:?}");
+        }
+        // Another kind's 401 is not a run row waiting on a credential.
+        for kind in ["started", "heartbeat", "gate_registration", "output_chunk"] {
+            assert!(!is_credential_wait(kind, Some(401)), "{kind}");
+            assert!(!is_exempt_request_refusal(kind, Some(401)), "{kind}");
+        }
+        // The drain reads the status off the wait's own error text — the leading
+        // token — so a body that happens to name another status decides nothing.
+        assert_eq!(
+            classify_push_failure(&format!("401 {CREDENTIAL_WAIT_MARK}: 403 body"), false).1,
+            Some(401)
+        );
     }
 
     fn rig(base: String) -> Rig {

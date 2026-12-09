@@ -437,7 +437,9 @@ pub async fn get_ai_session_state(
 }
 
 /// Undo the COORD-side side effects `create_ai_session` performs before the
-/// task-run insert has been awaited, when that insert then fails.
+/// task-run insert has been awaited, when that insert then fails — or when the
+/// spawn it ran beside fails, which strands the same registration and the run
+/// it started.
 ///
 /// Two things now run unconditionally between building the insert future and
 /// polling it: `register_session_in` (hoisted ahead of the spawn because the
@@ -461,6 +463,20 @@ fn teardown_coord_session_for_failed_task_run(
     registrar.close_session(task_run_id);
     if let Some(emitter) = emitter {
         emitter.close();
+    }
+}
+
+/// [`teardown_coord_session_for_failed_task_run`]'s resume twin: a resumed
+/// session whose spawn failed (or whose spawn task panicked) was registered
+/// with coord, and its run started in the run ledger, BEFORE that spawn
+/// (`register_session_in`). Ending the registration ends the run with it.
+/// `None` registrar (not managed) and a never-registered id are both no-ops.
+fn end_registration_of_unlaunched_resume(
+    registrar: Option<&crate::claude_session::coord_register::AiCoordRegistrar>,
+    task_run_id: &str,
+) {
+    if let Some(registrar) = registrar {
+        registrar.close_session(task_run_id);
     }
 }
 
@@ -696,16 +712,36 @@ pub async fn create_ai_session(
                 "state": "ready",
             })),
         }),
-        Ok(Err(e)) => Ok(CommandResponse {
-            success: false,
-            message: Some(format!("Failed to create AI session: {}", e)),
-            data: None,
-        }),
-        Err(e) => Ok(CommandResponse {
-            success: false,
-            message: Some(format!("Task failed: {}", e)),
-            data: None,
-        }),
+        Ok(Err(e)) => {
+            // `register_session_in` ran BEFORE the spawn and started this
+            // session's run in the run ledger. A session that never came up
+            // must not leave that run open: the liveness tick refreshes every
+            // open agentic run, so coord's 6 h silence backstop would never
+            // close it (only the next boot's sweep would).
+            teardown_coord_session_for_failed_task_run(
+                &ai_coord_registrar,
+                emitter_for_teardown.as_ref(),
+                &task_run_id,
+            );
+            Ok(CommandResponse {
+                success: false,
+                message: Some(format!("Failed to create AI session: {}", e)),
+                data: None,
+            })
+        }
+        Err(e) => {
+            // The spawn task itself panicked: same teardown as above.
+            teardown_coord_session_for_failed_task_run(
+                &ai_coord_registrar,
+                emitter_for_teardown.as_ref(),
+                &task_run_id,
+            );
+            Ok(CommandResponse {
+                success: false,
+                message: Some(format!("Task failed: {}", e)),
+                data: None,
+            })
+        }
     }
 }
 
@@ -2260,6 +2296,7 @@ pub async fn resume_ai_sessions(
             }
             Ok(Err(e)) => {
                 warn!("AI session resume: {} failed: {}", task_run_id, e);
+                end_registration_of_unlaunched_resume(ai_coord_registrar.as_deref(), &task_run_id);
                 mark_failed(task_run_id.clone(), e, pg.clone()).await;
             }
             Err(join_err) => {
@@ -2267,6 +2304,7 @@ pub async fn resume_ai_sessions(
                     "AI session resume: spawn task for {} panicked: {}",
                     task_run_id, join_err
                 );
+                end_registration_of_unlaunched_resume(ai_coord_registrar.as_deref(), &task_run_id);
                 mark_failed(
                     task_run_id.clone(),
                     format!("spawn task panicked: {}", join_err),
@@ -2758,6 +2796,74 @@ mod failed_task_run_teardown_tests {
         // Repeat close of an already-closed session.
         teardown_coord_session_for_failed_task_run(&reg, None, &task_run_id);
         assert_eq!(reg.session_id_for(&task_run_id), None);
+    }
+
+    /// The run ledger's half of the same contract. `register_session_in` — which
+    /// both commands call BEFORE their spawn — starts the session's run when it
+    /// is handed spawn facts, and the liveness tick refreshes every open
+    /// agentic run, so a spawn that then fails must END that run: left open it
+    /// never goes silent for coord's 6 h backstop to close it. Tearing the
+    /// registration down is what ends it; this proves the teardown (the one
+    /// call both failing arms make) emits the run's End after its Start.
+    #[test]
+    fn a_failed_spawn_ends_the_run_its_registration_started() {
+        use crate::coord_drain_state::SpawnOrigin;
+        use crate::session::run_record_emitter::{AgenticRunLedger, RunRecordEmitter, SpawnFacts};
+
+        let _env = env_lock();
+        std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+        let (reg, dir) = registrar();
+        let run_outbox =
+            Arc::new(OutboxWriter::open(dir.path().join("run-outbox.jsonl")).expect("run outbox"));
+        reg.attach_run_record_emitter(Arc::new(RunRecordEmitter::with_parts(
+            run_outbox.clone(),
+            uuid::Uuid::new_v4(),
+            Box::new(|_terminal: &str| None),
+            Box::new(|| true),
+            AgenticRunLedger::open(None),
+        )));
+        let events = || -> Vec<String> {
+            run_outbox
+                .pending()
+                .expect("run outbox readable")
+                .iter()
+                .map(|row| {
+                    row.payload["body"]["event"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_string()
+                })
+                .collect()
+        };
+
+        let task_run_id = uuid::Uuid::new_v4().to_string();
+        // `workdir: None` takes `register_session_in`'s no-network path: the
+        // future never suspends, so a bare runtime drives it to completion.
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(reg.register_session_in(
+                &task_run_id,
+                "New Chat",
+                None,
+                None,
+                Some(SpawnFacts::new(SpawnOrigin::OperatorChat)),
+            ))
+            .expect("registration enabled by default");
+        assert_eq!(events(), ["start"], "the registration started the run");
+
+        // The spawn failed: the arm tears the registration down.
+        teardown_coord_session_for_failed_task_run(&reg, None, &task_run_id);
+        assert_eq!(
+            events(),
+            ["start", "end"],
+            "a spawn that never came up must not leave its run open"
+        );
+
+        // The resume twin ends it the same way, and is a no-op without a registrar.
+        end_registration_of_unlaunched_resume(None, &task_run_id);
+        end_registration_of_unlaunched_resume(Some(&reg), &task_run_id);
+        assert_eq!(events(), ["start", "end"], "a second end is not emitted");
     }
 }
 
