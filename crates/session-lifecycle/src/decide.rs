@@ -1629,7 +1629,8 @@ fn d4_resume(ctx: &Ctx, f: &ExitFacts) -> Dec {
 /// from the lifecycle verdict), plus the once-per-24 h "newly owes" notice.
 fn hold_riders(ctx: &Ctx, d: &mut Dec) {
     let Some(h) = &ctx.s.hold else { return };
-    if !d.caps.iter().any(|c| matches!(c, Cap::Hold { .. })) {
+    if !d.caps.iter().any(|c| matches!(c, Cap::Hold { .. })) && !mutated(Mutation::HoldCapOnlyOnD4)
+    {
         d.caps.push(Cap::Hold { resumed: h.resumed });
     }
     if matches!(ctx.s.hosting.value, Hosting::Exited(_)) {

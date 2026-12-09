@@ -51,6 +51,7 @@ mod scan_gate;
 pub mod scan_interval;
 pub mod session;
 pub mod session_carry;
+pub(crate) mod spawn_pages;
 pub mod spawn_refusal;
 pub mod transcript;
 pub mod transcript_watcher;
@@ -62,7 +63,7 @@ pub mod usage_limit;
 pub mod visibility;
 pub mod vt_sanitize;
 
-pub use manager::{TerminalManager, TrustArm};
+pub use manager::{CloseMode, HandoffSummary, PendingCloseMode, TerminalManager, TrustArm};
 
 /// Environment variables that carry a credential VALUE and must never be
 /// inherited by a runner-spawned session.

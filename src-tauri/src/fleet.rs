@@ -98,6 +98,20 @@ pub(crate) mod host_axes;
 /// ownership gate, exactly like [`resource_sample`].
 pub(crate) mod computer;
 
+/// The one door a runner report takes to `coord.device_status.details`:
+/// primary-only, a connected coord only, the paired device bearer, and never
+/// a `null` (plan `2026-11-27-devops-runner-database-degraded-is-invisible-to-coord`
+/// D2). Every NEW publisher of a coord runner-report key posts through it. The
+/// one exception is the older `coord_credential` publisher
+/// (`mcp/device_jwt_refresher.rs` `publish_coord_credential_status`), which
+/// posts on its own, ungated by the primary guard.
+pub(crate) mod status_report;
+
+/// The `runner_database` report: `/health`'s database block, published to
+/// coord every 60 s from the primary, so a runner running without its database
+/// is visible off the box (same plan, D1/D2).
+pub(crate) mod database_report;
+
 /// §3.2 declared role. Mirrors `qontinui-coord::fleet::MachineRole`.
 /// The runner publishes itself as `Agent`; the supervisor publishes
 /// as `Build`. Dev workstations collapse both onto one machine_id
@@ -1010,6 +1024,15 @@ fn write_last_budget_cache(body: &DeviceBudgetRequest, device_id: &str) {
 ///   checkouts (the same governed set the census walks), so every instance on
 ///   the box observes identical drift and a secondary can only duplicate an
 ///   alarm already attributed to the machine.
+/// * the **runner reports** sent through [`status_report`]: the
+///   `POST /coord/status` keys that coord turns into alerts
+///   (`runner_database`, once coord Phase 2 lists it). A secondary's report
+///   would raise or clear an alert on the primary's device, so a secondary
+///   omits the key. It never posts a `null`, which coord reads as a
+///   deletion. NOT gated yet: `coord_credential`, also a
+///   runner-report key coord alerts on. Its publisher
+///   (`mcp/device_jwt_refresher.rs` `publish_coord_credential_status`)
+///   predates [`status_report`] and consults no guard.
 ///
 /// Deliberately ONE predicate rather than one per writer. The lesson of the
 /// outage it fixes is that a rule keyed in a single place gets missed by the
@@ -1460,7 +1483,7 @@ pub fn spawn_budget_republisher(role: MachineRole) {
                 hb.tick();
 
                 // Observation lane: best-effort, never retried, never fatal.
-                resource_sample::publish_once().await;
+                let _ = resource_sample::publish_once().await;
                 // Pressure-stop events the resource guard queued since the
                 // last tick (plan 2026-11-24-pressure-stops-record-box-stats-
                 // in-coord Phase 3): one batch, same gate, same cadence.
@@ -1966,7 +1989,48 @@ fn host_capabilities() -> Vec<String> {
     caps.extend(computer::gpu::capability_tokens(
         computer::gpu::host_gpus_for_capabilities().as_deref(),
     ));
+    caps.extend(acp_agent_capabilities(
+        &crate::settings::get_ai_settings().acp_agents,
+        |program| crate::acp_session::resolve_program(program).is_some(),
+    ));
     caps
+}
+
+/// Prefix of the ACP-agent capability token: one `acp:<id>` per `acp_agents`
+/// entry this runner can actually launch.
+///
+/// The spelling is frozen like [`WEBVIEW_RUNTIME_CAPABILITY`]: coord derives
+/// `required_capabilities += ["acp:<id>"]` from a continuation's
+/// `harness: {"acp": "<id>"}` and places it only on a device advertising that
+/// token, so a respelling silently un-places every ACP continuation, with
+/// nothing red on either side.
+pub const ACP_AGENT_CAPABILITY_PREFIX: &str = "acp:";
+
+/// `acp:<id>` for every `acp_agents` entry whose program `launchable` accepts
+/// (plan `2026-11-13-acp-client-lane-for-acp-native-clis`, Design decision 3).
+///
+/// Pure over the settings map and the probe, like [`build_host_capabilities`];
+/// kept out of that function only because it takes the whole map and the probe,
+/// which would change twelve unrelated call sites. An id that cannot be spelled
+/// as a capability token (empty, or carrying whitespace, `:` or a comma) is
+/// never advertised — it could not be asked for either, since coord splits
+/// `key:value` — and an entry whose program does not resolve is not advertised:
+/// a device that cannot launch the agent must not be placed work for it.
+fn acp_agent_capabilities(
+    agents: &std::collections::BTreeMap<String, crate::settings::AcpAgentSettings>,
+    launchable: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|(id, cfg)| {
+            !id.is_empty()
+                && !id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ':' || c == ',' || c.is_control())
+                && launchable(&cfg.program)
+        })
+        .map(|(id, _)| format!("{ACP_AGENT_CAPABILITY_PREFIX}{id}"))
+        .collect()
 }
 
 /// [`host_capabilities`] minus the image probe, from the probes' results:
@@ -3676,6 +3740,17 @@ struct HeartbeatPayload {
     /// block coord refuses is dropped without failing the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     github_user_budget: Option<crate::github_budget::UserBudgetReport>,
+    /// Is `app-rt` starved RIGHT NOW (`runtime_lag::app_runtime_starved()`)?
+    /// Plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3: this heartbeat runs on `fleet-hb-rt`, a runtime of its own, so
+    /// it is the one off-box path that can carry `true` WHILE `app-rt` is
+    /// starved (the relay heartbeat runs on `app-rt` and carries only the
+    /// post-hoc history). Omitted when UNKNOWN (probe not registered, or
+    /// `app-rt` never ticked). Additive: coord's `DeviceRegisterRequest`
+    /// ignores a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_runtime_starved: Option<bool>,
 }
 
 /// Suppress serializing the field when it's the default. Keeps the
@@ -3982,6 +4057,7 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
         main_sha,
         commits_behind,
         github_user_budget: crate::github_budget::user_budget_report(),
+        app_runtime_starved: qontinui_runner_lib::runtime_lag::app_runtime_starved(),
     };
     let url = format!("{base}/coord/devices/register");
 
@@ -8127,7 +8203,7 @@ mod tests {
     /// above the writers — so splitting on the attribute alone would silently
     /// truncate the scan to a prefix containing no call sites at all, and the
     /// pin would then pass or fail for reasons unrelated to the guard.
-    fn prod_part(src: &'static str) -> &'static str {
+    fn prod_part(src: &str) -> &str {
         src.split_once(
             "
 #[cfg(test)]
@@ -8165,11 +8241,13 @@ mod tests {",
         const GUARD: &str =
             "machine_state_publish_allowed(crate::instance::owns_shared_root_state())";
 
-        // (module, source, minimum guarded call sites, what they are)
+        // (module under src/, minimum guarded call sites, what they are). Each
+        // module is read at run time, as `every_phase4_entry_point_is_classified`
+        // reads its own, so a tree that lacks one fails THIS pin by name
+        // instead of failing the whole test build.
         let modules = [
             (
                 "fleet.rs",
-                include_str!("fleet.rs"),
                 5,
                 "the boot budget publish, the republisher, the heartbeat, and the tree \
                  publisher at BOTH its spawn and its write (`publish_tree_state`, which is \
@@ -8177,7 +8255,6 @@ mod tests {",
             ),
             (
                 "agent_worktree/census.rs",
-                include_str!("agent_worktree/census.rs"),
                 1,
                 "`runs_machine_census`, the module's one spelling of the rule. Its call \
                  sites — the periodic walk spawn, `ChunkPoster::resolve_dest` (the POST \
@@ -8187,23 +8264,37 @@ mod tests {",
             ),
             (
                 "agent_worktree/fs_backstop.rs",
-                include_str!("agent_worktree/fs_backstop.rs"),
                 1,
                 "the canonical-drift tick, which scans the shared canonical checkouts and \
                  POSTs device-keyed",
             ),
             (
                 "main.rs",
-                include_str!("main.rs"),
                 1,
                 "the plan adapter's `ScanReportGate`, handed to `spawn_if_configured` — the \
                  scan-root reading is one web row per device, so a secondary's report would \
                  flip the machine's row (the lib crate cannot call the guard itself)",
             ),
+            (
+                "fleet/database_report.rs",
+                2,
+                "the `runner_database` publisher's spawn and EVERY tick (`publish_once`): a \
+                 temp runner shares the primary's device_id, so its report would raise or \
+                 clear a database alert on the primary's device",
+            ),
+            (
+                "fleet/status_report.rs",
+                1,
+                "`post_runner_report`, the one door every runner-report key leaves through \
+                 (`POST /coord/status`)",
+            ),
         ];
 
-        for (name, src, want, what) in modules {
-            let found = squeezed(prod_part(src)).matches(GUARD).count();
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (name, want, what) in modules {
+            let src = std::fs::read_to_string(src_root.join(name))
+                .unwrap_or_else(|e| panic!("{name}: cannot read the module ({e})"));
+            let found = squeezed(prod_part(&src)).matches(GUARD).count();
             assert!(
                 found >= want,
                 "{name}: expected at least {want} guarded call site(s) — {what} — but found \
@@ -8308,6 +8399,9 @@ mod tests {",
             repo_allowlist: Vec::new(),
             min_free_disk_gb: 50,
             canonical_converge: false,
+            last_directive_id: None,
+            last_directive_requested_at: None,
+            local_edited_at: None,
         }
     }
 
@@ -9197,8 +9291,18 @@ mod tests {",
     /// per host so we only assert the function returns a `bool`. This
     /// also exercises the cache-fill path (first call) + cache-hit path
     /// (second call) without spawning twice.
+    ///
+    /// Runs inside an [`crate::test_env::IsolatedAmbient`]: an npm-installed
+    /// `claude` is a `node` image, so its `--version` child is a JS-runtime
+    /// candidate to the registry read behind `PaneLook::take_fresh`, which
+    /// sweeps that pid's inherited `CLAUDE_CONFIG_DIR`
+    /// (`session::npm_claude_fixture`). `PATH` is untouched, so the sandbox
+    /// changes which `claude` the probe finds only for a launcher that
+    /// resolves its target through `HOME` (a version-manager shim) — and this
+    /// test asserts cache stability, not the answer.
     #[test]
     fn claude_code_probe_smoke() {
+        let _ambient = crate::test_env::isolated_ambient();
         // Clear any inherited cache state from earlier tests in the
         // same process.
         if let Ok(mut g) = CLAUDE_PROBE_CACHE.lock() {
@@ -9236,6 +9340,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9264,6 +9369,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget,
+            app_runtime_starved: None,
         };
         let absent = serde_json::to_value(payload(None)).unwrap();
         assert!(
@@ -9316,6 +9422,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9347,6 +9454,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9376,6 +9484,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9411,6 +9520,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9447,6 +9557,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body0 = serde_json::to_value(&p0).unwrap();
         assert!(
@@ -9522,6 +9633,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9563,6 +9675,7 @@ mod tests {",
             main_sha: Some("dc7aa9c5aaaabbbbccccddddeeeeffff00001111".into()),
             commits_behind: Some(4),
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9614,6 +9727,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9785,6 +9899,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         }
     }
 
@@ -13463,5 +13578,63 @@ mod checkout_root_tests {
             super::is_checkout_root(&linked),
             "a .git file marks a linked worktree"
         );
+    }
+}
+
+#[cfg(test)]
+mod acp_agent_capability_tests {
+    use super::*;
+    use crate::settings::AcpAgentSettings;
+    use std::collections::BTreeMap;
+
+    fn agent(program: &str) -> AcpAgentSettings {
+        AcpAgentSettings {
+            program: program.to_string(),
+            args: vec!["--acp".to_string()],
+            env_account_var: None,
+        }
+    }
+
+    #[test]
+    fn a_token_is_advertised_only_for_a_program_that_resolves() {
+        let agents = BTreeMap::from([
+            ("gemini".to_string(), agent("gemini")),
+            ("opencode".to_string(), agent("opencode-not-installed")),
+        ]);
+        let caps = acp_agent_capabilities(&agents, |p| p == "gemini");
+        assert_eq!(caps, vec!["acp:gemini".to_string()]);
+        // Anti-vacuity: with everything resolvable, both appear.
+        let all = acp_agent_capabilities(&agents, |_| true);
+        assert_eq!(
+            all,
+            vec!["acp:gemini".to_string(), "acp:opencode".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_acp_agents_advertises_nothing() {
+        assert!(acp_agent_capabilities(&BTreeMap::new(), |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_a_capability_token_is_never_advertised() {
+        let agents = BTreeMap::from([
+            ("has space".to_string(), agent("x")),
+            ("has:colon".to_string(), agent("x")),
+            ("a,b".to_string(), agent("x")),
+            (String::new(), agent("x")),
+            ("fine-1.0_x".to_string(), agent("x")),
+        ]);
+        assert_eq!(
+            acp_agent_capabilities(&agents, |_| true),
+            vec!["acp:fine-1.0_x".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_prefix_spelling_is_frozen() {
+        // Coord derives `required_capabilities` from the continuation's
+        // `harness` using this exact prefix.
+        assert_eq!(ACP_AGENT_CAPABILITY_PREFIX, "acp:");
     }
 }

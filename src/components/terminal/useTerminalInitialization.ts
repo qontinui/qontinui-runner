@@ -60,6 +60,15 @@ export async function fetchOpenRecords(
 }
 
 /**
+ * Upper bound on how long a page may sit on the "Loading terminals..." spinner
+ * while its restore runs. Deliberately far above the legitimate worst case (the
+ * backend's holder-sweep wait, `RESTORE_WAIT`, is a sum of several budgets), so
+ * it trips only on a genuine hang. Tripping early would let ZoneProfilePicker
+ * auto-apply the active profile beside a restore that is still binding tabs.
+ */
+export const INIT_WATCHDOG_MS = 120_000;
+
+/**
  * Wait for the runner's PTY-holder boot sweep to settle — every pane a holder
  * kept alive across the last runner exit adopted back as a live terminal (or,
  * if it could not be adopted, ended so its session is resumed normally) and
@@ -1814,6 +1823,21 @@ export function useTerminalInitialization({
       recordOpen?: SessionOpenArgs;
     }> = [];
 
+    // Watchdog: the restore below awaits several backend calls (holder sweep,
+    // reconnect, restore set, config home, terminal creation). If any of them
+    // never settles, the `finally` that flips `initialized` never runs and the
+    // page sits on "Loading terminals..." for the life of the window — a hang,
+    // unlike a throw, bypasses the `finally`. After this bound the page renders
+    // with whatever has bound so far; the restore keeps running and its tabs
+    // still appear when it completes.
+    const initWatchdog = setTimeout(() => {
+      console.error(
+        `[TerminalPage] restore for page "${initPageId}" has not finished after ` +
+          `${INIT_WATCHDOG_MS}ms — rendering the page without waiting for it`,
+      );
+      setInitialized(true);
+    }, INIT_WATCHDOG_MS);
+
     (async () => {
       // A drain re-run moved this page out of both sets above.
       if (isDrainRerun) publishRestorePages();
@@ -2430,6 +2454,7 @@ export function useTerminalInitialization({
         // error. Flipping it here degrades a failed restore to "a page with
         // fewer tabs than expected" (recoverable, and the console carries the
         // cause) instead of a permanently blank window.
+        clearTimeout(initWatchdog);
         setInitialized(true);
         // The PTY-holder boot sweep had not settled, and this run refused
         // some sessions as live or held some back for an adoption in flight:

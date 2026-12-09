@@ -43,6 +43,8 @@ use crate::mutation::{self, Mutation};
 use crate::state::*;
 
 mod cases;
+mod cross_version;
+mod ladder;
 
 // ---------------------------------------------------------------------------
 // The fixture file
@@ -91,6 +93,9 @@ struct Fixture {
     /// requirement", §3.6).
     #[serde(default)]
     widening: Option<Widening>,
+    /// T15: the CL-14 close-ladder replay (Phase 39, [`ladder`]).
+    #[serde(default)]
+    ladder: Option<ladder::LadderSpec>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -666,6 +671,10 @@ struct TreeSpec {
     upstream: String,
     /// `all`, `not_all`, `no_remotes`, `failed`.
     patch: String,
+    /// The status probe could not be read (T15: a touched primary whose state
+    /// the distillation did not carry).
+    #[serde(default)]
+    unread: bool,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -1860,13 +1869,17 @@ fn tree_probe(t: &TreeSpec) -> TreeProbe {
                 wip_state: word.to_string(),
             },
         },
-        status: Probe::Ok(StatusProbe {
-            tracked_changes: t.tracked.clone(),
-            untracked: t.untracked.clone(),
-            served_corpus: vec![],
-            listing_nonempty: !t.tracked.is_empty() || !t.untracked.is_empty(),
-            stderr_nonempty: false,
-        }),
+        status: if t.unread {
+            Probe::Failed("fixture: not distilled".into())
+        } else {
+            Probe::Ok(StatusProbe {
+                tracked_changes: t.tracked.clone(),
+                untracked: t.untracked.clone(),
+                served_corpus: vec![],
+                listing_nonempty: !t.tracked.is_empty() || !t.untracked.is_empty(),
+                stderr_nonempty: false,
+            })
+        },
         unpushed: Probe::Ok(t.unpushed),
         upstream: match t.upstream.as_str() {
             "none" => UpstreamProbe::None,
@@ -2181,6 +2194,14 @@ fn run_restore(spec: &RestoreSpec) -> Vec<String> {
 
 /// Run the fixture once, under whatever mutations are active on this thread.
 fn run(f: &Fixture) -> Run {
+    if let Some(l) = &f.ladder {
+        return Run {
+            decisions: vec![],
+            failures: ladder::run_ladder(l),
+            tasks: 0,
+            actions: BTreeMap::new(),
+        };
+    }
     if let Some(r) = &f.restore {
         return Run {
             decisions: vec![],
@@ -2246,7 +2267,7 @@ fn check(file: &str) {
         .unwrap_or_else(|| panic!("no case {file}"));
     let f = parse(file, case.json);
     refuse_vacuous(&f);
-    if f.steps.is_empty() && f.restore.is_none() {
+    if f.steps.is_empty() && f.restore.is_none() && f.ladder.is_none() {
         panic!(
             "{file}: no decision step is expressible yet: {}",
             f.ignore.as_deref().unwrap_or("(no reason recorded)")
@@ -2328,6 +2349,17 @@ fn refuse_vacuous(f: &Fixture) {
     }
     if let Some(fl) = &f.fleet {
         assert!(fl.count > 0, "{}-{}: a fleet of 0 sessions", f.id, f.cell);
+    }
+    if let Some(l) = &f.ladder {
+        // A ladder decides no steps, so steps or holds_under on it would be
+        // checked against zero decisions.
+        assert!(
+            f.steps.is_empty() && f.holds_under.is_empty(),
+            "{}-{}: a ladder fixture carries steps or holds_under it never runs",
+            f.id,
+            f.cell
+        );
+        ladder::refuse_vacuous(&format!("{}-{}", f.id, f.cell), l);
     }
     if let Some(w) = &f.widening {
         assert!(
@@ -2448,7 +2480,7 @@ fn every_live_fixture_has_a_mutation_partner() {
             c.file
         );
         assert!(
-            !f.steps.is_empty() || f.restore.is_some(),
+            !f.steps.is_empty() || f.restore.is_some() || f.ladder.is_some(),
             "{}: a live fixture with no decision step",
             c.file
         );
@@ -2506,6 +2538,12 @@ fn every_mutation_is_exercised_by_some_partner() {
             used.extend(mutations(h));
         }
     }
+    // The property suite's partners (Phase 39) exercise sites no fixture names.
+    used.extend(
+        crate::properties::PARTNERS
+            .iter()
+            .flat_map(|p| p.iter().copied()),
+    );
     let unused: Vec<&Mutation> = mutation::ALL.iter().filter(|m| !used.contains(m)).collect();
     assert!(
         unused.is_empty(),
