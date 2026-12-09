@@ -899,13 +899,21 @@ fn cargo_lock_held(target_dir: &Path) -> bool {
     target_lock_state(target_dir) != TargetLockState::Free
 }
 
-/// True iff a `.cargo-lock` under any profile dir of `target_dir` cannot be
-/// opened with write share-mode — i.e. a live `cargo` invocation holds it.
+/// True iff a live `cargo` invocation holds a `.cargo-lock` under any profile
+/// dir of `target_dir`.
 ///
 /// We probe `target/debug`, `target/release`, and every `target/*/`
-/// directory one level deep (covers custom profiles + per-triple dirs). A
-/// `.cargo-lock` that opens cleanly (or is absent) → not building; a
-/// sharing/permission failure → building.
+/// directory one level deep (covers custom profiles + per-triple dirs).
+///
+/// **Windows:** cargo takes its lock with an exclusive `LockFileEx` byte-range
+/// lock, not a sharing mode, so an open-with-write of a held `.cargo-lock`
+/// SUCCEEDS and could never see a build. The probe is
+/// [`super::cargo_locks::lock_file_held`] — a non-blocking `File::try_lock`,
+/// which answers `WouldBlock` while cargo holds it. The old write-open test
+/// stays as a second signal, so a holder that denies write sharing still reads
+/// as building. A lock that cannot be opened or lock-probed reads as building
+/// too: G6 would rather skip a worktree than reclaim one it could not reason
+/// about. Only a lock a stat positively reports absent reads as not building.
 #[cfg(not(target_os = "linux"))]
 fn cargo_lock_held(target_dir: &Path) -> bool {
     // Collect candidate profile dirs: the two well-known ones plus any
@@ -929,12 +937,20 @@ fn cargo_lock_held(target_dir: &Path) -> bool {
             Err(_) => return true,
             Ok(_) => {}
         }
-        // Lock present — try an exclusive-ish open. On Windows, while cargo
-        // holds it, opening with write access fails with a sharing
-        // violation (PermissionDenied). A clean open → cargo is NOT holding
-        // it (stale lock from a crashed build).
+        // Lock present — try-lock it (cargo's `LockFileEx` lock), then also
+        // write-open it (a holder that denies write sharing). Free under both
+        // (a stale lock from a crashed build) → not building in this dir.
+        match super::cargo_locks::lock_file_held(&lock) {
+            Some(true) => return true,
+            Some(false) => {}
+            // Vanished since the stat → nothing holds it. Only a stat that
+            // positively answers "absent" counts; a failed one is conservative.
+            None if matches!(lock.try_exists(), Ok(false)) => continue,
+            // Unopenable or un-probeable → conservative: building.
+            None => return true,
+        }
         match std::fs::OpenOptions::new().write(true).open(&lock) {
-            Ok(_) => continue, // openable → not held → not building (this dir)
+            Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return true, // sharing/permission failure → building
         }
@@ -3163,6 +3179,40 @@ pub(in crate::agent_worktree) mod tests {
         );
         drop(_held);
         // Once released, the lock opens cleanly → not building (window 0).
+        assert!(!worktree_is_building(dir.path(), Duration::from_secs(0)));
+    }
+
+    /// Windows: cargo holds `.cargo-lock` with an exclusive `LockFileEx`
+    /// byte-range lock, not a sharing mode, so a write-open of it SUCCEEDS —
+    /// the old probe read a live build as free and the census `building`
+    /// signal never fired (coord finding 61c3fe43). The try-lock probe sees it.
+    #[cfg(windows)]
+    #[test]
+    fn g6_cargo_lock_held_sees_a_lockfileex_lock_an_open_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let lock = target.join("debug").join(".cargo-lock");
+        std::fs::write(&lock, b"").unwrap();
+        assert!(!cargo_lock_held(&target), "unheld → not building");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        holder.lock().expect("exclusive lock, as cargo takes it");
+        // Falsifier for the old probe: the write-open succeeds.
+        assert!(std::fs::OpenOptions::new().write(true).open(&lock).is_ok());
+        assert!(cargo_lock_held(&target), "a LockFileEx-held lock must read as held");
+        assert_eq!(
+            probe_building_for_census(dir.path()).building,
+            Some(true),
+            "and the census `building` signal must fire"
+        );
+        // Release explicitly: Windows may delay an unlock-on-close.
+        holder.unlock().unwrap();
+        drop(holder);
+        assert!(!cargo_lock_held(&target), "released → not held");
         assert!(!worktree_is_building(dir.path(), Duration::from_secs(0)));
     }
 
