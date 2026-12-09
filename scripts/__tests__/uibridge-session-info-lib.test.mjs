@@ -45,7 +45,9 @@ import {
   tenantBadgeElementId,
   tenantBadgeExpectation,
   tenantRowTitleFindings,
+  tenantTitleReadVerdict,
   tenantValueSpanAttrs,
+  REDACTED_ATTR_VALUE,
   terminalBufferText,
   verifyRosterSeed,
   zoneIndexOf,
@@ -1694,6 +1696,19 @@ describe("tenantRowTitleFindings", () => {
     });
     assert.deepEqual(titleStatuses(bad), ["FAIL", "UNKNOWN"]);
   });
+  test("a [REDACTED] title is UNKNOWN, never PASS or FAIL", () => {
+    assert.equal(REDACTED_ATTR_VALUE, "[REDACTED]");
+    const fs = tenantRowTitleFindings({
+      title: "[REDACTED]",
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA, TB, TC] },
+        coordRow: { status: "registered", tenantId: TB },
+      }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+    assert.match(fs[0].detail, /data-bridge-redact/);
+  });
   test("no tenancy.display is UNKNOWN, never PASS", () => {
     const fs = tenantRowTitleFindings({ title: null, tenancy: { display: null }, label: "zone 0" });
     assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
@@ -1837,5 +1852,76 @@ describe("tenantRowTitleFindings — the branches a mutation would otherwise sur
       label: "zone 0",
     });
     assert.deepEqual(titleStatuses(fs), ["PASS", "FAIL"]);
+  });
+});
+
+describe("tenantTitleReadVerdict", () => {
+  const SID = "aaaaaaaa-0000-0000-0000-000000000001";
+  const tenancy = tenancyOf({
+    bound: { status: "measured", tenantIds: [TA, TB, TC] },
+    coordRow: { status: "registered", tenantId: TB },
+  });
+  const info = (t, extra = {}) => ({
+    ok: true,
+    status: "ok",
+    sessions: [{ identity: { claudeSessionId: SID }, available: true, tenancy: t, ...extra }],
+  });
+  const tree = (title) => ({
+    ok: true,
+    data: { tree: { children: [{ attrs: { "data-session-info-overflow": "truncate", title } }] } },
+  });
+  const run = (over) =>
+    tenantTitleReadVerdict({
+      before: info(tenancy),
+      after: info(tenancy),
+      tree: tree(TITLE_OK),
+      claudeSessionId: SID,
+      label: "zone 0",
+      ...over,
+    });
+
+  test("both reads agree and the title matches: the title findings PASS", () => {
+    assert.deepEqual(titleStatuses(run({})), ["PASS", "PASS"]);
+  });
+  test("both reads agree with keys in another order: still compared, not UNKNOWN", () => {
+    const reordered = { coordRow: tenancy.coordRow, display: { ...tenancy.display } };
+    assert.deepEqual(titleStatuses(run({ after: info(reordered) })), ["PASS", "PASS"]);
+  });
+  test("tenancy changed between the reads: UNKNOWN even when the title would FAIL", () => {
+    const moved = tenancyOf({
+      bound: { status: "measured", tenantIds: [TA, TB, TC] },
+      coordRow: { status: "registered", tenantId: TC },
+    });
+    const fs = run({ after: info(moved) });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+    assert.match(fs[0].detail, /tenancy changed during the read/);
+  });
+  test("an agreed tenancy the title contradicts: FAIL", () => {
+    const fs = run({ tree: tree(TITLE_OK.replace(`, ${TC}`, "")) });
+    assert.equal(fs[0].status, "FAIL");
+  });
+  test("an unusable info read on either side: UNKNOWN", () => {
+    assert.deepEqual(titleStatuses(run({ before: { ok: false, error: "boom" } })), ["UNKNOWN"]);
+    assert.deepEqual(
+      titleStatuses(run({ after: { ok: true, status: "degraded", reason: "x", sessions: [] } })),
+      ["UNKNOWN"],
+    );
+  });
+  test("the session missing or unavailable in a read: UNKNOWN", () => {
+    assert.deepEqual(titleStatuses(run({ after: { ok: true, status: "ok", sessions: [] } })), [
+      "UNKNOWN",
+    ]);
+    assert.deepEqual(titleStatuses(run({ before: info(tenancy, { available: false }) })), [
+      "UNKNOWN",
+    ]);
+  });
+  test("a failed tree read or no value span: FAIL (the Bridge gap)", () => {
+    assert.deepEqual(titleStatuses(run({ tree: { ok: false, error: "404" } })), ["FAIL"]);
+    assert.deepEqual(titleStatuses(run({ tree: { ok: true, data: { tree: { children: [] } } } })), [
+      "FAIL",
+    ]);
+  });
+  test("a [REDACTED] span title: UNKNOWN", () => {
+    assert.deepEqual(titleStatuses(run({ tree: tree("[REDACTED]") })), ["UNKNOWN"]);
   });
 });

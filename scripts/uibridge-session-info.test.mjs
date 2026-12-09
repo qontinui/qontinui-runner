@@ -137,8 +137,7 @@ import {
   selfHostingVerdict,
   tenantBadgeElementId,
   tenantBadgeExpectation,
-  tenantRowTitleFindings,
-  tenantValueSpanAttrs,
+  tenantTitleReadVerdict,
   terminalBufferText,
   verifyRosterSeed,
   zoneIndexOf,
@@ -587,7 +586,15 @@ async function fetchElements() {
   return { ok: true, error: null, elements: arr };
 }
 
-/** `GET /ui-bridge/control/element/<id>` — the only shape carrying attributes. */
+/**
+ * `GET /ui-bridge/control/element/<id>` — the REGISTERED element's own
+ * `state.dataset` / attributes, never a descendant's. A descendant's attributes
+ * come from `fetchElementTree` (`element/<id>/tree?depth=N`), which serves each
+ * DOM descendant's filtered `attrs`: `title`, `role`, `aria-label`, `name`,
+ * `type`, `class` (cut to 80 chars) and every `data-*`, with `title` and
+ * `aria-label` read as `[REDACTED]` inside a `data-bridge-redact` boundary
+ * (`src/hooks/ui-bridge-events/elementDomTree.ts`).
+ */
 async function fetchElement(id) {
   const r = await getJson(`/ui-bridge/control/element/${encodeURIComponent(id)}`);
   if (!r.ok) return { ok: false, error: r.error, element: null };
@@ -2009,44 +2016,42 @@ function skipDropdownPass(ids, label, why) {
  * and checks the span's `title` against the session's own
  * `/control/sessions/info` tenancy: every `display.bound.tenantIds` named, and
  * `coordRow.tenantId` when the coord row is registered.
+ *
+ * The tenancy is read right before AND right after the tree read, per zone,
+ * not taken from the pass-start read: the frontend polls, and the title's
+ * coord-row leg moves, so a tenancy that changed between the two reads is
+ * UNKNOWN (`tenantTitleReadVerdict`). A FAIL is retried once after closing
+ * and reopening the panel (opening refreshes), and the retry's verdict stands.
  */
-async function runTenantTitleArm(opened, info, id, label) {
+async function runTenantTitleArm(opened, id, label) {
   const findings = [];
   for (const zone of opened) {
     const zl = `zone ${zone.zoneIndex}`;
-    const session = info.sessions.find(
-      (s) => s.identity?.claudeSessionId === zone.claudeSessionId && s.available,
-    );
-    if (!session) {
-      findings.push({
-        status: "FAIL",
-        detail: `${zl}: no available /control/sessions/info projection for ${zone.claudeSessionId}`,
-      });
-      continue;
-    }
-    const reopened = await ensurePanelOpen(zone.zoneIndex);
-    if (!reopened.ok) {
-      findings.push({ status: "FAIL", detail: `${zl}: ${reopened.error}` });
-      continue;
-    }
     const rowId = infoElementId("tenant", zone.zoneIndex);
-    const tree = await fetchElementTree(rowId, 1);
-    if (!tree.ok) {
-      findings.push({ status: "FAIL", detail: `${zl}: GET ${rowId}/tree — ${tree.error}` });
-      continue;
+    const readOnce = async (tag) => {
+      const reopened = await ensurePanelOpen(zone.zoneIndex);
+      if (!reopened.ok) return [{ status: "FAIL", detail: `${zl}${tag}: ${reopened.error}` }];
+      const before = await fetchSessionsInfo();
+      const tree = await fetchElementTree(rowId, 1);
+      const after = await fetchSessionsInfo();
+      return tenantTitleReadVerdict({
+        before,
+        after,
+        tree,
+        claudeSessionId: zone.claudeSessionId,
+        label: `${zl} ${rowId}${tag}`,
+      });
+    };
+    let zoneFindings = await readOnce("");
+    if (zoneFindings.some((f) => f.status === "FAIL")) {
+      // One retry after a refresh: closing and reopening the panel calls
+      // `state.refresh()`, so a FAIL born of a stale frontend poll clears here.
+      const triggerId = infoElementId("trigger", zone.zoneIndex);
+      const close = await clickElement(triggerId);
+      if (close.ok) await sleep(PANEL_SETTLE_MS);
+      zoneFindings = await readOnce(" (retried after refresh)");
     }
-    const span = tenantValueSpanAttrs(tree.data);
-    if (!span.ok) {
-      findings.push({ status: "FAIL", detail: `${zl} ${rowId}: ${span.reason}` });
-      continue;
-    }
-    findings.push(
-      ...tenantRowTitleFindings({
-        title: span.attrs.title ?? null,
-        tenancy: session.tenancy ?? null,
-        label: `${zl} ${rowId}`,
-      }),
-    );
+    findings.push(...zoneFindings);
   }
   if (findings.length === 0) return skip(id, `${T4B_WHAT}${label}`, "no panel was opened");
   return recordBadgeArm(id, `${T4B_WHAT}${label}`, findings);
@@ -2162,7 +2167,7 @@ async function runDropdownPass(ctx, phase, ids) {
   assertAll(ids.t4, `rendered raw value == backend raw value, field by field${label}`, t4);
 
   // --- T4b: the Tenant row's hover title ---------------------------------
-  await runTenantTitleArm(opened, info, ids.t4b, label);
+  await runTenantTitleArm(opened, ids.t4b, label);
 
   // --- T5: account + name across sessions ---------------------------------
   const projections = opened
