@@ -55,6 +55,13 @@ use crate::database::pg::PgDb;
 /// Appended in [`host_capabilities`].
 pub(crate) mod imagegen_probe;
 
+/// The `device:android` token, derived from the `usb.adb_scanner` worker's last
+/// pass: advertised only while that pass is fresh and saw a device in state
+/// `device` (plan
+/// `2026-12-09-a-phone-bound-verification-is-dispatched-to-boxes-with-no-android-device`,
+/// Phase 1). Appended in [`host_capabilities`].
+pub(crate) mod android_device_probe;
+
 /// The `cred` family's regional half: fetches coord's probe catalogue, treats it
 /// as untrusted input, and runs what may run through the family's probe machinery
 /// (plan `2026-10-09-coord-knows-which-box-holds-which-credential`, Phase 3).
@@ -1986,6 +1993,7 @@ fn host_capabilities() -> Vec<String> {
         host_mem_total_bytes(),
     );
     caps.extend(imagegen_probe::capability_tokens());
+    caps.extend(android_device_probe::capability_tokens());
     caps.extend(computer::gpu::capability_tokens(
         computer::gpu::host_gpus_for_capabilities().as_deref(),
     ));
@@ -2560,7 +2568,7 @@ const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 /// Split a `PATHEXT` value into its non-empty extensions, falling back to
 /// [`DEFAULT_PATHEXT`] when the value is absent or filters down to nothing.
-fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+pub(crate) fn parse_pathext(raw: Option<&str>) -> Vec<String> {
     let split = |v: &str| -> Vec<String> {
         v.split(';')
             .map(str::trim)
@@ -2585,7 +2593,7 @@ fn parse_pathext(raw: Option<&str>) -> Vec<String> {
 /// `gh.exe` (a Git Bash / MSYS shell script, a stray download) cannot be
 /// spawned by `CreateProcess`, so resolving to it would turn an installed tool
 /// into a spawn failure.
-fn resolve_in_dirs(
+pub(crate) fn resolve_in_dirs(
     name: &str,
     dirs: impl IntoIterator<Item = PathBuf>,
     pathext: Option<&[String]>,
@@ -11784,6 +11792,34 @@ Add-Content -LiteralPath $Out -Value $lines
             "the token is appended to the host facts, never in place of them"
         );
         // And it reaches the heartbeat's vector whether or not CI-node mode is on.
+        for ci in [false, true] {
+            assert!(build_device_capabilities(ci, &[], &with)
+                .iter()
+                .any(|c| c == token));
+        }
+    }
+
+    /// `device:android` rides the heartbeat's host set exactly when the adb
+    /// scanner's last pass counts a reachable device (plan
+    /// `2026-12-09-a-phone-bound-verification-is-dispatched-to-boxes-with-no-android-device`,
+    /// Phase 1). The snapshot is forced on this test's thread, so this pins the
+    /// WIRING, independent of whether a phone is attached to this host.
+    #[test]
+    fn host_capabilities_append_the_android_device_probe() {
+        let token = android_device_probe::ANDROID_DEVICE_CAPABILITY;
+        android_device_probe::force_ready_for_test(Some(1));
+        let with = host_capabilities();
+        android_device_probe::force_ready_for_test(Some(0));
+        let without = host_capabilities();
+        android_device_probe::force_ready_for_test(None);
+        assert!(
+            with.iter().any(|c| c == token),
+            "a reachable device must advertise {token}, got {with:?}"
+        );
+        assert!(
+            !without.iter().any(|c| c == token),
+            "no reachable device must advertise nothing, got {without:?}"
+        );
         for ci in [false, true] {
             assert!(build_device_capabilities(ci, &[], &with)
                 .iter()
