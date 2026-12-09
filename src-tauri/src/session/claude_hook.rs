@@ -3495,10 +3495,13 @@ mod workspace_root_arming_tests {
     }
 }
 
-/// Workspace-root project settings merged into the carrier (plan
-/// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
-/// Phase 1). Every fixture is a tempdir — the operator's real workspace root
-/// and `session_restore_dir` are never touched.
+// Workspace-root project settings merged into the carrier (plan
+// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
+// Phase 1). Every fixture is a tempdir — the operator's real workspace root
+// and `session_restore_dir` are never touched. A plain comment, not `///`, and
+// no non-expression macro inside: the arming proof removes this module whole
+// from its revert tree, which it refuses for a module with an outer doc or
+// attribute above `#[cfg(test)]` or an `include_str!` inside.
 #[cfg(test)]
 mod workspace_settings_tests {
     use super::*;
@@ -3975,8 +3978,8 @@ mod workspace_settings_tests {
         // And the spawn seam makes EXACTLY these calls (compared with all
         // whitespace removed, so formatting cannot break it but a dropped or
         // altered argument — `None` for the seam carrier, the edit not
-        // applied — does). `apply_child_env_edit` itself is unit-tested in
-        // `terminal::session::tests::apply_child_env_edit_sets_and_removes`.
+        // applied — does). `ChildEnvEdit::apply_to` itself is unit-tested in
+        // `child_env_edit_apply_to_sets_and_removes` above.
         // A trailing `,` before `)` is normalised away on both sides, so a
         // rustfmt reflow that adds or drops one cannot break it either.
         let norm = |t: &str| -> String {
@@ -3985,7 +3988,16 @@ mod workspace_settings_tests {
                 .collect::<String>()
                 .replace(",)", ")")
         };
-        let src = norm(include_str!("../terminal/session.rs"));
+        // Read at run time (cargo runs tests from the package dir and sets
+        // CARGO_MANIFEST_DIR), not with `include_str!` -- see the module note.
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        let src = norm(
+            std::fs::read_to_string(manifest.join("src/terminal/session.rs"))
+                .expect("read the spawn seam's source")
+                .as_str(),
+        );
         for call in [
             "crate::session::claude_hook::qontinui_root_env_edit(workspace_root.as_deref()).apply_to(cmd);",
             "crate::session::claude_hook::materialize_carrier(&hook_dir,workspace_root.as_deref());",
