@@ -2543,7 +2543,10 @@ mod tests {
 
         let pinned = spawned_session_context(trid, "x", Some("/cfg/acct".to_string()));
         assert_eq!(
-            pinned.account.as_ref().and_then(crate::ai_provider::AccountChoice::pin),
+            pinned
+                .account
+                .as_ref()
+                .and_then(crate::ai_provider::AccountChoice::pin),
             Some("/cfg/acct")
         );
         assert_eq!(pinned.session_name, "x");
