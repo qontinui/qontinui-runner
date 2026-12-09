@@ -71,8 +71,10 @@
 //! instance-scoped) with the shared device JWT when it has one; a rooted
 //! subject with no bearer gets coord's 401/403, which [`triage`] requeues as
 //! class `auth` — nothing is ever recorded anonymously. Every event says which
-//! instance refused in `box_stats.instance`, and a secondary's per-process
-//! counts are marked `box_stats.counts_scope = "instance"`
+//! instance refused in `box_stats.instance`, and which of its counts are this
+//! process's alone in `box_stats.counts_scope` — on EVERY instance, the
+//! primary included, because the primary's own terminal manager, CI admission
+//! state, census subtree and thread table exclude what a secondary hosts
 //! ([`instance_box_stats`]). Duplicates cannot arise: each process owns its own
 //! static emitter, and coord keys on `(tenant_id, device_id, client_event_id)`.
 
@@ -560,6 +562,15 @@ impl Emitter {
         self.queue.len()
     }
 
+    /// Whether an event with this id is still queued — a NON-draining read,
+    /// for tests that share the process-global emitter.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, client_event_id: &str) -> bool {
+        self.queue
+            .iter()
+            .any(|e| e.client_event_id == client_event_id)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -945,7 +956,7 @@ pub(crate) fn collect_box_stats() -> BoxStats {
         );
     }
 
-    let mut stats = BoxStats {
+    BoxStats {
         session_count_terminal,
         session_count_live_claude,
         active_ci_runners,
@@ -959,12 +970,7 @@ pub(crate) fn collect_box_stats() -> BoxStats {
             "live_claude_census_max_age_ms": u64::try_from(CENSUS_MAX_AGE.as_millis()).ok(),
             "unknown": Value::Object(unknown),
         }),
-    };
-    // Which runner refused, and whether its counts are the box's.
-    if let Value::Object(map) = &mut stats.box_stats {
-        map.extend(this_instance_box_stats());
     }
-    stats
 }
 
 /// [`instance_box_stats`] for THIS process. Uses the non-logging
@@ -977,16 +983,43 @@ pub(crate) fn this_instance_box_stats() -> serde_json::Map<String, Value> {
     )
 }
 
-/// The instance facts every event's `box_stats` carries:
+/// The counts that are THIS PROCESS's, not the box's — on every instance, the
+/// primary included. Each classification follows the code that produces it:
 ///
-/// - `instance: {"kind": "primary" | "secondary", "id": <data subdir>}` — the
-///   id is the allowlisted `instance::data_subdir()` token (`null` for the
-///   primary, `instance-<sanitized>` otherwise), never the raw instance name
-///   or root path.
-/// - `counts_scope: "instance"` on a SECONDARY only. There
-///   `session_count_terminal`, `active_ci_runners` and `ci_jobs_queued` come
-///   from this process's terminal manager and CI admission state, so they are
-///   one runner's counts, not the box's.
+/// - `session_count_terminal`: `resource_sample::live_terminal_session_count`
+///   counts this process's own `TerminalManager`.
+/// - `session_count_live_claude`: `tracking_health::latest`'s
+///   `live_claude_total`, the live `claude` processes in this runner's
+///   inclusive process subtree.
+/// - `active_ci_runners`, `ci_jobs_queued`: `ci_node::admission::occupancy`,
+///   this process's CI admission state.
+/// - `thread_count`: `health_monitor::thread_count_reading`, the threads of
+///   this process's own PID.
+pub(crate) const PER_INSTANCE_COUNTS: [&str; 5] = [
+    "session_count_terminal",
+    "session_count_live_claude",
+    "active_ci_runners",
+    "ci_jobs_queued",
+    "thread_count",
+];
+
+/// The readings that ARE the box's: `free_commit_bytes` is
+/// `resource_sample::available_commit_bytes`, the system-wide commit headroom
+/// (`MEMORYSTATUSEX` / `/proc/meminfo`), whichever instance reads it.
+pub(crate) const BOX_WIDE_READINGS: [&str; 1] = ["free_commit_bytes"];
+
+/// The instance facts every event's `box_stats` carries, measured and
+/// trailing alike, merged LAST ([`finish_box_stats`]):
+///
+/// - `instance: {"kind": "primary" | "secondary", "id": <data subdir>}`. The
+///   id is the allowlisted `instance::resolve_data_subdir` token, never the raw
+///   instance name or root path: `null` for the primary; otherwise
+///   `instance-<sanitized name>` for a named runner, `instance-root-<16 hex>`
+///   for a nameless subject under an instance root, or
+///   `instance-unnamed-<api port>` for a nameless secondary (quarantined).
+/// - `counts_scope: {"instance": [PER_INSTANCE_COUNTS], "box":
+///   [BOX_WIDE_READINGS]}` on EVERY instance, so a fleet-health reader never
+///   takes one runner's counts as the box's.
 pub(crate) fn instance_box_stats(
     owns_shared_root_state: bool,
     data_subdir: Option<String>,
@@ -1001,10 +1034,26 @@ pub(crate) fn instance_box_stats(
         "instance".into(),
         json!({ "kind": kind, "id": data_subdir }),
     );
-    if !owns_shared_root_state {
-        out.insert("counts_scope".into(), json!("instance"));
-    }
+    out.insert(
+        "counts_scope".into(),
+        json!({ "instance": PER_INSTANCE_COUNTS, "box": BOX_WIDE_READINGS }),
+    );
     out
+}
+
+/// The one merge order for an event's `box_stats`, measured or trailing: the
+/// readings, then the hook site's `extra`, then the instance facts LAST — so
+/// an `extra` can never overwrite `instance` or `counts_scope`.
+pub(crate) fn finish_box_stats(
+    readings: Value,
+    extra: &Value,
+    instance: &serde_json::Map<String, Value>,
+) -> Value {
+    let mut box_stats = merge_extra(readings, extra);
+    if let Value::Object(map) = &mut box_stats {
+        map.extend(instance.clone());
+    }
+    box_stats
 }
 
 // ===========================================================================
@@ -1056,7 +1105,13 @@ pub(crate) fn refresh_enabled_from_settings() {
 /// refusal returns. Never blocks on I/O, never panics, never changes the
 /// verdict: when the switch is off it does nothing at all.
 pub(crate) fn record(stop: Stop) {
-    record_into(emitter(), enabled(), stop, collect_box_stats);
+    record_into(
+        emitter(),
+        enabled(),
+        stop,
+        collect_box_stats,
+        &this_instance_box_stats(),
+    );
 }
 
 /// One stop, as a hook site describes it.
@@ -1131,12 +1186,8 @@ pub(crate) fn queue_trailing_for(
     let trailing = em.take_trailing(now);
     let n = trailing.len();
     for (stop, at, others) in trailing {
-        let mut box_stats = merge_extra(trailing_stats().box_stats, &stop.extra);
-        if let Value::Object(map) = &mut box_stats {
-            map.extend(instance.clone());
-        }
         let stats = BoxStats {
-            box_stats,
+            box_stats: finish_box_stats(trailing_stats().box_stats, &stop.extra, instance),
             ..trailing_stats()
         };
         em.push(build_event(
@@ -1154,9 +1205,9 @@ pub(crate) fn queue_trailing_for(
     n
 }
 
-/// [`record`] over an explicit emitter, switch and stats reader, so the
-/// off-switch, the coalescing and a failing reader are testable without the
-/// process globals. Returns whether an event was queued. Never panics: a
+/// [`record`] over an explicit emitter, switch, stats reader and instance
+/// facts (merged last, [`finish_box_stats`]), so the off-switch, the
+/// coalescing and a failing reader are testable without the process globals. Returns whether an event was queued. Never panics: a
 /// reader (or anything else here) that panics queues nothing and returns
 /// `false`.
 pub(crate) fn record_into(
@@ -1164,6 +1215,7 @@ pub(crate) fn record_into(
     enabled: bool,
     stop: Stop,
     collect: impl FnOnce() -> BoxStats,
+    instance: &serde_json::Map<String, Value>,
 ) -> bool {
     if !enabled {
         return false;
@@ -1183,7 +1235,7 @@ pub(crate) fn record_into(
             return false;
         };
         let stats = BoxStats {
-            box_stats: merge_extra(stats.box_stats, &stop.extra),
+            box_stats: finish_box_stats(stats.box_stats, &stop.extra, instance),
             ..stats
         };
         let event = build_event(
@@ -1375,10 +1427,7 @@ fn log_lines(lines: Vec<(LogLevel, String)>) {
 /// the first tick. Supervised, so a panic rebuilds the loop.
 pub(crate) fn spawn_flusher() {
     let sample_secs = crate::fleet::resource_sample::sample_interval_secs();
-    info!(
-        instance = ?crate::instance::instance_name(),
-        "pressure_stop::flusher: starting on this instance, interval={sample_secs}s"
-    );
+    info!("pressure_stop::flusher: starting, interval={sample_secs}s");
     crate::worker_supervisor::spawn_supervised_with_heartbeat(
         "pressure_stop.flusher",
         move |hb| async move {
