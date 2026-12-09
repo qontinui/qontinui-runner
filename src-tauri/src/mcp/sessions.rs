@@ -188,7 +188,7 @@ fn spawned_session_context(
     pinned_config_dir: Option<String>,
 ) -> AiSessionContext {
     let mut session_ctx = AiSessionContext::for_session(task_run_id, task_name);
-    session_ctx.pinned_config_dir = pinned_config_dir;
+    session_ctx.account = pinned_config_dir.map(crate::ai_provider::AccountChoice::Pinned);
     session_ctx
 }
 
@@ -2467,10 +2467,16 @@ mod tests {
         assert_eq!(ctx.session_id, trid);
         assert_eq!(ctx.task_run_id(), trid);
         assert!(ctx.to_json().get("phase").is_none());
-        assert_eq!(ctx.pinned_config_dir, None);
+        assert_eq!(ctx.account, None);
 
         let pinned = spawned_session_context(trid, "x", Some("/cfg/acct".to_string()));
-        assert_eq!(pinned.pinned_config_dir.as_deref(), Some("/cfg/acct"));
+        assert_eq!(
+            pinned
+                .account
+                .as_ref()
+                .and_then(crate::ai_provider::AccountChoice::pin),
+            Some("/cfg/acct")
+        );
         assert_eq!(pinned.session_name, "x");
     }
 
