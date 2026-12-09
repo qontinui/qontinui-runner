@@ -24766,8 +24766,7 @@ mod tests {
         let source = include_str!("agent_runtime.rs");
         let (prod, _) = source
             .split_once(
-                "#[cfg(test)]
-mod tests",
+                "#[cfg(test)]\nmod tests",
             )
             .expect("the test module marker");
         let body_of = |signature: &str| -> &str {
@@ -24775,9 +24774,7 @@ mod tests",
                 .split_once(signature)
                 .unwrap_or_else(|| panic!("{signature} exists"));
             rest.split_once(
-                "
-}
-",
+                "\n}\n",
             )
             .map_or(rest, |(body, _)| body)
         };
@@ -28478,6 +28475,7 @@ mod unspawned_door_tests {
             Some(ctx),
             AnchorReservation::none(),
             uuid::Uuid::new_v4(),
+            None,
             None,
         )
         .await;
