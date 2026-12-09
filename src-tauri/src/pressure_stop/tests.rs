@@ -1190,16 +1190,28 @@ fn the_flusher_not_the_republisher_delivers_the_queue() {
     assert!(flusher.contains("resource_sample::jittered_sleep(sample_secs)"));
 }
 
+/// The spellings an instance gate takes in this codebase.
+const INSTANCE_GATES: [&str; 4] = [
+    "owns_shared_root_state",
+    "machine_state_publish_allowed",
+    "is_secondary",
+    "data_subdir",
+];
+
 #[test]
 fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
     let src = include_str!("../pressure_stop.rs");
-    let flusher = code_of(fn_body(src, "pub(crate) fn spawn_flusher("));
-    for gate in [
-        "owns_shared_root_state",
-        "machine_state_publish_allowed",
-        "is_secondary",
+    // The loop, and the delivery it runs each tick: a gate in any of the three
+    // would silence every secondary again.
+    for signature in [
+        "pub(crate) fn spawn_flusher(",
+        "pub(crate) async fn flush(",
+        "pub(crate) async fn flush_to(",
     ] {
-        assert!(!flusher.contains(gate), "spawn_flusher is gated on {gate}");
+        let body = code_of(fn_body(src, signature));
+        for gate in INSTANCE_GATES {
+            assert!(!body.contains(gate), "`{signature}` is gated on {gate}");
+        }
     }
     let fleet = include_str!("../fleet.rs");
     let republisher = code_of(fn_body(fleet, "pub fn spawn_budget_republisher("));
@@ -1211,10 +1223,34 @@ fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
 
     // The start site: on the ungated `fleet-heartbeat` thread, beside the
     // republisher, with no gate between the thread's start and the call.
+    // The window opens at the thread's whole STATEMENT, and that statement
+    // must sit directly in `run_app`'s body (4-space indent, no enclosing
+    // block), so neither a gate wrapping `std::thread::Builder::new()` nor one
+    // inside the thread closure can pass.
     let main = include_str!("../main.rs");
-    let thread = main
+    let name = main
         .find(".name(\"fleet-heartbeat\".to_string())")
         .expect("the fleet-heartbeat thread");
+    let statement = "\n    std::thread::Builder::new()";
+    let thread = main
+        .get(..name)
+        .and_then(|head| head.rfind(statement))
+        .expect("the fleet-heartbeat thread's statement")
+        + 1;
+    assert!(
+        main.get(thread + statement.len() - 1..name)
+            .is_some_and(|gap| gap.trim().is_empty()),
+        "the statement directly opens the fleet-heartbeat builder"
+    );
+    let enclosing_fn = main
+        .get(..thread)
+        .and_then(|head| head.rfind("\nfn ").or_else(|| head.rfind("\npub fn ")))
+        .expect("an enclosing fn");
+    assert!(
+        main.get(enclosing_fn..thread)
+            .is_some_and(|h| h.starts_with("\nfn run_app(") && !h.contains("\n}")),
+        "the fleet-heartbeat thread is started straight from run_app"
+    );
     let start = main
         .find("pressure_stop::spawn_flusher();")
         .expect("main.rs starts the flusher");
@@ -1224,11 +1260,7 @@ fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
         .expect("the republisher start");
     assert!(thread < republisher_start && republisher_start < start);
     let between = code_of(main.get(thread..start).unwrap_or(""));
-    for gate in [
-        "owns_shared_root_state",
-        "machine_state_publish_allowed",
-        "is_secondary",
-    ] {
+    for gate in INSTANCE_GATES {
         assert!(
             !between.contains(gate),
             "the flusher's start site sits behind {gate}"
@@ -1265,14 +1297,76 @@ fn a_secondary_names_its_subdir_and_marks_its_counts_per_instance() {
 fn collect_box_stats_reads_the_instance_from_the_allowlisted_token() {
     let src = include_str!("../pressure_stop.rs");
     let body = code_of(fn_body(src, "pub(crate) fn collect_box_stats("));
-    let flat = body.split_whitespace().collect::<Vec<_>>().join("");
+    assert!(body.contains("map.extend(this_instance_box_stats());"));
+    let here = code_of(fn_body(src, "pub(crate) fn this_instance_box_stats("));
+    let flat = here.split_whitespace().collect::<Vec<_>>().join("");
     assert!(flat.contains(
-        "instance_box_stats(crate::instance::owns_shared_root_state(),crate::instance::data_subdir(),"
+        "instance_box_stats(crate::instance::owns_shared_root_state(),crate::instance::data_subdir_quiet(),"
     ));
+    // The quiet resolver: `data_subdir()` re-logs a nameless secondary's
+    // supervisor-bug `error!` on every call.
+    assert!(!flat.contains("instance::data_subdir()"));
     // Never the raw name or root path.
-    assert!(!body.contains("instance_name"));
-    assert!(!body.contains("instance_root"));
-    assert!(!body.contains("QONTINUI_INSTANCE_NAME"));
+    for body in [&body, &here] {
+        assert!(!body.contains("instance_name"));
+        assert!(!body.contains("instance_root"));
+        assert!(!body.contains("QONTINUI_INSTANCE_NAME"));
+    }
+}
+
+#[test]
+fn a_trailing_event_names_its_instance_too() {
+    let stop = a_stop();
+    let storm = |em: &mut Emitter, t0: Instant| {
+        assert_eq!(
+            em.admit(&stop, t0, fixed_instant()),
+            Admit::Post { suppressed: 0 }
+        );
+        assert_eq!(
+            em.admit(&stop, t0 + Duration::from_secs(5), fixed_instant()),
+            Admit::Suppressed
+        );
+    };
+
+    // A secondary's trailing event: its instance, and its counts marked
+    // per-instance like every measured event it sends.
+    let mut em = Emitter::new(QUEUE_CAP);
+    let t0 = Instant::now();
+    storm(&mut em, t0);
+    let secondary = instance_box_stats(false, Some("instance-spawn-test-9".to_string()));
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), &secondary),
+        1
+    );
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert_eq!(ev.box_stats["trailing"], json!(true));
+    assert_eq!(
+        ev.box_stats["instance"],
+        json!({"kind": "secondary", "id": "instance-spawn-test-9"})
+    );
+    assert_eq!(ev.box_stats["counts_scope"], json!("instance"));
+
+    // A primary's: its instance, and no per-instance claim.
+    let mut em = Emitter::new(QUEUE_CAP);
+    storm(&mut em, t0);
+    let primary = instance_box_stats(true, None);
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), &primary),
+        1
+    );
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert_eq!(
+        ev.box_stats["instance"],
+        json!({"kind": "primary", "id": null})
+    );
+    assert!(ev.box_stats.get("counts_scope").is_none());
+
+    // And the process-level door carries this process's facts.
+    let mut em = Emitter::new(QUEUE_CAP);
+    storm(&mut em, t0);
+    assert_eq!(queue_trailing(&mut em, t0 + Duration::from_secs(60)), 1);
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert!(ev.box_stats["instance"]["kind"].is_string());
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,6 +1394,8 @@ mod fake_coord {
         require_bearer: bool,
         /// Whether each request carried an `Authorization` header.
         authorized: Vec<bool>,
+        /// The path each request was posted to.
+        paths: Vec<String>,
     }
 
     async fn spawn(rec: Arc<TokMutex<Recorder>>) -> String {
@@ -1310,9 +1406,11 @@ mod fake_coord {
                 "/coord/devices/{device_id}/resource-stop",
                 post(
                     |AxumState(state): AxumState<Arc<TokMutex<Recorder>>>,
+                     uri: axum::http::Uri,
                      headers: axum::http::HeaderMap,
                      Json(body): Json<Value>| async move {
                         let mut g = state.lock().await;
+                        g.paths.push(uri.path().to_string());
                         let has_bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
                         g.authorized.push(has_bearer);
                         if g.require_bearer && !has_bearer {
@@ -1485,5 +1583,59 @@ mod fake_coord {
         // Backing off: the next tick does not post again.
         assert_eq!(flush_to(&sink, &client, &url).await, 0);
         assert_eq!(rec.lock().await.authorized.len(), 1);
+    }
+
+    /// `flush()` itself — the call `spawn_flusher`'s loop makes each tick —
+    /// end to end: the device from `machine.json`, the coord base from
+    /// `$COORD_HTTP_URL`, the process-global emitter, and the POST.
+    ///
+    /// The global emitter is shared with every test in this binary that runs
+    /// a guard refusal, so this test finds ITS event by id rather than
+    /// counting the batch. The fixture's env lock serialises it against every
+    /// other fixture test (the env it writes, and any other global flush).
+    #[tokio::test]
+    async fn flush_delivers_the_global_queue_to_the_devices_stop_route() {
+        let amb = crate::test_env::isolated_ambient();
+        let device_id = "44444444-4444-4444-4444-444444444444";
+        amb.write_machine_json(&format!(
+            "{{\"device_id\":\"{device_id}\",\"hostname\":\"fixture-host\"}}"
+        ));
+        let rec = Arc::new(TokMutex::new(Recorder::default()));
+        let base = spawn(rec.clone()).await;
+        // Restored by the fixture on drop (`COORD_HTTP_URL` is a captured key).
+        std::env::set_var("COORD_HTTP_URL", &base);
+        assert_eq!(
+            qontinui_runner_lib::profiles::connected_coord_base(),
+            Some(base.clone()),
+            "precondition: the fixture's coord base is the fake"
+        );
+
+        set_enabled(true);
+        let id = format!("flush-e2e-{}", uuid::Uuid::new_v4());
+        lock_emitter().push(event(&id));
+
+        flush().await;
+
+        let bodies = rec.lock().await.bodies.clone();
+        let sent: Vec<&Value> = bodies
+            .iter()
+            .filter_map(|b| b["events"].as_array())
+            .flatten()
+            .filter(|e| e["client_event_id"] == json!(id))
+            .collect();
+        assert_eq!(sent.len(), 1, "flush() posted the queued event once");
+        assert_eq!(sent[0]["stop_kind"], json!("refused_spawn"));
+        assert!(
+            lock_emitter()
+                .take_batch(usize::MAX)
+                .iter()
+                .all(|e| e.client_event_id != id),
+            "a stored event leaves the queue"
+        );
+        // The route the recorder answers is the device's own.
+        assert_eq!(
+            rec.lock().await.paths,
+            vec![format!("/coord/devices/{device_id}/resource-stop")]
+        );
     }
 }

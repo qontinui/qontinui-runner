@@ -74,7 +74,7 @@
 //! instance refused in `box_stats.instance`, and a secondary's per-process
 //! counts are marked `box_stats.counts_scope = "instance"`
 //! ([`instance_box_stats`]). Duplicates cannot arise: each process owns its own
-//! static emitter, and coord keys on `(device_id, client_event_id)`.
+//! static emitter, and coord keys on `(tenant_id, device_id, client_event_id)`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -962,12 +962,19 @@ pub(crate) fn collect_box_stats() -> BoxStats {
     };
     // Which runner refused, and whether its counts are the box's.
     if let Value::Object(map) = &mut stats.box_stats {
-        map.extend(instance_box_stats(
-            crate::instance::owns_shared_root_state(),
-            crate::instance::data_subdir(),
-        ));
+        map.extend(this_instance_box_stats());
     }
     stats
+}
+
+/// [`instance_box_stats`] for THIS process. Uses the non-logging
+/// `instance::data_subdir_quiet` (the token `instance::data_subdir` answers),
+/// so a nameless secondary's supervisor-bug `error!` is not re-logged per stop.
+pub(crate) fn this_instance_box_stats() -> serde_json::Map<String, Value> {
+    instance_box_stats(
+        crate::instance::owns_shared_root_state(),
+        crate::instance::data_subdir_quiet(),
+    )
 }
 
 /// The instance facts every event's `box_stats` carries:
@@ -1108,12 +1115,28 @@ pub(crate) fn trailing_stats() -> BoxStats {
 
 /// Queue a trailing event for every expired window that still holds
 /// suppressed stops ([`Emitter::take_trailing`]). Returns how many it queued.
+/// Each carries THIS instance's facts ([`this_instance_box_stats`]), like
+/// every measured event.
 pub(crate) fn queue_trailing(em: &mut Emitter, now: Instant) -> usize {
+    queue_trailing_for(em, now, &this_instance_box_stats())
+}
+
+/// [`queue_trailing`] with the instance facts given, so a secondary's trailing
+/// event is testable from any process.
+pub(crate) fn queue_trailing_for(
+    em: &mut Emitter,
+    now: Instant,
+    instance: &serde_json::Map<String, Value>,
+) -> usize {
     let trailing = em.take_trailing(now);
     let n = trailing.len();
     for (stop, at, others) in trailing {
+        let mut box_stats = merge_extra(trailing_stats().box_stats, &stop.extra);
+        if let Value::Object(map) = &mut box_stats {
+            map.extend(instance.clone());
+        }
         let stats = BoxStats {
-            box_stats: merge_extra(trailing_stats().box_stats, &stop.extra),
+            box_stats,
             ..trailing_stats()
         };
         em.push(build_event(
