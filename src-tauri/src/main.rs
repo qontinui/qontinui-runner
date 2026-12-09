@@ -2221,6 +2221,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // Pressure-stop delivery rides this thread too, but UNGATED:
+                // every instance's guard refuses its own spawns and queues
+                // its own stops, so every instance flushes its own queue
+                // (plan 2026-12-09-pressure-stops-from-secondary-runners-
+                // never-reach-coord). The republisher above stays primary-only.
+                pressure_stop::spawn_flusher();
                 // The `runner_database` report rides this thread too: it must
                 // keep reporting when the box is in trouble, which is exactly
                 // when the publishers runtime is blocked.

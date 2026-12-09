@@ -1136,9 +1136,12 @@ fn a_flush_with_reporting_off_discards_before_it_can_post() {
     let clear = body
         .find("lock_emitter().clear();")
         .expect("the off arm clears");
-    let take = body.find("take_batch(MAX_BATCH)").expect("the batch");
-    let post = body.find("send_batch(").expect("the post");
-    assert!(refresh < off && off < clear && clear < take && take < post);
+    let deliver = body.find("flush_to(").expect("the post");
+    assert!(refresh < off && off < clear && clear < deliver);
+    let post_half = fn_body(src, "pub(crate) async fn flush_to(");
+    let take = post_half.find("take_batch(MAX_BATCH)").expect("the batch");
+    let post = post_half.find("send_batch(").expect("the post");
+    assert!(take < post);
     let set = fn_body(src, "pub(crate) fn set_enabled(");
     assert!(
         set.contains("lock_emitter().clear();"),
@@ -1146,23 +1149,122 @@ fn a_flush_with_reporting_off_discards_before_it_can_post() {
     );
 }
 
+/// `fn_body` with comment lines dropped, so prose that names a gate can
+/// neither satisfy nor trip a needle.
+fn code_of(body: &str) -> String {
+    body.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
-fn the_republisher_flushes_the_queue_beside_the_sampler() {
-    let src = include_str!("../fleet.rs");
-    let body = fn_body(src, "pub fn spawn_budget_republisher(");
-    let sample = body
-        .find("resource_sample::publish_once().await")
-        .expect("the sampler");
-    let flush = body
-        .find("crate::pressure_stop::flush().await")
-        .expect("the flush");
-    assert!(sample < flush);
-    // The switch is read as SET before the loop's first tick.
-    let refresh = body
-        .find("crate::pressure_stop::refresh_enabled_from_settings();")
+fn the_flusher_not_the_republisher_delivers_the_queue() {
+    // Gone from the gated, machine-wide republisher…
+    let fleet = include_str!("../fleet.rs");
+    let republisher = code_of(fn_body(fleet, "pub fn spawn_budget_republisher("));
+    assert!(republisher.contains("resource_sample::publish_once().await"));
+    assert!(!republisher.contains("pressure_stop::flush"));
+    assert!(!republisher.contains("pressure_stop::refresh_enabled_from_settings"));
+    // …and present in the per-instance flusher, the switch read as SET before
+    // the loop's first tick.
+    let src = include_str!("../pressure_stop.rs");
+    let flusher = code_of(fn_body(src, "pub(crate) fn spawn_flusher("));
+    let refresh = flusher
+        .find("refresh_enabled_from_settings();")
         .expect("the switch is read at start");
-    let loop_start = body.find("loop {").expect("the loop");
-    assert!(refresh < loop_start);
+    let loop_start = flusher.find("loop {").expect("the loop");
+    let flush = flusher.find("flush().await").expect("the flush");
+    assert!(refresh < loop_start && loop_start < flush);
+    assert!(flusher.contains("spawn_supervised_with_heartbeat("));
+    assert!(flusher.contains("\"pressure_stop.flusher\""));
+    assert!(flusher.contains("resource_sample::sample_interval_secs()"));
+    assert!(flusher.contains("resource_sample::jittered_sleep(sample_secs)"));
+}
+
+#[test]
+fn the_flusher_is_ungated_while_the_republisher_stays_primary_only() {
+    let src = include_str!("../pressure_stop.rs");
+    let flusher = code_of(fn_body(src, "pub(crate) fn spawn_flusher("));
+    for gate in [
+        "owns_shared_root_state",
+        "machine_state_publish_allowed",
+        "is_secondary",
+    ] {
+        assert!(!flusher.contains(gate), "spawn_flusher is gated on {gate}");
+    }
+    let fleet = include_str!("../fleet.rs");
+    let republisher = code_of(fn_body(fleet, "pub fn spawn_budget_republisher("));
+    assert!(
+        republisher
+            .contains("machine_state_publish_allowed(crate::instance::owns_shared_root_state())"),
+        "the machine-wide republisher must stay primary-only"
+    );
+
+    // The start site: on the ungated `fleet-heartbeat` thread, beside the
+    // republisher, with no gate between the thread's start and the call.
+    let main = include_str!("../main.rs");
+    let thread = main
+        .find(".name(\"fleet-heartbeat\".to_string())")
+        .expect("the fleet-heartbeat thread");
+    let start = main
+        .find("pressure_stop::spawn_flusher();")
+        .expect("main.rs starts the flusher");
+    assert_eq!(main.matches("pressure_stop::spawn_flusher();").count(), 1);
+    let republisher_start = main
+        .find("fleet::spawn_budget_republisher(fleet::MachineRole::Agent);")
+        .expect("the republisher start");
+    assert!(thread < republisher_start && republisher_start < start);
+    let between = code_of(main.get(thread..start).unwrap_or(""));
+    for gate in [
+        "owns_shared_root_state",
+        "machine_state_publish_allowed",
+        "is_secondary",
+    ] {
+        assert!(
+            !between.contains(gate),
+            "the flusher's start site sits behind {gate}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which instance refused
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_primary_names_itself_and_claims_no_instance_scope() {
+    let facts = instance_box_stats(true, None);
+    assert_eq!(
+        Value::Object(facts),
+        json!({"instance": {"kind": "primary", "id": null}})
+    );
+}
+
+#[test]
+fn a_secondary_names_its_subdir_and_marks_its_counts_per_instance() {
+    let facts = instance_box_stats(false, Some("instance-spawn-test-1".to_string()));
+    assert_eq!(
+        Value::Object(facts),
+        json!({
+            "instance": {"kind": "secondary", "id": "instance-spawn-test-1"},
+            "counts_scope": "instance",
+        })
+    );
+}
+
+#[test]
+fn collect_box_stats_reads_the_instance_from_the_allowlisted_token() {
+    let src = include_str!("../pressure_stop.rs");
+    let body = code_of(fn_body(src, "pub(crate) fn collect_box_stats("));
+    let flat = body.split_whitespace().collect::<Vec<_>>().join("");
+    assert!(flat.contains(
+        "instance_box_stats(crate::instance::owns_shared_root_state(),crate::instance::data_subdir(),"
+    ));
+    // Never the raw name or root path.
+    assert!(!body.contains("instance_name"));
+    assert!(!body.contains("instance_root"));
+    assert!(!body.contains("QONTINUI_INSTANCE_NAME"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,6 +1287,11 @@ mod fake_coord {
         bodies: Vec<Value>,
         /// Answer 404 (route not deployed) while this is true.
         route_absent: bool,
+        /// Answer 401 to a request with no `Authorization` header, as coord's
+        /// `FleetPrincipal` extractor does.
+        require_bearer: bool,
+        /// Whether each request carried an `Authorization` header.
+        authorized: Vec<bool>,
     }
 
     async fn spawn(rec: Arc<TokMutex<Recorder>>) -> String {
@@ -1195,8 +1302,14 @@ mod fake_coord {
                 "/coord/devices/{device_id}/resource-stop",
                 post(
                     |AxumState(state): AxumState<Arc<TokMutex<Recorder>>>,
+                     headers: axum::http::HeaderMap,
                      Json(body): Json<Value>| async move {
                         let mut g = state.lock().await;
+                        let has_bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
+                        g.authorized.push(has_bearer);
+                        if g.require_bearer && !has_bearer {
+                            return (AxumStatus::UNAUTHORIZED, "no principal").into_response();
+                        }
                         if g.route_absent {
                             return (AxumStatus::NOT_FOUND, "no route").into_response();
                         }
@@ -1281,5 +1394,88 @@ mod fake_coord {
                 .map(|o| o.keys().cloned().collect::<Vec<_>>()),
             Some(vec!["events".to_string()])
         );
+    }
+
+    /// A stop queued on a SECONDARY, as `record_into` builds it from the
+    /// instance facts `collect_box_stats` adds.
+    fn secondary_sink() -> std::sync::Mutex<Emitter> {
+        let sink = std::sync::Mutex::new(Emitter::new(QUEUE_CAP));
+        let mut stats = unknown_stats();
+        if let Value::Object(map) = &mut stats.box_stats {
+            map.extend(instance_box_stats(
+                false,
+                Some("instance-spawn-test-7".to_string()),
+            ));
+        }
+        assert!(record_into(&sink, true, a_stop(), move || stats));
+        sink
+    }
+
+    #[tokio::test]
+    async fn a_secondary_delivers_its_own_queued_stop_to_coord() {
+        let _amb = crate::test_env::isolated_ambient();
+        let rec = Arc::new(TokMutex::new(Recorder::default()));
+        let base = spawn(rec.clone()).await;
+        let url = stop_url(&base, "22222222-2222-2222-2222-222222222222");
+        let client = reqwest::Client::new();
+        let sink = secondary_sink();
+
+        // The same posting half `flush` (the flusher loop's tick) runs.
+        assert_eq!(flush_to(&sink, &client, &url).await, 1);
+        assert_eq!(sink.lock().expect("lock").len(), 0, "stored, so dequeued");
+
+        let bodies = rec.lock().await.bodies.clone();
+        assert_eq!(bodies.len(), 1, "coord received exactly one batch");
+        let sent = &bodies[0]["events"][0];
+        assert_eq!(sent["stop_kind"], json!("refused_spawn"));
+        assert_eq!(
+            sent["box_stats"]["instance"],
+            json!({"kind": "secondary", "id": "instance-spawn-test-7"})
+        );
+        assert_eq!(sent["box_stats"]["counts_scope"], json!("instance"));
+
+        // Nothing left: the next tick posts nothing.
+        assert_eq!(flush_to(&sink, &client, &url).await, 0);
+        assert_eq!(rec.lock().await.bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_secondary_with_no_bearer_keeps_its_stops_and_backs_off() {
+        // The fixture points secure storage at an empty dir: no device JWT,
+        // exactly a rooted subject runner's position.
+        let _amb = crate::test_env::isolated_ambient();
+        let rec = Arc::new(TokMutex::new(Recorder {
+            require_bearer: true,
+            ..Recorder::default()
+        }));
+        let base = spawn(rec.clone()).await;
+        let url = stop_url(&base, "33333333-3333-3333-3333-333333333333");
+        let client = reqwest::Client::new();
+        let sink = secondary_sink();
+
+        assert_eq!(flush_to(&sink, &client, &url).await, 1);
+        {
+            let g = rec.lock().await;
+            assert_eq!(
+                g.authorized,
+                vec![false],
+                "the post went out with no bearer"
+            );
+            assert!(g.bodies.is_empty(), "coord stored nothing anonymously");
+        }
+        let mut em = sink.lock().expect("lock");
+        assert_eq!(em.len(), 1, "a 401 requeues the stop, it does not drop it");
+        assert_eq!(em.pending_dropped(), 0, "and it is not counted as a loss");
+        assert!(
+            em.backing_off(Instant::now()),
+            "the auth class arms its backoff"
+        );
+        let kept = em.take_batch(MAX_BATCH);
+        assert_eq!(kept[0].box_stats["instance"]["kind"], json!("secondary"));
+        drop(em);
+
+        // Backing off: the next tick does not post again.
+        assert_eq!(flush_to(&sink, &client, &url).await, 0);
+        assert_eq!(rec.lock().await.authorized.len(), 1);
     }
 }
