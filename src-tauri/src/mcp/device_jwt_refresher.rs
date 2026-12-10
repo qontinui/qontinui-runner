@@ -854,7 +854,14 @@ async fn publish_coord_credential_status(
         "device_id": device_uuid,
         "details": { "coord_credential": bag },
     });
-    if let Some(t) = tenant_id {
+    // ONE scope drives both the declared body tenant and the bearer: a default
+    // this device holds no usable credential for is `Unresolved` and declares
+    // nothing, rather than claiming a tenant the bearer cannot back.
+    let scope = crate::auth::TenantScope::for_bound_device_default(
+        tenant_id,
+        &crate::auth::device_holds_usable_binding,
+    );
+    if let Some(t) = scope.declared_tenant() {
         body["tenant_id"] = serde_json::json!(t);
     }
 
@@ -879,7 +886,7 @@ async fn publish_coord_credential_status(
     // tenant's JWT (`auth::select_device_bearer`).
     match crate::auth::attach_device_auth_for(
         client.post(&url).json(&body),
-        crate::auth::TenantScope::for_device_default(tenant_id),
+        scope,
     )
     .send()
     .await
