@@ -839,6 +839,7 @@ pub(crate) async fn dispatch_app_request_by_id_typed(
             split_arm_payloads(ws_payload, http_body),
         )
         .await
+        .map(Dispatched::into_envelope)
 }
 
 /// [`dispatch_app_request_by_id`] over the dispatcher alone, so a test drives
