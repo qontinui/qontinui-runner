@@ -9,6 +9,7 @@ import {
   type SessionCloseArgs,
 } from "./sessionRecordArgs";
 import { createLogger } from "@/lib/logger";
+import { describeThrown } from "@/lib/utils";
 import { spawnWithResourceGuard, type ResourceGuardSource } from "@/lib/resourceGuard";
 import { applyRemoteMark, type RemoteTabIdentity } from "./remoteTabs";
 import { holdPageMoveListener } from "./pageMoveListeners";
@@ -20,6 +21,7 @@ import {
   recordRestoreMisses,
   type HiddenWorkerState,
 } from "./hiddenWorkerReducer";
+import type { TerminalCloseOutcome } from "./sessionClose";
 import { getTerminalHotStore, type TerminalHotStore } from "./terminalHotStore";
 import {
   EMPTY_PENDING_CLOSE_STATE,
@@ -740,7 +742,10 @@ export function backfillClaudeSessionIds(
  * monotonic max (`noteTabTotalBytes`), so a stale or lower reading is harmless
  * and a missing / non-finite value is skipped rather than recorded.
  */
-export function seedTotalBytesFromList(store: TerminalHotStore, terminals: readonly TerminalInfo[]): void {
+export function seedTotalBytesFromList(
+  store: TerminalHotStore,
+  terminals: readonly TerminalInfo[],
+): void {
   for (const t of terminals) {
     const total = (t as { totalBytesProduced?: unknown }).totalBytesProduced;
     if (typeof total !== "number" || !Number.isFinite(total)) continue;
@@ -1705,18 +1710,20 @@ export function useTerminalManager(
 
   /**
    * Kill a closed tab's PTY from a live page: {@link sendKill}, then surface a
-   * remote tab's detach outcome and re-sync the tab list.
+   * remote tab's detach outcome and re-sync the tab list. Resolves to what the
+   * kill was observed doing — the Session Manager's Force close reads it so it
+   * never claims a kill it did not see (`describeForceCloseOutcome`).
    */
   const killTerminal = useCallback(
-    (id: string, closeRecord: SessionCloseArgs | null) => {
+    (id: string, closeRecord: SessionCloseArgs | null): Promise<TerminalCloseOutcome> => {
       // Whatever the last close left on screen, it does not describe THIS
       // one. Clearing first means a stale warning can never be read as the
       // outcome of the close the operator just performed — and a close that
       // never answers (the `.catch` below) leaves no notice at all rather
       // than the previous one.
       setRemoteCloseNotice(null);
-      sendKill(id, closeRecord)
-        .then((res) => {
+      return sendKill(id, closeRecord)
+        .then((res): TerminalCloseOutcome => {
           // A REMOTE tab's close reports what it did about the relay binding
           // (plan 2026-09-16-remote-tab-cannot-be-released-so-the-target-
           // terminal-stays-claimed, Phase 1). Discarding it made a failed
@@ -1726,24 +1733,33 @@ export function useTerminalManager(
           // `success === false` is guarded even though today's Tauri command
           // rejects instead: a door that ever answers a failed close WITH a
           // report must not raise a notice about a close that did not happen.
-          if (res?.success === false) return;
+          if (res?.success === false) {
+            return {
+              kind: "unconfirmed",
+              detail: res.message ?? "terminal_close answered failure",
+            };
+          }
+          const killed: TerminalCloseOutcome = { kind: "killed" };
           const report = parseRemoteDetach(res?.data);
-          if (!report) return; // local tab: nothing extra happened
+          if (!report) return killed; // local tab: nothing extra happened
           const message = res.message ?? `Remote close outcome: ${report.outcome}`;
           if (isCleanRemoteClose(report)) {
             // Logged, not shown: see `isCleanRemoteClose` on what this arm
             // does and does not prove. The runner's hedge is kept verbatim.
             logger.info(`Remote tab ${id} closed: ${message}`);
-            return;
+            return killed;
           }
           logger.warn(`Remote tab ${id} closed without a confirmed detach: ${message}`);
           setRemoteCloseNotice({ tabId: id, message, report });
+          return killed;
         })
-        .catch(() => {
+        .catch((e: unknown): TerminalCloseOutcome => {
           // Terminal may already be gone (e.g. removed out-of-band by
           // `DELETE /terminals/{id}`) — the re-sync below is what repairs the
           // list either way. No notice: we have no answer to report, and an
-          // UNKNOWN must not render as a claim about the binding.
+          // UNKNOWN must not render as a claim about the binding — nor as a
+          // kill (the Force close result reads this as unconfirmed).
+          return { kind: "unconfirmed", detail: describeThrown(e, "terminal_close failed") };
         })
         .finally(() => {
           // Re-read the authoritative list AFTER the close settles. The
@@ -1774,13 +1790,13 @@ export function useTerminalManager(
 
   /** A pending close's countdown ran out (or was cut short): kill it, once. */
   const expireClose = useCallback(
-    (id: string) => {
+    (id: string): Promise<TerminalCloseOutcome> | null => {
       const timer = pendingCloseTimersRef.current.get(id);
       if (timer !== undefined) clearTimeout(timer);
       pendingCloseTimersRef.current.delete(id);
       const { state, kill } = expirePendingClose(pendingCloseStateRef.current, id);
       pendingCloseStateRef.current = state;
-      if (kill) killTerminal(id, buildSessionCloseRecord([kill.tab], id));
+      return kill ? killTerminal(id, buildSessionCloseRecord([kill.tab], id)) : null;
     },
     [killTerminal],
   );
@@ -1840,11 +1856,25 @@ export function useTerminalManager(
     };
   }, [sendKill]);
 
-  const closeTerminal = useCallback(
-    (id: string, options: CloseTerminalOptions = {}): CloseRoute => {
-      // Returns the route taken, so a caller that reports the close (`/close`)
-      // can say "pending, undo 10 s" rather than claim a kill that has not
-      // happened. Every other caller ignores it.
+  /**
+   * The page's close, answering both the route it took and what it was
+   * observed doing to the tab. `closeTerminal` keeps the route (so `/close`
+   * can say "pending, undo 10 s" rather than claim a kill that has not
+   * happened); `closeTerminalReporting` keeps the outcome (so the Session
+   * Manager's Force close never claims a kill it did not see).
+   */
+  const closeTerminalRouted = useCallback(
+    (
+      id: string,
+      options: CloseTerminalOptions = {},
+    ): { route: CloseRoute; outcome: Promise<TerminalCloseOutcome> } => {
+      const done = (
+        route: CloseRoute,
+        outcome: TerminalCloseOutcome | Promise<TerminalCloseOutcome>,
+      ) => ({
+        route,
+        outcome: Promise.resolve(outcome),
+      });
       // Read off the tabs snapshot rather than inside a state updater, which
       // React may run later than this handler.
       const closingTab = tabsRef.current.find((t) => t.id === id);
@@ -1856,10 +1886,18 @@ export function useTerminalManager(
       );
       switch (route) {
         case "already-pending":
-          return route;
+          return done(route, {
+            kind: "unconfirmed",
+            detail: "a close of this tab is already pending its undo window",
+          });
         case "expedite-pending":
-          expireClose(id);
-          return route;
+          return done(
+            route,
+            expireClose(id) ?? {
+              kind: "unconfirmed",
+              detail: "the pending close had already been undone or killed",
+            },
+          );
         case "hide-worker":
           // A Conductor worker's tab is a VIEW: closing it hides the cell and
           // nothing more. The Conductor owns the worker's lifetime, and its
@@ -1877,20 +1915,21 @@ export function useTerminalManager(
             }),
           );
           removeTab(id);
-          return route;
+          return done(route, { kind: "worker-view" });
         case "remove-view":
           // A plan tab has no PTY: removing it is the whole close.
           removeTab(id);
-          return route;
+          return done(route, { kind: "no-process" });
         case "kill-now": {
           const closeRecord = buildSessionCloseRecord(tabsRef.current, id);
           removeTab(id);
-          killTerminal(id, closeRecord);
-          return route;
+          return done(route, killTerminal(id, closeRecord));
         }
         case "defer": {
           // `routeClose` only defers a tab it found, so `closingTab` is set.
-          if (!closingTab) return route;
+          if (!closingTab) {
+            return done(route, { kind: "unconfirmed", detail: "no tab to close" });
+          }
           pendingCloseStateRef.current = beginPendingClose(pendingCloseStateRef.current, {
             tab: closingTab,
             index: tabsRef.current.findIndex((t) => t.id === id),
@@ -1907,11 +1946,31 @@ export function useTerminalManager(
             label: "Undo",
             onClick: () => undoClose(id),
           });
-          return route;
+          return done(route, {
+            kind: "unconfirmed",
+            detail: "the close is pending its undo window; nothing was killed yet",
+          });
         }
       }
     },
     [applyHiddenWorkerState, removeTab, killTerminal, expireClose, undoClose, showToast],
+  );
+
+  const closeTerminal = useCallback(
+    (id: string, options: CloseTerminalOptions = {}): CloseRoute =>
+      closeTerminalRouted(id, options).route,
+    [closeTerminalRouted],
+  );
+
+  /**
+   * An IMMEDIATE close answering what it observed doing — the Session
+   * Manager's Force close (already confirmed in its own dialog, so it takes
+   * no undo window) reads it via `describeForceCloseOutcome`.
+   */
+  const closeTerminalReporting = useCallback(
+    (id: string): Promise<TerminalCloseOutcome> =>
+      closeTerminalRouted(id, { immediate: true }).outcome,
+    [closeTerminalRouted],
   );
 
   const dismissRemoteCloseNotice = useCallback(() => setRemoteCloseNotice(null), []);
@@ -1956,6 +2015,7 @@ export function useTerminalManager(
     createTerminal,
     createPlanTab,
     closeTerminal,
+    closeTerminalReporting,
     renameTab,
     updateTab,
     reconnectToExistingSessions,

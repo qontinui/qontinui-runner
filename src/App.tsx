@@ -874,6 +874,7 @@ function AppContent() {
                                 onNavigateToBuilder={navigateToBuilder}
                                 onNavigateToActive={navigateToActive}
                                 onSessionCountChange={setTerminalSessionCount}
+                                pages={terminalPages.visiblePages}
                               />
                             </TerminalPageProvider>
                           </TerminalSessionProvider>
