@@ -1411,11 +1411,11 @@ pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
 /// the BACKFILLED header and the bearer from disagreeing: a backfilled
 /// `Owned(pin)` presents pin's own slot, the one `device_is_bound_to` checked.
 ///
-/// Not covered here: a session's OWN `Owned(t)` passes through ungated, so a
-/// session stamped with a tenant whose slot is dead still names `t` on an
-/// unauthenticated send. That is the session arm of plan
-/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-usable-binding-gate`
-/// (an `Unbacked` outcome that presents nothing), left open by design here.
+/// A session's OWN `Owned(t)` arrives here already gated: the scope comes from
+/// [`record_session_tenant`], which builds it with
+/// [`crate::auth::TenantScope::for_bound_session`], so a session whose slot is
+/// dead is `Unbacked` (declares nothing, presents nothing) before it reaches
+/// this function.
 ///
 /// Every input injected so the rule is testable without touching
 /// `machine.json`, `paired_user.json` or the credential store; the pin and
@@ -4080,21 +4080,29 @@ fn gate_create_body_tenant(
     else {
         return scope;
     };
+    // `Ok` keeps the declaration (and presents that scope); `Err` drops it to
+    // nil and presents the carried scope instead.
     let effective = match scope {
-        TenantScope::Owned(t) if t == named => Some(scope),
+        TenantScope::Owned(t) if t == named => Ok(scope),
         TenantScope::Unresolved => {
             match scope.or_device_default_with_count(Some(named), binding_count, binding_check) {
-                owned @ TenantScope::Owned(t) if t == named => Some(owned),
-                _ => None,
+                owned @ TenantScope::Owned(t) if t == named => Ok(owned),
+                // The pin is KNOWN and this device cannot present it: keep the
+                // `Unbacked` so the bearer presents nothing, exactly as
+                // `commit_report_scope` does for the same session. Falling
+                // back to `Unresolved` would let D2's single-bound arm present
+                // the default binding for a row whose tenant is someone else.
+                unbacked @ TenantScope::Unbacked(_) => Err(unbacked),
+                _ => Err(scope),
             }
         }
-        _ => None,
+        _ => Err(scope),
     };
     match effective {
-        Some(effective) => effective,
-        None => {
+        Ok(effective) => effective,
+        Err(carried) => {
             body["tenant_id"] = JsonValue::String(Uuid::nil().to_string());
-            scope
+            carried
         }
     }
 }
@@ -6202,7 +6210,8 @@ mod tests {
         // ...but not when the pin is unbacked, nor on a multi-bound device.
         assert_eq!(
             run(TenantScope::Unresolved, &|_| false, 1),
-            (nil.clone(), TenantScope::Unresolved)
+            (nil.clone(), TenantScope::Unbacked(t)),
+            "an unbacked pin presents nothing, never the default binding"
         );
         assert_eq!(
             run(TenantScope::Unresolved, &|_| true, 2),

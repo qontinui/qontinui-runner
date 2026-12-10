@@ -755,7 +755,7 @@ fn ambient_claude_code_session_id() -> Option<String> {
 fn tenant_for_new_session(pin: tenant_pin::TenantPin) -> Option<Uuid> {
     match pin {
         tenant_pin::TenantPin::Pinned(t) => Some(t),
-        tenant_pin::TenantPin::Unpinned => crate::auth::default_binding_tenant(),
+        tenant_pin::TenantPin::Unpinned => crate::auth::default_binding_tenant_for_stamping(),
         tenant_pin::TenantPin::Unresolvable => None,
     }
 }
@@ -938,7 +938,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_in(
             workspace_tenant::read_workspace_declaration(Some(&workdir)),
             repo,
             tenant_pin::resolve_tenant_pin(),
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
             crate::coord_mcp::validate_spawn_tenant,
         );
         (workdir, decision)
@@ -949,7 +949,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_in(
             &workdir,
             decision,
             repo_settled,
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
         ),
         // An executor failure is not evidence for the default — nor a standing
         // answer.
@@ -996,7 +996,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_declaration_first_in(
             // Never consulted: a present declaration decides at rows 1a-1c.
             qontinui_runner_lib::repo_tenant::CwdTenant::NoRepo,
             tenant_pin::resolve_tenant_pin(),
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
             crate::coord_mcp::validate_spawn_tenant,
         );
         Some((declared_in, decision))
@@ -1007,7 +1007,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_declaration_first_in(
             &workdir,
             decision,
             true,
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
         ),
         // No declaration: the plain answer, which reads the declaration again
         // (cheap filesystem reads) rather than taking a second entry point.

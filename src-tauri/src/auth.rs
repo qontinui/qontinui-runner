@@ -2422,6 +2422,23 @@ pub(crate) fn default_binding_tenant() -> Option<Uuid> {
     }
 }
 
+/// [`default_binding_tenant`] for a caller that RECORDS a tenant (session
+/// stamping) rather than selects a credential: the slot-claim rung applies only
+/// when `paired_user.json` is measurably absent or tenant-less
+/// ([`BindingTenantRead::Unbound`]). An UNREADABLE file
+/// ([`BindingTenantRead::Unknown`]) fails closed to `None`: on a multi-bound
+/// device the legacy slot holds whatever tenant was last written there, and
+/// stamping a session with it would file the session under a tenant nobody
+/// chose. The credential path keeps the wider rung, for the reason given on
+/// [`default_binding_tenant`].
+pub(crate) fn default_binding_tenant_for_stamping() -> Option<Uuid> {
+    match default_binding_tenant_probe() {
+        BindingTenantRead::Bound(t) => Some(t),
+        BindingTenantRead::Unbound => default_binding_tenant_from_slot_claim(),
+        BindingTenantRead::Unknown => None,
+    }
+}
+
 /// Rung 1 of [`default_binding_tenant`] — `paired_user.json` alone (v2
 /// `default_tenant_id`, legacy `tenant_id`) — without the collapse and without
 /// the slot-claim rung, so a caller that destroys something can tell a measured
