@@ -7,7 +7,7 @@
 //! # Why
 //!
 //! Until this existed, the runner's `DATABASE_URL`-backed tests were
-//! `#[ignore]`d, or compiled only under the `pg_integration_tests` feature, most
+//! `#[ignore]`d, or compiled only under an off-by-default test feature, most
 //! behind a silent localhost fallback, so no CI lane ran them and SQL verified
 //! by hand was retained nowhere. The harness boots the
 //! runner's OWN bundled server — the end user's production database — inside
@@ -309,7 +309,7 @@ const HOLDER_PARTIAL_GRACE: Duration = Duration::from_secs(60);
 /// changes, so a queue of healthy builds of other keys is waited out however
 /// long it is ([`take_cache_lock`]). 10 min is twice [`COMMAND_TIMEOUT`], the
 /// bound meant for one `initdb` or `pg_ctl`, so a slow build is waited out;
-/// and it is inside CI's 20-minute `Run Rust tests` step timeout, so a process
+/// and it is inside CI's 30-minute `Run Rust tests` step timeout, so a process
 /// waiting behind a lock held that long fails its boot with this error. The
 /// holder itself is not bounded by it: a process whose own build never ends
 /// still ends only with the step.

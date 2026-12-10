@@ -100,16 +100,6 @@ The output JSON contains detected states:
 }
 ```
 
-## Test the Service
-
-Run the test script to verify everything works:
-
-```bash
-python3 test_state_detection.py
-```
-
-This creates sample data and tests the full pipeline.
-
 ## Common Issues
 
 ### Import Error
@@ -146,7 +136,6 @@ If screenshots aren't matched correctly, verify:
 ```
 qontinui-runner/python-bridge/services/
 ├── state_detection_service.py           # Main service (566 lines)
-├── test_state_detection.py             # Test script (185 lines)
 ├── STATE_DETECTION_README.md           # Full documentation (412 lines)
 ├── QUICK_START_GUIDE.md               # This file
 └── typescript_integration_example.ts   # TypeScript integration

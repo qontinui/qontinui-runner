@@ -285,12 +285,22 @@ impl EmissionGate {
 ///   the wire open: a mounted-but-hidden pane still feeds needs-input / state
 ///   tracking from its coalesced output, which a paused wire would starve.
 ///
-/// `set_paused` is issued only when the OR of the two changes, so a chatty
+/// - `held` — a DEBUG-only operator hold (`POST
+///   /__debug/terminals/{id}/wire-hold`, [`TerminalSession::set_wire_held`]),
+///   so an acceptance harness can grow a remote pane's drift behind a paused
+///   wire (plan
+///   `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`,
+///   Phase 2). An input rather than a direct `set_paused` call, because only
+///   `sync` may put a flow frame on the wire — see the `sent` field's note.
+///   Nothing in a release build sets it.
+///
+/// `set_paused` is issued only when the OR of the inputs changes, so a chatty
 /// gate costs one frame per edge, never one per chunk.
 pub(crate) struct WireFlow {
     io: Arc<dyn PaneIo>,
     gate_paused: AtomicBool,
     hidden: AtomicBool,
+    held: AtomicBool,
     /// The wire state last SUCCESSFULLY sent, under the lock that also
     /// serialises the send itself. `Some(false)` at construction because both
     /// ends agree the wire starts open without a frame being sent.
@@ -322,6 +332,7 @@ impl WireFlow {
             io,
             gate_paused: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
+            held: AtomicBool::new(false),
             sent: Mutex::new(false),
             wire_paused: AtomicBool::new(false),
         }
@@ -339,6 +350,13 @@ impl WireFlow {
         }
     }
 
+    /// The debug wire hold — see the `held` input on [`WireFlow`].
+    pub(crate) fn set_held(&self, held: bool) {
+        if self.held.swap(held, Ordering::AcqRel) != held {
+            self.sync();
+        }
+    }
+
     /// The wire state last sent to the source.
     pub(crate) fn wire_paused(&self) -> bool {
         self.wire_paused.load(Ordering::Acquire)
@@ -348,7 +366,8 @@ impl WireFlow {
         // Held across the decision AND the send — see the `sent` field's note.
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
         let desired = self.gate_paused.load(Ordering::Acquire)
-            || (self.hidden_pauses && self.hidden.load(Ordering::Acquire));
+            || (self.hidden_pauses && self.hidden.load(Ordering::Acquire))
+            || self.held.load(Ordering::Acquire);
         if *sent == desired {
             return;
         }
@@ -2031,12 +2050,22 @@ impl TerminalSession {
         // `Ok(())`; below the critical floor it returns the typed refusal that
         // `src/lib/resourceGuard.ts` turns into the "Start anyway" dialog. Any
         // unreadable sensor proceeds silently.
-        crate::resource_guard::admit_spawn(
+        // `admit_spawn_observed` keeps the refusal's observation, so an
+        // unattended caller (the gate continuation) can stamp the lane's real
+        // numbers; the text is `admit_spawn`'s, byte for byte.
+        crate::resource_guard::admit_spawn_observed(
             "terminal session",
             resource_override,
             Some(&app_handle),
         )
-        .map_err(SpawnFailure::before_child)?;
+        .map_err(|refusal| {
+            SpawnFailure::before_child(refusal.message).with_cause(Some(
+                super::spawn_refusal::SpawnSeamCause::ResourceGuard {
+                    severity: "critical",
+                    observation: refusal.observation,
+                },
+            ))
+        })?;
 
         // The pane's backend: in-process `LocalPty`, or — behind
         // `terminal.pty_holder`, default ON on Linux since Phase 5 — an out-of-process PTY holder
@@ -2277,10 +2306,28 @@ impl TerminalSession {
         // Spawn the child process. `seal` is the type-level half of the
         // credential-scrub obligation (see `pane_io`); `finalize_child_env`
         // above already ran the same scrub as the production env tail.
+        //
+        // A LOCAL exec failure keeps its text verbatim and gains a typed cause
+        // only when the exec predicate names one for the argv's own program
+        // (see `exec_failure_cause`). The holder arm gains none: its failures
+        // include refusals that are not exec failures at all (a holder still
+        // running its command), where re-probing a program an auto-update has
+        // just renamed aside would misread a live child as an unlaunchable CLI.
+        let program: Option<String> = spawn_argv.first().cloned();
+        let exec_cause = || {
+            super::spawn_refusal::exec_failure_cause(
+                program.as_deref(),
+                &super::pane_io::probe_launchable,
+            )
+        };
         let sealed = ScrubbedCommand::seal(cmd);
         let io: Arc<dyn PaneIo> = match opened {
             // A local spawn that fails started no child.
-            Some(opened) => Arc::new(opened.spawn(sealed).map_err(SpawnFailure::before_child)?),
+            Some(opened) => Arc::new(
+                opened
+                    .spawn(sealed)
+                    .map_err(|m| SpawnFailure::before_child(m).with_cause(exec_cause()))?,
+            ),
             // A holder failure has already been through the holder AND its
             // in-process fallback; a holder process may have started before
             // its attach was refused, so it is not proven child-free.
@@ -4130,6 +4177,12 @@ impl TerminalSession {
                 .writer
                 .lock()
                 .map_err(|e| format!("Writer lock poisoned: {}", e))?;
+            // Under the writer lock, so the tag is the one of THIS write. An
+            // empty write never reaches the pane's writer, so it notes no tag:
+            // one noted here would ride the next write that skips the funnel.
+            if !data.is_empty() {
+                self.io.note_writer(&caller.tag());
+            }
             writer
                 .write_all(data)
                 .map_err(|e| format!("Failed to write to PTY: {}", e))?;
@@ -4400,6 +4453,7 @@ impl TerminalSession {
         let mut writer = self.writer.lock().map_err(|e| {
             format!("{PROMPT_PARTIALLY_WRITTEN}: the paste was written but the writer lock is poisoned before the submit enter: {e}")
         })?;
+        self.io.note_writer(&caller.tag());
         writer.write_all(SUBMIT_ENTER).map_err(|e| {
             format!("{PROMPT_PARTIALLY_WRITTEN}: the paste was written but the submit enter failed: {e}")
         })?;
@@ -4532,6 +4586,12 @@ impl TerminalSession {
                 .writer
                 .lock()
                 .map_err(|e| format!("Writer lock poisoned: {}", e))?;
+            // Under the writer lock, so the tag is the one of THIS write. It
+            // rides the paste's first frame; a paste split across writes
+            // stamps only that one (the tag is diagnostic only).
+            if !block.is_empty() {
+                self.io.note_writer(&caller.tag());
+            }
             // A paste that broke before its first byte wrote nothing; one that
             // broke after it may have left a fragment in the input box.
             write_all_counting(&mut **writer, &block).map_err(|(written, e)| {
@@ -5085,6 +5145,22 @@ impl TerminalSession {
         self.emission_skipped.store(false, Ordering::Relaxed);
         // Zero gap ⇒ the gate is open by definition; tell the source so.
         self.wire_flow.set_gate_paused(false);
+    }
+
+    /// Set the DEBUG wire hold on this pane's source and return the wire
+    /// state last successfully sent (plan
+    /// `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`,
+    /// Phase 2). Goes through [`WireFlow`], never a raw `set_paused`, so the
+    /// "last sent" bookkeeping stays exact.
+    ///
+    /// For a REMOTE tab this becomes `remote_terminal_flow {paused}` and the
+    /// target withholds the tab's output while its ring keeps filling. For a
+    /// local PTY it is a documented no-op on the wire —
+    /// `LocalPaneIo::set_paused` does nothing — so the returned `wire_paused`
+    /// still reports the recorded state, but no output is actually held.
+    pub fn set_wire_held(&self, held: bool) -> bool {
+        self.wire_flow.set_held(held);
+        self.wire_flow.wire_paused()
     }
 
     /// Subscribe to the terminal output broadcast channel.
@@ -8899,6 +8975,31 @@ pub(crate) mod tests {
         assert_eq!(*rec.0.lock().unwrap(), vec![true, false]);
     }
 
+    /// Phase 2 (A5): the debug `held` input is a third OR-term through the
+    /// same `sync`, so it sends only edges and neither masks nor is masked
+    /// out of the recorded wire state.
+    #[test]
+    fn wire_flow_held_is_a_third_input_through_the_same_edges() {
+        let rec = Arc::new(PauseRecorder(Mutex::new(Vec::new())));
+        let io: Arc<dyn PaneIo> = rec.clone();
+        let wf = WireFlow::new(io);
+        wf.set_held(false); // already open: nothing sent
+        wf.set_held(true);
+        assert!(wf.wire_paused());
+        wf.set_held(true); // same state twice: one frame
+        wf.set_gate_paused(true); // already paused by the hold: no frame
+        wf.set_hidden(true);
+        wf.set_gate_paused(false);
+        wf.set_hidden(false); // still held: stays paused, no frame
+        assert!(wf.wire_paused());
+        wf.set_hidden(true);
+        wf.set_held(false); // still hidden: releasing the hold sends nothing
+        assert!(wf.wire_paused());
+        wf.set_hidden(false); // last input clears: resume
+        assert!(!wf.wire_paused());
+        assert_eq!(*rec.0.lock().unwrap(), vec![true, false]);
+    }
+
     /// F1: the wire's last-applied state must match the true combined state
     /// even when the two inputs are driven from different threads.
     ///
@@ -9123,6 +9224,29 @@ pub(crate) mod tests {
         session.wire_flow.set_gate_paused(true);
         session.set_visibility("main", VisibilityTier::Background);
         assert!(!session.wire_flow.wire_paused());
+    }
+
+    /// Phase 2 (A5): the session's debug hold drives the wire through
+    /// `WireFlow`, reports the state last sent, and survives the paths that
+    /// lift a GATE pause (ack / reset / tier) — only releasing the hold lifts
+    /// it.
+    #[test]
+    fn session_wire_hold_pauses_until_released() {
+        let rec = Arc::new(PauseRecorder(Mutex::new(Vec::new())));
+        let io: Arc<dyn PaneIo> = rec.clone();
+        let mut session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.wire_flow = Arc::new(WireFlow::new(io));
+        let session = session;
+
+        assert!(session.set_wire_held(true));
+        session.reset_flow_control();
+        session.set_visibility("main", VisibilityTier::Focused);
+        assert!(
+            session.wire_flow.wire_paused(),
+            "a reset must not lift the hold"
+        );
+        assert!(!session.set_wire_held(false));
+        assert_eq!(*rec.0.lock().unwrap(), vec![true, false]);
     }
 
     #[test]

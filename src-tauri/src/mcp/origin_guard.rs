@@ -229,6 +229,11 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     // `EnforceDoors`, a Foreign origin reaches it while the identically
     // capable `POST /terminals/{id}/write` is refused.
     "POST /__debug/terminals/{id}/graceful-exit",
+    // `debug_assertions` builds only, and outside `/terminals/*` for the same
+    // reason as the entry above. It drives a pane's source: a hold pauses a
+    // remote tab's wire, silencing its output until released — the same
+    // class as `POST /terminals/{id}/write`, so the same door.
+    "POST /__debug/terminals/{id}/wire-hold",
     // Writes `.claude/agents/*.md` into a caller-named directory (plan
     // `2026-09-20-published-runner-parity-count-comes-from-a-run-not-from-
     // reports` Phase 5). `GET /capability-manifest` beside it is a pure read
@@ -242,6 +247,13 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     "/graphql/ws",
     "/restart-runner",
     "/drain",
+    // The upgrade verb (plan 2026-11-24-runner-upgrades-itself-daily-keeping-
+    // sessions-alive-with-no-outage-and-automatic-rollback, D3.7): the POST
+    // swaps the build and exits the runner; the preflight GET RUNS the named
+    // candidate's binaries (`--provenance`, `--protocol-versions`). Neither is
+    // a browser's business.
+    "/runner/upgrade",
+    "/runner/upgrade/*",
     "/executor/restart",
     "/install-effects/run",
     "/ui-bridge/control/page/*",
@@ -307,6 +319,10 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     // from reading it. The webview (FirstParty) and agents (NonBrowser) are
     // unaffected.
     "GET /sessions/{id}/stop-reason",
+    // A session's finish state (plan 2026-11-25-a-session-reads-its-own-
+    // finished-status-from-one-honest-door, Phase 5a): echoes the free-text
+    // `finish_reason` and names coord row ids — the same class as stop-reason.
+    "GET /sessions/{id}",
     "/session-repository",
     "/session-repository/*",
     "GET /health/diagnostic-screenshot",

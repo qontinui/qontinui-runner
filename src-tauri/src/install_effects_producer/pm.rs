@@ -26,6 +26,11 @@ pub enum PmError {
     Unsupported(String),
     #[error("could not autodetect a package manager in '{0}' — pass `package_manager` explicitly (one of: npm, yarn, pnpm, cargo, pip, poetry)")]
     Undetectable(String),
+    #[error(
+        "ambiguous Node lockfiles in '{repo}': found {} — more than one package manager owns this repo, so autodetect refuses to guess. Remove the stray lockfile or pass `package_manager` explicitly (one of: npm, yarn, pnpm)",
+        .files.join(", ")
+    )]
+    AmbiguousLockfiles { repo: String, files: Vec<String> },
 }
 
 /// Parse an explicit `package_manager` token into the coord enum. Rejects
@@ -45,21 +50,43 @@ pub fn parse_token(token: &str) -> Result<PackageManager, PmError> {
 /// Autodetect the package manager from a repo checkout by sniffing
 /// lockfiles/manifests. Order is deterministic and lockfile-first (a lockfile
 /// is the strongest signal of which tool owns the repo):
-/// `pnpm-lock.yaml` → pnpm, `yarn.lock` → yarn, `package-lock.json` → npm,
-/// any `package.json` → npm (default Node), `Cargo.toml` → cargo,
+/// `pnpm-lock.yaml` → pnpm, `yarn.lock` → yarn, `package-lock.json` /
+/// `npm-shrinkwrap.json` → npm (one family), any `package.json` → npm (default
+/// Node). **Lockfiles of more than one family coexisting is an error**
+/// ([`PmError::AmbiguousLockfiles`]) — never a silent pick. `Cargo.toml` → cargo,
 /// `poetry.lock`/`pyproject.toml[tool.poetry]` → poetry, `requirements*.txt`/
 /// `setup.py`/`pyproject.toml` → pip.
 pub fn autodetect(repo_path: &Path) -> Result<PackageManager, PmError> {
     let has = |name: &str| repo_path.join(name).exists();
 
     // ---- Node — lockfile first, then a bare package.json --------------------
-    if has("pnpm-lock.yaml") {
+    let present: Vec<&str> = [
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+    ]
+    .into_iter()
+    .filter(|n| has(n))
+    .collect();
+    let families = [
+        present.contains(&"pnpm-lock.yaml"),
+        present.contains(&"yarn.lock"),
+        present.contains(&"package-lock.json") || present.contains(&"npm-shrinkwrap.json"),
+    ];
+    if families.iter().filter(|f| **f).count() > 1 {
+        return Err(PmError::AmbiguousLockfiles {
+            repo: repo_path.display().to_string(),
+            files: present.iter().map(|s| s.to_string()).collect(),
+        });
+    }
+    if families[0] {
         return Ok(PackageManager::Pnpm);
     }
-    if has("yarn.lock") {
+    if families[1] {
         return Ok(PackageManager::Yarn);
     }
-    if has("package-lock.json") || has("npm-shrinkwrap.json") {
+    if families[2] {
         return Ok(PackageManager::Npm);
     }
     if has("package.json") {
@@ -394,6 +421,66 @@ mod tests {
         let d4 = tempdir().unwrap();
         std::fs::write(d4.path().join("package.json"), "{}").unwrap();
         assert_eq!(autodetect(d4.path()).unwrap(), PackageManager::Npm);
+    }
+
+    fn touch_all(names: &[&str]) -> tempfile::TempDir {
+        let d = tempdir().unwrap();
+        for n in names {
+            std::fs::write(d.path().join(n), "").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn autodetect_ambiguous_node_lockfile_pairs_error() {
+        let cases: &[&[&str]] = &[
+            &["pnpm-lock.yaml", "yarn.lock"],
+            &["pnpm-lock.yaml", "package-lock.json"],
+            &["pnpm-lock.yaml", "npm-shrinkwrap.json"],
+            &["yarn.lock", "package-lock.json"],
+            &["yarn.lock", "npm-shrinkwrap.json"],
+            &["pnpm-lock.yaml", "yarn.lock", "package-lock.json"],
+        ];
+        for files in cases {
+            let d = touch_all(files);
+            match autodetect(d.path()) {
+                Err(PmError::AmbiguousLockfiles { files: found, .. }) => {
+                    for f in *files {
+                        assert!(found.iter().any(|x| x == f), "{f} missing from {found:?}");
+                    }
+                    let msg = autodetect(d.path()).unwrap_err().to_string();
+                    for f in *files {
+                        assert!(msg.contains(f), "msg {msg} lacks {f}");
+                    }
+                }
+                other => panic!("expected AmbiguousLockfiles for {files:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn autodetect_npm_lockfile_pair_is_one_family() {
+        let d = touch_all(&["package-lock.json", "npm-shrinkwrap.json"]);
+        assert_eq!(autodetect(d.path()).unwrap(), PackageManager::Npm);
+    }
+
+    #[test]
+    fn autodetect_single_lockfile_with_package_json() {
+        let d = touch_all(&["pnpm-lock.yaml", "package.json"]);
+        assert_eq!(autodetect(d.path()).unwrap(), PackageManager::Pnpm);
+        let d = touch_all(&["yarn.lock", "package.json"]);
+        assert_eq!(autodetect(d.path()).unwrap(), PackageManager::Yarn);
+        let d = touch_all(&["npm-shrinkwrap.json"]);
+        assert_eq!(autodetect(d.path()).unwrap(), PackageManager::Npm);
+    }
+
+    #[test]
+    fn autodetect_ambiguous_lockfiles_win_over_cargo() {
+        let d = touch_all(&["pnpm-lock.yaml", "package-lock.json", "Cargo.toml"]);
+        assert!(matches!(
+            autodetect(d.path()),
+            Err(PmError::AmbiguousLockfiles { .. })
+        ));
     }
 
     #[test]

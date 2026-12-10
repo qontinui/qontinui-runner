@@ -301,6 +301,20 @@ pub(crate) fn refuse_untrusted_script(
     requested: Option<&crate::scheduler::ScheduledTaskType>,
     existing: Option<&crate::scheduler::ScheduledTaskType>,
 ) -> Result<(), String> {
+    // A Command task (qontinui-schemas 4ee30777) execs an argv as this
+    // device's user, and this build has neither its executor nor its trust
+    // gate -- qontinui-runner#3552 carries both. Refuse every write of one,
+    // from any caller, so none is stored before that gate exists.
+    if matches!(
+        requested,
+        Some(crate::scheduler::ScheduledTaskType::Command { .. })
+    ) {
+        return Err(
+            "Command tasks are not supported by this runner build yet; none may be created \
+             or written"
+                .to_string(),
+        );
+    }
     let Some(requested) = requested.and_then(script_parts) else {
         return Ok(());
     };
@@ -356,6 +370,20 @@ pub async fn list_scheduled_tasks(
     )))
 }
 
+/// The refusal for a schedule that can never fire: a typed `INVALID_REQUEST`
+/// with the shared refusal (next action: fix the request), not a free-text
+/// error. Shared with the trigger routes, which refuse the same way.
+pub(crate) fn invalid_schedule<T: serde::Serialize>(message: String) -> ApiResponse<T> {
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        "INVALID_REQUEST",
+        StatusCode::BAD_REQUEST,
+        Some(&message),
+        None,
+        None,
+    );
+    ApiResponse::error_with_refusal(message, "INVALID_REQUEST", refusal)
+}
+
 /// Create a new scheduled task
 pub async fn create_scheduled_task(
     State(state): State<Arc<ApiState>>,
@@ -384,6 +412,9 @@ pub async fn create_scheduled_task(
         crate::scheduler_probe::validate_conditions(conditions)
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(api_error(e))))?;
     }
+
+    crate::scheduler::validate_schedule(&request.schedule)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
 
     let mut scheduled_task = crate::scheduler::ScheduledTask::new(
         request.name,
@@ -501,6 +532,8 @@ pub async fn update_scheduled_task(
         scheduled_task.enabled = enabled;
     }
     if let Some(schedule) = request.schedule {
+        crate::scheduler::validate_schedule(&schedule)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
         scheduled_task.schedule = schedule;
     }
     if let Some(task) = request.task {
@@ -998,6 +1031,9 @@ pub async fn upsert_managed_task(
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(api_error(e))))?;
     }
 
+    crate::scheduler::validate_schedule(&request.schedule)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
+
     let expected_modified_at = existing.as_ref().map(|t| t.modified_at.clone());
     let mut task = merge_managed_task(existing.as_ref(), request, managed);
 
@@ -1186,6 +1222,24 @@ mod tests {
             working_directory: None,
             timeout_seconds: Some(60),
         }
+    }
+
+    #[test]
+    fn no_caller_may_write_a_command_task_in_this_build() {
+        let c: crate::scheduler::ScheduledTaskType = serde_json::from_value(serde_json::json!({
+            "task_type": "Command",
+            "program": "/bin/true",
+        }))
+        .expect("a minimal Command task parses");
+        for class in [
+            OriginClass::NonBrowser,
+            OriginClass::FirstParty,
+            OriginClass::Trusted,
+            OriginClass::Foreign,
+        ] {
+            assert!(refuse_untrusted_script(Some(&principal(class)), Some(&c), None).is_err());
+        }
+        assert!(refuse_untrusted_script(None, Some(&c), None).is_err());
     }
 
     #[test]
@@ -1382,6 +1436,73 @@ mod tests {
             .unwrap();
         assert!(update.contains("let write_conditions = request.conditions.is_some();"));
         assert!(update.contains("&read_modified_at, write_conditions)"));
+    }
+
+    /// A cron that cannot parse must be refused by the handlers that store one:
+    /// `compute_next_run` turns it into `next_run: null`, which reads as success.
+    /// An update validates only a schedule it was SENT, so a stored row with a bad
+    /// cron can still be renamed or disabled.
+    #[test]
+    fn the_task_api_validates_a_schedule_before_storing_it() {
+        let src = include_str!("scheduler.rs");
+        let handler_body = |handler: &str| {
+            let (_, body) = src.split_once(handler).expect(handler);
+            body.split_once("\n}\n")
+                .expect("handler ends")
+                .0
+                .to_string()
+        };
+        let create = handler_body("pub async fn create_scheduled_task(");
+        // The statement must refuse: a call whose result is dropped stores the row.
+        let refuses = |from: &str| {
+            let statement = from.split_once(';').expect("statement ends").0;
+            assert!(
+                statement.contains("BAD_REQUEST") && statement.ends_with('?'),
+                "{statement}"
+            );
+        };
+        let validated = create
+            .find("validate_schedule(&request.schedule)")
+            .expect("create validates the schedule");
+        refuses(
+            create
+                .get(validated..)
+                .expect("find returns a char boundary"),
+        );
+        assert!(
+            validated
+                < create
+                    .find("insert_scheduled_task")
+                    .expect("create inserts")
+        );
+
+        let managed = handler_body("pub async fn upsert_managed_task(");
+        let validated = managed
+            .find("validate_schedule(&request.schedule)")
+            .expect("the managed upsert validates the schedule");
+        refuses(
+            managed
+                .get(validated..)
+                .expect("find returns a char boundary"),
+        );
+        assert!(
+            validated
+                < managed
+                    .find(".upsert_managed_scheduled_task(")
+                    .expect("the managed upsert writes")
+        );
+
+        let update = handler_body("pub async fn update_scheduled_task(");
+        let (sent, _) = update
+            .split_once("scheduled_task.schedule = schedule;")
+            .expect("update applies a sent schedule");
+        let (_, sent) = sent
+            .rsplit_once("if let Some(schedule) = request.schedule {")
+            .expect("the apply is guarded on a sent schedule");
+        let (_, call) = sent
+            .split_once("validate_schedule(&schedule)")
+            .expect("update validates a sent schedule");
+        refuses(call);
     }
 
     /// `conditions` on an update is three-state: absent leaves them, `null`
