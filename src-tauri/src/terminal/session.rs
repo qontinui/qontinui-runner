@@ -1132,8 +1132,20 @@ pub enum PtyWriteCaller {
     /// submitted as a turn or inserted as an unsent draft.
     ReviewNotes,
     // ---- `write` producers ----------------------------------------------
-    /// The Tauri `terminal_write` command — the pane's own keystrokes.
+    // The Tauri `terminal_write` command is many doors: its caller declares
+    // one (`source`), which `super::write_source` maps onto these six.
+    /// `keyboard`: the pane's own keystrokes and clipboard pastes.
     TauriTerminalWrite,
+    /// `operator_action`: a runner UI control the operator used.
+    TauriOperatorAction,
+    /// `auto_approve`: the frontend's auto-approve rule.
+    TauriAutoApprove,
+    /// `launch`: a line typed into a pane the frontend created or restored.
+    TauriLaunch,
+    /// `ui_bridge_action`: a UI Bridge action, or input a script made.
+    TauriUiBridgeAction,
+    /// No source declared, or a word this build does not know.
+    TauriTerminalWriteUnspecified,
     /// The same command reached through the HTTP Tauri-invoke proxy.
     TauriInvokeProxy,
     /// A remote (coord-relayed) terminal's `terminal_input` frame, with the
@@ -1183,6 +1195,11 @@ impl PtyWriteCaller {
             Self::WorkerSession => "worker_session",
             Self::ReviewNotes => "review_notes",
             Self::TauriTerminalWrite => "tauri_terminal_write",
+            Self::TauriOperatorAction => "tauri_operator_action",
+            Self::TauriAutoApprove => "tauri_auto_approve",
+            Self::TauriLaunch => "tauri_launch",
+            Self::TauriUiBridgeAction => "tauri_ui_bridge_action",
+            Self::TauriTerminalWriteUnspecified => "tauri_terminal_write_unspecified",
             Self::TauriInvokeProxy => "tauri_invoke_proxy",
             Self::RemoteTerminalInput(_) => "remote_terminal_input",
             Self::HttpWrite => "http_write",
@@ -1977,6 +1994,10 @@ pub struct TerminalSession {
     /// Written after bytes reach the wire; read by the phantom-turn detector
     /// via [`Self::last_input`]. See [`PtyInputSlots`].
     last_input: Mutex<PtyInputSlots>,
+    /// The operator-input episode latch: per channel, the 60s bucket this
+    /// terminal last emitted an operator-input event for. Lives and dies
+    /// with the terminal. See [`super::operator_input`].
+    operator_input: super::operator_input::InputEpisodes,
 }
 
 /// The settled screen behind a [`TerminalSession::idle_quiescence_probe`].
@@ -2933,6 +2954,7 @@ impl TerminalSession {
             app_handle: Some(session_app_handle),
             input_line_buf: Arc::new(Mutex::new(String::new())),
             last_input: Mutex::new(PtyInputSlots::default()),
+            operator_input: Default::default(),
             pinned_session_id,
             wire_flow,
         })
@@ -4200,6 +4222,15 @@ impl TerminalSession {
             } else {
                 InputSlot::Write
             };
+            // Operator-input episode (`super::operator_input`): after the
+            // control-response exclusion, so the emulator's own replies are not
+            // input, and never `data`. Under the writer lock, which serializes
+            // one terminal's latch; it waits only on leaf locks held for a copy,
+            // a `try_send` or a consumer spawn (see `on_input`), never on the
+            // PTY reader.
+            if slot == InputSlot::Write && !data.is_empty() {
+                super::operator_input::on_input(self, &caller, chrono::Utc::now().timestamp());
+            }
             // Recorded while the writer lock is still held, so the input
             // funnel folds writes in the order their bytes reached the PTY —
             // the draft fold is order-dependent (Phase 80). Lock order is
@@ -4617,6 +4648,11 @@ impl TerminalSession {
             // text is in the composer, unsent — and a submit's CR folds the
             // submit once it is written (`fold_submit_enter`; Phase 80).
             // Recorded under the writer lock, so folds follow wire order.
+            // Operator-input episode: a framed paste is input whenever it
+            // carried a body, and its caller's door alone decides the class.
+            if !report.body.is_empty() {
+                super::operator_input::on_input(self, &caller, chrono::Utc::now().timestamp());
+            }
             self.record_input(
                 PtyInputObservation {
                     caller,
@@ -5410,6 +5446,25 @@ impl TerminalSession {
         let guard = grid.lock().unwrap_or_else(|e| e.into_inner());
         let snap = guard.text_snapshot();
         (snap.lines, snap.cursor_row)
+    }
+
+    /// [`Self::grid_text`] WITHOUT blocking: `None` while another thread holds
+    /// the grid lock, so the PTY write path never waits on the reader thread.
+    /// A poisoned lock is read through, like [`Self::grid_text`].
+    pub fn try_grid_text(&self) -> Option<(Vec<String>, u16)> {
+        let guard = match self.grid.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let snap = guard.text_snapshot();
+        Some((snap.lines, snap.cursor_row))
+    }
+
+    /// This terminal's operator-input episode latch
+    /// ([`super::operator_input::InputEpisodes`]).
+    pub fn operator_input_episodes(&self) -> &super::operator_input::InputEpisodes {
+        &self.operator_input
     }
 
     /// The rendered grid with the cursor position — the input the graceful-exit
@@ -6986,6 +7041,7 @@ pub(crate) mod tests {
             app_handle: None,
             input_line_buf: Arc::new(Mutex::new(String::new())),
             last_input: Mutex::new(PtyInputSlots::default()),
+            operator_input: Default::default(),
             pinned_session_id: "test-pinned-session".to_string(),
         }
     }
@@ -10230,6 +10286,11 @@ pub(crate) mod tests {
             PtyWriteCaller::WorkerSession,
             PtyWriteCaller::ReviewNotes,
             PtyWriteCaller::TauriTerminalWrite,
+            PtyWriteCaller::TauriOperatorAction,
+            PtyWriteCaller::TauriAutoApprove,
+            PtyWriteCaller::TauriLaunch,
+            PtyWriteCaller::TauriUiBridgeAction,
+            PtyWriteCaller::TauriTerminalWriteUnspecified,
             PtyWriteCaller::TauriInvokeProxy,
             PtyWriteCaller::RemoteTerminalInput(Default::default()),
             PtyWriteCaller::HttpWrite,
@@ -10239,6 +10300,7 @@ pub(crate) mod tests {
             PtyWriteCaller::LaunchInitialCommand,
             PtyWriteCaller::HttpCreateInitialCommand,
             PtyWriteCaller::StewardLaunchCommand,
+            PtyWriteCaller::GracefulExit,
         ]
     }
 
@@ -10262,6 +10324,11 @@ pub(crate) mod tests {
                 "worker_session",
                 "review_notes",
                 "tauri_terminal_write",
+                "tauri_operator_action",
+                "tauri_auto_approve",
+                "tauri_launch",
+                "tauri_ui_bridge_action",
+                "tauri_terminal_write_unspecified",
                 "tauri_invoke_proxy",
                 "remote_terminal_input",
                 "http_write",
@@ -10271,6 +10338,7 @@ pub(crate) mod tests {
                 "launch_initial_command",
                 "http_create_initial_command",
                 "steward_launch_command",
+                "graceful_exit",
             ]
         );
         let distinct: BTreeSet<&String> = tags.iter().collect();
@@ -11927,4 +11995,8 @@ pub(crate) mod tests {
             HandoffOutcome::Unconfirmed { .. }
         ));
     }
+
+    // The operator-input emitter through the real write funnels:
+    // `terminal/session/tests/operator_input_funnel.rs`.
+    mod operator_input_funnel;
 }
