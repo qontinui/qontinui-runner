@@ -1000,6 +1000,7 @@ export function ZoneHoverActions({
           onClick={handleClose}
           disabled={!hasTab}
           {...(hasTab && tabId ? { "data-ui-bridge-id": `terminal.close-session-${tabId}` } : {})}
+          data-ui-bridge-persist="true"
           className="p-1 rounded text-[#565f89] hover:text-[#f7768e] hover:bg-[#f7768e]/10 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           title="Close session (Ctrl+Shift+W)"
           aria-label="Close session"
