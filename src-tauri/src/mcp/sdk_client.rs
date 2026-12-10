@@ -2487,6 +2487,91 @@ fn record_journey_snapshot(
     );
 }
 
+/// Which surface answered `GET /ui-bridge/sdk/snapshot`, served as
+/// `data.source`. Both arms are labelled, so an absent label means a runner
+/// that predates the label (UNKNOWN), never "the app". Which arm answers is
+/// decided by [`ipc_fallback_refusal`] alone; this only names the outcome.
+///
+/// Plan `2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door`
+/// Phase 2 item 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotSource {
+    /// A connected SDK app answered (the active connection or `?app_id=`).
+    SdkApp,
+    /// No SDK app was connected at dispatch time ([`DispatchError::NotConnected`]),
+    /// so the runner's own UI answered.
+    RunnerUi,
+}
+
+impl SnapshotSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SdkApp => "sdk_app",
+            Self::RunnerUi => "runner_ui",
+        }
+    }
+}
+
+/// A snapshot body served with `data.source` added, WITHOUT touching the
+/// shared body: the journey ledger holds the same `Arc` and digests it later
+/// on its worker, so the label is applied only while the response is
+/// serialized, and the digest is the unlabelled snapshot's (no deep copy).
+///
+/// A body whose `data` is not a JSON object is served unchanged, with no
+/// label: inventing a `data` object would change the answer's shape. That
+/// answer reads UNKNOWN, exactly as an older runner's does. A `source` key the
+/// app already put in `data` is replaced, so the key is never duplicated.
+struct SourceLabelledSnapshot {
+    body: Arc<serde_json::Value>,
+    source: SnapshotSource,
+}
+
+impl Serialize for SourceLabelledSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        struct LabelledData<'a> {
+            data: &'a serde_json::Map<String, serde_json::Value>,
+            source: SnapshotSource,
+        }
+        impl Serialize for LabelledData<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let kept = self.data.iter().filter(|(k, _)| k.as_str() != "source");
+                let mut map = serializer.serialize_map(Some(kept.clone().count() + 1))?;
+                for (k, v) in kept {
+                    map.serialize_entry(k, v)?;
+                }
+                map.serialize_entry("source", self.source.as_str())?;
+                map.end()
+            }
+        }
+
+        let labelled = self.body.as_object().and_then(|obj| {
+            obj.get("data")
+                .and_then(serde_json::Value::as_object)
+                .map(|data| (obj, data))
+        });
+        let Some((obj, data)) = labelled else {
+            return self.body.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for (k, v) in obj {
+            if k == "data" {
+                map.serialize_entry(
+                    k,
+                    &LabelledData {
+                        data,
+                        source: self.source,
+                    },
+                )?;
+            } else {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
 /// The origin of the app an element action dispatched now lands on, decided
 /// the way `AppDispatcher::dispatch_active` decides where it goes. When the app
 /// registry routes the active connection's app id over the WebSocket relay
@@ -2776,6 +2861,9 @@ async fn handle_element_action(
 /// GET /ui-bridge/sdk/snapshot — Full UI snapshot
 ///
 /// Falls back to the runner's own control endpoint when no SDK app is connected.
+/// Every 200 names the surface that answered in `data.source`: `"sdk_app"` or
+/// `"runner_ui"` ([`SnapshotSource`]), added after the journey ledger took the
+/// body, so the ledger's digest is the unlabelled snapshot's.
 ///
 /// When `?app_id=<...>` is present, snapshot the named registered app
 /// directly (via `AppDispatcher::dispatch`) instead of relying on the
@@ -2860,7 +2948,11 @@ async fn handle_snapshot(
                 let version = app_version_for(&state, app_id).await;
                 let data = Arc::new(data);
                 record_journey_snapshot(&state, app_id, tab_id, version, &data, filtered);
-                (StatusCode::OK, Json(data)).into_response()
+                let labelled = SourceLabelledSnapshot {
+                    body: data,
+                    source: SnapshotSource::SdkApp,
+                };
+                (StatusCode::OK, Json(labelled)).into_response()
             }
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
@@ -2886,7 +2978,11 @@ async fn handle_snapshot(
             if let Some((app_id, version)) = active_app {
                 record_journey_snapshot(&state, &app_id, tab_id, version, &data, filtered);
             }
-            (StatusCode::OK, Json(data)).into_response()
+            let labelled = SourceLabelledSnapshot {
+                body: data,
+                source: SnapshotSource::SdkApp,
+            };
+            (StatusCode::OK, Json(labelled)).into_response()
         }
         Err(sdk_err) => {
             // An app WAS the target and failed, a phone refusing an unpaired runner
@@ -2909,7 +3005,11 @@ async fn handle_snapshot(
                         &body,
                         false,
                     );
-                    (StatusCode::OK, Json(body)).into_response()
+                    let labelled = SourceLabelledSnapshot {
+                        body,
+                        source: SnapshotSource::RunnerUi,
+                    };
+                    (StatusCode::OK, Json(labelled)).into_response()
                 }
                 Err(e) => (
                     StatusCode::BAD_GATEWAY,
@@ -9437,6 +9537,147 @@ mod tests {
             },
             DispatchError::InvalidJson("<html>".into()),
         ]
+    }
+
+    // ------------------------------------------------------------------
+    // GET /ui-bridge/sdk/snapshot labels its answering surface in `data.source`
+    // (plan 2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door
+    // Phase 2 item 3)
+    // ------------------------------------------------------------------
+
+    fn served(body: &Arc<serde_json::Value>, source: SnapshotSource) -> serde_json::Value {
+        serde_json::to_value(SourceLabelledSnapshot {
+            body: Arc::clone(body),
+            source,
+        })
+        .expect("a labelled snapshot serializes")
+    }
+
+    #[test]
+    fn snapshot_from_a_connected_app_is_labelled_sdk_app() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "web", "elements": [{ "id": "a" }], "scenes": [] },
+        }));
+        let out = served(&body, SnapshotSource::SdkApp);
+        assert_eq!(out["data"]["source"], "sdk_app");
+        assert_eq!(out["data"]["appId"], "web");
+        assert_eq!(out["data"]["elements"][0]["id"], "a");
+        assert_eq!(out["data"]["scenes"], serde_json::json!([]));
+        assert_eq!(out["success"], true);
+    }
+
+    #[test]
+    fn snapshot_from_the_runner_fallback_is_labelled_runner_ui() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "qontinui-runner", "elements": [] },
+        }));
+        let out = served(&body, SnapshotSource::RunnerUi);
+        assert_eq!(out["data"]["source"], "runner_ui");
+        assert_eq!(out["data"]["appId"], "qontinui-runner");
+    }
+
+    /// The journey ledger holds the same `Arc` and digests it on its worker,
+    /// later: labelling the response must leave that body unlabelled.
+    #[test]
+    fn labelling_leaves_the_ledgers_shared_body_unlabelled() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "web", "elements": [] },
+        }));
+        let ledger_copy = Arc::clone(&body);
+        let before = (*ledger_copy).clone();
+        let out = served(&body, SnapshotSource::SdkApp);
+        assert_eq!(out["data"]["source"], "sdk_app");
+        assert_eq!(*ledger_copy, before, "the digested body is unchanged");
+        assert!(ledger_copy["data"].get("source").is_none());
+    }
+
+    /// The runner's label wins over a `source` the app put in `data`, and the
+    /// key is emitted once (with a duplicate key, which value a reader sees
+    /// depends on its parser).
+    #[test]
+    fn an_app_supplied_data_source_is_replaced_not_duplicated() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "source": "app-said", "appId": "web" },
+        }));
+        let text = serde_json::to_string(&SourceLabelledSnapshot {
+            body,
+            source: SnapshotSource::SdkApp,
+        })
+        .unwrap();
+        assert_eq!(text.matches("\"source\"").count(), 1, "{text}");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["data"]["source"], "sdk_app");
+    }
+
+    /// A body whose `data` is not an object is served as it came: no `data`
+    /// object is invented, so the missing label reads UNKNOWN.
+    #[test]
+    fn a_body_without_a_data_object_is_served_unchanged() {
+        for raw in [
+            serde_json::json!({ "success": true, "data": [1, 2] }),
+            serde_json::json!({ "success": true }),
+            serde_json::json!({ "elements": [] }),
+            serde_json::json!("bare"),
+        ] {
+            let body = Arc::new(raw.clone());
+            assert_eq!(served(&body, SnapshotSource::SdkApp), raw);
+        }
+    }
+
+    /// Each of `handle_snapshot`'s three 200 arms records the journey snapshot
+    /// BEFORE it labels the response, and the labels match the arms: two
+    /// connected-app arms (`?app_id=` and the active connection), then the
+    /// fallback that `ipc_fallback_refusal` allowed.
+    #[test]
+    fn handle_snapshot_labels_each_arm_after_recording_it() {
+        let src = include_str!("sdk_client.rs");
+        let body = src
+            .split("\nasync fn handle_snapshot(")
+            .nth(1)
+            .expect("handle_snapshot")
+            .split("\nasync fn ")
+            .next()
+            .unwrap();
+        let mut labels: Vec<(usize, &str)> = ["SnapshotSource::SdkApp", "SnapshotSource::RunnerUi"]
+            .iter()
+            .flat_map(|needle| body.match_indices(needle))
+            .collect();
+        labels.sort();
+        let names: Vec<&str> = labels.iter().map(|(_, n)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "SnapshotSource::SdkApp",
+                "SnapshotSource::SdkApp",
+                "SnapshotSource::RunnerUi"
+            ]
+        );
+        let records: Vec<usize> = body
+            .match_indices("record_journey_snapshot(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(records.len(), 3);
+        let gate = body
+            .find("ipc_fallback_refusal(&")
+            .expect("the fallback gate");
+        for ((label, _), record) in labels.iter().zip(&records) {
+            assert!(
+                record < label,
+                "the label is applied after the ledger took the body"
+            );
+        }
+        assert!(
+            gate < labels[2].0,
+            "the runner_ui label is on the gated fallback arm"
+        );
+        assert!(
+            labels[1].0 < gate,
+            "both sdk_app labels precede the fallback gate"
+        );
     }
 
     #[test]

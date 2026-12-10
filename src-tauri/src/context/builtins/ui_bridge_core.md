@@ -196,7 +196,7 @@ Every `/ui-bridge/control/*` route above acts on **the runner's own UI** (the Qo
 
 - `POST /ui-bridge/sdk/component/:id/action/:actionId` — the connected app's component action. `?app_id=<id>` addresses one registered app instead of the active connection. With no app connected it answers `success: false`; it never falls back to the runner's own UI.
 - `POST /ui-bridge/sdk/element/:id/action` — the connected app's element action. With no app connected it falls back to the runner's own UI.
-- `GET /ui-bridge/sdk/snapshot` — the connected app's snapshot. With no app connected it answers from the runner's own UI, so the route alone does not tell you which one answered. `?app_id=` never falls back.
+- `GET /ui-bridge/sdk/snapshot` — the connected app's snapshot. With no app connected it answers from the runner's own UI, so the route alone does not tell you which one answered: read `data.source`, which is `"sdk_app"` when a connected app answered and `"runner_ui"` when the runner's own UI did. An answer with no `data.source` (a runner that predates the label, or an answer whose `data` is not an object) is UNKNOWN, not the app. `?app_id=` never falls back.
 - `POST /ui-bridge/sdk/control/batch` — a batch run by the connected app: `action`, `componentAction`, `wait` and `snapshot` steps, in an `actions` array (alias: `steps`). It never falls back to the runner's own UI, and an app on a ui-bridge build that predates a step kind fails that step as invalid.
 
 Only "no app connected" falls back (where a route falls back at all). A connected app that fails is reported as that failure (`failure_origin`, `code`) and the action is not retried on the runner's own UI.
