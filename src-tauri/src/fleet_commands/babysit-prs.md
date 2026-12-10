@@ -346,9 +346,15 @@ loop alive to get there [policy: planning-and-scope/dependency-wait-and-resume].
    back (`withdrawn`). Withdraw is registrant-only
    (`_gate-registration.md`, "Withdraw is registrant-only"): where it is
    refused (NotRegistrant: another device registered it, or the same device
-   under a different agent id), the cancelled
-   continuation is the retirement — read that back, never mute the gate, and
-   name its id in the closeout. Coord's auto-registered `pr_merged` gate is
+   under a different agent id), the cancel is all this lineage can do to
+   the continuation: read it back and never mute the gate (served `coordination`
+   `gate-lifecycle-end`). The cancel does not end the gate; it stays open,
+   inert, until its own predicate clears. One that can never clear goes to
+   `coord_retire_gate` where coord serves it; where coord does not, leave it
+   for coord's terminal-anchor retirement and record a finding naming the
+   gate id and the evidence (`_gate-registration.md`, "Continuation cancel +
+   refresh", point 2). Name its id in
+   the closeout. Coord's auto-registered `pr_merged` gate is
    never this lineage's. Retire before registering: a `time_elapsed` gate is
    NOT withdrawn on land, unlike `pr_ci_red` and `pr_conflicting`, so a merged
    or closed PR still owes this retirement, then releases any claim it holds
