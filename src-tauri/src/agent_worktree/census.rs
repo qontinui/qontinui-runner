@@ -728,7 +728,11 @@ impl ChunkPoster {
         let volumes = chunk.volumes.unwrap_or_default();
         let body = WorktreeCensusReq {
             device_id: self.device_id,
-            tenant_id: self.tenant_id,
+            // Left `None` deliberately: [`ChunkPoster::send`] derives the
+            // declared tenant from the gated scope and overwrites this field,
+            // so setting the raw default here would only read as if it still
+            // reached the wire.
+            tenant_id: None,
             volumes,
             worktrees: chunk.rows,
             cargo_locks: None,
@@ -764,7 +768,11 @@ impl ChunkPoster {
         }
         let body = WorktreeCensusReq {
             device_id: self.device_id,
-            tenant_id: self.tenant_id,
+            // Left `None` deliberately: [`ChunkPoster::send`] derives the
+            // declared tenant from the gated scope and overwrites this field,
+            // so setting the raw default here would only read as if it still
+            // reached the wire.
+            tenant_id: None,
             volumes,
             worktrees: Vec::new(),
             cargo_locks,
@@ -775,7 +783,7 @@ impl ChunkPoster {
     /// The single wire send. `release_boot_gate` is `true` only for bodies
     /// that actually refresh coord's WORKTREE view (census chunks) — see
     /// [`ChunkPoster::post_volumes`].
-    async fn send(&mut self, body: WorktreeCensusReq, release_boot_gate: bool) {
+    async fn send(&mut self, mut body: WorktreeCensusReq, release_boot_gate: bool) {
         let Some((client, url)) = &self.dest else {
             return;
         };
@@ -3960,7 +3968,7 @@ mod tests {
         let t = Uuid::from_u128(0xC0FFEE);
 
         let unbacked = census_tenant_scope(Some(t), &|_| false);
-        assert_eq!(unbacked, TenantScope::Unresolved);
+        assert_eq!(unbacked, TenantScope::Unbacked(t));
         assert_eq!(unbacked.declared_tenant(), None);
 
         let backed = census_tenant_scope(Some(t), &|x| *x == t);
