@@ -497,11 +497,31 @@ jobs:
     # 180 = 90 + 20 + 10 (allowance for an `if: failure()` failure-path
     # classifier with a 600 s budget, proposed in open PRs #1655/#1769) + 49
     # (measured overhead max) = 169, rounded up to 180 (~6.5% for overhead
-    # growth). The cap
-    # still bounds a genuine hang at 3 h, half GitHub's 360-minute default.
-    # `ci_rust_test_steps_split.rs` pins this cap >= build + run + 50 so a
-    # future change to either step bound has to move this line too.
-    timeout-minutes: 180
+    # growth).
+    #
+    # 190 since plan
+    # 2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment
+    # (Phases 2 and 4) added four BOUNDED steps that the 49-minute measurement
+    # predates, so their bounds join the sum: `Unix extractor tests ran
+    # (ubuntu)` 2 + `Provisioning env e2e UNKNOWN (self-hosted)` 1 + `Setup
+    # Python (provisioning env e2e)` 5 + `Provisioning env e2e` 10 = 18, and
+    # 169 + 18 = 187, past 180 — rounded up to 190. (The notice step and the
+    # two e2e steps never run in the same job, so 18 over-counts: by 1 on a
+    # hosted run, by 15 on a self-hosted one. Summing every bound keeps the
+    # rule simple.) The cap still bounds a
+    # genuine hang at 3 h 10 min, about half GitHub's 360-minute default.
+    # `ci_rust_test_steps_split.rs` pins this cap >= build + run + 50 + the
+    # bounds of those four steps, so a future change to any of those step
+    # bounds has to move this line too.
+    #
+    # 200 since 2026-12-07, when `Run Rust tests` was re-sized from 20 to 30
+    # (its own comment carries the measurements): the same rule, 90 (build) +
+    # 30 (run) + 10 (classifier allowance) + 49 (measured overhead) + 18 (the
+    # four later bounded steps) = 197, rounded up to 200, which bounds a
+    # genuine hang at 3 h 20 min. Everything above that says "20 (run)",
+    # "110" or "3 h 10 min" is the derivation as it stood before that re-size,
+    # kept so the arithmetic stays checkable.
+    timeout-minutes: 200
 
     steps: &test-steps
       # Full history, blobless: workspace_assumptions_are_enumerated.rs takes its
@@ -679,16 +699,33 @@ jobs:
       # depends on — `parseTestOutcomes` builds every row that script POSTs to
       # production coord, so a regression here shipping untested is exactly
       # the risk a pre-PR review of this same plan's Phase 1 flagged. Needs no
-      # `pnpm install`: both files import only Node built-ins. Placed early
-      # (right after Node setup, before any frontend/Rust step) so a break is
-      # cheap and fast to see, not discovered 40 minutes later.
+      # `pnpm install`: every file listed imports only Node built-ins. Placed
+      # early (right after Node setup, before any frontend/Rust step) so a
+      # break is cheap and fast to see, not discovered 40 minutes later.
+      #
+      # `uibridge-session-info-lib.test.mjs` gates the session-info oracle's
+      # self-hosting verdict and its T10 kill planner (plan
+      # `2026-11-08-tenant-badge-parity-and-oracle-fixtures` Phase 3): a
+      # regression there lets the oracle kill a runner it is not testing.
       #
       # Deliberately scoped to the files listed below, NOT the whole `__tests__/`
       # directory — `coverage-diff.test.mjs` and `perf-harness-lib.test.mjs`
       # predate this step and have not been verified against this job's exact
       # environment; wiring them in is a separate, separately-verified change.
-      - name: Run CI-tooling unit tests (ci-flake-analyze, ci-test-results-ingest, ci-expiry-phase-summary, export-test-coverage)
-        run: node --test scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs
+      - name: Run CI-tooling unit tests (ci-flake-analyze, ci-test-results-ingest, ci-expiry-phase-summary, export-test-coverage, uibridge-session-info-lib)
+        run: node --test scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs
+
+      # `frontend-provenance.mjs` is what start-temp-runner hands a built
+      # binary's embedded hashes to; a silent no-op there (its CLI guard once
+      # exited 0 with no output when invoked through a symlinked checkout)
+      # turns every temp-runner launch into "no verdict". Node built-ins only,
+      # and each git-using test builds its own throwaway repo with a local
+      # identity, so this needs no install. Linux only: these steps are the
+      # `test-steps` anchor test-windows reuses, and one test makes an untyped
+      # directory symlink that needs symlink privilege on Windows.
+      - name: Run frontend-provenance unit tests
+        if: runner.os == 'Linux'
+        run: node --test scripts/__tests__/frontend-provenance.test.mjs
 
       # Pin matches rust-toolchain.toml (channel = "1.95.0"). The toolchain
       # file overrides any other channel for every cargo invocation, so the
@@ -878,7 +915,8 @@ jobs:
             librsvg2-dev \
             libdbus-1-dev \
             libatspi2.0-dev \
-            at-spi2-core
+            at-spi2-core \
+            zsh
 
       # Hosted ubuntu runners ship only ~14 GB free on /. This workspace's
       # Rust dep tree (atspi/zbus, image codecs, tree-sitter, sentry) plus the
@@ -1094,8 +1132,10 @@ jobs:
           cd src-tauri
           cargo fmt -- --check
           # The session-lifecycle kernel crate is a separate workspace member,
-          # which a bare `cargo fmt` from src-tauri does not reach.
+          # which a bare `cargo fmt` from src-tauri does not reach; so is the
+          # interim host CLI built on it (lifecycle plan Phase 40).
           cargo fmt -p session-lifecycle -- --check
+          cargo fmt -p session-lifecycle-cli -- --check
 
       - name: Clippy check
         # UBUNTU ONLY. Windows clippy moved to the parallel `clippy-windows`
@@ -1129,11 +1169,14 @@ jobs:
         # so it is linted here, in this REQUIRED step: all targets (a small
         # pure crate whose tests are most of it, and which compiles none of
         # src-tauri), and `-D warnings`, so its own [lints] table's warn tiers
-        # are fatal. Pinned by src-tauri/tests/ci_rust_test_steps_split.rs.
+        # are fatal. The interim host CLI `qontinui-lifecycle` (same plan,
+        # Phase 40; crates/session-lifecycle-cli) is linted the same way, for
+        # the same reasons. Pinned by src-tauri/tests/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
           cargo clippy
           cargo clippy -p session-lifecycle --all-targets -- -D warnings
+          cargo clippy -p session-lifecycle-cli --all-targets -- -D warnings
 
       # Run the suite under DELIBERATELY POISONED ambient state, on both legs.
       #
@@ -1513,8 +1556,11 @@ jobs:
           # Phase 2a) builds its tests HERE, so its binaries are among the
           # `Executable` lines the run half executes and reach the test-results
           # ingest. Its fixtures are embedded at compile time, so the run half's
-          # `src-tauri` cwd does not matter to it. Pinned by the shape test.
-          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          # `src-tauri` cwd does not matter to it. `-p session-lifecycle-cli`:
+          # the interim host CLI on that kernel (same plan, Phase 40), built
+          # here for the same reason, on both legs, so it compiles on Windows
+          # too; its fixtures are embedded the same way. Pinned by the shape test.
+          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
         shell: bash
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 1:
@@ -1600,14 +1646,36 @@ jobs:
       # them. No cargo, no freshness check, no rebuild — ever. That is also what
       # finally makes the bound below mean what it says.
       #
-      # THE BOUND IS UNCHANGED AT 20 AND IT WAS NEVER THE DEFECT. It is sized
-      # against run 35043646051 **attempt 2** — the green re-run, which carried
-      # all 29 `test result:` lines totalling 11,368 passed + 118 ignored =
-      # 11,486 tests — whose run phase is 5m26s (21:51:04.68 → 21:56:30.56).
-      # Attempt 1 is the truncated one (7 `test result:` lines, 7112 ingested
-      # rows), and no figure here comes from it. 20 minutes is 3.7x a COMPLETE
-      # suite's execution, and now that nothing compiles here it is 3.7x of
-      # exactly what it bounds.
+      # THE BOUND WAS SIZED at 20 against run 35043646051 **attempt 2** — the
+      # green re-run, which carried all 29 `test result:` lines totalling
+      # 11,368 passed + 118 ignored = 11,486 tests — whose run phase is 5m26s
+      # (21:51:04.68 → 21:56:30.56). Attempt 1 is the truncated one (7 `test
+      # result:` lines, 7112 ingested rows), and no figure here comes from it.
+      # 20 minutes was then 3.7x a COMPLETE suite's execution.
+      #
+      # RE-SIZED TO 30 on 2026-12-07, because the suite grew and 20 stopped
+      # being a hang bound. Measured on the windows-latest leg of main's push
+      # runs (step start → the step's last `test result:` line):
+      #   - 47757277688 (e5f17c556): 16m47s; the qontinui_runner bin alone
+      #     (17,263 tests) "finished in 721.88s".
+      #   - 47769020904 (b38de31d0, after the git2 parity harness landed):
+      #     17m06s; the bin (17,295 tests) "finished in 835.78s", its last test
+      #     `served_corpus::git2_parity::large_tree_whole_tree_cwd` running
+      #     ~6m46s on its own at the tail (about half the bin's wall time).
+      #   - 47784104693 (773bdc3fc, a 4-line non-test change): EXPIRED at 20m
+      #     with 17,293 of 17,295 bin tests reported, none failed, and the two
+      #     slow tail tests (that large-tree case, and
+      #     `session::session_transcript_tailer::tests::concurrent_bind_and_tail_never_duplicate_or_reorder`)
+      #     still running. The large-tree case's ">60 s" warning came 599 s
+      #     into the bin against 490 s on the green run: a runner >= ~22%
+      #     slower, not a hang. That is main red with no code at fault.
+      # 30 minutes is ~1.75x the slowest complete run above. It is still a
+      # TEST clock — strictly below the 90-minute build bound, as
+      # `src-tauri/tests/ci_rust_test_steps_split.rs` pins — and the job cap
+      # was raised to 200 with it (derivation at the job's `timeout-minutes`).
+      # The next resize should look at that large-tree case first: shrinking
+      # or isolating it is cheaper than another bound increase (coord finding
+      # 642e2c17-c91a-4105-90e2-d821fb570da0, topic runner-ci).
       #
       # What the bound still covers: per-test heartbeat stalls (the swap-thrash
       # class from PR #84) and the macOS keychain hang, which
@@ -1635,7 +1703,7 @@ jobs:
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
-        timeout-minutes: 20
+        timeout-minutes: 30
         # ⚠️ `shell: bash` is NOT optional and is not inherited. This job's
         # matrix includes windows-latest, where GitHub's default shell is
         # PowerShell, and this workflow declares no `defaults:` block — so a
@@ -1650,6 +1718,13 @@ jobs:
         shell: bash
         env:
           QONTINUI_DISABLE_KEYCHAIN: "1"
+          # The hosted Ubuntu leg installs zsh (`Install dependencies (Ubuntu)`),
+          # so there the shell-integration marks test must run its zsh cases
+          # rather than skip them; a skip on that leg fails the test
+          # (`spawn_prompt.rs` `shell_integration_marks_every_typed_command`).
+          # Elsewhere (self-hosted, macOS, Windows) zsh may be absent and a skip
+          # stays a skip.
+          QONTINUI_REQUIRE_ZSH_MARKS: ${{ (matrix.platform == 'ubuntu-22.04' && runner.environment == 'github-hosted') && '1' || '' }}
         run: |
           # KEEP THIS `cd`. It looks dead — every recovered path below is
           # absolute — but it is now the ONLY thing reproducing cargo's own
@@ -1835,6 +1910,51 @@ jobs:
             fi
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Plan 2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment,
+      # Phase 4 (follow-up #2 of plan 2026-08-08-ci-tool-registry-and-canonical-configuration-parity):
+      # the ubuntu leg PROVES that the three Unix-discriminating extractor tests
+      # of `ci_node::tools` ran. They drive the extractor's `#[cfg(unix)]`
+      # arms, which a Windows run never executes, and a test that silently
+      # stops running — renamed, re-gated, its binary lost — leaves every
+      # check green. This
+      # reads the run half's own log (no cargo) and fails unless each name,
+      # spelled out below, has a `... ok` line. It leaves with
+      # `ci_node/tools.rs` when qontinui-runner#1995 lands. `.qontinui/ci.toml`
+      # declares it as a divergence.
+      #
+      # It runs on self-hosted too (no `runner.environment` gate, unlike the
+      # provisioning env e2e below): it reads this job's own log and installs
+      # nothing, so it is valid on any pool. `ci_rust_test_steps_split.rs`
+      # pins its `if:` to exactly the platform test.
+      - name: Unix extractor tests ran (ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          LOG="$GITHUB_WORKSPACE/cargo-test-output.log"
+          if [ ! -s "$LOG" ]; then
+            echo "::error title=Unix extractor tests UNKNOWN::$LOG is missing or empty, so whether the Unix extractor tests ran is UNKNOWN, not a pass."
+            exit 1
+          fi
+          # Strip ANSI into a file first: a `| grep -q` would end the pipe early
+          # and, under pipefail, turn a match into a SIGPIPE failure.
+          ESC=$(printf '\033')
+          CLEAN="$RUNNER_TEMP/cargo-test-output.plain.log"
+          sed -e "s/${ESC}\[[0-9;]*m//g" "$LOG" > "$CLEAN"
+          missing=0
+          for name in \
+            ci_node::tools::tests::two_link_chain_cannot_escape_the_extraction_root \
+            ci_node::tools::tests::no_symlink_is_ever_created_under_the_destination \
+            ci_node::tools::tests::a_contained_link_chain_materialises; do
+            if grep -qF "test $name ... ok" "$CLEAN"; then
+              echo "ran: test $name ... ok"
+            else
+              echo "::error title=Unix extractor test did not run::no \`test $name ... ok\` line in $LOG. A Unix-only arm of the tool extractor stopped executing on the ubuntu leg."
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 1 (D4):
       # say so when a Rust test step ran OUT OF MEMORY, so coord treats the red
@@ -2211,6 +2331,93 @@ jobs:
           & ./scripts/ci/stop-leftover-processes.ps1 -Workspace $env:GITHUB_WORKSPACE -TargetRoot "$env:QONTINUI_CI_TARGET" -Why 'this job'
           exit $LASTEXITCODE
 
+      # Plan 2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment,
+      # Phase 2 (D5): the hermetic proof that a CI-node provisioning child —
+      # entered through `ci_node::tools::provision`, the function a dispatch
+      # calls — sees only the allowlisted environment, on BOTH legs. The test
+      # is `#[ignore]`d in the suite because it needs a host Python 3 with
+      # `venv` (and a host node, which `Setup Node.js` already provides); these
+      # two steps supply the Python and run the built bin test binary directly,
+      # as `Live AI extractor smoke` does — no cargo.
+      #
+      # POSITION: after every step that runs Python. `setup-python` changes
+      # what `python3`/`python` resolve to, PATH and, on Linux,
+      # `LD_LIBRARY_PATH` for every LATER step, so these two sit below the
+      # windows contract smoke as well, whose runner boot could start a
+      # Python. `Report this job's resources` stays last.
+      #
+      # POOLS: hosted runners only, until a self-hosted pool is MEASURED able
+      # to run `setup-python` (or to supply its own Python 3 with venv); an
+      # unmeasured pool is UNKNOWN, not capable. NOT every run reaches this:
+      # the windows leg keeps every pull request on the hosted floor, but the
+      # ubuntu leg routes a same-repo pull request like a push (see `runs-on`
+      # above) — to the self-hosted Linux pool when RUNNER_CI_LINUX_LANE is
+      # `self-hosted`, or under `auto` when the route job hands back that
+      # pool's labels. On such a run the ubuntu leg does not execute the e2e,
+      # and the step just below says so with a `::notice`, so the skip is
+      # visible instead of silent. Widen the `if:` by pool label as pools are
+      # measured, and narrow the notice step's to match.
+      #
+      # BOUNDS: each step carries its own, and all three join the job cap's
+      # sum above `timeout-minutes` for this job.
+      #
+      # This step sits BEFORE `Setup Python` because nothing after that step
+      # may name Python (`ci_rust_test_steps_split.rs`), and this message does.
+      - name: Provisioning env e2e UNKNOWN (self-hosted)
+        if: runner.environment != 'github-hosted'
+        timeout-minutes: 1
+        run: |
+          echo '::notice title=Provisioning env e2e UNKNOWN::this self-hosted pool is unmeasured for setup-python, so the provisioning env e2e did not run here; see plan 2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment 1.3'
+
+      - name: Setup Python (provisioning env e2e)
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Gating, never `continue-on-error`. The two canaries are what the test
+      # proves absent: the proxy must reach no child but `pip install` (it
+      # points at a closed loopback port, and the probe installs with
+      # `--no-index`), and the credential must reach none. The test first
+      # REQUIRES both in its own environment, so a run without them reds
+      # rather than passing vacuously. `.qontinui/ci.toml` declares both steps
+      # as a divergence.
+      - name: Provisioning env e2e
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          HTTPS_PROXY: http://127.0.0.1:9
+          QONTINUI_E2E_CANARY_PASSWORD: canary
+        run: |
+          # KEEP THIS `cd` — cargo runs a test binary from the package manifest
+          # directory, and so must we (see `Run Rust tests`).
+          cd src-tauri
+          BUILD_LOG="$GITHUB_WORKSPACE/cargo-test-build.log"
+          BIN=""
+          if [ -f "$BUILD_LOG" ]; then
+            # Every match, then the first by parameter expansion: a `| head`
+            # could end the pipe early and fail it under pipefail.
+            ESC=$(printf '\033')
+            BINS=$(sed -e "s/${ESC}\[[0-9;]*m//g" "$BUILD_LOG" \
+              | sed -n 's/^[[:space:]]*Executable `\(.*[/\\]qontinui_runner-[0-9a-f]\{16\}\(\.exe\)\{0,1\}\)`[[:space:]]*$/\1/p')
+            BIN="${BINS%%$'\n'*}"
+          fi
+          if [ -z "$BIN" ]; then
+            echo "::error title=Provisioning env e2e not run::found no qontinui_runner bin test binary in $BUILD_LOG. This is UNKNOWN, not a pass."
+            exit 1
+          fi
+          # `--exact` on a renamed test matches nothing, and libtest exits 0 on
+          # `0 passed`, so the step must also see the one pass.
+          "${BIN//\\//}" --ignored --exact \
+            ci_node::child_env::tests::provisioning_children_see_only_allowlisted_names \
+            2>&1 | tee "$RUNNER_TEMP/provisioning-env-e2e.log"
+          if ! grep -q 'test result: ok\. 1 passed' "$RUNNER_TEMP/provisioning-env-e2e.log"; then
+            echo "::error title=Provisioning env e2e ran no test::the test binary did not report exactly one passing test. The test was probably renamed. This is UNKNOWN, not a pass."
+            exit 1
+          fi
+
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 2:
       # ONE `::notice title=qontinui-resource-report::{json}` per job saying
       # what this runner HAD (RAM, commit limit, pagefile/swap) and what the
@@ -2275,7 +2482,7 @@ jobs:
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # The same cap as `test`, derived there (pinned equal).
-    timeout-minutes: 180
+    timeout-minutes: 200
     steps: *test-steps
 
   # Windows clippy, split OUT of what was then the matrix `test` job (its
@@ -2474,7 +2681,15 @@ jobs:
   # is overwritten with `skipped` the way the job-level-`if:` trap above
   # (`labeled`) would.
   holder-changes:
-    runs-on: ubuntu-latest
+    # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
+    # hosted for a fork PR or when the lane is not `self-hosted`. git + python3
+    # only: no apt, no sudo, no Rust, so ram-2g. A hosted slot cost this 1 s job
+    # a 42 min queue wait in run 46658662456 (plan
+    # 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane). A
+    # python without `tomllib` fails the selector, which falls back to BOTH
+    # platforms below: a costlier matrix, never lost coverage.
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2603,7 +2818,12 @@ jobs:
         # Windows slot, never coverage.
         platform: ${{ fromJSON(needs['holder-changes'].outputs.platforms || '["ubuntu-latest","windows-latest"]') }}
     # Only the windows arm routes (like `test`'s windows leg, see
-    # `route-windows`); ubuntu-latest stays hosted. `!cancelled()` keeps both
+    # `route-windows`); ubuntu-latest stays hosted ON PURPOSE (plan
+    # 2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane): its
+    # tests spawn and reap real processes and bind sockets under the uid-wide
+    # /run/user/<uid>/qontinui-pty, so on a light host shared with live sessions
+    # it needs the `test` job's per-job HOME/TMPDIR, sibling clear and compile
+    # caps, none of which is proven there yet. `!cancelled()` keeps both
     # arms from being SKIPPED on a pull_request, where route-windows is, and
     # keeps this job running when `holder-changes` fails (the matrix then
     # falls back to both arms, above).
@@ -2970,69 +3190,14 @@ jobs:
         # --ignore RUSTSEC-2026-0194 + RUSTSEC-2026-0195: two quick-xml
         # < 0.41 DoS advisories published together on 2026-07-02 (quadratic
         # attribute-duplicate check; unbounded NsReader namespace-declaration
-        # allocation). The tree carries FOUR quick-xml versions
-        # (0.30/0.37/0.38/0.39), all pinned transitively by the tauri/gtk
-        # stack — none upgradeable to 0.41 from this repo. The runner does
+        # allocation). The tree carries THREE quick-xml versions (as of the
+        # tauri 2.12 upgrade), all transitive: 0.30 via xcap (xcb) and atspi
+        # (zbus-lockstep -> zbus_xml), 0.38 via tauri (plist), 0.39 via
+        # libwayshot (wayland-scanner) — none upgradeable to 0.41 from this
+        # repo's own manifests. The runner does
         # not parse untrusted network XML through these paths (build-time
         # manifests/plists). These are the ONLY two quick-xml advisories in
         # the DB as of 2026-07-02. Revisit when tauri/gtk bump to >= 0.41.
-        #
-        # --ignore RUSTSEC-2026-0545 + RUSTSEC-2026-0548: two more zip
-        # advisories (advisory dates 2026-10-22 and 2026-10-17; first seen
-        # red-ing `security` on main 2026-11-17). 0545: AES entries returned
-        # without checking their authentication code when the data ends early
-        # or is empty (fixed in 9.0.0). 0548: `ZipStreamReader` extracts entries
-        # under local-header names that can differ from the central directory
-        # (9.0.5 adds an OPT-IN `enforce_header_consistency`, off by default).
-        # The runner's OWN zip is bumped to 9.0.5 and runner code never uses
-        # `ZipStreamReader`, so both ignores cover ONLY the zip 4.6.1 copy
-        # described in the next paragraph. Neither is reachable there:
-        # zip 4.6.1 is built without `aes-crypto` (its lock entry has no aes
-        # or hmac dependency), so 0545's code is not compiled; the updater
-        # reads with `ZipArchive`, never `ZipStreamReader`, so 0548's API is
-        # not called; and either way it reads only after `verify_signature`
-        # has checked the archive against our updater public key. Drop both
-        # with the four below, on the tauri-plugin-updater >= 2.14.1 upgrade.
-        #
-        # --ignore RUSTSEC-2026-0367 + RUSTSEC-2026-0368 + RUSTSEC-2026-0369
-        # + RUSTSEC-2026-0429: four zip < 9.0.0 extraction advisories (SUID/SGID
-        # bits preserved; symlink targets outside the destination; permissions
-        # applied through symlinks; and, 0429, dated 2026-10-22 and first seen
-        # red-ing `security` on main 2026-11-02, the process ABORTS on a
-        # symlink entry with a large declared size). All four live in
-        # `ZipArchive::extract()` and `ZipStreamReader::extract()`. The
-        # runner's OWN zip dependency is bumped to 9 (patched), and runner code
-        # never calls `extract()`.
-        #
-        # The ignore covers the SECOND copy, zip 4.6.1, which enters only as
-        #
-        #   qontinui-runner -> tauri-plugin-updater -> zip ^4
-        #
-        # and every tauri-plugin-updater through 2.14.0 requires `zip ^4`.
-        # 2.14.1, the first on `zip ^9`, requires tauri ^2.12, so it is not
-        # reachable from here without a tauri upgrade. Not exploitable in that
-        # path. The updater calls `extract()` only from its Windows
-        # `extract_zip`. 0367 and 0369 need Unix permission bits, which zip 4
-        # never applies on Windows. 0368 and 0429
-        # are NOT ruled out by the platform: zip 4 creates symlinks on Windows
-        # too, and 0429's abort is a denial of service on any OS.
-        # What rules out all four is that `extract_zip` runs only AFTER
-        # `verify_signature` checks the downloaded bundle against our updater
-        # public key, so the archive is not attacker-controlled. For 0429 that
-        # means triggering the abort needs the updater signing key, and whoever
-        # holds that key can already ship arbitrary code. The runner reaches
-        # the updater only through `download_and_install`
-        # (commands/execution/system_ops.rs), and the frontend is granted no
-        # `updater:` permission.
-        #
-        # Drop this ignore once the runner is on tauri-plugin-updater >= 2.14.1,
-        # the first release on zip ^9 (published 2026-10-28). That release
-        # requires tauri ^2.12, and this lock is on tauri 2.11.1, so taking it
-        # is a tauri upgrade (watch the vendored tao-0.35.0 patch). Tracking:
-        # qontinui/qontinui-runner#2500. REVIEW BY 2026-12-02. Re-assess
-        # immediately if updater signature checking is ever disabled or
-        # bypassed, if runner code starts calling `extract()` on a zip 4
-        # archive, or if the updater extracts on Unix.
         #
         # --ignore RUSTSEC-2026-0620: curve25519-dalek 4.1.3, scalar
         # multiplication arithmetic bug in the AVX-512 backend (advisory dated
@@ -3088,6 +3253,44 @@ jobs:
         # it is not done here. Re-assess immediately if the runner starts
         # signing with an ES256/ES384 key, or starts using a P-256/P-384
         # private key through elliptic-curve 0.13 anywhere.
+        #
+        # --ignore RUSTSEC-2026-0620: curve25519-dalek 4.1.3, wrong results
+        # from scalar multiplication on an attacker-chosen point in the
+        # AVX-512 backend (x86_64 only). Dated 2026-11-29; from its
+        # publication it red-ed `security` on every runner PR without any
+        # change to Cargo.lock (first: #3356).
+        #
+        # NOT UPGRADABLE FROM HERE. The fix is >= 5.1.0, a semver-MAJOR bump.
+        # curve25519-dalek enters through exactly one chain, the restate one
+        # described under RUSTSEC-2026-0387 above:
+        #
+        #   qontinui-runner (default `restate` feature) -> restate-sdk 0.10
+        #     -> restate-sdk-shared-core 0.10.0 (`request_identity`)
+        #     -> jsonwebtoken 10.4.0 (ed25519-dalek ^2.1.1)
+        #     -> ed25519-dalek 2.2.0 (curve25519-dalek ^4)
+        #     -> curve25519-dalek 4.1.3
+        #
+        # NOT COMPILED. On 4.0.0-4.1.3 the AVX-512 backend exists only in a
+        # NIGHTLY build: every AVX-512 path is
+        # `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`, and
+        # 4.1.3's build.rs emits `nightly` only when rustc's channel is
+        # Nightly. The runner builds on stable everywhere: rust-toolchain.toml
+        # pins 1.95.0, every workflow installs 1.95.0 or `@stable` (which that
+        # file then overrides), and none installs nightly (the `Clippy
+        # nightly` job is a scheduled run on 1.95.0). No config sets a dalek
+        # backend cfg or `-C target-cpu`. The serial, fiat and AVX2
+        # backends, the only ones a stable build can select, are unaffected
+        # per the advisory. It is also unreachable: the one caller is the
+        # EdDSA check in request_identity, which runs only when
+        # `.identity_key(..)` is set, and runner code never calls it.
+        #
+        # Drop this ignore when restate-sdk takes jsonwebtoken >= 12
+        # (ed25519-dalek ^3 -> curve25519-dalek ^5, which resolves 5.1.0). As
+        # of 2026-11-29 the latest, restate-sdk 0.13.0, still reaches
+        # jsonwebtoken ^10.3 via restate-sdk-shared-core =8.2.0.
+        # Re-assess immediately if the runner is ever built on a nightly
+        # toolchain, or if it starts verifying Ed25519 signatures or doing
+        # Edwards/Ristretto arithmetic on input it does not control.
         run: |
           # --locked: install cargo-audit against its OWN bundled Cargo.lock.
           # Without it, cargo resolves cargo-audit's transitive deps to latest
@@ -3096,7 +3299,7 @@ jobs:
           # and reds this job on every PR (an upstream ecosystem drift, not a
           # runner vulnerability). --locked pins to cargo-audit's tested deps.
           cargo install cargo-audit --locked
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0548 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
+          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
       # A hosted image ships node; a nawa org runner is not known to, and pnpm
       # needs it, so without this the audit below could run nothing behind its

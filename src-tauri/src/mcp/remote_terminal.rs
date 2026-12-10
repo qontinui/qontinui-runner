@@ -3226,7 +3226,7 @@ pub enum EndGrant<'a> {
 
 /// Parse a `remote_terminal_ended` frame. The outcome is REQUIRED: a frame
 /// with none is `unknown`, never `ended`.
-fn parse_ended(data: &Value) -> EndReply {
+pub(crate) fn parse_ended(data: &Value) -> EndReply {
     let text = |k: &str| {
         data.get(k)
             .and_then(|v| v.as_str())
@@ -3291,10 +3291,36 @@ pub struct RemoteAttachClient {
     /// Bumped on every relay (re)connect. A supervisor whose reply arrives
     /// after a reconnect it did not present on presents again.
     reconnect_gen: AtomicU64,
+    /// Test-only callback fired at fixed points of the scheduled-renewal loop,
+    /// so a test can land a relay reconnect in a synchronous section no
+    /// yield can reach.
+    #[cfg(test)]
+    renewal_hook: Mutex<Option<Arc<dyn Fn(RenewalPoint) + Send + Sync>>>,
     /// Grants whose `attach_not_registered` refusal has been logged once
     /// already (a closed or renewed pane's grant). Bounded like the grant
     /// table: cleared rather than grown past [`MAX_GRANTS`].
     unregistered_logged: Mutex<HashSet<String>>,
+}
+
+/// The points of [`schedule_grant_renewal_with`]'s loop a test can hook.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenewalPoint {
+    /// The claim was just won, before the mint starts.
+    AfterClaim,
+    /// The mint was refused for good this round; the claim is about to be
+    /// released without having presented anything.
+    BeforeRelease,
+}
+
+#[cfg(test)]
+impl RemoteAttachClient {
+    fn renewal_point(&self, point: RenewalPoint) {
+        let hook = self.renewal_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(point);
+        }
+    }
 }
 
 /// A reattach supervisor's wait for one ATTEMPT: the full request id the
@@ -3572,6 +3598,8 @@ impl RemoteAttachClient {
             renewer: Mutex::new(None),
             reattach_seq: AtomicU64::new(0),
             reconnect_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            renewal_hook: Mutex::new(None),
             unregistered_logged: Mutex::new(HashSet::new()),
         }
     }
@@ -4383,7 +4411,7 @@ impl RemoteAttachClient {
                             Some(pane) => {
                                 // Spliced HERE, on the inbound loop, so it lands
                                 // in wire order ahead of any later output frame.
-                                pane.note_reattached();
+                                pane.note_reattached(&reply.grant_jti);
                                 pane.splice_replay(&reply.ring);
                                 if let Err(e) = pane.reassert_flow() {
                                     debug!(
@@ -4670,12 +4698,35 @@ impl RemoteAttachClient {
                     "attach_grant_expired" | "attach_grant_unknown"
                 ) {
                     if let Some(jti) = grant_jti {
-                        if self.pane(jti).is_some_and(|p| p.is_reattaching()) {
-                            // Every frame sent before the owner re-binds is
-                            // refused this way; the owner has it in hand.
-                            debug!(grant_jti = jti, code = %code, "remote attach: expiry refusal for a pane already being reattached");
-                        } else {
-                            self.settle_pane_error(jti, &code, &message, None);
+                        match self.pane(jti) {
+                            Some(p) if p.is_reattaching() => {
+                                // Every frame sent before the owner re-binds is
+                                // refused this way; the owner has it in hand.
+                                debug!(grant_jti = jti, code = %code, "remote attach: expiry refusal for a pane already being reattached");
+                            }
+                            // A live pane nothing can renew: the refusal may
+                            // be spurious for it, so it stays open as it did
+                            // before renewal existed — said once in the pane,
+                            // since its input is not being accepted.
+                            Some(p) if !p.is_finished() && !self.renewable(&p) => {
+                                // Warned once per code per pane (the relay refuses
+                                // EVERY frame this way): `note_grant_refused_unrenewable`
+                                // says whether this call was the first. The pane is
+                                // kept open on purpose — the same refusal reaches the
+                                // sessionless interactivity-probe pane, which must
+                                // survive — so the in-band notice is the signal.
+                                if p.note_grant_refused_unrenewable(&code) {
+                                    warn!(
+                                        grant_jti = jti,
+                                        code = %code,
+                                        message = %message,
+                                        "remote attach: expiry refusal for a pane that cannot be renewed — kept open, said once in the pane"
+                                    );
+                                } else {
+                                    debug!(grant_jti = jti, code = %code, "remote attach: repeat expiry refusal for an unrenewable pane");
+                                }
+                            }
+                            _ => self.settle_pane_error(jti, &code, &message, None),
                         }
                         return true;
                     }
@@ -4693,6 +4744,14 @@ impl RemoteAttachClient {
             }
             _ => false,
         }
+    }
+
+    /// A live pane whose expired grant a reattach supervisor can renew: a
+    /// renewer is registered, the pane is open, and it knows its coord
+    /// session. The one predicate the bare expiry arm and
+    /// [`Self::settle_pane_error`] share, so they cannot drift.
+    fn renewable(&self, pane: &RemotePaneIo) -> bool {
+        self.grant_renewer().is_some() && !pane.is_finished() && pane.session_id().is_some()
     }
 
     /// An error frame for a live pane with no pending request to resolve:
@@ -4722,7 +4781,10 @@ impl RemoteAttachClient {
     /// evicts an expired grant's attachment whether or not it is in use, and a
     /// pane whose scheduled renewal did not run (a laptop that slept through
     /// it, clock skew, an expiry coord did not report) is renewed through a
-    /// supervisor instead. Without a session or a renewer it still closes.
+    /// supervisor instead. For a pane with no session or no renewer THIS
+    /// function still closes it (the target's eviction is final); the relay's
+    /// bare per-frame refusal never reaches here for such a pane — it stays
+    /// open with one in-band notice (see `handle_inbound`).
     fn settle_pane_error(&self, jti: &str, code: &str, message: &str, reattach_rid: Option<&str>) {
         let waiter = match reattach_rid {
             Some(rid) => self.take_reattach_waiter_for(jti, rid),
@@ -4745,13 +4807,8 @@ impl RemoteAttachClient {
             );
             return;
         }
-        if matches!(code, "attach_grant_expired" | "attach_grant_unknown")
-            && self.grant_renewer().is_some()
-        {
-            if let Some(pane) = self
-                .pane(jti)
-                .filter(|p| !p.is_finished() && p.session_id().is_some())
-            {
+        if matches!(code, "attach_grant_expired" | "attach_grant_unknown") {
+            if let Some(pane) = self.pane(jti).filter(|p| self.renewable(p)) {
                 if pane.try_begin_reattach() {
                     warn!(
                         grant_jti = jti,
@@ -4768,6 +4825,16 @@ impl RemoteAttachClient {
                     });
                     return;
                 }
+                // Renewable, but another holder won the claim between the
+                // check above and now: it owns the pane. Falling through
+                // would close a pane that is being renewed.
+                warn!(
+                    grant_jti = jti,
+                    code,
+                    message,
+                    "remote attach: refusal while another holder claimed the renewable pane — left to it"
+                );
+                return;
             }
         }
         if code == TARGET_NOT_CONNECTED {
@@ -4880,10 +4947,26 @@ impl RemoteAttachClient {
     /// target re-binds and returns its ring, which
     /// [`Self::handle_inbound`] splices from the last byte seen.
     pub fn on_relay_connected(&self) {
-        // Before any frame: a supervisor that sees this generation move after
-        // it sent its attempt knows that attempt went out on the OLD
-        // connection and presents again.
-        let generation = self.reconnect_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.begin_reconnect();
+        self.represent_panes(generation);
+    }
+
+    /// The first half of [`Self::on_relay_connected`]: bump the generation.
+    /// Before any frame: a supervisor that sees this generation move after it
+    /// sent its attempt knows that attempt went out on the OLD connection and
+    /// presents again.
+    fn begin_reconnect(&self) -> u64 {
+        // SeqCst: the bump is followed by the claim CAS in `represent_panes`,
+        // and a releasing holder stores the claim then loads this generation
+        // — the store-then-load shape documented on `end_reattach`.
+        let g = self.reconnect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        std::sync::atomic::fence(Ordering::SeqCst);
+        g
+    }
+
+    /// The second half of [`Self::on_relay_connected`]: present every live
+    /// pane on the connection numbered `generation`.
+    fn represent_panes(&self, generation: u64) {
         let panes: Vec<Arc<RemotePaneIo>> = self
             .panes
             .lock()
@@ -4900,9 +4983,13 @@ impl RemoteAttachClient {
             // A pane whose supervisor is already running is woken by the
             // notify below and retries itself; a second frame here would race
             // it for the same waiter slot.
+            // Recorded BEFORE the claim attempt: a holder that releases after
+            // this point finds the marker and presents again.
+            pane.note_reconnect_seen(generation);
             if !pane.try_begin_reattach() {
                 continue;
             }
+            pane.note_presented(generation);
             let first = match self.send_reattach(&pane) {
                 Ok(rx) => Some(rx),
                 Err(e) => {
@@ -5013,8 +5100,9 @@ pub async fn supervise_reattach(
         // now found the pane still claimed and skipped it, so nothing has
         // presented on the new connection. Take the pane back and go again;
         // the next round checks the pump before it sends anything.
+        // SeqCst: this load follows `end_reattach()`'s store (see there).
         let missed_a_reconnect =
-            client.reconnect_gen.load(Ordering::Acquire) != presented_generation;
+            client.reconnect_gen.load(Ordering::SeqCst) != presented_generation;
         if !(succeeded && missed_a_reconnect && !pane.is_finished() && pane.try_begin_reattach()) {
             return;
         }
@@ -5073,6 +5161,7 @@ async fn supervise_once(
             Some((rx, generation)) => (Ok(rx), generation),
             None => {
                 let generation = client.reconnect_gen.load(Ordering::Acquire);
+                pane.note_presented(generation);
                 (client.send_reattach(pane), generation)
             }
         };
@@ -5465,6 +5554,8 @@ async fn renew_ahead_of_expiry(
         reconnected.as_mut().enable();
         let generation = client.reconnect_gen.load(Ordering::Acquire);
         if pane.try_begin_reattach() {
+            #[cfg(test)]
+            client.renewal_point(RenewalPoint::AfterClaim);
             match renewer.renew(&session, target.as_deref()).await {
                 Ok(renewed) => {
                     hand_over_renewed_grant(
@@ -5499,7 +5590,12 @@ async fn renew_ahead_of_expiry(
                     return;
                 }
                 Err(e) => {
+                    #[cfg(test)]
+                    client.renewal_point(RenewalPoint::BeforeRelease);
                     pane.end_reattach();
+                    // Released without presenting: a reconnect that skipped
+                    // this claimed pane must not be lost.
+                    represent_if_reconnect_missed(client, pane, policy);
                     warn!(
                         grant_jti = jti,
                         error = %e,
@@ -5516,6 +5612,30 @@ async fn renew_ahead_of_expiry(
             );
         }
         tokio::time::sleep(retry_in).await;
+    }
+}
+
+/// A claim holder that released WITHOUT presenting calls this right after
+/// `end_reattach()`: a relay reconnect that found the pane claimed skipped it
+/// (after recording its generation on the pane), so nothing has presented on
+/// the new connection. Take the pane back and hand it to a supervisor. A
+/// failed re-claim means a new holder owns the pane, which sees the marker
+/// itself.
+fn represent_if_reconnect_missed(
+    client: &'static RemoteAttachClient,
+    pane: &Arc<RemotePaneIo>,
+    policy: &ReattachPolicy,
+) {
+    if pane.reconnect_missed()
+        && !pane.is_finished()
+        && !pane.is_closed()
+        && pane.try_begin_reattach()
+    {
+        debug!(
+            grant_jti = %pane.grant_jti(),
+            "remote attach: a reconnect landed while the claim was held — presenting again"
+        );
+        spawn_reattach_task(client, pane, None, policy);
     }
 }
 
@@ -9868,7 +9988,10 @@ mod tests {
         let sessionless = new_pane(&client, "jti-b", AttachedRing::default());
         client.register_pane(sessionless.clone());
         assert!(client.handle_inbound("error", &bare("jti-b")));
-        assert!(sessionless.is_finished());
+        assert!(
+            !sessionless.is_finished(),
+            "a bare refusal never closes a pane that cannot be renewed"
+        );
         assert!(client.take_reattach_requests().is_empty());
         assert!(
             client.handle_inbound("error", &bare("jti-gone")),
@@ -9962,6 +10085,188 @@ mod tests {
         }
         assert!(client.take_reattach_requests().is_empty());
         assert!(read_all(&closed).is_empty(), "nothing written into it");
+    }
+
+    // ---- review follow-ups A1 / A4 / A5 (plan 2026-11-30) -------------------
+
+    /// A refused mint's claim release, with a relay reconnect landing in the
+    /// synchronous gap between the refusal and `end_reattach()`: the
+    /// reconnect found the pane claimed and skipped it, so nothing presents
+    /// on the new connection unless the releasing holder notices.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_landing_before_a_refused_mints_release_is_presented() {
+        let client = leaked_client();
+        client.set_grant_renewer(FixedRenewer::new(&[]));
+        let mut pump = client.lock_outbound().await;
+        let clock = TestClock::new();
+        let pane = expiring_pane(client, "jti-1", clock.at(600));
+        client.register_pane(pane.clone());
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired = fired.clone();
+        *client.renewal_hook.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == RenewalPoint::BeforeRelease && !hook_fired.swap(true, Ordering::AcqRel) {
+                client.on_relay_connected();
+            }
+        }));
+        schedule_grant_renewal_with(client, &pane, clock.wall());
+
+        // The grant expires at 600s; a frame earlier than that can only come
+        // from the release noticing the reconnect.
+        let f = tokio::time::timeout(Duration::from_secs(430), pump.recv())
+            .await
+            .expect("the skipped reconnect is presented when the claim is released")
+            .unwrap();
+        assert!(fired.load(Ordering::Acquire));
+        assert!(rid_of(&f).starts_with("reattach:jti-1#"), "{f}");
+    }
+
+    /// A reconnect whose generation bump landed BEFORE the loop read its
+    /// baseline, but whose claim attempt lands after the loop's claim: a
+    /// baseline read cannot see it (it equals the current generation), only
+    /// the per-pane marker can.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_bumped_before_the_baseline_but_skipped_is_presented() {
+        let client = leaked_client();
+        client.set_grant_renewer(FixedRenewer::new(&[]));
+        let mut pump = client.lock_outbound().await;
+        let clock = TestClock::new();
+        let pane = expiring_pane(client, "jti-1", clock.at(600));
+        client.register_pane(pane.clone());
+        let generation = client.begin_reconnect();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired = fired.clone();
+        *client.renewal_hook.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == RenewalPoint::AfterClaim && !hook_fired.swap(true, Ordering::AcqRel) {
+                client.represent_panes(generation);
+            }
+        }));
+        schedule_grant_renewal_with(client, &pane, clock.wall());
+
+        let f = tokio::time::timeout(Duration::from_secs(430), pump.recv())
+            .await
+            .expect("the skipped reconnect is presented when the claim is released")
+            .unwrap();
+        assert!(fired.load(Ordering::Acquire));
+        assert!(rid_of(&f).starts_with("reattach:jti-1#"), "{f}");
+    }
+
+    /// A1: input typed between the grant swap and the bind is parked, not
+    /// sent under the unbound jti, and arrives under the new jti, in order,
+    /// once the reattach lands.
+    #[tokio::test]
+    async fn input_typed_between_a_swap_and_the_bind_arrives_after_it() {
+        let client = RemoteAttachClient::new();
+        let mut pump = client.lock_outbound().await;
+        let pane = new_pane(&client, "jti-1", AttachedRing::default());
+        client.register_pane(pane.clone());
+        let mut w = pane.writer().unwrap();
+        client.swap_grant(
+            &pane,
+            &RenewedGrant {
+                grant_jti: "jti-2".to_string(),
+                grant: "grant-2.jwt".to_string(),
+                expires_at: None,
+            },
+        );
+        w.write_all(b"ab").unwrap();
+        w.write_all(b"cd").unwrap();
+        assert!(
+            pump.try_recv().is_err(),
+            "nothing leaves under an unbound jti"
+        );
+
+        let rx = client.send_reattach(&pane).unwrap();
+        let f = pump.try_recv().unwrap();
+        assert!(client.handle_inbound(
+            "remote_terminal_attached",
+            &attached_frame(rid_of(&f), "jti-2", b"", 0)
+        ));
+        assert!(rx.await.unwrap().is_ok());
+        let mut seqs = Vec::new();
+        let mut data = Vec::new();
+        while let Ok(frame) = pump.try_recv() {
+            assert_eq!(frame["type"], "remote_terminal_input");
+            assert_eq!(frame["grant_jti"], "jti-2");
+            seqs.push(frame["seq"].as_u64().unwrap());
+            data.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(data, b"abcd");
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        assert_eq!(seqs.len(), 2);
+        w.write_all(b"e").unwrap();
+        assert_eq!(
+            pump.try_recv().unwrap()["grant_jti"],
+            "jti-2",
+            "bound: sent at once"
+        );
+    }
+
+    /// A5: a bare expiry refusal for a live pane that cannot be renewed (no
+    /// session, or no renewer registered) is warned and NOTICED, not closed.
+    #[test]
+    fn a_bare_expiry_refusal_does_not_close_a_pane_that_cannot_renew() {
+        let bare = |jti: &str| {
+            json!({
+                "type": "error",
+                "code": "attach_grant_expired",
+                "grant_jti": jti,
+                "message": "the attach grant has expired",
+            })
+        };
+        // No session id (the interactivity-probe shape), renewer registered.
+        let client = RemoteAttachClient::new();
+        client.set_grant_renewer(FixedRenewer::new(&[]));
+        let sessionless = new_pane(&client, "jti-b", AttachedRing::default());
+        client.register_pane(sessionless.clone());
+        assert!(client.handle_inbound("error", &bare("jti-b")));
+        assert!(!sessionless.is_finished(), "no session: not closed");
+        assert!(
+            client.pane("jti-b").is_some(),
+            "no session: still registered"
+        );
+        assert!(client.take_reattach_requests().is_empty());
+
+        // A session but no renewer registered.
+        let client = RemoteAttachClient::new();
+        let pane = expiring_pane(
+            &client,
+            "jti-c",
+            Utc::now() + chrono::Duration::seconds(600),
+        );
+        client.register_pane(pane.clone());
+        assert!(client.handle_inbound("error", &bare("jti-c")));
+        assert!(!pane.is_finished(), "no renewer: not closed");
+        assert!(
+            client.pane("jti-c").is_some(),
+            "no renewer: still registered"
+        );
+        assert!(client.take_reattach_requests().is_empty());
+
+        pane.mark_exit(0);
+        let out = read_all(&pane);
+        assert!(
+            contains(&out, b"attach_grant_expired"),
+            "a notice was written: {out:?}"
+        );
+        sessionless.mark_exit(0);
+        assert!(contains(&read_all(&sessionless), b"attach_grant_expired"));
+
+        // `attach_grant_unknown`: the target dropped the attachment for good,
+        // so the notice says the tab is disconnected rather than hinting.
+        let unknown = new_pane(&client, "jti-d", AttachedRing::default());
+        client.register_pane(unknown.clone());
+        let mut frame = bare("jti-d");
+        frame["code"] = json!("attach_grant_unknown");
+        assert!(client.handle_inbound("error", &frame));
+        assert!(client.pane("jti-d").is_some(), "still registered");
+        unknown.mark_exit(0);
+        let out = read_all(&unknown);
+        assert!(
+            contains(&out, b"no longer has this attachment")
+                && contains(&out, b"input is not delivered"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 }
 

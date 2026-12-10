@@ -20,14 +20,15 @@
  * canonical one-click connect path. Its target is decided by the one sign-in
  * rule in `@/lib/savedBackendUrl` for an "operator" surface. It opens the system browser for Cognito
  * Hosted-UI sign-in (RFC 8252 PKCE), then pairs this device server-side
- * (minting a device JWT) and promotes the runner to Tier 2. On success it
- * emits `web-integration-changed`, which refreshes the status + device-JWT
+ * (minting a device JWT) and promotes the runner to Tier 2. On success its
+ * shared tail, `finalize_signed_in`, emits `web-integration-changed`, which refreshes the status + device-JWT
  * probe below and dismisses the banner. (The legacy `start_web_token_flow`
  * browser-token flow it used to call was removed — it was broken and
  * redundant with Cognito sign-in.)
  *
  * Status source: invokes `get_web_integration_status` and refreshes on the
- * `web-integration-changed` Tauri event (emitted by save + token-flow).
+ * `web-integration-changed` Tauri event (emitted by `save_web_integration_settings`
+ * and by `finalize_signed_in`, behind both sign-in commands).
  *
  * UI Bridge: registers the banner root and both buttons via `useUIElement`
  * so the integration showcase can find and interact with them via id.
@@ -230,7 +231,8 @@ export function WebIntegrationAuthBanner() {
   // Phase 4 (unified-devices migration): fetch `device_jwt_present` on
   // mount. The refresher may flip this from false → true under us; the
   // simplest signal we own is a re-fetch on `web-integration-changed`
-  // (emitted by the pair-cli wrapper) so we piggyback the same listener
+  // (emitted by `finalize_signed_in` behind both sign-in commands, and by
+  // `save_web_integration_settings`) so we piggyback the same listener
   // shape used above. setState is only called inside the async resolution.
   useEffect(() => {
     let cancelled = false;
