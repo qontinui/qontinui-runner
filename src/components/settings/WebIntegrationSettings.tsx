@@ -670,7 +670,9 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
   );
 
   useEffect(() => {
-    // React to save events fired from anywhere (including the web token flow).
+    // React to `web-integration-changed` from either emitter: a
+    // `save_web_integration_settings` call from anywhere, or a sign-in
+    // (`finalize_signed_in`, behind both sign-in commands).
     const unlisten = listen("web-integration-changed", () => {
       void refreshStatus();
     });

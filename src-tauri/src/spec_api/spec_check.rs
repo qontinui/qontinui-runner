@@ -326,8 +326,8 @@ where
         &serde_json::Value,
     ) -> Result<String, qontinui_types::canonical_hash::CanonicalHashError>,
 {
-    // dispatch_app_request returns the full HTTP response body
-    // (`{success: true, data: {...snapshot...}}`) — wrap_snapshot's
+    // dispatch_app_request returns the `{success: true, data:
+    // {...snapshot...}}` envelope on both transports — wrap_snapshot's
     // strict `serde_json::from_value::<UIBridgeSnapshot>` would parse
     // the envelope as a default zero-element snapshot, silently
     // producing matchRate=0 on every downstream evaluate(). Unwrap
@@ -1275,6 +1275,19 @@ mod tests {
     use crate::spec_api::storage;
     use serde_json::json;
 
+    /// A real refusal from the canonicalizer, built without naming a variant:
+    /// they differ between qontinui-types revisions and this file must
+    /// compile against both.
+    fn canonical_refusal() -> qontinui_types::canonical_hash::CanonicalHashError {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refused for the test"))
+            }
+        }
+        qontinui_types::canonical_hash::canonical_hash(&Unserializable).unwrap_err()
+    }
+
     fn minimal_snapshot_json() -> serde_json::Value {
         json!({
             "timestamp": 1_700_000_000_000_i64,
@@ -1712,13 +1725,7 @@ mod tests {
             None,
             None,
             None,
-            |_: &serde_json::Value| {
-                Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
-                        "refused for the test".to_string(),
-                    ),
-                )
-            },
+            |_: &serde_json::Value| Err(canonical_refusal()),
         )
         .expect("a refused telemetry hash must not fail the SDK snapshot fetch");
         assert_eq!(hash, None);
@@ -1765,13 +1772,7 @@ mod tests {
             None,
             None,
             None,
-            |_: &serde_json::Value| {
-                Err(
-                    qontinui_types::canonical_hash::CanonicalHashError::Canonicalize(
-                        "refused for the test".to_string(),
-                    ),
-                )
-            },
+            |_: &serde_json::Value| Err(canonical_refusal()),
         )
         .expect("a refused telemetry hash must not fail the SDK snapshot fetch");
         assert_eq!(hash, None);
@@ -1940,6 +1941,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::useless_conversion)] // spec_content_hash: String or Option<String>
     fn completion_counts_rolls_up_match_outcomes() {
         // Hand-construct three SpecCheckResults with deterministic outcomes
         // to exercise the rate-mean + outcome-bucket math.
@@ -1947,7 +1949,7 @@ mod tests {
             result_schema_version: 1,
             snapshot_id: String::new(),
             snapshot_sha256: None,
-            spec_content_hash: String::new(),
+            spec_content_hash: String::new().into(),
             spec_version: "1.0".into(),
             page_id: "p".into(),
             state_results: vec![],
@@ -2029,78 +2031,38 @@ mod tests {
         assert_eq!(result_empty.app_id, "");
     }
 
-    /// D.8 #8 (PG-gated): unknown app_id → 404 + cause `app-not-found`.
-    /// Verified at the resolver level — the same code path the handler uses.
-    #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn post_spec_check_unknown_app_id_returns_404_app_not_found() {
-        use crate::database::pg::PgDb;
-        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://qontinui_user:qontinui_password@localhost:5433/qontinui_db".to_string()
-        });
-        let pg = PgDb::new(&url)
-            .await
-            .expect("PgDb::new for Stream D spec_check tests");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let unknown_id = format!("d8-unknown-{}", nanos);
-        let err = storage::resolve_specs_root(&pg, &unknown_id)
-            .await
-            .expect_err("unregistered app must error");
-        match err {
-            qontinui_types::apps::AppError::NotRegistered { app_id } => {
-                // The handler maps this to HTTP 404 with cause `app-not-found`.
-                assert_eq!(app_id, unknown_id);
-            }
-            other => panic!("expected NotRegistered, got {:?}", other),
-        }
-    }
-
-    /// D.8 #9 (PG-gated): known app, unknown page → handler returns 404 +
-    /// cause `spec-not-found`. Verified at the storage layer (the handler
-    /// short-circuits on `read_ir` returning `Ok(None)`).
-    #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn post_spec_check_known_app_unknown_page_returns_404_spec_not_found() {
-        use crate::database::pg::PgDb;
-        use qontinui_types::apps::RegisterAppRequest;
-        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://qontinui_user:qontinui_password@localhost:5433/qontinui_db".to_string()
-        });
-        let pg = PgDb::new(&url)
-            .await
-            .expect("PgDb::new for Stream D spec_check tests");
-
+    /// D.8 #9: known app, unknown page → handler returns 404 + cause
+    /// `spec-not-found`. The handler short-circuits on `read_ir` returning
+    /// `Ok(None)`, so that is what this pins, at the storage layer and with no
+    /// database: resolving a registered app's root is covered by
+    /// `database::pg::apps::tests::resolve_specs_root_returns_repo_root_plus_specs`.
+    /// The page asked for is one the runner's EMBEDDED snapshot does carry, so
+    /// this also pins that the embedded fallback answers only the runner app,
+    /// never an app whose own checkout lacks the page.
+    #[test]
+    fn post_spec_check_known_app_unknown_page_returns_404_spec_not_found() {
         let tmp = tempfile::tempdir().unwrap();
-        let specs_root = tmp.path().join("specs");
-        std::fs::create_dir_all(&specs_root).unwrap();
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let app_id = format!("d9-known-{}", nanos);
-        let req = RegisterAppRequest::new(
-            app_id.clone(),
-            tmp.path().to_string_lossy(),
-            format!("http://localhost:3001/{}", app_id),
-            format!("Test App {}", app_id),
+        let root = tmp.path().join("specs");
+        std::fs::create_dir_all(&root).unwrap();
+        let app_id = "d9-known-app";
+        assert_ne!(app_id, storage::RUNNER_APP_ID);
+        let embedded_page = "accessibility-explorer";
+        assert!(
+            storage::read_ir(&root, storage::RUNNER_APP_ID, embedded_page)
+                .expect("read_ir ok")
+                .is_some(),
+            "control: the runner app's embedded snapshot carries {embedded_page}"
         );
-        pg.insert_app(&req).await.expect("insert app");
 
-        // Resolve succeeds (app is registered).
-        let root = storage::resolve_specs_root(&pg, &app_id)
-            .await
-            .expect("registered app resolves");
-        // But read_ir for a non-existent page returns Ok(None) — the handler
-        // maps this to HTTP 404 with cause `spec-not-found`.
-        let result = storage::read_ir(&root, &app_id, "no-such-page-d9").expect("read_ir ok");
-        assert!(result.is_none(), "unknown page must return None");
-
-        // Cleanup.
-        let _ = pg.delete_app(&app_id).await;
+        for page in ["no-such-page-d9", embedded_page] {
+            let (doc, rung) = storage::read_ir_with_rung(&root, app_id, page).expect("read_ir ok");
+            assert!(doc.is_none(), "{page}: an unknown page must return None");
+            assert_eq!(
+                rung,
+                crate::capability_manifest::Rung::Unresolved,
+                "{page}: nothing answered"
+            );
+        }
     }
 
     /// D.8 #10: `POST /spec-check/batch` accepts a single `app_id` field —

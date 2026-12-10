@@ -346,8 +346,9 @@ in the current branch's history with `git merge-base --is-ancestor 879c36bb4 HEA
 >   in that table's order (4, 3, 2, 1, 5, then 6). §5 "Settling case 1" below
 >   says which arm lets this skill write. When it reads arm 2 because
 >   `evidence_gaps` names a stale or never-observed citation, run
->   `coord_work_unit_refresh_citations(<stem>)` once and read again. That door
->   is the write-through read devices are granted for exactly this case. An
+>   `coord_work_unit_refresh_citations(<stem>)` once and read the `delivery` it
+>   returns (§5 "Settling case 1" says when that answer counts). That door is
+>   the write-through read devices are granted for exactly this case. An
 >   agent-minted (bootstrap) credential is refused it. That refusal leaves the
 >   arm-2 read standing as UNKNOWN. It is never a verdict, and never permission
 >   to write.
@@ -828,10 +829,27 @@ sub-case. Arms 4 and 5 say the work has not landed. **None of them is case
 table's other rows (0, 2, 2b, 3 and the default) still decide on their own
 terms. One exception applies before you settle: an arm-2 read whose
 `evidence_gaps` names a stale or never-observed citation gets one
-`coord_work_unit_refresh_citations(<stem>)` and one re-read. The re-read's arm
-is the answer. On a device bound to more than one tenant, `/vet-plan` §0.25's
-per-tenant fold applies too, and a `FOUND` names the tenant that holds the
-delivered unit.
+`coord_work_unit_refresh_citations(<stem>)`, and the `delivery` that call
+returns is the re-read. Read it through the same arm table, and only with
+`refresh.refresh_errors` empty. **A gap-free `delivery` then counts under
+any `refresh.verdict_source`; a gap surviving anything but `refresh_pass` is
+UNKNOWN,** because no live read reached it. A call answered `skipped_cooldown`
+read nothing: wait out `cooldown_remaining_secs` and issue it again, which does
+not count against the once-per-pass limit below.
+
+Do not settle by reading `coord_work_unit_list_citations` after the refresh.
+The refresh pass retires a closed-never-merged citation with a live-read
+marker that coord's own source calls "per-pass and never persisted"
+(`crates/coord/src/work_unit_citation_refresh.rs`, the comment above the
+`reevaluate_one` call; finding `719f100a`), and the list door is a SELECT-only
+read of the persisted rows. A plan whose closed-unmerged
+citation no supersession declaration retires therefore goes on reading arm 2
+there with a `STALE cached row` gap, in the same second the refresh reports
+`shipped: true`, `evidence_complete: true`, `evidence_gaps: []`. Quote both
+reads in the `History:` line.
+
+On a device bound to more than one tenant, `/vet-plan` §0.25's per-tenant fold
+applies too, and a `FOUND` names the tenant that holds the delivered unit.
 
 An operator's `coord_query_delivery` verdict of `delivery:merged_but_unstamped`
 is a **lead, not case 1**. coord documents that drift class as a fact about
@@ -845,7 +863,8 @@ branches, not three**:
 
 - **You already issued the read** (§3 sent you there) — consume it,
   including any refresh and re-read §3 already ran. Do not issue a second
-  read, and run the refresh at most once per plan per pass.
+  read, and run the refresh at most once per plan per pass (a retry after
+  `skipped_cooldown` is not counted).
 - **You have NOT issued one.** Issue it now. This is the ordinary path: §3
   scopes its read to "before deciding a plan or PR has (or hasn't) landed",
   which a sweep may never have reached for this plan.
@@ -871,7 +890,9 @@ citations list names them): the landed one whose body carries a
 `Plan: … delivers: complete` marker. If you cannot identify it, write the line
 without the parenthetical rather than guess: `… phases_remaining [] corroborated by phases_complete_scope
 true (landed complete-scoped citation <repo>#<n>), no NO PHASE ATTRIBUTION
-gap)`. Then a later reader can check the verdict without re-deriving it.
+gap)`. Settled through a refresh, write `case 1: refresh <verdict_source> arm 1`
+instead, because the list door may go on reading arm 2. Then a later reader can
+check the verdict without re-deriving it.
 
 **UNKNOWN lands on the unidentified default (do not overwrite), never on "not
 started"** — `verification-and-evidence` `unknown-must-not-render-as-a-default`.
@@ -970,6 +991,7 @@ Each call prints exactly one verdict line — `LANDED <commit|unchanged> <blob>`
 `PROPOSED <pr-url|branch> <branch>` — and that line is the evidence the stamp is
 published. A non-zero exit means that stamp is **not** published: report it by
 path rather than counting it in the final report's totals.
+A `PROPOSED` stamp that declares supersession (its title ends `(supersedes #…)`, including a suffix you appended from `SUPERSEDES_SUFFIX`, or its body carries the `Supersedes (earlier stamps of this plan by this session)` line) obliges you to park each named predecessor and register its close, per `git-operations` `park-the-predecessor-while-its-successor-is-in-flight`.
 
 If the check fails, the plan directory is a plain folder: the stamped files on disk
 are the record, there is nothing to commit or push, and you must not create a repo to

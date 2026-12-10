@@ -145,6 +145,7 @@ pub fn export_all_schemas() -> Value {
     // inlined as anonymous defs inside ScheduledTask / ScheduledTaskType).
     add!("CatchUpPolicy", qs::CatchUpPolicy);
     add!("McpConnectionRef", qs::McpConnectionRef);
+    add!("CommandOutput", qs::CommandOutput);
     add!("SchedulerSettings", qs::SchedulerSettings);
     add!("SchedulerStatus", qs::SchedulerStatus);
     add!("NextTaskInfo", qs::NextTaskInfo);
@@ -618,9 +619,6 @@ pub fn export_all_schemas() -> Value {
     add!("LLMCostSummary", qe::LLMCostSummary);
     add!("CostTrendDataPoint", qe::CostTrendDataPoint);
     add!("CostTrendResponse", qe::CostTrendResponse);
-    add!("HistoricalActionQuery", qe::HistoricalActionQuery);
-    add!("HistoricalActionResult", qe::HistoricalActionResult);
-    add!("PlaybackFrameRequest", qe::PlaybackFrameRequest);
 
     // ── qontinui-types: state_machine (Session 4d) ──
     add!("StandardActionType", qsm::StandardActionType);
@@ -994,7 +992,12 @@ pub fn export_all_schemas() -> Value {
     // single reference site. (1) ──
     add!("ImageSlotSpec", qis::ImageSlotSpec);
 
-    Value::Object(m)
+    // Sorted recursively: schemars stores a schema as a `serde_json::Value`,
+    // and with `preserve_order` on (pulled in by `agent-client-protocol`)
+    // properties and `$defs` would follow declaration order, rewriting every
+    // generated TS/Python file in qontinui-schemas. Sorting restores the
+    // alphabetical order the checked-in generated types were built from.
+    crate::util::json_canon::sort_keys(Value::Object(m))
 }
 
 #[cfg(test)]
@@ -1120,8 +1123,15 @@ mod tests {
         // and no consumer; deleted from qontinui-types, plan
         // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
         // Phase 9) = 621.
-        // The codegen's "Processing N top-level types" line should read 621 here.
-        assert_eq!(obj.len(), 621, "Expected 621 schema entries");
+        // + CommandOutput (the scheduler Command task's output policy,
+        // qontinui-schemas#356) = 622.
+        // - the 3 Historical Playback execution types (HistoricalActionQuery,
+        // HistoricalActionResult, PlaybackFrameRequest — no product reader
+        // or writer; plan
+        // 2026-12-04-historical-playback-schema-deletion-successor Phase 1,
+        // first attempted in qontinui-runner#2802, unmerged) = 619.
+        // The codegen's "Processing N top-level types" line should read 619 here.
+        assert_eq!(obj.len(), 619, "Expected 619 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1132,6 +1142,9 @@ mod tests {
             "VerificationAgentContext",
             "WorkerCoordinationMessage",
             "ExtendIterationsRequest",
+            "HistoricalActionQuery",
+            "HistoricalActionResult",
+            "PlaybackFrameRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),
@@ -1225,5 +1238,33 @@ mod tests {
             schema_str.contains("ExecutorEvent") || schema_str.contains("event_type"),
             "AppEvent schema should reference its variants"
         );
+    }
+
+    /// Every object in the export iterates in sorted key order, whatever
+    /// serde_json's `preserve_order` says. The checked-in generated TS/Python
+    /// types in qontinui-schemas are built from this output, so a key order
+    /// that followed field declaration order would rewrite nearly every file.
+    #[test]
+    fn test_export_keys_are_sorted_recursively() {
+        fn assert_sorted(v: &Value, path: &str) {
+            match v {
+                Value::Object(m) => {
+                    let keys: Vec<&String> = m.keys().collect();
+                    let mut sorted = keys.clone();
+                    sorted.sort();
+                    assert_eq!(keys, sorted, "unsorted keys at {path}");
+                    for (k, child) in m {
+                        assert_sorted(child, &format!("{path}/{k}"));
+                    }
+                }
+                Value::Array(a) => {
+                    for (i, child) in a.iter().enumerate() {
+                        assert_sorted(child, &format!("{path}[{i}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_sorted(&export_all_schemas(), "");
     }
 }

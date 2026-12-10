@@ -605,9 +605,44 @@ impl ChunkEmitter {
 struct ChunkPoster {
     dest: Option<(reqwest::Client, String)>,
     device_id: Uuid,
+    /// `machine.json`'s default as read at walk start. NOT a scope: whether
+    /// this device can present it is re-decided on every send
+    /// ([`census_tenant_scope`]), because a walk runs for hours and the cached
+    /// volumes poster for the process's life — a scope frozen at construction
+    /// would keep declaring a tenant after its slot died, or keep declaring
+    /// nothing after the refresher minted one.
     tenant_id: Option<Uuid>,
     posted: u32,
     failed: u32,
+}
+
+/// The scope a census walk declares: the device default (`machine.json`'s
+/// `active_tenant_id`), `Owned` only when this device can present that
+/// tenant's credential.
+///
+/// Ungated, a default naming a tenant with no usable slot was declared in the
+/// body while the bearer lookup found nothing, so the POST went out
+/// unauthenticated under that tenant's id (`/coord/worktree-census/:device_id`
+/// is on coord's anonymous-mutating census). The same rule `fleet.rs`'s
+/// pull-decision and `repo_tenant` already apply, through the same gated
+/// constructor (plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-usable-binding-gate`).
+fn census_tenant_scope(
+    tenant_id: Option<Uuid>,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> crate::auth::TenantScope {
+    crate::auth::TenantScope::for_bound_device_default(tenant_id, device_is_bound_to)
+}
+
+/// Decide a census body's scope at send time and make the body agree with it:
+/// the declared `tenant_id` is exactly what the returned scope presents.
+fn scope_census_body(
+    mut body: WorktreeCensusReq,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> (WorktreeCensusReq, crate::auth::TenantScope) {
+    let scope = census_tenant_scope(body.tenant_id, device_is_bound_to);
+    body.tenant_id = scope.declared_tenant();
+    (body, scope)
 }
 
 impl ChunkPoster {
@@ -744,25 +779,23 @@ impl ChunkPoster {
         let Some((client, url)) = &self.dest else {
             return;
         };
-        // Tenant-scoped: the census row this POST carries declares
-        // `tenant_id`, so the bearer must come from THAT binding's slot and
-        // not the device default. `attach_device_auth_for` degrades to
-        // unauthenticated on a slot miss rather than presenting another
-        // tenant's credential (`auth::select_device_bearer`), so the worst
-        // case is the pre-existing anonymous send — never a cross-tenant
-        // attribution, which would be worse than the status quo.
+        let (body, scope) = scope_census_body(body, &crate::auth::device_holds_usable_binding);
+        // Tenant-scoped: when the body declares `tenant_id` the scope is
+        // `Owned` and the bearer comes from THAT binding's slot. An unbacked
+        // default declares nothing and is `Unresolved`: the default slot on a
+        // single-bound device, no credential on a multi-bound one (the D2
+        // table in `auth::select_scoped_bearer`).
         //
-        // `for_device_default`: `self.tenant_id` is `resolve_tenant_id()`, i.e.
-        // `machine.json::active_tenant_id`. A machine that names no default is
-        // `Unpinned`, not `Unresolvable` (the same split
-        // `session::tenant_pin::TenantPin` draws), so its absence must NOT arm
-        // the D2 degrade — the census is this device's own view of itself.
-        match crate::auth::attach_device_auth_for(
-            client.post(url).json(&body),
-            crate::auth::TenantScope::for_device_default(self.tenant_id),
-        )
-        .send()
-        .await
+        // `scope` is [`census_tenant_scope`], decided for THIS send:
+        // `machine.json`'s default, `Owned` only when this device can present
+        // it, and the body's `tenant_id` rewritten from the same value. A
+        // machine that names no default is `Device`, not `Unresolved` (the
+        // same split `session::tenant_pin::TenantPin` draws), so its absence
+        // must NOT arm the D2 degrade — the census is this device's own view
+        // of itself.
+        match crate::auth::attach_device_auth_for(client.post(url).json(&body), scope)
+            .send()
+            .await
         {
             Ok(resp) if resp.status().is_success() => {
                 self.posted += 1;
@@ -1163,6 +1196,13 @@ pub struct WorktreeCensus {
     /// OFF — the passive prove-out feed for arming reclaim.
     /// `Some(_)` is the live probe result; old runners omit the field and
     /// coord reads NULL (honest unknown).
+    ///
+    /// The census reports [`super::reclaim::probe_building_for_census`], the
+    /// lock-only half. On Linux that is a confirmed `.cargo-lock` flock holder
+    /// building this worktree (its cwd, moved by `-C` / `--manifest-path`);
+    /// `None` when `/proc/locks` could not be read or a build process could not
+    /// be attributed. When it is `Some(true)`, `build_target_dir` names the
+    /// target root that build locks.
     pub building: Option<bool>,
 
     /// Ξ_Worktree Phase 7.3 — canonical-checkout state, the input coord
@@ -1766,7 +1806,12 @@ fn build_slot_for(target_dir: &Path) -> Option<String> {
 ///    ([`cargo_config_target_dir`], which explains why the walk stops there)
 ///    — the channel through which a repo is pinned to a pool slot.
 /// 3. The in-tree dir [`target_dir_for`] already measures for `target_bytes`,
-///    so the two fields describe the SAME directory in the common case.
+///    so the two fields describe the SAME directory in the common case. A
+///    row whose build is OBSERVED in a shared target ([`observed_build_target`])
+///    is the exception: `build_target_dir` names that target while
+///    `target_bytes` still measures `<wt>/target`, deliberately — coord prices
+///    a dedicated target from `target_bytes` and decides shared vs dedicated
+///    from `build_target_dir`.
 ///
 /// Both halves are `None` when the worktree is not a cargo project, and the
 /// dir is `None` when resolution somehow yields a non-absolute path — a
@@ -1783,6 +1828,12 @@ fn build_slot_for(target_dir: &Path) -> Option<String> {
 /// DOES export it before launching the runner, every row on that device will
 /// report that one dir, which is honest about what the process can observe
 /// but is machine-scoped rather than worktree-scoped.
+///
+/// This is the PREDICTED dir. On Linux, a row whose build is observed in
+/// flight reports the target root that build locks instead
+/// ([`observed_build_target`]), because a wrapper build in a linked worktree
+/// (cargo-guard, cargo-verify) sets its own `CARGO_TARGET_DIR` to the
+/// primary's shared target and leaves no trace this prediction can read.
 pub(crate) fn resolve_build_target(worktree: &Path, env_target_dir: Option<&str>) -> BuildTarget {
     let Some(invocation_dir) = cargo_invocation_dir_for(worktree) else {
         // Not a cargo project — there is no build target to attribute.
@@ -1827,6 +1878,17 @@ pub(crate) fn resolved_volume_path(path: &Path) -> Option<String> {
     crate::util::existing_ancestor::resolve_through_existing_ancestor(path)
         .ok()
         .map(|resolved| comparable_path(&resolved))
+}
+
+/// The `(build_target_dir, build_slot, volume_path)` of a target root an in-flight build
+/// was OBSERVED to lock (Linux, [`super::reclaim::probe_building_for_census`]).
+/// It overrides [`resolve_build_target`]'s prediction for that row.
+fn observed_build_target(target_root: &Path) -> BuildTarget {
+    BuildTarget {
+        dir: Some(normalize_path_str(target_root)),
+        slot: build_slot_for(target_root),
+        volume_path: resolved_volume_path(target_root),
+    }
 }
 
 /// [`resolve_build_target`] against the live process environment.
@@ -2580,6 +2642,29 @@ fn capture_worktree_with_build_target(
     let (target_present, target_is_junction, target_bytes, target_exclusive_bytes) =
         measure_dir(&target_dir_for(worktree));
 
+    // G6 shadow-mode: held-cargo-lock-only build probe for the FLEET census
+    // (NOT the reclaim executor's `probe_building`, which also counts recent
+    // file activity — editor saves / git ops are not builds and over-reported
+    // coord's build-concurrency gauge). Phase 2 of
+    // `plans/2026-06-08-coord-build-slot-budget-saturation-fix.md`. On Linux it
+    // OBSERVES the build: a confirmed `.cargo-lock` holder running in this
+    // worktree, and the target root it locks.
+    let census_build = super::reclaim::probe_building_for_census(worktree);
+    let building = census_build.building;
+
+    // Run provenance: WHICH dir this worktree's builds write to, and whether
+    // that dir is a shared pool slot. An observed in-flight build reports the
+    // target it actually locks (plan
+    // `2026-11-19-coord-prices-every-building-linux-agent-worktree-as-a-dedicated-target`
+    // D1): a wrapper build in a linked worktree locks the primary's shared
+    // target, and coord prices a `build_target_dir` inside the worktree as a
+    // whole dedicated target. Otherwise the predicted dir the caller resolved
+    // ([`capture_worktree`]).
+    let build_target = match census_build.target_dir.as_deref() {
+        Some(observed) => observed_build_target(observed),
+        None => build_target,
+    };
+
     // WIP custody (Phase 3). Two bounded FILE READS on the hit path, ONE on
     // the miss path, and no subprocess at any point — `$GIT_DIR` comes from
     // the worktree's `.git` FILE (`gitdir: <path>`), never from a
@@ -2606,13 +2691,6 @@ fn capture_worktree_with_build_target(
     // G2: ancestry/patch-id "landed in the repo's trunk" — local git only,
     // None when undeterminable (unresolvable trunk, git failure).
     let landed_in_main = compute_landed_in_main(worktree);
-
-    // G6 shadow-mode: held-cargo-lock-only build probe for the FLEET census
-    // (NOT the reclaim executor's `probe_building`, which also counts recent
-    // file activity — editor saves / git ops are not builds and over-reported
-    // coord's build-concurrency gauge). Phase 2 of
-    // `plans/2026-06-08-coord-build-slot-budget-saturation-fix.md`.
-    let building = Some(super::reclaim::probe_building_for_census(worktree));
 
     // Ξ_Worktree P7.3 — canonical-checkout state (per-REPO, not per-worktree;
     // it's fine that every worktree row of a repo carries the same values —
@@ -3871,6 +3949,71 @@ async fn census_cycle<F, Fut>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A census body declares the device default only when this device can
+    /// present it: an unbacked default declares nothing (and presents no
+    /// tenant slot), a backed one declares itself, and a machine naming no
+    /// default stays `Device` (no D2 degrade).
+    #[test]
+    fn census_declares_the_device_default_only_when_it_is_presentable() {
+        use crate::auth::TenantScope;
+        let t = Uuid::from_u128(0xC0FFEE);
+
+        let unbacked = census_tenant_scope(Some(t), &|_| false);
+        assert_eq!(unbacked, TenantScope::Unresolved);
+        assert_eq!(unbacked.declared_tenant(), None);
+
+        let backed = census_tenant_scope(Some(t), &|x| *x == t);
+        assert_eq!(backed, TenantScope::Owned(t));
+        assert_eq!(backed.declared_tenant(), Some(t));
+
+        assert_eq!(census_tenant_scope(None, &|_| false), TenantScope::Device);
+    }
+
+    /// The census body's declared tenant is rewritten from the SAME scope the
+    /// send presents, decided per send: an unbacked default is stripped from
+    /// the body, a backed one kept, and the presentability check is consulted
+    /// on every call (so a slot that dies or appears mid-walk is seen).
+    #[test]
+    fn census_body_tenant_and_bearer_come_from_one_per_send_scope() {
+        use crate::auth::TenantScope;
+        use std::cell::Cell;
+        let t = Uuid::from_u128(0xC0FFEE);
+        let body = || WorktreeCensusReq {
+            device_id: Uuid::from_u128(1),
+            tenant_id: Some(t),
+            volumes: Vec::new(),
+            worktrees: Vec::new(),
+            cargo_locks: None,
+        };
+        let live = Cell::new(true);
+        let calls = Cell::new(0u32);
+        let check = |x: &Uuid| {
+            calls.set(calls.get() + 1);
+            live.get() && *x == t
+        };
+
+        let (b, scope) = scope_census_body(body(), &check);
+        assert_eq!(scope, TenantScope::Owned(t));
+        assert_eq!(b.tenant_id, Some(t));
+
+        live.set(false);
+        let (b, scope) = scope_census_body(body(), &check);
+        assert_eq!(scope, TenantScope::Unresolved);
+        assert_eq!(b.tenant_id, None);
+        assert_eq!(calls.get(), 2, "presentability must be re-read per send");
+
+        // No default: `Device`, and the body stays tenant-less.
+        let (b, scope) = scope_census_body(
+            WorktreeCensusReq {
+                tenant_id: None,
+                ..body()
+            },
+            &check,
+        );
+        assert_eq!(scope, TenantScope::Device);
+        assert_eq!(b.tenant_id, None);
+    }
 
     /// Phase 3 (plan 2026-09-23-…-ungated): at a CRITICAL verdict the periodic
     /// census tick never starts the walk — zero `git` spawns — across any
@@ -6531,6 +6674,90 @@ mod tests {",
         // (The dropped root-mtime-recency heuristic is what over-reported the
         // fleet `count_building` gauge — see this plan's Phase 2.)
         assert_eq!(row.building, Some(false));
+    }
+
+    /// The census reuses one build snapshot for 10 s; a fresh reading
+    /// replaces it (an older one never does), so a test makes the reading it
+    /// asserts on current — the production path, not a test twin.
+    #[cfg(target_os = "linux")]
+    fn refresh_build_snapshot() {
+        let _ = super::super::cargo_locks::build_snapshot(Duration::ZERO);
+    }
+
+    /// A linked worktree (`.git` FILE, a `Cargo.toml`) and a `.cargo-lock`
+    /// in its own `target` (`in_tree`) or the primary's shared `target-agent`.
+    /// Returns `(worktree, target root, lock file)`.
+    #[cfg(target_os = "linux")]
+    fn linux_build_fixture(tmp: &Path, in_tree: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::fs::canonicalize(tmp).unwrap();
+        let wt = base
+            .join("agent-worktrees")
+            .join("a1")
+            .join("qontinui-runner");
+        std::fs::create_dir_all(wt.join("src-tauri")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /nonexistent/admin/dir\n").unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let target = if in_tree {
+            wt.join("target")
+        } else {
+            base.join("qontinui-runner").join("target-agent")
+        };
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let lock = target.join("debug").join(".cargo-lock");
+        std::fs::write(&lock, b"").unwrap();
+        (wt, target, lock)
+    }
+
+    /// (a) A wrapper build in a linked worktree locks the PRIMARY's shared
+    /// `target-agent`. The census row must say the worktree is building and
+    /// that its build lands in `target-agent` — before this, Linux rows were
+    /// never `building` and always reported the lexical `<wt>/target`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_wrapper_build_is_reported_building_in_the_shared_target_it_locks() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, target, lock) = linux_build_fixture(tmp.path(), false);
+
+        let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt.join("src-tauri"));
+        refresh_build_snapshot();
+        let row = capture_worktree("qontinui-runner", &wt);
+        drop(fake);
+        refresh_build_snapshot();
+
+        assert_eq!(row.building, Some(true), "{row:?}");
+        assert_eq!(
+            row.build_target_dir.as_deref(),
+            Some(normalize_path_str(&target).as_str())
+        );
+        assert_eq!(row.build_slot, None);
+
+        // Released → idle again, and the row falls back to the predicted dir.
+        let idle = capture_worktree("qontinui-runner", &wt);
+        assert_eq!(idle.building, Some(false));
+        assert_eq!(idle.build_target_dir, resolve_build_target_live(&wt).dir);
+        assert_ne!(idle.build_target_dir, row.build_target_dir);
+    }
+
+    /// (b) A genuine in-tree build keeps `<wt>/target` (priced dedicated).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_in_tree_build_is_reported_building_in_its_own_target() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, target, lock) = linux_build_fixture(tmp.path(), true);
+
+        let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt);
+        refresh_build_snapshot();
+        let row = capture_worktree("qontinui-runner", &wt);
+        drop(fake);
+        refresh_build_snapshot();
+
+        assert_eq!(row.building, Some(true), "{row:?}");
+        assert_eq!(
+            row.build_target_dir.as_deref(),
+            Some(normalize_path_str(&target).as_str())
+        );
     }
 
     const LANDED_TARGET_ENV: &str = "QONTINUI_TEST_LANDED_TARGET";

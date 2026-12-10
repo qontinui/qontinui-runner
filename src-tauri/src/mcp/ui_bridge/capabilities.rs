@@ -1,5 +1,5 @@
 //! Miscellaneous handlers: capabilities manifest, keyboard shortcuts,
-//! interaction metrics, action history, structured assertions, expect-text,
+//! interaction metrics, action history, expect-text,
 //! route manifest, ping/pong, IPC response, batch execution, render log,
 //! workflow runner, element state.
 //!
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::Json,
 };
@@ -25,251 +25,6 @@ use crate::spec_api::storage::RUNNER_APP_ID;
 use super::helpers::compute_snapshot_diff;
 use super::request::{handle_ui_bridge_response, ui_bridge_request_sync};
 use super::types::{classify_transport_error, UiBridgeError};
-
-// ============================================================================
-// Structured Assert (declarative assertions over DOM)
-// ============================================================================
-
-/// Request for a structured UI assertion.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StructuredAssertRequest {
-    /// CSS selector or text to search for
-    pub query: String,
-    /// How to search: "css" (CSS selector), "text" (text content match), "textContains" (substring)
-    #[serde(default = "default_query_type")]
-    pub query_type: String,
-    /// What to assert: "exists", "notExists", "count", "hasText", "hasClass", "isVisible", "hasAttribute"
-    pub assertion: String,
-    /// Expected value (for count, hasText, hasClass, hasAttribute assertions)
-    #[serde(default)]
-    pub expected: Option<serde_json::Value>,
-    /// Attribute name (for hasAttribute assertion)
-    #[serde(default)]
-    pub attribute: Option<String>,
-}
-
-fn default_query_type() -> String {
-    "css".to_string()
-}
-
-/// Result of a structured assertion.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AssertResult {
-    pub passed: bool,
-    pub assertion: String,
-    pub query: String,
-    pub actual: serde_json::Value,
-    pub expected: serde_json::Value,
-    pub message: String,
-}
-
-/// A caller-supplied value as a complete JavaScript string literal, quotes
-/// included, for splicing into the script the structured assert route
-/// evaluates.
-///
-/// JSON encoding is the escape. It doubles every backslash, escapes the double
-/// quote and escapes every C0 control character (CR and LF among them), so no
-/// value can end the literal early or leave it unterminated. The two line
-/// terminators JSON leaves raw, U+2028 and U+2029, are legal inside a
-/// JavaScript string literal since ES2019, which made JSON string syntax a
-/// subset of it. [`ui_bridge_expect_text_handler`] encodes its search text the
-/// same way.
-fn js_string_literal(value: &str) -> String {
-    serde_json::Value::from(value).to_string()
-}
-
-/// Build the expression `POST /ui-bridge/control/assert` evaluates in the page.
-///
-/// Pure, so unit tests pin the script without a page or an [`ApiState`]. Every
-/// caller-supplied string (`query`, a string `expected`, `attribute`) enters
-/// the script only through [`js_string_literal`]; `count`'s `expected` is
-/// formatted from an integer. `Err` is the 400 message for an unknown
-/// `query_type` or `assertion`.
-fn build_structured_assert_expression(request: &StructuredAssertRequest) -> Result<String, String> {
-    // Build the JS expression for this assertion
-    let query_js = match request.query_type.as_str() {
-        "css" => format!(
-            "document.querySelectorAll({})",
-            js_string_literal(&request.query)
-        ),
-        "text" => format!(
-            r#"Array.from(document.querySelectorAll('*')).filter(el => el.childNodes.length <= 3 && el.textContent.trim() === {})"#,
-            js_string_literal(&request.query)
-        ),
-        "textContains" => format!(
-            r#"Array.from(document.querySelectorAll('*')).filter(el => el.childNodes.length <= 3 && el.textContent.includes({}))"#,
-            js_string_literal(&request.query)
-        ),
-        _ => {
-            return Err(format!(
-                "Invalid query_type '{}'. Use: css, text, textContains",
-                request.query_type
-            ));
-        }
-    };
-
-    let assertion_js = match request.assertion.as_str() {
-        "exists" => format!(
-            r#"return JSON.stringify({{ found: ({}).length, passed: ({}).length > 0 }})"#,
-            query_js, query_js
-        ),
-        "notExists" => format!(
-            r#"return JSON.stringify({{ found: ({}).length, passed: ({}).length === 0 }})"#,
-            query_js, query_js
-        ),
-        "count" => {
-            let expected = request
-                .expected
-                .as_ref()
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| "assertion 'count' requires an integer `expected`".to_string())?;
-            format!(
-                r#"return JSON.stringify({{ found: ({}).length, passed: ({}).length === {}, expected: {} }})"#,
-                query_js, query_js, expected, expected
-            )
-        }
-        "isVisible" => {
-            format!(
-                r#"var els = {}; var visible = Array.from(els).filter(function(el) {{ var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none'; }}); return JSON.stringify({{ found: els.length, visible: visible.length, passed: visible.length > 0 }})"#,
-                query_js
-            )
-        }
-        "hasText" => {
-            let expected_text = request
-                .expected
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "assertion 'hasText' requires a string `expected`".to_string())?;
-            format!(
-                r#"var els = {}; var texts = Array.from(els).map(el => el.textContent.trim()); var found = texts.some(t => t.includes({})); return JSON.stringify({{ found: els.length, texts: texts.slice(0, 3), passed: found }})"#,
-                query_js,
-                js_string_literal(expected_text)
-            )
-        }
-        "hasClass" => {
-            let expected_class = request
-                .expected
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "assertion 'hasClass' requires a string `expected`".to_string())?;
-            format!(
-                r#"var els = {}; var found = Array.from(els).some(el => el.classList.contains({})); var classes = Array.from(els).slice(0, 3).map(el => Array.from(el.classList).join(' ')); return JSON.stringify({{ found: els.length, classes: classes, passed: found }})"#,
-                query_js,
-                js_string_literal(expected_class)
-            )
-        }
-        "hasAttribute" => {
-            let attr = request
-                .attribute
-                .as_deref()
-                .ok_or_else(|| "assertion 'hasAttribute' requires `attribute`".to_string())?;
-            let expected_val = request.expected.as_ref().and_then(|v| v.as_str());
-            let check = if let Some(val) = expected_val {
-                format!(
-                    "el.getAttribute({}) === {}",
-                    js_string_literal(attr),
-                    js_string_literal(val)
-                )
-            } else {
-                format!("el.hasAttribute({})", js_string_literal(attr))
-            };
-            format!(
-                r#"var els = {}; var found = Array.from(els).some(el => {}); return JSON.stringify({{ found: els.length, passed: found }})"#,
-                query_js, check
-            )
-        }
-        _ => {
-            return Err(format!(
-                "Invalid assertion '{}'. Use: exists, notExists, count, isVisible, hasText, hasClass, hasAttribute",
-                request.assertion
-            ));
-        }
-    };
-
-    // Every arm is a statement list ending in a top-level `return`: this
-    // wrapper's value is what the page hands back. An arm that wraps itself in
-    // its own IIFE computes the result and discards it, so the page returns
-    // `undefined` and the route reports `passed: false` for an element that
-    // matches (coord finding edfbb26a: hasText, hasClass and hasAttribute).
-    Ok(format!("(() => {{ {assertion_js} }})()"))
-}
-
-/// POST /ui-bridge/control/assert
-///
-/// Evaluate a structured UI assertion without writing JavaScript.
-/// Supports CSS selectors and text search with common assertion types.
-/// Returns a structured pass/fail result.
-pub async fn ui_bridge_structured_assert_handler(
-    State(state): State<Arc<ApiState>>,
-    Json(request): Json<StructuredAssertRequest>,
-) -> Result<Json<ApiResponse<AssertResult>>, (StatusCode, Json<ApiResponse<()>>)> {
-    info!(
-        "UI Bridge API: Structured assert ({} {} on '{}')",
-        request.assertion, request.query_type, request.query
-    );
-
-    let full_expr = build_structured_assert_expression(&request)
-        .map_err(|message| (StatusCode::BAD_REQUEST, Json(api_error(message))))?;
-
-    // Use the safe evaluate path
-    let payload = serde_json::json!({ "expression": full_expr });
-
-    match ui_bridge_request_sync(&state, "page_evaluate", payload).await {
-        Ok(data) => {
-            // No verdict is an ERROR, never `passed: false`: a script that
-            // produced no JSON string with a boolean `passed` says nothing
-            // about the UI under test.
-            let no_verdict = |why: &str| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(api_error(format!(
-                        "Assertion '{}' produced no verdict: {}",
-                        request.assertion, why
-                    ))),
-                )
-            };
-            let result_str = super::helpers::evaluate_ipc_value(&data)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| no_verdict("the page returned no string value"))?;
-            let parsed: serde_json::Value = serde_json::from_str(result_str)
-                .map_err(|e| no_verdict(&format!("unparseable result ({})", e)))?;
-            let passed = parsed
-                .get("passed")
-                .and_then(|p| p.as_bool())
-                .ok_or_else(|| no_verdict("result has no boolean `passed`"))?;
-
-            let result = AssertResult {
-                passed,
-                assertion: request.assertion.clone(),
-                query: request.query.clone(),
-                actual: parsed.clone(),
-                expected: request.expected.clone().unwrap_or(serde_json::Value::Null),
-                message: if passed {
-                    format!(
-                        "Assertion '{}' passed for '{}'",
-                        request.assertion, request.query
-                    )
-                } else {
-                    format!(
-                        "Assertion '{}' failed for '{}': {:?}",
-                        request.assertion, request.query, parsed
-                    )
-                },
-            };
-
-            Ok(Json(ApiResponse::success(result)))
-        }
-        Err(e) => {
-            error!("UI Bridge API: structured assert evaluation failed: {}", e);
-            match super::request::wrap_ipc_result(Err(e)) {
-                Err(status_body) => Err(status_body),
-                Ok(_) => unreachable!("wrap_ipc_result(Err) is always an error"),
-            }
-        }
-    }
-}
 
 // ============================================================================
 // Keyboard Shortcuts
@@ -492,7 +247,8 @@ fn batch_execute_bad_request(error: &str, detail: &str) -> (StatusCode, Json<Api
 
 /// Journey ledger choke point (plan
 /// 2026-09-20-ui-bridge-represents-the-users-path-and-the-passage-of-time, M3):
-/// `/control/batch-execute` is ONE `batch_action` (`batch:<n>`) on its first target; an empty batch
+/// `/control/batch-execute` is ONE `batch_action` (`batch:<n>`) on its first target (an
+/// element, or the component action a first `componentAction` step names); an empty batch
 /// records nothing.
 pub async fn ui_bridge_control_batch_execute_handler(
     State(state): State<Arc<ApiState>>,
@@ -592,11 +348,17 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
                 }
             }
 
+            // A `componentAction` step is the body of the component-action
+            // route with its two ids beside it (ui-bridge core's
+            // `controlBatch` grammar). It used to fall into the arm below and
+            // answer "Unknown step type" inside a 200.
+            "componentAction" => run_component_action_step(&state, i, step).await,
+
             unknown => {
                 serde_json::json!({
                     "index": i,
                     "success": false,
-                    "error": format!("Unknown step type: {}", unknown)
+                    "error": unknown_step_error(unknown)
                 })
             }
         };
@@ -618,6 +380,125 @@ async fn ui_bridge_control_batch_execute_handler_dispatch(
         "completed": completed,
         "total": total,
     }))))
+}
+
+/// The grammar of a `/control/batch-execute` step, as the answer to a step this
+/// route cannot run quotes it. The `componentAction` form is ui-bridge core's
+/// own wording ([`super::action_wire::COMPONENT_ACTION_STEP_SHAPE`]).
+fn step_shape() -> String {
+    format!(
+        "{{\"type\":\"action\",\"elementId\":\"<elementId>\",\"action\":\"<action>\",\"params\":{{…}}}} \
+         (also \"element_id\" in place of \"elementId\"), {}, \
+         {{\"type\":\"wait\",\"ms\":<milliseconds>}} or {{\"type\":\"snapshot\"}}",
+        super::action_wire::COMPONENT_ACTION_STEP_SHAPE
+    )
+}
+
+/// The error of a step whose `type` this route does not run. It names the
+/// grammar it does run, so an agent that sends a step kind from another surface
+/// learns the spelling here instead of guessing.
+fn unknown_step_error(step_type: &str) -> String {
+    let shown = if step_type.is_empty() {
+        "(none)"
+    } else {
+        step_type
+    };
+    format!("Unknown step type: {shown}. Expected {}.", step_shape())
+}
+
+/// The code a failed step carries: the answer's own `code` verbatim
+/// (`time_not_frozen`), else the canonical code its `failureDetails.errorCode`
+/// names, as ui-bridge core's `describeInnerFailure` derives it.
+fn failure_code(answer: &serde_json::Value) -> Option<String> {
+    answer
+        .get("code")
+        .and_then(|v| v.as_str())
+        .filter(|code| !code.is_empty())
+        .map(String::from)
+        .or_else(|| super::diagnostics::extract_error_code(answer).map(|c| c.as_str().to_string()))
+}
+
+/// One `componentAction` step's result, in the shape ui-bridge core gives every
+/// step of its `controlBatch`: `{index, type, label?, success, durationMs, data,
+/// error?, code?}`, where `data` is the step's own answer, failed or not.
+/// `answered` is what the step produced: the webview's answer (read strictly: an
+/// answer with no boolean `success` is a failure, never a success), the
+/// refusal that failed the step before anything was dispatched, or a transport
+/// error.
+fn component_action_step_result(
+    index: usize,
+    step: &serde_json::Value,
+    elapsed: std::time::Duration,
+    answered: Result<serde_json::Value, String>,
+) -> serde_json::Value {
+    let (answer, outcome) = match answered {
+        Ok(data) => super::request::normalize_action_result(data),
+        Err(e) => (
+            serde_json::json!({ "success": false, "error": e }),
+            super::request::ActionOutcome::Failed(Some(e)),
+        ),
+    };
+    let mut result = serde_json::json!({
+        "index": index,
+        "type": "componentAction",
+        "success": outcome.succeeded(),
+        "durationMs": elapsed.as_secs_f64() * 1000.0,
+        "data": answer,
+    });
+    if let Some(label) = step.get("label").and_then(|v| v.as_str()) {
+        result["label"] = serde_json::Value::String(label.to_string());
+    }
+    if !outcome.succeeded() {
+        // An empty `error` names nothing, so it takes the fallback as an absent
+        // one does (ui-bridge core's `describeInnerFailure`).
+        let error = outcome
+            .error_message()
+            .filter(|error| !error.is_empty())
+            .unwrap_or_else(|| {
+                format!("batch-execute step {index} (componentAction) failed but supplied no error message.")
+            });
+        result["error"] = serde_json::Value::String(error);
+        if let Some(code) = failure_code(&result["data"]) {
+            result["code"] = serde_json::Value::String(code);
+        }
+    }
+    result
+}
+
+/// Run one `componentAction` step on the runner's own UI. A step the grammar
+/// refuses (no component or action named, a `params` that is not an object, a
+/// tab key of its own) is answered as that step before anything is dispatched
+/// ([`super::action_wire::step_component_action_payload`]).
+async fn run_component_action_step(
+    state: &Arc<ApiState>,
+    index: usize,
+    step: &serde_json::Value,
+) -> serde_json::Value {
+    run_component_action_step_with(index, step, |payload| {
+        ui_bridge_request_sync(state, "execute_component_action", payload)
+    })
+    .await
+}
+
+/// [`run_component_action_step`] over its one call to the webview, `dispatch`,
+/// so a test can count the calls and read what was sent without an `ApiState`.
+/// `dispatch` runs only for a step whose payload the grammar built, and gets
+/// that payload unchanged.
+async fn run_component_action_step_with<D, Fut>(
+    index: usize,
+    step: &serde_json::Value,
+    dispatch: D,
+) -> serde_json::Value
+where
+    D: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    let started = Instant::now();
+    let answered = match super::action_wire::step_component_action_payload(step) {
+        Ok(payload) => dispatch(payload).await,
+        Err(invalid) => Ok(invalid.response(index)),
+    };
+    component_action_step_result(index, step, started.elapsed(), answered)
 }
 
 // ============================================================================
@@ -670,13 +551,14 @@ pub async fn ui_bridge_capabilities_handler() -> Json<ApiResponse<serde_json::Va
                 "batchExecute": {
                     "method": "POST",
                     "path": "/ui-bridge/control/batch-execute",
-                    "description": "Execute mixed action / wait / snapshot steps serially. Unlike `batch`, steps are typed and need not all be element actions.",
+                    "description": "Execute mixed action / componentAction / wait / snapshot steps serially on the runner's own UI. Unlike `batch`, steps are typed and need not all be element actions. A componentAction step is the body of POST /ui-bridge/control/component/:id/action/:actionId with its two ids beside it: a step whose componentId or actionId is not a non-empty string, whose params is neither absent, null nor an object, or that carries a tabId or targetTabId of its own (a step runs in the tab its batch was sent to), fails as that step with code UB-VALIDATION-ERROR and dispatches nothing. Its result is { index, type, label?, success, durationMs, data, error?, code? }, `data` being the action's own answer, and under stop_on_error the batch stops at the first failed step. requestId, timeoutMs and verifyEffect are action params here, as on that route. A connected SDK app takes the same steps at POST /ui-bridge/sdk/control/batch.",
                     "body": {
-                        "actions": "[{ type: 'action'|'wait'|'snapshot', ... }] (alias: `steps`) — REQUIRED; a body carrying neither key is a 400 `steps_missing`, an empty batch must be asked for explicitly as []",
+                        "actions": "[{ type: 'action'|'componentAction'|'wait'|'snapshot', ... }] (alias: `steps`) — REQUIRED; a body carrying neither key is a 400 `steps_missing`, an empty batch must be asked for explicitly as []",
                         "stopOnError": "boolean (default: true) (aliases: `stop_on_error`, `stopOnFailure`)"
                     },
                     "stepShapes": {
                         "action": "{ type: 'action', elementId (alias: `element_id`), action: string | { action, params?, waitOptions?, ... }, params? }",
+                        "componentAction": super::action_wire::COMPONENT_ACTION_STEP_SHAPE,
                         "wait": "{ type: 'wait', ms: number }",
                         "snapshot": "{ type: 'snapshot' }"
                     }
@@ -991,13 +873,36 @@ pub async fn ui_bridge_get_workflows_handler(
 pub async fn ui_bridge_get_element_state_handler(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    use crate::mcp::element_state_projection::{ipc_args_for, StateProjection, REFUSAL_CODE};
     info!("UI Bridge API: Getting element state for {}", id);
+
+    let projection = match StateProjection::from_raw_query(raw.as_deref()) {
+        Ok(p) => p,
+        Err(refusal) => {
+            let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
+                REFUSAL_CODE,
+                StatusCode::BAD_REQUEST,
+                Some(&refusal.message),
+                None,
+                None,
+            );
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error_with_refusal(
+                    refusal.message,
+                    REFUSAL_CODE,
+                    typed,
+                )),
+            ));
+        }
+    };
 
     match ui_bridge_request_sync(
         &state,
         "get_element_state",
-        serde_json::json!({ "elementId": id }),
+        ipc_args_for(projection.as_ref(), &id),
     )
     .await
     {
@@ -1716,7 +1621,7 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
         // Structured assert
         .route(
             "/ui-bridge/control/assert",
-            post(ui_bridge_structured_assert_handler),
+            post(super::structured_assert::ui_bridge_structured_assert_handler),
         )
         // Keyboard shortcuts
         .route(
@@ -1990,8 +1895,15 @@ mod pong_provenance_tests {
 
 #[cfg(test)]
 mod batch_execute_request_tests {
-    use super::{batch_stop_on_error, resolve_batch_steps};
+    use super::{
+        batch_stop_on_error, component_action_step_result, resolve_batch_steps,
+        run_component_action_step_with, unknown_step_error,
+    };
+    use crate::mcp::ui_bridge::action_wire::{
+        step_component_action_payload, COMPONENT_ACTION_STEP_SHAPE,
+    };
     use serde_json::json;
+    use std::time::Duration;
 
     #[test]
     fn reads_the_canonical_actions_key() {
@@ -2060,335 +1972,374 @@ mod batch_execute_request_tests {
     fn a_non_bool_flag_falls_back_to_the_default() {
         assert!(batch_stop_on_error(&json!({"stop_on_error": "no"})));
     }
-}
 
-#[cfg(test)]
-mod structured_assert_script_tests {
-    //! `POST /ui-bridge/control/assert` splices caller values into a script
-    //! that runs in the runner's own webview. These pin that every spliced
-    //! value enters as a JS string literal it cannot end: the backslash
-    //! doubled, the quote escaped, CR and LF escaped. Coord finding
-    //! 5527320e: the route escaped the quote ONLY, so a backslash before a
-    //! quote turned that quote into the end of the literal.
-
-    use super::{build_structured_assert_expression, StructuredAssertRequest};
-    use serde_json::json;
-
-    /// One caller value, the literal it must become, and what that literal
-    /// looks like when it ends early.
-    struct Case {
-        name: &'static str,
-        /// The value as the caller sends it.
-        value: &'static str,
-        /// The JS string literal it must become, quotes included.
-        escaped: &'static str,
-        /// The literal ending early, ANCHORED at its opening quote. The bare
-        /// tail of an early close (`\\'),fetch(`) also occurs inside a
-        /// correctly escaped `\\\'`, so unanchored it cannot tell a broken
-        /// escape from a sound one.
-        early_close: &'static str,
-    }
-
-    const CASES: &[Case] = &[
-        // The old escape turned `'` into `\'` and kept the backslash, so the
-        // script read `'*\\'`: an escaped backslash, then a quote that ENDED
-        // the literal, and the rest of the value ran as code.
-        Case {
-            name: "backslash before a single quote",
-            value: r"*\'),fetch('/x'),document.querySelectorAll('*",
-            escaped: r#""*\\'),fetch('/x'),document.querySelectorAll('*""#,
-            early_close: r"'*\\'),fetch(",
-        },
-        // The same attack aimed at a double-quoted literal.
-        Case {
-            name: "backslash before a double quote",
-            value: r#"*\"),fetch("/x"),document.querySelectorAll("*"#,
-            escaped: r#""*\\\"),fetch(\"/x\"),document.querySelectorAll(\"*""#,
-            early_close: r#""*\\"),fetch("#,
-        },
-        Case {
-            name: "bare quotes",
-            value: r#"say "hi" it's"#,
-            escaped: r#""say \"hi\" it's""#,
-            early_close: r#""say "hi"#,
-        },
-        // Unescaped, a trailing backslash escapes the closing quote, and the
-        // literal runs on into the rest of the script.
-        Case {
-            name: "trailing backslash",
-            value: r"div\",
-            escaped: r#""div\\""#,
-            early_close: r#""div\""#,
-        },
-        // A raw line break inside a JS string literal is a SyntaxError.
-        Case {
-            name: "line terminators",
-            value: "a\r\nb",
-            escaped: r#""a\r\nb""#,
-            early_close: "\"a\r",
-        },
-    ];
-
-    /// The script for a request body as a caller sends it: camelCase, through
-    /// serde, so the test reads the field names the route actually receives.
-    fn script(body: serde_json::Value) -> String {
-        let request: StructuredAssertRequest =
-            serde_json::from_value(body).expect("the request body deserializes");
-        build_structured_assert_expression(&request).expect("a known query type and assertion")
-    }
-
-    /// Every case at ONE splice point. `before` and `after` are the script
-    /// text on either side of the literal, so the escaped value is found where
-    /// the route splices it and nowhere else counts. Names every failing case
-    /// rather than stopping at the first.
-    fn assert_each_case_spliced_escaped(
-        script_for: impl Fn(&str) -> String,
-        before: &str,
-        after: &str,
-    ) {
-        let failures: Vec<String> = CASES
-            .iter()
-            .filter_map(|case| {
-                let script = script_for(case.value);
-                let escaped = case.escaped;
-                let at_splice = format!("{before}{escaped}{after}");
-                if !script.contains(&at_splice) {
-                    Some(format!("{}: `{at_splice}` is not in `{script}`", case.name))
-                } else if script.contains(case.early_close) {
-                    Some(format!(
-                        "{}: the literal ends early ({:?}) in `{script}`",
-                        case.name, case.early_close
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(
-            failures.is_empty(),
-            "{} of {} cases are not spliced as an escaped literal:\n{}",
-            failures.len(),
-            CASES.len(),
-            failures.join("\n")
-        );
-    }
-
-    #[test]
-    fn a_css_query_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| script(json!({"query": v, "queryType": "css", "assertion": "exists"})),
-            "document.querySelectorAll(",
-            ")",
-        );
-    }
-
-    #[test]
-    fn a_text_query_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| script(json!({"query": v, "queryType": "text", "assertion": "exists"})),
-            "el.textContent.trim() === ",
-            ")",
-        );
-    }
-
-    #[test]
-    fn a_text_contains_query_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| script(json!({"query": v, "queryType": "textContains", "assertion": "exists"})),
-            "el.textContent.includes(",
-            "))",
-        );
-    }
-
-    #[test]
-    fn a_has_text_expected_value_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| script(json!({"query": "p", "assertion": "hasText", "expected": v})),
-            "t.includes(",
-            ")",
-        );
-    }
-
-    #[test]
-    fn a_has_class_expected_value_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| script(json!({"query": "p", "assertion": "hasClass", "expected": v})),
-            "el.classList.contains(",
-            ")",
-        );
-    }
-
-    /// `attribute` alone: the presence check.
-    #[test]
-    fn a_has_attribute_name_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| script(json!({"query": "p", "assertion": "hasAttribute", "attribute": v})),
-            "el.hasAttribute(",
-            ")",
-        );
-    }
-
-    /// `attribute` beside an `expected` value: two literals in one check.
-    /// Under the quote-only escape, a trailing backslash on the attribute
-    /// escaped its closing quote, the expected value's opening quote ended
-    /// the attribute literal instead, and the expected value ran as code.
-    #[test]
-    fn a_has_attribute_name_compared_to_a_value_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| {
-                script(json!({
-                    "query": "p",
-                    "assertion": "hasAttribute",
-                    "attribute": v,
-                    "expected": "Tip",
-                }))
-            },
-            "el.getAttribute(",
-            r#") === "Tip""#,
-        );
-    }
-
-    #[test]
-    fn a_has_attribute_expected_value_is_spliced_as_an_escaped_literal() {
-        assert_each_case_spliced_escaped(
-            |v| {
-                script(json!({
-                    "query": "p",
-                    "assertion": "hasAttribute",
-                    "attribute": "title",
-                    "expected": v,
-                }))
-            },
-            r#"el.getAttribute("title") === "#,
-            ");",
-        );
-    }
-}
-
-#[cfg(test)]
-mod structured_assert_result_tests {
-    //! The assert route returns the value of its outer
-    //! `(() => { … })()` wrapper. Each arm must therefore END in a top-level
-    //! `return`; an arm that is itself an IIFE has its result discarded, the
-    //! page returns `undefined`, and the route reports `passed: false` even
-    //! when the element matches. Coord finding edfbb26a: hasText, hasClass and
-    //! hasAttribute were each such an IIFE, so they could never pass.
-
-    use super::{build_structured_assert_expression, StructuredAssertRequest};
-    use serde_json::json;
-
-    const WRAPPER_OPEN: &str = "(() => { ";
-    const WRAPPER_CLOSE: &str = " })()";
-
-    /// Every assertion the route accepts, as a caller would send it.
-    fn every_assertion() -> Vec<(&'static str, serde_json::Value)> {
-        vec![
-            ("exists", json!({ "query": ".x", "assertion": "exists" })),
-            (
-                "notExists",
-                json!({ "query": ".x", "assertion": "notExists" }),
-            ),
-            (
-                "count",
-                json!({ "query": ".x", "assertion": "count", "expected": 2 }),
-            ),
-            (
-                "isVisible",
-                json!({ "query": ".x", "assertion": "isVisible" }),
-            ),
-            (
-                "hasText",
-                json!({ "query": ".x", "assertion": "hasText", "expected": "Save" }),
-            ),
-            (
-                "hasClass",
-                json!({ "query": ".x", "assertion": "hasClass", "expected": "active" }),
-            ),
-            (
-                "hasAttribute",
-                json!({ "query": ".x", "assertion": "hasAttribute", "attribute": "title" }),
-            ),
-            (
-                "hasAttribute with a value",
-                json!({ "query": ".x", "assertion": "hasAttribute", "attribute": "title", "expected": "Tip" }),
-            ),
-        ]
-    }
-
-    #[test]
-    fn every_assertion_arm_returns_its_result_from_the_outer_wrapper() {
-        let mut failures = Vec::new();
-        for (name, body) in every_assertion() {
-            let request: StructuredAssertRequest =
-                serde_json::from_value(body).expect("the request body deserializes");
-            let script = build_structured_assert_expression(&request)
-                .expect("a known query type and assertion");
-            let Some(arm) = script
-                .strip_prefix(WRAPPER_OPEN)
-                .and_then(|rest| rest.strip_suffix(WRAPPER_CLOSE))
-            else {
-                failures.push(format!(
-                    "{name}: not wrapped in `(() => {{ … }})()`: {script}"
-                ));
-                continue;
-            };
-            // An arm that opens with `(` is an expression statement, typically
-            // its own IIFE, whose value the wrapper throws away.
-            if arm.trim_start().starts_with('(') {
-                failures.push(format!(
-                    "{name}: the arm is an expression whose value is discarded: {arm}"
-                ));
-            }
-            // The arm's last statement is the `return` the wrapper hands back.
-            let last_statement = arm
-                .trim_end()
-                .trim_end_matches(';')
-                .rsplit("; ")
-                .next()
-                .unwrap_or("");
-            if !last_statement.starts_with("return JSON.stringify(") {
-                failures.push(format!(
-                    "{name}: the arm does not end in `return JSON.stringify(…)`: {arm}"
-                ));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    #[test]
-    fn a_missing_required_field_is_refused_not_defaulted() {
-        for (name, body) in [
-            (
-                "hasText no expected",
-                json!({ "query": ".x", "assertion": "hasText" }),
-            ),
-            (
-                "hasClass no expected",
-                json!({ "query": ".x", "assertion": "hasClass" }),
-            ),
-            (
-                "count non-integer",
-                json!({ "query": ".x", "assertion": "count", "expected": "2" }),
-            ),
-            (
-                "hasAttribute no attribute",
-                json!({ "query": ".x", "assertion": "hasAttribute" }),
-            ),
+    /// The manifest was the only in-repo description of this route's body, and
+    /// it listed three step kinds. A `componentAction` step fell into the
+    /// `unknown =>` arm and answered "Unknown step type" inside a 200, so it is
+    /// named here beside the other step shapes, in ui-bridge core's own words:
+    /// the two ids, the request half it forwards and the route it is the body
+    /// of. The refusal and the SDK route that takes the same body are in the
+    /// description.
+    #[tokio::test]
+    async fn the_manifest_documents_the_component_action_step() {
+        let axum::Json(manifest) = super::ui_bridge_capabilities_handler().await;
+        let data = manifest.data.expect("the manifest carries data");
+        let batch = data
+            .pointer("/categories/control/batchExecute")
+            .expect("the manifest lists batch-execute");
+        let shape = batch
+            .pointer("/stepShapes/componentAction")
+            .and_then(|v| v.as_str())
+            .expect("batch-execute documents a `componentAction` step shape");
+        for needle in [
+            r#"{"type":"componentAction","componentId":"<componentId>","actionId":"<actionId>","params":{…}}"#,
+            r#"(also "requestId", "timeoutMs" and "verifyEffect" beside "params", as on POST /control/component/:id/action/:actionId)"#,
         ] {
-            let request: StructuredAssertRequest =
-                serde_json::from_value(body).expect("deserializes");
+            assert!(shape.contains(needle), "{needle} missing from: {shape}");
+        }
+        let description = batch
+            .pointer("/description")
+            .and_then(|v| v.as_str())
+            .expect("batch-execute carries a description");
+        for needle in [
+            "componentAction",
+            "UB-VALIDATION-ERROR",
+            "POST /ui-bridge/sdk/control/batch",
+            // A tab key on the step is refused, and the description says why.
+            "tabId or targetTabId of its own",
+            "a step runs in the tab its batch was sent to",
+        ] {
             assert!(
-                build_structured_assert_expression(&request).is_err(),
-                "{name} must be refused"
+                description.contains(needle),
+                "{needle} missing from: {description}"
             );
         }
+        let actions = batch
+            .pointer("/body/actions")
+            .and_then(|v| v.as_str())
+            .expect("batch-execute documents its `actions` body key");
+        assert!(actions.contains("componentAction"), "{actions}");
+    }
+
+    /// The handler needs an `ApiState` with a Tauri app handle, so this guards
+    /// its source, as `action_wire`'s element-route guard does. The step match
+    /// has a `componentAction` arm that hands the step to the one runner of it;
+    /// that runner sends exactly the payload its seam is given as
+    /// `execute_component_action`, and the seam builds that payload with
+    /// `action_wire::step_component_action_payload` BEFORE anything is
+    /// dispatched (so a refused step reaches no UI) and answers a refusal as the
+    /// step's own answer. What the seam does with a refused step is run, not
+    /// scanned, by `a_step_carrying_a_tab_key_is_refused_and_never_routed`.
+    /// Whitespace is dropped before anything is matched, so a rustfmt re-wrap of
+    /// a call changes neither verdict.
+    #[test]
+    fn the_component_action_arm_runs_through_the_wire_helper() {
+        const SRC: &str = include_str!("capabilities.rs");
+        let flat = |text: &str| -> String { text.split_whitespace().collect() };
+        let start = SRC
+            .find("async fn ui_bridge_control_batch_execute_handler_dispatch(")
+            .expect("the batch-execute dispatch fn is present");
+        let rest = SRC.get(start..).expect("`find` returns a char boundary");
+        // Structural end: the first closing brace at column 0.
+        let end = rest.find("\n}\n").expect("the handler ends");
+        let handler = rest.get(..end).expect("`find` returns a char boundary");
+        let arm_start = handler.find("\"componentAction\" =>").expect(
+            "the step match has no `componentAction` arm, so the `unknown =>` arm answers \
+             \"Unknown step type\"",
+        );
+        let after_arm = handler.get(arm_start..).expect("a char boundary");
+        let arm_end = after_arm
+            .find("unknown =>")
+            .expect("`unknown =>` follows the arm");
+        let arm = flat(after_arm.get(..arm_end).expect("a char boundary"));
+        assert!(
+            arm.contains("run_component_action_step(&state,i,step)"),
+            "the arm hands the step to its runner: {arm}"
+        );
+
+        // The anchors are assembled, so this test's own text cannot satisfy them
+        // when a runner is absent. The wrapper's anchor ends at `(`, which the
+        // seam's `<` does not match.
+        let wrapper_anchor = ["async fn ", "run_component_action_step", "("].concat();
+        let wrapper_start = SRC
+            .find(&wrapper_anchor)
+            .expect("`run_component_action_step` is the one runner of the step");
+        let wrapper_rest = SRC.get(wrapper_start..).expect("a char boundary");
+        let wrapper_end = wrapper_rest.find("\n}\n").expect("the runner ends");
+        let wrapper = flat(wrapper_rest.get(..wrapper_end).expect("a char boundary"));
+        assert!(
+            wrapper.contains("run_component_action_step_with(index,step,"),
+            "the runner hands the step to its seam: {wrapper}"
+        );
+        assert!(
+            wrapper.contains(
+                &[
+                    "ui_bridge_request_sync(state,\"execute_component_action\",",
+                    "payload)",
+                ]
+                .concat()
+            ),
+            "the runner sends the seam's payload, unchanged, as `execute_component_action`: {wrapper}"
+        );
+
+        let seam_anchor = ["async fn ", "run_component_action_step_with", "<"].concat();
+        let seam_start = SRC
+            .find(&seam_anchor)
+            .expect("`run_component_action_step_with` is the seam of the runner");
+        let seam_rest = SRC.get(seam_start..).expect("a char boundary");
+        let seam_end = seam_rest.find("\n}\n").expect("the seam ends");
+        let seam = flat(seam_rest.get(..seam_end).expect("a char boundary"));
+        let build = seam
+            .find(
+                &[
+                    "super::action_wire::",
+                    "step_component_action_payload",
+                    "(step)",
+                ]
+                .concat(),
+            )
+            .expect("the seam builds its payload with the action_wire helper");
+        let dispatch = seam
+            .find("dispatch(payload)")
+            .expect("the seam dispatches the helper's payload, unchanged");
+        assert!(
+            build < dispatch,
+            "a step the grammar refuses is refused before the first IPC call"
+        );
+        assert!(
+            seam.contains(&["Err(invalid)=>", "Ok(invalid.response(index))"].concat()),
+            "a refused step answers with its typed refusal and dispatches nothing: {seam}"
+        );
+    }
+
+    /// A step this route cannot run says what it can run, so an agent that
+    /// sends a step kind from another surface learns the spelling here.
+    #[test]
+    fn an_unknown_step_names_the_grammar_this_route_runs() {
+        let error = unknown_step_error("click");
+        assert!(
+            error.starts_with("Unknown step type: click. Expected "),
+            "{error}"
+        );
+        for needle in [
+            "\"type\":\"action\"",
+            "\"type\":\"wait\"",
+            "\"type\":\"snapshot\"",
+            COMPONENT_ACTION_STEP_SHAPE,
+        ] {
+            assert!(error.contains(needle), "{needle} missing from: {error}");
+        }
+        assert!(
+            unknown_step_error("").starts_with("Unknown step type: (none). Expected "),
+            "a step with no `type` is not shown as an empty name"
+        );
+    }
+
+    /// The step's result is the one core's `controlBatch` gives every step.
+    #[test]
+    fn a_successful_component_action_step_reports_its_own_answer() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a", "label": "advance"});
+        let answer = json!({"success": true, "data": {"frame": 3}});
+        let result =
+            component_action_step_result(2, &step, Duration::from_micros(1500), Ok(answer.clone()));
+        assert_eq!(result["index"], json!(2));
+        assert_eq!(result["type"], json!("componentAction"));
+        assert_eq!(result["label"], json!("advance"));
+        assert_eq!(result["success"], json!(true));
+        let duration = result["durationMs"]
+            .as_f64()
+            .expect("a step reports how long it took, in milliseconds");
+        assert!(
+            (duration - 1.5).abs() < 1e-9,
+            "1500us is 1.5 ms, got {duration}"
+        );
+        assert_eq!(result["data"], answer);
+        assert!(
+            result.get("error").is_none() && result.get("code").is_none(),
+            "{result}"
+        );
     }
 
     #[test]
-    fn a_misspelled_key_is_refused_by_deserialization() {
-        let r = serde_json::from_value::<StructuredAssertRequest>(
-            json!({ "query": ".x", "assertion": "exists", "queryTyp": "text" }),
+    fn a_refused_action_fails_the_step_with_its_own_answer_and_code() {
+        let step = json!({"type": "componentAction", "componentId": "scene:city", "actionId": "camera.set"});
+        let answer = json!({
+            "success": false,
+            "error": "scene time is not frozen",
+            "code": "time_not_frozen",
+            "details": {"frame": 4},
+        });
+        let result = component_action_step_result(0, &step, Duration::ZERO, Ok(answer.clone()));
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(result["error"], json!("scene time is not frozen"));
+        assert_eq!(result["code"], json!("time_not_frozen"));
+        assert_eq!(
+            result["data"], answer,
+            "the FULL answer rides on a failure too"
         );
-        assert!(r.is_err());
+        assert!(result.get("label").is_none(), "{result}");
+    }
+
+    #[test]
+    fn a_failure_with_no_code_of_its_own_gets_the_canonical_one_its_error_code_names() {
+        let step = json!({"type": "componentAction", "componentId": "nope", "actionId": "a"});
+        let answer = json!({
+            "success": false,
+            "error": "Component not found: nope",
+            "failureDetails": {"errorCode": "ELEMENT_NOT_FOUND"},
+        });
+        let result = component_action_step_result(0, &step, Duration::ZERO, Ok(answer));
+        assert_eq!(result["code"], json!("UB-ELEM-NOT-FOUND"));
+    }
+
+    #[test]
+    fn an_answer_with_no_boolean_success_is_not_a_success() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+        let result =
+            component_action_step_result(0, &step, Duration::ZERO, Ok(json!({"frame": 3})));
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(
+            result["data"]["success"],
+            json!(false),
+            "normalised, so no later reader re-reads it as success"
+        );
+        assert_eq!(
+            result["error"],
+            json!(crate::mcp::ui_bridge::request::INDETERMINATE_ACTION_ERROR)
+        );
+    }
+
+    #[test]
+    fn a_failure_that_names_no_error_still_says_which_step_failed() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+        let result =
+            component_action_step_result(4, &step, Duration::ZERO, Ok(json!({"success": false})));
+        assert_eq!(
+            result["error"],
+            json!("batch-execute step 4 (componentAction) failed but supplied no error message.")
+        );
+        // An empty `error` names nothing either.
+        let empty = component_action_step_result(
+            5,
+            &step,
+            Duration::ZERO,
+            Ok(json!({"success": false, "error": ""})),
+        );
+        assert_eq!(
+            empty["error"],
+            json!("batch-execute step 5 (componentAction) failed but supplied no error message.")
+        );
+    }
+
+    #[test]
+    fn a_transport_error_fails_the_step() {
+        let step = json!({"type": "componentAction", "componentId": "c", "actionId": "a"});
+        let result = component_action_step_result(
+            1,
+            &step,
+            Duration::ZERO,
+            Err("UI Bridge request timed out".to_string()),
+        );
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(result["error"], json!("UI Bridge request timed out"));
+        assert_eq!(
+            result["data"],
+            json!({"success": false, "error": "UI Bridge request timed out"})
+        );
+        assert!(result.get("code").is_none(), "{result}");
+    }
+
+    /// A refused step is a failed step with code `UB-VALIDATION-ERROR`, core's
+    /// `invalidAnswer` as its data, and the grammar in its error.
+    #[test]
+    fn a_refused_step_fails_as_that_step_with_the_validation_code() {
+        let step = json!({"type": "componentAction", "label": "go", "actionId": "a"});
+        let invalid = step_component_action_payload(&step).expect_err("no componentId");
+        let result =
+            component_action_step_result(3, &step, Duration::ZERO, Ok(invalid.response(3)));
+        assert_eq!(result["index"], json!(3));
+        assert_eq!(result["type"], json!("componentAction"));
+        assert_eq!(result["label"], json!("go"));
+        assert_eq!(result["success"], json!(false));
+        assert_eq!(result["code"], json!("UB-VALIDATION-ERROR"));
+        assert_eq!(
+            result["data"]["failureDetails"]["errorCode"],
+            json!("INVALID_REQUEST")
+        );
+        let error = result["error"].as_str().expect("an error string");
+        assert!(
+            error.contains("\"componentId\" is missing")
+                && error.contains(COMPONENT_ACTION_STEP_SHAPE),
+            "{error}"
+        );
+    }
+
+    /// A step that carries a tab key of its own is answered as that step and
+    /// never routed: the one call to the webview is not made, so the action
+    /// ran in neither the batch's tab nor the one the key names. The control
+    /// is the same step without the key, which IS routed, once, with exactly
+    /// the payload the grammar builds, so a count of zero is not a harness that
+    /// never counts.
+    #[tokio::test]
+    async fn a_step_carrying_a_tab_key_is_refused_and_never_routed() {
+        let step = |keys: serde_json::Value| {
+            let mut step = json!({
+                "type": "componentAction", "label": "go",
+                "componentId": "scene:city", "actionId": "camera.set",
+                "params": {"tabId": "dropped", "n": 1},
+            });
+            for (key, value) in keys.as_object().expect("an object of step keys") {
+                step[key] = value.clone();
+            }
+            step
+        };
+
+        let control = step(json!({}));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = run_component_action_step_with(4, &control, |payload| {
+            sent.borrow_mut().push(payload);
+            async { Ok(json!({"success": true, "data": {"ran": true}})) }
+        })
+        .await;
+        assert_eq!(
+            sent.into_inner(),
+            vec![json!({
+                "componentId": "scene:city", "actionId": "camera.set", "params": {"n": 1},
+            })],
+            "a step with no tab key of its own is routed once, without the tab key inside `params`"
+        );
+        assert_eq!(result["success"], json!(true), "{result}");
+
+        for keys in [
+            json!({"tabId": "t"}),
+            json!({"targetTabId": "u"}),
+            json!({"tabId": "t", "targetTabId": "u"}),
+            json!({"tabId": null}),
+            json!({"targetTabId": null}),
+        ] {
+            let tabbed = step(keys);
+            let calls = std::cell::Cell::new(0_u32);
+            let result = run_component_action_step_with(4, &tabbed, |_payload| {
+                calls.set(calls.get() + 1);
+                async { Ok(json!({"success": true, "data": {"ran": true}})) }
+            })
+            .await;
+            assert_eq!(calls.get(), 0, "{tabbed}: the action must never be routed");
+            assert_eq!(result["index"], json!(4), "{tabbed}");
+            assert_eq!(result["type"], json!("componentAction"), "{tabbed}");
+            assert_eq!(result["label"], json!("go"), "{tabbed}");
+            assert_eq!(result["success"], json!(false), "{tabbed}: {result}");
+            assert_eq!(result["code"], json!("UB-VALIDATION-ERROR"), "{tabbed}");
+            assert_eq!(
+                result["data"]["failureDetails"]["errorCode"],
+                json!("INVALID_REQUEST"),
+                "{tabbed}"
+            );
+            let error = result["error"].as_str().expect("an error string");
+            assert!(
+                error.contains("is not accepted on a componentAction step: a step runs in the tab its batch was sent to"),
+                "{tabbed}: {error}"
+            );
+        }
     }
 }

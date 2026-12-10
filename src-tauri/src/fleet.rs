@@ -1475,19 +1475,17 @@ pub fn spawn_budget_republisher(role: MachineRole) {
             // same gated loop — no timer or gate of its own. Rebuilt per
             // supervised run; its durable state lives on disk.
             let mut reporter = computer::Reporter::new();
-            // The pressure-stop switch as SET, from this loop's first moment;
-            // `flush` re-reads it every tick and discards the queue when off.
-            crate::pressure_stop::refresh_enabled_from_settings();
+            // Pressure stops are NOT delivered here: they are per-instance, so
+            // `pressure_stop::spawn_flusher` runs on every instance, ungated.
             loop {
                 tokio::time::sleep(resource_sample::jittered_sleep(sample_secs)).await;
                 hb.tick();
 
                 // Observation lane: best-effort, never retried, never fatal.
-                resource_sample::publish_once().await;
-                // Pressure-stop events the resource guard queued since the
-                // last tick (plan 2026-11-24-pressure-stops-record-box-stats-
-                // in-coord Phase 3): one batch, same gate, same cadence.
-                crate::pressure_stop::flush().await;
+                // A kill tick adds at most 3 s + 5 s here: the reporter waits
+                // out its journal lookahead, then reads under a 5 s deadline
+                // (`slice_oom::collect_from`).
+                let _ = resource_sample::publish_once().await;
                 reporter.tick().await;
 
                 // The CI node sizes its concurrency from coord's capacity
@@ -1989,7 +1987,48 @@ fn host_capabilities() -> Vec<String> {
     caps.extend(computer::gpu::capability_tokens(
         computer::gpu::host_gpus_for_capabilities().as_deref(),
     ));
+    caps.extend(acp_agent_capabilities(
+        &crate::settings::get_ai_settings().acp_agents,
+        |program| crate::acp_session::resolve_program(program).is_some(),
+    ));
     caps
+}
+
+/// Prefix of the ACP-agent capability token: one `acp:<id>` per `acp_agents`
+/// entry this runner can actually launch.
+///
+/// The spelling is frozen like [`WEBVIEW_RUNTIME_CAPABILITY`]: coord derives
+/// `required_capabilities += ["acp:<id>"]` from a continuation's
+/// `harness: {"acp": "<id>"}` and places it only on a device advertising that
+/// token, so a respelling silently un-places every ACP continuation, with
+/// nothing red on either side.
+pub const ACP_AGENT_CAPABILITY_PREFIX: &str = "acp:";
+
+/// `acp:<id>` for every `acp_agents` entry whose program `launchable` accepts
+/// (plan `2026-11-13-acp-client-lane-for-acp-native-clis`, Design decision 3).
+///
+/// Pure over the settings map and the probe, like [`build_host_capabilities`];
+/// kept out of that function only because it takes the whole map and the probe,
+/// which would change twelve unrelated call sites. An id that cannot be spelled
+/// as a capability token (empty, or carrying whitespace, `:` or a comma) is
+/// never advertised — it could not be asked for either, since coord splits
+/// `key:value` — and an entry whose program does not resolve is not advertised:
+/// a device that cannot launch the agent must not be placed work for it.
+fn acp_agent_capabilities(
+    agents: &std::collections::BTreeMap<String, crate::settings::AcpAgentSettings>,
+    launchable: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|(id, cfg)| {
+            !id.is_empty()
+                && !id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ':' || c == ',' || c.is_control())
+                && launchable(&cfg.program)
+        })
+        .map(|(id, _)| format!("{ACP_AGENT_CAPABILITY_PREFIX}{id}"))
+        .collect()
 }
 
 /// [`host_capabilities`] minus the image probe, from the probes' results:
@@ -3699,6 +3738,17 @@ struct HeartbeatPayload {
     /// block coord refuses is dropped without failing the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     github_user_budget: Option<crate::github_budget::UserBudgetReport>,
+    /// Is `app-rt` starved RIGHT NOW (`runtime_lag::app_runtime_starved()`)?
+    /// Plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3: this heartbeat runs on `fleet-hb-rt`, a runtime of its own, so
+    /// it is the one off-box path that can carry `true` WHILE `app-rt` is
+    /// starved (the relay heartbeat runs on `app-rt` and carries only the
+    /// post-hoc history). Omitted when UNKNOWN (probe not registered, or
+    /// `app-rt` never ticked). Additive: coord's `DeviceRegisterRequest`
+    /// ignores a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_runtime_starved: Option<bool>,
 }
 
 /// Suppress serializing the field when it's the default. Keeps the
@@ -4005,6 +4055,7 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
         main_sha,
         commits_behind,
         github_user_budget: crate::github_budget::user_budget_report(),
+        app_runtime_starved: qontinui_runner_lib::runtime_lag::app_runtime_starved(),
     };
     let url = format!("{base}/coord/devices/register");
 
@@ -8346,6 +8397,9 @@ mod tests {",
             repo_allowlist: Vec::new(),
             min_free_disk_gb: 50,
             canonical_converge: false,
+            last_directive_id: None,
+            last_directive_requested_at: None,
+            local_edited_at: None,
         }
     }
 
@@ -9235,8 +9289,18 @@ mod tests {",
     /// per host so we only assert the function returns a `bool`. This
     /// also exercises the cache-fill path (first call) + cache-hit path
     /// (second call) without spawning twice.
+    ///
+    /// Runs inside an [`crate::test_env::IsolatedAmbient`]: an npm-installed
+    /// `claude` is a `node` image, so its `--version` child is a JS-runtime
+    /// candidate to the registry read behind `PaneLook::take_fresh`, which
+    /// sweeps that pid's inherited `CLAUDE_CONFIG_DIR`
+    /// (`session::npm_claude_fixture`). `PATH` is untouched, so the sandbox
+    /// changes which `claude` the probe finds only for a launcher that
+    /// resolves its target through `HOME` (a version-manager shim) — and this
+    /// test asserts cache stability, not the answer.
     #[test]
     fn claude_code_probe_smoke() {
+        let _ambient = crate::test_env::isolated_ambient();
         // Clear any inherited cache state from earlier tests in the
         // same process.
         if let Ok(mut g) = CLAUDE_PROBE_CACHE.lock() {
@@ -9274,6 +9338,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9302,6 +9367,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget,
+            app_runtime_starved: None,
         };
         let absent = serde_json::to_value(payload(None)).unwrap();
         assert!(
@@ -9354,6 +9420,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9385,6 +9452,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9414,6 +9482,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9449,6 +9518,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9485,6 +9555,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body0 = serde_json::to_value(&p0).unwrap();
         assert!(
@@ -9560,6 +9631,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9601,6 +9673,7 @@ mod tests {",
             main_sha: Some("dc7aa9c5aaaabbbbccccddddeeeeffff00001111".into()),
             commits_behind: Some(4),
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9652,6 +9725,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9823,6 +9897,7 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
         }
     }
 
@@ -13501,5 +13576,63 @@ mod checkout_root_tests {
             super::is_checkout_root(&linked),
             "a .git file marks a linked worktree"
         );
+    }
+}
+
+#[cfg(test)]
+mod acp_agent_capability_tests {
+    use super::*;
+    use crate::settings::AcpAgentSettings;
+    use std::collections::BTreeMap;
+
+    fn agent(program: &str) -> AcpAgentSettings {
+        AcpAgentSettings {
+            program: program.to_string(),
+            args: vec!["--acp".to_string()],
+            env_account_var: None,
+        }
+    }
+
+    #[test]
+    fn a_token_is_advertised_only_for_a_program_that_resolves() {
+        let agents = BTreeMap::from([
+            ("gemini".to_string(), agent("gemini")),
+            ("opencode".to_string(), agent("opencode-not-installed")),
+        ]);
+        let caps = acp_agent_capabilities(&agents, |p| p == "gemini");
+        assert_eq!(caps, vec!["acp:gemini".to_string()]);
+        // Anti-vacuity: with everything resolvable, both appear.
+        let all = acp_agent_capabilities(&agents, |_| true);
+        assert_eq!(
+            all,
+            vec!["acp:gemini".to_string(), "acp:opencode".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_acp_agents_advertises_nothing() {
+        assert!(acp_agent_capabilities(&BTreeMap::new(), |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_a_capability_token_is_never_advertised() {
+        let agents = BTreeMap::from([
+            ("has space".to_string(), agent("x")),
+            ("has:colon".to_string(), agent("x")),
+            ("a,b".to_string(), agent("x")),
+            (String::new(), agent("x")),
+            ("fine-1.0_x".to_string(), agent("x")),
+        ]);
+        assert_eq!(
+            acp_agent_capabilities(&agents, |_| true),
+            vec!["acp:fine-1.0_x".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_prefix_spelling_is_frozen() {
+        // Coord derives `required_capabilities` from the continuation's
+        // `harness` using this exact prefix.
+        assert_eq!(ACP_AGENT_CAPABILITY_PREFIX, "acp:");
     }
 }

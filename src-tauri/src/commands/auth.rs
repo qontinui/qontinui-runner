@@ -209,7 +209,7 @@ fn no_bearer_error(reason: BearerReason) -> AppError {
 pub(crate) async fn web_backend_user_bearer_classified(
     auth_manager: &AuthManager,
 ) -> Result<String, BearerReason> {
-    let (bearer, class) = refresh_cognito_bearer(auth_manager).await;
+    let (bearer, class) = refresh_cognito_bearer(auth_manager, false).await;
     bearer_reason_code(bearer.as_deref(), class)
 }
 
@@ -1144,6 +1144,12 @@ pub struct CognitoSignInResponse {
     pub tenant_id: Option<String>,
     /// The paired device id.
     pub device_id: String,
+    /// `true` only when secure storage holds the device machine key (`dmk_`)
+    /// the pair returned, confirmed by read-back
+    /// (`pair::PairingPersisted::dmk_stored`). The same observable the
+    /// pair-code door (`redeem_pair_code`) and the CLI door
+    /// (`qontinui_profile device pair`) report.
+    pub dmk_stored: bool,
 }
 
 /// Sign in to the runner with a **Cognito** account via RFC 8252 (system
@@ -1287,8 +1293,9 @@ async fn cognito_sign_in_impl(
 ///   4. Binds device→user via the existing web-backend `pair-cli` flow,
 ///      presenting the Cognito access token + `sub`.
 ///   5. Persists the minted coord device JWT + paired-user file.
-///   6. Promotes the runner to Tier 2, stages the backend URL, and kicks the
-///      cloud relay + device-JWT refresher.
+///   6. Promotes the runner to Tier 2, stages the backend URL, emits
+///      `web-integration-changed`, and kicks the cloud relay + device-JWT
+///      refresher.
 ///
 /// Factored out so the two sign-in entry points cannot diverge. The
 /// `runner-tier-changed` window event is dispatched by the FRONTEND on success
@@ -1383,18 +1390,19 @@ async fn finalize_signed_in(
     // 5. Persist the device JWT + paired-user file.
     //    Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
     let pair_resp_for_persist = pair_resp.clone();
-    spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
-        .await
-        .map_err(|e| {
-            error!("finalize_signed_in: persist_pairing task panicked: {e}");
-            AppError::Raw(format!("persist pairing task panicked: {e}"))
-        })?
-        .map_err(|e| {
-            error!(
+    let persisted =
+        spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
+            .await
+            .map_err(|e| {
+                error!("finalize_signed_in: persist_pairing task panicked: {e}");
+                AppError::Raw(format!("persist pairing task panicked: {e}"))
+            })?
+            .map_err(|e| {
+                error!(
                 "finalize_signed_in: step 5 (persist_pairing) failed AFTER a successful pair: {e}"
             );
-            AppError::Raw(format!("persist pairing: {e}"))
-        })?;
+                AppError::Raw(format!("persist pairing: {e}"))
+            })?;
     crate::commands::web_integration::notify_tenant_bindings_changed();
 
     // 5a. A NEW credential is in `tenant_id`'s slot (and in the legacy slot when
@@ -1433,9 +1441,12 @@ async fn finalize_signed_in(
     };
 
     // 6. Promote to Tier 2 + stage backend, then kick the relay/refresher.
+    //    A secondary runner writes nothing to settings.json, neither in memory
+    //    nor on disk: it shares the primary's, which is the primary's to write.
+    //    (6b's user-level profiles.json write still runs on both arms.)
     {
         if crate::instance::shares_primary_settings() {
-            warn!("finalize_signed_in: secondary runner — applying in-memory only, skipping save_settings");
+            warn!("finalize_signed_in: secondary runner — skipping the settings write (shared primary settings.json)");
         } else {
             let base_for_write = base.clone();
             let sub = login.sub.clone();
@@ -1468,6 +1479,13 @@ async fn finalize_signed_in(
         );
     }
 
+    // 6c. Tell the UI. Every `web-integration-changed` listener re-reads
+    //     (status, tier, `device_jwt_present`, posture, tenants, coord mode),
+    //     so this comes after both the step-6 write and 6b's `coord_url`, and
+    //     on BOTH arms of step 6: a secondary runner wrote no settings, but the
+    //     sign-in still landed its credentials, which those listeners show.
+    crate::commands::web_integration::notify_web_integration_changed();
+
     tokio::spawn(async {
         crate::mcp::backend_relay::commands::kick_cloud_relay().await;
         crate::mcp::device_jwt_refresher::commands::kick_device_jwt_refresher().await;
@@ -1475,8 +1493,8 @@ async fn finalize_signed_in(
 
     let resp_device_id = pair_resp.device_id.clone().unwrap_or(device_id);
     info!(
-        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}) — Tier 2 active",
-        login.sub
+        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}, dmk_stored={}) — Tier 2 active",
+        login.sub, persisted.dmk_stored
     );
 
     Ok(CognitoSignInResponse {
@@ -1484,6 +1502,7 @@ async fn finalize_signed_in(
         email: login.email,
         tenant_id: tenant_id_str,
         device_id: resp_device_id,
+        dmk_stored: persisted.dmk_stored,
     })
 }
 
@@ -1621,7 +1640,7 @@ pub async fn qontinui_sign_out() -> Result<(), String> {
 
     if crate::instance::shares_primary_settings() {
         warn!(
-            "qontinui_sign_out: secondary runner — applying in-memory only, skipping save_settings"
+            "qontinui_sign_out: secondary runner — skipping the settings write (shared primary settings.json)"
         );
     } else {
         settings::update_settings(|s| {
@@ -2326,6 +2345,22 @@ mod tests {
                 "a remote base is accepted at is_debug={is_debug}"
             );
         }
+    }
+
+    /// `finalize_signed_in`'s result reaches the FE and the UI-Bridge through
+    /// serde; `dmk_stored` must cross as `dmkStored`, like the pair-code door's.
+    #[test]
+    fn cognito_sign_in_response_serializes_dmk_stored_camel_case() {
+        let v = serde_json::to_value(CognitoSignInResponse {
+            user_id: "u".into(),
+            email: None,
+            tenant_id: None,
+            device_id: "d".into(),
+            dmk_stored: false,
+        })
+        .unwrap();
+        assert_eq!(v["dmkStored"], serde_json::json!(false));
+        assert_eq!(v["deviceId"], serde_json::json!("d"));
     }
 
     /// Every [`RefreshClass`], as an array the tests iterate.

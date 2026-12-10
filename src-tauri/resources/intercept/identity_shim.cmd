@@ -15,7 +15,8 @@ rem Hard invariants (mirrored from the install shim, plan SECTION 6):
 rem   * FAIL-OPEN: any failure -> run the REAL provider unchanged.
 rem   * TRANSPARENT: stdio inherited; the user sees the real exit code.
 rem   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 -> pure passthrough.
-rem   * DON'T DOUBLE-PIN: user already passed --session-id/--resume -> passthrough.
+rem   * DON'T DOUBLE-PIN: user already chose a session (--session-id, --resume,
+rem     --continue, --from-pr, ...) -> passthrough.
 rem
 rem Placeholders:
 rem   @@TOOL@@      the wrapped provider program name (claude/gemini)
@@ -102,63 +103,155 @@ if /I "%TOOL%"=="claude" if defined QONTINUI_MCP_CONFIG (
 rem ---- did the user already choose a session? then don't double-pin --------
 set "USER_CHOSE=0"
 set "KEEP_POLICY_SHA=0"
-set "PREV_APF=0"
 set "REPLACEMENT_PROMPT=0"
-rem The VALUE of a Claude Code option is not a session choice (--name resume,
-rem --model -c), so it is skipped: a single-value option consumes its next
-rem token even when that is --, a variadic one consumes up to the next token
-rem that is an option (longer than "-" and starting with -), as commander
-rem does. Nothing after a bare -- is a choice.
-rem These two lists are the Rust CLAUDE_VALUE_FLAGS / CLAUDE_VARIADIC_FLAGS in
-rem src/claude_env.rs, and a test there pins them together: keep each on its
-rem one `set` line, space-separated, with a space after = and before the quote.
-rem The scan walks %1 with SHIFT rather than `for %%A in (%*)`, which treats a
-rem token holding * or ? as a file pattern and DROPS it when nothing matches
-rem (`--name "Why?" -c` would then read -c as the name). SHIFT leaves %* intact
-rem for the exec lines below. Residual: cmd splits arguments on = , ; so an
-rem inline `--add-dir=a` reads as `--add-dir a` here, unlike the Rust and bash
-rem scans, and a variadic run then swallows what follows. Only a bare `resume`
-rem can be swallowed that way (-c, -r and every other choice start with - and
-rem end the run), so `--add-dir=a resume` is pinned here and not by the Rust
-rem and bash scans. Claude Code has no `resume` subcommand, so pinning it is
-rem the correct outcome. The same split runs the other way inside an unquoted
-rem single value: `--name a,resume`, `--name a=-c` or `--model o;-r` leave a
-rem session-looking piece behind, so the pane is NOT pinned here where the Rust
-rem and bash scans pin it. Quote such a value. (Follow-up edge 23d2295f.) `--append-system-prompt-file=x` relies on that split (below).
+set "CAPTURE_FAILED=0"
+rem The scan reads the RAW command line, not the numbered arguments: cmd splits
+rem those on = , ; as well as spaces, so an unquoted `--name a=-c` used to
+rem leave a session-looking `-c` behind. The line is captured WITHOUT parsing
+rem it as commands: echo is turned on and a REM line carrying the arguments is
+rem echoed into a file in a fresh temp dir (REM never runs & | < > and the
+rem echo never re-expands), then read back with delayed expansion OFF (so !
+rem survives) and walked in a NESTED setlocal that only hands the 0/1 flags
+rem back. A plain `set RAW=...` of the arguments would RUN an unquoted & | < >
+rem that reaches them (`claude --name a^&calc` typed in cmd), and the exec
+rem lines below (`call ... REAL ...`) still carry that same exposure, which
+rem predates this scan. If the capture fails (no usable temp dir, or an output
+rem the shape check refuses) the shim fails open: it treats the session as
+rem chosen, adds no pin, and reports capture_failed=true in its beacon. The walk splits on space and tab outside double quotes
+rem and drops the quotes, the subset of the CommandLineToArgvW rule claude's
+rem runtime applies to the same string. Residual: backslash-quote escapes are
+rem not modelled, so a value holding a literal quote can split differently
+rem here than in claude; CMD_SPLIT_RESIDUAL_CASES in src/claude_env.rs pins
+rem the known rows. The harmful direction is a quoted value hiding a real
+rem choice (`--name "q\"x y" -c` reads no -c here): the pin then lands
+rem beside -c and claude refuses to start.
+rem The VALUE of a single-value Claude Code option is not a session choice
+rem (--name --resume, --model -c), so it is skipped, even when it is --.
+rem Optional-value and variadic options are not modelled: commander gives
+rem them only tokens that are NOT options, and every session choice is an
+rem option, so they cannot hide one. Nothing after a bare -- is a choice.
+rem VALUE_FLAGS and CHOICE_FLAGS are the Rust CLAUDE_VALUE_FLAGS and
+rem CLAUDE_SESSION_CHOICE_FLAGS in src/claude_env.rs, and a test there pins
+rem them together: keep each on its one `set` line, space-separated, with a
+rem space after = and before the quote. The inline --flag=value choices are
+rem one `!TOK:~0,N!` line each (CLAUDE_SESSION_CHOICE_INLINE_PREFIXES); the
+rem same test checks that N is the prefix's length.
+setlocal DisableDelayedExpansion
+rem The capture dir lives in an EXISTING TEMP (else TMP) dir, never at a drive
+rem root and never by md creating a parent chain. Its name mixes the time to
+rem the centisecond with two RANDOM values (seeded per second, so concurrent shims
+rem share that sequence), and md is atomic: only a dir THIS run created is
+rem written to and removed. 20 failed md's leave ARGV_DIR unset: fail open.
+set "ARGV_DIR="
+set "ARGV_BASE="
+if defined TEMP if exist "%TEMP%\" set "ARGV_BASE=%TEMP%"
+if not defined ARGV_BASE if defined TMP if exist "%TMP%\" set "ARGV_BASE=%TMP%"
+if not defined ARGV_BASE goto :scan_argv_read
+set "ARGV_STAMP=%TIME: =0%"
+set "ARGV_STAMP=%ARGV_STAMP::=%"
+set "ARGV_STAMP=%ARGV_STAMP:,=%"
+set "ARGV_STAMP=%ARGV_STAMP:.=%"
+set "ARGV_TRIES=0"
+:scan_argv_dir
+set /a ARGV_TRIES+=1
+if %ARGV_TRIES% GTR 20 goto :scan_argv_read
+set "ARGV_TRY=%ARGV_BASE%\qontinui-shim-argv-%ARGV_STAMP%-%RANDOM%-%RANDOM%"
+md "%ARGV_TRY%" 2>nul || goto :scan_argv_dir
+set "ARGV_DIR=%ARGV_TRY%"
+rem The leading `# ` keeps a first argument of /? from being REM's own /?.
+set "prompt=#"
+(
+  @echo on
+  @for %%a in (1) do (
+    rem # %*#
+  )
+) >"%ARGV_DIR%\argv.txt"
+@echo off
+:scan_argv_read
+set "RAWLINE="
+if defined ARGV_DIR for /f "usebackq delims=" %%L in ("%ARGV_DIR%\argv.txt") do set "RAWLINE=%%L"
+if defined ARGV_DIR rd /s /q "%ARGV_DIR%" 2>nul
+setlocal EnableDelayedExpansion
+rem The echoed line is `#(rem # <arguments># ) `; anything else is a failure.
+set "CAPTURED=0"
+set "RAW="
+if defined RAWLINE if "!RAWLINE:~0,8!"=="#(rem # " if "!RAWLINE:~-4!"=="# ) " set "CAPTURED=1"
+if "!CAPTURED!"=="1" set "RAW=!RAWLINE:~8,-4!"
 set "VALUE_FLAGS= --name -n --model --fallback-model --permission-mode --permission-prompt-tool --append-system-prompt --append-system-prompt-file --system-prompt --system-prompt-file --output-format --input-format --settings --setting-sources --agent --agents --effort --max-turns --max-budget-usd --json-schema --plugin-dir --autocompact --debug-file --environment --permission-prompts --plugin-url --remote-control-session-name-prefix --system-prompt-snapshot "
-set "VARIADIC_FLAGS= --add-dir --allowedTools --allowed-tools --disallowedTools --disallowed-tools --mcp-config --tools --betas --file "
-set "SKIP_VALUES=0"
+set "CHOICE_FLAGS= --session-id --resume -r --continue -c --from-pr --teleport --cloud "
+set Q=^"
+set "TB=	"
+set "TOK="
+set "HAS_TOK=0"
+set "IN_QUOTES=0"
+set "SKIP_VALUE=0"
 set "OPTS_ENDED=0"
-:scan_args
-if [%1]==[] goto :scan_args_done
-set "TOK=%~1"
-set "IS_VALUE=0"
-set "IS_OPTION=0"
-if "!TOK:~0,1!"=="-" if not "!TOK!"=="-" set "IS_OPTION=1"
-if "!SKIP_VALUES!"=="2" if "!IS_OPTION!"=="1" set "SKIP_VALUES=0"
-if "!SKIP_VALUES!"=="2" set "IS_VALUE=1"
-if "!SKIP_VALUES!"=="1" (
-  set "SKIP_VALUES=0"
-  set "IS_VALUE=1"
-)
-if "!IS_VALUE!"=="0" if "!OPTS_ENDED!"=="0" (
-  if "!TOK!"=="--" set "OPTS_ENDED=1"
-  if /I "!TOK!"=="--session-id" set "USER_CHOSE=1"
-  if /I "!TOK!"=="--resume" set "USER_CHOSE=1"
-  if /I "!TOK!"=="-r" set "USER_CHOSE=1"
-  if /I "!TOK!"=="resume" set "USER_CHOSE=1"
-  if /I "!TOK!"=="--continue" set "USER_CHOSE=1"
-  if /I "!TOK!"=="-c" set "USER_CHOSE=1"
-  for %%F in (!VALUE_FLAGS!) do if "!TOK!"=="%%F" set "SKIP_VALUES=1"
-  for %%F in (!VARIADIC_FLAGS!) do if "!TOK!"=="%%F" set "SKIP_VALUES=2"
-)
-if "!PREV_APF!"=="1" if defined QONTINUI_POLICY_DELIVERED_FILE if /I "!TOK!"=="!QONTINUI_POLICY_DELIVERED_FILE!" set "KEEP_POLICY_SHA=1"
 set "PREV_APF=0"
-if /I "!TOK!"=="--append-system-prompt-file" set "PREV_APF=1"
-if /I "!TOK!"=="--system-prompt" set "REPLACEMENT_PROMPT=1"
-if /I "!TOK!"=="--system-prompt-file" set "REPLACEMENT_PROMPT=1"
-shift
-goto :scan_args
+rem Length of RAW minus one (binary search), so the walk below is one
+rem parenthesized FOR /L block: a goto per character costs ~2 ms each.
+set "RAW_LEN=0"
+set "LEN_REST=!RAW!"
+if defined RAW for %%P in (4096 2048 1024 512 256 128 64 32 16 8 4 2 1) do (
+  if not "!LEN_REST:~%%P,1!"=="" (
+    set "LEN_REST=!LEN_REST:~%%P!"
+    set /a "RAW_LEN+=%%P"
+  )
+)
+if defined RAW set /a "RAW_LEN+=1"
+rem One pass more than RAW's length: the last C is empty and ends the token.
+for /L %%I in (0,1,!RAW_LEN!) do (
+  set "C=!RAW:~%%I,1!"
+  set "SPLIT=0"
+  if not defined C (
+    set "SPLIT=1"
+  ) else if !C!==!Q! (
+    set /a "IN_QUOTES=1-IN_QUOTES"
+    set "HAS_TOK=1"
+  ) else if "!IN_QUOTES!!C!"=="0 " (
+    set "SPLIT=1"
+  ) else if "!IN_QUOTES!!C!"=="0!TB!" (
+    set "SPLIT=1"
+  ) else (
+    set "TOK=!TOK!!C!"
+    set "HAS_TOK=1"
+  )
+  if "!SPLIT!!HAS_TOK!"=="11" (
+    set "IS_VALUE=0"
+    if "!SKIP_VALUE!"=="1" (
+      set "SKIP_VALUE=0"
+      set "IS_VALUE=1"
+    )
+    if "!IS_VALUE!"=="0" if "!OPTS_ENDED!"=="0" (
+      if "!TOK!"=="--" set "OPTS_ENDED=1"
+      for %%F in (!CHOICE_FLAGS!) do if /I "!TOK!"=="%%F" set "USER_CHOSE=1"
+      if /I "!TOK:~0,13!"=="--session-id=" set "USER_CHOSE=1"
+      if /I "!TOK:~0,9!"=="--resume=" set "USER_CHOSE=1"
+      if /I "!TOK:~0,10!"=="--from-pr=" set "USER_CHOSE=1"
+      if /I "!TOK:~0,11!"=="--teleport=" set "USER_CHOSE=1"
+      if /I "!TOK:~0,8!"=="--cloud=" set "USER_CHOSE=1"
+      for %%F in (!VALUE_FLAGS!) do if "!TOK!"=="%%F" set "SKIP_VALUE=1"
+    )
+    rem Policy-delivery and replacement-prompt flags, both spellings.
+    if "!PREV_APF!"=="1" if defined QONTINUI_POLICY_DELIVERED_FILE if /I "!TOK!"=="!QONTINUI_POLICY_DELIVERED_FILE!" set "KEEP_POLICY_SHA=1"
+    set "PREV_APF=0"
+    if /I "!TOK!"=="--append-system-prompt-file" set "PREV_APF=1"
+    if /I "!TOK:~0,28!"=="--append-system-prompt-file=" if defined QONTINUI_POLICY_DELIVERED_FILE if /I "!TOK:~28!"=="!QONTINUI_POLICY_DELIVERED_FILE!" set "KEEP_POLICY_SHA=1"
+    if /I "!TOK!"=="--system-prompt" set "REPLACEMENT_PROMPT=1"
+    if /I "!TOK!"=="--system-prompt-file" set "REPLACEMENT_PROMPT=1"
+    if /I "!TOK:~0,16!"=="--system-prompt=" set "REPLACEMENT_PROMPT=1"
+    if /I "!TOK:~0,21!"=="--system-prompt-file=" set "REPLACEMENT_PROMPT=1"
+    set "TOK="
+    set "HAS_TOK=0"
+  )
+)
+if "!CAPTURED!"=="0" (
+  set "USER_CHOSE=1"
+  set "KEEP_POLICY_SHA=0"
+  set "CAPTURE_FAILED=1"
+)
+rem :scan_args_done below is the slice anchor of the scan tests in
+rem src/claude_env.rs (they extract from set "USER_CHOSE=0" to it): keep it.
+endlocal & endlocal & set "USER_CHOSE=%USER_CHOSE%" & set "KEEP_POLICY_SHA=%KEEP_POLICY_SHA%" & set "REPLACEMENT_PROMPT=%REPLACEMENT_PROMPT%" & set "CAPTURE_FAILED=%CAPTURE_FAILED%"
 :scan_args_done
 
 rem ---- spawn-time policy delivery marker -------------------------------------
@@ -167,13 +260,13 @@ rem its system prompt, and QONTINUI_POLICY_DELIVERED_FILE names the composed
 rem file it rode in. Only a claude whose argv passes THAT file to
 rem --append-system-prompt-file did; an inherited marker on a nested claude
 rem (bare, or with its own --append-system-prompt-file) would make the policy
-rem hook skip a body that session never got. (cmd's argument parsing splits
-rem `--append-system-prompt-file=x` on `=`, so the file is the token after the
-rem flag in both spellings.) A REPLACEMENT prompt (--system-prompt[-file])
-rem withholds it as well: whether Claude Code still applies the append file
-rem beside one is not behaviourally verified. (This batch scan does not stop at
-rem `--`, so a prompt token spelled like the flag also withholds it — the
-rem conservative direction.)
+rem hook skip a body that session never got. The scan above checks both
+rem spellings: `--append-system-prompt-file x` and `--append-system-prompt-file=x`.
+rem A REPLACEMENT prompt (--system-prompt[-file], either spelling) withholds it
+rem as well: whether Claude Code still applies the append file beside one is
+rem not behaviourally verified. (This batch scan does not stop at `--`, so a
+rem prompt token spelled like the flag also withholds it — the conservative
+rem direction.)
 if /I "%TOOL%"=="claude" if "%REPLACEMENT_PROMPT%"=="1" set "KEEP_POLICY_SHA=0"
 if /I "%TOOL%"=="claude" if not "%KEEP_POLICY_SHA%"=="1" (
   set "QONTINUI_POLICY_DELIVERED_SHA="
@@ -204,7 +297,9 @@ if defined QONTINUI_INSTALL_INTERCEPT_PORT (
     if defined PINNED set "BPIN=true"
     set "BUSR=false"
     if "%USER_CHOSE%"=="1" set "BUSR=true"
-    curl -fsS --connect-timeout 3 --max-time 10 -X POST "http://127.0.0.1:%QONTINUI_INSTALL_INTERCEPT_PORT%/control/shim-beacon" -H "Content-Type: application/json" -d "{\"terminal_id\":\"%QONTINUI_TERMINAL_ID%\",\"tool\":\"%TOOL%\",\"event\":\"invoked\",\"detail\":\"user_session_id=!BUSR! settings=!BSET! mcp_config=!BMCP! pinned=!BPIN!\"}" >nul 2>nul
+    set "BCAP=false"
+    if "%CAPTURE_FAILED%"=="1" set "BCAP=true"
+    curl -fsS --connect-timeout 3 --max-time 10 -X POST "http://127.0.0.1:%QONTINUI_INSTALL_INTERCEPT_PORT%/control/shim-beacon" -H "Content-Type: application/json" -d "{\"terminal_id\":\"%QONTINUI_TERMINAL_ID%\",\"tool\":\"%TOOL%\",\"event\":\"invoked\",\"detail\":\"user_session_id=!BUSR! settings=!BSET! mcp_config=!BMCP! pinned=!BPIN! capture_failed=!BCAP!\"}" >nul 2>nul
   )
 )
 

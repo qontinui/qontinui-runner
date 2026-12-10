@@ -23,6 +23,7 @@ pub mod agent_worktrees;
 pub mod ai_generation;
 pub mod ai_network_probe;
 pub mod ai_session;
+mod ai_session_media;
 pub mod ai_wait_for;
 pub mod api_requests;
 pub mod api_spec_verify;
@@ -60,14 +61,21 @@ pub mod debug_graceful_exit;
 /// module docs for why the gate is load-bearing.
 #[cfg(debug_assertions)]
 pub mod debug_wedge;
+/// Debug-profile wire hold on a remote tab's source (plan
+/// `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`
+/// Phase 2). Present in every dev-profile runner; see the module docs.
+#[cfg(debug_assertions)]
+pub mod debug_wire_hold;
 pub mod decision_trail_api;
 pub mod development_intelligence;
 pub mod device_jwt_refresher;
 pub mod discovery;
+pub mod wrapper_manifest;
 // `GET /disk/reclaimable` — the runner-local disk-reclaim preview (INV-D1:
 // answers with a build in flight, never gated on the deletion gates).
 pub mod disk_reclaim;
 pub mod dom_capture;
+pub mod element_state_projection;
 pub mod entity_profiles_api;
 pub mod envelope;
 #[cfg(debug_assertions)]
@@ -179,6 +187,7 @@ pub mod step_type_metadata_api;
 pub mod steward;
 pub mod streaming;
 pub mod subagent_api;
+pub mod task_run_full_state;
 pub mod task_run_inspection;
 pub mod task_run_queries;
 pub mod task_run_structured_output;
@@ -198,7 +207,6 @@ pub mod testing;
 #[cfg(any(debug_assertions, feature = "test-fixtures"))]
 pub mod test_fixtures;
 pub mod token_analytics;
-pub mod trace_verification;
 pub mod transport;
 pub mod triggers;
 pub mod tunnel_api;

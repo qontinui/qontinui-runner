@@ -82,6 +82,25 @@ pub enum CredentialScrub {
     ScrubbedOutOfProcess,
 }
 
+/// What a pane whose child lives in an out-of-process PTY holder can say about
+/// that holder — the facts a HANDOFF close needs (plan
+/// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+/// D2/D4). [`PaneIo::holder_handoff`] answers `None` for a pane whose process
+/// lives in this runner (a `LocalPty`), which a handoff close therefore kills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderHandoff {
+    /// The holder serving the pane now.
+    pub holder_pid: u32,
+    /// The pane's child, in the holder's pid namespace.
+    pub child_pid: u32,
+    /// Whether the holder TOOK this pane's `detach` frame within its budget.
+    /// `false` before any release, and after a release whose frame the holder
+    /// did not take (the connection was ended instead, which the holder also
+    /// reads as a detach — but an unanswering holder cannot be confirmed to
+    /// have kept its child).
+    pub detach_confirmed: bool,
+}
+
 /// A byte source and sink for one terminal pane.
 ///
 /// Constructed once, inside `TerminalSession::spawn`, and shared with the
@@ -98,6 +117,15 @@ pub trait PaneIo: Send + Sync {
 
     /// A writer into the pane's input. Called once per session.
     fn writer(&self) -> Result<Box<dyn Write + Send>, String>;
+
+    /// Name the producer ([`crate::terminal::session::PtyWriteCaller::tag`])
+    /// of the write the session funnel is about to make through this pane's
+    /// writer. Called by `TerminalSession::write` under the writer lock, just
+    /// before the bytes, so the tag is the one of the write that follows. A
+    /// pane that relays input off-box stamps it onto the frame as `writer`
+    /// (plan `2026-10-28-one-session-lifecycle-authority`, Phase 16 (c) step
+    /// 4) — diagnostic only, never authority. Local panes ignore it.
+    fn note_writer(&self, _tag: &str) {}
 
     /// Tell the source its viewport is now `cols` × `rows`.
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String>;
@@ -159,6 +187,14 @@ pub trait PaneIo: Send + Sync {
 
     /// How this implementation discharged the credential-scrub obligation.
     fn credential_scrub(&self) -> CredentialScrub;
+
+    /// The out-of-process holder this pane's child lives in, while there is a
+    /// live one to hand off — `None` for an in-process pane, and for a holder
+    /// pane whose child has already exited or whose holder is gone. See
+    /// [`HolderHandoff`].
+    fn holder_handoff(&self) -> Option<HolderHandoff> {
+        None
+    }
 
     /// Close the underlying handles so a reader blocked in `read()` unblocks.
     /// Bounded by `budget`; `Err` means the handles could not be reached in
@@ -273,6 +309,99 @@ impl OpenedPty {
             master: Mutex::new(Some(pair.master)),
             child: Mutex::new(Some(child)),
         })
+    }
+}
+
+/// Why a program cannot be exec'd, as the exec seam's own predicate reports it.
+///
+/// Typed rather than read back out of an error string: `portable-pty`'s
+/// spawn failure is an `anyhow` message with no errno to downcast, so the
+/// fault is taken from [`probe_launchable`] — the SAME predicate the seam
+/// applies — and carried beside the text every caller already reads (plan
+/// `2026-09-30-a-gate-continuation-is-claimed-before-the-resource-guard-and-the-claude-cli-check`, D2/D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecFault {
+    /// `ENOENT` — the file (or a symlink's target) does not exist. On Windows,
+    /// any resolved path that is not a file.
+    NotFound,
+    /// `EACCES` — the file exists and is not executable (an npm reinstall
+    /// that has not yet set the mode bit), or it is a directory.
+    PermissionDenied,
+    /// Any other errno, kept verbatim.
+    Errno(i32),
+}
+
+impl ExecFault {
+    /// The fault behind an `io::Error` from an exec attempt or an `access(2)`
+    /// probe. The raw errno wins on unix so `EPERM` is not relabelled `eacces`.
+    pub(crate) fn from_io(e: &std::io::Error) -> Self {
+        #[cfg(unix)]
+        if let Some(errno) = e.raw_os_error() {
+            return match errno {
+                libc::ENOENT => ExecFault::NotFound,
+                libc::EACCES => ExecFault::PermissionDenied,
+                other => ExecFault::Errno(other),
+            };
+        }
+        match e.kind() {
+            std::io::ErrorKind::NotFound => ExecFault::NotFound,
+            std::io::ErrorKind::PermissionDenied => ExecFault::PermissionDenied,
+            _ => ExecFault::Errno(e.raw_os_error().unwrap_or(-1)),
+        }
+    }
+
+    /// The stamp detail word: `enoent` | `eacces` | `errno_<n>`.
+    pub(crate) fn wire(&self) -> String {
+        match self {
+            ExecFault::NotFound => "enoent".to_string(),
+            ExecFault::PermissionDenied => "eacces".to_string(),
+            ExecFault::Errno(n) => format!("errno_{n}"),
+        }
+    }
+}
+
+/// Can `program` be exec'd directly? The exec seam's own predicate, so a
+/// pre-spawn check and the spawn cannot disagree about which file is launchable.
+///
+/// - **Unix:** `access(program, X_OK)` — the call `portable-pty`'s
+///   `CommandBuilder::search_path` makes for an absolute program before it
+///   bails with *"Unable to spawn … because it doesn't exist on the filesystem
+///   or is not executable"*. It follows symlinks, so a dangling symlink reads
+///   as [`ExecFault::NotFound`]. A directory passes `access(X_OK)` but
+///   `execve` refuses it, so it is reported as [`ExecFault::PermissionDenied`]
+///   (the exec's own EACCES).
+/// - **Windows:** `Path::is_file()`. `CreateProcessW` is the seam there, and the
+///   callers only hand it `.exe`/`.com` candidates (`resolve_claude_bin`).
+///
+/// A relative program is probed relative to the process cwd, which is almost
+/// never what a caller means — callers probe ABSOLUTE paths only.
+pub(crate) fn probe_launchable(program: &std::path::Path) -> Result<(), ExecFault> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(program.as_os_str().as_bytes()) else {
+            // An interior NUL cannot name a file at all.
+            return Err(ExecFault::NotFound);
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated C string that outlives
+        // the call; `access` only reads it.
+        if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+            return Err(ExecFault::from_io(&std::io::Error::last_os_error()));
+        }
+        // `access(X_OK)` passes a searchable DIRECTORY too, which `execve`
+        // then refuses with EACCES.
+        if program.is_dir() {
+            return Err(ExecFault::PermissionDenied);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if program.is_file() {
+            Ok(())
+        } else {
+            Err(ExecFault::NotFound)
+        }
     }
 }
 
