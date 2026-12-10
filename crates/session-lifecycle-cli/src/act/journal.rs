@@ -21,7 +21,7 @@
 //!   else makes the whole read an error (UNKNOWN), never a shorter history.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,10 @@ impl Journal {
                 }
             }
             out.extend_from_slice(&line);
+            // The handle is not opened in append mode (see `open`), so the
+            // write lands at the cursor: put it at the (possibly just cut)
+            // end. The exclusive lock makes this as atomic as O_APPEND.
+            f.seek(SeekFrom::End(0))?;
             f.write_all(&out)?;
             f.sync_all()?;
             Ok(entry)
@@ -206,7 +210,11 @@ impl Journal {
             }
         }
         let mut o = OpenOptions::new();
-        o.read(true).append(true).create(create);
+        // read+write, NOT append: on Windows an append-mode handle lacks
+        // FILE_WRITE_DATA, so the torn-tail repair's `set_len` fails with
+        // "Access is denied" (os error 5). Every write seeks to the end under
+        // the exclusive lock instead.
+        o.read(true).write(true).create(create);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
