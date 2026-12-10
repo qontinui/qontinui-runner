@@ -1390,6 +1390,8 @@ const GATED_CONSTRUCTORS: &[&str] = &[
 const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
     ("agent_worktree/census.rs", 1),
     ("agent_worktree/mod.rs", 1),
+    ("fleet.rs", 1),
+    ("fleet/status_report.rs", 1),
     ("session/coord_sync.rs", 2),
     ("session/handoff.rs", 1),
     ("session/mod.rs", 1),
@@ -1430,6 +1432,19 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
          principal either way.",
     ),
     (
+        "claude_session/pane_row_owner.rs",
+        1,
+        "a match PATTERN: `tenant_from_scope` maps an already-gated registry \
+         scope onto the pane row's `NewSessionTenant`. It builds no scope.",
+    ),
+    (
+        "commands/fleet_sessions.rs",
+        3,
+        "the fleet-sessions READ: an operator-named tenant `Owned` only after \
+         `validate_spawn_tenant` admits it, the session authority's own answer, \
+         and `scope_tenant`'s match pattern. GET-only; no body declares a tenant.",
+    ),
+    (
         "commands/session_info.rs",
         1,
         "a match PATTERN, not a construction: `project_tenancy` reads a session's \
@@ -1437,11 +1452,44 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
          wire body.",
     ),
     (
+        "coord_outside_observer.rs",
+        1,
+        "the outside observer's `/mcp` probe: a `tools/list`-shaped liveness \
+         call whose body carries no tenant; the pinned tenant only selects the \
+         bearer it presents.",
+    ),
+    (
+        "egress.rs",
+        1,
+        "a match PATTERN: `SessionScope::from` converts an already-resolved \
+         scope into the egress verdict's key. It builds no request.",
+    ),
+    (
+        "fleet.rs",
+        1,
+        "`bearer_scope` — bearer-only: the default tenant's own slot is \
+         presented when the binding set came from the per-tenant slots (the \
+         legacy slot is dead there by construction). It names no body tenant.",
+    ),
+    (
+        "looping_agent_coord.rs",
+        1,
+        "the lease-holder LOOKUP: a GET whose tenant is the caller's own \
+         parameter and selects only the bearer. Nothing is declared on a body.",
+    ),
+    (
         "mcp/device_jwt_refresher.rs",
         1,
         "the credential-health publish. It exists to report a DEAD credential \
          and so must still run without one — gating it would stop an expired \
          slot from ever being reported, and so from ever being re-minted.",
+    ),
+    (
+        "mcp/policy_tenant.rs",
+        2,
+        "the policy READ: `fetch_target`'s owned arm selects the bearer for a \
+         GET, and `registry_leg` is a match PATTERN over the gated \
+         `session_tenant_scope`. No body carries a tenant.",
     ),
     (
         "mcp/session_repository.rs",
@@ -1459,16 +1507,19 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "repo_tenant.rs",
-        1,
+        2,
         "the repo gate ITSELF: `scope_from_lookup` answers `Owned` only inside \
-         its own `device_is_bound_to` arm.",
+         its own `device_is_bound_to` arms — the single owner, and the one \
+         presentable owner among several.",
     ),
     (
         "session/coord_sync.rs",
-        1,
+        3,
         "`probe_resume` — bearer-only; its body is `{state, heartbeat}` and \
          carries no tenant. The module's two body-bearing resolvers \
-         (`record_session_tenant`, `session_tenant_by_id`) are gated.",
+         (`record_session_tenant`, `session_tenant_by_id`) are gated. The other \
+         two are match PATTERNS in `gate_create_body_tenant`, which keep a \
+         declaration only when the scope already `Owned` it.",
     ),
     (
         "session/mod.rs",
@@ -1567,11 +1618,11 @@ fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
 
     let total: usize = found.values().sum();
     assert_eq!(
-        total, 16,
-        "expected 16 ungated `TenantScope` constructions in production code — 5 in auth.rs \
-         (the type's own module) and 11 reviewed exceptions, every one of them a route whose \
+        total, 29,
+        "expected 29 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 24 reviewed exceptions, every one of them a route whose \
          body carries no tenant, a caller-named read, the credential-health publish, a \
-         gate's own internals, or a match pattern in the read-only tenancy report. Found \
+         gate's own internals, or a match pattern over an already-resolved scope. Found \
          {total}. It goes DOWN when a site adopts a gated \
          constructor, and UP only when a new ungated resolution ships, which is the event \
          this number exists to make visible."

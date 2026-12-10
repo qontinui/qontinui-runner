@@ -4033,7 +4033,7 @@ mod tests {
 
         live.set(false);
         let (b, scope) = scope_census_body(body(), &check);
-        assert_eq!(scope, TenantScope::Unresolved);
+        assert_eq!(scope, TenantScope::Unbacked(t));
         assert_eq!(b.tenant_id, None);
         assert_eq!(calls.get(), 2, "presentability must be re-read per send");
 
