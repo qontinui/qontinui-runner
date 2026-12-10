@@ -301,6 +301,20 @@ pub(crate) fn refuse_untrusted_script(
     requested: Option<&crate::scheduler::ScheduledTaskType>,
     existing: Option<&crate::scheduler::ScheduledTaskType>,
 ) -> Result<(), String> {
+    // A Command task (qontinui-schemas 4ee30777) execs an argv as this
+    // device's user, and this build has neither its executor nor its trust
+    // gate -- qontinui-runner#3552 carries both. Refuse every write of one,
+    // from any caller, so none is stored before that gate exists.
+    if matches!(
+        requested,
+        Some(crate::scheduler::ScheduledTaskType::Command { .. })
+    ) {
+        return Err(
+            "Command tasks are not supported by this runner build yet; none may be created \
+             or written"
+                .to_string(),
+        );
+    }
     let Some(requested) = requested.and_then(script_parts) else {
         return Ok(());
     };
@@ -1186,6 +1200,24 @@ mod tests {
             working_directory: None,
             timeout_seconds: Some(60),
         }
+    }
+
+    #[test]
+    fn no_caller_may_write_a_command_task_in_this_build() {
+        let c: crate::scheduler::ScheduledTaskType = serde_json::from_value(serde_json::json!({
+            "task_type": "Command",
+            "program": "/bin/true",
+        }))
+        .expect("a minimal Command task parses");
+        for class in [
+            OriginClass::NonBrowser,
+            OriginClass::FirstParty,
+            OriginClass::Trusted,
+            OriginClass::Foreign,
+        ] {
+            assert!(refuse_untrusted_script(Some(&principal(class)), Some(&c), None).is_err());
+        }
+        assert!(refuse_untrusted_script(None, Some(&c), None).is_err());
     }
 
     #[test]

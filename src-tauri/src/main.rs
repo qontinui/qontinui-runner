@@ -139,6 +139,9 @@ mod runner_close_sites;
 mod runner_spawn_sites;
 #[cfg(test)]
 mod spawn_key_guard;
+// The runner upgrades itself: preflight, executor, rollback guard, probation
+// (plan 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, Phase 5).
+mod runner_upgrade;
 // `embedded_pg` lives in the LIB crate as of P4 (lib-side consumers need it).
 // Re-bound here as `pub(crate)` so every existing `crate::embedded_pg::...`
 // path in this binary - including mcp_api.rs's /health reporting - keeps
@@ -266,6 +269,10 @@ mod provision_exclude;
 mod provision_guard;
 mod rag;
 mod recording;
+// The coord recurring-agent reconciler (plan
+// 2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner Phase 4b),
+// started beside the scheduler on the primary runner only.
+mod recurring_agent_reconciler;
 mod reflection;
 mod regression_api;
 mod repo_detection;
@@ -1408,7 +1415,8 @@ static APP_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::On
 ///
 /// ## What it is capping
 ///
-/// `tauri::async_runtime::default_runtime()` (tauri 2.11.1) builds the app's
+/// `tauri::async_runtime::default_runtime()` (tauri 2.12.5
+/// `src/async_runtime.rs:243-250`) builds the app's
 /// global runtime as `tokio::runtime::Runtime::new()`, which takes EVERY tokio
 /// default: one worker per CPU, and the thread name `tokio-rt-worker`. Tokio's
 /// BLOCKING POOL takes the same name (`runtime/blocking/pool.rs` names each
@@ -1773,6 +1781,15 @@ fn main() {
         std::process::exit(code as i32);
     }
 
+    // The upgrade's headless doors (`--provenance`, `--upgrade-guard <record>`)
+    // — same posture and the same reason as the manifest above: before the
+    // single-instance plugin, so the guard and a candidate's identity read
+    // never reach a running GUI. A bare launch, a deep link and
+    // `--upgrade-successor` fall through.
+    if let Some(code) = runner_upgrade::cli::try_headless_upgrade_door() {
+        std::process::exit(code);
+    }
+
     // Pre-GUI CLI mode (Phase 1a — devenv enrollment). `qontinui-runner env
     // <sub> …` runs the enrollment CLI (enroll / capture / show) and exits
     // BEFORE any Tauri/GUI init, so the installed runner binary doubles as the
@@ -1918,6 +1935,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // N, source, mallopt's return code. An attempt, not proof; the health
     // monitor's `allocator` line carries the arena count that shows it holds.
     qontinui_runner_lib::malloc_tuning::log_startup_attempt();
+
+    // A self-managed upgrade's successor (`--upgrade-successor <record>`)
+    // waits for its predecessor to exit BEFORE it adopts the inherited API
+    // listener (two processes accepting on one socket would split clients
+    // between a booting successor and a runner that may yet abort the
+    // upgrade) and BEFORE the single-instance plugin registers: while the
+    // predecessor lives, the plugin would forward this launch to it and exit
+    // (plan
+    // 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, D1).
+    match runner_upgrade::cli::wait_for_predecessor_if_successor() {
+        Ok(true) => {
+            info!("runner upgrade: the predecessor has exited; this successor continues its boot")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            error!("runner upgrade: not starting as the successor: {e}");
+            std::process::exit(1);
+        }
+    }
 
     // What `main` took from LISTEN_FDS before logging existed, then — when an
     // `api` listener was inherited — start answering it NOW, on the dedicated
@@ -3162,6 +3198,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::remote_attach::terminal_remote_interactivity,
             commands::remote_attach::remote_interactivity_probe,
             commands::remote_end::remote_session_end,
+            commands::operator_remote_end::operator_remote_session_end,
             commands::sessions_settings::finished_session_close_get,
             commands::sessions_settings::finished_session_close_set,
             commands::remote_create::remote_create_preference_get,
@@ -4213,6 +4250,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::warn!(
                         "session: closeout spool was already installed — keeping the first \
                          handle (a second OutboxWriter over one file would collide)"
+                    );
+                }
+                // Gate-continuation outcome outbox (plan
+                // 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+                // Phase 2) — `agent_runtime::post_continuation_outcome` writes a
+                // consume outcome here before its direct post, and the
+                // `CoordSync` drain retries whatever coord did not confirm. Same
+                // `registrar_outbox` Arc as the closeout spool, for the same
+                // collision reason. `agent_runtime::spawn_runtime` starts long
+                // before this point; an outcome posted in that window is held
+                // in the module's bounded pre-install buffer and written to the
+                // outbox by this install, not lost.
+                if !session::continuation_outcome_outbox::install(
+                    registrar_outbox.clone(),
+                    machine_id,
+                ) {
+                    tracing::warn!(
+                        "session: continuation-outcome outbox was already installed — keeping \
+                         the first handle (a second OutboxWriter over one file would collide)"
                     );
                 }
                 // Transport-rung recorder (plan
@@ -5644,10 +5700,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // The config-dir repair below decides from the store as
                         // it stood BEFORE this evidence was read, and writes only
                         // while a record still matches that read.
+                        //
+                        // The terminal manager is re-read AFTER the store, so a
+                        // record the snapshot puts on a pane absent from that
+                        // read is on a pane that is really gone: the re-key may
+                        // evict it (a resumed pane over a dead pane's record).
                         let pre_evidence =
                             session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                                 &poll_lifecycle_store,
-                            );
+                            )
+                            .with_live_terminals(poll_tm.list().into_iter().map(|i| i.id));
                         let provider_rows =
                             session::reconcile::compute_provider_rows(&live_ptys, &look).await;
                         let actions = if needs_reconcile {
@@ -5765,7 +5827,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let pre_evidence =
                         session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                             &reconcile_lifecycle_store,
-                        );
+                        )
+                        .with_live_terminals(reconcile_tm.list().into_iter().map(|i| i.id));
                     let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
                     let boot_look =
                         crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;
@@ -6124,7 +6187,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                             // Cache the main window's HWND ONCE, here, on the UI
                             // thread. `Window::hwnd()` is an unbounded event-loop
-                            // getter (`tauri-2.11.1/src/window/mod.rs:1656` →
+                            // getter (`tauri-2.12.5/src/window/mod.rs:1765` →
                             // `getter!` → `rx.recv()` with no timeout) — harmless
                             // on this thread, where `send_user_message`
                             // short-circuits to a direct inline call, and fatal
@@ -6207,6 +6270,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => error!("MCP API server error: {}", e),
                 }
             });
+
+            // Upgrade probation (plan 2026-11-24-runner-upgrades-itself-daily-
+            // keeping-sessions-alive-with-no-outage-and-automatic-rollback,
+            // Phase 5): when an in-flight upgrade names THIS build as its
+            // to-sha, prove it before the rollback guard fires; then report
+            // any concluded upgrade coord has not heard about. A no-op when
+            // no upgrade record exists.
+            runner_upgrade::probation::spawn_at_boot(app.handle().clone(), api_port);
 
             // The 3s `ui-bridge-ping` emitter, on its OWN OS thread — never a
             // tokio task. It used to be a `tokio::spawn` in
@@ -6399,6 +6470,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     scheduler_service::start_scheduler_service(scheduler_pg, scheduler_app_state)
                         .await;
+                });
+                // Same gate as the scheduler: only the primary turns coord's
+                // recurring-agent declarations into managed scheduler tasks
+                // (plan 2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner D5).
+                let reconciler_pg = app.state::<Arc<commands::AppState>>().pg_db.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    recurring_agent_reconciler::start(reconciler_pg);
                 });
             }
 
@@ -7302,7 +7381,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // per-window queries go through `send_user_message`, which
                 // short-circuits to a direct inline Win32 call when it is
                 // already on the main thread
-                // (`tauri-runtime-wry-2.11.2/src/lib.rs:239-247`). From a
+                // (`tauri-runtime-wry-2.12.3/src/lib.rs:263-280`). From a
                 // worker thread the very same calls become `rx.recv()` with NO
                 // timeout and can park forever. They are safe here and only
                 // here. All three are O(1)-ish and non-blocking.

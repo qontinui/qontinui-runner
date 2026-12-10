@@ -412,6 +412,18 @@ pub struct GateContinuationPayload {
     /// harness_unreadable: ...`), never read as "no harness".
     #[serde(default, deserialize_with = "deserialize_lenient_harness")]
     pub harness: Option<HarnessRequest>,
+    /// The `dispatched_at` coord served beside this row in
+    /// `pending-continuations` — the dispatch EPISODE the consume record names
+    /// (plan `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
+    /// D1 correction). Stamped by [`poll_pending_continuations`] only, and
+    /// echoed verbatim on the outcome post.
+    ///
+    /// `serde(skip)`, never read off the frame: a WS frame's own keys are not
+    /// the row's `continuation_dispatched_at`, and a mismatched value would make
+    /// coord's episode guard drop a genuine record. `None` (every WS delivery)
+    /// omits the field, which is coord's pre-guard behaviour.
+    #[serde(skip)]
+    pub dispatched_at: Option<String>,
 }
 
 /// The typed half of coord's re-delivery annotation. See
@@ -2775,8 +2787,9 @@ fn withdraw_spooled_refusals(
 struct PendingContinuation {
     gate_id: uuid::Uuid,
     payload: GateContinuationPayload,
+    /// Threaded onto the payload ([`GateContinuationPayload::dispatched_at`])
+    /// so the outcome post names the episode it consumes.
     #[serde(default)]
-    #[allow(dead_code)]
     dispatched_at: Option<String>,
     /// Coord's `coord.gates.continuation_spawn_attempts` for this row: the
     /// counter coord's re-drive CAS (`continuation_spawn_retry::REDRIVE_SQL`)
@@ -2956,6 +2969,11 @@ struct ContinuationConsumedBody {
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_code_session_id: Option<String>,
+    /// The dispatch episode ([`GateContinuationPayload::dispatched_at`]),
+    /// echoed verbatim on the OUTCOME shape only; coord records nothing (200,
+    /// null echo) when it names a different episode than the row's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<String>,
 }
 
 impl ContinuationConsumedBody {
@@ -2966,6 +2984,7 @@ impl ContinuationConsumedBody {
             outcome: None,
             detail: None,
             claude_code_session_id: None,
+            dispatched_at: None,
         }
     }
 
@@ -2987,7 +3006,15 @@ impl ContinuationConsumedBody {
             outcome: Some(outcome.wire()),
             detail,
             claude_code_session_id,
+            dispatched_at: None,
         }
+    }
+
+    /// Name the dispatch episode this outcome consumes (`None` = unknown,
+    /// omitted from the body).
+    fn at_episode(mut self, dispatched_at: Option<String>) -> Self {
+        self.dispatched_at = dispatched_at;
+        self
     }
 }
 
@@ -4700,10 +4727,11 @@ fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
     }
     // Only `live` is reaped: a pending anchor has no terminal to test and is
     // released by the dispatch that holds it (`AnchorReservation`).
-    let reaped: Vec<ContinuationSession> = {
+    let reaped: Vec<ExitedContinuation> = {
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
         dead.iter()
             .filter_map(|tid| registry.live.remove(tid))
+            .map(ExitedContinuation::left_live)
             .collect()
     };
 
@@ -4724,7 +4752,8 @@ fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
         return;
     };
     let local_device_id = load_local_device_id();
-    for session in &reaped {
+    for exited in &reaped {
+        let session = &exited.session;
         let snapshot = pane_exit_facts(&session.terminal_id);
         let detail = continuation_exit_detail(
             session,
@@ -4736,7 +4765,7 @@ fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
         if let Some(device_id) = outcome_device_for(session, local_device_id) {
             spawn_work_unreported_fallback(
                 &handle,
-                session.gate_id,
+                exited.report_to(),
                 device_id,
                 &session.terminal_id,
                 detail,
@@ -5577,7 +5606,7 @@ pub(crate) fn notify_continuation_terminal_exit(
     rt_handle: Option<&tokio::runtime::Handle>,
     exit: Option<crate::terminal::session::PaneExitFacts>,
 ) {
-    let Some(session) = deregister_exited_continuation(terminal_id) else {
+    let Some(exited) = deregister_exited_continuation(terminal_id) else {
         return;
     };
     let (exit, exited_at) = match exit {
@@ -5587,12 +5616,12 @@ pub(crate) fn notify_continuation_terminal_exit(
             None => (None, None),
         },
     };
-    let detail = continuation_exit_detail(&session, exit, exited_at);
+    let detail = continuation_exit_detail(&exited.session, exit, exited_at);
     let local_device_id = load_local_device_id();
     // The outcome goes out under the continuation's CONSUMING device (a
     // boot-restored session's may not be this boot's — plan 2026-10-03 D3);
     // the capacity re-poll below is this device's own business.
-    let outcome_device_id = outcome_device_for(&session, local_device_id);
+    let outcome_device_id = outcome_device_for(&exited.session, local_device_id);
     if outcome_device_id.is_none() {
         return;
     }
@@ -5616,7 +5645,7 @@ pub(crate) fn notify_continuation_terminal_exit(
         // future relaxation of that guard cannot post under a missing id.
         spawn_work_unreported_fallback(
             handle,
-            session.gate_id,
+            exited.report_to(),
             outcome_device_id,
             terminal_id,
             detail,
@@ -5641,18 +5670,83 @@ pub(crate) fn notify_continuation_terminal_exit(
 /// failed) or which exited before its post-spawn `register` landed.
 fn spawn_work_unreported_fallback(
     handle: &tokio::runtime::Handle,
-    gate_id: Option<uuid::Uuid>,
+    gate: Option<ExitedGate>,
     device_id: uuid::Uuid,
     terminal_id: &str,
     detail: String,
 ) {
-    let Some(gate_id) = gate_id else {
+    let Some(gate) = gate else {
         return;
     };
     let terminal_id = terminal_id.to_string();
+    // The episode is MOVED into the task, already taken: the task may first
+    // run after a fresh claim of the same gate has remembered its own.
     handle.spawn(async move {
-        post_work_unreported_fallback(gate_id, device_id, &terminal_id, detail).await;
+        post_work_unreported_fallback(gate, device_id, &terminal_id, detail).await;
     });
+}
+
+/// The gate an ended continuation reports `work_unreported` to, and the
+/// dispatch episode it was claimed under (`None` = unknown).
+///
+/// The episode is taken from the episode book in the same step that removes
+/// the registration from `live` ([`ExitedContinuation::left_live`]), never
+/// later in the posting task: a fresh claim of the same gate can remember its
+/// own episode before that task is first polled, and the old run's outcome
+/// would then be posted under the new run's episode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExitedGate {
+    gate_id: uuid::Uuid,
+    dispatched_at: Option<String>,
+}
+
+/// A gate whose dispatch episode is unknown — coord applies its pre-guard
+/// behaviour to an outcome that names none.
+impl From<uuid::Uuid> for ExitedGate {
+    fn from(gate_id: uuid::Uuid) -> Self {
+        Self {
+            gate_id,
+            dispatched_at: None,
+        }
+    }
+}
+
+/// A registration that has just left `live` — through the PTY exit hook or the
+/// liveness reaper — with its gate's episode already taken from the book.
+#[derive(Debug)]
+struct ExitedContinuation {
+    session: ContinuationSession,
+    /// The episode the gate was claimed under, taken as the entry left `live`.
+    episode: Option<String>,
+}
+
+impl ExitedContinuation {
+    /// Wrap a registration just removed from `live`, taking its gate's
+    /// episode in the same step. Called with the registry lock held.
+    fn left_live(session: ContinuationSession) -> Self {
+        let episode = session
+            .gate_id
+            .and_then(crate::session::continuation_outcome_outbox::take_episode);
+        Self { session, episode }
+    }
+
+    /// The gate to report to, with the episode — `None` when the session had
+    /// no gate (a work-unit dispatch, or a legacy frame).
+    fn report_to(&self) -> Option<ExitedGate> {
+        self.session.gate_id.map(|gate_id| ExitedGate {
+            gate_id,
+            dispatched_at: self.episode.clone(),
+        })
+    }
+}
+
+/// Reads through to the registration that left `live`.
+impl std::ops::Deref for ExitedContinuation {
+    type Target = ContinuationSession;
+
+    fn deref(&self) -> &ContinuationSession {
+        &self.session
+    }
 }
 
 /// How a continuation session that STARTED ended — the `exit=` class of the
@@ -5775,23 +5869,37 @@ fn session_lifetime(
 ///
 /// Never fails the exit path: every arm logs and returns.
 async fn post_work_unreported_fallback(
-    gate_id: uuid::Uuid,
+    gate: impl Into<ExitedGate>,
     device_id: uuid::Uuid,
     terminal_id: &str,
     detail: String,
 ) {
+    let ExitedGate {
+        gate_id,
+        dispatched_at: episode,
+    } = gate.into();
     // The detail is [`work_unreported_detail`]'s one line — HOW the session
     // ended, which is what lets coord re-deliver a crash and leave a deliberate
     // end alone. Coord persists `work_unreported: <detail>`.
-    match post_continuation_outcome(
+    // Durable (a real outcome on a consumed row), on the same per-gate lane
+    // as `spawned`, so a queued `spawned` stays ahead of it. Names the episode
+    // the session was claimed under, when the poll told us — taken from the
+    // book when the registration left `live` (see [`ExitedGate`]), so this
+    // post is its only use. Where the post is written ahead, a NoVerdict leaves
+    // the queued row carrying the episode in its own payload; with no coord
+    // configured ([`OutcomeDoor::live`] is `None`) nothing is written ahead and
+    // the episode goes with the outcome, which is not recorded at all.
+    let ack = post_continuation_outcome(
         gate_id,
         device_id,
         ContinuationOutcome::WorkUnreported,
         Some(detail),
         None,
+        episode,
+        true,
     )
-    .await
-    {
+    .await;
+    match ack {
         OutcomeAck::Recorded => {
             info!(
                 "agent_runtime: continuation terminal_id={terminal_id} gate_id={gate_id} exited \
@@ -5856,6 +5964,10 @@ pub(crate) async fn post_runner_restart_unreported(
         // A runner-restart report is the runner's own voice about a session
         // that is gone; like the in-process fallback it names no session.
         None,
+        // No episode: the crashed process's book died with it.
+        None,
+        // Durable: a real outcome on a consumed row.
+        true,
     )
     .await
     {
@@ -5984,7 +6096,7 @@ fn marker_matches(marker: &str, recorded: &str) -> bool {
 /// Pure over the registry (the only side effect is the removal), so the
 /// capacity-freed re-poll decision is unit-testable without a tokio runtime or a
 /// live `TerminalManager`. Operator tabs are never in the registry → `None`.
-fn deregister_exited_continuation(terminal_id: &str) -> Option<ContinuationSession> {
+fn deregister_exited_continuation(terminal_id: &str) -> Option<ExitedContinuation> {
     // `lock_recover`, not a bare `.lock()` + `unwrap_or(None)`: a poisoned lock
     // must not silently leak the cap slot AND permanently disable the
     // work-outcome fallback for every later continuation. The other two writers
@@ -5993,6 +6105,7 @@ fn deregister_exited_continuation(terminal_id: &str) -> Option<ContinuationSessi
     lock_recover(continuation_sessions(), "continuation_sessions")
         .live
         .remove(terminal_id)
+        .map(ExitedContinuation::left_live)
 }
 
 /// A continuation registration lifted off one terminal so it can be re-pinned
@@ -7132,6 +7245,7 @@ fn poll_row_delivery(
     };
     let mut payload = row.payload;
     payload.gate_id = Some(row.gate_id);
+    payload.dispatched_at = row.dispatched_at;
     (payload, delivery)
 }
 
@@ -7473,18 +7587,59 @@ async fn send_continuation_claim(request: reqwest::RequestBuilder) -> SpawnDecis
             let text = resp.text().await.unwrap_or_default();
             decide_spawn(status, &text)
         }
+        // The cause CHAIN with a `[timeout]` / `[connect]` tag: a bare `{e:#}`
+        // on a reqwest error printed only "error sending request for url (…)",
+        // which left the 2026-10-22 incident unable to say which fault it was.
         Err(e) => SpawnDecision::SpawnDespiteClaimError {
-            cause: format!("claim POST failed: {e:#}"),
+            cause: format!(
+                "claim POST failed: {}",
+                crate::session::coord_sync::transport_error(&e)
+            ),
             claim_sent: classify_claim_send_error(e.is_connect(), e.url(), &requested_url),
         },
     }
 }
 
-/// POST the consume OUTCOME (`{device_id, outcome, detail?}`) after the spawn
-/// attempt resolves, or after the spawned session's PTY exits without having
-/// reported. Best-effort, 5s timeout — a failure `warn!`s once and is
-/// swallowed (coord already recorded the claim; a missed outcome only leaves
-/// `continuation_consumed_outcome` NULL). NEVER crashes the caller.
+/// Where a consume OUTCOME post goes: coord's base URL, the HTTP client, and
+/// the durable store's install point. Production resolves one per post
+/// ([`OutcomeDoor::live`]); the wiring tests build one over a fake coord.
+struct OutcomeDoor<'a> {
+    base: String,
+    /// `None` = the runner has no shared coord client; the write-ahead copy is
+    /// left for the drain, which has its own.
+    client: Option<&'a reqwest::Client>,
+    installer: &'a crate::session::continuation_outcome_outbox::Installer,
+}
+
+impl OutcomeDoor<'static> {
+    /// The live door, or `None` when no coord is configured (nothing to post
+    /// to and nothing to retry against).
+    fn live() -> Option<Self> {
+        Some(Self {
+            base: connected_coord_base()?,
+            client: crate::coord_http::coord_client(),
+            installer: crate::session::continuation_outcome_outbox::installer(),
+        })
+    }
+}
+
+/// POST the consume OUTCOME (`{device_id, outcome, detail?, dispatched_at?}`)
+/// after the spawn attempt resolves, or after the spawned session's PTY exits
+/// without having reported. NEVER crashes the caller.
+///
+/// **Durable** (plan
+/// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
+/// Phase 2). It is NOT safe to assume "coord already recorded the claim": on
+/// the [`SpawnDecision::SpawnDespiteClaimError`] path this post is the ONLY
+/// record of the consume, and the 2026-10-22 brownout saw hundreds of these
+/// posts fail. So when `durable`, the record is written to the session outbox
+/// (kind `gate_continuation_outcome`) BEFORE the one direct 5 s attempt; the
+/// direct answer then ACKs it (a confirmed 2xx, or a 400/404/409/422 refusal)
+/// or leaves it for the `coord_sync` drain, which retries until coord answers.
+/// A gate with a record already pending is written behind it and not posted
+/// directly, so the lane's order holds. All of that lives in
+/// [`crate::session::continuation_outcome_outbox`]; `durable` is that module's
+/// `durable_retry_applies` for this post.
 ///
 /// **Verifies by read.** The route answers 200 for a REFUSED outcome write as
 /// well as an accepted one — the consume ack is recorded either way, and only
@@ -7500,18 +7655,76 @@ async fn post_continuation_outcome(
     outcome: ContinuationOutcome,
     detail: Option<String>,
     claude_code_session_id: Option<String>,
+    dispatched_at: Option<String>,
+    durable: bool,
 ) -> OutcomeAck {
-    let Some(base) = connected_coord_base() else {
+    let Some(door) = OutcomeDoor::live() else {
         return OutcomeAck::NoVerdict;
     };
-    let url = format!("{base}/coord/gates/{gate_id}/continuation-consumed");
-    let Some(client) = crate::coord_http::coord_client() else {
-        warn!("agent_runtime: continuation-outcome: no shared coord client gate_id={gate_id}");
-        return OutcomeAck::NoVerdict;
-    };
+    post_continuation_outcome_via(
+        &door,
+        gate_id,
+        device_id,
+        outcome,
+        detail,
+        claude_code_session_id,
+        dispatched_at,
+        durable,
+    )
+    .await
+}
+
+/// [`post_continuation_outcome`] through an explicit [`OutcomeDoor`] — the
+/// seam the wiring tests drive.
+#[allow(clippy::too_many_arguments)]
+async fn post_continuation_outcome_via(
+    door: &OutcomeDoor<'_>,
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    outcome: ContinuationOutcome,
+    detail: Option<String>,
+    claude_code_session_id: Option<String>,
+    dispatched_at: Option<String>,
+    durable: bool,
+) -> OutcomeAck {
+    use crate::session::continuation_outcome_outbox as outbox;
     let token = outcome.wire();
+    // Capped once, so the direct body and the queued row carry the same text
+    // (a `spawn_failed` detail is an error chain; the row is trim-exempt).
+    let detail = detail.map(outbox::bound_detail);
+    let record = outbox::ContinuationOutcomeRecord {
+        gate_id,
+        device_id,
+        outcome: token.to_string(),
+        detail: detail.clone(),
+        claude_code_session_id: claude_code_session_id.clone(),
+        dispatched_at: dispatched_at.clone(),
+    };
+    // Write-ahead: on disk (or in the pre-install buffer) before the network.
+    // `_hold` keeps the drain off this gate's lane until the direct attempt
+    // below is settled (dropped at return), so the row is posted once at a time.
+    let (written, _hold) = door.installer.write_ahead_held(&record, durable);
+    if !written.posts_directly() {
+        // Behind a pending record for this gate, or already pending: the
+        // drain posts the lane in order.
+        return OutcomeAck::NoVerdict;
+    }
+    let url = format!(
+        "{}/coord/gates/{gate_id}/continuation-consumed",
+        door.base.trim_end_matches('/')
+    );
+    let Some(client) = door.client else {
+        outbox::handle_direct_failure(
+            door.installer,
+            &written,
+            &outbox::DirectFailure::NoClient,
+            &record,
+        );
+        return OutcomeAck::NoVerdict;
+    };
     let body =
-        ContinuationConsumedBody::outcome(device_id, outcome, detail, claude_code_session_id);
+        ContinuationConsumedBody::outcome(device_id, outcome, detail, claude_code_session_id)
+            .at_episode(dispatched_at);
     // coord-tenant-scope(device): ContinuationConsumedBody::outcome(device_id, ..); same device-keyed route — coord resolves the gate row from the path gate_id plus the verified claiming device, and the optional claude_code_session_id is a value it STAMPS onto that row, never a key it scopes or looks up by.
     match crate::auth::attach_device_auth(client.post(&url))
         .timeout(Duration::from_secs(5))
@@ -7520,7 +7733,10 @@ async fn post_continuation_outcome(
         .await
     {
         Ok(resp) if resp.status().is_success() => {
+            let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
+            // ACK the written-ahead copy only when coord confirmed the consume.
+            outbox::handle_direct_answer(door.installer, &written, &record, status, &text);
             let ack = classify_outcome_ack(outcome, &text);
             debug!(
                 "agent_runtime: continuation-outcome posted gate_id={gate_id} \
@@ -7549,18 +7765,25 @@ async fn post_continuation_outcome(
             }
             ack
         }
+        // A non-2xx: coord's own answer is logged by the module, and the
+        // written-ahead copy is dropped only on a content refusal.
         Ok(resp) => {
-            warn!(
-                "agent_runtime: continuation-outcome POST gate_id={gate_id} outcome={token} \
-                 returned {} (continuing)",
-                resp.status()
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            outbox::handle_direct_failure(
+                door.installer,
+                &written,
+                &outbox::DirectFailure::Status { status, body },
+                &record,
             );
             OutcomeAck::NoVerdict
         }
         Err(e) => {
-            warn!(
-                "agent_runtime: continuation-outcome POST gate_id={gate_id} outcome={token} \
-                 failed (continuing): {e:#}"
+            outbox::handle_direct_failure(
+                door.installer,
+                &written,
+                &outbox::DirectFailure::Transport(crate::session::coord_sync::transport_error(&e)),
+                &record,
             );
             OutcomeAck::NoVerdict
         }
@@ -7637,9 +7860,61 @@ async fn post_spawn_outcome(
     detail: Option<String>,
     // The pinned Claude session uuid — `Some` only on a `Spawned` outcome.
     claude_code_session_id: Option<String>,
+    // The dispatch episode this run was claimed under (`None` = unknown).
+    dispatched_at: Option<String>,
+    // Whether coord CONFIRMED the consume claim (a 200). Decides whether a
+    // failed `spawn_failed` earns a durable retry; `spawned` always does.
+    claim_confirmed: bool,
 ) {
-    if let OutcomeAck::Superseded(standing) =
-        post_continuation_outcome(gate_id, device_id, outcome, detail, claude_code_session_id).await
+    // A failed spawn never reaches the PTY exit fallback, so the episode it
+    // was remembered under for that fallback is forgotten here.
+    if outcome == ContinuationOutcome::SpawnFailed {
+        crate::session::continuation_outcome_outbox::take_episode(gate_id);
+    }
+    let Some(door) = OutcomeDoor::live() else {
+        return;
+    };
+    post_spawn_outcome_via(
+        &door,
+        gate_id,
+        device_id,
+        outcome,
+        detail,
+        claude_code_session_id,
+        dispatched_at,
+        claim_confirmed,
+    )
+    .await;
+}
+
+/// [`post_spawn_outcome`] through an explicit [`OutcomeDoor`] — the seam the
+/// wiring tests drive, so the `claim_confirmed` gate is covered.
+#[allow(clippy::too_many_arguments)]
+async fn post_spawn_outcome_via(
+    door: &OutcomeDoor<'_>,
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    outcome: ContinuationOutcome,
+    detail: Option<String>,
+    claude_code_session_id: Option<String>,
+    dispatched_at: Option<String>,
+    claim_confirmed: bool,
+) {
+    let durable = crate::session::continuation_outcome_outbox::durable_retry_applies(
+        outcome.wire(),
+        claim_confirmed,
+    );
+    if let OutcomeAck::Superseded(standing) = post_continuation_outcome_via(
+        door,
+        gate_id,
+        device_id,
+        outcome,
+        detail,
+        claude_code_session_id,
+        dispatched_at,
+        durable,
+    )
+    .await
     {
         warn!(
             "agent_runtime: continuation-outcome gate_id={gate_id} REFUSED — posted {} but \
@@ -8967,6 +9242,10 @@ async fn run_gate_continuation_inner(
     let errored_claim = decision
         .as_ref()
         .and_then(SpawnDecision::errored_claim_sent);
+    // `claim_confirmed` carries coord's 200 to step 4: a failed `spawn_failed`
+    // is durably retried only on a CONFIRMED claim (see
+    // `continuation_outcome_outbox::durable_retry_applies`).
+    let mut claim_confirmed = false;
     if let (ConsumeTarget::Gate(gate_id, _), Some(decision)) = (consume_target, decision.as_ref()) {
         // ONE wiring statement. Every per-decision behaviour — which skip
         // releases the local claim, which decision proceeds, and what each
@@ -8980,8 +9259,18 @@ async fn run_gate_continuation_inner(
         // coord, while `settle_claim_decision` is pure-sync and unit-driven.
         // So the DECISION (log + whether the claim is settled here) stays
         // there and only the await lands at this call site.
+        claim_confirmed = *decision == SpawnDecision::Spawn;
         match settle_claim_decision(decision, consume_target, gate_id) {
-            ClaimOutcome::Spawn => {}
+            ClaimOutcome::Spawn => {
+                // The PTY exit fallback knows only the gate id; let it name
+                // the same dispatch episode this run was claimed under. A
+                // poll that named none FORGETS an earlier claim's episode, so
+                // this run's fallback cannot post under a stale one.
+                crate::session::continuation_outcome_outbox::remember_episode(
+                    gate_id,
+                    payload.dispatched_at.as_deref(),
+                );
+            }
             ClaimOutcome::Skip => return Ok(()),
             ClaimOutcome::DeferUnclaimed(class) => {
                 defer_continuation_unclaimed(consume_target, device_id, drain_stamp_reason(class))
@@ -9024,6 +9313,8 @@ async fn run_gate_continuation_inner(
                         ContinuationOutcome::SpawnFailed,
                         Some(first_line(&detail)),
                         None,
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
                     )
                     .await;
                 }
@@ -9040,6 +9331,8 @@ async fn run_gate_continuation_inner(
                         ContinuationOutcome::SpawnFailed,
                         Some(first_line(&detail)),
                         None,
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
                     )
                     .await;
                 }
@@ -9104,7 +9397,14 @@ async fn run_gate_continuation_inner(
         ctx,
         agent_id,
         no_worktree_cause,
-    } = match acquire_continuation_workdir(&payload.repos, &intent, Some(pinned_session_id)).await {
+    } = match acquire_continuation_workdir(
+        &payload.repos,
+        &intent,
+        Some(pinned_session_id),
+        ContinuationAcquirePolicy::for_target(consume_target),
+    )
+    .await
+    {
         Ok(w) => w,
         Err(e) => {
             warn!("agent_runtime: continuation worktree acquisition failed: {e:#}");
@@ -9121,6 +9421,8 @@ async fn run_gate_continuation_inner(
                         &e.to_string(),
                     ))),
                     None,
+                    payload.dispatched_at.clone(),
+                    claim_confirmed,
                 )
                 .await;
             }
@@ -9259,45 +9561,60 @@ async fn run_gate_continuation_inner(
     match consume_target {
         // The ACP arm posted `spawned` at session start and its own verdict at
         // the end; posting `spawned` again over a `work_unreported` is refused.
-        ConsumeTarget::Gate(_, _) if acp_arm_reported => {}
-        ConsumeTarget::Gate(gate_id, _) => match &result {
-            Ok(_) => {
-                let resolution = spawn_resolution_outcome(&result);
-                post_spawn_outcome(
-                    gate_id,
-                    device_id,
-                    resolution.outcome,
-                    resolution.detail,
-                    resolution.claude_code_session_id,
-                )
-                .await
+        ConsumeTarget::Gate(gate_id, _) if acp_arm_reported => {
+            // The ACP arm posts under its own identity and never reads the
+            // episode book; drop the entry so it does not linger.
+            crate::session::continuation_outcome_outbox::take_episode(gate_id);
+        }
+        ConsumeTarget::Gate(gate_id, _) => {
+            // A headless child has already exited here and has no PTY exit
+            // hook, so nothing will read the episode remembered for it.
+            if payload.presentation == Presentation::Headless {
+                crate::session::continuation_outcome_outbox::take_episode(gate_id);
             }
-            // ONE wiring statement (D5): the decision and both posters live in
-            // `settle_failed_gate_spawn`, which the unit test drives. A seam
-            // refusal after a claim that never reached coord is deferred
-            // unclaimed, which is not a failure, so it returns `Ok`.
-            Err(e) => {
-                if let FailedSpawnDisposition::DeferUnclaimed(_) = settle_failed_gate_spawn(
-                    gate_id,
-                    errored_claim,
-                    e,
-                    |detail| {
-                        post_spawn_outcome(
-                            gate_id,
-                            device_id,
-                            ContinuationOutcome::SpawnFailed,
-                            Some(detail),
-                            None,
-                        )
-                    },
-                    |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
-                )
-                .await
-                {
-                    return Ok(());
+            match &result {
+                Ok(_) => {
+                    let resolution = spawn_resolution_outcome(&result);
+                    post_spawn_outcome(
+                        gate_id,
+                        device_id,
+                        resolution.outcome,
+                        resolution.detail,
+                        resolution.claude_code_session_id,
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
+                    )
+                    .await
+                }
+                // ONE wiring statement (D5): the decision and both posters live
+                // in `settle_failed_gate_spawn`, which the unit test drives. A
+                // seam refusal after a claim that never reached coord is
+                // deferred unclaimed, which is not a failure, so it returns `Ok`.
+                Err(e) => {
+                    if let FailedSpawnDisposition::DeferUnclaimed(_) = settle_failed_gate_spawn(
+                        gate_id,
+                        errored_claim,
+                        e,
+                        |detail| {
+                            post_spawn_outcome(
+                                gate_id,
+                                device_id,
+                                ContinuationOutcome::SpawnFailed,
+                                Some(detail),
+                                None,
+                                payload.dispatched_at.clone(),
+                                claim_confirmed,
+                            )
+                        },
+                        |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
+                    )
+                    .await
+                    {
+                        return Ok(());
+                    }
                 }
             }
-        },
+        }
         // Work-unit dispatch: a single idempotent consume ack, ONLY on success.
         // A failed spawn is deliberately left un-consumed so coord re-lists the
         // dispatch on the next reconnect (at-least-once).
@@ -9758,14 +10075,27 @@ async fn run_continuation_terminal(
         // Manual default) keeps the prior behavior. RISK note: the id resolver
         // scans config dirs first-hit-wins, but worktree paths are
         // per-continuation-unique, so cross-account binding stays low-probability.
-        // Page distribution: pick a page with room at create-time, counting the
-        // rows a boot restore is about to bring back (`terminal::page_placement`),
-        // and persist it in the durable record so a restart re-lands on the same
-        // page.
-        let target_page = crate::terminal::page_placement::pick_page_for_new_session(
-            &terminal_manager,
-            crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+        // Page placement: the continuation lands on its KIND's page
+        // (`post-merge-<n>`, `impl-<n>`, `fixer-<n>`, …; see
+        // `terminal::spawn_pages`), opening the next page of that kind when the
+        // current one is full. A page's load is `terminal::page_placement`'s
+        // (live terminals plus the rows a boot restore is about to bring back).
+        // The page id is persisted in the durable record, so a restart re-lands
+        // the session on the same page. The placement is a reservation until the
+        // create below returns.
+        let placement = crate::terminal::spawn_pages::place(
+            crate::terminal::spawn_pages::SpawnGroup::classify(
+                spawn_name.as_deref(),
+                Some(payload.initial_prompt.as_str()),
+            ),
+            || {
+                crate::terminal::page_placement::page_loads(
+                    &terminal_manager,
+                    crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+                )
+            },
         );
+        let target_page = placement.page_id().to_string();
 
         let mut capture_hint = crate::commands::terminal::SessionCaptureHint {
             config_dir: selected_config_dir.clone(),
@@ -9968,6 +10298,9 @@ async fn run_continuation_terminal(
             })
             .await
         };
+        // The terminal is listed by the manager now (or the create failed), so the
+        // reservation would only double-count it.
+        placement.release();
 
         let (terminal_id, coord_session_id) = match result {
             Ok(created) => created,
@@ -11008,11 +11341,18 @@ async fn run_condition_check_terminal(
         return Err(anyhow::anyhow!(reason));
     }
 
-    // Spread across pages with room (the one page-capacity rule, as the gate path).
-    let target_page = crate::terminal::page_placement::pick_page_for_new_session(
-        &terminal_manager,
-        crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+    // Condition checks share the `checks-<n>` pages (see `terminal::spawn_pages`),
+    // under the restore-aware loads of `terminal::page_placement`.
+    let placement = crate::terminal::spawn_pages::place(
+        crate::terminal::spawn_pages::SpawnGroup::Check,
+        || {
+            crate::terminal::page_placement::page_loads(
+                &terminal_manager,
+                crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+            )
+        },
     );
+    let target_page = placement.page_id().to_string();
 
     // Kept for the start verdict below: the transcript probe looks in the
     // selected account's config dir first.
@@ -11087,6 +11427,9 @@ async fn run_condition_check_terminal(
         })
         .await
     };
+    // The terminal is listed by the manager now (or the create failed), so the
+    // reservation would only double-count it.
+    placement.release();
 
     match result {
         Ok((terminal_id, coord_session_id)) => {
@@ -11176,10 +11519,15 @@ async fn run_condition_check_terminal(
 ///
 /// `no_worktree_cause` is set only when a worktree was intended and the
 /// acquire FAILED, so the session can be told its cwd is the fallback.
+///
+/// `policy.refuse_unisolated_fallback` (gate continuations only) turns an
+/// allocate that stayed unavailable through the whole budget into an `Err`
+/// headed `worktree_allocate_unavailable:` instead of the fallback.
 async fn acquire_continuation_workdir(
     repos: &[String],
     intent: &str,
     agent_session_id: Option<uuid::Uuid>,
+    policy: ContinuationAcquirePolicy,
 ) -> anyhow::Result<ContinuationWorkdir> {
     use crate::agent_worktree::isolated_edit::{acquire, AcquireRequest};
 
@@ -11211,19 +11559,48 @@ async fn acquire_continuation_workdir(
             // failures before taking the workspace-root fallback (plan
             // 2026-10-31-continuation-worktree-acquire-failure-strands-the-allocation-and-tells-the-session-nothing
             // D2/D3).
-            transport_retry: crate::agent_worktree::acquire_retry::CONTINUATION_TRANSPORT_RETRY,
+            transport_retry: policy.transport_retry,
         })
         .await;
         let settled = settle_continuation_acquire(acquired);
-        if let ContinuationAcquire::Failed(cause) = &settled {
+        // An isolated GATE continuation whose allocate stayed unavailable for
+        // the whole retry budget is REFUSED, never run unisolated in the shared
+        // workspace root: the `Err` posts the gate's `spawn_failed`, whose typed
+        // head coord re-offers on its bounded schedule (plan
+        // `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+        // D2). Gate continuations only: a work-unit dispatch posts no outcome on
+        // an `Err` and would wait unbounded for a reconnect, and a legacy
+        // (`ConsumeTarget::None`) one is spawned once with no ack, so nothing
+        // would ever re-deliver it; both keep the fallback plus the note. Reaching here at all means it asked for
+        // isolation: `repos` is non-empty, and with worktree mode off the
+        // acquire answers `Ok(None)`.
+        if let Some(refusal) = policy
+            .refuse_unisolated_fallback
+            .then(|| settled.refusal())
+            .flatten()
+        {
+            warn!(
+                intent = %intent,
+                agent_session_id = ?agent_session_id,
+                continuation_target = policy.target,
+                "agent_runtime: continuation acquire refused ({refusal}); \
+                 refusing the unisolated fallback"
+            );
+            return Err(anyhow::anyhow!(refusal));
+        }
+        if let ContinuationAcquire::Failed(cause) | ContinuationAcquire::Unavailable(cause) =
+            &settled
+        {
             // Names the continuation (its anchor rides on `intent`) and the
             // pinned session id the allocate carried, so a session can join its
             // own fallback to this line instead of inferring it from timing.
             warn!(
                 intent = %intent,
                 agent_session_id = ?agent_session_id,
-                "agent_runtime: gate-continuation acquire failed ({cause}); \
-                 taking the fallback cwd"
+                continuation_target = policy.target,
+                "agent_runtime: continuation acquire failed (target={}) ({cause}); \
+                 taking the fallback cwd",
+                policy.target
             );
             no_worktree_cause = Some(cause.clone());
         }
@@ -11318,6 +11695,39 @@ async fn acquire_continuation_workdir(
     })
 }
 
+/// How [`acquire_continuation_workdir`] treats an acquire that could not get
+/// isolation.
+#[derive(Debug, Clone, Copy)]
+struct ContinuationAcquirePolicy {
+    /// The acquire's transport-retry budget.
+    transport_retry: std::time::Duration,
+    /// Refuse (an `Err` headed `worktree_allocate_unavailable:`) rather than
+    /// fall back when the allocate stayed unavailable through the budget. Set
+    /// for gate continuations only, whose `Err` posts `spawn_failed` and is
+    /// re-offered by coord. A work-unit dispatch posts nothing on an `Err` (it
+    /// would wait unbounded for a reconnect), and a legacy
+    /// `ConsumeTarget::None` continuation is spawned once with no ack, so
+    /// nothing re-delivers it at all: both fall back.
+    refuse_unisolated_fallback: bool,
+    /// The target's label in the acquire's log lines: `gate`, `work_unit` or
+    /// `legacy`.
+    target: &'static str,
+}
+
+impl ContinuationAcquirePolicy {
+    fn for_target(target: ConsumeTarget) -> Self {
+        Self {
+            transport_retry: crate::agent_worktree::acquire_retry::CONTINUATION_TRANSPORT_RETRY,
+            refuse_unisolated_fallback: matches!(target, ConsumeTarget::Gate(..)),
+            target: match target {
+                ConsumeTarget::Gate(..) => "gate",
+                ConsumeTarget::Dispatch(_) => "work_unit",
+                ConsumeTarget::None => "legacy",
+            },
+        }
+    }
+}
+
 /// The working directory a gate continuation runs in, and what it knows about
 /// how it got there.
 struct ContinuationWorkdir {
@@ -11342,6 +11752,11 @@ enum ContinuationAcquire<C> {
     WorktreeModeOff,
     /// The acquire failed; the error's text.
     Failed(String),
+    /// The allocate stayed unavailable through the acquire's whole retry
+    /// budget ([`crate::agent_worktree::AllocateError::Unavailable`]); the
+    /// error's text. Refused for a gate continuation; any other target falls
+    /// back as for `Failed`.
+    Unavailable(String),
 }
 
 impl<C> ContinuationAcquire<C> {
@@ -11352,7 +11767,24 @@ impl<C> ContinuationAcquire<C> {
             ContinuationAcquire::WorktreeModeOff => {
                 "worktree mode is off or the acquire was declined".to_string()
             }
-            ContinuationAcquire::Failed(e) => format!("worktree acquire failed: {e}"),
+            ContinuationAcquire::Failed(e) | ContinuationAcquire::Unavailable(e) => {
+                format!("worktree acquire failed: {e}")
+            }
+        }
+    }
+
+    /// The refusal an isolated GATE continuation posts instead of taking the
+    /// fallback cwd (the caller applies it to gate targets only): `worktree_allocate_unavailable: <cause>`, or `None` for
+    /// every arm that keeps today's fallback (a held claim, a
+    /// `repo_not_registered` that its own retry could not clear, any other
+    /// failure, mode off).
+    fn refusal(&self) -> Option<String> {
+        match self {
+            ContinuationAcquire::Unavailable(cause) => Some(format!(
+                "{}: {cause}",
+                crate::agent_worktree::WORKTREE_ALLOCATE_UNAVAILABLE
+            )),
+            _ => None,
         }
     }
 
@@ -11365,13 +11797,14 @@ impl<C> ContinuationAcquire<C> {
 }
 
 /// The `spawn_failed` detail posted for a continuation whose cwd could not be
-/// acquired. A typed refusal (`workdir_not_a_checkout`, `no_isolated_worktree`)
-/// is posted verbatim so its token
+/// acquired. A typed refusal (`workdir_not_a_checkout`, `no_isolated_worktree`,
+/// `worktree_allocate_unavailable`) is posted verbatim so its token
 /// LEADS the line coord stores (coord keeps the first line, truncated); every
 /// other failure keeps its historical prefix.
 fn continuation_acquire_failure_detail(err: &str) -> String {
     if err.starts_with(crate::agent_worktree::canonical_paths::WORKDIR_NOT_A_CHECKOUT)
         || err.starts_with(NO_ISOLATED_WORKTREE)
+        || err.starts_with(crate::agent_worktree::WORKTREE_ALLOCATE_UNAVAILABLE)
     {
         err.to_string()
     } else {
@@ -11402,6 +11835,9 @@ fn settle_continuation_acquire<C>(
         Ok(None) => {
             debug!("agent_runtime: gate-continuation worktree mode off — using the fallback cwd");
             ContinuationAcquire::WorktreeModeOff
+        }
+        Err(crate::agent_worktree::AllocateError::Unavailable(cause)) => {
+            ContinuationAcquire::Unavailable(cause)
         }
         Err(e) => ContinuationAcquire::Failed(e.to_string()),
     }
@@ -12123,9 +12559,9 @@ pub(crate) fn resolve_spawn_account_with(
 /// Production wiring of [`resolve_spawn_account_with`] against the live roster.
 ///
 /// The ONE seam a caller pinning an account must go through — never
-/// [`crate::ai_provider::pick_best_account`], which is a side-effect-only
-/// ROTATION helper (it returns `()`, no-ops unless `account_selection_mode ==
-/// LeastUsage`, and every call site discards it), and never
+/// [`crate::ai_provider::pick_best_account`], which is the runner's own
+/// ROTATION (what it returns is a pick, never a pin, and it publishes nothing
+/// in `Manual` mode), and never
 /// `switch_claude_account`, which would leak one spawn's account choice into
 /// every later spawn on this runner.
 pub(crate) fn resolve_spawn_account(
@@ -14074,17 +14510,27 @@ pub(crate) async fn spawn_claude_child(
     // ONE account resolution, feeding all three consumers below: the
     // precondition verdict, the trust pre-accept, and the `CLAUDE_CONFIG_DIR`
     // pin. It used to be resolved twice — `get_effective_config_dir(..).or(
-    // override)` for the pre-accept and `get_effective_config_dir_with_override`
+    // override)` for the pre-accept and a second override-aware resolution
     // for the pin. The two are equal by construction (an override wins in both),
     // but a verdict computed against a SECOND resolution is precisely the silent
     // no-op this phase exists to remove: it would make the log claim trust for
     // an account the child never runs under. One resolution cannot drift.
     let ai = crate::settings::get_ai_settings();
-    let (resolved_config_dir, config_dir_source) =
-        crate::ai_provider::get_effective_config_dir_with_override(
+    //
+    // A pin resolves through the one per-spawn resolver as
+    // `AccountChoice::Pinned`. A spawn with NO pin still reads the shared
+    // `RESOLVED_CONFIG_DIR` (the caller's earlier `pick_best_account`) through
+    // `get_effective_config_dir` — unchanged behaviour, kept deliberately until
+    // plan `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`
+    // Phase 2 moves the pick into this function and resolves it as
+    // `AccountChoice::Picked`.
+    let (resolved_config_dir, config_dir_source) = match account_config_dir_override {
+        Some(pin) => crate::ai_provider::get_effective_config_dir_for(
             &ai.claude_cli,
-            account_config_dir_override,
-        );
+            Some(&crate::ai_provider::AccountChoice::Pinned(pin.to_string())),
+        ),
+        None => crate::ai_provider::get_effective_config_dir(&ai.claude_cli),
+    };
 
     // Phase 1 of `2026-08-20-worktree-spawn-autonomy-and-trust-preconditions`:
     // the pre-spawn verdicts, computed for the account this spawn RESOLVED.
@@ -16344,6 +16790,168 @@ mod tests {
             super::append_no_worktree_note("B".to_string(), "D:/r", None),
             "B"
         );
+    }
+
+    /// D2 of plan
+    /// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`:
+    /// an isolated continuation whose allocate stayed unavailable through the
+    /// whole retry budget is REFUSED with the typed head, and the posted
+    /// `spawn_failed` detail BEGINS with it (coord's retriable class matches
+    /// it there). For a GATE target it takes no fallback cwd (other targets
+    /// fall back; see the entry-level test below): `acquire_continuation_workdir`
+    /// returns on `refusal()` before `continuation_fallback_workdir` runs.
+    #[test]
+    fn an_unavailable_allocate_refuses_the_fallback_with_a_typed_head() {
+        use crate::agent_worktree::AllocateError;
+        let cause = "POST http://c/agents/allocate: timed out after 80s: x (after 3 attempts)";
+        let settled =
+            super::settle_continuation_acquire::<u8>(Err(AllocateError::Unavailable(cause.into())));
+        let refusal = settled
+            .refusal()
+            .expect("an unavailable allocate is refused");
+        assert_eq!(refusal, format!("worktree_allocate_unavailable: {cause}"));
+        let detail = super::continuation_acquire_failure_detail(&refusal);
+        assert!(
+            detail.starts_with("worktree_allocate_unavailable: "),
+            "{detail}"
+        );
+        assert_eq!(detail, refusal, "posted verbatim, no historical prefix");
+        assert!(settled.into_context().is_none());
+    }
+
+    /// D2 at the entry point: `acquire_continuation_workdir` itself, driven
+    /// against a scripted coord whose allocate answers 503 until the (short)
+    /// budget runs out, with repos and worktree mode on. A GATE continuation
+    /// gets an `Err` headed `worktree_allocate_unavailable:` and no cwd; a
+    /// WORK-UNIT continuation in the same situation keeps today's fallback
+    /// (the workspace root) plus the session note's cause.
+    ///
+    /// Mutation check: delete the `refusal()` block in
+    /// `acquire_continuation_workdir` and the gate arm returns the fallback.
+    #[tokio::test]
+    async fn an_exhausted_allocate_refuses_a_gate_continuation_but_not_a_work_unit() {
+        use crate::test_coord::{isolate, ScriptedCoord};
+        // Named type: the env-lock guard credits `IsolatedAmbient`, not the
+        // `isolate()` wrapper (it is a cross-file helper it cannot see into).
+        let amb: crate::test_env::IsolatedAmbient = isolate();
+        amb.write_machine_json(&format!(r#"{{"device_id":"{}"}}"#, uuid::Uuid::now_v7()));
+        let coord = ScriptedCoord::start(vec![
+            ("/agents/allocate", vec![(503, "{}".to_string())]),
+            ("/coord/worktree-done/", vec![(404, "{}".to_string())]),
+        ])
+        .await;
+        std::env::set_var("COORD_HTTP_URL", &coord.base);
+        let repos = vec!["qontinui-runner".to_string()];
+        let policy = |gate: bool| super::ContinuationAcquirePolicy {
+            transport_retry: std::time::Duration::from_secs(3),
+            refuse_unisolated_fallback: gate,
+            target: if gate { "gate" } else { "work_unit" },
+        };
+
+        let gate = super::acquire_continuation_workdir(
+            &repos,
+            "gate-continuation:test",
+            Some(uuid::Uuid::new_v4()),
+            policy(true),
+        )
+        .await;
+        let err = match gate {
+            Err(e) => e.to_string(),
+            Ok(w) => panic!("a gate continuation took the fallback cwd {}", w.workdir),
+        };
+        assert!(err.starts_with("worktree_allocate_unavailable: "), "{err}");
+        assert!(err.contains("returned 503"), "{err}");
+        assert!(
+            coord.hits("/agents/allocate") >= 2,
+            "the budget was spent retrying"
+        );
+
+        let before = coord.hits("/agents/allocate");
+        let unit = super::acquire_continuation_workdir(
+            &repos,
+            "unit-continuation:test",
+            Some(uuid::Uuid::new_v4()),
+            policy(false),
+        )
+        .await
+        .expect("a work-unit continuation keeps the fallback");
+        assert!(
+            coord.hits("/agents/allocate") > before,
+            "it did try to allocate"
+        );
+        assert!(unit.ctx.is_none());
+        assert_eq!(
+            unit.workdir,
+            amb.root().to_string_lossy().to_string(),
+            "the fallback is the workspace root"
+        );
+        let cause = unit.no_worktree_cause.expect("the session is told why");
+        assert!(cause.contains("returned 503"), "{cause}");
+    }
+
+    /// Only a gate target refuses the unisolated fallback; every target gets
+    /// the continuation budget and its own log label.
+    #[test]
+    fn the_acquire_policy_refuses_the_fallback_for_gate_targets_only() {
+        use crate::agent_worktree::acquire_retry::CONTINUATION_TRANSPORT_RETRY;
+        let cases = [
+            (
+                super::ConsumeTarget::Gate(uuid::Uuid::new_v4(), 0),
+                true,
+                "gate",
+            ),
+            (
+                super::ConsumeTarget::Gate(uuid::Uuid::new_v4(), 2),
+                true,
+                "gate",
+            ),
+            (
+                super::ConsumeTarget::Dispatch(uuid::Uuid::new_v4()),
+                false,
+                "work_unit",
+            ),
+            (super::ConsumeTarget::None, false, "legacy"),
+        ];
+        for (target, refuses, label) in cases {
+            let p = super::ContinuationAcquirePolicy::for_target(target);
+            assert_eq!(p.refuse_unisolated_fallback, refuses, "{target:?}");
+            assert_eq!(p.target, label, "{target:?}");
+            assert_eq!(
+                p.transport_retry, CONTINUATION_TRANSPORT_RETRY,
+                "{target:?}"
+            );
+        }
+    }
+
+    /// D2's other half: every failure that is NOT an exhausted allocate keeps
+    /// today's fallback plus the session note — a held claim, a
+    /// `repo_not_registered` its own retry could not clear, any other failure
+    /// (including a zero-budget caller's single transient one, which is
+    /// `Other`), and worktree mode off (no isolation asked).
+    #[test]
+    fn every_other_acquire_outcome_keeps_the_fallback() {
+        use crate::agent_worktree::{AllocateError, ClaimConflict};
+        let held = AllocateError::ClaimConflict(ClaimConflict {
+            kind: "worktree".into(),
+            resource_key: "repo:qontinui-web".into(),
+            current_holder: "peer".into(),
+            intent: None,
+        });
+        for e in [
+            held,
+            AllocateError::RepoNotRegistered("qontinui-web".into()),
+            AllocateError::Other("POST x returned 503 — body: {}".into()),
+        ] {
+            let settled = super::settle_continuation_acquire::<u8>(Err(e.clone()));
+            assert_eq!(settled.refusal(), None, "{e:?}");
+            assert!(
+                matches!(settled, super::ContinuationAcquire::Failed(_)),
+                "{e:?}"
+            );
+        }
+        let off = super::settle_continuation_acquire::<u8>(Ok(None));
+        assert_eq!(off, super::ContinuationAcquire::WorktreeModeOff);
+        assert_eq!(off.refusal(), None);
     }
 
     /// Only a FAILED acquire yields a cause; mode-off and acquired do not.
@@ -21689,6 +22297,7 @@ mod tests {
             allocation: None,
             launch: LaunchFrame::default(),
             harness: None,
+            dispatched_at: None,
         };
         let workdir = std::env::temp_dir().to_string_lossy().to_string();
         let res = run_continuation_terminal(
@@ -25915,6 +26524,7 @@ mod tests {
                 allocation: None,
                 launch: LaunchFrame::default(),
                 harness: None,
+                dispatched_at: None,
             }
         }
         let gate = uuid::Uuid::now_v7();
@@ -26462,6 +27072,56 @@ mod tests {
                 .get("term-r-new")
                 .expect("re-pinned")
                 .shell_hosted
+        );
+        clear_continuation_registry();
+    }
+
+    /// Leaving `live` takes the gate's episode in the same step — through the
+    /// exit hook's deregister and through the reaper — so a fresh claim of the
+    /// gate that remembers its own episode before the old run's fallback task
+    /// first runs keeps it, and the old run reports under the old one.
+    #[test]
+    fn leaving_live_takes_the_gate_episode_at_once() {
+        use crate::session::continuation_outcome_outbox::{remember_episode, take_episode};
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let gate = uuid::Uuid::now_v7();
+
+        register_continuation_session(
+            "term-ep-1".to_string(),
+            Some("anchor-ep-1".into()),
+            Some(gate),
+        );
+        remember_episode(gate, Some("e1"));
+        let exited = deregister_exited_continuation("term-ep-1").expect("registered");
+        // A fresh claim of the same gate lands before the fallback task runs.
+        remember_episode(gate, Some("e2"));
+        assert_eq!(
+            exited.report_to(),
+            Some(ExitedGate {
+                gate_id: gate,
+                dispatched_at: Some("e1".into()),
+            }),
+            "the exited run carries the episode it was claimed under"
+        );
+        assert_eq!(
+            take_episode(gate).as_deref(),
+            Some("e2"),
+            "the fresh claim's episode is left for its own run"
+        );
+
+        register_continuation_session(
+            "term-ep-2".to_string(),
+            Some("anchor-ep-2".into()),
+            Some(gate),
+        );
+        remember_episode(gate, Some("e3"));
+        // No runtime here, so the reaper reaps and posts nothing.
+        prune_dead_continuations(&|tid| tid != "term-ep-2");
+        assert_eq!(
+            take_episode(gate),
+            None,
+            "the reaper took the episode as it removed the entry"
         );
         clear_continuation_registry();
     }
@@ -27632,5 +28292,409 @@ mod unspawned_door_tests {
             }
         );
         assert!(fresh.join("README.md").exists());
+    }
+}
+
+// The `agent_runtime` half of plan
+// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`
+// Phase 2: the outcome post's wiring to the durable store, driven through the
+// [`OutcomeDoor`] seam against the shared raw-TCP fake coord.
+#[cfg(test)]
+mod outcome_wiring_tests {
+    use super::*;
+    use crate::session::continuation_outcome_outbox::fake_coord::{self, Reply};
+    use crate::session::continuation_outcome_outbox::{
+        lane, ContinuationOutcomeOutbox, ContinuationOutcomeRecord, Installer,
+    };
+    use crate::session::local_store::OutboxWriter;
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    const SERVED_AT: &str = "2026-10-22T18:48:46.123456+00:00";
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        outbox: Arc<OutboxWriter>,
+        installer: Installer,
+        client: reqwest::Client,
+        base: String,
+    }
+
+    fn door(rig: &Rig) -> OutcomeDoor<'_> {
+        OutcomeDoor {
+            base: rig.base.clone(),
+            client: Some(&rig.client),
+            installer: &rig.installer,
+        }
+    }
+
+    fn pending_for(rig: &Rig, gate: uuid::Uuid) -> Vec<serde_json::Value> {
+        rig.outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.session_id == lane(gate))
+            .map(|r| r.payload)
+            .collect()
+    }
+
+    fn rig(base: String) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        let installer = Installer::new();
+        assert!(installer.install(Arc::new(ContinuationOutcomeOutbox::new(
+            outbox.clone(),
+            uuid::Uuid::new_v4()
+        ))));
+        Rig {
+            _dir: dir,
+            outbox,
+            installer,
+            client: reqwest::Client::new(),
+            base,
+        }
+    }
+
+    async fn post(rig: &Rig, gate: uuid::Uuid, outcome: ContinuationOutcome) -> OutcomeAck {
+        post_continuation_outcome_via(
+            &door(rig),
+            gate,
+            uuid::Uuid::from_u128(0xeb21_55ed),
+            outcome,
+            None,
+            None,
+            Some(SERVED_AT.to_string()),
+            true,
+        )
+        .await
+    }
+
+    /// A direct post whose connection drops leaves the written-ahead record
+    /// queued for the drain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_direct_post_is_queued_for_the_drain() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([Reply::Drop]));
+        assert_eq!(
+            post(&r, gate, ContinuationOutcome::Spawned).await,
+            OutcomeAck::NoVerdict
+        );
+        assert_eq!(script.lock().await.answered(gate), vec![0]);
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 1, "the dropped post is durably queued");
+        assert_eq!(queued[0]["outcome"], json!("spawned"));
+        assert_eq!(queued[0]["dispatched_at"], json!(SERVED_AT));
+    }
+
+    /// A direct 409 is coord's verdict on the row: nothing stays queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_409_is_not_queued() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script.lock().await.replies.insert(
+            gate,
+            VecDeque::from([Reply::Status(409, json!({"error": "cancelled"}))]),
+        );
+        assert_eq!(
+            post(&r, gate, ContinuationOutcome::Spawned).await,
+            OutcomeAck::NoVerdict
+        );
+        assert_eq!(script.lock().await.answered(gate), vec![409]);
+        assert!(pending_for(&r, gate).is_empty(), "a 409 is not queued");
+    }
+
+    /// A confirmed direct post carries the episode verbatim, is `Recorded`,
+    /// and leaves nothing queued (the write-ahead row is ACKed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_post_carries_the_episode_and_leaves_nothing_queued() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        assert_eq!(
+            post(&r, gate, ContinuationOutcome::Spawned).await,
+            OutcomeAck::Recorded
+        );
+        let s = script.lock().await;
+        assert_eq!(s.answered(gate), vec![200]);
+        let (_, body, _) = s.seen.iter().find(|(g, _, _)| *g == gate).unwrap();
+        assert_eq!(
+            body["dispatched_at"],
+            json!(SERVED_AT),
+            "at_episode carried"
+        );
+        assert_eq!(body["outcome"], json!("spawned"));
+        assert!(pending_for(&r, gate).is_empty());
+    }
+
+    /// `spawn_failed` after an UNCONFIRMED claim is never queued; after a
+    /// confirmed one it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_failed_is_queued_only_after_a_confirmed_claim() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let unconfirmed = uuid::Uuid::new_v4();
+        let confirmed = uuid::Uuid::new_v4();
+        {
+            let mut s = script.lock().await;
+            s.replies.insert(unconfirmed, VecDeque::from([Reply::Drop]));
+            s.replies.insert(confirmed, VecDeque::from([Reply::Drop]));
+        }
+        for (gate, claim_confirmed) in [(unconfirmed, false), (confirmed, true)] {
+            post_spawn_outcome_via(
+                &door(&r),
+                gate,
+                uuid::Uuid::from_u128(0xeb21_55ed),
+                ContinuationOutcome::SpawnFailed,
+                Some("spawn failed".into()),
+                None,
+                Some(SERVED_AT.to_string()),
+                claim_confirmed,
+            )
+            .await;
+        }
+        assert!(
+            pending_for(&r, unconfirmed).is_empty(),
+            "spawn_failed on an unconfirmed claim is left for the replay backstop"
+        );
+        assert_eq!(pending_for(&r, confirmed).len(), 1);
+        let s = script.lock().await;
+        assert_eq!(s.answered(unconfirmed), vec![0], "still posted directly");
+        assert_eq!(s.answered(confirmed), vec![0]);
+    }
+
+    /// An outcome for a gate with a record already queued is written behind
+    /// it and NOT posted directly; with no client the record stays queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_post_behind_a_queued_record_or_with_no_client_stays_queued() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        r.installer
+            .store()
+            .unwrap()
+            .enqueue(&ContinuationOutcomeRecord {
+                gate_id: gate,
+                device_id: uuid::Uuid::from_u128(0xeb21_55ed),
+                outcome: "spawned".into(),
+                detail: None,
+                claude_code_session_id: None,
+                dispatched_at: Some(SERVED_AT.to_string()),
+            })
+            .unwrap();
+        post(&r, gate, ContinuationOutcome::WorkUnreported).await;
+        assert!(
+            script.lock().await.answered(gate).is_empty(),
+            "nothing overtakes the queued spawned"
+        );
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[1]["outcome"], json!("work_unreported"));
+
+        let lone = uuid::Uuid::new_v4();
+        let door = OutcomeDoor {
+            base: r.base.clone(),
+            client: None,
+            installer: &r.installer,
+        };
+        post_continuation_outcome_via(
+            &door,
+            lone,
+            uuid::Uuid::from_u128(0xeb21_55ed),
+            ContinuationOutcome::Spawned,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            pending_for(&r, lone).len(),
+            1,
+            "no client: left for the drain"
+        );
+        assert!(script.lock().await.answered(lone).is_empty());
+    }
+
+    /// A long `spawn_failed` detail is capped at 300 characters, the same text
+    /// on the wire and in the queued row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_spawn_failed_detail_is_capped_on_the_wire_and_in_the_row() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([Reply::Drop]));
+        post_spawn_outcome_via(
+            &door(&r),
+            gate,
+            uuid::Uuid::from_u128(0xeb21_55ed),
+            ContinuationOutcome::SpawnFailed,
+            Some("e".repeat(5000)),
+            None,
+            Some(SERVED_AT.to_string()),
+            true,
+        )
+        .await;
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 1);
+        let row_detail = queued[0]["detail"].as_str().unwrap().to_string();
+        assert_eq!(
+            row_detail.chars().count(),
+            301,
+            "300 chars plus the ellipsis"
+        );
+        let s = script.lock().await;
+        let (_, body, _) = s.seen.iter().find(|(g, _, _)| *g == gate).unwrap();
+        assert_eq!(
+            body["detail"],
+            json!(row_detail),
+            "the wire carries the same text"
+        );
+    }
+}
+
+// Arming tests for plan
+// 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+// Phase 2. Each enters where the population enters — the claim post a
+// delivered continuation makes, and the work-outcome fallback an ended
+// continuation fires — against a raw-TCP coord configured the way production
+// finds one (`COORD_HTTP_URL`). Written so they compile against the pre-change
+// runtime too.
+#[cfg(test)]
+mod continuation_consume_arming {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A coord that counts the requests whose request line names a
+    // continuation-consumed route, then answers `reply` — or, with `None`,
+    // drops the connection unanswered (a transport failure).
+    async fn counting_coord(reply: Option<(u16, &'static str)>) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let request = read_request(&mut sock).await;
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    if line.contains("/continuation-consumed") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let Some((status, body)) = reply else {
+                        return;
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    // Read one HTTP/1.1 request: headers, then `content-length` body bytes.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            got.extend_from_slice(&buf[..n]);
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let want = String::from_utf8_lossy(&got[..end])
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + want {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    // coord's TTL-expired refusal, answered to a non-target device, is a
+    // refusal: the continuation is NOT spawned (before, it fell into the
+    // "any other 409" branch and spawned an unrecorded run).
+    #[tokio::test]
+    async fn a_claim_refused_as_expired_is_not_spawned() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, hits) = counting_coord(Some((
+            409,
+            r#"{"error":"expired","expired_reason":"ttl_7d_elapsed","target_device_id":null}"#,
+        )))
+        .await;
+        std::env::set_var("COORD_HTTP_URL", &base);
+        let decision = post_continuation_claim(uuid::Uuid::new_v4(), uuid::Uuid::new_v4()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the claim reached coord");
+        assert!(
+            !matches!(
+                decision,
+                SpawnDecision::Spawn
+                    | SpawnDecision::SpawnDespiteClaimError { .. }
+                    | SpawnDecision::DeferClaimErrorByDrain { .. }
+            ),
+            "an expired refusal must not spawn: {decision:?}"
+        );
+        assert!(
+            format!("{decision:?}").starts_with("SkipRefused"),
+            "{decision:?}"
+        );
+    }
+
+    // A work outcome whose post coord never answered is HELD: the gate's next
+    // identical outcome is not put on the wire again (before, every post was a
+    // fresh fire-and-forget attempt). What holds it HERE is the process-wide
+    // pre-install buffer, not the installed store, and the drain never runs:
+    // the store is installed once per process by `main.rs`, and this test must
+    // also build against the pre-change runtime, which has neither, so it can
+    // name neither. The installed store's dedupe and the drain have their own
+    // wiring and drain tests. The held record
+    // stays in that buffer for the rest of the process; its gate is fresh, so
+    // no other test's lane is behind it.
+    #[tokio::test]
+    async fn an_unanswered_work_outcome_is_held_rather_than_reposted() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, hits) = counting_coord(None).await;
+        std::env::set_var("COORD_HTTP_URL", &base);
+        let gate = uuid::Uuid::new_v4();
+        let device = uuid::Uuid::new_v4();
+        for terminal in ["t-arming-1", "t-arming-2"] {
+            post_work_unreported_fallback(gate, device, terminal, "exit=crashed".into()).await;
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the unanswered outcome is held once, not posted twice"
+        );
     }
 }
