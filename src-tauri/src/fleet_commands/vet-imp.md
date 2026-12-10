@@ -1056,9 +1056,9 @@ cancel (`coord_cancel_continuation {gate_id, reason}`, or the REST twin
 `POST $COORD_HTTP_URL/coord/gates/<gate_id>/agent/continuation-cancel`) may
 precede the withdraw as a race optimisation; and when the withdraw answers
 `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2) Step 0.5 falls back to that
-cancel plus `coord_mute_gate {gate_id}` (REST twin
-`POST $COORD_HTTP_URL/coord/gates/<gate_id>/agent/mute`) and names the gate id in
-its closeout. At that stamp the
+cancel alone — never a mute, since a cancelled net still clears on its own
+predicate, dispatching nothing — and names the gate id in its closeout. At that
+stamp the
 **expected** row state is `continuation_spawn != null ∧ dispatched_at == null`
 — pre-dispatch and armed, which is precisely what a 30-minute window exists to
 produce; a withdrawn gate never clears, so it never dispatches. A consumed
@@ -1118,7 +1118,7 @@ states that legitimately stop the lifecycle must stop it here too:
   (`phase_name` `vet→implement safety net`), or read
   `coord_gate_list {work_unit_id, open_only: true}` — withdraw it — `coord_withdraw_gate {gate_id, reason}`, or the bare
   device-authed `POST $COORD_HTTP_URL/coord/gates/<gate_id>/withdraw {reason}`;
-  on `NotRegistrant`, cancel then mute, exactly as `/implement-plan` Step 0.5 —
+  on `NotRegistrant`, cancel only and never mute, exactly as `/implement-plan` Step 0.5 —
   and name its `gate_id` in full in the Step 5 report. Left armed, it
   dispatches an implement session onto delivered work in 30 minutes; nothing
   else on this path retires it.

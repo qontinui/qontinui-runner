@@ -3163,8 +3163,10 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > stops publishing "ready, dispatchable work" for the whole window. And
 > `cancel_continuation` writes only the `continuation_*` columns — **the verdict
 > is untouched** — so a chain that cancels and walks away leaves the net gate
-> open FOREVER, pinning `unit_ready` open with it: the silent fail-open this
-> section exists to prevent, merely relocated. `/implement-plan` Step 0.5
+> open until its own 30-minute predicate clears, pinning `unit_ready` open with it
+> for that whole window, delaying `unit_ready` from publishing the unit as ready
+> by up to 30 minutes.
+> `/implement-plan` Step 0.5
 > therefore **withdraws** the net — `coord_withdraw_gate` `{gate_id, reason}`, or
 > its HTTP twin, the bare device-authed `POST .../coord/gates/<id>/withdraw`
 > `{reason}` (no `/agent/` infix exists for withdraw). `withdraw_gate_core`
@@ -3200,11 +3202,10 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > (`caller_is_registrant`, `gates.rs:9029`), so when THIS vet and the
 > implementing session run on different devices (or other not-the-registrant
 > cases — MCP error or HTTP 403; `_gate-registration` → "Continuation cancel +
-> refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel plus the mute
-> (`coord_mute_gate` `{gate_id}`, or its twin
-> `POST .../coord/gates/<id>/agent/mute`) and names the gate id in its closeout,
-> until plan `2026-09-27-agent-gate-cleanup-verbs-cover-every-gate-an-agent-finds`
-> ships `coord_retire_gate`.
+> refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel alone,
+> never a mute (a cancelled net still clears on its own predicate, dispatching
+> nothing; a muted one stays open forever — `coordination`
+> `gate-lifecycle-end`), and names the gate id in its closeout.
 >
 > | window at the IN PROGRESS stamp | remedy from THIS session |
 > |---|---|
@@ -3453,12 +3454,12 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    device-authed `/agent/` **infix** twin of `coord_cancel_continuation`), may
    precede the withdraw as a race optimisation; it is legal pre-dispatch.
    If the withdraw answers `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2),
-   fall back to that cancel **then**
-   `POST $COORD_HTTP_URL/coord/gates/:gate_id/agent/mute` (`coord_mute_gate`)
-   on the same gate, and name the gate id in this session's closeout. The device
+   fall back to that cancel alone — never a mute — on the same gate (one that can
+   never clear takes that same point 2's never-clear arm), and name
+   the gate id in this session's closeout. The device
    session does the whole loop itself: `/coord/agent-gates` discovers the row.
    `cancelled_by` derives from the JWT and is not a body field. (The unprefixed
-   cancel/mute routes are the operator's and answer an agent 401.) Never withdraw
+   cancel route is the operator's and answers an agent 401.) Never withdraw
    the `unit_ready` record gate you are refreshing — refresh it.
    Best-effort: a 409 `already_consumed` on the cancel = a spawn already happened
    (report it, don't pretend the cancel landed; still withdraw).
@@ -4757,9 +4758,10 @@ leave it in the report.
   twin; `cancel_continuation` is deliberately unguarded on
   `continuation_dispatched_at`) — may precede it as a race optimisation. On
   `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2) fall back to that
-  cancel **followed by** the mute — `coord_mute_gate` `{gate_id}` (native MCP) or
-  its REST twin `POST .../coord/gates/:gate_id/agent/mute` — and name the gate id
-  in the session closeout. These are the device-authed doors, so a device
+  cancel alone — **never mute**: a cancelled gate dispatches nothing and stays
+  open until its own predicate clears; one that can never clear takes `_gate-registration` → "Continuation cancel + refresh" point 2's never-clear arm (`coord_retire_gate` where coord serves it, else leave it for coord's terminal-anchor retirement and record a finding naming the gate id and the evidence) — and name the gate id in the
+  session closeout.
+  These are the device-authed doors, so a device
   session does the whole loop itself. `cancelled_by` derives from the JWT and is
   not a body field. Best-effort. (This bullet used to say the cancel "stays
   operator-only" and that a device session had to reach an operator door; that
