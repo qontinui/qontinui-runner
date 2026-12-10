@@ -211,7 +211,11 @@
 #                     checking it out. Default: the checkout's HEAD.
 #   --branch <name>   head-branch name for the PR lookups (default: <rev> when it
 #                     is a local branch, else the checked-out branch).
-#   --upstream <ref>  default origin/HEAD, origin/main, origin/master.
+#   --upstream <ref>  default refs/remotes/origin/HEAD, then .../origin/main,
+#                     .../origin/master. An override is resolved ONCE, exactly
+#                     as given (a bare `origin/main` is shadowable by a tag or
+#                     branch of that name; pass refs/remotes/origin/<b>). Every
+#                     read judges that one sha.
 #   --repo <o/n>      GitHub slug (default: parsed from `origin`).
 #   --coord-hours N   include_merged window (default: age of the oldest commit
 #                     + 48h, capped at $LAND_EVIDENCE_COORD_MAX_HOURS, 720).
@@ -602,16 +606,29 @@ cache_store() {
 
 # ---------------------------------------------------------------------------
 # upstream, tip, branch
+# Judge ONE commit, named fully qualified and resolved ONCE. A bare
+# `origin/<b>` resolves through refs/tags/ and refs/heads/ before
+# refs/remotes/, so a tag or branch named `origin/main` holding this branch's
+# tip would make `git cherry` print nothing and same_subject find the branch's
+# own subjects -- PROVEN_LANDED, which authorizes deletions, on unlanded work.
+# Every git read below uses $UP_SHA; $UPSTREAM stays the human label and stays
+# `origin/<b>`-shaped, because UP_BRANCH is derived from it for the PR base
+# comparison. An --upstream override is resolved once, exactly as given: a
+# caller that means the remote-tracking ref passes refs/remotes/....
 if [ -n "$UP_OVERRIDE" ]; then
-  g rev-parse -q --verify "$UP_OVERRIDE^{commit}" >/dev/null 2>&1 && UPSTREAM="$UP_OVERRIDE"
+  UP_SHA="$(g rev-parse -q --verify "$UP_OVERRIDE^{commit}" 2>/dev/null)" && UPSTREAM="$UP_OVERRIDE"
 else
+  # Read origin/HEAD UNSHORTENED and verify it through refs/remotes/ only.
   _r="$(g symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)"
-  if [ -n "$_r" ] && g rev-parse -q --verify "$_r^{commit}" >/dev/null 2>&1; then UPSTREAM="${_r#refs/remotes/}"
+  case "$_r" in refs/remotes/*) ;; *) _r="" ;; esac
+  if [ -n "$_r" ] && UP_SHA="$(g rev-parse -q --verify "$_r^{commit}" 2>/dev/null)"; then UPSTREAM="${_r#refs/remotes/}"
   else for _r in origin/main origin/master; do
-    g rev-parse -q --verify "refs/remotes/$_r^{commit}" >/dev/null 2>&1 && { UPSTREAM="$_r"; break; }
+    UP_SHA="$(g rev-parse -q --verify "refs/remotes/$_r^{commit}" 2>/dev/null)" && { UPSTREAM="$_r"; break; }
   done; fi
 fi
-[ -n "$UPSTREAM" ] || { probe upstream failed "no upstream ref resolves (${UP_OVERRIDE:-origin/HEAD, origin/main, origin/master})"; fatal "no upstream ref"; }
+# A sha that is not hex is no sha: the unresolvable path, never a verdict.
+case "$UP_SHA" in ''|*[!0-9a-f]*) UPSTREAM=""; UP_SHA="" ;; esac
+[ -n "$UPSTREAM" ] || { probe upstream failed "no upstream ref resolves (${UP_OVERRIDE:-refs/remotes/origin/HEAD, refs/remotes/origin/main, refs/remotes/origin/master})"; fatal "no upstream ref"; }
 
 if [ -n "$REF" ]; then
   TIP="$(g rev-parse -q --verify "$REF^{commit}" 2>/dev/null)" || fatal "--ref '$REF' is not a commit here"
@@ -624,19 +641,18 @@ else
   TIP="$(g rev-parse -q --verify "HEAD^{commit}" 2>/dev/null)" || fatal "HEAD does not resolve"
   BRANCH="${BRANCH_OPT:-$(g symbolic-ref -q --short HEAD 2>/dev/null)}"
 fi
-g merge-base "$UPSTREAM" "$TIP" >/dev/null 2>&1 || { probe upstream failed "no merge base between $UPSTREAM and ${TIP:0:12}"; fatal "unrelated histories"; }
-UP_SHA="$(g rev-parse -q --verify "$UPSTREAM^{commit}" 2>/dev/null)"
+g merge-base "$UP_SHA" "$TIP" >/dev/null 2>&1 || { probe upstream failed "no merge base between $UPSTREAM and ${TIP:0:12}"; fatal "unrelated histories"; }
 if [ -n "$UP_SHA" ] && cache_lookup; then cache_replay; fi
 
 # ---------------------------------------------------------------------------
 # ahead merge commits: counted before any evidence, because none of it looks at
 # them (see VERDICT; emit applies the cap)
-AHEAD_MERGES="$(g rev-list --count --merges "$UPSTREAM..$TIP" 2>/dev/null)"
+AHEAD_MERGES="$(g rev-list --count --merges "$UP_SHA..$TIP" 2>/dev/null)"
 case "$AHEAD_MERGES" in ''|*[!0-9]*) AHEAD_MERGES="" ;; esac
 if [ -z "$AHEAD_MERGES" ]; then
   probe merges failed "could not count the merge commits in $UPSTREAM..${TIP:0:12}; PROVEN_LANDED is unavailable until they are counted"
 elif [ "$AHEAD_MERGES" -gt 0 ]; then
-  _ml="$(g rev-list --merges "$UPSTREAM..$TIP" 2>/dev/null | head -5 | cut -c1-12 | paste -sd' ' -)"
+  _ml="$(g rev-list --merges "$UP_SHA..$TIP" 2>/dev/null | head -5 | cut -c1-12 | paste -sd' ' -)"
   probe merges unexamined "$AHEAD_MERGES merge commit(s) in $UPSTREAM..${TIP:0:12} (${_ml}$([ "$AHEAD_MERGES" -gt 5 ] && printf ' ...')): ahead merge commits carry content no per-commit test examines (git cherry skips them; an evil merge's conflict resolution is in no commit's patch), so PROVEN_LANDED is unavailable"
 else
   probe merges ok "0 merge commits in $UPSTREAM..${TIP:0:12}"
@@ -645,7 +661,7 @@ fi
 # ---------------------------------------------------------------------------
 # unlanded commits
 cherry_unlanded() {
-  g cherry "$UPSTREAM" "$TIP" > "$TMP/cherry" 2>/dev/null || return 1
+  g cherry "$UP_SHA" "$TIP" > "$TMP/cherry" 2>/dev/null || return 1
   sed -n 's/^+ \([0-9a-f]\{40,64\}\)$/\1/p' "$TMP/cherry"
 }
 # The classifier's entries are "<sha> <subject>" (git cherry -v). Walk the array
@@ -685,7 +701,9 @@ classifier_unlanded() { # <classifier json> -> one sha per line, or 1
 }
 UNL=""
 if [ -z "$REF" ] && [ -r "$CLASSIFIER" ]; then
-  cjson="$(bash "$CLASSIFIER" --json --upstream "$UPSTREAM" "$CHECKOUT" 2>/dev/null)"; crc=$?
+  # The sha, never the label: the classifier honours an --upstream override
+  # exactly as given, so a bare `origin/<b>` would be shadowable there too.
+  cjson="$(bash "$CLASSIFIER" --json --upstream "$UP_SHA" "$CHECKOUT" 2>/dev/null)"; crc=$?
   cverdict="$(printf '%s' "$cjson" | grep -o '"verdict":"[A-Z_]*"' | head -1 | sed 's/.*:"//; s/"$//')"
   cbad=""
   clist="$(classifier_unlanded "$cjson")" || { clist=""
@@ -812,7 +830,7 @@ reachable_land() { # <kind> <pr> <merge_commit> <pr base or ""> -> 0 when it may
     OBJ_MISSING=1; probe reachability failed "$kind PR #$n: merge commit ${mc:0:12} is not in the local object store (fetch $UPSTREAM); not a land signal until it can be checked"
     return 1
   fi
-  g merge-base --is-ancestor "$mc" "$UPSTREAM" 2>/dev/null && return 0
+  g merge-base --is-ancestor "$mc" "$UP_SHA" 2>/dev/null && return 0
   if [ -n "$base" ] && [ "$base" != "$UP_BRANCH" ]; then
     probe reachability rejected "$kind PR #$n: merge commit ${mc:0:12} is not reachable from $UPSTREAM (PR base '$base'); a merge into another branch is not a land"
   else
@@ -923,7 +941,7 @@ fi
 
 # door 2: same subject on the upstream
 _oldest=""; for d in "${C_DATE[@]}"; do [ -n "$d" ] && { [ -z "$_oldest" ] || [ "$d" -lt "$_oldest" ]; } && _oldest="$d"; done
-if [ -n "$_oldest" ] && g log "$UPSTREAM" --since="@$((_oldest - 86400))" --format="%H%x1f%ct%x1f%s" > "$TMP/uplog" 2>/dev/null; then
+if [ -n "$_oldest" ] && g log "$UP_SHA" --since="@$((_oldest - 86400))" --format="%H%x1f%ct%x1f%s" > "$TMP/uplog" 2>/dev/null; then
   _n=0
   for i in "${!C_SHA[@]}"; do
     while IFS= read -r h; do
@@ -1220,7 +1238,7 @@ added_with_offsets() { # <par> <l> <path> -> 0, or 1 when git itself failed
 upstream_removed_later() { # <path> <line> <c_epoch> -> 0 yes, 1 no, 2 unknown
   local path="$1" line="$2" since="$3" h ct before after
   [ -n "$line" ] || return 1          # a blank line is no evidence of anything
-  g log "$UPSTREAM" --format='%H%x1f%ct' -S"$line" --max-count=25 -- ":(top,literal)$path" > "$TMP/s.pick" 2>/dev/null || return 2
+  g log "$UP_SHA" --format='%H%x1f%ct' -S"$line" --max-count=25 -- ":(top,literal)$path" > "$TMP/s.pick" 2>/dev/null || return 2
   while IFS=$'\x1f' read -r h ct; do
     [ -n "$h" ] || continue
     case "$ct" in ''|*[!0-9]*) continue ;; esac
@@ -1279,7 +1297,7 @@ supersede_commit() { # <ci> -> sets S_VERDICT[ci] and S_JSON[ci]
     # The TREE ENTRIES first -- "<mode> <oid>", "" when the path is absent -- at
     # C's parent, at C, and at the upstream tip. Every guard below is a statement
     # about them, and an unreadable one is UNKNOWN rather than a missing guard.
-    if ! _ep="$(entry_of "$par" "$path")" || ! _el="$(entry_of "$l" "$path")" || ! _eu="$(entry_of "$UPSTREAM" "$path")"; then
+    if ! _ep="$(entry_of "$par" "$path")" || ! _el="$(entry_of "$l" "$path")" || ! _eu="$(entry_of "$UP_SHA" "$path")"; then
       pverdict=UNKNOWN; SUPER_FAILED=1
       preason="the tree entry for '$path' could not be read on one of C^, C or $UPSTREAM"
     fi
@@ -1305,10 +1323,10 @@ supersede_commit() { # <ci> -> sets S_VERDICT[ci] and S_JSON[ci]
       pverdict=SUPERSEDED_CANDIDATE
       preason="the upstream copy of '$path' is mode ${_eu%% *} where this commit leaves it ${_el%% *}; a mode is content no added-line test observes"
     fi
-    if g cat-file -e "$UPSTREAM:$path" 2>/dev/null; then up_exists=true; else up_exists=false; fi
-    up_newest="$(g log -1 --format=%H "$UPSTREAM" -- ":(top,literal)$path" 2>/dev/null)"
-    up_at="$(g log -1 --format=%cI "$UPSTREAM" -- ":(top,literal)$path" 2>/dev/null)"
-    blob_or_empty "$UPSTREAM:$path" "$TMP/s.up" || :
+    if g cat-file -e "$UP_SHA:$path" 2>/dev/null; then up_exists=true; else up_exists=false; fi
+    up_newest="$(g log -1 --format=%H "$UP_SHA" -- ":(top,literal)$path" 2>/dev/null)"
+    up_at="$(g log -1 --format=%cI "$UP_SHA" -- ":(top,literal)$path" 2>/dev/null)"
+    blob_or_empty "$UP_SHA:$path" "$TMP/s.up" || :
     blob_or_empty "$l:$path" "$TMP/s.post" || :
     up_n="$(awk 'END{print NR+0}' "$TMP/s.up")"; br_n="$(awk 'END{print NR+0}' "$TMP/s.post")"
     # A FAIL-CLOSED guard on an error path, kept deliberately although no fixture
