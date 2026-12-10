@@ -30,8 +30,40 @@ pub struct Registry {
     pub version: Option<String>,
 }
 
+/// Cap on any one file read here: a registry record, a Stop capture. A file
+/// over it reads as absent (UNKNOWN), never truncated.
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a regular file the path still names once opened. A symlink, a
+/// directory or a FIFO, or a path swapped between the check and the open
+/// (TOCTOU: compared by device and inode on unix), reads as `None`: these
+/// files live in user-writable directories, and a planted link must not turn
+/// a read into a read of something else, or into a block on a FIFO.
+pub fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let f = fs::File::open(path).ok()?;
+    let handle = f.metadata().ok()?;
+    if !handle.is_file() || handle.len() > MAX_READ_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named = fs::symlink_metadata(path).ok()?;
+        if (named.dev(), named.ino()) != (handle.dev(), handle.ino()) {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_READ_BYTES + 1).read_to_end(&mut buf).ok()?;
+    (u64::try_from(buf.len()).ok()? <= MAX_READ_BYTES).then_some(buf)
+}
+
 pub fn read_registry(config: &Path, pid: u32, start_ticks: Option<u64>) -> Option<Registry> {
-    let raw = fs::read(config.join("sessions").join(format!("{pid}.json"))).ok()?;
+    let raw = read_regular(&config.join("sessions").join(format!("{pid}.json")))?;
     let rec: Value = serde_json::from_slice(&raw).ok()?;
     let s = |k: &str| rec.get(k).and_then(Value::as_str).map(str::to_string);
     let stale = match rec.get("procStart") {
@@ -83,7 +115,7 @@ pub fn last_stop(dir: &Path, session_id: &str) -> Option<StopCapture> {
     {
         return None;
     }
-    let text = String::from_utf8_lossy(&fs::read(dir.join(format!("{session_id}.jsonl"))).ok()?)
+    let text = String::from_utf8_lossy(&read_regular(&dir.join(format!("{session_id}.jsonl")))?)
         .into_owned();
     let mut last = None;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -131,6 +163,27 @@ mod tests {
         assert!(read_registry(&cfg, 7, None).expect("read").row.record_stale);
         // no record at all
         assert!(read_registry(&cfg, 8, Some(1)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_or_fifo_reads_as_absent_never_as_its_target() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("regular");
+        fs::write(d.join("real.json"), "{}").expect("w");
+        assert_eq!(read_regular(&d.join("real.json")), Some(b"{}".to_vec()));
+        symlink(d.join("real.json"), d.join("link.json")).expect("link");
+        assert_eq!(
+            read_regular(&d.join("link.json")),
+            None,
+            "a symlink is refused"
+        );
+        assert_eq!(read_regular(&d), None, "a directory is refused");
+        assert_eq!(read_regular(&d.join("absent.json")), None);
+        // a session capture planted as a link to a secret is not read
+        fs::write(d.join("secret"), "{\"captured_at_ms\":1,\"payload\":{}}").expect("w");
+        symlink(d.join("secret"), d.join("s9.jsonl")).expect("link");
+        assert!(last_stop(&d, "s9").is_none());
     }
 
     #[test]
