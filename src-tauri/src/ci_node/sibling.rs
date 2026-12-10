@@ -2274,7 +2274,31 @@ mod tests {
             !listed.is_empty(),
             "{SIBLING_PIN_FILE} lists no repos; an empty list means the wrong file was read"
         );
+        // Pins consumed ONLY by build-python-executor.yml / sibling-pin-bump.yml
+        // (python-bridge's Poetry path deps). No Rust build reads them, so the
+        // runner-as-CI-node lane must not materialise them as siblings — and
+        // declaring them would make coord's allocate lane check all three out
+        // beside every runner worktree. Each entry must stay pinned and must
+        // stay undeclared; otherwise it belongs in the sibling list instead.
+        const PIN_ONLY: &[&str] = &[
+            "qontinui/qontinui",
+            "qontinui/multistate",
+            "qontinui/qontinui-train",
+        ];
+        for repo in PIN_ONLY {
+            assert!(
+                listed.contains(repo),
+                "{repo} is in PIN_ONLY but {SIBLING_PIN_FILE} does not pin it — drop the entry"
+            );
+            assert!(
+                !declared.contains(repo),
+                "{repo} is declared in .qontinui/ci.toml now — drop it from PIN_ONLY"
+            );
+        }
         for repo in listed {
+            if PIN_ONLY.contains(&repo) {
+                continue;
+            }
             assert!(
                 declared.contains(&repo),
                 "{SIBLING_PIN_FILE} pins {repo}, which .qontinui/ci.toml does not declare as a \

@@ -47,7 +47,7 @@ use crate::mcp::remote_create_reaper::{
 use crate::settings::{AcceptRemoteAttach, AcceptRemoteCreate};
 use crate::terminal::input_funnel::RelayInputProvenance;
 use crate::terminal::remote_pane_io::{
-    AttachedRing, RemoteFrameSink, RemotePaneIo, REMOTE_PANE_CLOSED,
+    AttachedRing, ReattachArm, RemoteFrameSink, RemotePaneIo, REMOTE_PANE_CLOSED,
 };
 
 // ---------------------------------------------------------------------------
@@ -4412,6 +4412,12 @@ impl RemoteAttachClient {
                                 // Spliced HERE, on the inbound loop, so it lands
                                 // in wire order ahead of any later output frame.
                                 pane.note_reattached(&reply.grant_jti);
+                                // Classify BEFORE the splice moves the offset.
+                                let record = pane.record_reattach(
+                                    rid,
+                                    &reply.ring,
+                                    REMOTE_ATTACH_TAIL_BYTES as u64,
+                                );
                                 pane.splice_replay(&reply.ring);
                                 if let Err(e) = pane.reassert_flow() {
                                     debug!(
@@ -4420,9 +4426,25 @@ impl RemoteAttachClient {
                                         "remote attach: the pause in force could not be re-sent after the reattach"
                                     );
                                 }
+                                if record.arm == ReattachArm::FreshTail {
+                                    warn!(
+                                        grant_jti = %reply.grant_jti,
+                                        have_offset = record.have_offset,
+                                        start_offset = record.start_offset,
+                                        ring_start_offset = ?record.ring_start_offset,
+                                        lost_bytes_marked = record.lost_bytes_marked,
+                                        "remote attach: reattach shipped a fresh tail although the \
+                                         target's ring still held what this pane presented — a \
+                                         FALSE loss was marked"
+                                    );
+                                }
                                 info!(
                                     grant_jti = %reply.grant_jti,
                                     terminal_id = %reply.terminal_id,
+                                    arm = ?record.arm,
+                                    have_offset = record.have_offset,
+                                    start_offset = record.start_offset,
+                                    total_bytes_produced = record.total_bytes_produced,
                                     "remote attach: reattached after relay reconnect"
                                 );
                                 if let Some(tx) = waiter {
@@ -8277,6 +8299,77 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bytes, b"0123456789ABCDE");
+    }
+
+    /// A5 (plan
+    /// `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`,
+    /// Phase 3): the reattach reply is classified on the SOURCE against the
+    /// `have_offset` it presented, and the pane keeps the latest record — a
+    /// true reattach first, then a fresh tail that marks a FALSE loss.
+    #[tokio::test]
+    async fn reattach_reply_is_classified_against_the_have_offset_sent() {
+        let client = RemoteAttachClient::new();
+        let pane = Arc::new(RemotePaneIo::new(
+            "jti-a5",
+            "remote-term",
+            "grant.jwt",
+            client.sink(),
+            80,
+            24,
+            AttachedRing {
+                buffer: b"x".to_vec(),
+                start_offset: 199_999,
+                total_bytes_produced: 200_000,
+                history_start: Some(0),
+            },
+        ));
+        client.register_pane(pane.clone());
+        assert!(pane.last_reattach().is_none());
+
+        // Echo the outbound frame's per-attempt request id, as the target does.
+        let reply = |rid: &Value, start: u64, total: u64, buf: &[u8]| {
+            let mut f = attached_frame(rid.as_str().unwrap(), "jti-a5", buf, start);
+            f["total_bytes_produced"] = json!(total);
+            f["ring_start_offset"] = json!(0);
+            f
+        };
+
+        // 1. The target shipped from `have`: the arm A5 passes on.
+        client.on_relay_connected();
+        let frame = client.lock_outbound().await.try_recv().unwrap();
+        assert_eq!(frame["have_offset"], 200_000);
+        assert!(client.handle_inbound(
+            "remote_terminal_attached",
+            &reply(&frame["request_id"], 200_000, 300_000, b"new")
+        ));
+        let rec = pane.last_reattach().expect("recorded");
+        assert_eq!(rec.arm, ReattachArm::ReattachFromHave);
+        assert_eq!(
+            (rec.have_offset, rec.start_offset, rec.ring_start_offset),
+            (200_000, 200_000, Some(0))
+        );
+        assert_eq!(rec.total_bytes_produced, 300_000);
+        assert_eq!(rec.lost_bytes_marked, 0);
+
+        // Release the reattach claim, as the supervisor would on success, so
+        // the next reconnect re-presents the pane.
+        for req in client.take_reattach_requests() {
+            req.pane.end_reattach();
+        }
+
+        // 2. A later reconnect answered with a bounded tail although the ring
+        // still held [have, start): a FALSE loss, and the record is the latest.
+        client.on_relay_connected();
+        let frame = client.lock_outbound().await.try_recv().unwrap();
+        assert_eq!(frame["have_offset"], 200_003);
+        assert!(client.handle_inbound(
+            "remote_terminal_attached",
+            &reply(&frame["request_id"], 250_000, 400_000, b"tail")
+        ));
+        let rec = pane.last_reattach().expect("recorded");
+        assert_eq!(rec.arm, ReattachArm::FreshTail);
+        assert_eq!(rec.have_offset, 200_003);
+        assert_eq!(rec.lost_bytes_marked, 250_000 - 200_003);
     }
 
     // ---- Phase 5: flow gates, ring slicing, lazy history -----------------
