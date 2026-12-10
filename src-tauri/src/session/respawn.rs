@@ -2338,7 +2338,7 @@ mod tests {
         let store = Arc::new(
             SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap(),
         );
-        let http = reqwest::Client::new();
+        let http = qontinui_runner_lib::outbound_net::client();
         let pending = PendingRespawn {
             source_session_id: Uuid::new_v4(),
             target_device_id: Uuid::new_v4(),
@@ -2385,9 +2385,13 @@ mod drain_tests {
     async fn transcript_fetch_rejection_reads_the_body() {
         let _amb = crate::test_env::isolated_ambient();
         let probe = DrainProbe::spawn(500).await;
-        let bytes =
-            fetch_transcript_tier(&reqwest::Client::new(), &probe.base, Uuid::new_v4(), "warm")
-                .await;
+        let bytes = fetch_transcript_tier(
+            &qontinui_runner_lib::outbound_net::client(),
+            &probe.base,
+            Uuid::new_v4(),
+            "warm",
+        )
+        .await;
         assert!(bytes.is_empty());
         probe.assert_all_drained().await;
     }

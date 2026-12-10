@@ -2707,7 +2707,7 @@ async fn post_allocate_once(
     let bound = timeout.unwrap_or(ALLOCATE_REQUEST_TIMEOUT);
     let client = crate::coord_http::coord_client()
         .cloned()
-        .unwrap_or_else(reqwest::Client::new);
+        .unwrap_or_else(qontinui_runner_lib::outbound_net::client);
     let resp = match crate::auth::attach_device_auth_for(
         with_optional_timeout(client.post(url).json(body), Some(bound)),
         scope,

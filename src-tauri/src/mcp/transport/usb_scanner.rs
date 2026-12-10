@@ -192,11 +192,11 @@ impl ScannerRun {
                 {
                     Ok(local_port) => {
                         // Quick health check, direct: the port is this machine's.
-                        let client = reqwest::Client::builder()
+                        let client = qontinui_runner_lib::outbound_net::client_builder()
                             .no_proxy()
                             .timeout(std::time::Duration::from_secs(2))
                             .build()
-                            .unwrap_or_else(|_| reqwest::Client::new());
+                            .unwrap_or_else(|_| qontinui_runner_lib::outbound_net::client());
                         let base_url = format!("http://127.0.0.1:{}", local_port);
                         let url = format!("{base_url}/ui-bridge/health");
                         if let Ok(resp) = client.get(&url).send().await {

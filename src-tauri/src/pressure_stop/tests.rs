@@ -1241,7 +1241,7 @@ mod fake_coord {
             url,
             format!("{base}/coord/devices/11111111-1111-1111-1111-111111111111/resource-stop")
         );
-        let client = reqwest::Client::new();
+        let client = qontinui_runner_lib::outbound_net::client();
 
         let mut em = Emitter::new(QUEUE_CAP);
         em.push(event("e1"));

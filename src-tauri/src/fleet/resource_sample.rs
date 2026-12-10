@@ -2139,7 +2139,10 @@ pub(crate) async fn publish_once() -> PublishOutcome {
         device.device_id
     );
 
-    let client = match reqwest::Client::builder().timeout(POST_TIMEOUT).build() {
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
+        .timeout(POST_TIMEOUT)
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             debug!("fleet::resource_sample: http client build failed: {e}");
