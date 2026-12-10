@@ -4454,9 +4454,11 @@ mod tests {
         let backfilled = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &bound);
         assert_eq!(backfilled, TenantScope::Owned(pin));
         assert_eq!(backfilled.declared_tenant(), Some(pin));
-        // Single-bound, pin NOT presentable: nothing named.
+        // Single-bound, pin NOT presentable: `Unbacked` — nothing named and
+        // nothing presented (not the D2 default slot `Unresolved` would send).
         let unbacked = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &unbound);
-        assert_eq!(unbacked, TenantScope::Unresolved);
+        assert_eq!(unbacked, TenantScope::Unbacked(pin));
+        assert_eq!(unbacked.declared_tenant(), None);
         // Multi-bound: stays `Unresolved` — no bearer is sent, nothing named.
         assert_eq!(
             commit_report_scope(TenantScope::Unresolved, || Some(pin), || 2, &bound),
