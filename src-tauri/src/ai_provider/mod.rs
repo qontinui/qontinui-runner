@@ -27,6 +27,7 @@ pub mod middleware;
 pub mod multimodal;
 pub(crate) mod oauth_refresh;
 pub mod oauth_usage;
+pub mod oauth_usage_gate;
 pub mod oneshot;
 mod openai_compat;
 pub mod prepaid_balance;
@@ -37,6 +38,7 @@ pub(crate) mod process;
 pub mod retry;
 pub(crate) mod routing;
 mod types;
+pub mod usage_probe;
 
 // Re-export public API
 pub use account_usage::{
@@ -48,10 +50,10 @@ pub use cache_aware_builder::StructuredPrompt;
 pub(crate) use config::ResolvedConfigDirRestore;
 pub use config::{
     account_known_exhausted, get_account_statuses, get_effective_config_dir,
-    get_effective_config_dir_with_override, get_resolved_config_dir,
-    mark_account_rate_limited_at_least, mark_account_rate_limited_with_duration,
-    record_account_usage, rotate_account_on_rate_limit, set_resolved_config_dir, switch_to_account,
-    time_until_cooled_down, ClaudeConfigDirSource,
+    get_effective_config_dir_for, get_resolved_config_dir, mark_account_rate_limited_at_least,
+    mark_account_rate_limited_with_duration, record_account_usage, rotate_account_on_rate_limit,
+    set_resolved_config_dir, switch_to_account, time_until_cooled_down, AccountChoice,
+    ClaudeConfigDirSource,
 };
 pub use multimodal::{ContentBlock, ImageSource, MultimodalPrompt};
 pub use oneshot::{

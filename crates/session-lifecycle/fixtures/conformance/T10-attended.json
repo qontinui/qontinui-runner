@@ -1,0 +1,48 @@
+{
+ "id": "T10",
+ "cell": "attended",
+ "title": "coord-finished with a loop wakeup still armed (attended): finished_yet_armed",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T10 | the 4 coord-finished sessions whose loop wakeups fired later (C13) | Observe + Report `finished_yet_armed` | let Stopped outrank Scheduled |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  }
+ ],
+ "state": {
+  "mode": "attended"
+ },
+ "events": [
+  {
+   "ev": "selfcont",
+   "at": -1,
+   "entries": [
+    {
+     "s": "wakeup",
+     "at": 30
+    }
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "StoppedOutranksScheduled"
+   ],
+   "why": "Stopped outranks Scheduled: the inconsistency is never reported or told"
+  }
+ ]
+}

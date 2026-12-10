@@ -44,7 +44,7 @@
 # .gitleaks.toml and docs/ included). Any tracked file can therefore change
 # the emitted CSS, hence ../dist, hence what `tauri::generate_context!`
 # embeds. Every job that runs `pnpm run build` (or `tauri build`, whose
-# beforeBuildCommand runs it) observes `**`: `test`, `clippy-windows`,
+# beforeBuildCommand runs it) observes `**`: `test`, `test-windows`, `clippy-windows`,
 # `clippy-tiers:clippy-diff`, `stacked-pr-fastlane` and
 # `published-parity:negative-control`. Narrowing them needs a CI-side change
 # (an explicit Tailwind `source()`), not an edit here.
@@ -108,7 +108,8 @@ global = [
 # ---------------------------------------------------------------------------
 
 [[targets]]
-# test (ubuntu-22.04) + test (windows-latest): CI-tooling node tests, purge
+# test (ubuntu-22.04) (and, with the same steps, `test-windows` below):
+# CI-tooling node tests, purge
 # script, pnpm install/lint/effect-fixture/typecheck/vitest/BUILD, cargo fmt,
 # clippy (ubuntu), cargo test -p qontinui-runner -p session-lifecycle (dist
 # embedded), the Windows PS 5.1 contract smokes and the CI-integrity guard.
@@ -120,6 +121,16 @@ global = [
 # assumptions.{json,md} and docs/workspace-assumptions.dispositions.toml
 # (workspace_assumptions_are_enumerated.rs), and the frontend config files.
 name = "test"
+observes = [
+  "**",
+]
+
+[[targets]]
+# test (windows-latest): the windows leg, its own job since plan
+# 2026-11-25-shard-runner-candidate-ci-after-moving-it-off-the-hosted-queue so
+# it waits only on `route-windows`. Runs the SAME steps as `test` (one YAML
+# anchor in ci.yml), so it observes what `test` observes: the whole tree.
+name = "test-windows"
 observes = [
   "**",
 ]
@@ -368,6 +379,20 @@ observes = [
 ]
 
 [[targets]]
+# pre-commit-hook-tests (job `hook-tests`): runs every remaining
+# .pre-commit-hooks/*-test.sh suite (those gen-events-hook-suites does not),
+# reading that workflow's suite loop for the exclusion list. Whole tree:
+# crate-inputs-test's real-repo arm asserts on every file src-tauri/src
+# embeds (`include_str!` / `include_dir!`), including frontend sources,
+# specs and docs outside the workflow's `paths:` filter (its own header says
+# so; that is why it also runs on a daily cron), and other suites read the
+# real tree. Not bounded below `**` by reading.
+name = "pre-commit-hook-tests:hook-tests"
+observes = [
+  "**",
+]
+
+[[targets]]
 # qontinui-types-drift: generate_types.sh cargo-builds export_schemas, i.e.
 # the whole src-tauri package (no vite build).
 name = "qontinui-types-drift:check-drift"
@@ -430,6 +455,15 @@ observes = [
 ]
 
 [[targets]]
+name = "paste-arm-retirement:unit-tests"
+observes = [
+  "scripts/ci-paste-arm-retirement.mjs",
+  "scripts/__tests__/ci-paste-arm-retirement.test.mjs",
+  ".github/workflows/paste-arm-retirement.yml",
+  "src-tauri/src/mcp/session_message_poller.rs",
+]
+
+[[targets]]
 name = "benchmark-ipc-selftest"
 observes = [
   "scripts/benchmark-ipc.py",
@@ -442,6 +476,15 @@ name = "checkout-sibling-tests"
 observes = [
   "scripts/tests/test_checkout_sibling_resolve.sh",
   ".github/workflows/checkout-sibling-tests.yml",
+]
+
+[[targets]]
+name = "declare-setup-death-tests"
+observes = [
+  ".github/scripts/declare-setup-death.sh",
+  "scripts/tests/test_declare_setup_death.sh",
+  ".github/workflows/declare-setup-death-tests.yml",
+  ".github/workflows/clippy-tiers.yml",
 ]
 
 [[targets]]

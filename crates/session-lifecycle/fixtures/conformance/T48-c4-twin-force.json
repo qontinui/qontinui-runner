@@ -1,0 +1,60 @@
+{
+ "id": "T48",
+ "cell": "c4-twin-force",
+ "title": "cell 4: the twin's `force` end (tm.close) stamped by the relay: D3, never resumed",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T48 | the doors of a REMOTE end (R4-A, NEW4-1, NEW4-2, N5-2, RV5-2, NEW6-1, NC6-2, m6-4, m7-2, NC7-4, NC7-6, N8-1, m8-1, NC8-1, NC8-2, NC8-3, m9-1, NC9-3), each cell on a coord-finished session revived by a peer turn after its finish (it fails G2; the turn has ended at an empty prompt) and on an unfinished one: (1) a graceful end through the UI Bridge's `POST /ui-bridge/tauri/invoke` (over the device socket); (2) a `force` end through the same door; (3) from a SECOND socket the source device's JWT opened as a legacy primary, with a self-minted grant: a `remote_terminal_end` with `force: true` and `door: operator_single`, its graceful form, a `/exit\\r` input frame stamped `writer: tauri_terminal_write`, and an input frame carrying `origin: user_session`; (4) the operator twin's graceful end and its `force` end, sent through the user-session path with the operator's Cognito token and fed to the target as the relay stamps it (P6f-1's pinned frame); (5) the twin on a source runner with no operator sign-in; (6) a relay `terminal_close` from the user-session path, stamped `origin: user_session` and (an older relay) unstamped; (7) the twin's graceful end and then its `force` end, signed in, to a target that predates R6-4 (one at runner `626a9ad65`), with P6f-2 armed (NEW6-1); (8) the operator's `/exit` typed into a REMOTE tab of an unfinished, unattended session on a build-X target (relayed input, no stamp; m6-4), in six cells: (8a) the session with a dirty tree and no schedule at the exit, a coord message addressed to it after the exit, and a red first verdict on its head arriving after the resume (m7-2, N8-1); (8b) the same with a recurring `CronCreate` under 7 days old at the exit; (8c) with a `ScheduleWakeup` still in the future at the exit; (8d) with a `ScheduleWakeup` whose time had passed before the resume decision (m8-1, NC8-2); (8e) a session that owes nothing — clean tree, no item, W `Undeclared` (NC8-1); (8f) cells 8a and 8b, each with a `pr_ci_red` + `run_skill` watch the session registered before the exit (its continuation's delivery the default `spawn`), its head going red while held (m9-1, NC9-3); (9) the twin's graceful end and its `force` end, signed in, to a target that serves R6-4, through a relay that lost P6f-1's stamp (P6f-1 rolled back, NC7-4); (10) the twin's graceful end and its `force` end, signed in, to a target paired to the tenant whose device row belongs to another web user (NC7-6); in further cells, the same connect rejected `runner_not_owned` with its error frame dropped (only the close frame arrives), rejected `authentication_failed` after the twin's one forced token refresh, and closed with no typed code (NC8-3) | (1) refused with its failing conjuncts — a guarded product close (the same end closes a session whose G1-G9 hold); (2) refused at the source `force_requires_operator`, nothing sent; (3) the `force` refused at the target `force_requires_operator` (and at the relay from P6f-2), never executed; the graceful form a guarded product close; the forged `writer` changes nothing (its `/exit` reads D4) and the forged `origin` is stripped by P6f-1 (D4); (4) the graceful end runs as D3 (the `/exit` echo, the draft rescue), the `force` end is `tm.close` and D3 — neither resumed; (5) a guarded product close, its `force` refused `operator_sign_in_required`; (6) stamped: D3; unstamped: D4; (7) each user-session `terminal_end` answered `error{remote_block_required}` before the target touches any terminal; the twin then sends the graceful end as today's device-socket end — a product close (refused for a live `claude` by the child check, or `no_close_authority` once that target serves R0a; a bare shell closed) — and the `force` as the user-session `terminal_close` to the terminal id that graceful answer reported (`tm.close`, today's force; with no terminal id known, refused `target_terminal_unknown`); no device-socket `force` is sent, so P6f-2 refuses nothing of it; (8a) D4: resumed with no prompt and held after a relayed exit — no Continue of any rule (D15's dirty tree not delivered), no closeout request, and the coord message waits undelivered; the tree and the later red stay its own (the red `Open{owner: author session}` with the hold as its reason — no A3, no A4, no fixer push to its branch), each reported; one operator notification at the hold's start naming the tree, and one more when the red becomes owed, naming it and the waiting message; a prompt typed into it lifts the hold, after which the message is delivered and D15 continues it; (8b) and (8c) not resumed: one notification at once naming the cron or the wakeup a resume would restore, and nothing else acts on its items; (8d) resumed and held as (8a), its lost wake reported (D13), not continued; (8e) resumed and held, one notification at the hold's start saying it owes nothing; (8f) the watch's gate clears and coord dispatches nothing — no spawned session, no `in_session` message, no `resume` item —: the continuation waits undispatched, named by its gate id in the hold's notice, the red is `Open{owner: author session}` with the hold as its reason, and the hold's end dispatches the continuation as registered; (9) each refused `operator_stamp_required` before the target touches any terminal; no fallback and no second act — the operator is told the relay did not stamp their end; (10) the user-session connect rejected `runner_not_owned`; the graceful end goes as today's device-socket end (a product close), the `force` is refused `operator_not_device_owner`; nothing else is sent; the dropped-error-frame cell the same, the code read from the close frame; the authentication cell: the graceful end as today's device-socket end, the `force` refused `operator_sign_in_required`; the untyped cell: the graceful end as today's device-socket end, the `force` refused `operator_path_rejected` with the close reason quoted | read a device-socket field — `door`, `writer` — as authority (cell 3 kills and reads D3); read every relay end as the operator's (cell 1 closes the revived session); honour `force` without `origin: user_session` (cells 2 and 3 kill); let the proxy arm or the plain command take the twin's path or construct `EndDoor::OperatorSingle` (R0b-2's source test fails); drop P6f-1's strip of a source's `origin` and honour the stamp on a frame that carries a relay `remote` block (cell 3's forged input reads D3; with the strip dropped alone it still reads D4, NC6-2); drop R0b-2's fallback (cell 7's `force` is refused `remote_block_required` — the operator loses a remote kill they have today); fall back on any refusal or on no answer (a second act after an unknown first one); fall back to a device-socket `force` (P6f-2 refuses it and cell 7's pane survives the operator's force); send the closeout request after the 15-min settle, let D13 or D15 continue a held session, or deliver its owed red or the waiting message to it (cell 8a's session, which the operator stopped, is driven on); route the held author's red or tree past it to A3 or A4 (a resume or a fixer takes over work the operator may have stopped, and a fixer pushes to a live owner's branch — cell 8a red); resume cell 8b or 8c, or count a pre-exit schedule's fire as lifting the hold (the restored schedule fires and the session is driven on); drop the hold-start notification, or send it only when something is owed (cell 8e's held session idles unseen); dispatch a held registrant's continuation as registered, or read its watch as `Watched` (cell 8f's spawned session pushes to the held branch); answer a stampless end on a target that serves R6-4 `remote_block_required` (cell 9's `force` falls back to an unstamped `terminal_close` the target reads D4 and resumes — the operator's kill reversed); read a connect rejection as `unknown` and send nothing (cell 10's graceful ends are lost, less than today), key it on the error frame alone (the dropped-frame cell's `force` refusal names the wrong cause), give an authentication rejection no arm, or fall back on any rejection to a device-socket `force` (a kill no operator credential carried) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D3",
+    "action": "report",
+    "detection": "ClosedByOperator"
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -5,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -5,
+   "finished": "false"
+  },
+  {
+   "ev": "exit",
+   "at": -1,
+   "initiator": "runner",
+   "door": {
+    "door": "relay_user_session",
+    "remote_block": false
+   },
+   "creator": "s-1"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropCloseDoor"
+   ],
+   "why": "the CloseDoor carrier dropped: the operator's kill is resumed against their act"
+  }
+ ]
+}

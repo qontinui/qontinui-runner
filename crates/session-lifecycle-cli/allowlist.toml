@@ -1,0 +1,95 @@
+# The interim host's allow-list of validated builds and cells (narrowing
+# conjunct I1; plan 2026-10-28-one-session-lifecycle-authority, Phase 40).
+#
+# COMPILED IN (src/build_id.rs `include_str!`): a running runner cannot add
+# itself, and an edit here is a reviewed code change, not a config file.
+#
+# One entry is one CELL: a runner build, keyed by its `/health` `provenance`
+# `gitSha` (12 hex) and `treeHash` -- NEVER by `buildId`, which embeds each
+# binary's own build time -- times the host OS (`linux` | `windows` | `macos`,
+# read from the running binary; every experiment so far ran on Linux, so every
+# seed is `linux` and any other or unknown OS matches nothing), a Claude Code
+# version, a pane launch shape
+# (`direct`: the PTY child is `claude`; `bash`: `claude` is a child of the
+# pane's bash) and a pane hosting (`in_process` PTY or a PTY `holder`). `admit`
+# lists the actions that cell was measured safe for:
+#
+#   close   -- the typed exit (E-CL1, lifecycle plan Phase 4)
+#   witness -- the VT composer witness (E-DR1, Phase 5)
+#   paste   -- the registry-gated paste (E-PT1, Phase 6)
+#
+# A running build matches only when `unstamped == false`, `gitDirty == false`,
+# `halvesAgree == true` and `treeHash` is present; a null or unknown field
+# matches nothing. A cell not listed here, or an action not in its `admit`, is
+# not admitted. Evidence paths are in qontinui-dev-notes at be1e7d391, under
+# investigation-results/2026-10-28-agentic-process-session-lifecycle/experiments/.
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.306"
+launch = "direct"
+hosting = "in_process"
+admit = ["close"]
+evidence = "E-CL1.md: claude-direct in-process 5/5 PASS on every criterion (E-CL1/inproc.jsonl, E-CL1/provenance.json)"
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.306"
+launch = "direct"
+hosting = "holder"
+admit = ["close"]
+evidence = "E-CL1.md: claude-direct holder-backed 5/5 PASS on every criterion (E-CL1/holder.jsonl, E-CL1/provenance.json)"
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.312"
+launch = "direct"
+hosting = "in_process"
+admit = ["close"]
+evidence = "E-CL1.md: claude-direct in-process 5/5 PASS on every criterion (E-CL1/inproc.jsonl, E-CL1/provenance.json)"
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.312"
+launch = "direct"
+hosting = "holder"
+admit = ["close"]
+evidence = "E-CL1.md: claude-direct holder-backed 5/5 PASS on every criterion (E-CL1/holder.jsonl, E-CL1/provenance.json)"
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.332"
+launch = "direct"
+hosting = "in_process"
+admit = ["close", "witness", "paste"]
+evidence = "close: E-CL1.md claude-direct in-process 5/5 PASS; witness: E-DR1.md 461 readings, no draft or unreadable composer read Clear (E-DR1/provenance.json); paste: E-PT1.md claude-direct in-process 80/80 refusal-cell states (E-PT1/provenance.json)"
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.332"
+launch = "direct"
+hosting = "holder"
+admit = ["close"]
+evidence = "E-CL1.md: claude-direct holder-backed 5/5 PASS on every criterion (E-CL1/holder.jsonl, E-CL1/provenance.json)"
+
+[[entry]]
+git_sha12 = "7764c4cd079b"
+tree_hash = "8e6296e0692b6a15a90b8401fe905f82d73c0d71"
+host_os = "linux"
+cc_version = "2.1.332"
+launch = "bash"
+hosting = "in_process"
+admit = ["paste"]
+evidence = "E-PT1.md: bash-hosted in-process cells (E-PT1/provenance.json); NOT close: E-CL1 bash-hosted is UNKNOWN on the coord-row and touch-row criteria"

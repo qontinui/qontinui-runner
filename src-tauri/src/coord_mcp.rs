@@ -5792,7 +5792,7 @@ fn restore_proxy_nonces_from(store: &crate::secure_storage::SecureStorage) -> No
 /// `2026-09-10-spawn-tenant-never-reaches-the-session-coord-credential` P1) —
 /// see [`mint_and_register_nonce`] for what it freezes. The caller has already
 /// validated it ([`validate_spawn_tenant`]); `None` keeps the machine pin.
-fn register_proxy_nonce(
+pub(crate) fn register_proxy_nonce(
     workdir: &str,
     terminal_id: Option<&str>,
     session_tenant: Option<Uuid>,
@@ -6208,10 +6208,22 @@ pub(crate) fn workdir_for_nonce(nonce: &str) -> Option<String> {
 /// agent).
 ///
 /// A RESTORED binding is NOT terminal-less: the persisted store carries the
-/// terminal, so a key restored at boot names the terminal it was minted for —
-/// a PTY that died with the previous runner process. That `Some` is an
-/// eviction-key fact, not evidence that the terminal hosts anything in this
-/// process: matched against a live host it misses, never answers wrongly.
+/// terminal, so a key restored at boot names the terminal it was minted for.
+/// Two cases follow:
+///
+/// - The terminal was an in-process PTY. It died with the previous runner
+///   process, so no live host carries that id, and a match against a live host
+///   misses.
+/// - The terminal is a holder pane this process ADOPTED. `adopt_holder_pane`
+///   (`terminal/manager.rs`) rebuilds the session under the SAME terminal id,
+///   so the restored key names a live host and matches it.
+///   `POST /sessions/transcript-bind` therefore admits that pane's own restored
+///   key under its first arm (a key minted for the hosting terminal). That is
+///   correct: the key was delivered to the very `claude` process the holder kept
+///   alive.
+///
+/// Either way the `Some` names the terminal the key was minted for, and never
+/// any other terminal.
 ///
 /// This is the **deterministic** leg of session-fabric Phase 0 caller
 /// self-identification: `nonce → terminal_id → the OPEN lifecycle record with
@@ -9467,15 +9479,28 @@ fn reap_configs_for_revoked_nonces(dir: &Path, revoked: &[String]) -> usize {
     removed
 }
 
-/// True iff something is LISTENING on `127.0.0.1:port` (a short connect probe).
-/// Used by the session-restore reaper to distinguish "another live runner's
-/// config" (keep) from "a dead runner's leftover" (reap).
+/// How long the session-restore reaper waits for a sibling runner's `/livez`.
+/// Generous on purpose: a false "dead" reaps a LIVE sibling's credential file,
+/// while a true "dead" only costs this wait once per port per reap pass.
+const SIBLING_LIVEZ_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// True unless `127.0.0.1:port` is positively not a runner: the connect fails,
+/// or something other than a runner answers (`LivezVerdict::may_be_alive` —
+/// serving, booting with `503 RUNNER_BOOTING`, or silent). Used by the session-restore reaper to
+/// distinguish "another live runner's config" (keep) from "a dead runner's
+/// leftover" (reap).
+///
+/// Not a TCP connect: under a socket unit the port stays bound while the runner
+/// behind it is dead, and the kernel completes the handshake from the backlog,
+/// so a connect-only probe could not tell a runner from an unrelated HTTP
+/// server. A port that accepts the connect and stays SILENT is still kept
+/// (`LivezVerdict::may_be_alive`): a live runner too loaded to answer in the
+/// budget looks the same, and the runner that owns a socket-unit port reaps its
+/// own leftovers when it comes back (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+/// D1).
 fn loopback_port_alive(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(400),
-    )
-    .is_ok()
+    qontinui_runner_lib::listeners::loopback_runner_alive(port, SIBLING_LIVEZ_BUDGET)
 }
 
 /// Reap stale `~/.qontinui/runner/session-restore/coord-mcp/*.json` configs
@@ -9492,7 +9517,18 @@ fn loopback_port_alive(port: u16) -> bool {
 ///   shares this per-user dir and owns its own nonces), reap if dead.
 pub(crate) fn reap_stale_session_restore_configs(bound_port: u16) -> usize {
     let dir = crate::session::claude_hook::session_restore_dir().join("coord-mcp");
-    reap_stale_session_restore_configs_in(&dir, bound_port, &loopback_port_alive)
+    // One `/livez` per port per pass: several configs usually name the same
+    // sibling, and a dead one costs the whole probe budget each time it is asked.
+    let seen = std::cell::RefCell::new(std::collections::HashMap::<u16, bool>::new());
+    let port_alive = |port: u16| -> bool {
+        if let Some(&alive) = seen.borrow().get(&port) {
+            return alive;
+        }
+        let alive = loopback_port_alive(port);
+        seen.borrow_mut().insert(port, alive);
+        alive
+    };
+    reap_stale_session_restore_configs_in(&dir, bound_port, &port_alive)
 }
 
 /// Injectable core of [`reap_stale_session_restore_configs`]: the directory
@@ -10661,25 +10697,42 @@ fn proxy_config_json_for(
     agent_marked: bool,
 ) -> serde_json::Value {
     let http = http_proxy_config_json(bound_port, nonce, agent_marked);
+    stdio_shim_document(&http, nonce, identity).unwrap_or(http)
+}
+
+/// The stdio-shim form of the `.mcp.json` document whose http form is `http`,
+/// or `None` when the stdio arm cannot be taken (gate closed, kill switch,
+/// credential file unwritable — each fails OPEN to the http document, which is
+/// the caller's `unwrap_or`).
+///
+/// Writes the nonce's credential file BEFORE emitting a document that names it.
+/// Split out of [`proxy_config_json_for`] so the ACP lane renders the stdio
+/// entry for a nonce already on disk through THIS function rather than a second
+/// renderer ([`acp_mcp_entry`]).
+fn stdio_shim_document(
+    http: &serde_json::Value,
+    nonce: &str,
+    identity: ProxyConfigIdentity<'_>,
+) -> Option<serde_json::Value> {
     let (interpreter, shim) = match stdio_shim_gate() {
         StdioShimGate::Open { interpreter, shim } => (interpreter, shim),
-        StdioShimGate::TestDefault => return http,
+        StdioShimGate::TestDefault => return None,
         StdioShimGate::KillSwitch => {
             info!(
                 "coord_mcp: {COORD_MCP_STDIO_SHIM_ENV}=0 — emitting the http proxy document \
                  for {} (stdio shim disabled by preference, not by fault)",
                 identity.workdir
             );
-            return http;
+            return None;
         }
         StdioShimGate::Refused(reason) => {
             note_stdio_fall_open(identity.workdir, nonce, &reason);
-            return http;
+            return None;
         }
     };
     let entry = &http["mcpServers"]["coord-mcp"];
     match write_stdio_shim_credential(identity, &entry["url"], &entry["headers"]) {
-        Ok(credential) => serde_json::json!({
+        Ok(credential) => Some(serde_json::json!({
             "mcpServers": {
                 "coord-mcp": {
                     "type": "stdio",
@@ -10691,15 +10744,93 @@ fn proxy_config_json_for(
                     ],
                 }
             }
-        }),
+        })),
         Err(e) => {
             note_stdio_fall_open(
                 identity.workdir,
                 nonce,
                 &format!("credential file write failed: {e}"),
             );
-            http
+            None
         }
+    }
+}
+
+/// The coord-mcp server an ACP agent is handed on `session/new`, read back from
+/// the `<workdir>/.mcp.json` the provisioner wrote (or the workdir already
+/// declared — [`CoordMcpDelivery::WorkdirDeclared`]). There is ONE renderer: the
+/// document the Claude path reads is the document this converts, so the two
+/// lanes cannot drift.
+///
+/// ACP makes stdio mandatory and HTTP optional (`mcpCapabilities.http`). A
+/// stdio entry is handed over as is (the shim re-reads its credential file per
+/// call, so it survives nonce rotation). An http entry goes over HTTP only when
+/// the agent advertises it; otherwise it is re-rendered as the stdio shim for
+/// the SAME nonce through [`stdio_shim_document`], and `None` when that is not
+/// possible — the session then runs without coord-mcp, which the caller records.
+pub(crate) fn acp_mcp_entry(
+    workdir: &str,
+    agent_http: bool,
+    identity: ProxyConfigIdentity<'_>,
+) -> Option<crate::acp_session::McpEntry> {
+    let raw = std::fs::read_to_string(Path::new(workdir).join(".mcp.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    acp_mcp_entry_from_doc(&doc, agent_http, identity)
+}
+
+/// Pure core of [`acp_mcp_entry`] over an already-read document.
+pub(crate) fn acp_mcp_entry_from_doc(
+    doc: &serde_json::Value,
+    agent_http: bool,
+    identity: ProxyConfigIdentity<'_>,
+) -> Option<crate::acp_session::McpEntry> {
+    use crate::acp_session::McpEntry;
+    const NAME: &str = "coord-mcp";
+    fn pairs(v: Option<&serde_json::Value>) -> Vec<(String, String)> {
+        v.and_then(serde_json::Value::as_object)
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn stdio(entry: &serde_json::Value) -> Option<McpEntry> {
+        Some(McpEntry::Stdio {
+            name: NAME.to_string(),
+            command: entry.get("command")?.as_str()?.into(),
+            args: entry
+                .get("args")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            env: pairs(entry.get("env")),
+        })
+    }
+    let entry = doc.pointer("/mcpServers/coord-mcp")?;
+    match entry.get("type").and_then(serde_json::Value::as_str) {
+        Some("stdio") => stdio(entry),
+        // `type` is optional for a url entry in the config dialects in the wild.
+        Some("http") | None => {
+            let url = entry.get("url")?.as_str()?.to_string();
+            if agent_http {
+                return Some(McpEntry::Http {
+                    name: NAME.to_string(),
+                    url,
+                    headers: pairs(entry.get("headers")),
+                });
+            }
+            let nonce =
+                crate::coord_mcp_config::proxy_nonce_from_header_object(entry.get("headers")?)?;
+            let rendered = stdio_shim_document(doc, &nonce, identity)?;
+            stdio(rendered.pointer("/mcpServers/coord-mcp")?)
+        }
+        Some(_) => None,
     }
 }
 
@@ -14757,36 +14888,81 @@ pub(crate) fn sweep_stale_breadcrumbs_once(bound_port: u16) -> usize {
     reprobed
 }
 
-/// Start the periodic stale-breadcrumb sweep (Phase 3b).
+/// The `worker_supervisor` registry name of the loop
+/// [`spawn_stale_breadcrumb_sweep`] starts, as `GET /health`
+/// `supervised_workers` lists it.
+pub const STALE_BREADCRUMB_SWEEP_WORKER: &str = "coord_mcp.stale_breadcrumb_sweep";
+
+/// Start the periodic stale-breadcrumb sweep (Phase 3b), one pass every
+/// `interval` ([`STALE_BREADCRUMB_SWEEP_INTERVAL`] in production).
 ///
 /// `fallback_port` is the port the caller bound, used only when
 /// [`resolve_bound_api_port`] cannot answer on a given tick (no managed
 /// AppState). A tick with no resolvable port at all is SKIPPED — probing a
 /// guessed port would manufacture exactly the false verdict this whole change
 /// exists to remove.
-pub(crate) fn start_stale_breadcrumb_sweep(fallback_port: u16) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(STALE_BREADCRUMB_SWEEP_INTERVAL);
-        // Burn the immediate first tick: the boot heal in
-        // `reconcile_session_configs` has just covered the same ground.
-        ticker.tick().await;
-        loop {
+///
+/// The loop runs under the panic supervisor, so a panic is logged, counted on
+/// `/health` and the loop rebuilt after a backoff; it ticks its heartbeat once
+/// per pass, skipped or not. A rebuilt run burns its first tick as the boot run
+/// does, so it sweeps one `interval` after the restart; the sweep holds no state
+/// between passes, so that is all a restart changes.
+pub(crate) fn spawn_stale_breadcrumb_sweep(
+    fallback_port: u16,
+    interval: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    crate::worker_supervisor::spawn_supervised_with_heartbeat(
+        STALE_BREADCRUMB_SWEEP_WORKER,
+        move |hb| async move {
+            let mut ticker = tokio::time::interval(interval);
+            // Burn the immediate first tick: the boot heal in
+            // `reconcile_session_configs` has just covered the same ground.
             ticker.tick().await;
-            let port = resolve_bound_api_port().unwrap_or(fallback_port);
-            if port == 0 {
-                continue;
+            loop {
+                ticker.tick().await;
+                hb.tick();
+                let port = resolve_bound_api_port().unwrap_or(fallback_port);
+                if port == 0 {
+                    continue;
+                }
+                let reprobed =
+                    tokio::task::spawn_blocking(move || sweep_stale_breadcrumbs_once(port))
+                        .await
+                        .unwrap_or(0);
+                if reprobed > 0 {
+                    info!(
+                        "coord_mcp: stale-breadcrumb sweep re-probed {reprobed} session workdir(s) \
+                         on port :{port} (clear on LIVE, re-date otherwise; never creates one)"
+                    );
+                }
             }
-            let reprobed = tokio::task::spawn_blocking(move || sweep_stale_breadcrumbs_once(port))
-                .await
-                .unwrap_or(0);
-            if reprobed > 0 {
-                info!(
-                    "coord_mcp: stale-breadcrumb sweep re-probed {reprobed} session workdir(s) \
-                     on port :{port} (clear on LIVE, re-date otherwise; never creates one)"
-                );
-            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod stale_breadcrumb_sweep_door_tests {
+    use super::*;
+
+    /// The door `create_router` calls registers the sweep with the panic
+    /// supervisor under its `/health` name. The interval is long and the first
+    /// tick is burned, so no sweep runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawn_stale_breadcrumb_sweep_registers_with_the_panic_supervisor() {
+        let handle = spawn_stale_breadcrumb_sweep(0, std::time::Duration::from_secs(3600));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::worker_supervisor::snapshot()
+            .iter()
+            .any(|row| row.name == STALE_BREADCRUMB_SWEEP_WORKER)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawn_stale_breadcrumb_sweep never registered {STALE_BREADCRUMB_SWEEP_WORKER}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    });
+        handle.abort();
+    }
 }
 
 /// How deep under the workspace root [`census_on_disk_mcp_configs`] walks.
@@ -16712,6 +16888,101 @@ mod tests {
         let _restore = crate::test_env::EnvVarRestore::capture(&[COORD_MCP_STDIO_SHIM_ENV]);
         std::env::remove_var(COORD_MCP_STDIO_SHIM_ENV);
         assert_eq!(stdio_shim_gate(), StdioShimGate::TestDefault);
+    }
+
+    // ---- ACP lane: the one renderer, converted to an ACP `McpServer` --------
+
+    fn acp_http_doc(nonce: &str) -> serde_json::Value {
+        http_proxy_config_json(23999, nonce, false)
+    }
+
+    /// An http entry goes over HTTP, headers verbatim, only when the agent
+    /// advertises it.
+    #[test]
+    fn acp_mcp_entry_hands_an_advertising_agent_the_http_entry_verbatim() {
+        let doc = acp_http_doc("n-http");
+        let entry = acp_mcp_entry_from_doc(&doc, true, ProxyConfigIdentity::device("/w", None))
+            .expect("an http entry converts");
+        match entry {
+            crate::acp_session::McpEntry::Http { name, url, headers } => {
+                assert_eq!(name, "coord-mcp");
+                assert_eq!(url, "http://127.0.0.1:23999/coord-mcp");
+                assert!(
+                    headers.contains(&("Authorization".to_string(), "Bearer n-http".to_string())),
+                    "the nonce header must ride: {headers:?}"
+                );
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+    }
+
+    /// An http entry on an agent WITHOUT http MCP is re-rendered as the stdio
+    /// shim for the SAME nonce, through the one stdio renderer — and the
+    /// credential file it names carries that nonce.
+    #[test]
+    fn acp_mcp_entry_rerenders_http_as_the_stdio_shim_for_an_agent_without_http() {
+        let (_amb, _gate, interpreter, shim) = open_stdio_gate_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path().to_string_lossy().to_string();
+        let doc = acp_http_doc("n-rerender");
+        let entry = acp_mcp_entry_from_doc(&doc, false, ProxyConfigIdentity::device(&wd, None))
+            .expect("stdio is mandatory in ACP, so an http-only agent still gets coord-mcp");
+        let crate::acp_session::McpEntry::Stdio { command, args, .. } = entry else {
+            panic!("expected stdio");
+        };
+        assert_eq!(command, interpreter);
+        assert_eq!(args[0], shim.to_string_lossy());
+        assert_eq!(args[1], COORD_MCP_STDIO_SHIM_CREDENTIAL_FLAG);
+        let cred: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&args[2]).unwrap()).unwrap();
+        assert_eq!(cred["headers"]["Authorization"], "Bearer n-rerender");
+    }
+
+    /// A stdio entry (what the provisioner writes when the shim is open) passes
+    /// through unchanged, whatever the agent advertises.
+    #[test]
+    fn acp_mcp_entry_passes_a_stdio_entry_through() {
+        let doc = serde_json::json!({"mcpServers": {"coord-mcp": {
+            "type": "stdio", "command": "/usr/bin/python3",
+            "args": ["/s/coord-mcp-shim.py", "--credential", "/c.json"]
+        }}});
+        for http in [false, true] {
+            let e = acp_mcp_entry_from_doc(&doc, http, ProxyConfigIdentity::device("/w", None))
+                .unwrap();
+            assert_eq!(
+                e,
+                crate::acp_session::McpEntry::Stdio {
+                    name: "coord-mcp".into(),
+                    command: "/usr/bin/python3".into(),
+                    args: vec![
+                        "/s/coord-mcp-shim.py".into(),
+                        "--credential".into(),
+                        "/c.json".into()
+                    ],
+                    env: vec![],
+                }
+            );
+        }
+    }
+
+    /// No coord-mcp entry, or an unreadable one, is `None`: the session runs
+    /// without coord-mcp and the caller records that it did.
+    #[test]
+    fn acp_mcp_entry_is_none_without_a_usable_entry() {
+        let id = ProxyConfigIdentity::device("/w", None);
+        assert!(acp_mcp_entry_from_doc(&serde_json::json!({}), true, id).is_none());
+        assert!(acp_mcp_entry_from_doc(
+            &serde_json::json!({"mcpServers": {"coord-mcp": {"type": "sse", "url": "x"}}}),
+            true,
+            id
+        )
+        .is_none());
+        // http without http support and with the stdio arm closed: none, never a
+        // silently-http entry.
+        let _lock = env_lock();
+        let _g =
+            StdioShimGateGuard::install(StdioShimGateOverride::Fixed(StdioShimGate::KillSwitch));
+        assert!(acp_mcp_entry_from_doc(&acp_http_doc("n"), false, id).is_none());
     }
 
     /// The DEVICE path under the stdio arm: the document names the interpreter,
@@ -22024,6 +22295,76 @@ mod tests {
 
         // Cleanup.
         revoke_proxy_nonce(&live_nonce);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reaper's REAL liveness probe asks `/livez`, not a TCP connect
+    /// (plan 2026-11-24-runner-upgrades-itself-daily-..., D1): a port that
+    /// accepts the connect and answers as something OTHER than a runner has
+    /// its config reaped — the connect-only probe this replaced kept it —
+    /// while a sibling answering `/livez` (or booting with
+    /// `503 RUNNER_BOOTING`) keeps its own. A port that accepts the connect
+    /// and stays SILENT is kept too (`LivezVerdict::may_be_alive`): a live
+    /// runner too loaded to answer looks the same, and the owner of a
+    /// socket-unit port reaps its own leftovers when it comes back.
+    #[test]
+    fn reaper_liveness_is_a_livez_answer_not_a_connect() {
+        use std::io::{Read, Write};
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = std::env::temp_dir().join(format!("coord-mcp-livez-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_body = |port: u16| {
+            format!(
+                r#"{{"mcpServers":{{"coord-mcp":{{"type":"http","url":"http://127.0.0.1:{port}/coord-mcp","headers":{{"X-Coord-Mcp-Proxy-Key":"sibling"}}}}}}}}"#
+            )
+        };
+
+        // Holds the port, completes handshakes from the backlog, never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", silent_port)).is_ok());
+
+        // A sibling runner that answers /livez (one served, one booting).
+        let serve_once = |response: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).unwrap();
+                s.write_all(response.as_bytes()).unwrap();
+            });
+            (port, h)
+        };
+        let (live_port, live_h) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let (booting_port, booting_h) = serve_once(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\n{\"success\":false,\"code\":\"RUNNER_BOOTING\"}",
+        );
+        // Accepts the connect and answers HTTP, but not as a runner.
+        let (other_port, other_h) =
+            serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        let quiet = dir.join("silent.json");
+        std::fs::write(&quiet, cfg_body(silent_port)).unwrap();
+        let live = dir.join("live.json");
+        std::fs::write(&live, cfg_body(live_port)).unwrap();
+        let booting = dir.join("booting.json");
+        std::fs::write(&booting, cfg_body(booting_port)).unwrap();
+        let other = dir.join("other.json");
+        std::fs::write(&other, cfg_body(other_port)).unwrap();
+
+        let reaped = reap_stale_session_restore_configs_in(&dir, 9876, &loopback_port_alive);
+        live_h.join().unwrap();
+        booting_h.join().unwrap();
+        other_h.join().unwrap();
+
+        assert_eq!(reaped, 1, "only the non-runner port's config is reaped");
+        assert!(!other.exists(), "a connect-only liveness kept this");
+        assert!(live.exists());
+        assert!(booting.exists(), "a booting sibling is alive");
+        assert!(quiet.exists(), "a silent port may be a loaded live runner");
+        drop(silent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

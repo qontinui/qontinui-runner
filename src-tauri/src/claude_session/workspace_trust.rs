@@ -79,9 +79,11 @@
 //!   landing inside our read→rename window loses everything that write
 //!   contained. `stat`-based change detection immediately before the rename
 //!   narrows the window but cannot close it.
-//! - **Key ORDER is not preserved.** `serde_json::Value` is backed by a
-//!   `BTreeMap` here, so the rewritten document is alphabetized. Values survive
-//!   verbatim; layout and ordering do not.
+//! - **Layout is not preserved; key order is.** serde_json's `preserve_order`
+//!   is on for this build (pulled in by `agent-client-protocol`), so a
+//!   `serde_json::Value` keeps the document's key order. Values and order
+//!   survive; whitespace and layout do not. (Before that dependency the
+//!   rewritten document was alphabetized.)
 //!
 //! The exposure is bounded by writing only the account a spawn actually
 //! resolved wherever that is known ([`TrustTargets::Account`]), and by the
@@ -143,7 +145,9 @@ pub enum TrustTargets<'a> {
 }
 
 /// What happened for one (config file, project key) pair. Returned for logging
-/// and for the unit tests; no caller branches on it.
+/// and for the unit tests, and read by `trust_gate::finish`: on an interactive
+/// PTY spawn a grant whose outcome is not `Trusted`/`AlreadyTrusted` refuses the
+/// spawn (`trust_gate::promote_unlanded_grant`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustOutcome {
     /// The flag was already `true` — no write was attempted.
@@ -152,7 +156,9 @@ pub enum TrustOutcome {
     Trusted,
     /// Deliberately left alone; the reason is a fixed, greppable label.
     Skipped(&'static str),
-    /// An IO or serialization failure. Non-fatal; the spawn proceeds.
+    /// An IO or serialization failure. Non-fatal for a `--print` child, which
+    /// degrades and proceeds; an interactive PTY spawn is refused instead
+    /// (`trust_gate::promote_unlanded_grant`).
     Failed(String),
 }
 

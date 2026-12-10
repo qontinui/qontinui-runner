@@ -23,6 +23,10 @@ members = [
     # slice: classify_child (plan
     # 2026-11-04-runner-finished-close-closes-nothing-on-any-box, Phase 2a).
     "crates/session-lifecycle",
+    # The interim session-lifecycle host CLI `qontinui-lifecycle` (plan
+    # 2026-10-28-one-session-lifecycle-authority, Phase 40): talks to a running
+    # runner over its loopback doors only; depends on the kernel, not on src-tauri.
+    "crates/session-lifecycle-cli",
 ]
 resolver = "2"
 
@@ -119,13 +123,43 @@ opt-level = 2
 codegen-units = 256
 lto = false
 
+# The PRIMARY runner's profile (plan
+# 2026-10-19-primary-runner-is-a-debug-build-and-nothing-shows-it): release's
+# optimization (opt-level 2, cgu 256, lto off -- the #655 tuning above) with
+# debug assertions and overflow checks KEPT, so every cfg(debug_assertions) arm
+# and the std `rc.rs` UB tripwire that identified the tao refcount race behave
+# exactly as in today's debug primary. The ONLY variable versus `dev` is
+# optimization. Output lands in <target>/release-checked/, the same depth as
+# debug/. Temp, named, slot and test builds stay on `dev`.
+#
+# Measured on spaceship 2026-10-24 (plan Phase 1, shared target-agent/, jobs=4):
+# cold build 23m50s; runner-crate rebuild 20m54s vs 9m18s for `dev` (2.25x,
+# under the plan's 3x bound); peak single rustc working set 24.9 GB (the
+# runner crate at opt-level 2; bound 60% of 128 GB); 4.1 GB of output. The
+# terminal transport benches (src/terminal/transport_cost.rs) ran 21-35x
+# faster per byte on repaint corpora and 4-8x on the typing corpus, with the
+# redaction hop 59-66x faster per frame on repaint corpora (6.2x on typing).
+# The full table is in the plan's "Phase 1 result" section.
+[profile.release-checked]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+incremental = false
+[profile.release-checked.package.aws-lc-rs]
+debug-assertions = false
+[profile.release-checked.package.aws-lc-sys]
+debug-assertions = false
+
 # ---------------------------------------------------------------------------
 # tao: make `EventLoopRunnerShared`'s refcount atomic.
 #
 # tao's `EventLoopRunnerShared` is a NON-atomic `Rc<EventLoopRunner>`, but it is
-# reachable from `tauri_runtime_wry::DispatcherMainThreadContext`, which is
-# `unsafe impl Send + Sync`. So every `AppHandle::clone()` / `Webview::clone()`
-# on a background thread races that refcount against the main thread. The
+# reachable from `tauri_runtime_wry::Context<T>`, which is `unsafe impl Send +
+# Sync` (tauri-runtime-wry 2.12.3 `lib.rs:248-249`; in 2.11 the impl sat on
+# `DispatcherMainThreadContext`, now `Context`'s `main_thread` field, which holds
+# tao's `EventLoopWindowTarget`). `Context` is `#[derive(Clone)]`, so every
+# `AppHandle::clone()` / `Webview::clone()` on a background thread races that
+# refcount against the main thread. The
 # corruption surfaces as three different Windows exceptions -- all the same bug:
 #
 #   0xc000001d  count wrapped past usize::MAX -> `inc_strong`'s overflow abort()
@@ -154,20 +188,21 @@ lto = false
 # was patched.
 # Plan `2026-10-01-linux-runner-heap-corruption-tao-windows-rc-race`.
 #
-# The vendored copy is byte-identical to the crates.io 0.35.0 source except for
+# The vendored copy is byte-identical to the crates.io 0.37.2 source except for
 # three changes: `Rc` -> `Arc` on the Windows `EventLoopRunnerShared` alias and
 # on the Linux `EventLoopWindowTarget::windows` field (each with its
 # constructor), and the Windows `execute_in_thread` PostMessage-failure fix
-# (d7e1ede77);
-# `vendor/tao-0.35.0/QONTINUI-PATCH.md` records the delta. Only the REFCOUNT
+# (d7e1ede77, re-derived for 0.37's log-instead-of-assert upstream code);
+# `vendor/tao-0.37.2/QONTINUI-PATCH.md` records the delta. Only the REFCOUNT
 # becomes atomic -- the pointee is still only ever dereferenced on the main
 # thread, so this adds no new soundness assumption, it only removes a data race.
 #
 # `tests/tao_arc_patch_active.rs` fails the build if this patch ever stops
 # applying (e.g. a tauri bump moves the tree to a tao version this doesn't
-# match) -- without that guard the crash would silently return.
+# match), if tao is not 0.37.2, or if the vendored source loses any of the
+# three changes -- without that guard the crash would silently return.
 [patch.crates-io]
-tao = { path = "vendor/tao-0.35.0" }
+tao = { path = "vendor/tao-0.37.2" }
 # portable-pty's pre_exec closed std's exec-error pipe, so a failed exec aborted
 # the child onto the pane instead of returning Err. Delta and removal condition:
 # `vendor/portable-pty-0.8.1/QONTINUI-PATCH.md`; guarded by

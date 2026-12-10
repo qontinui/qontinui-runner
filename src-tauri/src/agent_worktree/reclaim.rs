@@ -165,6 +165,158 @@ static POLLER_LAST_SUCCESS_UNIX: std::sync::atomic::AtomicU64 =
 /// The most recent failure message (already carries its source chain).
 static POLLER_LAST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+// ---------------------------------------------------------------------------
+// Last-good coord pull — what the survey answers from when coord is slow.
+// ---------------------------------------------------------------------------
+
+/// Timeout of an ON-DEMAND pull (the survey's live arm, and `reclaim_now`).
+/// Someone is waiting on that request, so it stays short.
+pub(super) const ON_DEMAND_PULL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default timeout of the BACKGROUND poller's pull. Nobody waits on the
+/// poller, so it can ride out a slow coord, which the 15 s on-demand bound
+/// could not (plan
+/// `2026-11-28-reclaimable-survey-serves-the-reclaim-pollers-last-good-coord-pull`).
+/// 120 s, not 60 s: the plan's Phase 1 measurement (coord finding `72816329`)
+/// put coord's reclaim route at p50 18.4 s and p90 41.3 s with one sample at
+/// 58.9 s, which a 60 s bound clears by about a second. The pull runs off the request path once per
+/// 300 s tick, so the longer bound costs no caller anything.
+/// Override via `QONTINUI_WORKTREE_RECLAIM_PULL_TIMEOUT_SECS`, clamped to
+/// [`POLLER_PULL_TIMEOUT_FLOOR_SECS`]..=[`POLLER_PULL_TIMEOUT_CEILING_SECS`].
+const DEFAULT_POLLER_PULL_TIMEOUT_SECS: u64 = 120;
+/// Never shorter than the on-demand bound.
+const POLLER_PULL_TIMEOUT_FLOOR_SECS: u64 = 15;
+/// Always under the 300 s default cadence, so one pull never outlives its tick.
+const POLLER_PULL_TIMEOUT_CEILING_SECS: u64 = 240;
+
+/// The poller's pull timeout, from the env override when it parses.
+fn poller_pull_timeout() -> Duration {
+    poller_pull_timeout_from(
+        std::env::var("QONTINUI_WORKTREE_RECLAIM_PULL_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Pure core of [`poller_pull_timeout`].
+fn poller_pull_timeout_from(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_POLLER_PULL_TIMEOUT_SECS)
+        .clamp(
+            POLLER_PULL_TIMEOUT_FLOOR_SECS,
+            POLLER_PULL_TIMEOUT_CEILING_SECS,
+        );
+    Duration::from_secs(secs)
+}
+
+/// Which caller took a pull. Stored with the last-good pull so a reused pull
+/// is labelled by who actually made it — an on-demand pull reused by a later
+/// survey must never read as the poller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullTaker {
+    /// The background reclaim poller ([`tick_once`]).
+    Poller,
+    /// A survey's live arm ([`super::on_demand::survey`]) or `reclaim_now`.
+    OnDemand,
+}
+
+/// The most recent pull coord ANSWERED (2xx, body parsed), from either caller.
+///
+/// Keyed on `(device_id, coord_base)`: the base comes from
+/// `profiles::connected_coord_base()`, so after a profile switch a
+/// device-only key would serve the previous coord's decision.
+#[derive(Debug, Clone)]
+pub struct LastGoodPull {
+    pub device_id: Uuid,
+    pub coord_base: String,
+    pub pull: std::sync::Arc<ReclaimPull>,
+    pub taken_at: chrono::DateTime<chrono::Utc>,
+    pub taker: PullTaker,
+}
+
+static LAST_GOOD_PULL: std::sync::RwLock<Option<LastGoodPull>> = std::sync::RwLock::new(None);
+
+/// The last-good pull, whatever its age. The reader bounds the age.
+pub(super) fn last_good_pull() -> Option<LastGoodPull> {
+    #[cfg(test)]
+    LAST_GOOD_PULL_READS.with(|c| c.set(c.get() + 1));
+    LAST_GOOD_PULL.read().ok().and_then(|g| g.clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times THIS thread has read [`LAST_GOOD_PULL`], so a test can
+    /// pin that a caller never reads the store at all. Per-thread so a
+    /// concurrent test elsewhere in the process cannot move it.
+    static LAST_GOOD_PULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's [`last_good_pull`] read count. See [`LAST_GOOD_PULL_READS`].
+/// Only meaningful under a `current_thread` runtime, where the code under test
+/// runs on the test's own thread.
+#[cfg(test)]
+pub(super) fn last_good_pull_reads_on_this_thread() -> usize {
+    LAST_GOOD_PULL_READS.with(|c| c.get())
+}
+
+/// Seed the process-wide last-good pull, as a 2xx would have.
+#[cfg(test)]
+pub(super) fn seed_last_good_pull_for_test(pull: LastGoodPull) {
+    if let Ok(mut g) = LAST_GOOD_PULL.write() {
+        *g = Some(pull);
+    }
+}
+
+/// Serializes the tests that touch [`LAST_GOOD_PULL`], which is process-wide.
+#[cfg(test)]
+pub(super) static LAST_GOOD_PULL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Clear the process-wide last-good pull, so a test cannot pick up a snapshot
+/// another test recorded.
+#[cfg(test)]
+pub(super) fn reset_last_good_pull_for_test() {
+    if let Ok(mut g) = LAST_GOOD_PULL.write() {
+        *g = None;
+    }
+}
+
+/// Record a pull coord answered and hand it back, with the time recorded.
+/// Every 2xx that [`fetch_pull`] receives goes through here, from both takers.
+fn accept_pull(
+    device_id: Uuid,
+    coord_base: &str,
+    pull: ReclaimPull,
+    taker: PullTaker,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Uuid, ReclaimPull, chrono::DateTime<chrono::Utc>) {
+    accept_pull_into(&LAST_GOOD_PULL, device_id, coord_base, pull, taker, now)
+}
+
+/// [`accept_pull`] against an injected store, so its recording is testable
+/// without the process-wide static.
+fn accept_pull_into(
+    store: &std::sync::RwLock<Option<LastGoodPull>>,
+    device_id: Uuid,
+    coord_base: &str,
+    pull: ReclaimPull,
+    taker: PullTaker,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Uuid, ReclaimPull, chrono::DateTime<chrono::Utc>) {
+    let recorded = LastGoodPull {
+        device_id,
+        coord_base: coord_base.to_string(),
+        pull: std::sync::Arc::new(pull.clone()),
+        taken_at: now,
+        taker,
+    };
+    match store.write() {
+        Ok(mut g) => *g = Some(recorded),
+        Err(e) => warn!("worktree_reclaim: last-good pull store poisoned, not recorded: {e}"),
+    }
+    (device_id, pull, now)
+}
+
 /// A snapshot of the background poller's health.
 ///
 /// This exists because of the 2026-07-28 → 08-01 outage: the poller failed
@@ -732,6 +884,21 @@ fn path_recently_touched(path: &Path, window: Duration) -> bool {
     }
 }
 
+/// True iff a live `cargo` invocation holds a `.cargo-lock` under any profile
+/// dir of `target_dir` (`debug`, `release`, and every first-level child —
+/// custom profiles and per-triple dirs).
+///
+/// **Linux:** read from `/proc/locks` ([`super::cargo_locks::target_lock_state`]).
+/// cargo's lock there is an advisory `flock`, so the Windows probe below — a
+/// write-open that FAILS — always succeeds and could never see a build. A read
+/// the answer depends on that fails reads as held: G6 would rather skip a
+/// worktree than reclaim one it could not reason about.
+#[cfg(target_os = "linux")]
+fn cargo_lock_held(target_dir: &Path) -> bool {
+    use super::cargo_locks::{target_lock_state, TargetLockState};
+    target_lock_state(target_dir) != TargetLockState::Free
+}
+
 /// True iff a `.cargo-lock` under any profile dir of `target_dir` cannot be
 /// opened with write share-mode — i.e. a live `cargo` invocation holds it.
 ///
@@ -739,6 +906,7 @@ fn path_recently_touched(path: &Path, window: Duration) -> bool {
 /// directory one level deep (covers custom profiles + per-triple dirs). A
 /// `.cargo-lock` that opens cleanly (or is absent) → not building; a
 /// sharing/permission failure → building.
+#[cfg(not(target_os = "linux"))]
 fn cargo_lock_held(target_dir: &Path) -> bool {
     // Collect candidate profile dirs: the two well-known ones plus any
     // first-level subdir of `target/`.
@@ -793,20 +961,262 @@ pub(super) fn probe_building(worktree: &Path) -> bool {
 /// every allocate `Wait`-ed and sessions fell back to the shared root. Phase 2
 /// of `plans/2026-06-08-coord-build-slot-budget-saturation-fix.md`; coord's
 /// building-freshness TTL is the backstop for any flag that still goes stale.
-pub(super) fn probe_building_for_census(worktree: &Path) -> bool {
-    cargo_lock_held(&worktree.join("target"))
+///
+/// **Linux observes the build instead of predicting it** (plan
+/// `2026-11-19-coord-prices-every-building-linux-agent-worktree-as-a-dedicated-target`
+/// D1). A wrapper build in a linked worktree (cargo-guard, cargo-verify) locks
+/// the PRIMARY's shared target, not `<worktree>/target`, so a probe of the
+/// worktree's own target cannot see it even once it can see a flock. The
+/// census instead takes every build process with a `/proc/locks` row
+/// ([`super::cargo_locks::build_snapshot`], reused for
+/// [`CENSUS_BUILD_SNAPSHOT_MAX_AGE`] across the walk's rows) and attributes
+/// each `.cargo-lock` holder to the checkout it builds ([`attribute_build`]);
+/// the row then reports `building = Some(true)` AND the target root that
+/// build actually locks, which is what coord prices it against.
+pub(super) fn probe_building_for_census(worktree: &Path) -> CensusBuild {
+    #[cfg(target_os = "linux")]
+    {
+        let snap = super::cargo_locks::build_snapshot(CENSUS_BUILD_SNAPSHOT_MAX_AGE);
+        let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let mut observed = attribute_build(&wt, snap.as_deref(), &is_checkout_root);
+        observed.target_dir = observed
+            .target_dir
+            .map(|dir| relexicalize(&dir, &wt, worktree));
+        observed
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CensusBuild {
+            building: Some(cargo_lock_held(&worktree.join("target"))),
+            target_dir: None,
+        }
+    }
 }
 
-/// G6: is this worktree currently being built? Either signal → skip.
+/// How long one build snapshot serves the census walk's rows. A walk visits
+/// ~1250 worktrees; re-reading `/proc` for every row would cost one read per
+/// lock-holding process per row. A build older than this is still seen; one
+/// that starts or ends inside the window is reported one window late — or
+/// sooner, since any fresher reading (the G6 guard always reads fresh)
+/// replaces the cached one.
+#[cfg(target_os = "linux")]
+const CENSUS_BUILD_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// What the census observed about one worktree's in-flight build.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CensusBuild {
+    /// `Some(true)` a build is in flight, `Some(false)` observed idle, `None`
+    /// UNKNOWN (Linux: `/proc/locks` could not be read, or a build process
+    /// that may be this worktree's could not be attributed).
+    pub building: Option<bool>,
+    /// The target root the observed build locks. Set only when `building` is
+    /// `Some(true)` on Linux; `None` leaves the census to its predicted target
+    /// dir ([`super::census::resolve_build_target`]).
+    pub target_dir: Option<PathBuf>,
+}
+
+/// A directory that is the root of a git checkout of its own (`.git` dir or
+/// file) — a nested checkout's builds are not its enclosing checkout's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_checkout_root(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// Re-express a canonical path inside `canonical_wt` in the worktree's own
+/// (lexical) spelling, so an observed in-tree `build_target_dir` stays inside
+/// the row's `path` when the workspace is reached through a symlink. A path
+/// outside the worktree is returned unchanged.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn relexicalize(path: &Path, canonical_wt: &Path, lexical_wt: &Path) -> PathBuf {
+    path.strip_prefix(canonical_wt)
+        .map_or_else(|_| path.to_path_buf(), |rel| lexical_wt.join(rel))
+}
+
+/// Pure: does a build of `build_dir` belong to `checkout`? `build_dir` must
+/// lie inside `checkout`, and no directory from `build_dir` up to (excluding)
+/// `checkout` may itself be a checkout root — a worktree nested inside
+/// another checkout (`<repo>/.claude/worktrees/x`) owns its own builds.
+/// Both paths must already be canonical.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn build_dir_belongs_to_checkout(
+    build_dir: &Path,
+    checkout: &Path,
+    is_checkout_root: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if !build_dir.starts_with(checkout) {
+        return false;
+    }
+    let mut cur = build_dir;
+    while cur != checkout {
+        if is_checkout_root(cur) {
+            return false;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Pure: the census answer for `worktree` (canonical) from a build snapshot.
+///
+/// - No snapshot → UNKNOWN.
+/// - A `.cargo-lock` holder building this worktree → `Some(true)` and its
+///   target root. When several roots are locked, one inside the worktree wins
+///   (those bytes land in the worktree and coord prices it dedicated), else
+///   the lexically first, so the choice is stable across ticks.
+/// - A holder building this worktree whose fds could not be read, or any
+///   build process whose build dir could not be read (it may be this
+///   worktree's) → UNKNOWN: the census cannot name a target, and cannot say
+///   the worktree is idle.
+/// - Otherwise observed idle. A waiter — a cargo queued on a target lock —
+///   is not yet building and does not make the census row `building`; the G6
+///   guard counts it ([`g6_build_in`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn attribute_build(
+    worktree: &Path,
+    snapshot: Option<&super::cargo_locks::BuildSnapshot>,
+    is_checkout_root: &dyn Fn(&Path) -> bool,
+) -> CensusBuild {
+    let Some(snapshot) = snapshot else {
+        return CensusBuild::default();
+    };
+    let mut roots: Vec<&Path> = Vec::new();
+    let mut unknown = false;
+    for p in &snapshot.procs {
+        let Some(dir) = p.build_dir.as_deref() else {
+            unknown = true;
+            continue;
+        };
+        if !p.holder || !build_dir_belongs_to_checkout(dir, worktree, is_checkout_root) {
+            continue;
+        }
+        match p.held_roots.as_deref() {
+            Some(held) => roots.extend(held.iter().map(PathBuf::as_path)),
+            None => unknown = true,
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    let chosen = roots
+        .iter()
+        .find(|r| r.starts_with(worktree))
+        .or(roots.first())
+        .map(|r| r.to_path_buf());
+    match chosen {
+        Some(dir) => CensusBuild {
+            building: Some(true),
+            target_dir: Some(dir),
+        },
+        None if unknown => CensusBuild::default(),
+        None => CensusBuild {
+            building: Some(false),
+            target_dir: None,
+        },
+    }
+}
+
+/// Pure: the G6 answer for `worktree` (canonical) — may a build be running in
+/// it? True when there is no snapshot, when any build process's dir could not
+/// be read, when another uid's build was seen but could not be attributed
+/// and that uid could build in this worktree ([`foreign_build_may_be_in`]),
+/// or when
+/// any build process — holder or waiter, whatever lock it holds or waits on —
+/// builds anywhere UNDER this worktree. The reclaim executor deletes on
+/// `false`, so every unattributable reading is `true`.
+///
+/// Unlike [`attribute_build`], a build in a checkout NESTED inside this
+/// worktree (`<wt>/.claude/worktrees/x`) counts: removing the worktree
+/// deletes the nested checkout with it, so its build is live work here.
+///
+/// A cargo the snapshot classified as sweep-driven
+/// ([`super::cargo_locks::classify_holder`] `Sweep`) is not in the snapshot,
+/// so it does not hold a removal back: a sweep is the fleet's own cleanup,
+/// not an agent's build.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn g6_build_in(
+    worktree: &Path,
+    snapshot: Option<&super::cargo_locks::BuildSnapshot>,
+    worktree_owner: WorktreeOwner,
+) -> bool {
+    let Some(snapshot) = snapshot else {
+        return true;
+    };
+    foreign_build_may_be_in(&snapshot.foreign_unattributable_uids, worktree_owner)
+        || snapshot.procs.iter().any(|p| match p.build_dir.as_deref() {
+            None => true,
+            Some(dir) => dir.starts_with(worktree),
+        })
+}
+
+/// The worktree root as the G6 foreign-build check sees it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorktreeOwner {
+    /// `(owner uid, mode bits)` of the worktree root.
+    Known(u32, u32),
+    /// The root does not exist: no build can run in it.
+    Absent,
+    /// The root could not be stat'ed for another reason: UNKNOWN.
+    Unknown,
+}
+
+/// Pure: may an unattributable build by one of `foreign_uids` be running in a
+/// worktree whose root is `owner`? Only a uid that can WRITE the worktree can
+/// build in it: its owner, or anyone when the worktree is world-writable. An
+/// absent root cannot host a build; an unreadable one is UNKNOWN and counts.
+///
+/// The group-write bit is NOT counted. A worktree group-writable to its
+/// owner's private group (umask 002, as measured on device bcf4751a
+/// 2026-11-30) grants nothing to another uid, and counting the bit would
+/// restore the box-wide hold this narrows away. A foreign uid that shares a
+/// non-private group with the owner is residue. Narrowing to writers keeps a
+/// CI user's builds from holding back reclaim of every agent worktree on a
+/// shared box; an in-tree build is still caught by the inode-matched
+/// [`cargo_lock_held`] check, which needs no access to the process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn foreign_build_may_be_in(foreign_uids: &[u32], owner: WorktreeOwner) -> bool {
+    if foreign_uids.is_empty() {
+        return false;
+    }
+    match owner {
+        WorktreeOwner::Unknown => true,
+        WorktreeOwner::Absent => false,
+        WorktreeOwner::Known(uid, mode) => foreign_uids.contains(&uid) || mode & 0o002 != 0,
+    }
+}
+
+/// G6: is this worktree currently being built? Any signal → skip.
 /// Injectable (takes the worktree root) so tests drive it with tempdirs.
 ///
 ///   (a) a held `.cargo-lock` under `<worktree>/target/`, or
-///   (b) `target/`, `node_modules/`, or the worktree root touched within
+///   (b) (Linux) a build process — holding or queued on a lock — building this
+///       worktree, whatever target it locks; or one that could not be
+///       attributed; or the snapshot could not be read ([`g6_build_in`],
+///       always read fresh), or
+///   (c) `target/`, `node_modules/`, or the worktree root touched within
 ///       `window`.
 fn worktree_is_building(worktree: &Path, window: Duration) -> bool {
     let target = worktree.join("target");
     if cargo_lock_held(&target) {
         return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let snap = super::cargo_locks::build_snapshot(Duration::ZERO);
+        let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let owner = {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&wt) {
+                Ok(m) => WorktreeOwner::Known(m.uid(), m.mode()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorktreeOwner::Absent,
+                Err(_) => WorktreeOwner::Unknown,
+            }
+        };
+        if g6_build_in(&wt, snap.as_deref(), owner) {
+            return true;
+        }
     }
     // Recent-activity window across the sink top-levels + the root.
     path_recently_touched(&target, window)
@@ -1594,7 +2004,15 @@ fn backstop_consider_one(repo_dir: &Path, ceiling: u64, coord_ever_live: bool) {
 /// `remove_armed` boolean only tells the *silent background* path whether it
 /// may act. The consented on-demand path reads
 /// the same cleared set without needing the silent path armed.
-pub(super) async fn fetch_pull() -> Result<Option<(Uuid, ReclaimPull)>, String> {
+///
+/// `timeout` bounds the whole request; `taker` labels the pull when it is
+/// recorded as the last-good one ([`accept_pull`]), which every 2xx is. The
+/// returned time is the `taken_at` that record carries, so a caller labels
+/// the pull with the same timestamp the store holds.
+pub(super) async fn fetch_pull(
+    timeout: Duration,
+    taker: PullTaker,
+) -> Result<Option<(Uuid, ReclaimPull, chrono::DateTime<chrono::Utc>)>, String> {
     let device_id = match super::census::load_device_id_pub() {
         Some(id) => id,
         None => {
@@ -1616,7 +2034,7 @@ pub(super) async fn fetch_pull() -> Result<Option<(Uuid, ReclaimPull)>, String> 
         device_id
     );
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .build()
         .map_err(|e| format!("build reclaim http client: {}", error_chain(&e)))?;
     let resp = crate::coord_http::coord_get(&client, &url)
@@ -1633,7 +2051,13 @@ pub(super) async fn fetch_pull() -> Result<Option<(Uuid, ReclaimPull)>, String> 
         .json()
         .await
         .map_err(|e| format!("decode reclaim pull: {e}"))?;
-    Ok(Some((device_id, pull)))
+    Ok(Some(accept_pull(
+        device_id,
+        &base,
+        pull,
+        taker,
+        chrono::Utc::now(),
+    )))
 }
 
 /// The FULL-source-chain renderer, now shared rather than private here.
@@ -1676,7 +2100,11 @@ fn latch_coord_live(coord_ever_live: bool, outcome: &TickOutcome) -> bool {
 /// One reclaim cycle: pull + execute. `Err` only on a transport / non-2xx
 /// failure.
 pub async fn tick_once() -> Result<TickOutcome, String> {
-    let Some((_device_id, pull)) = fetch_pull().await? else {
+    // The longer poller timeout: nobody waits on this pull, and the survey
+    // answers from it ([`last_good_pull`]) while coord is too slow for 15 s.
+    let Some((_device_id, pull, _taken_at)) =
+        fetch_pull(poller_pull_timeout(), PullTaker::Poller).await?
+    else {
         return Ok(TickOutcome::Skipped);
     };
     // execute_pull runs synchronous git/cmd subprocesses and filesystem
@@ -2749,6 +3177,260 @@ pub(in crate::agent_worktree) mod tests {
         assert!(!worktree_is_building(dir.path(), Duration::from_secs(0)));
     }
 
+    /// (c) Linux: cargo's lock is an advisory `flock`, so the write-open probe
+    /// could never see it. A held flock on `<target>/debug/.cargo-lock` reads
+    /// as held, and released it reads free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn g6_cargo_lock_held_sees_a_linux_flock() {
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let lock = target.join("debug").join(".cargo-lock");
+        std::fs::write(&lock, b"").unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        // SAFETY: valid fd owned by `f` for the duration of the calls.
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(cargo_lock_held(&target), "a held flock must read as held");
+        assert!(
+            worktree_is_building(dir.path(), Duration::from_secs(0)),
+            "and G6 must skip the worktree"
+        );
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) }, 0);
+        assert!(!cargo_lock_held(&target), "released → not held");
+        assert!(!worktree_is_building(dir.path(), Duration::from_secs(0)));
+    }
+
+    /// Linux: a wrapper build in a worktree locks the PRIMARY's shared target,
+    /// not `<worktree>/target`. G6 must still see the worktree as building.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn g6_sees_a_build_in_the_worktree_that_locks_a_shared_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let shared = base.join("primary").join("target-agent").join("debug");
+        std::fs::create_dir_all(&shared).unwrap();
+        let lock = shared.join(".cargo-lock");
+        std::fs::write(&lock, b"").unwrap();
+        let wt = base.join("wt");
+        std::fs::create_dir_all(wt.join("src-tauri")).unwrap();
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+
+        let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt.join("src-tauri"));
+        assert!(
+            worktree_is_building(&wt, Duration::from_secs(0)),
+            "the worktree the build runs in is building"
+        );
+        assert!(
+            !worktree_is_building(&other, Duration::from_secs(0)),
+            "a worktree the build does not run in is not"
+        );
+        drop(fake);
+        assert!(!worktree_is_building(&wt, Duration::from_secs(0)));
+    }
+
+    /// (d) The pure build-dir → checkout attribution.
+    #[test]
+    fn a_build_belongs_to_the_innermost_checkout_its_dir_is_in() {
+        let roots = [
+            PathBuf::from("/w/repo"),
+            PathBuf::from("/w/repo/.claude/worktrees/x"),
+            PathBuf::from("/w/agent/1/qontinui-runner"),
+        ];
+        let is_root = |p: &Path| roots.iter().any(|r| r == p);
+        let belongs = |dir: &str, wt: &str| {
+            build_dir_belongs_to_checkout(Path::new(dir), Path::new(wt), &is_root)
+        };
+        // Inside, including a non-checkout subdir.
+        assert!(belongs(
+            "/w/agent/1/qontinui-runner/src-tauri",
+            "/w/agent/1/qontinui-runner"
+        ));
+        assert!(belongs(
+            "/w/agent/1/qontinui-runner",
+            "/w/agent/1/qontinui-runner"
+        ));
+        // A nested checkout owns its builds; its enclosing checkout does not.
+        assert!(belongs(
+            "/w/repo/.claude/worktrees/x/sub",
+            "/w/repo/.claude/worktrees/x"
+        ));
+        assert!(!belongs("/w/repo/.claude/worktrees/x/sub", "/w/repo"));
+        assert!(!belongs("/w/repo/.claude/worktrees/x", "/w/repo"));
+        // A dir in no worktree, and a mere name prefix, belong to nothing.
+        assert!(!belongs("/w/elsewhere", "/w/repo"));
+        assert!(!belongs("/w/repo-other/src", "/w/repo"));
+    }
+
+    use super::super::cargo_locks::{BuildProc, BuildSnapshot};
+
+    fn build_proc(dir: Option<&str>, holder: bool, roots: Option<&[&str]>) -> BuildProc {
+        BuildProc {
+            pid: 1,
+            build_dir: dir.map(PathBuf::from),
+            holder,
+            held_roots: roots.map(|r| r.iter().map(PathBuf::from).collect()),
+        }
+    }
+
+    fn snapshot(procs: Vec<BuildProc>) -> BuildSnapshot {
+        BuildSnapshot {
+            procs,
+            foreign_unattributable_uids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn attribute_build_reports_the_locked_target_and_every_unknown() {
+        let never = |_: &Path| false;
+        let wt = Path::new("/w/agent/1/qontinui-runner");
+        let idle = CensusBuild {
+            building: Some(false),
+            target_dir: None,
+        };
+        // Unreadable snapshot → UNKNOWN, never idle.
+        assert_eq!(attribute_build(wt, None, &never), CensusBuild::default());
+        // No build here → observed idle; a queued cargo here is not building yet.
+        let elsewhere = snapshot(vec![
+            build_proc(Some("/w/x"), true, Some(&["/w/x/target"])),
+            build_proc(Some("/w/agent/1/qontinui-runner"), false, Some(&[])),
+        ]);
+        assert_eq!(attribute_build(wt, Some(&elsewhere), &never), idle);
+        // A wrapper build reports the shared target it locks.
+        let shared = build_proc(
+            Some("/w/agent/1/qontinui-runner/src-tauri"),
+            true,
+            Some(&["/w/qontinui-runner/target-agent"]),
+        );
+        assert_eq!(
+            attribute_build(wt, Some(&snapshot(vec![shared.clone()])), &never),
+            CensusBuild {
+                building: Some(true),
+                target_dir: Some(PathBuf::from("/w/qontinui-runner/target-agent"))
+            }
+        );
+        // An in-tree build wins over a shared one.
+        let both = snapshot(vec![
+            shared.clone(),
+            build_proc(
+                Some("/w/agent/1/qontinui-runner"),
+                true,
+                Some(&["/w/agent/1/qontinui-runner/target"]),
+            ),
+        ]);
+        assert_eq!(
+            attribute_build(wt, Some(&both), &never).target_dir,
+            Some(PathBuf::from("/w/agent/1/qontinui-runner/target"))
+        );
+        // A holder here whose fds could not be read → UNKNOWN.
+        let blind_fds = snapshot(vec![build_proc(
+            Some("/w/agent/1/qontinui-runner"),
+            true,
+            None,
+        )]);
+        assert_eq!(
+            attribute_build(wt, Some(&blind_fds), &never),
+            CensusBuild::default()
+        );
+        // A build whose dir could not be read may be this worktree's → UNKNOWN,
+        // unless a confirmed build here already answers it.
+        let blind_dir = snapshot(vec![build_proc(None, true, Some(&["/w/y/target"]))]);
+        assert_eq!(
+            attribute_build(wt, Some(&blind_dir), &never),
+            CensusBuild::default()
+        );
+        let mut answered = blind_dir.clone();
+        answered.procs.push(shared);
+        assert_eq!(
+            attribute_build(wt, Some(&answered), &never).building,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn g6_counts_waiters_and_every_unattributable_build_as_building() {
+        const MINE: WorktreeOwner = WorktreeOwner::Known(1000, 0o40700);
+        let wt = Path::new("/w/agent/1/qontinui-runner");
+        assert!(g6_build_in(wt, None, MINE), "no snapshot → skip");
+        let queued = snapshot(vec![build_proc(
+            Some("/w/agent/1/qontinui-runner/src-tauri"),
+            false,
+            Some(&[]),
+        )]);
+        assert!(g6_build_in(wt, Some(&queued), MINE), "a queued cargo here");
+        let blind = snapshot(vec![build_proc(None, true, Some(&[]))]);
+        assert!(
+            g6_build_in(wt, Some(&blind), MINE),
+            "an unreadable build dir"
+        );
+        let elsewhere = snapshot(vec![build_proc(Some("/w/x"), true, None)]);
+        assert!(!g6_build_in(wt, Some(&elsewhere), MINE));
+        assert!(!g6_build_in(wt, Some(&snapshot(vec![])), MINE));
+        // Another uid's unattributable build counts only where that uid could
+        // build: a worktree it owns, a world-writable one, or an owner that
+        // could not be read (not an absent one). Group-writable does not count.
+        let mut foreign = snapshot(vec![]);
+        foreign.foreign_unattributable_uids = vec![2000];
+        assert!(
+            !g6_build_in(wt, Some(&foreign), MINE),
+            "a foreign build cannot be in a 0700 worktree it does not own"
+        );
+        assert!(g6_build_in(
+            wt,
+            Some(&foreign),
+            WorktreeOwner::Known(2000, 0o40700)
+        ));
+        assert!(!g6_build_in(
+            wt,
+            Some(&foreign),
+            WorktreeOwner::Known(1000, 0o40775)
+        ));
+        assert!(g6_build_in(
+            wt,
+            Some(&foreign),
+            WorktreeOwner::Known(1000, 0o40777)
+        ));
+        assert!(g6_build_in(wt, Some(&foreign), WorktreeOwner::Unknown));
+        assert!(
+            !g6_build_in(wt, Some(&foreign), WorktreeOwner::Absent),
+            "no build can run in an absent worktree"
+        );
+        // A build in a checkout NESTED inside the worktree is deleted with it,
+        // so G6 counts it even though the census attributes it elsewhere.
+        let nested = snapshot(vec![build_proc(
+            Some("/w/agent/1/qontinui-runner/.claude/worktrees/x"),
+            true,
+            Some(&[]),
+        )]);
+        assert!(
+            g6_build_in(wt, Some(&nested), MINE),
+            "a build in a nested checkout"
+        );
+    }
+
+    #[test]
+    fn an_observed_in_tree_target_keeps_the_worktrees_own_spelling() {
+        let canon = Path::new("/real/agent/1/r");
+        let lexical = Path::new("/link/agent/1/r");
+        assert_eq!(
+            relexicalize(Path::new("/real/agent/1/r/target"), canon, lexical),
+            PathBuf::from("/link/agent/1/r/target")
+        );
+        assert_eq!(
+            relexicalize(Path::new("/real/r/target-agent"), canon, lexical),
+            PathBuf::from("/real/r/target-agent")
+        );
+    }
+
     // -----------------------------------------------------------------
     // Phase 3 — registration hygiene (`git worktree prune`).
     // -----------------------------------------------------------------
@@ -2974,5 +3656,99 @@ pub(in crate::agent_worktree) mod tests {
         // which one `target_dir_for` would pick.
         std::fs::create_dir_all(wt.join("target")).unwrap();
         assert_eq!(plan_reclaim(&i, true, true), expected);
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan 2026-11-28-reclaimable-survey-serves-the-reclaim-pollers-last-good-coord-pull
+    // -----------------------------------------------------------------------
+
+    fn empty_pull() -> ReclaimPull {
+        serde_json::from_value(serde_json::json!({"remove_armed": true}))
+            .expect("pull fixture parses")
+    }
+
+    /// (6) Every accepted pull is recorded with its taker and key, and the
+    /// pull itself is handed back unchanged.
+    #[test]
+    fn accept_pull_records_the_last_good_pull_with_its_taker() {
+        let store = std::sync::RwLock::new(None);
+        let dev = Uuid::from_u128(7);
+        let now = chrono::Utc::now();
+
+        let (id, pull, taken_at) = accept_pull_into(
+            &store,
+            dev,
+            "https://coord.example.test",
+            empty_pull(),
+            PullTaker::Poller,
+            now,
+        );
+        assert_eq!(id, dev);
+        assert!(pull.remove_armed);
+        // The caller gets the SAME timestamp the store recorded.
+        assert_eq!(taken_at, now);
+        let got = store.read().unwrap().clone().expect("recorded");
+        assert_eq!(got.taker, PullTaker::Poller);
+        assert_eq!(got.device_id, dev);
+        assert_eq!(got.coord_base, "https://coord.example.test");
+        assert_eq!(got.taken_at, now);
+        assert!(got.pull.remove_armed);
+
+        // A later on-demand pull replaces it, and is labelled as on-demand.
+        let later = now + chrono::Duration::seconds(5);
+        accept_pull_into(
+            &store,
+            dev,
+            "https://coord.example.test",
+            empty_pull(),
+            PullTaker::OnDemand,
+            later,
+        );
+        let got = store.read().unwrap().clone().expect("recorded");
+        assert_eq!(got.taker, PullTaker::OnDemand);
+        assert_eq!(got.taken_at, later);
+    }
+
+    /// (6, the process-wide store) `accept_pull` writes what `last_good_pull`
+    /// reads.
+    #[test]
+    fn accept_pull_feeds_last_good_pull() {
+        let _lock = LAST_GOOD_PULL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_last_good_pull_for_test();
+        assert!(last_good_pull().is_none());
+        let now = chrono::Utc::now();
+        accept_pull(
+            Uuid::from_u128(9),
+            "https://coord.example.test",
+            empty_pull(),
+            PullTaker::OnDemand,
+            now,
+        );
+        let got = last_good_pull().expect("recorded");
+        assert_eq!(got.taker, PullTaker::OnDemand);
+        assert_eq!(got.device_id, Uuid::from_u128(9));
+        reset_last_good_pull_for_test();
+    }
+
+    /// The poller's timeout: 120 s by default, clamped to 15..=240.
+    #[test]
+    fn poller_pull_timeout_defaults_to_120s_and_is_clamped() {
+        assert_eq!(poller_pull_timeout_from(None), Duration::from_secs(120));
+        assert_eq!(
+            poller_pull_timeout_from(Some("garbage")),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            poller_pull_timeout_from(Some("90")),
+            Duration::from_secs(90)
+        );
+        assert_eq!(poller_pull_timeout_from(Some("1")), Duration::from_secs(15));
+        assert_eq!(
+            poller_pull_timeout_from(Some("9999")),
+            Duration::from_secs(240)
+        );
+        assert_eq!(ON_DEMAND_PULL_TIMEOUT, Duration::from_secs(15));
     }
 }
