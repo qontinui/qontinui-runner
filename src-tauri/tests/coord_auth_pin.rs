@@ -1454,9 +1454,9 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
     (
         "coord_outside_observer.rs",
         1,
-        "the outside observer's `/mcp` probe: a `tools/list`-shaped liveness \
-         call whose body carries no tenant; the pinned tenant only selects the \
-         bearer it presents.",
+        "the outside observer's `/mcp` probe: a `tools/call` of `WORKERS_TOOL` \
+         with empty arguments, whose body carries no tenant; the pinned tenant \
+         only selects the bearer it presents.",
     ),
     (
         "egress.rs",
@@ -1467,9 +1467,14 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
     (
         "fleet.rs",
         1,
-        "`bearer_scope` — bearer-only: the default tenant's own slot is \
-         presented when the binding set came from the per-tenant slots (the \
-         legacy slot is dead there by construction). It names no body tenant.",
+        "`bearer_scope`, the register heartbeat's bearer. KNOWN GAP, not a \
+         bearer-only site: that heartbeat's body DOES declare \
+         `bindings.default_tenant`, with the bearer taken from the same binding \
+         set but not gated by `device_holds_usable_binding` — a dead default \
+         slot sends it unauthenticated under that id. Unchanged from main; \
+         tracked as a follow-up to resolve it through \
+         `for_bound_device_default` (finding on qontinui-runner fleet \
+         heartbeat body tenant).",
     ),
     (
         "looping_agent_coord.rs",
