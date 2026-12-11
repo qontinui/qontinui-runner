@@ -1223,4 +1223,169 @@ mod tests {
             "Active should score higher than superseded"
         );
     }
+
+    // ------------------------------------------------------------------
+    // Temporal retrieval, on the bundled-Postgres test harness. These
+    // replace `tests/temporal_observations_integration.rs`, which drove the
+    // same five queries through whatever runner happened to answer on
+    // 127.0.0.1:9876 — a live, shared database — and so was `#[ignore]`d.
+    // ------------------------------------------------------------------
+
+    fn observation(title: &str, content: &str, topic_key: Option<&str>) -> CreateObservationInput {
+        CreateObservationInput {
+            title: title.to_string(),
+            content: content.to_string(),
+            observation_type: "architecture".to_string(),
+            scope: "project".to_string(),
+            topic_key: topic_key.map(str::to_string),
+            project_id: None,
+            workflow_id: None,
+            task_run_id: None,
+            session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn topic_key_upsert_snapshots_the_prior_version_into_history() {
+        let db = PgDb::new_for_test().await;
+        let first = db
+            .save_observation(&observation(
+                "Initial version",
+                "First version of this observation",
+                Some("test/temporal"),
+            ))
+            .await
+            .expect("insert");
+        let before = db.get_observation(first).await.unwrap().expect("row");
+
+        let second = db
+            .save_observation(&observation(
+                "Updated version",
+                "Second version with new content",
+                Some("test/temporal"),
+            ))
+            .await
+            .expect("upsert");
+        assert_eq!(second, first, "the same topic_key updates the same row");
+
+        let history = db.get_observation_history(first).await.unwrap();
+        assert_eq!(history.len(), 1, "one prior version: {history:?}");
+        assert_eq!(history[0].title, "Initial version");
+        assert_eq!(history[0].observation_id, first);
+
+        let current = db.get_observation(first).await.unwrap().expect("row");
+        assert_eq!(current.title, "Updated version");
+        assert_eq!(current.revision_count, before.revision_count + 1);
+        assert!(current.valid_until.is_none(), "still current");
+        assert!(current.superseded_by.is_none());
+
+        assert!(
+            db.get_observation_history(first + 1_000)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an unknown observation has no history"
+        );
+    }
+
+    #[tokio::test]
+    async fn supersede_closes_the_old_row_and_temporal_search_ranks_the_current_first() {
+        let db = PgDb::new_for_test().await;
+        let started = Utc::now() - chrono::Duration::minutes(1);
+        let older = db
+            .save_observation(&observation(
+                "Older layout",
+                "architecture of the older layout",
+                None,
+            ))
+            .await
+            .unwrap();
+        let newer = db
+            .save_observation(&observation(
+                "Newer layout",
+                "architecture of the newer layout",
+                None,
+            ))
+            .await
+            .unwrap();
+        let unrelated = db
+            .save_observation(&observation("Unrelated", "nothing to see", None))
+            .await
+            .unwrap();
+
+        assert!(
+            !db.supersede_observation(older + newer + unrelated + 1_000, older)
+                .await
+                .unwrap(),
+            "superseding an unknown observation reports not-found"
+        );
+        // Supersede the NEWER row with the older one, so that recency
+        // (`valid_from DESC`) and currency (`valid_until IS NULL` first)
+        // disagree: only the currency arm can put `older` first.
+        assert!(db.supersede_observation(newer, older).await.unwrap());
+
+        let closed = db.get_observation(newer).await.unwrap().expect("row");
+        assert!(closed.valid_until.is_some(), "superseded row is closed");
+        assert_eq!(closed.superseded_by, Some(older));
+
+        let ids = |rows: Vec<crate::database::types::ObservationSearchResult>| {
+            rows.into_iter().map(|r| r.id).collect::<Vec<_>>()
+        };
+        let hits = db
+            .search_observations_temporal(Some("architecture"), None, None, None, 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(hits),
+            vec![older, newer],
+            "the current row ranks before the newer superseded one; FTS filters"
+        );
+
+        let later = Utc::now() + chrono::Duration::minutes(1);
+        let as_of = ids(db
+            .search_observations_temporal(None, None, None, Some(later), 50)
+            .await
+            .unwrap());
+        assert!(
+            as_of.contains(&older) && as_of.contains(&unrelated),
+            "rows still valid at as_of are returned: {as_of:?}"
+        );
+        assert!(
+            !as_of.contains(&newer),
+            "a row closed before as_of is not valid at as_of: {as_of:?}"
+        );
+
+        let past = Utc::now() - chrono::Duration::days(1);
+        let ranged = db
+            .search_observations_temporal(None, Some(past), Some(past), None, 50)
+            .await
+            .unwrap();
+        assert!(
+            ranged.is_empty(),
+            "nothing became valid a day ago: {ranged:?}"
+        );
+
+        let mut window = ids(db
+            .search_observations_temporal(None, Some(started), Some(later), None, 50)
+            .await
+            .unwrap());
+        window.sort();
+        let mut all = vec![older, newer, unrelated];
+        all.sort();
+        assert_eq!(window, all, "a window around the inserts holds every row");
+    }
+
+    #[tokio::test]
+    async fn observation_trend_counts_this_weeks_rows_by_type() {
+        let db = PgDb::new_for_test().await;
+        for (title, content) in [("a", "one"), ("b", "two")] {
+            db.save_observation(&observation(title, content, None))
+                .await
+                .unwrap();
+        }
+        let trend = db.observation_trend(4).await.unwrap();
+        assert_eq!(trend.len(), 1, "{trend:?}");
+        assert_eq!(trend[0].observation_type, "architecture");
+        assert_eq!(trend[0].count, 2);
+    }
 }

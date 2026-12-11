@@ -35,7 +35,8 @@ pub struct RunRequest {
     pub repo_path: String,
     /// Package-manager token. Omitted ⇒ autodetected from `repo_path`
     /// (lockfile/manifest sniff, see [`super::pm`]). An unsupported token
-    /// (e.g. `pipenv`) is a 400.
+    /// (e.g. `pipenv`) is a 400, and so is a repo carrying lockfiles of more
+    /// than one Node family (pnpm/yarn/npm) — pass this field to disambiguate.
     #[serde(default)]
     pub package_manager: Option<String>,
     /// Explicitly requested specs (`name` + optional `version_req`). Empty ⇒ a

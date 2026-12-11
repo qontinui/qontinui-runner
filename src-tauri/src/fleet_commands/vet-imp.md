@@ -266,7 +266,7 @@ a NEW PR with `gh pr create` (the only opener it runs; a line-anchored
 `Plan: <stem>` marker ends the body) and prints `PROPOSED`. To open it with
 `coord_create_pr` instead, run the helper with `LAND_PLAN_STAMP_NO_PR=1` — it
 pushes and reads back the branch, prints it, and opens nothing — then open the
-PR with `coord_create_pr`, falling back to `gh pr create`. It never pushes to an existing
+PR with `coord_create_pr`, falling back to `gh pr create`. When stderr carries a `SUPERSEDES_SUFFIX` line, append its value (it begins with a space; keep it) to the title you open the PR with; when it carries a `SUPERSEDES_BODY_LINE` line, put that line's value on its own paragraph just above the body's `Plan:` line. A `PROPOSED` stamp that declares supersession (its title ends `(supersedes #…)`, including a suffix you appended from `SUPERSEDES_SUFFIX`, or its body carries the `Supersedes (earlier stamps of this plan by this session)` line) obliges you to park each named predecessor and register its close, per `git-operations` `park-the-predecessor-while-its-successor-is-in-flight`. It never pushes to an existing
 branch, so a later stamp cannot ride a branch whose PR coord already landed
 (plan `2026-09-10-stamp-pushes-reuse-a-landed-branch-and-strand-the-first-pr-unobserved`).
 A pushed branch with no pull request never reaches `main`: measured
@@ -906,24 +906,10 @@ Skill: vet-plan
 Args: <resolved plan path>
 ```
 
-**Effort on every subagent this chain spawns** (served policy
-`production-and-cost` `spawn-effort-profiles`). `/vet-imp` is mixed work, so the
-SESSION stays on the `implementation` profile of
-`agent_playbook/spawn-effort-profiles`. Read the playbook with
-`/policy get agent_playbook spawn-effort-profiles`; never take a level from this
-file or from memory.
-
-- **Vetting is research.** `/vet-plan`'s one fresh-context reviewer stays the
-  single Agent call its Step 1.5 specifies, passing the `research` profile's
-  `effort`. A Workflow is for research FAN-OUT only (the playbook's rule): where
-  the vet surveys in parallel and the session has a Workflow tool, those agents
-  pass the same level as `opts.effort`.
-- **Implementation is not.** Step 4's phase agents are Agent subagents passing
-  the `implementation` profile's effort, with no Workflow.
-- **An unreadable playbook:** pass no `effort`, and say so in Step 5's report.
-  Never guess a level.
-- **No `effort` parameter:** while `CLAUDE_CODE_EFFORT_LEVEL` is set the Agent
-  tool offers none. Pass none, and say so in Step 5's report.
+**Effort and ultracode for every Agent call, Workflow agent or continuation
+this chain spawns:** read `agent_playbook/spawn-effort-profiles`
+(`/policy get agent_playbook spawn-effort-profiles`, in the tenant that owns
+the repo) and apply it. This file sets no level.
 
 Let `/vet-plan` run to completion — it audits the claims, edits the plan in
 place, resolves open questions via its Decision policy, and stamps the plan
@@ -1047,14 +1033,18 @@ The net's window is genuinely unsatisfied for its whole 30 minutes, which is the
 property `unit_ready` could not provide: it is false the instant it is armed and
 becomes true only if nobody picks the plan up.
 
-`/implement-plan` Step 0.5 retires the net when it stamps IN PROGRESS (and
-Step 0.45 (d) does when it holds the plan behind a live peer) — by
+`/implement-plan` Step 0.5 retires the net when it stamps IN PROGRESS (as do
+Step 0.45 (d), when it holds the plan behind a live peer, and Step 0.47's
+step 6, once the repo-intake cap holds the plan and a usable hold gate carries
+its re-run) — by
 **withdrawing** the `"vet→implement safety net"` gate specifically:
 `coord_withdraw_gate {gate_id, reason}`, or its HTTP twin, the bare device-authed
 `POST $COORD_HTTP_URL/coord/gates/<gate_id>/withdraw` `{reason}` (no `/agent/`
 infix exists for withdraw), with reason
 `safety net retired: implementation taken over by session <id>` (Step 0.45 (d)
-uses `safety net retired: plan held behind <owner/repo#n>`). One call sets
+uses `safety net retired: plan held behind <owner/repo#n>`; Step 0.47's step 6
+uses `safety net retired: plan held by the repo-intake cap`, then each held repo
+and its hold gate). One call sets
 the terminal, non-clear, non-paging `withdrawn` verdict, cancels a
 dispatched-but-unconsumed continuation itself, and takes the row out of the open
 set (`withdraw_gate_core`, qontinui-coord `gates.rs:9131`). It replaced *cancel,
@@ -1255,8 +1245,8 @@ states that legitimately stop the lifecycle must stop it here too:
   > conjunct 7 names `NO PHASE ATTRIBUTION` only.
   >
   > **`phases_complete_scope: true` satisfies the coverage half by itself** (a
-  > non-empty `phases_declared_indices` is still required). coord (on a coord carrying the `phases_complete_scope` change — the qontinui-coord PR is pending)
-  > serves it `true` only when a LANDED, non-document citation's `Plan:`
+  > non-empty `phases_declared_indices` is still required). coord (qontinui-coord#3873,
+  > landed in `fa8e64d8b`) serves it `true` only when a LANDED, non-document citation's `Plan:`
   > marker declared `delivers: complete` — a landed PR attributed the whole
   > plan, so the stop still rests on a PR, not on attestations. Its residue —
   > an author over-declaring `complete` — is the same trust as a wrongly scoped
@@ -1804,6 +1794,33 @@ qontinui-coord Phase 1 change of plan `2026-09-20-a-landed-change-is-never-obser
 text in the body. Declaring and proving belong to `/implement-plan` alone; a second
 copy of that step here is a second thing to diverge.
 
+**Then read the escalate-hit state the same way — a presence check, not a
+proof.** *(Plan `2026-11-07-implement-plan-never-clears-its-own-prs-agent-escalate-hits`
+Phase 2.)* `/implement-plan` Step 4.8 cleared, for each PR it opened, every
+`agent:` escalate-path hit and recorded the receipt in the review-arm artifact
+(`~/.qontinui/review-arm/<session-id>.json`) `escalate_evidence[]`. For each PR
+the chain opened, read `coord_pr_status(repo, number)`: when its `blockers` carry
+an `escalate-path hits` entry with an `agent:` disposition, the PR is clear only
+if `escalate_evidence[]` holds a row for it whose `head_sha` equals the card's
+current `head_sha`, with a non-empty `evidence_ref` and `cleared` and an empty or
+absent `not_cleared` (the card can
+keep listing the hit after acceptance while another tier masks the escalate one,
+and coord's own back-merge can move the head, so the artifact row and the head
+comparison are both required). An entry still reading "pending behind `none`"
+comes from a coord build with `/babysit-prs`'s card display defect: follow
+Step 4.8 item 1 (re-evaluate once, `coord_reevaluate`; owed only if the fresh code
+is `escalate-path-matched`).
+
+**A PR not clear of an agent escalate hit ⇒ the chain is INCOMPLETE, and this
+command refuses to report it complete** — name the PR, the hit path(s), the head
+the card shows and the head (if any) the artifact row recorded. An `operator:`-only
+hit does not make the chain INCOMPLETE by itself (this command reports the chain's
+hand-off, not whether the session may finish: `/unattended` classifies that PR
+`IMPEDED (operator_reserved)` and keeps the session unfinished); report it with a
+recommendation. Within this chain, submitting the evidence belongs to
+`/implement-plan` Step 4.8 alone; this step never submits it, because a second
+copy of that submission here is a second thing to diverge.
+
 **The refusal changes the REPORTED STATUS ONLY.** It is a verdict computed here,
 never an early return out of Step 5: everything below it still runs. It must not
 suppress the `/name` call above it — labeling is best-effort and non-gating by
@@ -1827,6 +1844,17 @@ behind a live peer instead (Step 0.45's live-peer hold), report the peer
 `<owner/repo#n>`, the resume `gate_id`, the non-dispatch script's verdict and
 the unit status it read back at the hold's step (c), and the safety-net row its
 step (d) withdrew (or that none was found), as `/implement-plan` reported it.
+When it stopped at Step 0.47 (the repo-intake cap held a target repo), report
+its `SKIPPED … (gated <gate_id>)` line, each hold gate's verdict and
+`will_dispatch`, and its `vet net:` lines. Such a run reserved nothing, so it
+quotes no release line, and that absence is not an interrupted implement half:
+after `RESERVE_HANDED_OFF` the ledger read below normally finds no
+`plan:<plan-stem>` row (the hand-off's release removed it); run it anyway,
+because a release line reading `heartbeat=rc_<n>` or `no_heartbeat` can
+leave the row. With `RESERVE_HANDOFF_UNKNOWN` the implement half never reached Step
+0.48, so the hand-off is still UNKNOWN: apply the read-before-release rule
+below. With neither, this chain still holds the reserve and releases it as
+usual.
 **Fold in the vet report you collected at Step 2** — it was never emitted, so
 this is its only appearance; dropping it loses the vet outcome entirely. For the
 implement half, defer to `/implement-plan`'s own report rather than repeating it
@@ -1881,7 +1909,21 @@ it is the queued rescue and the release lets it acquire the plan. If it is
 consumed or withdrawn (it is `time_elapsed`, so it fires at 30 minutes whether
 or not anyone holds the reserve, and a phase-scoped or no-withdraw-door run
 withdrew it and armed no implement→ship net by design), say plainly that no
-automatic rescue remains for the unfinished work.
+automatic rescue remains for the unfinished work. The exception is a vet net
+that `/implement-plan` Step 0.47's step 6 withdrew or cancelled (its withdraw
+or cancel reason begins `safety net retired: plan held by the repo-intake
+cap`): the open hold gates that
+reason names, whose `phase_name` begins `repo_intake hold`, are the rescue,
+so name each, with its verdict and `will_dispatch`. Read the reason off the
+door that serves it. A withdraw's reason is on `verdict_reason`, which every
+gate read serves. A net Step 0.47 only cancelled (it was not the registrant,
+or the net had cleared first) keeps its verdict, and its reason is
+`continuation_cancel_reason`, which only the HTTP list door serves
+(`GET $COORD_HTTP_URL/coord/agent-gates?work_unit_id=<id>`):
+`coord_gate_list` and `coord_gate_inspect` omit it, so a net they show
+cancelled (its continuation's `cancelled_at` set) is read again there. When
+that door cannot be read, report the reason UNKNOWN rather than reading the
+net as outside this exception, and name any open hold gate on the unit.
 **One exists, or the gate read cannot be made** (an unreadable read is never
 "none": the door's own read could then withdraw a live net): do NOT release it:
 the release door would withdraw that run's implement→ship net first, cancelling

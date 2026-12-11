@@ -51,13 +51,20 @@ pub use qontinui_runner_lib::instance_env::{
 /// it is consulted on write-decision paths that can run many times per session,
 /// and `data_subdir` already logs that supervisor bug loudly on the boot path.
 pub fn owns_shared_root_state() -> bool {
+    data_subdir_quiet().is_none()
+}
+
+/// [`data_subdir`] WITHOUT the nameless-secondary `error!`: the same token,
+/// for callers that run per event (a pressure stop names its instance with it)
+/// and would otherwise re-log that supervisor bug on every call. The boot path
+/// still calls [`data_subdir`], so the bug is logged loudly once.
+pub fn data_subdir_quiet() -> Option<String> {
     resolve_data_subdir(
         instance_name().as_deref(),
         instance_root().as_deref(),
         primary_port(),
         crate::mcp::types::get_mcp_api_port(),
     )
-    .is_none()
 }
 
 /// Classify this runner from the env it was launched with.
