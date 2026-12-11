@@ -59,7 +59,6 @@ pub mod process_sessions;
 pub mod productivity_knowledge;
 pub mod prompt_evolution;
 pub mod prompt_registry;
-pub mod proposal_events;
 pub mod q_routing;
 pub mod queued_workflows;
 pub mod reasoning_traces;
@@ -1507,6 +1506,18 @@ impl PgDb {
         let database =
             crate::embedded_pg::test_harness::fresh_database_from_blocking(&PGDB_TEST_TEMPLATE);
         std::sync::Arc::new(Self::for_test_database(database))
+    }
+
+    /// The connection URL of the harness database behind a
+    /// [`new_for_test`](Self::new_for_test) `PgDb`, for a test that must open
+    /// its own connection to the same database (for example as another role).
+    /// Panics on a `PgDb` the harness did not make.
+    #[cfg(test)]
+    pub fn test_database_url(&self) -> &str {
+        self.test_database
+            .as_ref()
+            .expect("test_database_url: this PgDb was not made by new_for_test")
+            .url()
     }
 
     /// A `PgDb` on `database`, which [`PGDB_TEST_TEMPLATE`] already

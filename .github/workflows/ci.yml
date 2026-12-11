@@ -513,7 +513,15 @@ jobs:
     # `ci_rust_test_steps_split.rs` pins this cap >= build + run + 50 + the
     # bounds of those four steps, so a future change to any of those step
     # bounds has to move this line too.
-    timeout-minutes: 190
+    #
+    # 200 since 2026-12-07, when `Run Rust tests` was re-sized from 20 to 30
+    # (its own comment carries the measurements): the same rule, 90 (build) +
+    # 30 (run) + 10 (classifier allowance) + 49 (measured overhead) + 18 (the
+    # four later bounded steps) = 197, rounded up to 200, which bounds a
+    # genuine hang at 3 h 20 min. Everything above that says "20 (run)",
+    # "110" or "3 h 10 min" is the derivation as it stood before that re-size,
+    # kept so the arithmetic stays checkable.
+    timeout-minutes: 200
 
     steps: &test-steps
       # Full history, blobless: workspace_assumptions_are_enumerated.rs takes its
@@ -1638,14 +1646,36 @@ jobs:
       # them. No cargo, no freshness check, no rebuild — ever. That is also what
       # finally makes the bound below mean what it says.
       #
-      # THE BOUND IS UNCHANGED AT 20 AND IT WAS NEVER THE DEFECT. It is sized
-      # against run 35043646051 **attempt 2** — the green re-run, which carried
-      # all 29 `test result:` lines totalling 11,368 passed + 118 ignored =
-      # 11,486 tests — whose run phase is 5m26s (21:51:04.68 → 21:56:30.56).
-      # Attempt 1 is the truncated one (7 `test result:` lines, 7112 ingested
-      # rows), and no figure here comes from it. 20 minutes is 3.7x a COMPLETE
-      # suite's execution, and now that nothing compiles here it is 3.7x of
-      # exactly what it bounds.
+      # THE BOUND WAS SIZED at 20 against run 35043646051 **attempt 2** — the
+      # green re-run, which carried all 29 `test result:` lines totalling
+      # 11,368 passed + 118 ignored = 11,486 tests — whose run phase is 5m26s
+      # (21:51:04.68 → 21:56:30.56). Attempt 1 is the truncated one (7 `test
+      # result:` lines, 7112 ingested rows), and no figure here comes from it.
+      # 20 minutes was then 3.7x a COMPLETE suite's execution.
+      #
+      # RE-SIZED TO 30 on 2026-12-07, because the suite grew and 20 stopped
+      # being a hang bound. Measured on the windows-latest leg of main's push
+      # runs (step start → the step's last `test result:` line):
+      #   - 47757277688 (e5f17c556): 16m47s; the qontinui_runner bin alone
+      #     (17,263 tests) "finished in 721.88s".
+      #   - 47769020904 (b38de31d0, after the git2 parity harness landed):
+      #     17m06s; the bin (17,295 tests) "finished in 835.78s", its last test
+      #     `served_corpus::git2_parity::large_tree_whole_tree_cwd` running
+      #     ~6m46s on its own at the tail (about half the bin's wall time).
+      #   - 47784104693 (773bdc3fc, a 4-line non-test change): EXPIRED at 20m
+      #     with 17,293 of 17,295 bin tests reported, none failed, and the two
+      #     slow tail tests (that large-tree case, and
+      #     `session::session_transcript_tailer::tests::concurrent_bind_and_tail_never_duplicate_or_reorder`)
+      #     still running. The large-tree case's ">60 s" warning came 599 s
+      #     into the bin against 490 s on the green run: a runner >= ~22%
+      #     slower, not a hang. That is main red with no code at fault.
+      # 30 minutes is ~1.75x the slowest complete run above. It is still a
+      # TEST clock — strictly below the 90-minute build bound, as
+      # `src-tauri/tests/ci_rust_test_steps_split.rs` pins — and the job cap
+      # was raised to 200 with it (derivation at the job's `timeout-minutes`).
+      # The next resize should look at that large-tree case first: shrinking
+      # or isolating it is cheaper than another bound increase (coord finding
+      # 642e2c17-c91a-4105-90e2-d821fb570da0, topic runner-ci).
       #
       # What the bound still covers: per-test heartbeat stalls (the swap-thrash
       # class from PR #84) and the macOS keychain hang, which
@@ -1673,7 +1703,7 @@ jobs:
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
-        timeout-minutes: 20
+        timeout-minutes: 30
         # ⚠️ `shell: bash` is NOT optional and is not inherited. This job's
         # matrix includes windows-latest, where GitHub's default shell is
         # PowerShell, and this workflow declares no `defaults:` block — so a
@@ -2452,7 +2482,7 @@ jobs:
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # The same cap as `test`, derived there (pinned equal).
-    timeout-minutes: 190
+    timeout-minutes: 200
     steps: *test-steps
 
   # Windows clippy, split OUT of what was then the matrix `test` job (its
@@ -3160,69 +3190,14 @@ jobs:
         # --ignore RUSTSEC-2026-0194 + RUSTSEC-2026-0195: two quick-xml
         # < 0.41 DoS advisories published together on 2026-07-02 (quadratic
         # attribute-duplicate check; unbounded NsReader namespace-declaration
-        # allocation). The tree carries FOUR quick-xml versions
-        # (0.30/0.37/0.38/0.39), all pinned transitively by the tauri/gtk
-        # stack — none upgradeable to 0.41 from this repo. The runner does
+        # allocation). The tree carries THREE quick-xml versions (as of the
+        # tauri 2.12 upgrade), all transitive: 0.30 via xcap (xcb) and atspi
+        # (zbus-lockstep -> zbus_xml), 0.38 via tauri (plist), 0.39 via
+        # libwayshot (wayland-scanner) — none upgradeable to 0.41 from this
+        # repo's own manifests. The runner does
         # not parse untrusted network XML through these paths (build-time
         # manifests/plists). These are the ONLY two quick-xml advisories in
         # the DB as of 2026-07-02. Revisit when tauri/gtk bump to >= 0.41.
-        #
-        # --ignore RUSTSEC-2026-0545 + RUSTSEC-2026-0548: two more zip
-        # advisories (advisory dates 2026-10-22 and 2026-10-17; first seen
-        # red-ing `security` on main 2026-11-17). 0545: AES entries returned
-        # without checking their authentication code when the data ends early
-        # or is empty (fixed in 9.0.0). 0548: `ZipStreamReader` extracts entries
-        # under local-header names that can differ from the central directory
-        # (9.0.5 adds an OPT-IN `enforce_header_consistency`, off by default).
-        # The runner's OWN zip is bumped to 9.0.5 and runner code never uses
-        # `ZipStreamReader`, so both ignores cover ONLY the zip 4.6.1 copy
-        # described in the next paragraph. Neither is reachable there:
-        # zip 4.6.1 is built without `aes-crypto` (its lock entry has no aes
-        # or hmac dependency), so 0545's code is not compiled; the updater
-        # reads with `ZipArchive`, never `ZipStreamReader`, so 0548's API is
-        # not called; and either way it reads only after `verify_signature`
-        # has checked the archive against our updater public key. Drop both
-        # with the four below, on the tauri-plugin-updater >= 2.14.1 upgrade.
-        #
-        # --ignore RUSTSEC-2026-0367 + RUSTSEC-2026-0368 + RUSTSEC-2026-0369
-        # + RUSTSEC-2026-0429: four zip < 9.0.0 extraction advisories (SUID/SGID
-        # bits preserved; symlink targets outside the destination; permissions
-        # applied through symlinks; and, 0429, dated 2026-10-22 and first seen
-        # red-ing `security` on main 2026-11-02, the process ABORTS on a
-        # symlink entry with a large declared size). All four live in
-        # `ZipArchive::extract()` and `ZipStreamReader::extract()`. The
-        # runner's OWN zip dependency is bumped to 9 (patched), and runner code
-        # never calls `extract()`.
-        #
-        # The ignore covers the SECOND copy, zip 4.6.1, which enters only as
-        #
-        #   qontinui-runner -> tauri-plugin-updater -> zip ^4
-        #
-        # and every tauri-plugin-updater through 2.14.0 requires `zip ^4`.
-        # 2.14.1, the first on `zip ^9`, requires tauri ^2.12, so it is not
-        # reachable from here without a tauri upgrade. Not exploitable in that
-        # path. The updater calls `extract()` only from its Windows
-        # `extract_zip`. 0367 and 0369 need Unix permission bits, which zip 4
-        # never applies on Windows. 0368 and 0429
-        # are NOT ruled out by the platform: zip 4 creates symlinks on Windows
-        # too, and 0429's abort is a denial of service on any OS.
-        # What rules out all four is that `extract_zip` runs only AFTER
-        # `verify_signature` checks the downloaded bundle against our updater
-        # public key, so the archive is not attacker-controlled. For 0429 that
-        # means triggering the abort needs the updater signing key, and whoever
-        # holds that key can already ship arbitrary code. The runner reaches
-        # the updater only through `download_and_install`
-        # (commands/execution/system_ops.rs), and the frontend is granted no
-        # `updater:` permission.
-        #
-        # Drop this ignore once the runner is on tauri-plugin-updater >= 2.14.1,
-        # the first release on zip ^9 (published 2026-10-28). That release
-        # requires tauri ^2.12, and this lock is on tauri 2.11.1, so taking it
-        # is a tauri upgrade (watch the vendored tao-0.35.0 patch). Tracking:
-        # qontinui/qontinui-runner#2500. REVIEW BY 2026-12-02. Re-assess
-        # immediately if updater signature checking is ever disabled or
-        # bypassed, if runner code starts calling `extract()` on a zip 4
-        # archive, or if the updater extracts on Unix.
         #
         # --ignore RUSTSEC-2026-0620: curve25519-dalek 4.1.3, scalar
         # multiplication arithmetic bug in the AVX-512 backend (advisory dated
@@ -3324,7 +3299,7 @@ jobs:
           # and reds this job on every PR (an upstream ecosystem drift, not a
           # runner vulnerability). --locked pins to cargo-audit's tested deps.
           cargo install cargo-audit --locked
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0548 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
+          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
       # A hosted image ships node; a nawa org runner is not known to, and pnpm
       # needs it, so without this the audit below could run nothing behind its

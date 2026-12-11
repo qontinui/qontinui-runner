@@ -1,9 +1,7 @@
-//! `#[ignore]`d round-trips of the readers that fold fix verdicts through
+//! Round-trips of the readers that fold fix verdicts through
 //! `reflection::fix_verdicts` (plan
 //! 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue,
-//! Phase 4). Run with
-//! `cargo-guard.sh test -- --ignored database::pg::reflection::verdict_tests`
-//! against the disposable database `tests::disposable_pg` describes.
+//! Phase 4), against a fresh harness database (`tests::disposable_pg`).
 use super::tests::{cleanup, disposable_pg, insert_reflection_run, insert_run, unique_workflow};
 use super::*;
 
@@ -42,7 +40,6 @@ async fn plant_fix(
 /// A workflow whose fixes nobody judged has no rate, counts nothing as
 /// ineffective or regression, and reports every fix as unjudged.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_an_only_unjudged_workflow_has_no_rate_and_zero_ineffective() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("unjudged");
@@ -92,7 +89,6 @@ async fn pg_an_only_unjudged_workflow_has_no_rate_and_zero_ineffective() {
 /// in `regression`, the rate is over the judged three, and the buckets add
 /// up to the total.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_each_verdict_lands_in_its_own_bucket_and_the_rate_is_over_judged_fixes() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("verdicts");
@@ -155,7 +151,6 @@ async fn pg_each_verdict_lands_in_its_own_bucket_and_the_rate_is_over_judged_fix
 /// The failure analysis counts a NULL as unjudged, never effective, and its
 /// rate is a percentage over judged fixes only.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_failure_analysis_never_counts_a_null_as_effective() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("fa");

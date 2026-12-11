@@ -40,7 +40,13 @@ export function useFindingsActions({
     (findingId: string, text: string) => {
       findingsTracker.provideUserResponse(findingId, text);
       if (activeId) {
-        void writeToPaneOrReport(terminalRefs.current, activeId, text + "\r", "finding response");
+        void writeToPaneOrReport(
+          terminalRefs.current,
+          activeId,
+          text + "\r",
+          "operator_action",
+          "finding response",
+        );
       }
     },
     [activeId, terminalRefs],
@@ -66,7 +72,15 @@ export function useFindingsActions({
 
       // Give the new shell a moment to draw its prompt before typing.
       setTimeout(() => {
-        void writeToPaneOrReport(terminalRefs.current, tabId, `${fixCmd}\r`, "finding fix");
+        // The launch line of a pane this handler just created: `launch`, as
+        // the runner's own create-with-command lines are.
+        void writeToPaneOrReport(
+          terminalRefs.current,
+          tabId,
+          `${fixCmd}\r`,
+          "launch",
+          "finding fix",
+        );
       }, 1500);
     },
     [activeId, tabs, createTerminal, terminalRefs, setRightPanelMode, showSpawnedTab],
