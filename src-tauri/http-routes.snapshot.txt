@@ -82,6 +82,7 @@ DELETE /ui-bridge/sdk/render-log handle_clear_render_log
 DELETE /unified-workflows/{id} delete_unified_workflow
 DELETE /wrappers/{id} uninstall_wrapper
 DELETE /wrappers/{id}/credentials/{name} delete_credential
+FALLBACK <closure>
 FALLBACK not_found_handler
 GET /__debug/wedge-ui-thread wedge_status_handler
 GET /action-log/view get_action_log_view_endpoint
@@ -402,6 +403,7 @@ GET /restart-readiness restart_readiness_handler
 GET /restate/health restate_health
 GET /restate/workflows/{execution_id}/state get_restate_workflow_state
 GET /reviews/recent get_recent_reviews
+GET /runner/upgrade/preflight get_preflight
 GET /runners list_runners
 GET /runs list_automation_runs
 GET /runs/{id} get_automation_run
@@ -423,6 +425,7 @@ GET /screenshots/list list_screenshots_endpoint
 GET /security/audit/events get_audit_events
 GET /security/audit/summary get_audit_summary
 GET /session-briefing session_briefing_handler
+GET /session-messages/pending-view pending_view_handler
 GET /session-repository list_handler
 GET /session-repository/unfinished unfinished_handler
 GET /session-repository/{id} detail_handler
@@ -434,6 +437,7 @@ GET /sessions/idle-status idle_status
 GET /sessions/policy-context-stats policy_context_stats
 GET /sessions/transcript-coverage transcript_coverage
 GET /sessions/tree-resets list_tree_resets
+GET /sessions/{id} get_session
 GET /sessions/{id}/latest-review get_latest_review_for_session
 GET /sessions/{id}/policy-context policy_context
 GET /sessions/{id}/stop-reason get_stop_reason
@@ -895,6 +899,7 @@ MERGE contexts::routes
 MERGE debug_builder_prompt::routes
 MERGE debug_graceful_exit::routes
 MERGE debug_wedge::routes
+MERGE debug_wire_hold::routes
 MERGE decision_trail_api::routes
 MERGE design::routes
 MERGE design_eval::routes
@@ -981,6 +986,7 @@ MERGE restate_api::routes
 MERGE resume_door::routes
 MERGE reviews::routes
 MERGE routes::router
+MERGE routes::routes
 MERGE saved_api_requests::routes
 MERGE scenarios::routes
 MERGE scheduler::routes
@@ -1038,6 +1044,7 @@ PATCH /apps/{app_id} handle_update_app
 PATCH /canvas/panels/{panel_id} patch_panel_data
 PATCH /sessions/{session_id}/review/notes/{note_id} patch_note_handler
 POST /__debug/terminals/{id}/graceful-exit graceful_exit_handler
+POST /__debug/terminals/{id}/wire-hold wire_hold_handler
 POST /__debug/wedge-ui-thread wedge_ui_thread_handler
 POST /a11y/ai_context handle_ai_context
 POST /a11y/capture handle_capture
@@ -1272,6 +1279,7 @@ POST /restate/workflows/{execution_id}/stop stop_restate_workflow
 POST /restore restore_backup_handler
 POST /reviews post_review
 POST /run-workflow run_workflow
+POST /runner/upgrade post_upgrade
 POST /saved-api-requests create_saved_api_request
 POST /saved-api-requests/{id}/duplicate duplicate_saved_api_request
 POST /scheduler/reconcile-now reconcile_now
@@ -1541,7 +1549,9 @@ POST /ui-bridge/design/evaluate/baseline ui_bridge_design_evaluate_baseline_hand
 POST /ui-bridge/design/evaluate/diff ui_bridge_design_evaluate_diff_handler
 POST /ui-bridge/design/responsive ui_bridge_design_responsive_handler
 POST /ui-bridge/design/snapshot ui_bridge_design_snapshot_handler
+POST /ui-bridge/design/style-guide/infer ui_bridge_design_infer_style_guide_handler
 POST /ui-bridge/design/style-guide/load ui_bridge_design_load_style_guide_handler
+POST /ui-bridge/design/tokens/drift ui_bridge_design_tokens_drift_handler
 POST /ui-bridge/devices/register-lan register_lan_device
 POST /ui-bridge/devices/{id}/connect connect_device
 POST /ui-bridge/devices/{id}/disconnect disconnect_device
@@ -1668,7 +1678,9 @@ POST /ui-bridge/sdk/design/evaluate/baseline handle_save_baseline
 POST /ui-bridge/sdk/design/evaluate/diff handle_diff_baseline
 POST /ui-bridge/sdk/design/responsive handle_design_responsive
 POST /ui-bridge/sdk/design/snapshot handle_design_snapshot
+POST /ui-bridge/sdk/design/style-guide/infer handle_design_infer_style_guide
 POST /ui-bridge/sdk/design/style-guide/load handle_design_load_style_guide
+POST /ui-bridge/sdk/design/tokens/drift handle_design_tokens_drift
 POST /ui-bridge/sdk/diagnose-stuck handle_diagnose_stuck
 POST /ui-bridge/sdk/disconnect handle_disconnect
 POST /ui-bridge/sdk/discover handle_discover
@@ -1719,8 +1731,10 @@ POST /ui-bridge/test/force-identity-evidence force_identity_evidence_handler
 POST /ui-bridge/test/inject-errors inject_errors_handler
 POST /ui-bridge/test/inject-session inject_session_handler
 POST /ui-bridge/test/list-lifecycle-open list_lifecycle_open_handler
+POST /ui-bridge/test/open-bound-terminal open_bound_terminal_handler
 POST /ui-bridge/test/seed-error-scenario seed_error_scenario_handler
 POST /ui-bridge/test/seed-lifecycle-store seed_lifecycle_store_handler
+POST /ui-bridge/test/seed-pending-message seed_pending_message_handler
 POST /ui-bridge/test/seed-terminal-scenario seed_scenario_handler
 POST /ui-bridge/vision/analyze vision_analyze_handler
 POST /ui-bridge/vision/annotate vision_annotate_handler

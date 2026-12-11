@@ -266,29 +266,28 @@ pub(crate) fn refuse_untrusted_probe(
     }
 }
 
-/// The command-bearing fields of a `Script` task, or `None` for any other
-/// task type. `ScheduledTaskType` is not `PartialEq`, so the echo test in
-/// [`refuse_untrusted_script`] compares these.
-fn script_parts(
-    task: &crate::scheduler::ScheduledTaskType,
-) -> Option<(&str, Option<&str>, Option<u64>)> {
+/// A command-bearing task (`Script` or `Command`) as a comparable value, or
+/// `None` for any other task type. `ScheduledTaskType` is not `PartialEq`, so
+/// the echo test in [`refuse_untrusted_script`] compares its serialized form —
+/// every field, so changing any one of them is a change.
+fn script_parts(task: &crate::scheduler::ScheduledTaskType) -> Option<serde_json::Value> {
     match task {
-        crate::scheduler::ScheduledTaskType::Script {
-            command,
-            working_directory,
-            timeout_seconds,
-        } => Some((
-            command.as_str(),
-            working_directory.as_deref(),
-            *timeout_seconds,
-        )),
+        crate::scheduler::ScheduledTaskType::Script { .. }
+        | crate::scheduler::ScheduledTaskType::Command { .. } => {
+            // Fails CLOSED: a value that cannot be serialized is gated (never
+            // `None`) and equals nothing, so it is never an "unchanged echo".
+            Some(serde_json::to_value(task).unwrap_or_else(|e| {
+                serde_json::json!({ "unserializable": e.to_string(), "nonce": uuid::Uuid::new_v4().to_string() })
+            }))
+        }
         _ => None,
     }
 }
 
-/// Refuse a `Script` task the requester may not set — the same gate, for the
-/// same reason, as [`refuse_untrusted_probe`]: a `Script` task's `command` is
-/// run by `sh -c` as this device's user, so writing one is command execution,
+/// Refuse a `Script` or `Command` task the requester may not set — the same
+/// gate, for the same reason, as [`refuse_untrusted_probe`]: a `Script` task's
+/// `command` is run by `sh -c` and a `Command` task's argv is exec'd, both as
+/// this device's user, so writing one is command execution,
 /// and the two task-write routes admit a Foreign browser origin under the
 /// default route policy. Only a NonBrowser or FirstParty caller may create a
 /// `Script` task or change one; an absent principal is UNKNOWN and refused.
@@ -304,17 +303,83 @@ pub(crate) fn refuse_untrusted_script(
     let Some(requested) = requested.and_then(script_parts) else {
         return Ok(());
     };
-    if existing.and_then(script_parts) == Some(requested) {
+    if existing.and_then(script_parts).as_ref() == Some(&requested) {
         return Ok(());
     }
     match principal.map(|p| p.class) {
         Some(OriginClass::NonBrowser | OriginClass::FirstParty) => Ok(()),
         class => Err(format!(
-            "a Script task runs a command as this device's user; only a non-browser caller \
-             or the runner's own UI may create or change one (requester class: {})",
+            "a Script or Command task runs a command as this device's user; only a \
+             non-browser caller or the runner's own UI may create or change one \
+             (requester class: {})",
             class.map(OriginClass::as_str).unwrap_or("unknown")
         )),
     }
+}
+
+/// Create/update validation of a `Command` task (plan
+/// `2026-09-13-move-fleet-scheduling-into-qontinui` D2): a blank `program` or
+/// an out-of-range `Tail` is `400`; a command line the current security
+/// policy denies is `403`, naming the denial and the `security.default_profile`
+/// setting — the LOUD path a human sees at registration. The executor checks
+/// the policy again at every fire (`scheduler_command::launch`). Any other
+/// task type passes.
+#[allow(clippy::result_large_err)]
+pub(crate) fn refuse_invalid_command(
+    task: &crate::scheduler::ScheduledTaskType,
+) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
+    if !matches!(task, crate::scheduler::ScheduledTaskType::Command { .. }) {
+        return Ok(());
+    }
+    // The structural checks first: a malformed task is refused without
+    // reading the live security settings.
+    command_refusal_response(
+        crate::scheduler_command::command_shape_error(task).map_or(Ok(()), Err),
+    )?;
+    let (policy, profile) = crate::scheduler_command::current_policy();
+    command_refusal_response(crate::scheduler_command::validate_command_task(
+        task, &policy, &profile,
+    ))
+}
+
+/// [`refuse_invalid_command`]'s status mapping, pure for its test.
+#[allow(clippy::result_large_err)]
+fn command_refusal_response(
+    verdict: Result<(), crate::scheduler_command::CommandTaskRefusal>,
+) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
+    use crate::scheduler_command::CommandTaskRefusal;
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(CommandTaskRefusal::Invalid(e)) => Err(refusal_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            e,
+        )),
+        Err(CommandTaskRefusal::PolicyDenied(e)) => {
+            Err(refusal_response(StatusCode::FORBIDDEN, "FORBIDDEN", e))
+        }
+    }
+}
+
+/// A status + code + message refusal carrying the shared `Refusal` envelope.
+fn refusal_response(
+    status: StatusCode,
+    code: &str,
+    message: String,
+) -> (StatusCode, Json<ApiResponse<()>>) {
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        code,
+        status,
+        Some(&message),
+        None,
+        None,
+    );
+    (
+        status,
+        Json(ApiResponse::<()>::error_with_refusal(
+            message, code, refusal,
+        )),
+    )
 }
 
 // ============================================================================
@@ -356,6 +421,20 @@ pub async fn list_scheduled_tasks(
     )))
 }
 
+/// The refusal for a schedule that can never fire: a typed `INVALID_REQUEST`
+/// with the shared refusal (next action: fix the request), not a free-text
+/// error. Shared with the trigger routes, which refuse the same way.
+pub(crate) fn invalid_schedule<T: serde::Serialize>(message: String) -> ApiResponse<T> {
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        "INVALID_REQUEST",
+        StatusCode::BAD_REQUEST,
+        Some(&message),
+        None,
+        None,
+    );
+    ApiResponse::error_with_refusal(message, "INVALID_REQUEST", refusal)
+}
+
 /// Create a new scheduled task
 pub async fn create_scheduled_task(
     State(state): State<Arc<ApiState>>,
@@ -372,6 +451,7 @@ pub async fn create_scheduled_task(
 
     refuse_untrusted_script(principal.as_ref().map(|p| &p.0), Some(&request.task), None)
         .map_err(|e| (StatusCode::FORBIDDEN, Json(api_error(e))))?;
+    refuse_invalid_command(&request.task)?;
     refuse_bad_timezone(request.timezone.as_deref())?;
 
     if let Some(conditions) = &request.conditions {
@@ -384,6 +464,9 @@ pub async fn create_scheduled_task(
         crate::scheduler_probe::validate_conditions(conditions)
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(api_error(e))))?;
     }
+
+    crate::scheduler::validate_schedule(&request.schedule)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
 
     let mut scheduled_task = crate::scheduler::ScheduledTask::new(
         request.name,
@@ -501,6 +584,8 @@ pub async fn update_scheduled_task(
         scheduled_task.enabled = enabled;
     }
     if let Some(schedule) = request.schedule {
+        crate::scheduler::validate_schedule(&schedule)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
         scheduled_task.schedule = schedule;
     }
     if let Some(task) = request.task {
@@ -510,6 +595,7 @@ pub async fn update_scheduled_task(
             Some(&scheduled_task.task),
         )
         .map_err(|e| (StatusCode::FORBIDDEN, Json(api_error(e))))?;
+        refuse_invalid_command(&task)?;
         scheduled_task.task = task;
     }
     if let Some(skip_if_completed) = request.skip_if_completed {
@@ -849,6 +935,72 @@ pub async fn reconcile_now(
     }))))
 }
 
+/// The task a managed upsert writes for one managed key: `request` (a whole
+/// declaration) over the stored row the caller read, if any. Shared by the
+/// by-key HTTP route and the in-process coord reconciler
+/// (`crate::recurring_agent_reconciler`), so both converge a task the same way.
+///
+/// Keeps the stored row's identity and executor-owned state (`id`,
+/// `created_at`, `last_run`, `consecutive_launch_failures`); `enabled` absent
+/// keeps the stored value (a local pause) and is `true` on create; a condition
+/// wait in progress survives only an unchanged `conditions`. `next_run` and
+/// `modified_at` are the caller's to set (they need the scheduler zone).
+pub(crate) fn merge_managed_task(
+    existing: Option<&crate::scheduler::ScheduledTask>,
+    request: UpsertManagedTaskRequest,
+    managed: crate::scheduler::ManagedBy,
+) -> crate::scheduler::ScheduledTask {
+    let fresh = crate::scheduler::ScheduledTask::new(
+        request.name,
+        request.description,
+        request.schedule,
+        request.task,
+    );
+    let mut task = match existing {
+        // Keep the stored row's identity and executor-owned state; the upsert
+        // never writes `last_run_id` / `consecutive_launch_failures` anyway.
+        Some(stored) => crate::scheduler::ScheduledTask {
+            id: stored.id.clone(),
+            created_at: stored.created_at.clone(),
+            enabled: request.enabled.unwrap_or(stored.enabled),
+            last_run: stored.last_run.clone(),
+            consecutive_launch_failures: stored.consecutive_launch_failures,
+            ..fresh
+        },
+        None => crate::scheduler::ScheduledTask {
+            enabled: request.enabled.unwrap_or(true),
+            ..fresh
+        },
+    };
+    task.skip_if_completed = request.skip_if_completed;
+    task.auto_fix_on_failure = request.auto_fix_on_failure;
+    task.success_criteria = request.success_criteria;
+    // A condition wait in progress survives a re-PUT of the SAME conditions;
+    // changed conditions restart it (as the ordinary update does).
+    task.condition_status = existing.and_then(|stored| {
+        let same = serde_json::to_value(&stored.conditions).ok()
+            == serde_json::to_value(&request.conditions).ok();
+        if same {
+            stored.condition_status.clone()
+        } else {
+            None
+        }
+    });
+    task.conditions = request.conditions;
+    if let Some(policy) = request.catch_up_policy {
+        task.catch_up_policy = policy;
+    }
+    if let Some(grace) = request.catch_up_grace_seconds {
+        task.catch_up_grace_seconds = grace;
+    }
+    if let Some(backoff) = request.launch_failure_backoff_seconds {
+        task.launch_failure_backoff_seconds = backoff;
+    }
+    task.timezone = request.timezone;
+    task.managed = Some(managed);
+    task
+}
+
 /// `PUT /scheduler/tasks/by-key/{source}/{tenant_id}/{agent}` — create or
 /// update the ONE task carrying that managed key (plan
 /// `2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner` D5),
@@ -918,6 +1070,7 @@ pub async fn upsert_managed_task(
         existing.as_ref().map(|t| &t.task),
     )
     .map_err(|e| (StatusCode::FORBIDDEN, Json(api_error(e))))?;
+    refuse_invalid_command(&request.task)?;
     if let Some(conditions) = &request.conditions {
         refuse_untrusted_probe(
             principal.as_ref().map(|p| &p.0),
@@ -932,55 +1085,11 @@ pub async fn upsert_managed_task(
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(api_error(e))))?;
     }
 
-    let fresh = crate::scheduler::ScheduledTask::new(
-        request.name,
-        request.description,
-        request.schedule,
-        request.task,
-    );
+    crate::scheduler::validate_schedule(&request.schedule)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(invalid_schedule(e))))?;
+
     let expected_modified_at = existing.as_ref().map(|t| t.modified_at.clone());
-    let mut task = match &existing {
-        // Keep the stored row's identity and executor-owned state; the upsert
-        // never writes `last_run_id` / `consecutive_launch_failures` anyway.
-        Some(stored) => crate::scheduler::ScheduledTask {
-            id: stored.id.clone(),
-            created_at: stored.created_at.clone(),
-            enabled: request.enabled.unwrap_or(stored.enabled),
-            last_run: stored.last_run.clone(),
-            consecutive_launch_failures: stored.consecutive_launch_failures,
-            ..fresh
-        },
-        None => crate::scheduler::ScheduledTask {
-            enabled: request.enabled.unwrap_or(true),
-            ..fresh
-        },
-    };
-    task.skip_if_completed = request.skip_if_completed;
-    task.auto_fix_on_failure = request.auto_fix_on_failure;
-    task.success_criteria = request.success_criteria;
-    // A condition wait in progress survives a re-PUT of the SAME conditions;
-    // changed conditions restart it (as the ordinary update does).
-    task.condition_status = existing.as_ref().and_then(|stored| {
-        let same = serde_json::to_value(&stored.conditions).ok()
-            == serde_json::to_value(&request.conditions).ok();
-        if same {
-            stored.condition_status.clone()
-        } else {
-            None
-        }
-    });
-    task.conditions = request.conditions;
-    if let Some(policy) = request.catch_up_policy {
-        task.catch_up_policy = policy;
-    }
-    if let Some(grace) = request.catch_up_grace_seconds {
-        task.catch_up_grace_seconds = grace;
-    }
-    if let Some(backoff) = request.launch_failure_backoff_seconds {
-        task.launch_failure_backoff_seconds = backoff;
-    }
-    task.timezone = request.timezone;
-    task.managed = Some(managed);
+    let mut task = merge_managed_task(existing.as_ref(), request, managed);
 
     let now = chrono::Utc::now();
     let zone = crate::scheduler::ScheduleZone::from_settings(
@@ -1212,6 +1321,96 @@ mod tests {
         );
     }
 
+    fn command(program: &str) -> crate::scheduler::ScheduledTaskType {
+        crate::scheduler::ScheduledTaskType::Command {
+            program: program.into(),
+            args: vec!["plan".into()],
+            working_directory: None,
+            timeout_seconds: None,
+            output: qontinui_types::scheduler::CommandOutput::Discard,
+            detach: false,
+        }
+    }
+
+    /// A Command task is command execution exactly as a Script is: the same
+    /// requester gate, and an unchanged echo of the stored one passes.
+    #[test]
+    fn a_command_task_is_gated_like_a_script() {
+        let c = command("terraform");
+        let foreign = principal(OriginClass::Foreign);
+        assert!(refuse_untrusted_script(Some(&foreign), Some(&c), None).is_err());
+        assert!(
+            refuse_untrusted_script(Some(&principal(OriginClass::NonBrowser)), Some(&c), None)
+                .is_ok()
+        );
+        assert!(refuse_untrusted_script(Some(&foreign), Some(&c), Some(&c)).is_ok());
+        assert!(
+            refuse_untrusted_script(Some(&foreign), Some(&command("bash")), Some(&c)).is_err(),
+            "changing the program is a change"
+        );
+    }
+
+    /// A malformed Command is 400; a policy-denied one is 403 naming the denial.
+    #[test]
+    fn command_refusals_map_to_400_and_403() {
+        use crate::scheduler_command::CommandTaskRefusal;
+        assert!(command_refusal_response(Ok(())).is_ok());
+        let (status, _) =
+            command_refusal_response(Err(CommandTaskRefusal::Invalid("blank".into()))).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, Json(body)) = command_refusal_response(Err(CommandTaskRefusal::PolicyDenied(
+            "policy denied: x (security.default_profile = \"strict\")".into(),
+        )))
+        .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body = serde_json::to_string(&body).unwrap();
+        assert!(body.contains("policy denied: x"), "{body}");
+        assert!(body.contains("security.default_profile"), "{body}");
+        // A blank program through the real validator is a 400.
+        assert_eq!(
+            refuse_invalid_command(&command("  ")).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        // Non-Command tasks are not this gate's business.
+        assert!(refuse_invalid_command(&script("exit 0")).is_ok());
+    }
+
+    /// Every task-write handler validates a Command BEFORE persisting.
+    #[test]
+    fn every_task_write_handler_validates_a_command_before_persisting() {
+        let src = include_str!("scheduler.rs");
+        for (handler, write) in [
+            (
+                "pub async fn create_scheduled_task(",
+                "pg.insert_scheduled_task(",
+            ),
+            (
+                "pub async fn update_scheduled_task(",
+                ".update_scheduled_task(&scheduled_task,",
+            ),
+            (
+                "pub async fn upsert_managed_task(",
+                ".upsert_managed_scheduled_task(",
+            ),
+        ] {
+            let (_, body) = src.split_once(handler).expect(handler);
+            // Only this handler's own body: a match past its end (another
+            // handler, or this test's own literals) would prove nothing.
+            let (body, _) = body
+                .split_once("\npub async fn ")
+                .or_else(|| body.split_once("\n#[cfg(test)]"))
+                .expect("the handler's end");
+            let (before_gate, _) = body
+                .split_once("refuse_invalid_command(")
+                .expect("validation call");
+            let (before_persist, _) = body.split_once(write).expect("persist call");
+            assert!(
+                before_gate.len() < before_persist.len(),
+                "{handler} must validate before {write}"
+            );
+        }
+    }
+
     /// Both write handlers gate a Script task on the requester BEFORE persisting.
     #[test]
     fn both_task_write_handlers_gate_a_script_before_persisting() {
@@ -1363,6 +1562,73 @@ mod tests {
             .unwrap();
         assert!(update.contains("let write_conditions = request.conditions.is_some();"));
         assert!(update.contains("&read_modified_at, write_conditions)"));
+    }
+
+    /// A cron that cannot parse must be refused by the handlers that store one:
+    /// `compute_next_run` turns it into `next_run: null`, which reads as success.
+    /// An update validates only a schedule it was SENT, so a stored row with a bad
+    /// cron can still be renamed or disabled.
+    #[test]
+    fn the_task_api_validates_a_schedule_before_storing_it() {
+        let src = include_str!("scheduler.rs");
+        let handler_body = |handler: &str| {
+            let (_, body) = src.split_once(handler).expect(handler);
+            body.split_once("\n}\n")
+                .expect("handler ends")
+                .0
+                .to_string()
+        };
+        let create = handler_body("pub async fn create_scheduled_task(");
+        // The statement must refuse: a call whose result is dropped stores the row.
+        let refuses = |from: &str| {
+            let statement = from.split_once(';').expect("statement ends").0;
+            assert!(
+                statement.contains("BAD_REQUEST") && statement.ends_with('?'),
+                "{statement}"
+            );
+        };
+        let validated = create
+            .find("validate_schedule(&request.schedule)")
+            .expect("create validates the schedule");
+        refuses(
+            create
+                .get(validated..)
+                .expect("find returns a char boundary"),
+        );
+        assert!(
+            validated
+                < create
+                    .find("insert_scheduled_task")
+                    .expect("create inserts")
+        );
+
+        let managed = handler_body("pub async fn upsert_managed_task(");
+        let validated = managed
+            .find("validate_schedule(&request.schedule)")
+            .expect("the managed upsert validates the schedule");
+        refuses(
+            managed
+                .get(validated..)
+                .expect("find returns a char boundary"),
+        );
+        assert!(
+            validated
+                < managed
+                    .find(".upsert_managed_scheduled_task(")
+                    .expect("the managed upsert writes")
+        );
+
+        let update = handler_body("pub async fn update_scheduled_task(");
+        let (sent, _) = update
+            .split_once("scheduled_task.schedule = schedule;")
+            .expect("update applies a sent schedule");
+        let (_, sent) = sent
+            .rsplit_once("if let Some(schedule) = request.schedule {")
+            .expect("the apply is guarded on a sent schedule");
+        let (_, call) = sent
+            .split_once("validate_schedule(&schedule)")
+            .expect("update validates a sent schedule");
+        refuses(call);
     }
 
     /// `conditions` on an update is three-state: absent leaves them, `null`

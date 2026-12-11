@@ -194,6 +194,71 @@ pub struct HolderPane {
     /// holder's inclusive subtree plus the child's). Filled by [`evaluate`];
     /// the census itself leaves it empty.
     pub claude_pids: Vec<u32>,
+    /// Whether the holder is protected from the runner's own stop (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+    /// D4/D6). Observed by the census from the LIVE holder
+    /// (`crate::terminal::holder_census::holder_protection`), never assumed.
+    pub protection: HolderProtection,
+    /// What a HANDOFF restart (a graceful close that detaches holder panes
+    /// instead of killing them) would do to this pane. Derived from `state`,
+    /// `protection` and `child_pid` by [`HolderPane::handoff_verdict`]; kept
+    /// in step by [`HolderPane::refresh_handoff`].
+    pub handoff: PaneHandoff,
+    /// Why `handoff` is `killed` or `unknown`; `null` for `survivable` and
+    /// `no_process`.
+    pub handoff_reason: Option<HandoffReason>,
+}
+
+/// Whether a holder is protected from something the runner's own stop
+/// triggers. The Linux spawner's `Unprotected::Cgroup`
+/// (`qontinui_pty_holder::spawn`), observed rather than remembered: a plain
+/// holder inside a systemd unit's cgroup dies when that unit stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderProtection {
+    /// Outside every unit the runner's stop takes down — its own transient
+    /// `qontinui-pty-holder-*.scope`, or no systemd unit at all; on Windows
+    /// and macOS, by spawn-route construction (no route there leaves a holder
+    /// inside the runner's kill domain, so the spawner never reports one).
+    Protected,
+    /// Shares a systemd unit cgroup with whatever spawned it, and dies when
+    /// that unit stops or crash-restarts.
+    UnprotectedCgroup,
+    /// Not observed: no holder pid, an unreadable `/proc/<pid>/cgroup`, or a
+    /// dead holder. **Never read as protected.**
+    Unknown,
+}
+
+/// What a handoff restart would do to one holder pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneHandoff {
+    /// A live, answering holder whose protection is proven: detached, it
+    /// keeps its child running across the restart.
+    Survivable,
+    /// The pane's process dies anyway — see [`HandoffReason`].
+    Killed,
+    /// Nothing proves either way. **Never counted as survivable.**
+    Unknown,
+    /// The holder is dead and no recorded child may still be running:
+    /// nothing for a handoff to keep or to lose.
+    NoProcess,
+}
+
+/// Why a pane's handoff is `killed` or `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffReason {
+    /// Live holder inside a systemd unit cgroup: dies with that unit (D4).
+    UnprotectedCgroup,
+    /// The holder is already dead; its still-running child is reaped by the
+    /// next boot sweep.
+    HolderDead,
+    /// The holder is `unknown` or `incompatible`: this runner cannot ask it
+    /// to detach.
+    UnresolvedHolder,
+    /// A live holder whose protection could not be observed.
+    ProtectionUnknown,
 }
 
 impl HolderPane {
@@ -204,6 +269,36 @@ impl HolderPane {
             self.state,
             HolderPaneState::Unknown | HolderPaneState::Incompatible
         )
+    }
+
+    /// What a handoff restart would do to this pane — fail-closed: only a
+    /// LIVE holder whose protection is PROVEN is `survivable`.
+    pub fn handoff_verdict(&self) -> (PaneHandoff, Option<HandoffReason>) {
+        match self.state {
+            HolderPaneState::Unknown | HolderPaneState::Incompatible => {
+                (PaneHandoff::Unknown, Some(HandoffReason::UnresolvedHolder))
+            }
+            HolderPaneState::Dead if self.child_pid.is_some() => {
+                (PaneHandoff::Killed, Some(HandoffReason::HolderDead))
+            }
+            HolderPaneState::Dead => (PaneHandoff::NoProcess, None),
+            HolderPaneState::Live => match self.protection {
+                HolderProtection::Protected => (PaneHandoff::Survivable, None),
+                HolderProtection::UnprotectedCgroup => {
+                    (PaneHandoff::Killed, Some(HandoffReason::UnprotectedCgroup))
+                }
+                HolderProtection::Unknown => {
+                    (PaneHandoff::Unknown, Some(HandoffReason::ProtectionUnknown))
+                }
+            },
+        }
+    }
+
+    /// Re-derive `handoff` / `handoff_reason` from the pane's current facts.
+    pub fn refresh_handoff(&mut self) {
+        let (handoff, reason) = self.handoff_verdict();
+        self.handoff = handoff;
+        self.handoff_reason = reason;
     }
 }
 
@@ -3843,6 +3938,9 @@ mod tests {
             holder_versions: vec![],
             detail: None,
             claude_pids: vec![],
+            protection: HolderProtection::Unknown,
+            handoff: PaneHandoff::Unknown,
+            handoff_reason: None,
         }
     }
 
@@ -4905,6 +5003,69 @@ mod tests {
         }
     }
 
+    /// The same malformed table at the level that reports it: `evaluate`'s
+    /// `parent_pid` for a `claude` listed under parents 90, 7, 300 and 12 is
+    /// the literal minimum, 7, over 64 iterations, two fresh maps each (each
+    /// map its own `RandomState`), and `nested_under_claude` follows that same parent —
+    /// false while 7 is a plain process, true once 7 is itself a `claude`.
+    /// Pins `evaluate`'s inversion, not only the helper's: a last-wins
+    /// inversion rebuilt inside `evaluate` fails here.
+    #[test]
+    fn evaluate_reports_the_minimum_parent_of_a_pid_listed_under_several() {
+        let now_s = chrono::Utc::now().timestamp();
+        let now_ms = now_s * 1000;
+        let row = |parent_is_claude: bool| -> LiveClaudeProcess {
+            let mut names = vec![(90, "bash"), (300, "bash"), (12, "bash"), (50, "claude")];
+            names.push((7, if parent_is_claude { "claude" } else { "bash" }));
+            let snap = snap_with(
+                &[
+                    (1, &[90, 7, 300, 12]),
+                    (90, &[50]),
+                    (7, &[50]),
+                    (300, &[50]),
+                    (12, &[50]),
+                ],
+                &[
+                    (90, now_s - 60),
+                    (7, now_s - 60),
+                    (300, now_s - 60),
+                    (12, now_s - 60),
+                    (50, now_s - 30),
+                ],
+                &names,
+            );
+            let report = evaluate(
+                &PaneLook::image_only(&snap),
+                1,
+                &[],
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                now_ms,
+                now_ms,
+                &crate::session::tracking_health::HolderCensus::default(),
+            );
+            let found = report
+                .classes()
+                .into_iter()
+                .flatten()
+                .find(|p| p.pid == 50)
+                .cloned();
+            found.unwrap_or_else(|| panic!("claude 50 is classified somewhere: {report:?}"))
+        };
+        for _ in 0..64 {
+            let plain = row(false);
+            assert_eq!(plain.parent_pid, Some(7), "{plain:?}");
+            assert!(!plain.nested_under_claude, "{plain:?}");
+
+            let nested = row(true);
+            assert_eq!(nested.parent_pid, Some(7), "{nested:?}");
+            assert!(nested.nested_under_claude, "{nested:?}");
+        }
+    }
+
     /// The nesting walk passes through a DECIDED intermediate: shell 51
     /// (decided by its image) between undecided `node` 50 and undecided
     /// `node` 52 does not stop 52 being nested.
@@ -4943,7 +5104,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod poll_tick_tests {
     use super::*;
-    use crate::session::npm_claude_fixture::{NpmClaudeFixture, FIXTURE_LOCK};
+    use crate::session::npm_claude_fixture::NpmClaudeFixture;
     use crate::session::session_lifecycle_store::{PollAction, WorkerPlane};
 
     /// One poll tick's decision for a confirmed record whose terminal (the
@@ -4985,7 +5146,6 @@ mod poll_tick_tests {
     /// however long the dead streak.
     #[tokio::test]
     async fn the_poll_tick_keeps_an_npm_claude_and_never_closes_an_undecided_one() {
-        let _serial = FIXTURE_LOCK.lock().await;
         // The runner's boot, for the PID-reuse guard: before the pane began.
         let reference = chrono::Utc::now().timestamp_millis() - 60_000;
         let fixture = NpmClaudeFixture::spawn_under_shell().await;

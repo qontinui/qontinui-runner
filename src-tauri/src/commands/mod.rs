@@ -178,6 +178,7 @@ pub mod mobile_settings; // Mobile settings (ADB path, device config)
 pub mod new_project; // New Project flow — GitHub provisioning + local scaffold (plan 2026-07-18)
 pub mod new_project_templates; // Embedded templates for the New Project flow
 pub mod operator_doors; // Operator twins of the HTTP spawn doors (drained-runner review round 1)
+pub mod operator_remote_end; // the operator's own remote end over the user-session path: `operator_remote_session_end` (plan 2026-10-28-one-session-lifecycle-authority, Phase 16 (c))
 pub mod orchestration_loop_configs; // Orchestration loop saved config CRUD
 pub mod otel_settings; // OpenTelemetry settings (endpoint, sampling, enable/disable)
 pub mod page_spec_store; // User-saved page specs (persist generated specs to app data dir)
@@ -370,7 +371,7 @@ pub struct AppState {
     /// Whether the HTTP API server's actual bound address is LAN-reachable
     /// (i.e. it bound a non-loopback interface). Set by
     /// `mcp_api::start_server` from the listener's real local address at
-    /// bind time — currently always `false` because `try_bind_port`
+    /// bind time — currently always `false` because `mcp_api::serve::api_addr`
     /// intentionally binds `127.0.0.1` only — but DERIVED rather than
     /// hardcoded so a future non-loopback bind flips it automatically.
     /// Forwarded on backend heartbeats as `lan_reachable` so the fleet
@@ -464,6 +465,10 @@ pub struct AppState {
     /// critical path — a pre-fetch failure leaves this empty and the task
     /// proceeds unchanged.
     pub prehydration_cache: Arc<crate::unified_workflow_executor::prehydration::PrehydrationCache>,
+    /// The [`crate::terminal::CloseMode`] a `close-request` asked for, carried
+    /// one-shot to the `CloseRequested` worker that runs the teardown (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1).
+    pub pending_close_mode: crate::terminal::PendingCloseMode,
 }
 
 impl AppState {
@@ -668,6 +673,7 @@ impl AppState {
             prehydration_cache: Arc::new(
                 crate::unified_workflow_executor::prehydration::PrehydrationCache::new(),
             ),
+            pending_close_mode: crate::terminal::PendingCloseMode::default(),
         })
     }
 }

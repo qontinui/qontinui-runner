@@ -5,7 +5,7 @@
 //!
 //! - [`crate::terminal::TerminalManager`] (PTY-backed shell sessions)
 //! - [`crate::claude_session::ClaudeSession`] (Claude CLI subprocesses)
-//! - Workflow sessions (`unified_workflow_executor` + `project.sessions`)
+//! - Workflow sessions (`unified_workflow_executor` + `task_runs`)
 //!
 //! Plan §D1 makes them one [`Session`] lifecycle with a typed
 //! [`SessionKind`] discriminator. The transport for each kind lives under
@@ -64,6 +64,7 @@ pub mod claude_hook;
 pub mod claude_session_registry;
 pub mod closeout_spool; // Producer for the two closeout outbox kinds — the loopback coord-write forwarders spool here when coord is UNREACHABLE (plan 2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline, Phase 3)
 pub mod continuation_finish_relay; // Relays a gate continuation's own work_completed/work_abandoned onto session_status finished, on its own ticker (plan 2026-10-28-finished-gate-continuations-never-free-a-slot-so-the-box-deadlocks-at-the-continuation-cap, Phase 2)
+pub mod continuation_outcome_outbox; // Durable retry for a gate continuation's consume OUTCOME post (plan 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume, Phase 2)
 pub mod coord_identity; // THE seam that re-keys a pane's coord row to the harness id pid-exact evidence names — hook, rung 2, R2 resume (plan 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row, D1)
 pub mod coord_sync;
 pub(crate) mod coord_sync_finish_ack; // What a coord answer to the runner's `finished` PATCH proves — finish_synced is stamped only on an observed `finished` row (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status, Phase 4)
@@ -71,7 +72,6 @@ pub mod coord_transport_rung; // WHICH transport rung carried a coord call — t
 pub mod create; // Remote-CREATE grants: the `create_request` directive arm + device-bound catch-up poll — the attach twin, so the target verifies a create grant itself instead of trusting the relay (plan 2026-09-11-headless-runner-parity-from-a-headed-runner, Phase 3b)
 #[cfg(test)]
 pub(crate) mod drain_probe; // Loopback coord that fails a test when a response body is left unread (lifecycle plan Phase 85)
-pub mod dual_write;
 pub mod handoff;
 pub mod identity_stamp; // Reports every session id this machine can resolve (account root + names, live or ended) to coord's POST /coord/session-identity/:device_id (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
@@ -107,6 +107,7 @@ pub use qontinui_runner_lib::tenant_pin;
 pub mod finish_heal; // Heal finished marks stamped synced over a write coord never applied; the finish read-back's coord.observed (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status, Phase 5)
 pub mod finished_close; // The wind-down executor's `finished_close` arm: switch, cadence, candidates, published custody (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
 pub mod finished_close_guard; // The finished_close arm's close guard: every served close condition judged fresh per close, SHADOW in Phase 1 (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions)
+pub mod launch_consumed_spool; // Undelivered launch-ledger `consumed` acks spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded, Phase 1.3)
 pub mod spawn_report_spool; // Undelivered `spawn-failed` reports spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling, Phase 6)
 pub mod stop_reason; // "Why did my session stop?" — the typed answer behind GET /sessions/{id}/stop-reason (plan 2026-09-20-the-published-product-works-without-knowing-a-development-environment-exists, C5)
 pub mod stray_wait; // Tells a wait loop that can never end from work, so a finished session it holds can close (plan 2026-10-23-finished-sessions-stay-busy-behind-background-wait-loops-that-can-never-exit, Phase 4)
@@ -449,6 +450,61 @@ pub enum SessionEventKind {
     /// ⚠️ Like [`Self::CoordTransportRung`], a kind with no [`coord_sync`]
     /// `push_record` arm is ACK-DROPPED silently. This kind HAS an arm.
     SpawnFailedReport,
+    /// A launch-ledger `consumed` ack coord did not receive (plan
+    /// `2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded`
+    /// Phase 1.3). Written by [`launch_consumed_spool::spool_launch_consumed`]
+    /// when the live POST's bounded attempts end UNDELIVERED, on a
+    /// deterministic per-agent synthetic lane. While undelivered it also bars
+    /// the pending-launches replay from launching the agent again after a
+    /// restart.
+    ///
+    /// Drained to `POST /coord/agents/launches/<agent_id>/consumed` with `{}`
+    /// under the device credential: 2xx → Ack, 4xx → PermanentFailure
+    /// (Ack-drop), transport/5xx → retry. NOT best-effort.
+    ///
+    /// ⚠️ Like [`Self::CoordTransportRung`], a kind with no [`coord_sync`]
+    /// `push_record` arm is ACK-DROPPED silently. This kind HAS an arm.
+    LaunchConsumedAck,
+    /// A gate continuation's consume OUTCOME (`spawned` / `spawn_failed` /
+    /// `work_unreported`), written to the outbox AHEAD of every durable
+    /// outcome post and ACKed by that post's direct answer or by the drain
+    /// (plan
+    /// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
+    /// Phase 2). Producer and drain arm:
+    /// [`continuation_outcome_outbox`]. Payload
+    /// `{gate_id, device_id, outcome, detail?, claude_code_session_id?, dispatched_at?}`,
+    /// drained to `POST /coord/gates/{gate_id}/continuation-consumed`.
+    ///
+    /// NOT best-effort and exempt from the serving-failure quarantine: on the
+    /// `SpawnDespiteClaimError` path this record is the ONLY record of the
+    /// consume, so it is retried until coord answers. One lane per gate.
+    ///
+    /// ⚠️ Like [`Self::CoordTransportRung`], a kind with no [`coord_sync`]
+    /// `push_record` arm is ACK-DROPPED silently by that function's catch-all.
+    #[serde(rename = "gate_continuation_outcome")]
+    GateContinuationOutcome,
+    /// One operator-input EPISODE — the supply half of the operator-touch
+    /// instrument: a human (or an ambiguous door) put input on a session's
+    /// PTY in this 60-second bucket (plan
+    /// `2026-09-20-agents-sustained-per-operator-hour-needs-an-operator-touch-record`,
+    /// Phase 2). Producer: [`crate::terminal::operator_input`], hooked into
+    /// the `TerminalSession::write` / `submit_prompt` funnel, at most one per
+    /// `(terminal, channel, bucket)`.
+    ///
+    /// Drained to `POST /coord/sessions/operator-input`, payload forwarded
+    /// VERBATIM: `channel`, `actor_class` (`human` | `unknown` — never
+    /// `automated`, which coord refuses with a typed 422),
+    /// `session_state_at_input`, `occurred_at` (bucket start), the
+    /// caller-formed `idempotency_key` `<coord_session_id>:input:<channel>:<bucket>`
+    /// and, when known, `claude_code_session_id` — the harness id coord
+    /// attributes the row to. Never content, never a byte count.
+    ///
+    /// Best-effort, same posture as [`Self::OperatorTouch`]. ⚠️ Same
+    /// load-bearing-arm hazard: without its `push_record` arm the kind is
+    /// ACK-DROPPED silently — `every_session_outbox_kind_has_a_dispatch_arm`
+    /// fails if it is missed.
+    #[serde(rename = "operator_input")]
+    OperatorInput,
 }
 
 impl SessionEventKind {
@@ -474,6 +530,9 @@ impl SessionEventKind {
             SessionEventKind::AgentNotification => "agent_notification",
             SessionEventKind::OperatorTouch => "operator_touch",
             SessionEventKind::SpawnFailedReport => "spawn_failed_report",
+            SessionEventKind::LaunchConsumedAck => "launch_consumed_ack",
+            SessionEventKind::GateContinuationOutcome => "gate_continuation_outcome",
+            SessionEventKind::OperatorInput => "operator_input",
         }
     }
 }
@@ -696,7 +755,7 @@ fn ambient_claude_code_session_id() -> Option<String> {
 fn tenant_for_new_session(pin: tenant_pin::TenantPin) -> Option<Uuid> {
     match pin {
         tenant_pin::TenantPin::Pinned(t) => Some(t),
-        tenant_pin::TenantPin::Unpinned => crate::auth::default_binding_tenant(),
+        tenant_pin::TenantPin::Unpinned => crate::auth::default_binding_tenant_for_stamping(),
         tenant_pin::TenantPin::Unresolvable => None,
     }
 }
@@ -879,7 +938,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_in(
             workspace_tenant::read_workspace_declaration(Some(&workdir)),
             repo,
             tenant_pin::resolve_tenant_pin(),
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
             crate::coord_mcp::validate_spawn_tenant,
         );
         (workdir, decision)
@@ -890,7 +949,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_in(
             &workdir,
             decision,
             repo_settled,
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
         ),
         // An executor failure is not evidence for the default — nor a standing
         // answer.
@@ -937,7 +996,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_declaration_first_in(
             // Never consulted: a present declaration decides at rows 1a-1c.
             qontinui_runner_lib::repo_tenant::CwdTenant::NoRepo,
             tenant_pin::resolve_tenant_pin(),
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
             crate::coord_mcp::validate_spawn_tenant,
         );
         Some((declared_in, decision))
@@ -948,7 +1007,7 @@ pub(crate) async fn resolve_new_session_tenant_answer_declaration_first_in(
             &workdir,
             decision,
             true,
-            crate::auth::default_binding_tenant,
+            crate::auth::default_binding_tenant_for_stamping,
         ),
         // No declaration: the plain answer, which reads the declaration again
         // (cheap filesystem reads) rather than taking a second entry point.
@@ -1249,7 +1308,7 @@ fn resume_disposition_on_found(
 ///   exists to separate.
 ///
 /// The id space matters here and is not uniform. Registry ids are what
-/// `SessionRegistry::register_external` mints and what
+/// `SessionRegistry::register_external_with_lineage` mints and what
 /// `TerminalSession::coord_session_id` carries, so the auto-response reporters
 /// resolve. The claim path's `agent_session_id` is a looser space — some
 /// callers pass an orchestration `task_run_id`, some pass `None` for an
@@ -1487,31 +1546,19 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Register a coord-native mirror of an **externally-owned** session
-    /// (plan §Phase 10 dual-write). Unlike [`SessionRegistry::start`],
-    /// this does NOT spawn a transport — the real PTY / CLI subprocess is
-    /// owned and torn down by the legacy `terminal_create` /
-    /// `claude_session` path. The mirror exists purely so the dashboard
-    /// renders the session from `coord.sessions` during the dual-write
-    /// window.
+    /// Register a coord-native record of an **externally-owned** session.
+    /// Unlike [`SessionRegistry::start`], this does NOT spawn a transport —
+    /// the real PTY / CLI subprocess is owned and torn down by the
+    /// `terminal_*` / `claude_session` path. The record exists purely so the
+    /// dashboard renders the session from `coord.sessions`.
     ///
     /// Validates the intent, writes a `Started` outbox row (which the
     /// drain loop pushes to coord), and inserts a record backed by the
-    /// no-op [`transport::ExternalTransport`]. Closing the mirror (by id)
+    /// no-op [`transport::ExternalTransport`]. Closing the record (by id)
     /// records a `Closed` event but never touches the operator's real
     /// terminal.
     ///
-    /// Called only when the cutover flag is ON (see
-    /// [`coord_sync::CoordSync::mirror_legacy_session`]); with the flag
-    /// off this is never reached.
-    pub fn register_external(self: &Arc<Self>, intent: Intent) -> Result<Uuid, SessionError> {
-        self.register_external_with_lineage(intent, None, None)
-    }
-
-    /// [`SessionRegistry::register_external`] with an explicit lineage claim.
-    ///
-    /// Two optional stamps, both `None` on the plain mirror path (so that call
-    /// is byte-identical to what it was):
+    /// Two optional lineage stamps; pass `None` for either to keep the default:
     ///
     /// - `parent_session_id` — the coord session this one CONTINUES. Threaded
     ///   into the `Started` outbox payload, which the drain loop's
@@ -1895,7 +1942,7 @@ impl SessionRegistry {
     ///
     /// ## Why this exists
     ///
-    /// [`Self::register_external`] always allocates a new `uuid_v7`, so a
+    /// [`Self::register_external_with_lineage`] always allocates a new `uuid_v7`, so a
     /// pane that re-launches across restarts orphans its old `coord.sessions`
     /// row and accumulates duplicates. Resuming re-activates the EXISTING
     /// row via a PATCH (`state=active` + `heartbeat`) — coord already
@@ -1913,7 +1960,7 @@ impl SessionRegistry {
     ///   return `persisted_id`. The session id is unchanged across the
     ///   restart — no duplicate.
     /// - **404 / 410** → the row was GC'd (or never existed). Fall back to a
-    ///   fresh [`Self::register_external`] (new id, `Started` POST) so the
+    ///   fresh [`Self::register_external_with_lineage`] (new id, `Started` POST) so the
     ///   pane is never left without a coord session, and return the NEW id.
     ///   The caller persists the new id over the stale one.
     /// - **transport error / 5xx** (coord temporarily unreachable) → resume
@@ -2007,7 +2054,7 @@ impl SessionRegistry {
         // so the decision then governs neither the stamp nor the resume.
         let decided_tenant = decided_tenant.filter(|_| intent.tenant_id.is_none());
         // Stamp before the probe, for the same reason `start_inner` and
-        // `register_external` stamp: the resumed record must carry a tenant, and
+        // `register_external_with_lineage` stamp: the resumed record must carry a tenant, and
         // the probe's bearer is selected from it. Unstamped, a resumed session
         // was the one session shape whose in-memory record held `tenant_id:
         // None`, which also made `record_session_tenant`'s registry arm return
@@ -2151,7 +2198,7 @@ impl SessionRegistry {
 
     /// Re-insert the in-memory mirror record for a resumed session under the
     /// persisted id, and emit a `StateChange` (→ PATCH `state=active`) so
-    /// the drain loop reconciles coord. Mirrors [`Self::register_external`]'s
+    /// the drain loop reconciles coord. Mirrors [`Self::register_external_with_lineage`]'s
     /// record shape but reuses `persisted_id` and emits `StateChange`
     /// instead of `Started`.
     fn insert_resumed_record(
@@ -2417,8 +2464,40 @@ impl SessionRegistry {
     /// [`TenantScope::Unresolved`]; see [`session_tenant_scope`] for why that
     /// is not [`TenantScope::Device`].
     pub fn tenant_scope_of(&self, id: Uuid) -> TenantScope {
+        self.tenant_scope_of_with(id, &crate::auth::device_holds_usable_binding)
+    }
+
+    /// [`Self::tenant_scope_of`] with the binding predicate injected, so every
+    /// arm is testable without a real credential store.
+    ///
+    /// The gate is [`TenantScope::for_bound_session`]: a session's stamped
+    /// tenant is only `Owned` when this device can actually present that
+    /// tenant's credential. Every consumer of this accessor either declares the
+    /// tenant in a request body or selects a bearer with it, and those two must
+    /// agree — a body that names a tenant the bearer cannot back is the
+    /// cross-tenant write `repo_tenant::scope_from_lookup` closes for a
+    /// repo-derived tenant.
+    ///
+    /// An unbacked tenant therefore degrades to [`TenantScope::Unbacked`],
+    /// which declares nothing AND presents nothing. It is deliberately not
+    /// [`TenantScope::Unresolved`]: that variant means *"I could not work out
+    /// who owns this"*, so D2's single-bound arm falls back to the default
+    /// binding — right when the owner is unknown, wrong here, where the owner
+    /// is positively known and is someone else. Falling back would present the
+    /// default binding's credential for another tenant's row, which is the
+    /// cross-tenant PRESENTATION the gate exists to prevent one level over
+    /// from the cross-tenant DECLARATION.
+    ///
+    /// The session shape that reaches this is an unbound SPAWN tenant;
+    /// refusing such a spawn at its source is P1 of plan
+    /// `2026-09-10-spawn-tenant-never-reaches-the-session-coord-credential`.
+    pub(crate) fn tenant_scope_of_with(
+        &self,
+        id: Uuid,
+        device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+    ) -> TenantScope {
         match self.describe_by_id(id) {
-            Ok(d) => TenantScope::for_session(d.intent.tenant_id),
+            Ok(d) => TenantScope::for_bound_session(d.intent.tenant_id, device_is_bound_to),
             Err(_) => TenantScope::Unresolved,
         }
     }
@@ -2995,27 +3074,75 @@ mod tests {
         stamped.tenant_id = Some(tenant);
         let owned = registry.start(stamped).unwrap();
         assert_eq!(
-            registry.tenant_scope_of(owned.id()),
+            registry.tenant_scope_of_with(owned.id(), &|_| true),
             TenantScope::Owned(tenant)
         );
 
         // Live session, no tenant stamped (single-tenant install with no
         // configured default): the row still has an owner we cannot name.
         let bare = registry.start(shell_intent()).unwrap();
-        assert_eq!(registry.tenant_scope_of(bare.id()), TenantScope::Unresolved);
+        assert_eq!(
+            registry.tenant_scope_of_with(bare.id(), &|_| true),
+            TenantScope::Unresolved
+        );
 
         // An id the registry never held — the claim path's `agent_session_id`
         // is a looser space than the registry's (orchestration `task_run_id`s
         // land here), which is exactly why this must not resolve to anything.
         assert_eq!(
-            registry.tenant_scope_of(Uuid::new_v4()),
+            registry.tenant_scope_of_with(Uuid::new_v4(), &|_| true),
             TenantScope::Unresolved
         );
 
         assert_ne!(
-            registry.tenant_scope_of(bare.id()),
+            registry.tenant_scope_of_with(bare.id(), &|_| true),
             TenantScope::Device,
             "an unstamped session must never be reported as having no tenant dimension"
+        );
+    }
+
+    /// The gate: a session whose stamped tenant this device holds no usable
+    /// credential for is `Unbacked`, so nothing downstream can DECLARE it.
+    ///
+    /// The predicate is injected (`tenant_scope_of_with`) rather than read from
+    /// the credential store, so this asserts the rule rather than the machine's
+    /// pairing state — the same reason the sibling above holds an
+    /// `IsolatedAmbient`.
+    #[test]
+    fn a_session_tenant_with_no_usable_credential_is_unbacked() {
+        let _ambient = qontinui_runner_lib::ambient::test_support::IsolatedAmbient::new();
+        let (registry, _dir) = make_registry();
+        let bound = Uuid::from_u128(0xB1);
+        let unbound = Uuid::from_u128(0xB2);
+
+        let mut stamped = shell_intent();
+        stamped.tenant_id = Some(unbound);
+        let session = registry.start(stamped).unwrap();
+
+        // This device is bound to `bound` alone.
+        let holds = |t: &Uuid| *t == bound;
+        assert_eq!(
+            registry.tenant_scope_of_with(session.id(), &holds),
+            TenantScope::Unbacked(unbound),
+            "an unbacked session tenant must not stay Owned — a body would declare a tenant \
+             the bearer lookup cannot present. It must also not become `Unresolved`, whose \
+             single-bound arm would present the DEFAULT binding for this row"
+        );
+        assert_eq!(
+            registry
+                .tenant_scope_of_with(session.id(), &holds)
+                .declared_tenant(),
+            None,
+            "and it must declare nothing on the wire"
+        );
+
+        // The same session, on a device that DOES hold the binding.
+        let mut ok_intent = shell_intent();
+        ok_intent.tenant_id = Some(bound);
+        let ok = registry.start(ok_intent).unwrap();
+        assert_eq!(
+            registry.tenant_scope_of_with(ok.id(), &holds),
+            TenantScope::Owned(bound)
         );
     }
 
@@ -3037,7 +3164,7 @@ mod tests {
         // device default, and it must be the one we wrote.
         let stamped = registry.start(shell_intent()).unwrap();
         assert_eq!(
-            registry.tenant_scope_of(stamped.id()),
+            registry.tenant_scope_of_with(stamped.id(), &|_| true),
             TenantScope::Owned(device_default),
             "the device default in the fixture's machine.json must reach the session"
         );
@@ -3049,7 +3176,7 @@ mod tests {
         intent.tenant_id = Some(explicit);
         let owned = registry.start(intent).unwrap();
         assert_eq!(
-            registry.tenant_scope_of(owned.id()),
+            registry.tenant_scope_of_with(owned.id(), &|_| true),
             TenantScope::Owned(explicit)
         );
     }
@@ -3250,12 +3377,15 @@ mod tests {
     }
 
     #[test]
-    fn register_external_does_not_spawn_transport() {
-        // Phase 10 dual-write: the mirror must NOT start a transport —
-        // the real process is owned by the legacy path. We assert the
-        // FakeTransport's `start` counter stays at zero across a mirror.
+    fn register_external_with_lineage_does_not_spawn_transport() {
+        // An externally-owned session must NOT start a transport — the real
+        // process is owned by the `terminal_*` / `claude_session` path. We
+        // assert the FakeTransport's `start` counter stays at zero across
+        // the registration.
         let (reg, _fx) = make_registry();
-        let id = reg.register_external(shell_intent()).unwrap();
+        let id = reg
+            .register_external_with_lineage(shell_intent(), None, None)
+            .unwrap();
         let desc = reg.describe(id).unwrap();
         assert_eq!(desc.kind, SessionKind::TerminalShell);
         assert_eq!(desc.state, SessionState::Active);
@@ -3268,7 +3398,9 @@ mod tests {
         // Closing the mirror records a Closed event and never errors —
         // the no-op ExternalTransport's close is a clean Ok(()).
         let (reg, _fx) = make_registry();
-        let id = reg.register_external(shell_intent()).unwrap();
+        let id = reg
+            .register_external_with_lineage(shell_intent(), None, None)
+            .unwrap();
         reg.close_by_id(id).unwrap();
         let again = reg.describe(id).unwrap();
         assert_eq!(again.state, SessionState::Closed);
@@ -3396,7 +3528,9 @@ mod tests {
         let (reg, _fx) = make_registry();
         let mut intent = shell_intent();
         intent.purpose = "x".into();
-        let err = reg.register_external(intent).unwrap_err();
+        let err = reg
+            .register_external_with_lineage(intent, None, None)
+            .unwrap_err();
         assert!(matches!(err, SessionError::Intent(_)));
     }
 

@@ -35,6 +35,9 @@ fn rebadge(scope: qontinui_runner_lib::auth::TenantScope) -> crate::auth::Tenant
         qontinui_runner_lib::auth::TenantScope::Owned(t) => crate::auth::TenantScope::Owned(t),
         qontinui_runner_lib::auth::TenantScope::Device => crate::auth::TenantScope::Device,
         qontinui_runner_lib::auth::TenantScope::Unresolved => crate::auth::TenantScope::Unresolved,
+        qontinui_runner_lib::auth::TenantScope::Unbacked(t) => {
+            crate::auth::TenantScope::Unbacked(t)
+        }
     }
 }
 
@@ -141,7 +144,7 @@ pub async fn register_repo_with_coord(repo: String) -> Result<serde_json::Value,
     // presenting the right bearer is the whole fix; the body needs no tenant
     // field and deliberately keeps none.
     let scope = crate::auth::TenantScope::for_device_default(
-        crate::session::dual_write::resolve_active_tenant_id(),
+        crate::session::tenant_pin::resolve_tenant_pin().pinned(),
     );
     let resp = crate::auth::attach_device_auth_for(
         client.post(&url).json(&json!({ "repo": repo })),

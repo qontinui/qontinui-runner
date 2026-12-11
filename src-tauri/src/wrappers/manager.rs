@@ -1741,13 +1741,44 @@ mod tests {
         .unwrap();
     }
 
+    /// The sandbox a test that runs a real `node` holds for the child's
+    /// whole life, or why the test must skip.
+    ///
+    /// `node` is found by a PATH lookup BEFORE the sandbox is taken, without
+    /// running it, and the probe then runs that absolute path INSIDE the
+    /// sandbox — the probe is itself a `node` child. The wrapper's own `node`
+    /// is spawned by production code (`spawn_locked`, `run_manifest_only`) by
+    /// bare name through the same untouched `PATH`; pointing those at the
+    /// resolved path would need a production change, so they are not. A
+    /// version manager's shim resolves its target through `HOME`, which the
+    /// sandbox empties, so on such a box the probe fails and the test skips
+    /// saying so, rather than failing in the wrapper spawn.
+    ///
+    /// Why every such test holds it: a `node` in the test process's subtree
+    /// is a JS-runtime candidate to the registry read behind
+    /// `PaneLook::take_fresh`, which adds that pid's own `CLAUDE_CONFIG_DIR`
+    /// (from `/proc/<pid>/environ`) to its sweep. Unsandboxed, the child
+    /// inherits the HOST's `CLAUDE_CONFIG_DIR`, and a concurrent npm-claude
+    /// fixture test rooted at the test process would read the host's
+    /// sessions dir again (`session::npm_claude_fixture`). Holding
+    /// [`crate::test_env::IsolatedAmbient`] removes `CLAUDE_CONFIG_DIR` from
+    /// what the child inherits and serialises these tests against the
+    /// fixture's, which holds the same env lock.
     #[cfg(unix)]
-    fn node_available() -> bool {
-        std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    fn node_sandbox() -> Result<crate::test_env::IsolatedAmbient, String> {
+        let node = crate::automation_stack::which("node")
+            .ok_or_else(|| "no `node` on PATH".to_string())?;
+        let ambient = crate::test_env::isolated_ambient();
+        match std::process::Command::new(&node).arg("--version").output() {
+            Ok(out) if out.status.success() => Ok(ambient),
+            Ok(out) => Err(format!(
+                "{} --version exited {} inside the sandbox (HOME points at an empty dir \
+                 there; if this is a version-manager shim it cannot resolve its target)",
+                node.display(),
+                out.status
+            )),
+            Err(e) => Err(format!("{} could not run: {e}", node.display())),
+        }
     }
 
     #[cfg(unix)]
@@ -1766,10 +1797,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_the_wrappers_grandchildren() {
-        if !node_available() {
-            eprintln!("skipped: node is not on PATH");
-            return;
-        }
+        let _ambient = match node_sandbox() {
+            Ok(ambient) => ambient,
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                return;
+            }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("grandchild.pid");
         let body = format!(
@@ -1805,10 +1839,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_kills_a_detached_grandchild_outside_the_group() {
-        if !node_available() {
-            eprintln!("skipped: node is not on PATH");
-            return;
-        }
+        let _ambient = match node_sandbox() {
+            Ok(ambient) => ambient,
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                return;
+            }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("detached.pid");
         let body = format!(
@@ -1848,10 +1885,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_lets_the_wrapper_shut_down_gracefully() {
-        if !node_available() {
-            eprintln!("skipped: node is not on PATH");
-            return;
-        }
+        let _ambient = match node_sandbox() {
+            Ok(ambient) => ambient,
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                return;
+            }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("graceful");
         let body = format!(
@@ -2101,10 +2141,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dying_wrapper_fails_fast_with_its_output() {
-        if !node_available() {
-            eprintln!("skipped: node is not on PATH");
-            return;
-        }
+        let _ambient = match node_sandbox() {
+            Ok(ambient) => ambient,
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                return;
+            }
+        };
         let tmp = tempfile::tempdir().unwrap();
         fake_wrapper(
             tmp.path(),

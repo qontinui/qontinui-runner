@@ -123,6 +123,9 @@ pub(crate) enum Mutation {
     CompareScheduleAtExit,
     /// 8e: the hold-start notice is sent only when something is owed.
     HoldNoticeOnlyWhenOwed,
+    /// L2 (Phase 39's property suite): the `hold` cap rides only the relayed
+    /// hold's own D4 verdict, not every later verdict of the held session.
+    HoldCapOnlyOnD4,
     /// 8a: the hold-start notice spends the 24-h "newly owes" budget.
     HoldStartSpendsOwedBudget,
     // --- transcript: W and R (T28-T32, T42, T44) ------------------------------
@@ -154,6 +157,10 @@ pub(crate) enum Mutation {
     NoKeepaliveRound,
     /// E-CR1 CR-6: a cron turn resets the keepalive.
     CronFireClearsKeepalive,
+    /// E-CR1 CR-1 (c): an API-error tick does not arm the keepalive.
+    NoApiErrorKeepaliveArm,
+    /// E-CR1 CR-1: an unreadable keepalive flag reads as off.
+    UnknownFlagReadsFalse,
     // --- transcript: P (E-LM1) ------------------------------------------------
     /// E-LM1 `no-limit-rule`.
     NoLimitRule,
@@ -312,6 +319,7 @@ pub(crate) const ALL: &[Mutation] = &[
     Mutation::ResumeDespiteSchedule,
     Mutation::CompareScheduleAtExit,
     Mutation::HoldNoticeOnlyWhenOwed,
+    Mutation::HoldCapOnlyOnD4,
     Mutation::HoldStartSpendsOwedBudget,
     Mutation::CountExitRecordAsTurn,
     Mutation::ExcludeIsMetaFromR,
@@ -326,6 +334,8 @@ pub(crate) const ALL: &[Mutation] = &[
     Mutation::NoFireConsume,
     Mutation::NoKeepaliveRound,
     Mutation::CronFireClearsKeepalive,
+    Mutation::NoApiErrorKeepaliveArm,
+    Mutation::UnknownFlagReadsFalse,
     Mutation::NoLimitRule,
     Mutation::NoAuthRule,
     Mutation::NoInstanceRule,

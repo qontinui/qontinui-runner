@@ -29,6 +29,7 @@ use crate::scheduler::{
     ScheduledTaskExt, ScheduledTaskStatus, ScheduledTaskType, TaskExecutionRecord,
     TaskExecutionRecordExt,
 };
+use crate::scheduler_start_recheck::SlotRecheck;
 use chrono::{DateTime, Utc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -149,8 +150,11 @@ fn due_task_order(a: &ScheduledTask, b: &ScheduledTask) -> std::cmp::Ordering {
 /// `max_concurrent` is 1 by default: slots taken before the conditions were
 /// checked let `return-to-main`, parked on its quiet probe from 2026-10-28, hold
 /// the other due tasks overdue for days.
-async fn start_due_tasks<T, Fut>(due: Vec<T>, mut slots: usize, mut try_start: impl FnMut(T) -> Fut)
-where
+pub(crate) async fn start_due_tasks<T, Fut>(
+    due: Vec<T>,
+    mut slots: usize,
+    mut try_start: impl FnMut(T) -> Fut,
+) where
     Fut: std::future::Future<Output = bool>,
 {
     for candidate in due {
@@ -256,6 +260,45 @@ pub struct SchedulerService {
     /// [`Self::finalize_limited_execution`] with a LANDED write.
     #[cfg(test)]
     next_run_write_stub: Option<Option<Option<DateTime<Utc>>>>,
+    /// The security policy a `Command` task's command line is judged against
+    /// immediately before every spawn (plan
+    /// `2026-09-13-move-fleet-scheduling-into-qontinui` D2: the fire-time,
+    /// ENFORCING check). Production resolves the shell-command door's policy
+    /// fresh on each call, so a policy tightened after a task was registered
+    /// reaches it; a test injects a fixed one.
+    command_policy: CommandPolicySource,
+}
+
+/// Where [`SchedulerService`] reads the fire-time `Command` policy from.
+type CommandPolicySource = Arc<dyn Fn() -> crate::security::SecurityPolicy + Send + Sync>;
+
+/// The production [`CommandPolicySource`]: the shell-command door's policy,
+/// resolved from the live security settings at the moment of the call.
+fn production_command_policy() -> CommandPolicySource {
+    Arc::new(|| crate::scheduler_command::current_policy().0)
+}
+
+/// What [`SchedulerService::launch_and_await_command`] did with one fire.
+#[derive(Debug)]
+pub(crate) enum CommandDispatch {
+    /// Spawned; the detached settle task's handle (the scheduler drops it;
+    /// tests await it).
+    Settling(tokio::task::JoinHandle<Settlement>),
+    /// The fire-time policy denied it: nothing spawned; the row written.
+    PolicyDenied(TaskExecutionRecord),
+    /// The launch itself failed (recorded as `LaunchFailed`, backed off).
+    LaunchFailed,
+}
+
+impl CommandDispatch {
+    /// The settle handle, when the command was spawned.
+    #[cfg(test)]
+    pub(crate) fn settling(self) -> Option<tokio::task::JoinHandle<Settlement>> {
+        match self {
+            CommandDispatch::Settling(h) => Some(h),
+            _ => None,
+        }
+    }
 }
 
 /// What one settled slot did — every history row it wrote, in order, and the
@@ -285,6 +328,7 @@ impl SchedulerService {
             limit_recovery: Arc::new(crate::scheduler_limit_relaunch::ProductionLimitRecovery),
             #[cfg(test)]
             next_run_write_stub: None,
+            command_policy: production_command_policy(),
         }
     }
 
@@ -301,6 +345,7 @@ impl SchedulerService {
             limit_recovery: Arc::new(crate::scheduler_limit_relaunch::ProductionLimitRecovery),
             #[cfg(test)]
             next_run_write_stub: None,
+            command_policy: production_command_policy(),
         }
     }
 
@@ -555,7 +600,7 @@ impl SchedulerService {
         // so it holds `pass_lock` longer when many tasks are waiting.
         let available_slots = (settings.max_concurrent - running_count) as usize;
         start_due_tasks(due_tasks, available_slots, |task| {
-            self.clone().try_start_due_task(pg, task)
+            SchedulerService::try_start_due_task(self.clone(), pg, task)
         })
         .await;
     }
@@ -625,6 +670,22 @@ impl SchedulerService {
 
         // Check conditions if task has any
         if task.has_conditions() {
+            // A met probe verdict is spent by `gate_conditions`, so do not
+            // spend one on a copy whose slot is already gone: an unmarked
+            // look at the row first. The marked re-check below stays the
+            // authority; this only spares the probe.
+            let early = crate::scheduler_start_recheck::recheck_slot(
+                &task,
+                pg.get_scheduled_task(&task.id).await,
+            );
+            if early != SlotRecheck::Start {
+                info!(
+                    "Scheduler: not checking conditions for task '{}' — {} since this tick read it",
+                    task.name,
+                    early.reason()
+                );
+                return false;
+            }
             match self.gate_conditions(&task, std::time::Instant::now()).await {
                 ConditionGate::TimedOut => {
                     info!(
@@ -690,8 +751,22 @@ impl SchedulerService {
             }
         }
 
+        // The walk awaits between this tick's snapshot and here, so the row
+        // may have stopped being true: a run that finalized mid-walk, an
+        // edit, a disable. Mark first, then re-read under the mark (see
+        // `scheduler_start_recheck`). A refusal here after a Fire loses that
+        // met probe verdict until the probe's next poll (`poll_seconds`): a
+        // "Run now" or a finalize that lands during the gate's inline probe
+        // wait. The unmarked look above keeps the common case, a slot
+        // consumed before the gate, from spending one.
+        let verdict = self
+            .mark_and_recheck_slot(&task, || pg.get_scheduled_task(&task.id))
+            .await;
+        if verdict != Some(SlotRecheck::Start) {
+            return false;
+        }
         info!("Scheduler: Executing task '{}'", task.name);
-        self.clone().execute_task(task).await;
+        self.clone().run_marked_task(task, None).await;
         true
     }
 
@@ -756,22 +831,32 @@ impl SchedulerService {
         task: ScheduledTask,
         catch_up: Option<CatchUpContext>,
     ) {
-        let task_id = task.id.clone();
-        let task_name = task.name.clone();
-        let auto_fix_on_failure = task.auto_fix_on_failure;
-
         // Mark as running (stays marked until the spawned poller completes
         // for async workflows; until the sync execute_* returns otherwise).
         // Check-and-insert is one step under one write lock: the tick, a
         // catch-up and "Run now" can all reach here, and a separate
         // read-then-push lets two of them both start the task.
-        if !self.try_mark_running(&task_id).await {
+        if !self.try_mark_running(&task.id).await {
             warn!(
                 "Scheduler: task '{}' is already running; not starting a second run",
-                task_name
+                task.name
             );
             return;
         }
+        self.run_marked_task(task, catch_up).await
+    }
+
+    /// Run a task whose `running_tasks` mark the caller already holds; the
+    /// run releases it. Reached from [`Self::execute_task_with_context`] and
+    /// from the tick's slot re-check, which marks before it re-reads the row.
+    async fn run_marked_task(
+        self: Arc<Self>,
+        task: ScheduledTask,
+        catch_up: Option<CatchUpContext>,
+    ) {
+        let task_id = task.id.clone();
+        let task_name = task.name.clone();
+        let auto_fix_on_failure = task.auto_fix_on_failure;
 
         // === Async launch-and-poll paths ===
         match &task.task {
@@ -900,6 +985,37 @@ impl SchedulerService {
                     .await;
                 return;
             }
+            ScheduledTaskType::Command {
+                program,
+                args,
+                working_directory,
+                timeout_seconds,
+                output,
+                detach,
+            } => {
+                // Plan `2026-09-13-move-fleet-scheduling-into-qontinui` Phase 2:
+                // exec the argv in-binary on THIS async arm, so a long command
+                // never stalls the tick's serial walk of due tasks.
+                let spec = crate::scheduler_command::CommandSpec::from_fields(
+                    &task_name,
+                    program,
+                    args,
+                    working_directory.as_deref(),
+                    *timeout_seconds,
+                    *output,
+                    *detach,
+                );
+                self.clone()
+                    .launch_and_await_command(
+                        task_id,
+                        task_name,
+                        auto_fix_on_failure,
+                        catch_up,
+                        spec,
+                    )
+                    .await;
+                return;
+            }
             _ => {}
         }
 
@@ -939,7 +1055,8 @@ impl SchedulerService {
             ScheduledTaskType::Prompt { .. }
             | ScheduledTaskType::AutoFix { .. }
             | ScheduledTaskType::RemoteAgent { .. }
-            | ScheduledTaskType::Script { .. } => unreachable!(
+            | ScheduledTaskType::Script { .. }
+            | ScheduledTaskType::Command { .. } => unreachable!(
                 "Async task types must be handled by the launch_and_poll dispatch above"
             ),
         };
@@ -1388,7 +1505,95 @@ impl SchedulerService {
         .await;
     }
 
-    /// Shared tail of the in-binary child launchers (`RemoteAgent`, `Script`):
+    /// Launch a `Command` task in-binary (plan
+    /// `2026-09-13-move-fleet-scheduling-into-qontinui` Phase 2) and settle
+    /// its row from the program's exit — or, for `detach`, as launched.
+    ///
+    /// The fire-time policy check runs HERE, against [`Self::command_policy`]
+    /// read NOW, before anything is spawned. A denial is
+    /// [`Self::record_policy_denial`]: no spawn, no auto-fix, no backoff.
+    /// ([`crate::scheduler_command::launch`] evaluates the same policy again,
+    /// so no caller of it can skip the check.)
+    async fn launch_and_await_command(
+        self: Arc<Self>,
+        task_id: String,
+        task_name: String,
+        auto_fix_on_failure: bool,
+        catch_up: Option<CatchUpContext>,
+        spec: crate::scheduler_command::CommandSpec,
+    ) -> CommandDispatch {
+        let mut record = <TaskExecutionRecord as TaskExecutionRecordExt>::new();
+        if let Some(ref ctx) = catch_up {
+            ctx.apply(&mut record);
+        }
+        let policy = (self.command_policy)();
+        if let Err(reason) =
+            crate::scheduler_command::evaluate_policy(&policy, &spec.program, &spec.args)
+        {
+            let row = self
+                .record_policy_denial(&task_id, &task_name, record, reason)
+                .await;
+            return CommandDispatch::PolicyDenied(row);
+        }
+        let launched = crate::scheduler_command::launch(spec, &policy).await;
+        match self
+            .settle_launched_child(
+                "Command",
+                task_id,
+                task_name,
+                auto_fix_on_failure,
+                record,
+                launched,
+                None,
+            )
+            .await
+        {
+            Some(handle) => CommandDispatch::Settling(handle),
+            None => CommandDispatch::LaunchFailed,
+        }
+    }
+
+    /// Record a `Command` fire the security policy denied: a `Failed` row
+    /// reading `policy denied: <reason>`, nothing spawned, and the slot
+    /// released. Deliberately NOT a launch failure's consequences:
+    ///
+    /// - **no auto-fix** — an AI session cannot fix a policy denial; only the
+    ///   operator's policy setting or the task can change the verdict;
+    /// - **no launch-failure backoff** — the next run stays on the task's own
+    ///   cadence, so a relaxed policy is picked up at the next slot, and the
+    ///   launch-failure streak is left as it was.
+    async fn record_policy_denial(
+        &self,
+        task_id: &str,
+        task_name: &str,
+        mut record: TaskExecutionRecord,
+        reason: String,
+    ) -> TaskExecutionRecord {
+        let message = format!("policy denied: {reason}");
+        warn!(
+            "Scheduler: Command task '{}' not run: {}",
+            task_name, message
+        );
+        record.complete(false, Some(message));
+        if let Ok(pg) = self.pg() {
+            if let Err(e) = pg.insert_execution_record(task_id, &record).await {
+                error!("Failed to record policy-denied execution: {}", e);
+            }
+            if let Err(e) = pg
+                .update_task_last_run(task_id, Some(&record.execution_id))
+                .await
+            {
+                error!("Failed to update task last_run: {}", e);
+            }
+        }
+        self.update_task_next_run_db(task_id).await;
+        let mut running = self.running_tasks.write().await;
+        running.retain(|id| id != task_id);
+        record
+    }
+
+    /// Shared tail of the in-binary child launchers (`RemoteAgent`, `Script`,
+    /// `Command`):
     /// record the `Running` row the moment the child exists, clear the
     /// launch-failure streak, and settle the row from the child's outcome via
     /// [`Self::settle_attempts`]. A launch `Err` is a LaunchFailed.
@@ -2228,10 +2433,9 @@ After making fixes, run tests if applicable to verify the fixes work."#
             .ok_or_else(|| "Auto-fix run endpoint omitted session_id".to_string())
     }
 
-    /// Check if a specific task is currently running
     /// Atomically mark `task_id` running: `false` (and no change) when it
     /// already is.
-    async fn try_mark_running(&self, task_id: &str) -> bool {
+    pub(crate) async fn try_mark_running(&self, task_id: &str) -> bool {
         let mut running = self.running_tasks.write().await;
         if running.iter().any(|id| id == task_id) {
             return false;
@@ -2240,6 +2444,14 @@ After making fixes, run tests if applicable to verify the fixes work."#
         true
     }
 
+    /// Release a mark taken by [`Self::try_mark_running`] for a task that
+    /// was NOT started, so there is no `next_run` to write first.
+    pub(crate) async fn release_unstarted_mark(&self, task_id: &str) {
+        let mut running = self.running_tasks.write().await;
+        running.retain(|id| id != task_id);
+    }
+
+    /// Check if a specific task is currently running
     pub async fn is_task_running(&self, task_id: &str) -> bool {
         let running = self.running_tasks.read().await;
         running.contains(&task_id.to_string())
@@ -2819,13 +3031,8 @@ fn iter_slots_in_window(
                     // certainly malformed for our use case.
                     .take(100_000)
                     .collect(),
-                None => {
-                    warn!(
-                        "iter_slots_in_window: invalid cron '{}'; returning no slots",
-                        cron_expr
-                    );
-                    Vec::new()
-                }
+                // `cron_after` logged the reason.
+                None => Vec::new(),
             }
         }
         ScheduleExpression::Interval(secs) => {
@@ -3418,8 +3625,11 @@ fn task_spawns_ai_session(task: &ScheduledTaskType) -> bool {
         | ScheduledTaskType::AutoFix { .. }
         | ScheduledTaskType::RemoteAgent { .. }
         | ScheduledTaskType::Watcher { .. } => true,
-        // A Script runs a shell command in-binary; it spawns no AI session.
-        ScheduledTaskType::BackgroundCapture { .. } | ScheduledTaskType::Script { .. } => false,
+        // A Script runs a shell command in-binary and a Command execs an argv
+        // in-binary; neither spawns an AI session.
+        ScheduledTaskType::BackgroundCapture { .. }
+        | ScheduledTaskType::Script { .. }
+        | ScheduledTaskType::Command { .. } => false,
     }
 }
 
@@ -3767,6 +3977,14 @@ mod tests {
                 working_directory: None,
                 timeout_seconds: None,
             },
+            ScheduledTaskType::Command {
+                program: "terraform".into(),
+                args: vec!["plan".into()],
+                working_directory: None,
+                timeout_seconds: None,
+                output: qontinui_types::scheduler::CommandOutput::Discard,
+                detach: false,
+            },
             ScheduledTaskType::BackgroundCapture {
                 monitor_index: None,
                 capture_interval_secs: 60,
@@ -3782,7 +4000,7 @@ mod tests {
             &crate::coord_drain_state::DrainGate::Allow,
             task_spawns_ai_session,
         );
-        assert_eq!((runnable.len(), held.len()), (7, 0));
+        assert_eq!((runnable.len(), held.len()), (8, 0));
         let (runnable, held) = partition_for_drain(
             items,
             &crate::coord_drain_state::DrainGate::Defer {
@@ -3791,7 +4009,7 @@ mod tests {
             },
             task_spawns_ai_session,
         );
-        assert_eq!((runnable.len(), held.len()), (3, 4));
+        assert_eq!((runnable.len(), held.len()), (4, 4));
         assert!(!runnable.iter().any(task_spawns_ai_session));
     }
 
@@ -4895,9 +5113,51 @@ mod tests {
             "a skip or a condition wait must not spend a slot"
         );
         let (before_true, _) = body.split_once("\n        true\n").expect("started arm");
+        assert!(before_true.trim_end().ends_with(
+            "if verdict != Some(SlotRecheck::Start) {\n            return false;\n        }\n        \
+             info!(\"Scheduler: Executing task '{}'\", task.name);\n        \
+             self.clone().run_marked_task(task, None).await;"
+        ));
         assert!(before_true
-            .trim_end()
-            .ends_with("self.clone().execute_task(task).await;"));
+            .contains(".mark_and_recheck_slot(&task, || pg.get_scheduled_task(&task.id))"));
+    }
+
+    /// Every site that releases a run's mark writes `next_run` BEFORE it
+    /// releases: the tick's slot re-check (`scheduler_start_recheck`) relies
+    /// on a free mark meaning the previous run's `next_run` has landed.
+    #[test]
+    fn every_release_writes_next_run_before_the_mark() {
+        let src = include_str!("scheduler_service.rs");
+        let (src, _) = src.split_once("\nmod tests {").expect("tests follow");
+        let release = "running.retain(|id| id != ";
+        let releases: Vec<usize> = src.match_indices(release).map(|(at, _)| at).collect();
+        assert_eq!(
+            releases.len(),
+            6,
+            "five run releases plus release_unstarted_mark"
+        );
+        let writes = [
+            "self.apply_launch_failure_backoff(",
+            "self.update_task_next_run_db(",
+            "self.write_next_run_after_limit(",
+        ];
+        let mut checked = 0;
+        for at in releases {
+            let (head, _) = src.split_at(at);
+            // `rsplit_once` / `split_once`, not byte-index slicing: the lib
+            // denies `clippy::string_slice`.
+            let (_, fn_head) = head.rsplit_once("async fn ").expect("enclosing fn");
+            if fn_head.starts_with("release_unstarted_mark(") {
+                continue;
+            }
+            assert!(
+                writes.iter().any(|w| fn_head.contains(w)),
+                "a release with no next_run write before it: {}",
+                fn_head.split_once('(').map_or(fn_head, |(name, _)| name)
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 5);
     }
 
     /// The drain gate is read again for each task, before its condition
@@ -4972,18 +5232,49 @@ mod tests {
         assert!(hold_fn.contains("!t.enabled"));
     }
 
-    /// `execute_task_with_context` starts only through the atomic mark.
+    /// A task runs only through the atomic mark: `execute_task_with_context`
+    /// marks then runs, and `run_marked_task` is otherwise reached only from
+    /// the tick's started arm, after `mark_and_recheck_slot` kept the mark.
     #[test]
     fn execute_task_starts_only_through_the_atomic_mark() {
         let src = include_str!("scheduler_service.rs");
         let (_, body) = src
             .split_once("async fn execute_task_with_context(")
             .expect("execute_task_with_context");
-        let (head, _) = body
-            .split_once("// === Async launch-and-poll paths ===")
-            .expect("launch section");
-        assert!(head.contains("if !self.try_mark_running(&task_id).await {"));
-        assert!(!head.contains("running.push("));
+        let (wrapper, _) = body
+            .split_once("async fn run_marked_task(")
+            .expect("run_marked_task follows the wrapper");
+        let mark = wrapper
+            .find("if !self.try_mark_running(&task.id).await {")
+            .expect("the wrapper marks");
+        let run = wrapper
+            .find("self.run_marked_task(task, catch_up).await")
+            .expect("the wrapper runs");
+        assert!(mark < run);
+        assert!(!wrapper.contains("running.push("));
+
+        let (code, _) = src.split_once("\nmod tests {").expect("tests follow");
+        assert_eq!(
+            code.matches("run_marked_task(").count(),
+            3,
+            "def + two calls"
+        );
+        let (_, arm) = code
+            .split_once("async fn try_start_due_task(")
+            .expect("try_start_due_task");
+        let (arm, _) = arm
+            .split_once("/// Record a skipped execution")
+            .expect("fn ends");
+        assert_eq!(
+            arm.matches("self.clone().run_marked_task(task, None).await;")
+                .count(),
+            1
+        );
+        let check = arm
+            .find(".mark_and_recheck_slot(")
+            .expect("the slot re-check");
+        let start = arm.find("run_marked_task(").unwrap();
+        assert!(check < start);
     }
 
     /// A condition timeout records its Skipped row and last_run ONLY after the
@@ -5785,5 +6076,501 @@ mod tests {
                 assert!(!service.is_task_running("task-1").await);
             }
         }
+    }
+}
+
+/// The tick's real start path against a real row: the stale-snapshot defect
+/// (plan `2026-11-27-devops-runner-scheduler-relaunches-a-cron-task-from-a-stale-tick-snapshot`)
+/// entered through `try_start_due_task`, the call `tick_pass` makes.
+#[cfg(test)]
+mod stale_snapshot_tests {
+    use super::*;
+    use crate::scheduler::ScheduledTaskExt;
+
+    /// The tick read the row while the slot was 05:27; before the walk reached
+    /// it, that slot's run finalized and moved `next_run` to 06:27. Starting
+    /// from the stale copy would run the 05:27 slot a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tick_does_not_start_a_task_from_a_stale_snapshot() {
+        let pg = PgDb::new_for_test().await;
+        let mut stored = <ScheduledTask as ScheduledTaskExt>::new(
+            "stale-snapshot-probe".to_string(),
+            None,
+            crate::scheduler::schedule_expression_default(),
+            ScheduledTaskType::Script {
+                command: "true".to_string(),
+                working_directory: None,
+                timeout_seconds: Some(30),
+            },
+        );
+        stored.enabled = true;
+        stored.next_run = Some("2026-11-27T06:27:00+00:00".to_string());
+        pg.insert_scheduled_task(&stored)
+            .await
+            .expect("insert the task row");
+
+        let mut snapshot = pg
+            .get_scheduled_task(&stored.id)
+            .await
+            .expect("read the row back")
+            .expect("the row exists");
+        snapshot.next_run = Some("2026-11-27T05:27:00+00:00".to_string());
+
+        let svc = Arc::new(SchedulerService::new(pg.clone()));
+        let started = SchedulerService::try_start_due_task(svc.clone(), &pg, snapshot).await;
+
+        assert!(
+            !started,
+            "a slot consumed since the tick's read must not be started again"
+        );
+        assert!(
+            svc.get_running_tasks().await.is_empty(),
+            "no mark is left behind"
+        );
+    }
+
+    /// Positive control for the stale-snapshot refusals: an UNCHANGED real
+    /// row is started through the same path. (A Script run releases its
+    /// mark from its own poller, after this call returns.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tick_starts_a_task_whose_row_is_unchanged() {
+        // The started Script run resolves the workspace root; keep it off
+        // the operator's config.
+        let _amb = crate::test_env::isolated_ambient();
+        let pg = PgDb::new_for_test().await;
+        let mut stored = <ScheduledTask as ScheduledTaskExt>::new(
+            "unchanged-snapshot-control".to_string(),
+            None,
+            crate::scheduler::schedule_expression_default(),
+            ScheduledTaskType::Script {
+                command: "true".to_string(),
+                working_directory: None,
+                timeout_seconds: Some(30),
+            },
+        );
+        stored.enabled = true;
+        stored.next_run = Some("2026-11-27T05:27:00+00:00".to_string());
+        pg.insert_scheduled_task(&stored)
+            .await
+            .expect("insert the task row");
+        let snapshot = pg
+            .get_scheduled_task(&stored.id)
+            .await
+            .expect("read the row back")
+            .expect("the row exists");
+
+        let svc = Arc::new(SchedulerService::new(pg.clone()));
+        let started = SchedulerService::try_start_due_task(svc.clone(), &pg, snapshot).await;
+
+        assert!(started, "an unchanged row is started");
+    }
+
+    /// A probe-gated copy whose slot is already gone is refused BEFORE its
+    /// probe runs: a met probe verdict is spent by the condition gate, so
+    /// running the probe for a slot that will be refused wastes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_probe_gated_copy_does_not_run_its_probe() {
+        let marker =
+            std::env::temp_dir().join(format!("stale-snapshot-probe-{}", uuid::Uuid::new_v4()));
+        let pg = PgDb::new_for_test().await;
+        let mut stored = <ScheduledTask as ScheduledTaskExt>::new(
+            "stale-snapshot-probe-gated".to_string(),
+            None,
+            crate::scheduler::schedule_expression_default(),
+            ScheduledTaskType::Script {
+                command: "true".to_string(),
+                working_directory: None,
+                timeout_seconds: Some(30),
+            },
+        );
+        stored.enabled = true;
+        stored.next_run = Some("2026-11-27T06:27:00+00:00".to_string());
+        stored.conditions = Some(crate::scheduler::ScheduleConditions {
+            require_probe: Some(crate::scheduler::ProbeCondition {
+                enabled: true,
+                command: vec!["touch".to_string(), marker.to_string_lossy().into_owned()],
+                poll_seconds: 60,
+                timeout_seconds: 10,
+            }),
+            ..Default::default()
+        });
+        pg.insert_scheduled_task(&stored)
+            .await
+            .expect("insert the task row");
+
+        let mut snapshot = pg
+            .get_scheduled_task(&stored.id)
+            .await
+            .expect("read the row back")
+            .expect("the row exists");
+        snapshot.next_run = Some("2026-11-27T05:27:00+00:00".to_string());
+
+        let svc = Arc::new(SchedulerService::new(pg.clone()));
+        let started = SchedulerService::try_start_due_task(svc.clone(), &pg, snapshot).await;
+
+        let probed = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!started);
+        assert!(!probed, "the probe must not run for a consumed slot");
+    }
+}
+
+/// `Command` tasks through the scheduler service (plan
+/// `2026-09-13-move-fleet-scheduling-into-qontinui` Phase 2): the async arm,
+/// overlap, catch-up and the fire-time policy. No database: the service's
+/// row writes are no-ops without one, and the settle handle or
+/// `running_tasks` is what each test reads.
+#[cfg(all(test, unix))]
+mod command_task_tests {
+    use super::*;
+    use crate::scheduler::{CatchUpPolicy, ScheduleExpression, ScheduledTaskStatus};
+    use qontinui_types::scheduler::CommandOutput;
+    use std::time::Duration;
+
+    fn service_with_policy(policy: crate::security::SecurityPolicy) -> Arc<SchedulerService> {
+        let mut svc = SchedulerService::new(None);
+        svc.command_policy = Arc::new(move || policy.clone());
+        Arc::new(svc)
+    }
+
+    fn command_task(name: &str, program: &str, args: &[&str]) -> ScheduledTask {
+        ScheduledTask::new(
+            name.to_string(),
+            None,
+            ScheduleExpression::Interval(21600),
+            ScheduledTaskType::Command {
+                program: program.into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                working_directory: Some(std::env::temp_dir().to_string_lossy().to_string()),
+                timeout_seconds: Some(60),
+                output: CommandOutput::default(),
+                detach: false,
+            },
+        )
+    }
+
+    /// A task whose child appends one line to `counter` per run, then sleeps.
+    fn counting_task(name: &str, counter: &std::path::Path, sleep_secs: u32) -> ScheduledTask {
+        let script = format!("echo run >> '{}'; sleep {sleep_secs}", counter.display());
+        command_task(name, "sh", &["-c", &script])
+    }
+
+    fn runs(counter: &std::path::Path) -> usize {
+        std::fs::read_to_string(counter)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        done()
+    }
+
+    /// `execute_task` hands a Command to the async arm and returns while the
+    /// child still runs: a long command does not delay a second due task —
+    /// the second one starts and FINISHES while the first is still running.
+    #[tokio::test]
+    async fn a_long_command_does_not_delay_a_second_due_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_with_policy(crate::security::SecurityPolicy::permissive());
+        let long = counting_task("long", &dir.path().join("long"), 20);
+        let short = counting_task("short", &dir.path().join("short"), 0);
+
+        let t0 = std::time::Instant::now();
+        svc.clone().execute_task(long.clone()).await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "execute_task waited on the command ({:?}) — it is on the sync path",
+            t0.elapsed()
+        );
+        assert!(svc.is_task_running(&long.id).await);
+
+        svc.clone().execute_task(short.clone()).await;
+        let short_done = wait_until(
+            || runs(&dir.path().join("short")) == 1,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(short_done, "the second task never ran");
+        let mut cleared = false;
+        for _ in 0..200 {
+            if !svc.is_task_running(&short.id).await {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cleared, "the short task never settled");
+        assert!(
+            svc.is_task_running(&long.id).await,
+            "the long task must still be running while the short one settled"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(15));
+    }
+
+    /// Overlap: a second start of a task still in `running_tasks` (what the
+    /// tick's skip and `execute_task`'s atomic mark both read) spawns nothing.
+    #[tokio::test]
+    async fn a_running_command_is_not_started_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("runs");
+        let svc = service_with_policy(crate::security::SecurityPolicy::permissive());
+        // Long enough that it is certainly still running when the second
+        // starts arrive; the runtime's shutdown drops its tree guard.
+        let task = counting_task("overlap", &counter, 30);
+        svc.clone().execute_task(task.clone()).await;
+        assert!(wait_until(|| runs(&counter) == 1, Duration::from_secs(10)).await);
+        svc.clone().execute_task(task.clone()).await;
+        svc.clone().execute_task(task.clone()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(runs(&counter), 1, "an overlapping run was spawned");
+        assert!(svc.is_task_running(&task.id).await);
+    }
+
+    /// Catch-up under `run_once`, through the REAL reconciler on a real
+    /// database (the test harness's bundled PostgreSQL): a 6-hourly Command
+    /// task created 20 h ago has three missed slots; `reconcile_missed_runs`
+    /// collapses them to ONE late run of the command, recorded as a catch-up
+    /// for the latest slot. A second pass finds nothing left to catch up.
+    #[tokio::test]
+    async fn reconcile_runs_a_missed_command_once_under_run_once() {
+        let pg = crate::database::pg::PgDb::new_for_test().await;
+        let mut settings = pg.get_scheduler_settings().await.unwrap();
+        settings.enabled = true;
+        pg.update_scheduler_settings(&settings).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("runs");
+        let mut task = counting_task("catch-up", &counter, 0);
+        task.catch_up_policy = CatchUpPolicy::RunOnce;
+        task.catch_up_grace_seconds = 60;
+        let created = Utc::now() - chrono::Duration::hours(20);
+        task.created_at = created.to_rfc3339();
+        pg.insert_scheduled_task(&task).await.unwrap();
+
+        let mut svc = SchedulerService::new(pg.clone());
+        svc.command_policy = Arc::new(crate::security::SecurityPolicy::permissive);
+        let svc = Arc::new(svc);
+        svc.clone().reconcile_missed_runs().await.unwrap();
+
+        let settled = |svc: Arc<SchedulerService>, id: String| async move {
+            for _ in 0..400 {
+                if !svc.is_task_running(&id).await {
+                    if let Ok(h) = svc.pg().unwrap().get_execution_history(&id, 10).await {
+                        if h.iter().all(|r| r.ended_at.is_some()) && !h.is_empty() {
+                            return h;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the catch-up run never settled");
+        };
+        let history = settled(svc.clone(), task.id.clone()).await;
+        assert_eq!(runs(&counter), 1, "exactly one late run of the command");
+        assert_eq!(history.len(), 1, "{history:?}");
+        let row = &history[0];
+        assert!(row.catch_up_run, "{row:?}");
+        assert!(row.success, "{row:?}");
+        assert!(
+            matches!(row.status, ScheduledTaskStatus::Completed),
+            "{row:?}"
+        );
+        let latest_slot = created + chrono::Duration::hours(18);
+        let stamped = DateTime::parse_from_rfc3339(row.scheduled_for.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(stamped.timestamp(), latest_slot.timestamp(), "{row:?}");
+
+        // The latest slot is now covered: a second pass runs nothing.
+        svc.clone().reconcile_missed_runs().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            runs(&counter),
+            1,
+            "a second reconcile re-ran a covered slot"
+        );
+    }
+
+    /// The service judges a Command against the policy as it stands at FIRE
+    /// time: tightened after registration, the task spawns nothing and its
+    /// slot is released.
+    #[tokio::test]
+    async fn a_policy_tightened_after_registration_denies_at_fire_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let task = command_task("denied", "touch", &[&marker.display().to_string()]);
+        // Registered under the permissive default (create-time passes) …
+        assert!(crate::scheduler_command::validate_command_task(
+            &task.task,
+            &crate::security::SecurityPolicy::permissive(),
+            "permissive",
+        )
+        .is_ok());
+        // … then the policy is tightened before it fires.
+        let mut strict = crate::security::SecurityPolicy::permissive();
+        strict.actions.blocked_commands = vec![r"^touch\b".to_string()];
+        let svc = service_with_policy(strict);
+        assert!(svc.try_mark_running(&task.id).await);
+        let spec =
+            crate::scheduler_command::CommandSpec::from_task(&task.name, &task.task).unwrap();
+        let dispatch = svc
+            .clone()
+            .launch_and_await_command(task.id.clone(), task.name.clone(), true, None, spec)
+            .await;
+        let CommandDispatch::PolicyDenied(row) = dispatch else {
+            panic!("a denied command must not run: {dispatch:?}");
+        };
+        let msg = row.error_message.as_deref().unwrap_or_default();
+        assert!(msg.starts_with("policy denied: "), "{row:?}");
+        assert!(matches!(row.status, ScheduledTaskStatus::Failed), "{row:?}");
+        assert!(!row.triggered_auto_fix, "{row:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!marker.exists(), "the child was spawned despite the denial");
+        assert!(
+            !svc.is_task_running(&task.id).await,
+            "the slot was not released"
+        );
+    }
+
+    /// A fire-time policy denial, on a real database, with
+    /// `auto_fix_on_failure` set: the row is `Failed` with `policy denied: …`,
+    /// no auto-fix session is attempted (an AI session cannot fix a policy
+    /// denial), and no launch-failure backoff is applied — the streak counter
+    /// is untouched and `next_run` stays on the task's own cadence.
+    #[tokio::test]
+    async fn a_fire_time_policy_denial_triggers_no_auto_fix_and_no_backoff() {
+        let pg = crate::database::pg::PgDb::new_for_test().await;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let mut task = command_task("denied", "touch", &[&marker.display().to_string()]);
+        task.auto_fix_on_failure = true;
+        // A backoff base this large makes a backoff, had one been applied,
+        // land at the 24 h cap — far past the task's own 6 h interval — so
+        // the next_run bounds below can tell the two apart.
+        task.launch_failure_backoff_seconds = 7 * 86_400;
+        pg.insert_scheduled_task(&task).await.unwrap();
+
+        let mut strict = crate::security::SecurityPolicy::permissive();
+        strict.actions.blocked_commands = vec![r"^touch\b".to_string()];
+        let mut svc = SchedulerService::new(pg.clone());
+        svc.command_policy = Arc::new(move || strict.clone());
+        let svc = Arc::new(svc);
+        assert!(svc.try_mark_running(&task.id).await);
+        let spec =
+            crate::scheduler_command::CommandSpec::from_task(&task.name, &task.task).unwrap();
+        let before = Utc::now();
+        let dispatch = svc
+            .clone()
+            .launch_and_await_command(task.id.clone(), task.name.clone(), true, None, spec)
+            .await;
+        assert!(
+            matches!(dispatch, CommandDispatch::PolicyDenied(_)),
+            "{dispatch:?}"
+        );
+        assert!(!marker.exists());
+
+        let history = pg.get_execution_history(&task.id, 10).await.unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        let row = &history[0];
+        assert!(matches!(row.status, ScheduledTaskStatus::Failed), "{row:?}");
+        assert!(
+            row.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("policy denied: "),
+            "{row:?}"
+        );
+        assert!(
+            !row.triggered_auto_fix && row.auto_fix_session_id.is_none(),
+            "{row:?}"
+        );
+
+        let stored = pg.get_scheduled_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.consecutive_launch_failures, 0,
+            "a denial is no launch-failure streak"
+        );
+        // The task's own 6-hourly cadence (now + 6 h), not the 24 h backoff
+        // the large base above would have produced.
+        let next = DateTime::parse_from_rfc3339(stored.next_run.as_deref().expect("next_run"))
+            .unwrap()
+            .with_timezone(&Utc);
+        let after = Utc::now();
+        assert!(
+            next >= before + chrono::Duration::seconds(21600 - 60)
+                && next <= after + chrono::Duration::seconds(21600 + 60),
+            "next_run {next} is not the task's own 6 h cadence from {before}..{after} \
+             (a launch-failure backoff would put it ~24 h out)"
+        );
+
+        // And by construction: the denial path never reaches either lever.
+        let src = include_str!("scheduler_service.rs");
+        let (_, body) = src
+            .split_once("    async fn record_policy_denial(")
+            .expect("record_policy_denial");
+        let (body, _) = body.split_once("\n    }\n").expect("fn end");
+        assert!(!body.contains("launch_auto_fix"), "{body}");
+        assert!(!body.contains("apply_launch_failure_backoff"), "{body}");
+    }
+
+    /// A detached Command is settled as launched and leaves `running_tasks`
+    /// at once, though its child runs on.
+    #[tokio::test]
+    async fn a_detached_command_is_not_kept_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let svc = service_with_policy(crate::security::SecurityPolicy::permissive());
+        let mut task = command_task(
+            "detached",
+            "sh",
+            &[
+                "-c",
+                &format!(
+                    "echo $$ > '{p}.tmp' && mv '{p}.tmp' '{p}'; exec sleep 60",
+                    p = pidfile.display()
+                ),
+            ],
+        );
+        if let ScheduledTaskType::Command { detach, .. } = &mut task.task {
+            *detach = true;
+        }
+        assert!(svc.try_mark_running(&task.id).await);
+        let spec =
+            crate::scheduler_command::CommandSpec::from_task(&task.name, &task.task).unwrap();
+        let settled = svc
+            .clone()
+            .launch_and_await_command(task.id.clone(), task.name.clone(), false, None, spec)
+            .await
+            .settling()
+            .expect("launched")
+            .await
+            .unwrap();
+        assert!(settled.rows[0].success, "{:?}", settled.rows[0]);
+        assert_eq!(
+            settled.rows[0].error_message.as_deref(),
+            Some(crate::scheduler_command::DETACHED_LAUNCH_MESSAGE),
+            "history must tell a detached launch from an observed exit 0"
+        );
+        assert!(!svc.is_task_running(&task.id).await);
+        assert!(wait_until(|| pidfile.exists(), Duration::from_secs(10)).await);
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 checks existence; SIGKILL cleans up this test's child.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(
+            alive,
+            "the detached child is still running after settlement"
+        );
     }
 }
