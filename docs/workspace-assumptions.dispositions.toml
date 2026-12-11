@@ -806,6 +806,16 @@ reviewed = [
 
 [[disposition]]
 class = "os_bound_tooling"
+file = "src/ai_provider/claude_cli.rs"
+symbol = "cmd_s_c_line"
+disposition = "fallback_correct"
+note = "Builds the `cmd.exe /d /s /c` line for the one-shot `claude --print` (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there."
+reviewed = [
+    'refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \',
+]
+
+[[disposition]]
+class = "os_bound_tooling"
 file = "src/process_capture/process_tree.rs"
 symbol = "command_lines_for_pids_powershell"
 disposition = "fallback_correct"

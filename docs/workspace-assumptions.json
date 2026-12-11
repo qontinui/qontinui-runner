@@ -352,6 +352,15 @@
     {
       "class": "os_bound_tooling",
       "file": "src/ai_provider/claude_cli.rs",
+      "symbol": "cmd_s_c_line",
+      "excerpt": "refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \\",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Builds the `cmd.exe /d /s /c` line for the one-shot `claude --print` (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/ai_provider/claude_cli.rs",
       "symbol": "run_claude_cli_with_file",
       "excerpt": "crate::process_helpers::no_window(\"powershell.exe\").args([",
       "count": 1,
