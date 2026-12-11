@@ -212,6 +212,8 @@ impl HookTrigger {
     }
 
     /// Parse from string.
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "pre_execution" | "preexecution" => Some(Self::PreExecution),

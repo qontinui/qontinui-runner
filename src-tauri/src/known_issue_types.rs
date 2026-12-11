@@ -97,6 +97,8 @@ impl IssueCategory {
         }
     }
 
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "duplication" => Some(Self::Duplication),
@@ -137,6 +139,8 @@ impl ScopeType {
         }
     }
 
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "global" => Some(Self::Global),
@@ -172,6 +176,8 @@ impl DetectionMethod {
         }
     }
 
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "algorithmic" => Some(Self::Algorithmic),
@@ -205,6 +211,8 @@ impl IssueSeverity {
         }
     }
 
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "critical" => Some(Self::Critical),
@@ -248,6 +256,8 @@ impl IssueStatus {
         }
     }
 
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "active" => Some(Self::Active),
@@ -280,6 +290,8 @@ impl IssueProvenance {
         }
     }
 
+    // Moved verbatim; returns Option, not FromStr's Result, and callers rely on that.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "manual" => Some(Self::Manual),
