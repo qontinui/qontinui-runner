@@ -7758,11 +7758,10 @@ mod read_value_payload_tests {
     #[test]
     fn the_relay_fallback_uses_the_same_payload_builder() {
         let src = include_str!("../sdk_client.rs");
-        let start = src
-            .find("\nasync fn handle_read_value(")
+        let (_, after) = src
+            .split_once("\nasync fn handle_read_value(")
             .expect("handle_read_value exists");
-        let end = start + src[start + 1..].find("\n}\n").expect("fn end") + 1;
-        let body = &src[start..end];
+        let (body, _) = after.split_once("\n}\n").expect("fn end");
         assert!(
             body.contains("read_value_ipc_payload(&body)"),
             "handle_read_value must build its IPC payload via read_value_ipc_payload"
