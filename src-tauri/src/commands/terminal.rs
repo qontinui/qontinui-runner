@@ -1705,6 +1705,7 @@ pub fn terminal_session_record_open(
     terminal_id: String,
     origin: Option<String>,
     provider: Option<String>,
+    verified_resume: Option<bool>,
 ) -> Result<CommandResponse, String> {
     record_session_open(
         &store,
@@ -1718,6 +1719,7 @@ pub fn terminal_session_record_open(
             terminal_id,
             origin,
             provider,
+            verified_resume: verified_resume.unwrap_or(false),
         },
     )
 }
@@ -1745,6 +1747,13 @@ pub(crate) struct SessionRecordOpenArgs {
     pub origin: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    /// `true` only from the verified-resume re-assert: the resume handshake
+    /// verified in this tab, so the frontend reports the session running
+    /// there (it is not authenticated: only the HTTP proxy refuses it), and on
+    /// the tab noted as created for it the session becomes its donor
+    /// ([`mark_created_pane_native`]). Every other writer omits it.
+    #[serde(default)]
+    pub verified_resume: bool,
 }
 
 /// [`terminal_session_record_open`]'s body, callable without `tauri::State` —
@@ -1764,6 +1773,7 @@ pub(crate) fn record_session_open(
         terminal_id,
         origin,
         provider,
+        verified_resume,
     } = args;
     // Blank identity fields are refused before anything is written — the same
     // guard the seed-lifecycle fixture door applies. See the helper for why,
@@ -1820,13 +1830,27 @@ pub(crate) fn record_session_open(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        pane_native_terminal: None,
         gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
+    let record_terminal = record.terminal_id.clone();
     store.record_open(record);
     // The verified-resume re-assert of a boot restore lands here: adopt a
     // resumed gate continuation into this generation (plan 2026-10-03 D3).
     adopt_restored_continuation(store, &session_id);
+    // ...and, for a VERIFIED resume on the pane the frontend created to run
+    // it, make the session that pane's donor (review r12 A1, r13 A1, r14 A1;
+    // see the helper). Any other re-open (the zone backstop, a capture bind)
+    // proves nothing about what runs on the tab.
+    if verified_resume {
+        mark_created_pane_native(
+            store,
+            &session_id,
+            &record_terminal,
+            "terminal_session_record_open (verified resume)",
+        );
+    }
     Ok(CommandResponse {
         success: true,
         message: None,
@@ -1962,6 +1986,14 @@ pub(crate) fn rebind_and_sync_page(
     terminal_id: &str,
     zone_index: i32,
 ) -> Result<CommandResponse, String> {
+    // Deliberately NOT marked the pane's donor (review r12 A1), unlike every
+    // runner spawn that RUNS a session in a pane created for it: a
+    // terminal-only restore resumes no conversation, so no process of this
+    // session runs here. The pane hosts a shell whose own seam pin is the
+    // pane's donor, and a `claude` started in it runs under that pin, so a
+    // `/clear` there must inherit the pin's facts — a second donor carrying
+    // this dead session's facts could only veto them by disagreeing.
+    // `rebind_terminal` clears any mark the record carried to another pane.
     store.rebind_terminal(claude_session_id, terminal_id, zone_index);
     // The page follows the pane: `rebind_terminal` moves only terminal + zone,
     // so otherwise `/sessions/history` names a page `/terminals` does not place
@@ -2036,6 +2068,49 @@ pub fn terminal_session_mark_restore_pending(
         message: None,
         data: None,
     })
+}
+
+/// Note that `terminal_id` is the tab the frontend just CREATED to run
+/// `claude_session_id` — the boot restore's and Resume-in-new-tab's new tab —
+/// before the resume is typed into it. Once the session is reported running
+/// there by its SessionStart hook (the intended sender of a route that takes
+/// no credential) or by the verified-resume re-assert, it becomes the tab's
+/// donor ([`mark_created_pane_native`]); a tab the caller did
+/// not create for the session (a zone-profile resume into the tab its zone
+/// holds) must not be noted. Works whether the session's record is open,
+/// closed or absent.
+///
+/// Each note also drops the notes whose tab has closed: the note of a tab
+/// that closed before its session's open landed is dropped by the next note
+/// (review r14 A1, r15 A7, r16 A6).
+#[tauri::command]
+pub fn terminal_session_note_created_pane(
+    store: tauri::State<'_, Arc<SessionLifecycleStore>>,
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    claude_session_id: String,
+    terminal_id: String,
+) -> Result<CommandResponse, String> {
+    note_created_pane(&store, &terminal_manager, &claude_session_id, &terminal_id)?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: None,
+    })
+}
+
+/// [`terminal_session_note_created_pane`]'s body, testable without
+/// `tauri::State`: refuse blank ids, drop the notes whose tab the manager no
+/// longer holds, then note this one.
+fn note_created_pane(
+    store: &SessionLifecycleStore,
+    terminal_manager: &TerminalManager,
+    claude_session_id: &str,
+    terminal_id: &str,
+) -> Result<(), String> {
+    validate_record_open_identity(claude_session_id, terminal_id)?;
+    store.retain_created_panes(|t| terminal_manager.get(t).is_some());
+    store.note_pane_created_for(claude_session_id, terminal_id);
+    Ok(())
 }
 
 /// Note that a restore left `claude_session_id` UNRESUMED because its
@@ -3949,6 +4024,7 @@ async fn poll_and_record_session<F>(
                 gate_id: gate_id.clone(),
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
+                pane_native_terminal: None,
                 gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
@@ -4054,6 +4130,7 @@ pub(crate) fn record_pinned_session_open(
         gate_id,
         gate_consuming_device_id,
         gate_bound_boot_ms,
+        pane_native_terminal: None,
         gate_dispatched_at,
     });
     info!(
@@ -4067,6 +4144,69 @@ pub(crate) fn record_pinned_session_open(
     if gate.is_none() {
         adopt_restored_continuation(store, &claude_session_id);
     }
+}
+
+/// Mark `claude_session_id` the donor of `terminal_id` (`pane_native_terminal`)
+/// because the runner created that pane FOR it: the pane was spawned for this
+/// session, so the session's own spawn facts stand as the pane's. A `/clear`
+/// on the pane then inherits them, as it did when every record on a pane
+/// donated (review r12 A1).
+///
+/// `door` names the spawn path in the log. A refusal — the session's record is
+/// not open on that pane, e.g. a hook re-bound it elsewhere first — is logged,
+/// because it leaves a `/clear` there inheriting nothing from this session.
+pub(crate) fn mark_spawned_pane_native(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    terminal_id: &str,
+    door: &'static str,
+) -> bool {
+    let marked = store.mark_pane_native(claude_session_id, terminal_id);
+    if !marked {
+        warn!(
+            door,
+            claude_session = %claude_session_id,
+            terminal_id = %terminal_id,
+            "pane donor mark refused: the session's record is not open on the pane \
+             spawned for it, so a /clear there inherits nothing from it"
+        );
+    }
+    marked
+}
+
+/// The frontend's resume of an EXISTING session into a pane it created for
+/// that session: the boot restore's cold `claude --resume` and the
+/// Resume-in-new-tab action. Both TYPE the resume into a fresh shell, so no
+/// spawn argv names the id; each notes the new tab as created for the session
+/// before it types ([`terminal_session_note_created_pane`],
+/// [`SessionLifecycleStore::note_pane_created_for`]).
+///
+/// The note alone is not enough (review r14 A1): it says the tab was made for
+/// the session, not that the session runs there, and the resume can still
+/// fail. So this is called only where the session is reported running
+/// there by its SessionStart hook (the intended sender of a route that takes
+/// no credential: `POST /control/session-open`) or by the verified-resume
+/// re-assert (`terminal_session_record_open` with `verifiedResume: true`,
+/// which the webview sends only after the resume handshake verified; review
+/// r17 A4). Every other open of the session on
+/// the tab — the zone backstop, a capture bind — marks nothing, and nor does
+/// any open on another tab: a zone-profile resume into the tab its zone
+/// holds, a resume typed after a failed restore, a shell of the operator's own.
+///
+/// The note is consumed by the first mark it vouches for, and only while it
+/// still names the tab that mark was on.
+pub(crate) fn mark_created_pane_native(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    terminal_id: &str,
+    door: &'static str,
+) -> bool {
+    let marked = store.pane_created_for(claude_session_id, terminal_id)
+        && mark_spawned_pane_native(store, claude_session_id, terminal_id, door);
+    if marked {
+        store.forget_pane_created_for(claude_session_id, terminal_id);
+    }
+    marked
 }
 
 /// The durable gate fields for a record written by THIS process (plan
@@ -4221,6 +4361,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_session_list_open,
             terminal_session_list_history,
             terminal_session_mark_restore_pending,
+            terminal_session_note_created_pane,
             terminal_session_clear_restore_pending,
             terminal_session_rebind_terminal,
             terminal_session_sync_zone,
@@ -5039,6 +5180,42 @@ mod tests {
         assert!(gone.awaiting_account_since.is_some());
     }
 
+    /// Review r15 A2: each created-pane note first drops the notes whose tab
+    /// the manager no longer holds. Noting (a, live-1), (b, gone-1), then
+    /// (c, live-2) leaves a's and c's notes and drops b's.
+    ///
+    /// Mutation checks: flipping the predicate to `is_none()` drops a's and
+    /// keeps b's; deleting the retain keeps b's.
+    #[test]
+    fn a_created_pane_note_drops_the_notes_whose_tab_has_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let tm = TerminalManager::new();
+        // The fixtures are DEAD on purpose (`make_test_session` builds them
+        // dead): the retain asks only whether the manager still HOLDS the tab,
+        // and a dead fixture's drop closes nothing.
+        for id in ["live-1", "live-2"] {
+            tm.insert_for_test(
+                id,
+                Arc::new(crate::terminal::session::tests::make_test_session(
+                    Arc::new(std::sync::Mutex::new(Vec::new())),
+                )),
+            );
+        }
+
+        note_created_pane(&store, &tm, "a", "live-1").unwrap();
+        note_created_pane(&store, &tm, "b", "gone-1").unwrap();
+        note_created_pane(&store, &tm, "c", "live-2").unwrap();
+
+        assert!(store.pane_created_for("a", "live-1"));
+        assert!(!store.pane_created_for("b", "gone-1"), "its tab closed");
+        assert!(store.pane_created_for("c", "live-2"));
+        assert!(
+            note_created_pane(&store, &tm, " ", "live-1").is_err(),
+            "a blank id is refused"
+        );
+    }
+
     /// Phase 6 of plan `2026-10-28-force-exited-runner-restore-set-follow-ups`,
     /// at the command layer: the close reads the REAL manager's latch. A
     /// `pty-exit` before `close_all` closes its row; once `close_all` has run, a
@@ -5148,6 +5325,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }

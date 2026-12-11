@@ -255,6 +255,14 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     // when there is none: coord's ingest 403s any other credential, so the
     // fail-soft defaulting helper (which would send anonymously) is wrong here.
     ("session/census.rs", "device-jwt-required", 1),
+    // The session-keyed finding door (the duplicate-host report and the
+    // account migration's stall report). `send_session_finding` takes the
+    // session OWNER's resolved device JWT by value, and `post_session_finding`
+    // calls it only on the resolved arm (resolved once, before sending,
+    // through the bearer layer's own selection): coord stamps the finding's
+    // tenant from the bearer, so the fail-soft helper (which sends bare on a
+    // miss, and coord then 401s) is wrong here.
+    ("session/duplicate_hosts.rs", "device-jwt-required", 1),
     // finish_net_retire's gate withdraw/continuation-cancel POST (plan
     // 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net).
     ("session/finish_net_retire.rs", "device-jwt-required", 1),
@@ -1402,6 +1410,7 @@ const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
     // reported (and so re-minted).
     ("mcp/device_jwt_refresher.rs", 1),
     ("session/coord_sync.rs", 2),
+    ("session/duplicate_hosts.rs", 1),
     ("session/handoff.rs", 1),
     ("session/mod.rs", 1),
     ("session/respawn.rs", 1),

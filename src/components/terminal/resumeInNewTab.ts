@@ -125,6 +125,8 @@ export interface ResumeInNewTabDeps {
   verify?: typeof runVerifiedResume;
   /** Injectable for tests: the default Claude home (see `defaultConfigHome.ts`). */
   defaultConfigHome?: () => Promise<string | null>;
+  /** Injectable for tests: the Tauri `invoke`. */
+  invokeFn?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 }
 
 /**
@@ -185,6 +187,15 @@ export async function resumeInNewTab(
   );
   if (!tabId) return { kind: "failed", failure: "not-created", tabId: null };
   deps.onTabCreated?.(tabId);
+  // This tab was CREATED to run the session: note it before the resume is
+  // typed, so the session becomes this tab's donor when its open lands here,
+  // and no other tab's (review r13 A1). Awaited so the note precedes the
+  // typed resume; a failed note costs only the donor mark.
+  const call = deps.invokeFn ?? ((cmd, cmdArgs) => invoke(cmd, cmdArgs));
+  await call("terminal_session_note_created_pane", { claudeSessionId, terminalId: tabId }).catch(
+    (err: unknown) =>
+      console.warn(`[TerminalSession] note created pane failed for ${claudeSessionId}:`, err),
+  );
 
   // The tab and the last-known id carry the TYPED form: the default home's
   // explicit path goes to the registry record only (and to the tab's

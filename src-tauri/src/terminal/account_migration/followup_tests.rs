@@ -172,6 +172,19 @@ fn post_migration() -> PostMigration {
         dst_config_dir: "C:\\claude\\.claude-niklas".to_string(),
         claude_session_id: "4d7ecc60-83c1-4398-a5eb-d3640fb5417a".to_string(),
         new_terminal_id: "bfca9a32".to_string(),
+        owner_record: crate::session::session_lifecycle_store::TerminalSessionRecord::bound_to_pane(
+            "4d7ecc60-83c1-4398-a5eb-d3640fb5417a",
+            "C:\\claude\\.claude-niklas",
+            crate::session::session_lifecycle_store::ORIGIN_AUTHORITATIVE,
+            None,
+            crate::session::session_lifecycle_store::PaneBinding {
+                terminal_id: "bfca9a32".to_string(),
+                working_dir: None,
+                page_id: "default".to_string(),
+                zone_index: 0,
+                title: None,
+            },
+        ),
         carried: TranscriptCopy {
             path: std::path::PathBuf::new(),
             main: session_carry::MainCarry::Copied,

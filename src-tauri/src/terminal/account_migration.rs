@@ -2277,6 +2277,28 @@ pub(crate) fn spawn_resumed_pane(
             spec.resource_override,
         )
         .map_err(String::from)?;
+    // Every caller (the account migration, the resume door, the respawn
+    // receiver) re-opens an EXISTING session on a pane it creates, which the
+    // ordinary open leaves unmarked. The pane was spawned for this session, so
+    // the session's own spawn facts stand as the pane's donor facts (review
+    // r11 A9, r12 A1). Belt and braces (review r13 A3): the spawn seam has
+    // already marked it, because this argv names the id with `--resume`
+    // (`pinned_from_argv`); repeating the mark here keeps the three respawn
+    // paths' donor independent of the seam's argv parse, and is a no-op that
+    // returns true when the seam's mark stands.
+    {
+        use tauri::Manager;
+        if let Some(store) = app
+            .try_state::<std::sync::Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+        {
+            crate::commands::terminal::mark_spawned_pane_native(
+                store.inner(),
+                spec.claude_session_id,
+                &terminal_id,
+                "spawn_resumed_pane",
+            );
+        }
+    }
     let created_at_ms = terminal_manager
         .get(&terminal_id)
         .and_then(|session| i64::try_from(session.info().created_at).ok());
@@ -2806,12 +2828,21 @@ pub(crate) fn target_is_current_account(dst: &str, src: &str) -> bool {
 ///
 /// Built like the binder's own re-bind
 /// ([`TerminalSessionRecord::bound_to_pane`]): only pane-scoped fields carry
-/// over (terminal, working dir, placement, title, and the pane's provider,
-/// tenant, bypass flag and spawn-time device default). Everything that
-/// belongs to the OLD session (its name, coord handle, task run, finish /
-/// wind-down / restore stamps, account label) is unset: copying it marked the
-/// new id finished when the old one was, which dropped it from restore and
-/// let a drained runner wind it down (round-12 review W2).
+/// over (terminal, working dir, placement, title, and the pane's provider and
+/// bypass flag). Everything that belongs to the OLD session (its name, coord
+/// handle, task run, finish / wind-down / restore stamps, account label) is
+/// unset: copying it marked the new id finished when the old one was, which
+/// dropped it from restore and let a drained runner wind it down (round-12
+/// review W2).
+///
+/// Nor are the spawn facts copied — `tenant_id` and `spawn_device_default`
+/// (review r11 A1). `record` may be a RESUMED session's, whose facts are its
+/// own spawn's, not the pane's: copied onto a brand-new provider id they
+/// would make it a donor of another session's tenant to the pane's next id,
+/// and over an EXISTING provider record they would overwrite its tenant. The
+/// correction is opened through `record_open` carrying neither, so a
+/// brand-new id fills them from the pane's donors and an existing one keeps
+/// what it has.
 fn rebound_record(
     record: &TerminalSessionRecord,
     sid: &str,
@@ -2820,9 +2851,7 @@ fn rebound_record(
 ) -> TerminalSessionRecord {
     TerminalSessionRecord {
         provider: record.provider.clone(),
-        tenant_id: record.tenant_id.clone(),
         bypass_permissions: record.bypass_permissions,
-        spawn_device_default: record.spawn_device_default.clone(),
         ..TerminalSessionRecord::bound_to_pane(
             sid,
             config_dir,
@@ -3523,6 +3552,14 @@ async fn confirm_migration(
             dst_config_dir: dst_config_dir.to_string(),
             claude_session_id: record.claude_session_id.clone(),
             new_terminal_id: new_terminal_id.clone(),
+            // The record AFTER the respawn — it names `new_terminal_id`, so
+            // the owner read sees the resumed pane's data plane — falling
+            // back to the one re-read under the guard (step 1c), never the
+            // caller's older copy. Its owner is read when the stall is
+            // reported, off the async runtime.
+            owner_record: store
+                .get(&record.claude_session_id)
+                .unwrap_or_else(|| current_record.clone()),
             carried: carried.clone(),
             auto_continue,
         },
@@ -4359,6 +4396,39 @@ mod tests {
         assert!(
             spawn.contains("followup_claim,"),
             "the follow-up receives the claim"
+        );
+    }
+
+    /// Review r9 A5: the stall finding's owner record is read AFTER the
+    /// respawn — from the store, by the session's id, so it names the new
+    /// pane's terminal — and falls back to the record re-read under the
+    /// guard, never the caller's older copy.
+    ///
+    /// Mutation checks: passing `current_record` (or `record`) straight
+    /// through, or reading the store before the respawn's outcome is known,
+    /// fails it.
+    #[test]
+    fn the_stall_owner_is_the_record_read_after_the_respawn() {
+        let body = source_between("\nasync fn confirm_migration(", "\nfn outcome_result(");
+        let outcome = body
+            .find("let new_terminal_id = match outcome_result(")
+            .expect("the respawn's outcome");
+        let spawn = body
+            .find("followup::spawn_post_migration(")
+            .expect("the follow-up");
+        let owner = body
+            .get(spawn..)
+            .expect("a char boundary")
+            .split_once("owner_record: ")
+            .expect("the owner record")
+            .1;
+        let owner = owner.get(..owner.find("),").expect("its end") + 1).unwrap();
+        assert!(outcome < spawn, "read after the respawn resolved");
+        let compact: String = owner.split_whitespace().collect();
+        assert_eq!(
+            compact,
+            "store.get(&record.claude_session_id).unwrap_or_else(||current_record.clone())",
+            "the post-respawn store read, falling back to the guarded re-read"
         );
     }
 
@@ -6003,10 +6073,207 @@ mod tests {
         assert_eq!(r.restored_from_boot_at, None);
         assert_eq!(r.account_label, None);
         assert_eq!(r.confirmed_at, Some(20));
-        assert_eq!(r.tenant_id.as_deref(), Some("tenant-a"), "pane-scoped");
+        assert_eq!(
+            r.tenant_id, None,
+            "a spawn fact: filled from the pane's donors"
+        );
+        assert_eq!(
+            r.spawn_device_default, None,
+            "a spawn fact, like the tenant"
+        );
         assert_eq!(r.bypass_permissions, Some(true), "pane-scoped");
         assert_eq!(r.working_dir.as_deref(), Some("D:/w"));
         assert_eq!(r.title.as_deref(), Some("t"));
+    }
+
+    /// Review r11 A1: a `Rebound` correction built from a RESUMED session's
+    /// record does not carry that session's spawn facts onto the provider's
+    /// id. The pane: its native pin P (chose B, spawned under A) and the
+    /// resumed record X (chose C, default D, re-opened on the pane, so not a
+    /// donor). The correction for the provider's id Y, opened through
+    /// `record_open` as `commit_correction` opens it, fills B and A from the
+    /// pane's donor, and Y's later `/clear` successor reads B as well. An
+    /// EXISTING provider record keeps its own tenant.
+    ///
+    /// Mutation check: copying `tenant_id` / `spawn_device_default` in
+    /// `rebound_record` again stamps Y with C (a donor of C to its `/clear`
+    /// successor) and overwrites the existing record's tenant — every
+    /// assertion on B fails.
+    #[test]
+    fn a_rebound_correction_takes_the_panes_facts_not_the_resumed_sessions() {
+        // The successor's open reaches `settings::load_settings_full`; hold
+        // an isolated ambient for the whole test so it never reads the
+        // operator's real settings.
+        let _amb = crate::test_env::isolated_ambient();
+        use crate::session::session_lifecycle_store::{
+            SessionLifecycleStore, SpawnDeviceDefault, SuccessorOutcome,
+        };
+        let sdd = |t: &str| SpawnDeviceDefault {
+            tenant_id: Some(t.to_string()),
+            unresolvable: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        // X existed before this pane: opened elsewhere, then closed.
+        let mut x = session_record("x-sid", "t-old", Some("C:/a"));
+        x.tenant_id = Some("tenant-c".to_string());
+        x.spawn_device_default = Some(sdd("tenant-d"));
+        store.record_open(x);
+        store.record_close("x-sid", "exited");
+        // The pane's own pin, confirmed, then X resumed into it and confirmed.
+        let mut pin = session_record("pin-sid", "t-pane", Some("C:/a"));
+        pin.tenant_id = Some("tenant-b".to_string());
+        pin.spawn_device_default = Some(sdd("tenant-a"));
+        pin.confirmed_at = Some(1);
+        store.record_open(pin);
+        store.record_open(session_record("x-sid", "t-pane", Some("C:/a")));
+        store.confirm_session("x-sid");
+        let resumed = store.get("x-sid").unwrap();
+        assert_eq!(
+            (resumed.terminal_id.as_str(), resumed.tenant_id.as_deref()),
+            ("t-pane", Some("tenant-c"))
+        );
+
+        // The correction for the provider's id Y, as `commit_correction`
+        // writes it.
+        let correction = rebound_record(&resumed, "y-sid", "C:/b", Some(10));
+        store.record_open(correction);
+        let y = store.get("y-sid").unwrap();
+        assert_eq!(
+            y.tenant_id.as_deref(),
+            Some("tenant-b"),
+            "the pane's tenant"
+        );
+        assert_eq!(y.spawn_device_default, Some(sdd("tenant-a")));
+
+        // Y's `/clear` successor.
+        let mut succ = session_record("succ-sid", "t-pane", Some("C:/b"));
+        succ.confirmed_at = Some(11);
+        assert!(matches!(
+            store.open_successor_if_unchanged("y-sid", succ, None),
+            SuccessorOutcome::Opened(_)
+        ));
+        assert_eq!(
+            store.get("succ-sid").unwrap().tenant_id.as_deref(),
+            Some("tenant-b"),
+            "Y's successor reads B"
+        );
+
+        // An EXISTING provider record keeps the tenant it has.
+        let mut existing = session_record("z-sid", "t-z", Some("C:/b"));
+        existing.tenant_id = Some("tenant-z".to_string());
+        store.record_open(existing);
+        store.record_open(rebound_record(&resumed, "z-sid", "C:/b", Some(12)));
+        assert_eq!(
+            store.get("z-sid").unwrap().tenant_id.as_deref(),
+            Some("tenant-z")
+        );
+    }
+
+    /// Review r11 A9, r12 A1: every runner spawn of a pane FOR an existing
+    /// session — the account migration, the resume door, the respawn
+    /// receiver, all through `spawn_resumed_pane` — re-opens the session's
+    /// EXISTING record on the new pane and marks it that pane's donor, so a
+    /// `/clear` there inherits the session's facts. The store half runs the
+    /// door's own writes: the pinned open the capture hint makes on the new
+    /// pane (no donor yet), then the mark `spawn_resumed_pane` makes. The
+    /// wiring half: `spawn_resumed_pane` marks the pane it just created, and
+    /// each of the three paths spawns through it.
+    ///
+    /// Mutation checks: dropping the mark from `spawn_resumed_pane` fails the
+    /// source assertion; a mark that does not mark leaves the `/clear`
+    /// successor with no tenant and no default; a door that spawned its pane
+    /// some other way fails the caller assertions.
+    #[test]
+    fn a_pane_spawned_for_an_existing_session_makes_it_the_panes_donor() {
+        let _amb = crate::test_env::isolated_ambient();
+        use crate::session::session_lifecycle_store::{SessionLifecycleStore, SpawnDeviceDefault};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let mut x = session_record("x-sid", "t-old", Some("C:/a"));
+        x.tenant_id = Some("tenant-c".to_string());
+        x.spawn_device_default = Some(SpawnDeviceDefault {
+            tenant_id: Some("tenant-d".to_string()),
+            unresolvable: false,
+        });
+        store.record_open(x);
+        // The resume door's pinned open on the pane it created (the capture
+        // hint's `claude_session_id`).
+        crate::commands::terminal::record_pinned_session_open(
+            &store,
+            "x-sid".to_string(),
+            "t-new".to_string(),
+            Some("C:/b".to_string()),
+            "D:\\qontinui-root".to_string(),
+            "resumed".to_string(),
+            "default".to_string(),
+            0,
+            crate::session::session_lifecycle_store::DEFAULT_PROVIDER.to_string(),
+            None,
+        );
+        assert_eq!(
+            store.get("x-sid").unwrap().pane_native_terminal,
+            None,
+            "the re-open alone makes no donor"
+        );
+        assert!(crate::commands::terminal::mark_spawned_pane_native(
+            &store, "x-sid", "t-new", "test"
+        ));
+        assert!(
+            !crate::commands::terminal::mark_spawned_pane_native(&store, "x-sid", "t-old", "test"),
+            "only the terminal it is open on"
+        );
+        // A `/clear` on the new pane: a brand-new id there.
+        store.record_open(session_record("after-clear", "t-new", None));
+        let successor = store.get("after-clear").unwrap();
+        assert_eq!(
+            (
+                successor.tenant_id.as_deref(),
+                successor
+                    .spawn_device_default
+                    .as_ref()
+                    .and_then(|d| d.tenant_id.as_deref()),
+            ),
+            (Some("tenant-c"), Some("tenant-d")),
+            "the /clear successor inherits the session's facts"
+        );
+
+        let body = source_between(
+            "\npub(crate) fn spawn_resumed_pane(",
+            "\n/// The full PTY-child argv of the `--resume` respawn.",
+        );
+        let spawned = body
+            .find("create_tracked_terminal_session_backend(")
+            .expect("the spawn");
+        let marked = body
+            .find(
+                "crate::commands::terminal::mark_spawned_pane_native(
+                store.inner(),
+                spec.claude_session_id,
+                &terminal_id,
+                \"spawn_resumed_pane\",
+            );",
+            )
+            .expect("spawn_resumed_pane marks the session the new pane's donor");
+        assert!(spawned < marked, "marked after the pane exists");
+
+        let migration = source_between(
+            "\n    async fn spawn_with(",
+            "\nimpl super::respawn_liveness::RespawnEffects",
+        );
+        assert!(
+            migration.contains("let pane = spawn_resumed_pane("),
+            "the migration"
+        );
+        for (path, src) in [
+            ("resume_door.rs", include_str!("../session/resume_door.rs")),
+            ("respawn.rs", include_str!("../session/respawn.rs")),
+        ] {
+            assert!(
+                src.contains("crate::terminal::account_migration::spawn_resumed_pane("),
+                "{path} spawns through spawn_resumed_pane"
+            );
+        }
     }
 
     /// Round-12 W1: on the automatic path an identity refusal is reported

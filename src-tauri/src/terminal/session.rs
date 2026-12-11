@@ -3921,6 +3921,10 @@ impl TerminalSession {
         use tauri::Manager;
 
         // 1 + 2. Pin the child's session identity and inject it as env.
+        // Whether the spawn's argv NAMED the id (`--resume <id>` /
+        // `--session-id <id>`) rather than this seam minting it: a pane
+        // spawned to run a named session is that session's own (step 4).
+        let pinned_from_argv = Self::explicit_session_id_from(cmd).is_some();
         let pinned = Self::pin_child_session_identity(cmd, terminal_id);
         // The identity shim's confirmation POST targets the runner loopback on
         // this port. Inject it even when install-interception is OFF so the
@@ -4094,6 +4098,19 @@ impl TerminalSession {
                 crate::session::session_lifecycle_store::DEFAULT_PROVIDER.to_string(),
                 None,
             );
+            // An id the argv named may be an EXISTING session's, re-opened
+            // here — which the ordinary open leaves unmarked. The pane was
+            // spawned for this session, so the session's own spawn facts stand
+            // as the pane's: mark it the pane's donor (review r12 A1). A
+            // minted pin is a brand-new record the open already marked.
+            if pinned_from_argv {
+                crate::commands::terminal::mark_spawned_pane_native(
+                    store.inner(),
+                    &pinned,
+                    terminal_id,
+                    "spawn seam (argv-named id)",
+                );
+            }
             info!(
                 terminal_id = %terminal_id,
                 session_id = %pinned,
@@ -8684,6 +8701,36 @@ pub(crate) mod tests {
             TerminalSession::explicit_session_id_from(&cmd),
             Some("abc-123".to_string())
         );
+    }
+
+    /// Review r12 A1: a pane whose spawn argv NAMES its session id (`--resume
+    /// <id>`, `--session-id <id>`) was spawned for that session, so the seam
+    /// marks the session the pane's donor after its pinned open — the id may
+    /// be an EXISTING session's re-opened record, which the open alone leaves
+    /// unmarked. A minted pin is not marked here (its brand-new record already
+    /// is), and nothing in the seam marks an id typed later into the pane's
+    /// shell. The store half is
+    /// `account_migration::tests::a_pane_spawned_for_an_existing_session_makes_it_the_panes_donor`.
+    ///
+    /// Mutation checks: dropping the mark, or marking before the open, or
+    /// deciding `pinned_from_argv` after the pin (which always names an id)
+    /// fails it.
+    #[test]
+    fn the_seam_marks_an_argv_named_session_its_panes_donor() {
+        const SRC: &str = include_str!("session.rs");
+        let from = SRC.find("\n    fn apply_identity_seam(").expect("the seam");
+        let body = &SRC[from..];
+        let body = &body[..body
+            .find("\n    fn pin_child_session_identity(")
+            .expect("end marker")];
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let decided = at("let pinned_from_argv = Self::explicit_session_id_from(cmd).is_some();");
+        let pinned = at("let pinned = Self::pin_child_session_identity(cmd, terminal_id);");
+        let opened = at("crate::commands::terminal::record_pinned_session_open(");
+        let gated = at("if pinned_from_argv {");
+        let marked = at("crate::commands::terminal::mark_spawned_pane_native(");
+        assert!(decided < pinned, "decided from the argv, before the pin");
+        assert!(opened < gated && gated < marked, "marked after the open");
     }
 
     #[test]

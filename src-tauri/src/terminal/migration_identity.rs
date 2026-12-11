@@ -170,7 +170,8 @@ pub fn decide_migration_identity(
     // One process, one identity: the SAME file read twice (one config dir
     // reached under two spellings — the discovery sweep dedups by exact path,
     // which is case-sensitive while a Windows path is not) is one row, not
-    // two (on Windows; off it `same_config_path` is text). Only an exact
+    // two (on Windows; off it `same_config_path` is case-sensitive `Path`
+    // equality). Only an exact
     // repeat collapses — same pid, same id, same account; one pid with two
     // DIFFERENT ids (or accounts) stays ambiguous.
     let mut valid_pane: Vec<&RegistryRow> = Vec::new();

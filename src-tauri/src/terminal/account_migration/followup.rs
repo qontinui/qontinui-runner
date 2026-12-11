@@ -110,6 +110,13 @@ pub(crate) struct PostMigration {
     pub dst_config_dir: String,
     pub claude_session_id: String,
     pub new_terminal_id: String,
+    /// The session's lifecycle record as read AFTER the respawn (it names
+    /// `new_terminal_id`), else as re-read under the migration's guard. The
+    /// stall finding files under its owner
+    /// ([`crate::session::duplicate_hosts::read_session_owner`]: the tenant
+    /// the session-info report expects for it), read when the stall is
+    /// reported — never the pin read now.
+    pub owner_record: crate::session::session_lifecycle_store::TerminalSessionRecord,
     /// The carry's record: where the tail rescue reads and writes, and the
     /// offset it starts at.
     pub carried: TranscriptCopy,
@@ -886,7 +893,8 @@ async fn report_stalled(
             &line,
             esc_sent,
         ),
-        &p.claude_session_id,
+        p.claude_session_id.clone(),
+        Some(p.owner_record.clone()),
         "account migration stall",
     )
     .await;

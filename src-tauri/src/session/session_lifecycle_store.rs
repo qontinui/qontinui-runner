@@ -460,19 +460,98 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// Whether `occupant` — an open record keyed by the id a re-key or a
+/// successor re-bind is about to write — may be EVICTED instead of refusing
+/// the write as occupied. The one rule for both evicting paths
+/// ([`SessionLifecycleStore::rekey_identity_over_dead_pane_if_unchanged`],
+/// [`SessionLifecycleStore::open_successor_if_unchanged`]), checked under the
+/// store's lock. All of:
+///
+/// - it is open on exactly `dead_terminal_id`, a non-blank terminal the
+///   caller found absent from its live set (a blank one is a record held for
+///   an account choice, detached from any pane — never gone);
+/// - it carries no `task_run_id`: a Phase-2 orchestration worker's record
+///   sits on its task run id, which no live-terminal set lists — absence from
+///   one says nothing about the worker;
+/// - THIS process never bound it to a terminal or matched it by id
+///   (`bound_by_this_process` false — see
+///   [`SessionLifecycleStore::bound_by_this_process`]): it is a leftover the
+///   PRIOR process left. A record this process opened or re-asserted with
+///   a non-blank terminal (`record_open`, a successor open), re-keyed, re-terminaled
+///   (`rebind_terminal`), or that the liveness poll found alive ON ITS OWN
+///   terminal id, is never evicted, so a live set that missed such a pane
+///   cannot evict its record. The membership is held in memory for the
+///   process, not compared on the wall clock, so a clock step does not move
+///   it. Two writes deliberately do NOT count: the poll's
+///   `(page_id, title, working_dir)` fallback KeepAlive (that match is some
+///   tab sharing the record's triple — a restored tab named after it — not
+///   the record's own terminal), and the boot restore's
+///   `mark_restore_pending` (it stamps the record without binding it). A
+///   restored session's record is therefore still evictable onto the pane
+///   that runs it, which is the hookless-restore convergence the eviction
+///   exists for; [`inherit_session_fields`] carries this boot's restore
+///   stamps across so the restore census and the verified-resume promotion
+///   still see it. This is checked under the store's lock, so it is also the
+///   write's re-check of the caller's read: a record bound since is refused.
+pub(crate) fn evictable_dead_occupant(
+    occupant: &TerminalSessionRecord,
+    dead_terminal_id: Option<&str>,
+    bound_by_this_process: bool,
+) -> bool {
+    dead_terminal_id.is_some_and(|dead| {
+        !dead.trim().is_empty() && occupant.state == "open" && occupant.terminal_id == dead
+    }) && occupant.task_run_id.is_none()
+        && !bound_by_this_process
+}
+
 /// Carry a session's own fields from `occupant` — a record keyed by the same
 /// session id, left on a pane that no longer exists — onto `rec`, the record
-/// re-keyed to that id over it ([`SessionLifecycleStore::rekey_where`]).
+/// written to that id over it ([`SessionLifecycleStore::rekey_where`],
+/// [`SessionLifecycleStore::open_successor_if_unchanged`]). The ONE eviction
+/// carry, so every path that replaces such a record agrees.
 ///
 /// The occupant is the session's earlier record, so what belongs to the
-/// SESSION (its name, fleet handle, tenant, task run, gate continuation and
-/// first-open time) comes from it when it has a value; what belongs to the
-/// PANE (terminal, page, zone, title, account, grade) stays `rec`'s. Without
-/// this the eviction would drop a continuation's gate identity, and the
-/// session could no longer report it.
+/// SESSION comes from it when it has a value: its name, fleet handle, tenant,
+/// gate continuation, first-open time, adoption provenance, and its finish
+/// (`finished_at` with `finish_reason`, `finish_synced`,
+/// `finish_coord_session_id`, `finish_coord_readdressed`, carried as one
+/// group). The finish is carried for the same reason the other paths keep it:
+/// re-opening a CLOSED record under the id (`open_locked`'s merge — the
+/// SessionStart hook, the closed-occupant arm of a successor re-bind) leaves
+/// it in place, and only an explicit unmark
+/// ([`SessionLifecycleStore::set_finished`] with `None`) clears it. Dropping
+/// it here alone would make a resumed finished session's state depend on
+/// which path bound it, and leave coord saying finished with no unmark sent.
+///
+/// The session's spawn-time device default is carried too (when the occupant
+/// has one, over whatever the new pane's seam set): it is set once, at the
+/// session's own spawn, and a re-open keeps it. The eviction arm then opens
+/// the record with [`PaneInherit::Never`], so an occupant that recorded NO
+/// default (or no tenant) stays without one rather than taking the live
+/// pane's through `open_locked`'s W-B inherit — as the closed-occupant arm,
+/// which re-opens an existing record, also leaves it.
+///
+/// Restore stamps follow the boot they belong to. When the occupant's
+/// `restored_from_boot_at` is THIS boot's (`>= boot_ms`), this process is
+/// restoring the session and the pane `rec` sits on is the restore's own tab
+/// (or the pane the operator resumed it in): `restored_from_boot_at`,
+/// `restore_tier` and `restore_pending_at` are carried, so the restore census
+/// ([`crate::session::restore_census::observe_restored`]) still lists the
+/// session and the verified resume's
+/// [`SessionLifecycleStore::clear_restore_pending`] can still promote its
+/// tier. A PRIOR boot's restore stamps record a restore of a run that is over
+/// and are not carried.
+///
+/// What belongs to the PANE (terminal, page, zone, title, account, grade,
+/// the wind-down stamps) stays `rec`'s. `task_run_id` is never carried: an
+/// occupant carrying one is never evicted ([`evictable_dead_occupant`]), and
+/// a PTY pane's record must not gain a worker's task run. Without this carry
+/// the eviction would drop a continuation's gate identity, and the session
+/// could no longer report it.
 pub(crate) fn inherit_session_fields(
     rec: &mut TerminalSessionRecord,
     occupant: &TerminalSessionRecord,
+    boot_ms: i64,
 ) {
     fn prefer<T: Clone>(slot: &mut Option<T>, from: &Option<T>) {
         if from.is_some() {
@@ -483,13 +562,32 @@ pub(crate) fn inherit_session_fields(
     prefer(&mut rec.name_source, &occupant.name_source);
     prefer(&mut rec.handle, &occupant.handle);
     prefer(&mut rec.tenant_id, &occupant.tenant_id);
-    prefer(&mut rec.task_run_id, &occupant.task_run_id);
     prefer(&mut rec.gate_id, &occupant.gate_id);
     prefer(
         &mut rec.gate_consuming_device_id,
         &occupant.gate_consuming_device_id,
     );
     prefer(&mut rec.gate_bound_boot_ms, &occupant.gate_bound_boot_ms);
+    prefer(&mut rec.adopted_from, &occupant.adopted_from);
+    prefer(
+        &mut rec.spawn_device_default,
+        &occupant.spawn_device_default,
+    );
+    if occupant
+        .restored_from_boot_at
+        .is_some_and(|at| at >= boot_ms)
+    {
+        rec.restored_from_boot_at = occupant.restored_from_boot_at;
+        rec.restore_tier = occupant.restore_tier.clone();
+        rec.restore_pending_at = occupant.restore_pending_at;
+    }
+    if occupant.finished_at.is_some() {
+        rec.finished_at = occupant.finished_at;
+        rec.finish_reason = occupant.finish_reason.clone();
+        rec.finish_synced = occupant.finish_synced;
+        rec.finish_coord_session_id = occupant.finish_coord_session_id;
+        rec.finish_coord_readdressed = occupant.finish_coord_readdressed;
+    }
     rec.opened_at = rec.opened_at.min(occupant.opened_at);
 }
 
@@ -1049,6 +1147,39 @@ pub struct TerminalSessionRecord {
     /// re-record nor a restore re-spawn overwrites it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_device_default: Option<SpawnDeviceDefault>,
+    /// The terminal whose PANE this record's spawn facts (`tenant_id`,
+    /// `spawn_device_default`) are — the mark that makes it a DONOR to
+    /// [`SessionLifecycleStore::open_locked`]'s W-B inherit for a new id on
+    /// that terminal. Set on a record opened BRAND-NEW on the terminal
+    /// through the ordinary open (the spawn seam's pin, a hook row, a binder
+    /// row, a `/clear` successor — each carried the pane's facts or inherited
+    /// them there), carried by a non-evicting re-key (the pin renamed to the
+    /// id the pane's `claude` runs), and set by
+    /// [`SessionLifecycleStore::mark_pane_native`] on an EXISTING session's
+    /// record re-opened on a pane the runner created to run it: the pane was
+    /// spawned for this session, so the session's own spawn facts stand as
+    /// the pane's. Those panes are exactly the ones `spawn_resumed_pane`
+    /// creates (the account migration's respawn, the resume door, the respawn
+    /// receiver), a pane whose spawn argv names the id (the spawn seam), and
+    /// the tab the frontend creates for the session and types the resume
+    /// into, noted as created for it before the typing
+    /// ([`SessionLifecycleStore::note_pane_created_for`]: the boot restore's
+    /// cold `claude --resume`, Resume-in-new-tab) — marked once the session is
+    /// reported running there by its SessionStart hook (the intended sender
+    /// of a route that takes no credential) or by the verified-resume
+    /// re-assert. NOT marked: a resume typed into any other tab (a
+    /// zone-profile resume into the tab its zone holds, a resume typed after
+    /// a failed restore, a shell of the operator's own), any other re-open of
+    /// the session (a capture bind, the zone backstop — on the noted tab
+    /// included), and the terminal-only restore rebind (no process of the
+    /// session runs on that pane). Cleared
+    /// on either eviction, on a `PaneInherit::Never` open, and whenever the
+    /// record opens or is re-bound onto a different terminal until one of the
+    /// marks above names it again. Persisted, so a
+    /// restart (or a holder adoption, which keeps the terminal id) keeps the
+    /// pane's donors; a record written before the field reads unmarked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_native_terminal: Option<String>,
     /// The harness id this session was ADOPTED FROM — the session that most
     /// recently started on the same terminal
     /// ([`SessionLifecycleStore::latest_open_on_terminal`]) when the provider's
@@ -1330,6 +1461,59 @@ impl TerminalSessionRecord {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
+            pane_native_terminal: None,
+        }
+    }
+}
+
+/// Whether [`SessionLifecycleStore::open_locked`] lets a brand-new record
+/// take the pane's spawn facts from the open records already on its terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneInherit {
+    /// The ordinary open: a BRAND-NEW id on a pane inherits from that pane's
+    /// donors (`pane_native_terminal` naming it) — nothing when the donors
+    /// carrying a tenant disagree, else each field every donor carrying it
+    /// agrees on — and becomes a donor itself. An existing record never
+    /// inherits, and keeps its mark only while it stays on the marked
+    /// terminal.
+    FromPane,
+    /// Never: the record carries its own session's facts (the dead-pane
+    /// eviction arm, after [`inherit_session_fields`]).
+    Never,
+}
+
+/// What the `Some`s among a set of donor values say: none carries one, they
+/// all carry the same one, or two disagree. Order-independent, so a HashMap
+/// walk is deterministic through it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Agreement<T> {
+    None,
+    Agree(T),
+    Disagree,
+}
+
+impl<T: PartialEq + Clone> Agreement<T> {
+    fn of<'a>(values: impl Iterator<Item = Option<&'a T>>) -> Self
+    where
+        T: 'a,
+    {
+        let mut agreed: Option<&T> = None;
+        for v in values.flatten() {
+            match agreed {
+                None => agreed = Some(v),
+                Some(a) if a == v => {}
+                Some(_) => return Agreement::Disagree,
+            }
+        }
+        agreed.map_or(Agreement::None, |a| Agreement::Agree(a.clone()))
+    }
+
+    /// The agreed value; `None` for no carrier or a disagreement.
+    fn value(self) -> Option<T> {
+        match self {
+            Agreement::Agree(v) => Some(v),
+            Agreement::None | Agreement::Disagree => None,
         }
     }
 }
@@ -1565,6 +1749,25 @@ pub struct SessionLifecycleStore {
     /// this same lock, so a late delivery cannot land its `Finished` after a
     /// concurrent unmark's `working` either.
     finish_forward: Mutex<()>,
+    /// Session ids THIS process bound to a terminal or matched by id — the
+    /// line [`evictable_dead_occupant`] draws between "this process's record"
+    /// and "a prior-boot leftover". In memory on purpose: it is a fact about
+    /// this process, so it needs no persistence and no wall-clock comparison.
+    /// Written only while the map lock is held (lock order: map, then this).
+    /// See [`Self::bound_by_this_process`].
+    bound_this_process: Mutex<HashSet<String>>,
+    /// The pane the frontend CREATED to run a session, per Claude session —
+    /// the boot restore's and Resume-in-new-tab's new tab, noted before the
+    /// resume is typed into it
+    /// ([`Self::note_pane_created_for`]). The one proof that a resume's pane
+    /// is the session's own (review r13 A1): a restore marker names no pane,
+    /// and a capture bind or a zone backstop can re-open the session on any
+    /// tab. Keyed by session, not record, so it holds for a CLOSED record the
+    /// resume is about to re-open. In memory on purpose: the note and the
+    /// open it vouches for happen in one process. Bounded: a note is consumed
+    /// by the first mark it vouches for, and each new note drops the notes
+    /// whose tab has closed ([`Self::retain_created_panes`]).
+    created_panes: Mutex<HashMap<String, String>>,
     /// The highest `finished_at` an UNMARK cleared, per Claude session, so the
     /// next mark of that session is stamped past it ([`restamp_at`]). Without
     /// it an unmark and a re-mark inside one millisecond give the new mark the OLD stamp, and a late ACK of the old
@@ -1874,6 +2077,8 @@ impl SessionLifecycleStore {
             finish_observer: OnceLock::new(),
             boot_ms: AtomicI64::new(default_boot_ms()),
             finish_forward: Mutex::new(()),
+            bound_this_process: Mutex::new(HashSet::new()),
+            created_panes: Mutex::new(HashMap::new()),
             unmarked_stamps: Mutex::new(HashMap::new()),
             load_degraded: AtomicU8::new(DegradedLoad::encode(load_degraded)),
             snapshot_writable: AtomicBool::new(snapshot_writable),
@@ -2163,7 +2368,12 @@ impl SessionLifecycleStore {
                     return;
                 }
             };
-            let (merged, superseded) = Self::open_locked(&mut m, rec, now);
+            // A bind is the INCOMING write naming a terminal: a re-record with
+            // a blank terminal over a bound row (sticky in `open_locked`) binds
+            // nothing, so the merged record's terminal is not the test.
+            let incoming_terminal = rec.terminal_id.clone();
+            let (merged, superseded) = Self::open_locked(&mut m, rec, now, PaneInherit::FromPane);
+            self.note_bound(&merged.claude_session_id, &incoming_terminal);
             self.persist(m, &open_deltas(&merged, &superseded));
             (merged, superseded)
         };
@@ -2183,10 +2393,17 @@ impl SessionLifecycleStore {
     /// caller holds locked: returns the merged record and every sibling it
     /// superseded. The caller persists [`open_deltas`] of the two under the
     /// same lock, then calls [`Self::finish_open`].
-    fn open_locked(
+    ///
+    /// `inherit` says whether a brand-new record may take the pane's spawn
+    /// facts (see the W-B block below): [`PaneInherit::Never`] for a record
+    /// that is new to the map only because its own earlier record was just
+    /// removed (the dead-pane eviction arm), whose facts are that session's,
+    /// never the live pane's.
+    pub(super) fn open_locked(
         m: &mut HashMap<String, TerminalSessionRecord>,
         rec: TerminalSessionRecord,
         now: i64,
+        inherit: PaneInherit,
     ) -> (TerminalSessionRecord, Vec<TerminalSessionRecord>) {
         // Normalize a stray empty/whitespace-only config_dir to None: it must
         // never become a bogus `CLAUDE_CONFIG_DIR=""` on resume, and the sticky
@@ -2221,23 +2438,81 @@ impl SessionLifecycleStore {
         // `observed` bind). `confirmed_at` is `Option<i64>` (Copy) — safe to
         // read here before `rec`'s fields are moved into the entry below.
         let new_is_confirmed = rec.confirmed_at.is_some();
-        // W-B: a BRAND-NEW record binding a terminal inherits the spawn-time
-        // device default another open record on that terminal already
-        // carries. The seam records a provisional row at spawn; an account
-        // launcher then types `claude --session-id <its own id>`, whose row
-        // is the one the tenancy report reads — without this it would lose
-        // the value the spawn recorded. A record that already EXISTED (a
-        // resume/restore) never inherits: its spawn was not this terminal's.
+        // W-B: a BRAND-NEW record binding a terminal inherits the pane's
+        // spawn facts — the tenant the spawn chose (`tenant_id`) and the
+        // device default it was spawned under (`spawn_device_default`) — from
+        // the open records already on that terminal. The seam records a
+        // provisional row at spawn; an account launcher then types `claude
+        // --session-id <its own id>`, the SessionStart hook records its row, a
+        // binder re-binds, `/clear` opens a successor — and the tenancy report
+        // and the session owner read THAT row. Without this a pane spawned
+        // choosing B on a device defaulting to A would read, for every later
+        // id, "chose nothing, spawned under A" wherever the pane's coord slot
+        // names no tenant (the create window before the bind, a failed
+        // registration, a holder-adopted pane before its re-bind).
+        //
+        // DONORS (review r10 A2, r11 A3, r12 A1): only records whose facts
+        // are THIS pane's — `pane_native_terminal` naming this terminal, a
+        // PERSISTED mark, so a restart or a holder adoption (which keeps the
+        // terminal id) keeps the pane's donors — donate. That is a record
+        // opened brand-new here, and an EXISTING session's record re-opened
+        // on a pane the runner created to run it, which this open leaves
+        // unmarked and the spawn marks after it
+        // (`SessionLifecycleStore::mark_pane_native`; the field doc lists
+        // those spawns). A resume typed into a shell the runner did not
+        // create for it keeps the tenant ITS spawn chose, which says nothing
+        // about this pane: a pane whose first `claude` was a typed `claude
+        // --resume X` holds X alone once the hook's open supersedes the seam
+        // pin, and a `/clear` there must not hand X's old tenant C to the new
+        // id over the pane's own slot. A record written before the mark
+        // existed reads unmarked and donates nothing.
+        //
+        // UNANIMITY (review r9 A2/A4, r10 A1): among the donors, a field is
+        // inherited only when every donor that carries it carries the SAME
+        // value — never the first one a HashMap yields. When the donors that
+        // carry a TENANT disagree, NEITHER field is inherited: the spawn
+        // default is a device fact two sessions usually share, and handing it
+        // alone to a new id would make that id resolve, with no data plane, to
+        // a default no session there chose. Otherwise the fields are taken
+        // per field, not as a pair: the spawn row carries its tenant before
+        // `record_spawn_device_default` stamps the default, so a pane can hold
+        // a donor with the tenant alone beside one with both, and requiring
+        // the pair would make that pane inherit neither. Per field, every
+        // inherited value is one each donor carrying it agrees on, so the pair
+        // cannot contradict any donor.
+        //
+        // A record that already EXISTED (a resume/restore) never inherits: its
+        // spawn was not this terminal's. Nor does one `inherit` opts out
+        // (`PaneInherit::Never`: the dead-pane eviction arm, whose record is
+        // new to the map only because its own was just removed). Only a field
+        // the incoming record does not carry is inherited.
         let is_new_record = !m.contains_key(&rec.claude_session_id);
-        let inherited_spawn_default = if is_new_record
-            && rec.spawn_device_default.is_none()
-            && !new_terminal_id.trim().is_empty()
-        {
-            m.values()
-                .filter(|o| o.state == "open" && o.terminal_id == new_terminal_id)
-                .find_map(|o| o.spawn_device_default.clone())
+        let inherits =
+            inherit == PaneInherit::FromPane && is_new_record && !new_terminal_id.trim().is_empty();
+        let donors = || {
+            m.values().filter(|o| {
+                o.state == "open"
+                    && o.terminal_id == new_terminal_id
+                    && o.pane_native_terminal.as_deref() == Some(new_terminal_id.as_str())
+            })
+        };
+        let (inherited_tenant, inherited_spawn_default) = if inherits {
+            match Agreement::of(donors().map(|o| o.tenant_id.as_ref())) {
+                Agreement::Disagree => (None, None),
+                tenant_agreed => (
+                    rec.tenant_id
+                        .is_none()
+                        .then(|| tenant_agreed.value())
+                        .flatten(),
+                    if rec.spawn_device_default.is_none() {
+                        Agreement::of(donors().map(|o| o.spawn_device_default.as_ref())).value()
+                    } else {
+                        None
+                    },
+                ),
+            }
         } else {
-            None
+            (None, None)
         };
         let entry =
             m.entry(rec.claude_session_id.clone())
@@ -2355,6 +2630,26 @@ impl SessionLifecycleStore {
         if entry.spawn_device_default.is_none() {
             entry.spawn_device_default = rec.spawn_device_default.or(inherited_spawn_default);
         }
+        // The pane's chosen tenant, by the same unanimity (see above). Only a
+        // brand-new record that carried none computes one.
+        if entry.tenant_id.is_none() {
+            entry.tenant_id = inherited_tenant;
+        }
+        // The donor mark (`pane_native_terminal`), never taken from the
+        // incoming write: a record opened brand-new here through the ordinary
+        // open carries this pane's facts; an eviction's record (`Never`)
+        // carries its session's; an existing record keeps its mark only while
+        // it stays on the terminal the mark names (a resume onto another pane
+        // clears it).
+        entry.pane_native_terminal = match inherit {
+            PaneInherit::FromPane if inherits => Some(new_terminal_id.clone()),
+            PaneInherit::Never => None,
+            PaneInherit::FromPane if is_new_record => None,
+            PaneInherit::FromPane => entry
+                .pane_native_terminal
+                .take()
+                .filter(|t| *t == entry.terminal_id),
+        };
         // A CLOSED record re-opening (a resume under the same id) starts a
         // new run: the previous run's wind-down outcome is not this run's,
         // and leaving it would let a later close read as "wound down".
@@ -3422,6 +3717,12 @@ impl SessionLifecycleStore {
             }
             rec.terminal_id = terminal_id.to_string();
             rec.zone_index = zone_index;
+            // A record re-bound onto another terminal carries its session's
+            // facts there, not that pane's: it donates nowhere it is not
+            // marked for.
+            if rec.pane_native_terminal.as_deref() != Some(terminal_id) {
+                rec.pane_native_terminal = None;
+            }
             // A row bound to a terminal is no longer held: a held row is
             // unbound by rule ([`awaiting_account_hold`]), so a bind ends the
             // hold rather than leaving a held row contesting a terminal.
@@ -3429,6 +3730,7 @@ impl SessionLifecycleStore {
                 rec.awaiting_account_since = None;
             }
             let changed = rec.clone();
+            self.note_bound(&changed.claude_session_id, &changed.terminal_id);
             self.persist(
                 m,
                 &[LifecycleDelta::Upsert {
@@ -4727,8 +5029,12 @@ impl SessionLifecycleStore {
     /// A record already keyed by `new_id` refuses the re-key
     /// ([`RekeyOutcome::Occupied`]) unless `evict_occupant` accepts it. An
     /// evicted occupant is replaced by the re-keyed record in the same write,
-    /// which first inherits the occupant's session-scoped fields
-    /// ([`inherit_session_fields`]).
+    /// which takes the occupant's SESSION-scoped fields exactly — tenant,
+    /// spawn-time default, handle, gate binding, name and adoption provenance,
+    /// None included, over the re-keyed pin's — then the rest of the one
+    /// eviction carry ([`inherit_session_fields`]), and is no pane's donor
+    /// (`pane_native_terminal` cleared). A non-evicting re-key keeps the
+    /// record's donor mark: it is the pane's pin renamed.
     pub(crate) fn rekey_where(
         &self,
         old_id: &str,
@@ -4765,10 +5071,34 @@ impl SessionLifecycleStore {
             let evicted = if evicting { m.remove(new_id) } else { None };
             rec.claude_session_id = new_id.to_string();
             if let Some(occupant) = &evicted {
-                inherit_session_fields(&mut rec, occupant);
+                // The SESSION's own fields, exactly as its earlier record held
+                // them — None included — never the re-keyed pin's, which are
+                // the pane's (review r10 A3, r11 A7): the same result the
+                // successor eviction gives, whose successor carries none of
+                // the pane's. `inherit_session_fields` then applies the rest
+                // of the one eviction carry.
+                rec.tenant_id = occupant.tenant_id.clone();
+                rec.spawn_device_default = occupant.spawn_device_default.clone();
+                rec.handle = occupant.handle.clone();
+                rec.gate_id = occupant.gate_id.clone();
+                rec.gate_consuming_device_id = occupant.gate_consuming_device_id.clone();
+                rec.gate_bound_boot_ms = occupant.gate_bound_boot_ms;
+                rec.session_name = occupant.session_name.clone();
+                rec.name_source = occupant.name_source.clone();
+                rec.adopted_from = occupant.adopted_from.clone();
+                inherit_session_fields(&mut rec, occupant, self.boot_ms.load(Ordering::Relaxed));
+                // Its facts are the session's, not this pane's: no donor.
+                rec.pane_native_terminal = None;
             }
             mutate(&mut rec);
+            // A non-evicting re-key keeps the pin's mark (the pin renamed:
+            // still this pane's facts) only while the record stays on the
+            // terminal the mark names.
+            if rec.pane_native_terminal.as_deref() != Some(rec.terminal_id.as_str()) {
+                rec.pane_native_terminal = None;
+            }
             m.insert(new_id.to_string(), rec.clone());
+            self.note_bound(&rec.claude_session_id, &rec.terminal_id);
             self.persist(
                 m,
                 &[
@@ -5390,6 +5720,168 @@ impl SessionLifecycleStore {
         }
     }
 
+    /// Record that THIS process bound `claude_session_id` to `bound_terminal`
+    /// — the terminal the WRITE named, not the one the record ends up on. Call
+    /// with the map lock held (lock order: map, then the set). A blank
+    /// terminal (a row held for an account choice, or a re-record that reports
+    /// none) is not a bind.
+    fn note_bound(&self, claude_session_id: &str, bound_terminal: &str) {
+        if bound_terminal.trim().is_empty() {
+            return;
+        }
+        self.bound_this_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(claude_session_id.to_string());
+    }
+
+    /// The liveness poll found `claude_session_id` alive on its OWN terminal
+    /// id ([`PollTerminalMatch::Direct`]): this process has now seen the
+    /// record bound, so it is never evicted as a prior-boot leftover
+    /// ([`evictable_dead_occupant`]). The poll's `(page_id, title,
+    /// working_dir)` fallback match must NOT call this — that match is some
+    /// tab sharing the record's triple, not the record's terminal.
+    pub fn note_matched_by_id(&self, claude_session_id: &str) {
+        let _map = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on note_matched_by_id");
+                return;
+            }
+        };
+        self.bound_this_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(claude_session_id.to_string());
+    }
+
+    /// The liveness poll's KeepAlive for one record: bump `last_seen_at`
+    /// ([`Self::touch`]) and, ONLY when the record matched on its own terminal
+    /// id ([`PollTerminalMatch::Direct`]), [`Self::note_matched_by_id`]. A
+    /// `Fallback` match keeps the touch it always had and marks nothing, so a
+    /// restored tab sharing the record's `(page_id, title, working_dir)` does
+    /// not shield the record's dead pane from the eviction that converges it.
+    pub fn note_poll_keep_alive(&self, claude_session_id: &str, matched: PollTerminalMatch) {
+        self.touch(claude_session_id);
+        if matched == PollTerminalMatch::Direct {
+            self.note_matched_by_id(claude_session_id);
+        }
+    }
+
+    /// Whether THIS process bound `claude_session_id` to a terminal or matched
+    /// it by id — set by `record_open` and the successor open when the WRITE
+    /// names a non-blank terminal, a re-key (the new id), `rebind_terminal`,
+    /// and [`Self::note_matched_by_id`]. NOT by `touch` (the poll's triple
+    /// fallback also touches), `mark_restore_pending`, an identity overlay or
+    /// `restore_record_exact` (a rollback restores a record exactly as it
+    /// was, prior-boot leftover or not). Read it with the map lock held when
+    /// the answer gates a write.
+    pub(crate) fn bound_by_this_process(&self, claude_session_id: &str) -> bool {
+        self.bound_this_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(claude_session_id)
+    }
+
+    /// Note that the frontend created `terminal_id` to run
+    /// `claude_session_id` (the boot restore's or Resume-in-new-tab's new
+    /// tab), before it types the resume. A later note for the same session
+    /// replaces the earlier one. Blank ids are ignored.
+    pub fn note_pane_created_for(&self, claude_session_id: &str, terminal_id: &str) {
+        if claude_session_id.trim().is_empty() || terminal_id.trim().is_empty() {
+            return;
+        }
+        self.created_panes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(claude_session_id.to_string(), terminal_id.to_string());
+    }
+
+    /// Whether `terminal_id` is the pane the frontend noted it created to run
+    /// `claude_session_id` ([`Self::note_pane_created_for`]).
+    pub fn pane_created_for(&self, claude_session_id: &str, terminal_id: &str) -> bool {
+        self.created_panes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(claude_session_id)
+            .is_some_and(|t| t == terminal_id)
+    }
+
+    /// Drop `claude_session_id`'s created-pane note — it is consumed by the
+    /// first mark it vouched for — but only while it still names
+    /// `terminal_id`, the tab that mark was on: a newer note for another tab,
+    /// taken between the check and the mark, survives (review r15 A3). Checked
+    /// and removed under one lock.
+    pub fn forget_pane_created_for(&self, claude_session_id: &str, terminal_id: &str) {
+        let mut m = self.created_panes.lock().unwrap_or_else(|p| p.into_inner());
+        if m.get(claude_session_id).is_some_and(|t| t == terminal_id) {
+            m.remove(claude_session_id);
+        }
+    }
+
+    /// Keep only the created-pane notes whose tab `is_live` still answers
+    /// for: the note of a tab that closed before its session's open landed is
+    /// dropped by the next note. Returns how many were dropped.
+    pub fn retain_created_panes(&self, is_live: impl Fn(&str) -> bool) -> usize {
+        let mut m = self.created_panes.lock().unwrap_or_else(|p| p.into_inner());
+        let before = m.len();
+        m.retain(|_, terminal| is_live(terminal));
+        before - m.len()
+    }
+
+    /// Mark `claude_session_id`'s OPEN record on `terminal_id` as that pane's
+    /// donor (`pane_native_terminal`): the pane was spawned for this session,
+    /// so the session's own spawn facts stand as the pane's. For a spawn that
+    /// re-opens an EXISTING record on a pane it creates, which the ordinary
+    /// open leaves unmarked; the callers go through
+    /// `commands::terminal::mark_spawned_pane_native`, which logs a refusal.
+    /// No-op (no write) unless the record is open on exactly that terminal;
+    /// returns whether it is marked.
+    pub fn mark_pane_native(&self, claude_session_id: &str, terminal_id: &str) -> bool {
+        if terminal_id.trim().is_empty() {
+            return false;
+        }
+        let marked = {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on mark_pane_native");
+                    return false;
+                }
+            };
+            let Some(rec) = m.get_mut(claude_session_id) else {
+                return false;
+            };
+            if rec.state != "open" || rec.terminal_id != terminal_id {
+                return false;
+            }
+            if rec.pane_native_terminal.as_deref() == Some(terminal_id) {
+                return true;
+            }
+            rec.pane_native_terminal = Some(terminal_id.to_string());
+            let marked = rec.clone();
+            self.persist(
+                m,
+                &[LifecycleDelta::Upsert {
+                    rec: Box::new(marked.clone()),
+                }],
+            );
+            marked
+        };
+        self.snapshot_change(std::iter::once(marked));
+        true
+    }
+
+    /// Model "this record is a prior-boot leftover": tests open fixtures
+    /// through `record_open`, which marks them bound by this process.
+    #[cfg(test)]
+    pub(crate) fn forget_bound_for_test(&self, claude_session_id: &str) {
+        self.bound_this_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(claude_session_id);
+    }
+
     /// Move this store's boot line (see the `boot_ms` field) — tests model "a
     /// row this process wrote after it booted" with it.
     #[cfg(test)]
@@ -5474,6 +5966,13 @@ impl SessionLifecycleStore {
                     now - rec.last_seen_at <= OPEN_STALE_MS
                 }
             });
+            // The bound-by-this-process marks follow the records: an id with
+            // no record left (pruned here, or removed earlier) has nothing to
+            // protect, and the set must not grow for the process's life.
+            self.bound_this_process
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|id| m.contains_key(id));
             if m.len() == before {
                 return; // nothing pruned — skip the write
             }
@@ -5760,6 +6259,13 @@ impl SessionLifecycleStore {
             );
         }
         *m = fresh;
+        // The process-scoped bound marks describe the map being replaced; the
+        // reloaded records start unmarked (the donor mark lives on each
+        // record and reloads with it).
+        self.bound_this_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let count = m.len();
         if !writable {
             // The snapshot's read failed and could not be preserved: never
@@ -7898,6 +8404,7 @@ pub(crate) fn test_open_record(id: &str) -> TerminalSessionRecord {
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        pane_native_terminal: None,
         gate_dispatched_at: None,
     }
 }
@@ -8134,6 +8641,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }
@@ -8816,6 +9324,527 @@ mod tests {
             None,
             "a pre-existing record re-bound to the terminal is a resume, not this spawn"
         );
+    }
+
+    /// A pane row for the resolver tests below, on `term-abc`.
+    fn pane_row(id: &str, confirmed_at: Option<i64>) -> TerminalSessionRecord {
+        TerminalSessionRecord::bound_to_pane(
+            id,
+            "C:/cfg",
+            ORIGIN_AUTHORITATIVE,
+            confirmed_at,
+            PaneBinding {
+                terminal_id: "term-abc".to_string(),
+                working_dir: Some("C:/repo".to_string()),
+                page_id: "default".to_string(),
+                zone_index: 2,
+                title: None,
+            },
+        )
+    }
+
+    /// Review r7 A1 / r9 A2: a pane spawned CHOOSING tenant B on a device
+    /// whose default is A. Every later id on that single-session pane — the
+    /// SessionStart hook's row, the binder's `bound_to_pane` row, a `/clear`
+    /// successor — inherits the pane's chosen tenant B and its spawn default A
+    /// (every carrier on the pane agrees), so the session resolves to B even
+    /// where the pane's coord slot names no tenant (`None` data plane: the
+    /// create window before the bind, a failed registration, a holder-adopted
+    /// pane before its re-bind), and also where it names B.
+    ///
+    /// Mutation checks: dropping the tenant inherit leaves the hook row's
+    /// `tenant_id` None and, with no data plane, its owner resolves to A —
+    /// the stamp assertion and the `None` owner assertion fail.
+    #[test]
+    fn a_new_id_on_a_pane_spawned_for_b_resolves_b_with_or_without_a_data_plane() {
+        use crate::auth::{BindingTenantRead, TenantScope};
+        use crate::session::duplicate_hosts::{session_owner, SessionOwner};
+        const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        let (a, b) = (
+            uuid::Uuid::parse_str(A).unwrap(),
+            uuid::Uuid::parse_str(B).unwrap(),
+        );
+        let live_default_a = BindingTenantRead::Bound(a);
+        let resolves_b = |row: &TerminalSessionRecord, what: &str| {
+            assert_eq!(
+                row.tenant_id.as_deref(),
+                Some(B),
+                "{what}: the pane's tenant"
+            );
+            assert_eq!(
+                row.spawn_device_default,
+                Some(sdd(Some(A))),
+                "{what}: the pane's spawn default"
+            );
+            for data_plane in [
+                None,
+                Some(TenantScope::Owned(b)),
+                Some(TenantScope::Unresolved),
+            ] {
+                assert_eq!(
+                    session_owner(row, data_plane, live_default_a),
+                    SessionOwner::Known(b),
+                    "{what}: B with data plane {data_plane:?}, never the default A"
+                );
+            }
+        };
+
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let before = Utc::now().timestamp_millis();
+        let mut spawn_row = rec("spawn-row");
+        spawn_row.tenant_id = Some(B.to_string());
+        store.record_open(spawn_row);
+        assert!(store.record_spawn_device_default("term-abc", sdd(Some(A)), before));
+
+        // The SessionStart hook's row: a new id carrying neither.
+        store.record_open(rec("hook-row"));
+        resolves_b(&store.get("hook-row").unwrap(), "hook row");
+        // The binder's row, built by `bound_to_pane`.
+        store.record_open(pane_row("binder-row", None));
+        resolves_b(&store.get("binder-row").unwrap(), "binder row");
+        // A row bringing its own tenant keeps it.
+        let mut own = rec("own-tenant-row");
+        own.tenant_id = Some(A.to_string());
+        store.record_open(own);
+        assert_eq!(
+            store.get("own-tenant-row").unwrap().tenant_id.as_deref(),
+            Some(A)
+        );
+
+        // A `/clear` successor through the confirmed re-bind.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let before = Utc::now().timestamp_millis();
+        let mut confirmed = pane_row("pred-row", Some(1));
+        confirmed.tenant_id = Some(B.to_string());
+        store.record_open(confirmed);
+        assert!(store.record_spawn_device_default("term-abc", sdd(Some(A)), before));
+        assert!(matches!(
+            store.open_successor_if_unchanged("pred-row", pane_row("clear-succ", Some(2)), None),
+            crate::session::session_lifecycle_store::SuccessorOutcome::Opened(_)
+        ));
+        resolves_b(&store.get("clear-succ").unwrap(), "/clear successor");
+    }
+
+    /// The data plane of a real pane fixture: a `TerminalManager` pane bound
+    /// (`bind_coord_session`) to a registry row stamped `tenant` — the pane's
+    /// spawn registration — read through `coord_session_id` and the
+    /// registry's `tenant_scope_of_with` (the only injected read is the
+    /// credential store: a device bound to every tenant). Returns the scope
+    /// and the fixture's guards, which must outlive the reads.
+    fn pane_slot_data_plane(
+        tenant: uuid::Uuid,
+    ) -> (
+        Option<crate::auth::TenantScope>,
+        (crate::test_env::IsolatedAmbient, tempfile::TempDir),
+    ) {
+        let amb = crate::test_env::isolated_ambient();
+        let reg_dir = tempdir().unwrap();
+        let (registry, _outbox) = crate::session::coord_identity::tests::registry(reg_dir.path());
+        let mut spawn_intent = crate::session::coord_identity::tests::intent();
+        spawn_intent.tenant_id = Some(tenant);
+        let slot = registry
+            .register_external_with_lineage(spawn_intent, None, None)
+            .unwrap();
+        let tm = crate::terminal::TerminalManager::new();
+        let pane = std::sync::Arc::new(crate::terminal::session::tests::make_test_session_with_id(
+            "term-abc",
+        ));
+        tm.insert_for_test("term-abc", pane.clone());
+        tm.bind_coord_session(&pane, slot);
+        let data_plane = crate::commands::session_info::data_plane_scope_of_row_with(
+            tm.get("term-abc").and_then(|t| t.coord_session_id()),
+            |id| registry.tenant_scope_of_with(id, &|_| true),
+        );
+        (data_plane, (amb, reg_dir))
+    }
+
+    /// Review r8 A1 / r9 A1+A4 / r10 A1: two open, confirmed rows on one pane
+    /// that are BOTH this pane's (each opened brand-new on it, so each
+    /// donates) — P (chose B, spawned under default A) and X (chose C) — then
+    /// `/clear` opens Y.
+    ///
+    /// The donors disagree on the tenant, so by the unanimity rule Y inherits
+    /// NEITHER field, whatever order the HashMap yields them in (repeated over
+    /// fresh stores, each with its own hash seed) — not even when X's spawn
+    /// default is also A, where a per-field rule would hand Y that default
+    /// alone. Y's owner is then the pane's data plane: derived from a real
+    /// pane fixture (see [`pane_slot_data_plane`]) bound to P's registration
+    /// in B, it resolves to B, the tenancy report's answer (a typed
+    /// `claude --resume` never re-binds the slot; only the create doors bind).
+    /// With NO data plane (an unbound slot) it is not recorded — never the
+    /// default A that neither session chose.
+    ///
+    /// Mutation checks: Y's `tenant_id == None` assertion is what catches a
+    /// revived first-in-order inheritance (it stamps B or C by hash order);
+    /// a per-field rule fails the `spawn_device_default == None` assertion of
+    /// the shared-default round, and its owner resolves to A.
+    #[test]
+    fn a_clear_on_a_pane_with_two_disagreeing_donors_inherits_nothing() {
+        use crate::auth::BindingTenantRead;
+        use crate::session::duplicate_hosts::{session_owner, SessionOwner};
+        const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        const C: &str = "cccccccc-0000-4000-8000-000000000003";
+        const D: &str = "dddddddd-0000-4000-8000-000000000004";
+        let parse = |t: &str| uuid::Uuid::parse_str(t).unwrap();
+        let live_default_a = BindingTenantRead::Bound(parse(A));
+        let (slot_b, _fixture) = pane_slot_data_plane(parse(B));
+        assert_eq!(slot_b, Some(crate::auth::TenantScope::Owned(parse(B))));
+
+        for x_default in [D, A] {
+            for round in 0..16 {
+                let what = format!("X default {x_default}, round {round}");
+                let dir = tempdir().unwrap();
+                let store =
+                    SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+                let mut p = pane_row("p-row", Some(1));
+                p.tenant_id = Some(B.to_string());
+                p.spawn_device_default = Some(sdd(Some(A)));
+                store.record_open(p);
+                // X opens brand-new on the pane provisionally (a confirmed
+                // incoming would retire P as a superseded run) and its
+                // SessionStart hook then confirms it — `confirm_session`
+                // retires nothing, so both rows stay open and confirmed.
+                let mut x = rec("x-row");
+                x.tenant_id = Some(C.to_string());
+                x.spawn_device_default = Some(sdd(Some(x_default)));
+                store.record_open(x);
+                store.confirm_session("x-row");
+                for id in ["p-row", "x-row"] {
+                    let row = store.get(id).unwrap();
+                    assert_eq!(row.state, "open", "{what}: {id} open");
+                    assert!(row.confirmed_at.is_some(), "{what}: {id} confirmed");
+                }
+
+                // `/clear`: the SessionStart hook's row for the new id Y.
+                store.record_open(rec("y-row"));
+                let y = store.get("y-row").unwrap();
+                assert_eq!(
+                    y.tenant_id, None,
+                    "{what}: no tenant from disagreeing donors"
+                );
+                assert_eq!(
+                    y.spawn_device_default, None,
+                    "{what}: no spawn default either while the tenants disagree"
+                );
+                assert_eq!(
+                    session_owner(&y, slot_b, live_default_a),
+                    SessionOwner::Known(parse(B)),
+                    "{what}: Y resolves to the pane's slot, P's B"
+                );
+                assert_eq!(
+                    session_owner(&y, None, live_default_a),
+                    SessionOwner::NotRecorded,
+                    "{what}: with no data plane Y's owner is not recorded, never A"
+                );
+            }
+        }
+    }
+
+    /// Review r11 A3: the donor mark is PERSISTED. A pane's pin (B, A) is
+    /// written; a fresh store opened over the same snapshot + WAL (a runner
+    /// restart; a holder adoption keeps the terminal id) still has it as the
+    /// pane's donor, so a new id on the old terminal inherits B and A. A
+    /// record serialized without the field reads unmarked; a marked one
+    /// round-trips it. A record that moves to another terminal loses it.
+    ///
+    /// Mutation checks: making the field `#[serde(skip)]` (in-memory only)
+    /// leaves the new id with no tenant after the reopen; keeping the mark
+    /// across `rebind_terminal` fails the moved-record assertion.
+    #[test]
+    fn the_donor_mark_survives_a_reopen_and_is_lost_on_a_move() {
+        const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        {
+            let store = SessionLifecycleStore::open(path.clone()).unwrap();
+            let mut pin = rec("pin-row");
+            pin.tenant_id = Some(B.to_string());
+            pin.spawn_device_default = Some(sdd(Some(A)));
+            store.record_open(pin);
+            assert_eq!(
+                store
+                    .get("pin-row")
+                    .unwrap()
+                    .pane_native_terminal
+                    .as_deref(),
+                Some("term-abc")
+            );
+        }
+        let store = SessionLifecycleStore::open(path).unwrap();
+        assert_eq!(
+            store
+                .get("pin-row")
+                .unwrap()
+                .pane_native_terminal
+                .as_deref(),
+            Some("term-abc"),
+            "the mark reloads from disk"
+        );
+        store.record_open(rec("after-restart"));
+        let n = store.get("after-restart").unwrap();
+        assert_eq!(n.tenant_id.as_deref(), Some(B));
+        assert_eq!(n.spawn_device_default, Some(sdd(Some(A))));
+
+        // Serialization: None is not written; a record written before the
+        // field (a literal legacy row, which never had the key) reads
+        // unmarked; a marked one round-trips.
+        assert!(
+            serde_json::to_value(rec("unmarked"))
+                .unwrap()
+                .get("paneNativeTerminal")
+                .is_none(),
+            "None is not written"
+        );
+        let legacy: TerminalSessionRecord = serde_json::from_value(serde_json::json!({
+            "claudeSessionId": "legacy",
+            "pageId": "default",
+            "zoneIndex": 0,
+            "terminalId": "term-abc",
+            "openedAt": 1,
+            "lastSeenAt": 1,
+            "state": "open",
+            "tenantId": B,
+        }))
+        .unwrap();
+        assert_eq!(legacy.pane_native_terminal, None);
+        let marked = store.get("pin-row").unwrap();
+        let back: TerminalSessionRecord =
+            serde_json::from_value(serde_json::to_value(&marked).unwrap()).unwrap();
+        assert_eq!(back.pane_native_terminal.as_deref(), Some("term-abc"));
+
+        // A move clears it.
+        store.rebind_terminal("pin-row", "term-elsewhere", 2);
+        assert_eq!(store.get("pin-row").unwrap().pane_native_terminal, None);
+    }
+
+    /// Review r12 A3: `bound_this_process` is process-scoped and describes the
+    /// map it was taken over, so `reload_from_disk` — which replaces that map
+    /// — clears it, while the record (and its persisted donor mark) reloads.
+    ///
+    /// Mutation check: dropping the clear from `reload_from_disk` leaves the
+    /// reloaded record bound.
+    #[test]
+    fn a_reload_clears_the_bound_by_this_process_marks() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        store.record_open(rec("bound-row"));
+        assert!(store.bound_by_this_process("bound-row"));
+        store.reload_from_disk().unwrap();
+        let reloaded = store.get("bound-row").expect("the record reloads");
+        assert_eq!(reloaded.pane_native_terminal.as_deref(), Some("term-abc"));
+        assert!(
+            !store.bound_by_this_process("bound-row"),
+            "the bound mark does not"
+        );
+    }
+
+    /// Review r13 A1: what makes a resumed session its pane's donor is the
+    /// pane noted as CREATED to run it, never the restore marker, which names
+    /// no pane. With a fresh marker and no note, or a note naming another
+    /// pane, nothing is marked; the noted pane is. The note is keyed by
+    /// session, so it is taken for a record that is closed (or absent) when
+    /// the tab is created, and a later note replaces it.
+    ///
+    /// Mutation checks: marking on the fresh marker marks the first open;
+    /// dropping the terminal comparison marks the second; a note that needs
+    /// an open record is lost for the closed one; a mark that does not
+    /// consume the note, a consume that ignores which tab the note names, or
+    /// a retain that keeps a closed tab's note, fails the last assertions.
+    #[test]
+    fn only_the_pane_noted_as_created_for_a_session_makes_it_a_donor() {
+        // This test's store writes reach `workspace_paths::workspace_root`,
+        // which reads settings (the env-write gate refused it unguarded).
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let mark = |terminal: &str| {
+            crate::commands::terminal::mark_created_pane_native(&store, "x-sid", terminal, "test")
+        };
+        let mut x = rec("x-sid");
+        x.terminal_id = "term-old".to_string();
+        store.record_open(x);
+        store.record_close("x-sid", "exited");
+        store.note_pane_created_for("absent-sid", "term-any");
+        assert!(store.pane_created_for("absent-sid", "term-any"));
+
+        // A fresh marker on a re-opened record, with no pane noted.
+        let mut reopened = rec("x-sid");
+        reopened.terminal_id = "term-zone".to_string();
+        store.record_open(reopened);
+        store.mark_restore_pending("x-sid", true);
+        assert!(!mark("term-zone"), "a fresh marker alone marks nothing");
+        assert_eq!(store.get("x-sid").unwrap().pane_native_terminal, None);
+
+        // Noted for another pane (taken while the record was closed).
+        store.record_close("x-sid", "exited");
+        store.note_pane_created_for("x-sid", "term-created");
+        let mut on_zone = rec("x-sid");
+        on_zone.terminal_id = "term-zone".to_string();
+        store.record_open(on_zone);
+        assert!(!mark("term-zone"), "not the pane created for it");
+        assert_eq!(store.get("x-sid").unwrap().pane_native_terminal, None);
+
+        // The noted pane.
+        let mut on_created = rec("x-sid");
+        on_created.terminal_id = "term-created".to_string();
+        store.record_open(on_created);
+        assert!(mark("term-created"));
+        assert_eq!(
+            store.get("x-sid").unwrap().pane_native_terminal.as_deref(),
+            Some("term-created")
+        );
+
+        assert!(
+            !store.pane_created_for("x-sid", "term-created"),
+            "the mark consumed the note"
+        );
+
+        // A later note replaces the earlier one.
+        store.note_pane_created_for("x-sid", "term-created");
+        store.note_pane_created_for("x-sid", "term-newer");
+        assert!(!store.pane_created_for("x-sid", "term-created"));
+        assert!(store.pane_created_for("x-sid", "term-newer"));
+
+        // Consuming a note checks the tab it names (review r15 A3): a note
+        // for another tab survives; the matching one goes.
+        store.forget_pane_created_for("x-sid", "term-created");
+        assert!(
+            store.pane_created_for("x-sid", "term-newer"),
+            "another tab's note"
+        );
+        store.forget_pane_created_for("x-sid", "term-newer");
+        assert!(!store.pane_created_for("x-sid", "term-newer"));
+        store.note_pane_created_for("x-sid", "term-newer");
+
+        // A note whose tab closed is dropped (review r14 A1).
+        store.note_pane_created_for("y-sid", "term-closed");
+        assert_eq!(store.retain_created_panes(|t| t != "term-closed"), 1);
+        assert!(!store.pane_created_for("y-sid", "term-closed"));
+        assert!(store.pane_created_for("x-sid", "term-newer"));
+    }
+
+    /// Review r10 A2: a RESUMED session's re-opened record never donates —
+    /// its tenant is the one ITS spawn chose, not this pane's.
+    ///
+    /// - One row: the pane's first `claude` is a typed `claude --resume X`.
+    ///   X's existing record (chose C) re-opens on the pane confirmed, and the
+    ///   hook's open supersedes the unconfirmed seam pin (B, A). A `/clear` Y
+    ///   then has no donor: it inherits nothing and resolves through the
+    ///   pane's slot to B (not recorded without one) — never X's C.
+    /// - Two rows: the pane's own confirmed row P (B, A) stays open beside the
+    ///   resumed X. P is the only donor, so Y inherits B and A and resolves to
+    ///   B with or without the slot — the same answer as the one-row state.
+    ///
+    /// Mutation check: letting every open row donate hands Y C in the
+    /// one-row state (it outranks the slot), and disagreement — nothing — in
+    /// the two-row state; both fail.
+    #[test]
+    fn a_resumed_record_never_donates_its_tenant_to_a_new_id_on_the_pane() {
+        use crate::auth::BindingTenantRead;
+        use crate::session::duplicate_hosts::{session_owner, SessionOwner};
+        const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        const C: &str = "cccccccc-0000-4000-8000-000000000003";
+        const D: &str = "dddddddd-0000-4000-8000-000000000004";
+        let parse = |t: &str| uuid::Uuid::parse_str(t).unwrap();
+        let live_default_a = BindingTenantRead::Bound(parse(A));
+        let (slot_b, _fixture) = pane_slot_data_plane(parse(B));
+        // X as an EXISTING record: opened on an earlier pane, then closed.
+        let existing_x = |store: &SessionLifecycleStore| {
+            let mut x = rec("x-row");
+            x.terminal_id = "term-old".to_string();
+            x.tenant_id = Some(C.to_string());
+            x.spawn_device_default = Some(sdd(Some(D)));
+            store.record_open(x);
+            store.record_close("x-row", "exited");
+        };
+
+        for round in 0..8 {
+            // One row.
+            let dir = tempdir().unwrap();
+            let store =
+                SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+            existing_x(&store);
+            let mut pin = rec("pin-row");
+            pin.origin = Some(ORIGIN_AUTHORITATIVE.to_string());
+            pin.tenant_id = Some(B.to_string());
+            pin.spawn_device_default = Some(sdd(Some(A)));
+            store.record_open(pin);
+            let mut resumed = rec("x-row");
+            resumed.confirmed_at = Some(5);
+            store.record_open(resumed);
+            assert_eq!(
+                store.get("pin-row").unwrap().state,
+                "closed",
+                "round {round}"
+            );
+            let x = store.get("x-row").unwrap();
+            assert_eq!(
+                (
+                    x.state.as_str(),
+                    x.terminal_id.as_str(),
+                    x.tenant_id.as_deref()
+                ),
+                ("open", "term-abc", Some(C)),
+                "round {round}: X re-opened on the pane with its own tenant"
+            );
+            store.record_open(rec("y-row"));
+            let y = store.get("y-row").unwrap();
+            assert_eq!(
+                (y.tenant_id.as_deref(), y.spawn_device_default.as_ref()),
+                (None, None),
+                "round {round}: one row — no donor, nothing inherited"
+            );
+            assert_eq!(
+                session_owner(&y, slot_b, live_default_a),
+                SessionOwner::Known(parse(B)),
+                "round {round}: one row — the pane's slot B, never X's C"
+            );
+            assert_eq!(
+                session_owner(&y, None, live_default_a),
+                SessionOwner::NotRecorded,
+                "round {round}: one row, no slot — not recorded"
+            );
+
+            // Two rows.
+            let dir = tempdir().unwrap();
+            let store =
+                SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+            existing_x(&store);
+            let mut p = pane_row("p-row", Some(1));
+            p.tenant_id = Some(B.to_string());
+            p.spawn_device_default = Some(sdd(Some(A)));
+            store.record_open(p);
+            store.record_open(rec("x-row"));
+            store.confirm_session("x-row");
+            for id in ["p-row", "x-row"] {
+                let row = store.get(id).unwrap();
+                assert_eq!(
+                    (row.state.as_str(), row.terminal_id.as_str()),
+                    ("open", "term-abc"),
+                    "round {round}: {id}"
+                );
+            }
+            store.record_open(rec("y-row"));
+            let y = store.get("y-row").unwrap();
+            assert_eq!(
+                (y.tenant_id.as_deref(), y.spawn_device_default.clone()),
+                (Some(B), Some(sdd(Some(A)))),
+                "round {round}: two rows — only P donates"
+            );
+            for slot in [slot_b, None] {
+                assert_eq!(
+                    session_owner(&y, slot, live_default_a),
+                    SessionOwner::Known(parse(B)),
+                    "round {round}: two rows — B with slot {slot:?}"
+                );
+            }
+        }
     }
 
     /// A mutation is durable via the WAL alone — no compaction needed — and the
@@ -12948,6 +13977,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }

@@ -3868,6 +3868,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_holder_sweep_settled,
             commands::terminal::terminal_holder_sweep_status,
             commands::terminal::terminal_session_mark_restore_pending,
+            commands::terminal::terminal_session_note_created_pane,
             commands::terminal::terminal_session_mark_awaiting_account,
             commands::terminal::claude_default_config_home,
             commands::terminal::terminal_session_record_close,
@@ -5609,7 +5610,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                         poll_lifecycle_store
                                             .clear_restore_pending(&rec.claude_session_id);
                                     }
-                                    poll_lifecycle_store.touch(&rec.claude_session_id);
+                                    // Touches `last_seen_at`; only a match on
+                                    // the record's OWN terminal id also marks
+                                    // it bound by this process, which a
+                                    // dead-pane eviction respects — a
+                                    // `(page_id, title, working_dir)` fallback
+                                    // match is another tab sharing its triple.
+                                    poll_lifecycle_store.note_poll_keep_alive(
+                                        &rec.claude_session_id,
+                                        terminal_match,
+                                    );
                                     // The one liveness writer for the
                                     // `launch-failed` close rule (D3
                                     // condition 3): in memory, beside the
@@ -5771,15 +5781,19 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // it stood BEFORE this evidence was read, and writes only
                         // while a record still matches that read.
                         //
-                        // The terminal manager is re-read AFTER the store, so a
-                        // record the snapshot puts on a pane absent from that
-                        // read is on a pane that is really gone: the re-key may
-                        // evict it (a resumed pane over a dead pane's record).
+                        // The live set (open, in-flight and boot-sweep holder
+                        // panes; `None` while the sweep's census is out) is read
+                        // AFTER the store, so a pane live at the store read is
+                        // in it. A record on a pane absent from it MAY be on a
+                        // gone pane: the re-key may evict it (a resumed pane over
+                        // a dead pane's record), and the store admits that only
+                        // for a non-worker record this process never bound or
+                        // matched by id (a prior-boot leftover).
                         let pre_evidence =
                             session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                                 &poll_lifecycle_store,
                             )
-                            .with_live_terminals(poll_tm.list().into_iter().map(|i| i.id));
+                            .with_live_terminal_set(poll_tm.rebind_live_terminal_ids());
                         let provider_rows =
                             session::reconcile::compute_provider_rows(&live_ptys, &look).await;
                         let actions = if needs_reconcile {
@@ -5834,11 +5848,22 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // re-keys only UNCONFIRMED records (a confirmed one in
                         // `pre_evidence` is skipped, and the store refuses one
                         // confirmed since), so the two never act on one record.
+                        //
+                        // The same live set lets the re-bind evict a successor
+                        // id's prior-boot record left open on a gone pane (an
+                        // operator `/resume` in a confirmed pane after a
+                        // restart). Read inside the pass, AFTER its store read —
+                        // not `pre_evidence`'s set, which predates it — so a pane
+                        // live at that read is in it. The store's own rule
+                        // (`evictable_dead_occupant`) is what keeps a pane the
+                        // set cannot name from being evicted.
+                        let titles_tm = poll_tm.clone();
                         let titles_outcome = session::reconcile::refresh_titles_pass(
                             &poll_lifecycle_store,
                             &live_ptys,
                             &look,
                             &tick_registry,
+                            move || titles_tm.rebind_live_terminal_ids(),
                         )
                         .await;
                         emit_session_bound(&poll_app_handle, &titles_outcome.rebinds);
@@ -5926,7 +5951,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                             &reconcile_lifecycle_store,
                         )
-                        .with_live_terminals(reconcile_tm.list().into_iter().map(|i| i.id));
+                        .with_live_terminal_set(reconcile_tm.rebind_live_terminal_ids());
                     let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
                     let boot_look =
                         crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;

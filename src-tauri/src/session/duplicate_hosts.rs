@@ -336,9 +336,12 @@ fn describe(d: &DuplicateHost) -> String {
 
 /// Called once per (unguarded) session-lifecycle poll tick with that tick's
 /// snapshot and its ONE registry read — read on the blocking pool by the tick
-/// and shared with the binder's passes (2026-10-23 review fix 8), so this does
-/// no disk I/O. Validates, detects, warns once per new occurrence, and posts
-/// each new occurrence to coord in a detached task. Returns the verdict (for
+/// and shared with the binder's passes (2026-10-23 review fix 8), so the
+/// detection itself does no disk I/O. Validates, detects, warns once per new
+/// occurrence, and posts each new occurrence to coord in a detached task —
+/// whose owner read and credential resolution (which DO read
+/// `paired_user.json` and the token store) run on the blocking pool inside
+/// [`post_session_finding`], never on this tick. Returns the verdict (for
 /// tests/logging).
 pub fn run_duplicate_hosts_pass(
     store: &SessionLifecycleStore,
@@ -374,12 +377,16 @@ pub fn run_duplicate_hosts_pass(
         .unwrap_or_default();
     for d in fresh {
         let holders = describe(&d);
+        // The finding is the SESSION's, so it files under the session's
+        // expected tenant ([`read_session_owner`], resolved off this tick) —
+        // never the pin read now.
+        let owner_record = store.get(&d.session_id);
         tracing::warn!(
             claude_session = %d.session_id,
             holders = %holders,
             "duplicate hosts: one session is live in more than one process — the conversation has forked; nothing was closed (close the unwanted pane by hand)"
         );
-        tauri::async_runtime::spawn(post_duplicate_finding(d, holders));
+        tauri::async_runtime::spawn(post_duplicate_finding(d, holders, owner_record));
     }
     verdict
 }
@@ -389,32 +396,316 @@ pub fn run_duplicate_hosts_pass(
 /// `resource_keys`; coord's `PostFindingBody` is `deny_unknown_fields`) as
 /// `mcp_api::post_coord_mcp_drift_finding` / `coord_outside_observer::post_finding`.
 /// One attempt, 10 s, warn-and-continue.
-async fn post_duplicate_finding(d: DuplicateHost, holders: String) {
-    post_session_finding(finding_body(&d, &holders), &d.session_id, "duplicate hosts").await;
+async fn post_duplicate_finding(
+    d: DuplicateHost,
+    holders: String,
+    owner_record: Option<crate::session::session_lifecycle_store::TerminalSessionRecord>,
+) {
+    post_session_finding(
+        finding_body(&d, &holders),
+        d.session_id.clone(),
+        owner_record,
+        "duplicate hosts",
+    )
+    .await;
+}
+
+/// A session's owning tenant as [`session_owner`] resolved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionOwner {
+    /// The session's expected tenant.
+    Known(uuid::Uuid),
+    /// No leg of the expected-tenant order names a tenant: no stamp on the
+    /// row, no data-plane tenant, and no recorded, resolvable spawn default.
+    NotRecorded,
+    /// The winning leg names something that is not a uuid. Only the row's
+    /// stamp can (the other two legs are uuids by type); it is NOT a
+    /// fall-through to the next leg, because the spawn did name an owner.
+    NotAUuid,
+}
+
+impl SessionOwner {
+    fn tenant(self) -> Option<uuid::Uuid> {
+        match self {
+            SessionOwner::Known(t) => Some(t),
+            SessionOwner::NotRecorded | SessionOwner::NotAUuid => None,
+        }
+    }
+}
+
+/// The session's owning tenant: EXACTLY the tenant the session-info tenancy
+/// report expects for it ([`crate::commands::session_info::expected_tenant`],
+/// over the same three leg readers): the row's stamp, else the hosting
+/// terminal's live data-plane tenant, else the machine's default as RECORDED
+/// AT THE SPAWN and resolvable then
+/// ([`SpawnDefaultRead::compared_tenant`](crate::commands::session_info::SpawnDefaultRead::compared_tenant)).
+///
+/// What the value is: the tenant this session's coord rows are expected to
+/// carry — the one the report calls "agree" when the credential matches it.
+/// It is never the pin read now: a default switched after the spawn is not
+/// one of the legs, and `default_binding` is consulted only where the report
+/// consults it (a `Device` data plane, which presents that binding).
+///
+/// Pure: the two live reads are parameters, made by [`read_session_owner`]
+/// exactly as `read_session_tenancy` makes them.
+pub(crate) fn session_owner(
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+    data_plane: Option<crate::auth::TenantScope>,
+    default_binding: crate::auth::BindingTenantRead,
+) -> SessionOwner {
+    use crate::commands::session_info::{
+        data_plane_leg, expected_tenant, row_tenant_leg, SpawnDefaultRead,
+    };
+    let data_plane = data_plane_leg(data_plane, default_binding);
+    let spawn_default = SpawnDefaultRead::from_record(rec)
+        .compared_tenant()
+        .map(|t| t.to_string());
+    match expected_tenant(
+        row_tenant_leg(rec.tenant_id.as_deref()),
+        data_plane.tenant_id.as_deref(),
+        spawn_default.as_deref(),
+    ) {
+        None => SessionOwner::NotRecorded,
+        Some(t) => uuid::Uuid::parse_str(t).map_or(SessionOwner::NotAUuid, SessionOwner::Known),
+    }
+}
+
+/// [`session_owner`] over the live reads `read_session_tenancy` makes: the
+/// hosting terminal's data-plane scope and the default-binding probe.
+pub(crate) fn read_session_owner(
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+) -> SessionOwner {
+    use tauri::Manager;
+    let terminal_row = crate::tauri_app_handle::current()
+        .and_then(|app| {
+            app.try_state::<std::sync::Arc<crate::terminal::TerminalManager>>()
+                .and_then(|tm| tm.get(&rec.terminal_id))
+        })
+        .and_then(|t| t.coord_session_id());
+    session_owner(
+        rec,
+        crate::commands::session_info::data_plane_scope_of_row(terminal_row),
+        crate::auth::default_binding_tenant_probe(),
+    )
+}
+
+/// Why a session-keyed finding was NOT posted — logged as the LOCAL cause, so
+/// a finding withheld here never reads as coord refusing it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FindingWithheld {
+    /// The owner could not be resolved and `paired_user.json` could not be
+    /// read, so whether this device is bound to one tenant or several is
+    /// unknown (an unpaired runner, a torn file).
+    BindingsUnreadable,
+    /// The owner is known and this device holds no credential for it.
+    OwnerUnpresentable(uuid::Uuid),
+    /// The owner could not be resolved ([`SessionOwner::NotRecorded`] or
+    /// [`SessionOwner::NotAUuid`]) and the device is bound to more than one
+    /// tenant, so no credential is the session's.
+    OwnerUnknownOnMultiBound {
+        owner: SessionOwner,
+        bindings: usize,
+    },
+    /// The scope was decided and the bearer layer's own selection resolved no
+    /// credential for it (an expired single slot, an absent one).
+    NoCredential(crate::auth::NoCredential),
+}
+
+/// The device reads [`finding_credential`] decides on — injected, so every
+/// arm is testable without `paired_user.json` or a token store.
+pub(crate) struct CredentialReads<'a> {
+    /// Can this device present tenant `t`?
+    pub device_is_bound_to: &'a dyn Fn(&uuid::Uuid) -> bool,
+    /// The binding count, read ONCE; `None` = unreadable.
+    pub binding_count: Option<usize>,
+    /// The bearer layer's selection for a scope, given that same count.
+    pub bearer: &'a dyn Fn(
+        crate::auth::TenantScope,
+        Option<usize>,
+    ) -> Result<String, crate::auth::NoCredential>,
+}
+
+/// The credential a session-keyed finding is posted with — the scope and the
+/// bearer resolved for it, once, before anything is sent — or why nothing may
+/// be posted.
+///
+/// coord files a `/coord/agent-findings` row under the tenant of the bearer
+/// it is presented with, so the bearer IS the row's tenancy. A session-owned
+/// row therefore takes the session's owner through the gated constructor —
+/// `Owned(owner)` only when this device can present `owner` — and never the
+/// pin read now: on a device bound to A and B, a session spawned under B
+/// would otherwise file its session id, config dir and pane screen line in A.
+///
+/// The scope is decided FIRST; the binding count matters only to it:
+///
+/// - An owner this device cannot present (`Unbacked`) withholds.
+/// - An owner it can present is `Owned(owner)`, whatever `paired_user.json`
+///   says — a known, presentable owner is never withheld for an unreadable
+///   count.
+/// - An unresolved owner is `Unresolved`, the ONE scope the count decides:
+///   unreadable withholds; more than one binding withholds (no credential is
+///   the session's); one binding lets the bearer layer present it.
+/// - Whatever the scope, a bearer that does not resolve withholds — nothing
+///   is ever sent bare, so coord never answers a `401` for a missing
+///   credential (a revoked or expired token it rejects still answers one).
+///
+/// The bearer is handed the count exactly as it was read.
+pub(crate) fn finding_credential(
+    owner: SessionOwner,
+    reads: &CredentialReads<'_>,
+) -> Result<(crate::auth::TenantScope, String), FindingWithheld> {
+    use crate::auth::TenantScope;
+    let scope = TenantScope::for_bound_session(owner.tenant(), reads.device_is_bound_to);
+    match scope {
+        TenantScope::Unbacked(t) => return Err(FindingWithheld::OwnerUnpresentable(t)),
+        TenantScope::Unresolved => match reads.binding_count {
+            None => return Err(FindingWithheld::BindingsUnreadable),
+            Some(bindings) if bindings > 1 => {
+                return Err(FindingWithheld::OwnerUnknownOnMultiBound { owner, bindings })
+            }
+            Some(_) => {}
+        },
+        // `Owned` (and `Device`, which the gate never yields for a session):
+        // the count does not decide it.
+        _ => {}
+    }
+    let token =
+        (reads.bearer)(scope, reads.binding_count).map_err(FindingWithheld::NoCredential)?;
+    Ok((scope, token))
+}
+
+/// One log line per withheld cause — every one of them LOCAL.
+fn log_withheld(who: &str, claude_session_id: &str, why: &FindingWithheld) {
+    match why {
+        FindingWithheld::BindingsUnreadable => tracing::warn!(
+            claude_session = %claude_session_id,
+            "{who}: no tenant is resolved for the session and paired_user.json could not \
+             be read, so whether this device is bound to one tenant or several is unknown; \
+             finding NOT posted"
+        ),
+        FindingWithheld::OwnerUnpresentable(tenant) => tracing::warn!(
+            claude_session = %claude_session_id,
+            owner_tenant = %tenant,
+            "{who}: this device holds no credential for the session's owning tenant; \
+             finding NOT posted (it would file under another tenant)"
+        ),
+        FindingWithheld::OwnerUnknownOnMultiBound {
+            owner: SessionOwner::NotAUuid,
+            bindings,
+        } => tracing::warn!(
+            claude_session = %claude_session_id,
+            bindings,
+            "{who}: the session's recorded tenant is not a uuid and this device is bound \
+             to more than one tenant, so no credential is the session's; finding NOT posted"
+        ),
+        FindingWithheld::OwnerUnknownOnMultiBound { bindings, .. } => tracing::warn!(
+            claude_session = %claude_session_id,
+            bindings,
+            "{who}: no tenant is recorded for the session (no stamp, no data-plane tenant, \
+             no resolvable spawn default) and this device is bound to more than one tenant, \
+             so no credential is the session's; finding NOT posted"
+        ),
+        FindingWithheld::NoCredential(cause) => tracing::warn!(
+            claude_session = %claude_session_id,
+            cause = %cause,
+            "{who}: no device credential resolved for the session's scope; finding NOT \
+             posted (a local miss, not a coord refusal)"
+        ),
+    }
+}
+
+/// What coord's findings door answered. A 2xx alone is not storage: with the
+/// `coord_findings` migration unapplied coord answers **200** with
+/// `{"posted": false, "reason": …}` (`coord_outside_observer`'s finding post
+/// and `session::coord_sync::finding_outcome` read it the same way).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FindingAnswer {
+    /// `201`, or a body saying `posted: true`.
+    Stored,
+    /// `posted: false`, with coord's reason when it gave one.
+    NotStored(Option<String>),
+    /// Another 2xx whose body does not say it was stored.
+    Unconfirmed,
+}
+
+/// Pure: classify a 2xx answer from the findings door.
+pub(crate) fn classify_finding_answer(
+    status: u16,
+    body: Option<&serde_json::Value>,
+) -> FindingAnswer {
+    let posted = body
+        .and_then(|b| b.get("posted"))
+        .and_then(serde_json::Value::as_bool);
+    match posted {
+        Some(false) => FindingAnswer::NotStored(
+            body.and_then(|b| b.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        ),
+        Some(true) => FindingAnswer::Stored,
+        None if status == 201 => FindingAnswer::Stored,
+        None => FindingAnswer::Unconfirmed,
+    }
 }
 
 /// The ONE door this module and the account migration's stall report
 /// (`terminal::account_migration::followup`, plan
 /// `2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions`
 /// Phase 2b) post a session-keyed coord finding through: `POST
-/// <coord>/coord/agent-findings` under the device credential the coord-mcp
-/// door resolves. One attempt, 10 s, warn-and-continue — never retried, never
+/// <coord>/coord/agent-findings` under the SESSION OWNER's device credential
+/// ([`finding_credential`]), resolved once BEFORE sending. coord stamps the
+/// row's tenant from the bearer, so no pin read now may reach this function.
+///
+/// `owner_record` is the session's lifecycle record as the caller read it
+/// (`None` = no record). The owner read ([`read_session_owner`]) and the
+/// credential resolution both read disk (`paired_user.json`, the token
+/// store), so they run together on the blocking pool, as the session
+/// census's credential read does. Only a resolved token reaches
+/// [`send_session_finding`]; every other outcome is logged as its local
+/// cause. One attempt, 10 s, warn-and-continue — never retried, never
 /// surfaced to the caller. `who` prefixes the log lines.
 pub(crate) async fn post_session_finding(
     body: serde_json::Value,
-    claude_session_id: &str,
+    claude_session_id: String,
+    owner_record: Option<crate::session::session_lifecycle_store::TerminalSessionRecord>,
     who: &'static str,
 ) {
-    let door = qontinui_runner_lib::coord_doctor::resolve_coord_mcp_door();
-    let scope = {
-        use crate::auth::TenantScope;
-        use qontinui_runner_lib::tenant_pin::TenantPin;
-        match door.pin {
-            TenantPin::Pinned(t) => TenantScope::Owned(t),
-            TenantPin::Unpinned => TenantScope::Device,
-            TenantPin::Unresolvable => TenantScope::Unresolved,
-        }
-    };
+    let resolved = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let reads = CredentialReads {
+            device_is_bound_to: &crate::auth::device_holds_usable_binding,
+            binding_count: crate::auth::device_binding_count_read(),
+            bearer: &crate::auth::device_bearer_scoped_with_count,
+        };
+        finding_credential(
+            owner_record
+                .as_ref()
+                .map_or(SessionOwner::NotRecorded, read_session_owner),
+            &reads,
+        )
+    })
+    .await;
+    match resolved {
+        Ok(Ok((_scope, token))) => send_session_finding(body, &claude_session_id, token, who).await,
+        Ok(Err(why)) => log_withheld(who, &claude_session_id, &why),
+        Err(e) => tracing::warn!(
+            claude_session = %claude_session_id,
+            error = %e,
+            "{who}: the owner and credential read did not complete; finding NOT posted"
+        ),
+    }
+}
+
+/// The send half of [`post_session_finding`]: it takes the RESOLVED token by
+/// value, so no path reaches the POST without one. It takes only the coord
+/// base URL (`profiles::coord_base_with_source`), never a door that also
+/// carries a pin.
+async fn send_session_finding(
+    body: serde_json::Value,
+    claude_session_id: &str,
+    token: String,
+    who: &'static str,
+) {
+    let (base, _source) = qontinui_runner_lib::profiles::coord_base_with_source();
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -425,14 +716,46 @@ pub(crate) async fn post_session_finding(
             return;
         }
     };
-    let url = format!("{}/coord/agent-findings", door.base.trim_end_matches('/'));
-    match crate::auth::attach_device_auth_for(client.post(&url).json(&body), scope)
+    let url = format!("{}/coord/agent-findings", base.trim_end_matches('/'));
+    // coord-auth-exempt(device-jwt-required): `token` is the session owner's
+    // device JWT, resolved once by the caller through the bearer layer's own
+    // selection; this function takes it by value and is called only with a
+    // resolved one, so it never posts anonymously. coord stamps the finding's
+    // tenant from that bearer, so the fail-soft helper (which would send bare
+    // on a miss) is wrong here.
+    match client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&body)
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => tracing::info!(
+        Ok(resp) if resp.status().is_success() => {
+            let status = resp.status();
+            let answer = resp.json::<serde_json::Value>().await.ok();
+            match classify_finding_answer(status.as_u16(), answer.as_ref()) {
+                FindingAnswer::Stored => tracing::info!(
+                    claude_session = %claude_session_id,
+                    "{who}: finding posted to coord"
+                ),
+                FindingAnswer::NotStored(reason) => tracing::warn!(
+                    claude_session = %claude_session_id,
+                    reason = ?reason,
+                    "{who}: coord accepted the finding but did NOT store it \
+                     (coord.findings not provisioned) — the finding is LOST"
+                ),
+                FindingAnswer::Unconfirmed => tracing::warn!(
+                    claude_session = %claude_session_id,
+                    status = %status,
+                    "{who}: coord answered 2xx without saying the finding was stored — \
+                     storage is NOT confirmed"
+                ),
+            }
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => tracing::warn!(
             claude_session = %claude_session_id,
-            "{who}: finding posted to coord"
+            "{who}: coord answered 401 to the session owner's credential (it resolved \
+             locally, so coord rejected it — expired or revoked); not retried"
         ),
         Ok(resp) => tracing::warn!(
             status = %resp.status(),
@@ -802,5 +1125,470 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["body", "kind", "resource_keys", "title", "topic"]);
         assert_eq!(b["resource_keys"], json!(["session:0c4e3025"]));
+    }
+
+    const TENANT_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const TENANT_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
+    fn tenant(s: &str) -> uuid::Uuid {
+        uuid::Uuid::parse_str(s).unwrap()
+    }
+
+    /// The device reads for a credential test. `bearer` names the scope it
+    /// was asked for, so a test reads back WHICH tenant the post would present.
+    fn reads<'a>(
+        bound: &'a dyn Fn(&uuid::Uuid) -> bool,
+        bindings: Option<usize>,
+        bearer: &'a dyn Fn(
+            crate::auth::TenantScope,
+            Option<usize>,
+        ) -> Result<String, crate::auth::NoCredential>,
+    ) -> CredentialReads<'a> {
+        CredentialReads {
+            device_is_bound_to: bound,
+            binding_count: bindings,
+            bearer,
+        }
+    }
+
+    fn naming_bearer(
+        scope: crate::auth::TenantScope,
+        _bindings: Option<usize>,
+    ) -> Result<String, crate::auth::NoCredential> {
+        Ok(format!("bearer-for:{scope:?}"))
+    }
+
+    fn unreachable_bearer(
+        _scope: crate::auth::TenantScope,
+        _bindings: Option<usize>,
+    ) -> Result<String, crate::auth::NoCredential> {
+        panic!("a withheld finding must not resolve a bearer")
+    }
+
+    /// A multi-bound device (A = the machine's default, B = the session's
+    /// owner): the finding is posted with B's credential, never A's and never
+    /// `Device`'s. An owner this device cannot present resolves no bearer at
+    /// all — nothing is sent, not unauthenticated, not under A.
+    #[test]
+    fn a_session_finding_files_under_the_sessions_owner_not_the_machine_pin() {
+        use crate::auth::TenantScope;
+        let (a, b) = (tenant(TENANT_A), tenant(TENANT_B));
+        let bound_to_both = |t: &uuid::Uuid| *t == a || *t == b;
+        let got = finding_credential(
+            SessionOwner::Known(b),
+            &reads(&bound_to_both, Some(2), &naming_bearer),
+        );
+        assert_eq!(
+            got,
+            Ok((
+                TenantScope::Owned(b),
+                format!("bearer-for:{:?}", TenantScope::Owned(b))
+            ))
+        );
+        assert_ne!(got.as_ref().map(|(s, _)| *s), Ok(TenantScope::Owned(a)));
+        assert_ne!(got.as_ref().map(|(s, _)| *s), Ok(TenantScope::Device));
+
+        let bound_to_a_only = |t: &uuid::Uuid| *t == a;
+        assert_eq!(
+            finding_credential(
+                SessionOwner::Known(b),
+                &reads(&bound_to_a_only, Some(2), &unreachable_bearer)
+            ),
+            Err(FindingWithheld::OwnerUnpresentable(b))
+        );
+    }
+
+    /// Review r6/r7 A1: an owner that could not be resolved is never `Device`.
+    /// On a multi-bound device it is WITHHELD, naming which of the two causes
+    /// it is (nothing recorded / a stamp that is not a uuid). On a
+    /// single-bound device it is `Unresolved`, which presents the one binding.
+    ///
+    /// Mutation check: dropping the `bindings > 1` arm resolves a bearer for
+    /// the multi-bound case — `unreachable_bearer` panics.
+    #[test]
+    fn an_unresolved_owner_on_a_multi_bound_device_posts_nothing() {
+        use crate::auth::TenantScope;
+        let a = tenant(TENANT_A);
+        let bound = |t: &uuid::Uuid| *t == a;
+        for owner in [SessionOwner::NotRecorded, SessionOwner::NotAUuid] {
+            assert_eq!(
+                finding_credential(owner, &reads(&bound, Some(2), &unreachable_bearer)),
+                Err(FindingWithheld::OwnerUnknownOnMultiBound { owner, bindings: 2 })
+            );
+        }
+        // Single-bound: `Unresolved`, and the bearer is handed the count that
+        // was read (review r9 A7).
+        let seen = std::cell::Cell::new(None);
+        let recording =
+            |_: TenantScope, n: Option<usize>| -> Result<String, crate::auth::NoCredential> {
+                seen.set(Some(n));
+                Ok("t".into())
+            };
+        assert_eq!(
+            finding_credential(
+                SessionOwner::NotRecorded,
+                &reads(&bound, Some(1), &recording)
+            )
+            .map(|(s, _)| s),
+            Ok(TenantScope::Unresolved)
+        );
+        assert_eq!(seen.get(), Some(Some(1)), "the bearer got the read count");
+    }
+
+    /// Review r9 A6: the real bearer read REFUSES an unresolved scope with no
+    /// count rather than fall back to the counts-unreadable-as-one read — so
+    /// even a caller that skipped `finding_credential`'s own withhold could
+    /// not present the default binding on an unknown device shape. Hermetic:
+    /// the refusal is taken before any slot or file is read.
+    ///
+    /// Mutation check: restoring `binding_count.unwrap_or_else(device_binding_count)`
+    /// without the early refusal reaches the slot read instead.
+    #[test]
+    fn the_bearer_read_refuses_an_unresolved_scope_with_no_count() {
+        assert_eq!(
+            crate::auth::device_bearer_scoped_with_count(
+                crate::auth::TenantScope::Unresolved,
+                None
+            ),
+            Err(crate::auth::NoCredential::UnresolvedBindingsUnread)
+        );
+    }
+
+    /// Review r7 A4/A5, r8 A2/A7: the scope is decided first, and the count
+    /// read only matters to an UNRESOLVED owner. A known owner the device can
+    /// present posts under it even when `paired_user.json` is unreadable; an
+    /// unresolved owner with an unreadable count withholds. A scope the bearer
+    /// layer resolves no credential for withholds with the layer's own cause —
+    /// a local miss, never coord's 401. The bearer is handed the SAME count
+    /// that was read.
+    ///
+    /// Mutation checks: requiring the count before the scope (the r7 order)
+    /// withholds the `Known(a)` / `None` case; handing the bearer anything but
+    /// the read count fails the `Some(3)` case.
+    #[test]
+    fn a_finding_without_a_resolved_credential_is_never_sent() {
+        use crate::auth::{NoCredential, TenantScope};
+        let a = tenant(TENANT_A);
+        let bound = |t: &uuid::Uuid| *t == a;
+        assert_eq!(
+            finding_credential(SessionOwner::Known(a), &reads(&bound, None, &naming_bearer))
+                .map(|(s, _)| s),
+            Ok(TenantScope::Owned(a)),
+            "a known, presentable owner is not withheld for an unreadable count"
+        );
+        for owner in [SessionOwner::NotRecorded, SessionOwner::NotAUuid] {
+            assert_eq!(
+                finding_credential(owner, &reads(&bound, None, &unreachable_bearer)),
+                Err(FindingWithheld::BindingsUnreadable),
+                "an unresolved owner with an unreadable count withholds"
+            );
+        }
+
+        let miss = NoCredential::Unbacked { tenant: a };
+        let missing =
+            move |_: TenantScope, _: Option<usize>| -> Result<String, NoCredential> { Err(miss) };
+        assert_eq!(
+            finding_credential(SessionOwner::Known(a), &reads(&bound, Some(1), &missing)),
+            Err(FindingWithheld::NoCredential(miss))
+        );
+
+        let seen = std::cell::Cell::new(None);
+        let recording = |_: TenantScope, n: Option<usize>| -> Result<String, NoCredential> {
+            seen.set(Some(n));
+            Ok("t".into())
+        };
+        finding_credential(SessionOwner::Known(a), &reads(&bound, Some(3), &recording)).unwrap();
+        assert_eq!(
+            seen.get(),
+            Some(Some(3)),
+            "the bearer must get the count that was read"
+        );
+    }
+
+    fn record_with(
+        chosen: Option<&str>,
+        spawn_default: Option<Option<&str>>,
+    ) -> crate::session::session_lifecycle_store::TerminalSessionRecord {
+        use crate::session::session_lifecycle_store::{
+            PaneBinding, SpawnDeviceDefault, TerminalSessionRecord, ORIGIN_AUTHORITATIVE,
+        };
+        let mut rec = TerminalSessionRecord::bound_to_pane(
+            "owner-sess",
+            "C:/cfg",
+            ORIGIN_AUTHORITATIVE,
+            None,
+            PaneBinding {
+                terminal_id: "t".into(),
+                working_dir: None,
+                page_id: "p".into(),
+                zone_index: 0,
+                title: None,
+            },
+        );
+        rec.tenant_id = chosen.map(str::to_string);
+        rec.spawn_device_default = spawn_default.map(|t| SpawnDeviceDefault {
+            tenant_id: t.map(str::to_string),
+            unresolvable: false,
+        });
+        rec
+    }
+
+    /// Review r7 A1(2): the owner is the session-info report's expected
+    /// tenant — row stamp, then the live data-plane tenant, then a recorded,
+    /// resolvable spawn default. A LIVE default binding of A is injected into
+    /// every case and moves the answer only where the report itself reads it
+    /// (a `Device` data plane).
+    #[test]
+    fn the_owner_follows_the_reports_expected_tenant_order() {
+        use crate::auth::{BindingTenantRead, TenantScope};
+        let (a, b) = (tenant(TENANT_A), tenant(TENANT_B));
+        let live = BindingTenantRead::Bound(a);
+        let owner = |rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+                     dp: Option<TenantScope>| session_owner(rec, dp, live);
+
+        // Row stamp first — over a data plane and a spawn default naming A.
+        assert_eq!(
+            owner(
+                &record_with(Some(TENANT_B), Some(Some(TENANT_A))),
+                Some(TenantScope::Owned(a))
+            ),
+            SessionOwner::Known(b)
+        );
+        // No stamp: the data plane's tenant, over the spawn default.
+        assert_eq!(
+            owner(
+                &record_with(None, Some(Some(TENANT_A))),
+                Some(TenantScope::Owned(b))
+            ),
+            SessionOwner::Known(b)
+        );
+        assert_eq!(
+            owner(
+                &record_with(None, Some(Some(TENANT_A))),
+                Some(TenantScope::Unbacked(b))
+            ),
+            SessionOwner::Known(b)
+        );
+        // No stamp, a data plane naming none: the spawn default — B, though
+        // the live default binding is A.
+        assert_eq!(
+            owner(
+                &record_with(Some("  "), Some(Some(TENANT_B))),
+                Some(TenantScope::Unresolved)
+            ),
+            SessionOwner::Known(b)
+        );
+        assert_eq!(
+            owner(&record_with(None, Some(Some(TENANT_B))), None),
+            SessionOwner::Known(b)
+        );
+        // A `Device` data plane acts as the default binding's tenant, as the
+        // report reads it.
+        assert_eq!(
+            owner(&record_with(None, None), Some(TenantScope::Device)),
+            SessionOwner::Known(a)
+        );
+        // A stamp that is not a uuid is UNKNOWN, not the next leg.
+        assert_eq!(
+            owner(
+                &record_with(Some("not-a-uuid"), Some(Some(TENANT_A))),
+                Some(TenantScope::Owned(a))
+            ),
+            SessionOwner::NotAUuid
+        );
+        // Nothing recorded, or the machine named no default at spawn.
+        assert_eq!(
+            owner(&record_with(None, None), None),
+            SessionOwner::NotRecorded
+        );
+        assert_eq!(
+            owner(&record_with(None, Some(None)), None),
+            SessionOwner::NotRecorded
+        );
+        // A6: a spawn default recorded as UNRESOLVABLE is never a leg, even
+        // when a tenant was written beside the flag.
+        let mut unresolvable = record_with(None, Some(Some(TENANT_A)));
+        unresolvable
+            .spawn_device_default
+            .as_mut()
+            .unwrap()
+            .unresolvable = true;
+        assert_eq!(owner(&unresolvable, None), SessionOwner::NotRecorded);
+    }
+
+    /// The text of the item starting at `start` up to `end` in this file.
+    fn item_src(start: &str, end: &str) -> &'static str {
+        let src = include_str!("duplicate_hosts.rs");
+        let at = src
+            .find(start)
+            .unwrap_or_else(|| panic!("`{start}` not found"));
+        let len = src[at..]
+            .find(end)
+            .unwrap_or_else(|| panic!("end `{end}` not found after `{start}`"));
+        &src[at..at + len]
+    }
+
+    /// Readers of a pin or default read NOW, banned in the owner and post
+    /// paths (review r7 A3). `default_binding_tenant` also covers its
+    /// `_probe` spelling, which only [`read_session_owner`] may call.
+    const PIN_READERS: &[&str] = &[
+        "resolve_coord_mcp_door",
+        "door.",
+        "tenant_pin",
+        "TenantPin",
+        ".pinned()",
+        "resolve_tenant_id",
+    ];
+
+    /// `post_session_finding` resolves the owner ([`read_session_owner`] of
+    /// the caller's record) and the credential ([`finding_credential`] with
+    /// the real gate, the count read once, and the bearer layer's own
+    /// selection) together on the blocking pool, and hands ONLY a resolved
+    /// token to the send half; the send half takes the token by value, reads
+    /// only the coord base URL, and presents exactly that bearer. No pin
+    /// reader, no re-bind of the owner, no fail-soft helper anywhere.
+    ///
+    /// Mutation checks: `let owner = door.tenant.or(owner)` (needs
+    /// `resolve_coord_mcp_door`, and is a `let owner`); swapping the count for
+    /// the counts-unreadable-as-one `device_binding_count`; resolving off the
+    /// blocking pool; or letting the withheld arm reach the send — each fails
+    /// it.
+    #[test]
+    fn post_session_finding_scopes_by_owner_and_never_by_the_door_pin() {
+        let f = item_src(
+            "pub(crate) async fn post_session_finding(",
+            "\n/// The send half of [`post_session_finding`]",
+        );
+        for required in [
+            "wedge_diagnostics::spawn_blocking_tracked(move || {",
+            "device_is_bound_to: &crate::auth::device_holds_usable_binding,",
+            "binding_count: crate::auth::device_binding_count_read(),",
+            "bearer: &crate::auth::device_bearer_scoped_with_count,",
+            "map_or(SessionOwner::NotRecorded, read_session_owner)",
+            "Ok(Ok((_scope, token))) => send_session_finding(body, &claude_session_id, token, who)",
+            "Ok(Err(why)) => log_withheld(who, &claude_session_id, &why),",
+        ] {
+            assert!(
+                f.contains(required),
+                "post_session_finding lost `{required}`"
+            );
+        }
+        // The send is reached from exactly one arm: the resolved token's.
+        assert_eq!(
+            f.matches("send_session_finding(").count(),
+            1,
+            "only the resolved-token arm may reach the send"
+        );
+        let send = item_src("async fn send_session_finding(", "\n/// The finding body");
+        for required in [
+            "token: String,",
+            "profiles::coord_base_with_source()",
+            ".bearer_auth(&token)",
+        ] {
+            assert!(
+                send.contains(required),
+                "send_session_finding lost `{required}`"
+            );
+        }
+        // The send half cannot resolve a credential of its own.
+        for banned in [
+            "finding_credential",
+            "device_bearer",
+            "CredentialReads",
+            "read_session_owner",
+        ] {
+            assert!(
+                !send.contains(banned),
+                "send_session_finding reads `{banned}`"
+            );
+        }
+        for banned in PIN_READERS.iter().chain(&[
+            "default_binding_tenant",
+            "let owner",
+            "owner =",
+            "device_binding_count,",
+            "device_binding_count()",
+            "attach_device_auth",
+            "TenantScope::",
+        ]) {
+            assert!(!f.contains(banned), "post_session_finding reads `{banned}`");
+            assert!(
+                !send.contains(banned),
+                "send_session_finding reads `{banned}`"
+            );
+        }
+    }
+
+    /// The owner resolver reads exactly the report's three legs through the
+    /// report's own readers and order, and no pin: its live inputs are its
+    /// parameters, and [`read_session_owner`] supplies them as
+    /// `read_session_tenancy` does.
+    #[test]
+    fn session_owner_reads_the_reports_legs_and_no_pin() {
+        let f = item_src(
+            "pub(crate) fn session_owner(",
+            "\n/// [`session_owner`] over the live reads",
+        );
+        for required in [
+            "expected_tenant(",
+            "row_tenant_leg(rec.tenant_id.as_deref())",
+            "data_plane_leg(data_plane, default_binding)",
+            "SpawnDefaultRead::from_record(rec)",
+            ".compared_tenant()",
+        ] {
+            assert!(f.contains(required), "session_owner lost `{required}`");
+        }
+        for banned in
+            PIN_READERS
+                .iter()
+                .chain(&["default_binding_tenant", "crate::auth::device", "tauri::"])
+        {
+            assert!(!f.contains(banned), "session_owner reads `{banned}`");
+        }
+
+        let r = item_src(
+            "pub(crate) fn read_session_owner(",
+            "\n/// Why a session-keyed finding",
+        );
+        for required in [
+            ".and_then(|t| t.coord_session_id())",
+            "data_plane_scope_of_row(terminal_row)",
+            "crate::auth::default_binding_tenant_probe()",
+        ] {
+            assert!(r.contains(required), "read_session_owner lost `{required}`");
+        }
+        for banned in PIN_READERS {
+            assert!(!r.contains(banned), "read_session_owner reads `{banned}`");
+        }
+    }
+
+    /// Success is logged only for a STORED finding: `201`, or `posted: true`.
+    /// coord's unprovisioned-table answer is a 200 with `posted: false`.
+    #[test]
+    fn a_2xx_is_stored_only_when_coord_says_so() {
+        assert_eq!(classify_finding_answer(201, None), FindingAnswer::Stored);
+        assert_eq!(
+            classify_finding_answer(200, Some(&json!({"posted": true}))),
+            FindingAnswer::Stored
+        );
+        assert_eq!(
+            classify_finding_answer(
+                200,
+                Some(&json!({"posted": false, "reason": "coord.findings not provisioned"}))
+            ),
+            FindingAnswer::NotStored(Some("coord.findings not provisioned".into()))
+        );
+        assert_eq!(
+            classify_finding_answer(201, Some(&json!({"posted": false}))),
+            FindingAnswer::NotStored(None)
+        );
+        assert_eq!(
+            classify_finding_answer(200, None),
+            FindingAnswer::Unconfirmed
+        );
+        assert_eq!(
+            classify_finding_answer(200, Some(&json!({}))),
+            FindingAnswer::Unconfirmed
+        );
     }
 }
