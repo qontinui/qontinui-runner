@@ -2295,9 +2295,8 @@ async function runDropdownPass(ctx, phase, ids) {
   // --- T3: open each panel, then require the field rows -------------------
   if (!ctx.page?.ok) {
     const why = `UNKNOWN — the terminal page is not shown, so no panel can be opened: ${ctx.page?.detail ?? "never navigated"}`;
-    skip(ids.t3, `the panel opens and renders every required field${label}`, why);
-    skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
-    skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+    // Every dropdown arm, T4b included: it reads the same panels.
+    skipDropdownPass(ids, label, why);
     return { info };
   }
   if (opts.readOnly) {
