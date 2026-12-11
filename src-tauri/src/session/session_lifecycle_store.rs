@@ -460,6 +460,39 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// Carry a session's own fields from `occupant` — a record keyed by the same
+/// session id, left on a pane that no longer exists — onto `rec`, the record
+/// re-keyed to that id over it ([`SessionLifecycleStore::rekey_where`]).
+///
+/// The occupant is the session's earlier record, so what belongs to the
+/// SESSION (its name, fleet handle, tenant, task run, gate continuation and
+/// first-open time) comes from it when it has a value; what belongs to the
+/// PANE (terminal, page, zone, title, account, grade) stays `rec`'s. Without
+/// this the eviction would drop a continuation's gate identity, and the
+/// session could no longer report it.
+pub(crate) fn inherit_session_fields(
+    rec: &mut TerminalSessionRecord,
+    occupant: &TerminalSessionRecord,
+) {
+    fn prefer<T: Clone>(slot: &mut Option<T>, from: &Option<T>) {
+        if from.is_some() {
+            *slot = from.clone();
+        }
+    }
+    prefer(&mut rec.session_name, &occupant.session_name);
+    prefer(&mut rec.name_source, &occupant.name_source);
+    prefer(&mut rec.handle, &occupant.handle);
+    prefer(&mut rec.tenant_id, &occupant.tenant_id);
+    prefer(&mut rec.task_run_id, &occupant.task_run_id);
+    prefer(&mut rec.gate_id, &occupant.gate_id);
+    prefer(
+        &mut rec.gate_consuming_device_id,
+        &occupant.gate_consuming_device_id,
+    );
+    prefer(&mut rec.gate_bound_boot_ms, &occupant.gate_bound_boot_ms);
+    rec.opened_at = rec.opened_at.min(occupant.opened_at);
+}
+
 /// [`TerminalSessionRecord::name_source`] value meaning "an operator chose this
 /// name" (a `/rename`, or a launch-time name).
 pub const NAME_SOURCE_OPERATOR: &str = "operator";
@@ -927,6 +960,11 @@ pub struct TerminalSessionRecord {
     /// write coord has not seen yet and reverting it would silently undo the
     /// operator's action.
     ///
+    /// **This is a runner-local ACK flag, not coord's state**: stamped only by
+    /// the outbox drain on an observed ack or by the finish heal sweep. `false`
+    /// or absent is NOT evidence coord is unfinished; coord's row is the
+    /// authority — read it via `coord.observed` on `GET /sessions/{id}`.
+    ///
     /// `false` on a finished record therefore means "coord write still owed".
     /// The write is enqueued when the mark is made, again when a re-finish
     /// RESTAMPS it (`set_finished` with a reason, which clears this flag), again
@@ -1019,9 +1057,11 @@ pub struct TerminalSessionRecord {
     /// Unix millis of the most recent provider SessionStart hook that reported
     /// this id ([`SessionLifecycleStore::note_session_start_hook`]) — when its
     /// process last started (or resumed into) its terminal. The durable half of
-    /// [`SessionLifecycleStore::latest_open_on_terminal`]'s ranking, so a pane
-    /// whose operator ran `/resume` still resolves to the resumed session after
-    /// a restart. `None` = no hook seen, or the record predates the field.
+    /// [`SessionLifecycleStore::latest_open_on_terminal`]'s ranking, and an
+    /// input to [`open_authority_key`], so a pane whose operator ran `/resume`
+    /// still resolves to the resumed session after a restart — in the terminal
+    /// lookups, the boot repair and the restore read alike. `None` = no hook
+    /// seen, or the record predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_start_at: Option<i64>,
     /// The `coord.gates` row this session is a continuation of — the same value
@@ -1273,6 +1313,15 @@ pub struct SessionLifecycleStore {
     /// lock is taken — a close "landing" at exactly that instant.
     #[cfg(test)]
     release_hook: Mutex<Option<ReleaseHook>>,
+    /// Terminals a HANDOFF close detached from their PTY holder (plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
+    /// Phase 0 probe 6): the process is still running and the next runner's
+    /// boot sweep adopts it under the SAME record, so a close for one of them —
+    /// a webview `pty-exit`, a late poll — is answered
+    /// [`CloseOutcome::TerminalHandedOff`]: no mutation, no coord `Closed`, no
+    /// workdir nonce revocation. Process-local and NOT consumed: this runner is
+    /// exiting, and every close it still sees for such a terminal is wrong.
+    handed_off_terminals: Mutex<HashSet<String>>,
     /// Process-local ORDER of provider SessionStart hooks: a monotonic counter
     /// and, per session id, the counter value of the most recent hook that
     /// reported it ([`Self::note_session_start_hook`]). It answers "which of the
@@ -1621,6 +1670,11 @@ impl FinishOutcome {
                 "finishSynced".to_string(),
                 serde_json::Value::Bool(self.record.finish_synced),
             );
+            // What the flag is, so no reader takes it for coord's state.
+            obj.insert(
+                "finishSyncedIs".to_string(),
+                serde_json::Value::String("runner_local_ack_flag".to_string()),
+            );
         }
         serde_json::json!({
             "success": true,
@@ -1671,6 +1725,7 @@ impl SessionLifecycleStore {
             held_sessions: Mutex::new(HashMap::new()),
             #[cfg(test)]
             release_hook: Mutex::new(None),
+            handed_off_terminals: Mutex::new(HashSet::new()),
             session_start_hooks: Mutex::new((0, HashMap::new())),
             snapshot_history: OnceLock::new(),
             observation_epoch: OnceLock::new(),
@@ -2372,6 +2427,44 @@ impl SessionLifecycleStore {
             .cloned()
     }
 
+    /// Record that `terminal_id` was HANDED OFF — detached, its process left
+    /// running for the next runner (see `handed_off_terminals`). Called by
+    /// the handoff close BEFORE the detach, so no close the detach provokes
+    /// can land first.
+    pub fn mark_terminal_handed_off(&self, terminal_id: &str) {
+        let t = terminal_id.trim();
+        if t.is_empty() {
+            return;
+        }
+        match self.handed_off_terminals.lock() {
+            Ok(mut set) => {
+                set.insert(t.to_string());
+            }
+            Err(e) => warn!(
+                error = %e,
+                terminal_id = %t,
+                "session_lifecycle_store: lock poisoned on mark_terminal_handed_off — a close \
+                 for this handed-off terminal would NOT be refused"
+            ),
+        }
+    }
+
+    /// Withdraw a [`Self::mark_terminal_handed_off`]: the handoff turned out
+    /// to hand nothing off (the holder was gone), or the terminal id is live in
+    /// this runner again — either way a close of it is a real close.
+    pub fn unmark_terminal_handed_off(&self, terminal_id: &str) {
+        if let Ok(mut set) = self.handed_off_terminals.lock() {
+            set.remove(terminal_id.trim());
+        }
+    }
+
+    fn is_terminal_handed_off(&self, terminal_id: &str) -> bool {
+        self.handed_off_terminals
+            .lock()
+            .map(|set| set.contains(terminal_id.trim()))
+            .unwrap_or(false)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_release_hook(&self, hook: impl FnOnce(&Self) + Send + 'static) {
         *self.release_hook.lock().unwrap() = Some(ReleaseHook(Box::new(hook)));
@@ -2703,6 +2796,37 @@ impl SessionLifecycleStore {
                     terminal_id: t.to_string(),
                 };
             }
+        }
+
+        // A close for a HANDED-OFF terminal — named by the caller, or (no
+        // expectation) the terminal the named record is open on. Its process
+        // is alive in its holder and the next runner adopts this very record:
+        // closing it would retire the session, queue a coord `Closed`, and on
+        // the workdir's last record revoke the coord-mcp nonce the live
+        // `claude` still uses.
+        let handed_off_terminal = match expect {
+            Some(t) => self.is_terminal_handed_off(t).then(|| t.to_string()),
+            None => self
+                .map
+                .lock()
+                .ok()
+                .and_then(|m| m.get(claude_session_id).cloned())
+                .filter(|r| r.state == "open" && self.is_terminal_handed_off(&r.terminal_id))
+                .map(|r| r.terminal_id),
+        };
+        if let Some(t) = handed_off_terminal {
+            info!(
+                claude_session_id = %claude_session_id,
+                terminal_id = %t,
+                reason = %reason,
+                "session-close: terminal was HANDED OFF to its PTY holder — its process lives on \
+                 for the next runner; close refused (no record close, no coord Closed, no nonce \
+                 revocation)"
+            );
+            return CloseOutcome::TerminalHandedOff {
+                requested: claude_session_id.to_string(),
+                terminal_id: t,
+            };
         }
 
         // A close of a session a respawn is still moving is held, not
@@ -4420,18 +4544,25 @@ impl SessionLifecycleStore {
     /// carried: it lives in `terminal::launch_failure::registry()`, keyed by
     /// the old id — a caller carries it with `registry().carry_alive`.
     pub fn rekey_session(&self, old_id: &str, new_id: &str) -> RekeyOutcome {
-        self.rekey_where(old_id, new_id, |_| true, |_| {})
+        self.rekey_where(old_id, new_id, |_| true, |_| false, |_| {})
     }
 
     /// The one re-key primitive: under the store's lock, re-key `old_id` to
     /// `new_id` only when `admit` accepts the record as it stands, applying
     /// `mutate` to it in the same persisted write (one `Remove` + one `Upsert`
     /// delta, so a reader never sees the id change without the rest).
+    ///
+    /// A record already keyed by `new_id` refuses the re-key
+    /// ([`RekeyOutcome::Occupied`]) unless `evict_occupant` accepts it. An
+    /// evicted occupant is replaced by the re-keyed record in the same write,
+    /// which first inherits the occupant's session-scoped fields
+    /// ([`inherit_session_fields`]).
     pub(crate) fn rekey_where(
         &self,
         old_id: &str,
         new_id: &str,
         admit: impl FnOnce(&TerminalSessionRecord) -> bool,
+        evict_occupant: impl FnOnce(&TerminalSessionRecord) -> bool,
         mutate: impl FnOnce(&mut TerminalSessionRecord),
     ) -> RekeyOutcome {
         if old_id == new_id {
@@ -4451,13 +4582,19 @@ impl SessionLifecycleStore {
             if !admit(current) {
                 return RekeyOutcome::Stale;
             }
-            if m.contains_key(new_id) {
-                return RekeyOutcome::Occupied;
-            }
+            let evicting = match m.get(new_id) {
+                None => false,
+                Some(occupant) if evict_occupant(occupant) => true,
+                Some(_) => return RekeyOutcome::Occupied,
+            };
             let Some(mut rec) = m.remove(old_id) else {
                 return RekeyOutcome::Missing;
             };
+            let evicted = if evicting { m.remove(new_id) } else { None };
             rec.claude_session_id = new_id.to_string();
+            if let Some(occupant) = &evicted {
+                inherit_session_fields(&mut rec, occupant);
+            }
             mutate(&mut rec);
             m.insert(new_id.to_string(), rec.clone());
             self.persist(
@@ -4910,10 +5047,9 @@ impl SessionLifecycleStore {
     /// The persistent boot repair fixes the durable store, but it must not RACE
     /// the frontend's on-mount restore read, so the read is deduped here too:
     /// among admitted `open` rows sharing a non-empty `terminal_id` we keep the
-    /// single most-authoritative one (CONFIRMED over unconfirmed, then newest
-    /// `last_seen_at`, then newest `opened_at`) and drop the rest — a row held
-    /// for an account choice has no terminal, so it is kept but never contests
-    /// one (see [`dedupe_open_by_terminal`]). This is
+    /// single most-authoritative one ([`open_authority_key`]) and drop the rest
+    /// — a row held for an account choice has no terminal, so it is kept but
+    /// never contests one (see [`dedupe_open_by_terminal`]). This is
     /// idempotent with the boot repair and immunizes the read regardless of when
     /// the repair persists.
     pub fn restorable_records(
@@ -5168,10 +5304,16 @@ impl SessionLifecycleStore {
                     return 0;
                 }
             };
-            // Group the OPEN rows by their (non-empty) terminal_id.
+            // Group the OPEN, UNFINISHED rows by their (non-empty) terminal_id:
+            // the same contenders the restore read dedupes, which partitions
+            // finished rows out first. A finished row must not close an
+            // unfinished sibling the read may already be restoring.
             let mut by_terminal: HashMap<String, Vec<String>> = HashMap::new();
             for rec in m.values() {
-                if rec.state == "open" && !rec.terminal_id.trim().is_empty() {
+                if rec.state == "open"
+                    && rec.finished_at.is_none()
+                    && !rec.terminal_id.trim().is_empty()
+                {
                     by_terminal
                         .entry(rec.terminal_id.clone())
                         .or_default()
@@ -5192,8 +5334,8 @@ impl SessionLifecycleStore {
                 // violate it (a later zone-move / boot re-assert can give an
                 // unconfirmed phantom a marginally newer `last_seen_at` than the
                 // real confirmed session, so we'd keep the phantom and close
-                // the real one). Same key, over the same contenders (open rows
-                // bound to a terminal), as the read-time dedupe in
+                // the real one). Same key, over the same contenders (unfinished
+                // open rows bound to a terminal), as the read-time dedupe in
                 // `restorable_records`. A row held for an account choice is in
                 // neither: the hold detached its terminal, so it never joins a
                 // group here and is never closed as a reuse loser.
@@ -5201,15 +5343,20 @@ impl SessionLifecycleStore {
                 ranked.sort_by(|a, b| {
                     let ka = m.get(a.as_str()).map(open_authority_key).unwrap_or((
                         false,
+                        None,
                         i64::MIN,
                         i64::MIN,
                     ));
                     let kb = m.get(b.as_str()).map(open_authority_key).unwrap_or((
                         false,
+                        None,
                         i64::MIN,
                         i64::MIN,
                     ));
-                    kb.cmp(&ka)
+                    // The id breaks a full tie the way the read-time dedupe
+                    // does; `ids` came out of a `HashMap`, so its order must
+                    // never decide which live session is closed.
+                    kb.cmp(&ka).then_with(|| b.cmp(a))
                 });
                 for id in ranked.into_iter().skip(1) {
                     if let Some(rec) = m.get_mut(id.as_str()) {
@@ -5663,6 +5810,15 @@ pub enum CloseOutcome {
         requested: String,
         terminal_id: String,
     },
+    /// The named terminal was HANDED OFF — detached from its PTY holder by a
+    /// handoff restart, its process still running for the next runner to
+    /// adopt. Benign no-op: nothing mutated, no observer, the workdir nonce
+    /// kept. See [`SessionLifecycleStore::mark_terminal_handed_off`].
+    #[serde(rename_all = "camelCase")]
+    TerminalHandedOff {
+        requested: String,
+        terminal_id: String,
+    },
     /// Neither the requested `claude_session_id` nor the caller's terminal
     /// resolves to an open record. Nothing mutated, no observer fired.
     #[serde(rename_all = "camelCase")]
@@ -5781,12 +5937,32 @@ fn resolve_close_target(
 /// Restore-authority key for an `open` row on a contested terminal, greatest =
 /// most likely to be the LIVE session. A CONFIRMED row (a provider hook proved
 /// a real session ran) outranks any unconfirmed one regardless of timestamps;
-/// among equal confirmation, the newest `last_seen_at` then `opened_at` wins.
+/// among equal confirmation, the latest
+/// [`TerminalSessionRecord::last_session_start_at`] wins (a row with one
+/// outranks a row without), then the newest `last_seen_at`, then `opened_at`.
 /// Shared by the read-time dedupe ([`dedupe_open_by_terminal`]) and the boot
 /// repair ([`SessionLifecycleStore::repair_terminal_id_collisions`]) so both
 /// agree on which colliding row to keep.
-fn open_authority_key(rec: &TerminalSessionRecord) -> (bool, i64, i64) {
-    (rec.confirmed_at.is_some(), rec.last_seen_at, rec.opened_at)
+///
+/// The hook stamp leads `last_seen_at` because the liveness poll touches every
+/// open row on a pane whose provider is alive, so `last_seen_at` cannot tell
+/// the session running there from the row it replaced, and `opened_at` is kept
+/// across a re-open, so a resumed session can carry the OLDER one. Ranked on
+/// those alone, a restart could close the session a pane was running and
+/// restore the stale row beside it.
+///
+/// Two limits, both accepted. The stamp is only as good as the hook: a resume
+/// whose hook POST was lost keeps its older stamp and ranks below the row it
+/// replaced until its next hook. And this is a pure function of the row, so
+/// unlike [`SessionLifecycleStore::latest_open_on_terminal`] it has no
+/// process-local order to survive a wall-clock step between two starts.
+fn open_authority_key(rec: &TerminalSessionRecord) -> (bool, Option<i64>, i64, i64) {
+    (
+        rec.confirmed_at.is_some(),
+        rec.last_session_start_at,
+        rec.last_seen_at,
+        rec.opened_at,
+    )
 }
 
 /// This process's boot instant for a freshly opened store: the shared
@@ -6209,7 +6385,11 @@ fn dedupe_open_by_terminal(records: Vec<TerminalSessionRecord>) -> Vec<TerminalS
         winner
             .entry(r.terminal_id.as_str())
             .and_modify(|best| {
-                if open_authority_key(r) > open_authority_key(best) {
+                // The id breaks a full tie the way the boot repair does, so
+                // over the same contenders the two keep the same row.
+                if (open_authority_key(r), &r.claude_session_id)
+                    > (open_authority_key(best), &best.claude_session_id)
+                {
                     *best = r;
                 }
             })
@@ -9916,7 +10096,8 @@ mod tests {
         );
     }
 
-    /// `latest_open_on_terminal` ranks hook order, then `confirmed_at`, then
+    /// `latest_open_on_terminal` ranks hook order, then the durable hook stamp,
+    /// then `confirmed_at`, then
     /// `last_seen_at` / `opened_at`, then the id — so it is deterministic on a
     /// full tie, never names the excluded id, and ignores closed rows and other
     /// terminals.
@@ -10165,6 +10346,92 @@ mod tests {
             }
         );
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    /// Phase 0 probe 6 of plan
+    /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`:
+    /// a record-close for a HANDED-OFF terminal — the webview's `pty-exit`
+    /// naming it, or a session-only close of a record open on it — closes
+    /// nothing, fires no coord `Closed` observer, and leaves the workdir's
+    /// coord-mcp nonce valid; the same close for a terminal NOT handed off
+    /// does all three (the non-vacuous baseline).
+    #[test]
+    fn a_handed_off_terminal_close_neither_closes_the_record_nor_revokes_the_nonce() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        {
+            let fired = fired.clone();
+            store.attach_close_observer(move |_| {
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let wd = format!("D:/handoff-wt-{}", uuid::Uuid::now_v7());
+        let mut handed = auth_on("handed", "term-handed");
+        handed.working_dir = Some(wd.clone());
+        store.record_open(handed);
+        let nonce = crate::coord_mcp::register_proxy_nonce(&wd, None, None);
+        assert!(crate::coord_mcp::proxy_nonce_is_valid(&nonce));
+
+        store.mark_terminal_handed_off("term-handed");
+        assert_eq!(
+            store.record_close_checked("handed", Some("term-handed"), "pty-exit"),
+            CloseOutcome::TerminalHandedOff {
+                requested: "handed".to_string(),
+                terminal_id: "term-handed".to_string(),
+            }
+        );
+        // A session-only close (no terminal named) is refused too.
+        store.record_close("handed", "no-terminal");
+        let live = store.get("handed").unwrap();
+        assert_eq!(
+            live.state, "open",
+            "the next runner adopts this very record"
+        );
+        assert!(live.close_reason.is_none());
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "no coord Closed");
+        assert!(
+            crate::coord_mcp::proxy_nonce_is_valid(&nonce),
+            "the live claude's coord-mcp nonce must survive the handoff"
+        );
+        // Withdrawn (the terminal is live here again): a close is real again,
+        // checked below once the D5 read is done.
+        // D5: the adopted pane's row is still the ONE restore candidate for its
+        // session — not closed, so not dropped, and not duplicated.
+        let offered: Vec<String> = store
+            .restorable_records(None, false)
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        assert_eq!(offered.iter().filter(|id| *id == "handed").count(), 1);
+        store.unmark_terminal_handed_off("term-handed");
+        assert_eq!(
+            store.record_close_checked("handed", Some("term-handed"), "explicit"),
+            CloseOutcome::Closed {
+                claude_session_id: "handed".to_string()
+            },
+            "an unmarked terminal's close is a real close"
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!crate::coord_mcp::proxy_nonce_is_valid(&nonce));
+
+        // Baseline: the same close for a terminal that was NOT handed off.
+        let wd2 = format!("D:/kill-wt-{}", uuid::Uuid::now_v7());
+        let mut killed = auth_on("killed", "term-killed");
+        killed.working_dir = Some(wd2.clone());
+        store.record_open(killed);
+        let nonce2 = crate::coord_mcp::register_proxy_nonce(&wd2, None, None);
+        assert_eq!(
+            store.record_close_checked("killed", Some("term-killed"), "pty-exit"),
+            CloseOutcome::Closed {
+                claude_session_id: "killed".to_string()
+            }
+        );
+        assert_eq!(store.get("killed").unwrap().state, "closed");
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+        assert!(!crate::coord_mcp::proxy_nonce_is_valid(&nonce2));
     }
 
     /// The register is keyed by terminal id alone: a superseded entry must not
@@ -13975,6 +14242,158 @@ mod tests {
             vec!["confirmed-real".to_string(), "solo".to_string()],
             "the confirmed row wins the shared terminal; the phantom is dropped; solo kept"
         );
+    }
+
+    /// The restart half of the 2026-10-29 incident, driven through the calls
+    /// the hook route makes. A pane's own row P and the session X its operator
+    /// resumed are both open and confirmed; the liveness poll touched P last
+    /// and X was confirmed first, so only the SessionStart stamp says X is the
+    /// one running. The boot repair must close P, and the restore read must
+    /// return X. Ranked without the stamp, both keep P and the repair closes
+    /// the running session.
+    #[test]
+    fn boot_repair_and_restore_read_keep_the_resumed_session() {
+        for _ in 0..32 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("s.json");
+            {
+                let store = SessionLifecycleStore::open(&path).unwrap();
+                let mut x = auth_on("resumed-x", "term-r");
+                x.confirmed_at = Some(1_000);
+                store.record_open(x);
+                store.record_open(auth_on("pane-p", "term-r"));
+                store.confirm_session("pane-p");
+                store.note_session_start_hook("pane-p");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                store.note_session_start_hook("resumed-x");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                store.touch("pane-p");
+            }
+            let reloaded = SessionLifecycleStore::open(&path).unwrap();
+            let restored = reloaded.restorable_records(None, true);
+            let ids: Vec<&str> = restored
+                .iter()
+                .map(|r| r.claude_session_id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["resumed-x"], "the restore read names X");
+
+            assert_eq!(reloaded.repair_terminal_id_collisions(), 1);
+            assert_eq!(reloaded.get("resumed-x").unwrap().state, "open");
+            let pane = reloaded.get("pane-p").unwrap();
+            assert_eq!(pane.state, "closed");
+            assert_eq!(
+                pane.close_reason.as_deref(),
+                Some("superseded-terminal-reuse")
+            );
+        }
+    }
+
+    /// The order around the stamp: confirmation still leads it (the dangerous
+    /// window of a reused terminal), a stamped row beats an unstamped one even
+    /// when the unstamped one was seen later, and two rows with no stamp — every
+    /// record written before the field existed — keep the `last_seen_at` order.
+    #[test]
+    fn open_authority_key_ranks_the_stamp_after_confirmation_before_last_seen() {
+        let mk = |last_seen: i64, confirmed: Option<i64>, stamp: Option<i64>| {
+            let mut r = fixture_rec("r", "open", last_seen, None, None);
+            r.confirmed_at = confirmed;
+            r.last_session_start_at = stamp;
+            open_authority_key(&r)
+        };
+        assert!(mk(1, Some(1), None) > mk(9, None, Some(9)));
+        assert!(mk(1, Some(1), Some(5)) > mk(9, Some(1), Some(4)));
+        assert!(mk(1, Some(1), Some(5)) > mk(9, Some(1), None));
+        assert!(mk(9, Some(1), None) > mk(1, Some(1), None));
+    }
+
+    /// The resumed session has been marked finished but is still open. The
+    /// restore read partitions finished rows out before it dedupes, so the
+    /// unfinished sibling is the one it restores, and the boot repair must not
+    /// close that row on behalf of a row the read never ranked against it.
+    #[test]
+    fn repair_does_not_close_a_sibling_on_behalf_of_a_finished_row() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let shutdown = 1_700_000_000_000_i64;
+        let mut pane = fixture_rec("pane-p", "open", shutdown, None, None);
+        pane.terminal_id = "term-r".to_string();
+        pane.confirmed_at = Some(1_000);
+        pane.last_session_start_at = Some(100);
+        let mut finished = fixture_rec("resumed-x", "open", shutdown - 1, None, None);
+        finished.terminal_id = "term-r".to_string();
+        finished.confirmed_at = Some(1_000);
+        finished.last_session_start_at = Some(200);
+        finished.finished_at = Some(shutdown - 1);
+        write_fixture(&path, vec![pane, finished]);
+        let store = SessionLifecycleStore::open(&path).unwrap();
+
+        let restored = store.restorable_records(Some(shutdown), true);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].claude_session_id, "pane-p");
+        assert_eq!(store.repair_terminal_id_collisions(), 0);
+        assert_eq!(store.get("pane-p").unwrap().state, "open");
+        assert_eq!(store.get("resumed-x").unwrap().state, "open");
+    }
+
+    /// A close whose id does not match the terminal closes the row the boot
+    /// repair would keep: the later SessionStart, and on a full tie the greatest
+    /// id. Both consumers must name the same row as the one running there.
+    #[test]
+    fn mismatched_close_picks_the_row_the_repair_would_keep() {
+        for (stamps, expected) in [
+            ([Some(200), Some(100)], "row-a"),
+            ([Some(100), Some(200)], "row-b"),
+            ([None, None], "row-b"),
+        ] {
+            let mk = |id: &str, stamp: Option<i64>| {
+                let mut r = fixture_rec(id, "open", 1_000, None, None);
+                r.terminal_id = "shared".to_string();
+                r.confirmed_at = Some(1_000);
+                r.last_session_start_at = stamp;
+                r
+            };
+            // Two stores, two directories: the close's WAL delta would replay
+            // over a fixture rewritten at the same path.
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("s.json");
+            write_fixture(&path, vec![mk("row-a", stamps[0]), mk("row-b", stamps[1])]);
+            let store = SessionLifecycleStore::open(&path).unwrap();
+            let outcome = store.record_close_checked("unknown-id", Some("shared"), "explicit");
+            match outcome {
+                CloseOutcome::RedirectedAmbiguous { closed, .. } => assert_eq!(closed, expected),
+                other => panic!("expected RedirectedAmbiguous, got {other:?}"),
+            }
+
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("s.json");
+            write_fixture(&path, vec![mk("row-a", stamps[0]), mk("row-b", stamps[1])]);
+            let store = SessionLifecycleStore::open(&path).unwrap();
+            assert_eq!(store.repair_terminal_id_collisions(), 1);
+            assert_eq!(store.get(expected).unwrap().state, "open");
+        }
+    }
+
+    /// On a full key tie the boot repair and the restore read keep the SAME row,
+    /// whatever order the `HashMap` yields them in.
+    #[test]
+    fn repair_and_dedupe_agree_on_a_full_tie() {
+        for _ in 0..32 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("s.json");
+            let mk = |id: &str| {
+                let mut r = fixture_rec(id, "open", 1_000, None, None);
+                r.terminal_id = "shared".to_string();
+                r.confirmed_at = Some(1_000);
+                r
+            };
+            write_fixture(&path, vec![mk("tied-a"), mk("tied-b"), mk("tied-c")]);
+            let store = SessionLifecycleStore::open(&path).unwrap();
+            let kept = dedupe_open_by_terminal(store.open_records());
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].claude_session_id, "tied-c");
+            assert_eq!(store.repair_terminal_id_collisions(), 2);
+            assert_eq!(store.get("tied-c").unwrap().state, "open");
+        }
     }
 
     /// Unit coverage for the read-time dedupe helper: confirmed beats a newer

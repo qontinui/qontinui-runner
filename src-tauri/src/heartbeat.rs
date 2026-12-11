@@ -25,7 +25,7 @@ struct HeartbeatPayload {
     /// listener's REAL local address (`AppState.api_lan_bound`, set in
     /// `mcp_api::start_server`) — currently always `false` because the
     /// runner API intentionally binds `127.0.0.1` only
-    /// (`mcp_api::try_bind_port`) while `ip` reports the machine's LAN IP.
+    /// (`mcp_api::serve::api_addr`) while `ip` reports the machine's LAN IP.
     /// Consumers (backend fleet registry → mobile) should treat `false` as
     /// "do not dial `ip:port` directly; use a loopback path (adb reverse)
     /// or a proxy". Additive field — backends that don't know it ignore it.
@@ -814,6 +814,7 @@ mod tests {
         }
     }
     use super::*;
+    use crate::mcp_api::test_support::lan_reachable_for_bound_addr;
 
     /// Loopback bind ⇒ heartbeat advertises `lan_reachable: false`, with the
     /// flag DERIVED from a listener's real bound address through the same
@@ -825,7 +826,7 @@ mod tests {
         // Bind exactly like the runner API does today: loopback only.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local_addr");
-        let lan_reachable = crate::mcp_api::lan_reachable_for_bound_addr(&addr);
+        let lan_reachable = lan_reachable_for_bound_addr(&addr);
 
         let payload = HeartbeatPayload {
             hostname: "test-host".to_string(),
@@ -874,16 +875,16 @@ mod tests {
     #[test]
     fn lan_reachable_derivation_flips_true_for_non_loopback_bind() {
         let unspecified: std::net::SocketAddr = "0.0.0.0:9876".parse().unwrap();
-        assert!(crate::mcp_api::lan_reachable_for_bound_addr(&unspecified));
+        assert!(lan_reachable_for_bound_addr(&unspecified));
 
         let lan: std::net::SocketAddr = "192.168.8.192:9876".parse().unwrap();
-        assert!(crate::mcp_api::lan_reachable_for_bound_addr(&lan));
+        assert!(lan_reachable_for_bound_addr(&lan));
 
         let loopback: std::net::SocketAddr = "127.0.0.1:9876".parse().unwrap();
-        assert!(!crate::mcp_api::lan_reachable_for_bound_addr(&loopback));
+        assert!(!lan_reachable_for_bound_addr(&loopback));
 
         let v6_loopback: std::net::SocketAddr = "[::1]:9876".parse().unwrap();
-        assert!(!crate::mcp_api::lan_reachable_for_bound_addr(&v6_loopback));
+        assert!(!lan_reachable_for_bound_addr(&v6_loopback));
     }
 
     // ---- Phase 5 — provisioning gate applied to derived_status ----

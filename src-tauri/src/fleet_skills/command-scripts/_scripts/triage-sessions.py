@@ -87,8 +87,8 @@ read-back. Stdlib only. The command /triage-sessions documents it.
 Every run that screened the runner records one pass in coord's overlord pass
 ledger: the run (port, runner build, scope, mode, skipped steps, step counts,
 the verdict histogram, the blob shas of these scripts) and one row per
-screened terminal (its screen and final verdicts, reasons, and the action a
-step took with its outcome). Under --act each helper writes its acted rows to
+screened terminal (its screen and final verdicts, its reasons and their stable
+codes, and the action a step took with its outcome). Under --act each helper writes its acted rows to
 a --rows-out file this script merges; nothing is parsed from their output. The
 write goes through the session's own coord door (nudge-stopped-sessions.py
 coord_call); when that door did not carry it (the runner proxy refused the
@@ -117,11 +117,13 @@ so for a moment they can name the previous holder), so nothing was triaged.
 import argparse
 import base64
 import datetime as dt
+import fnmatch
 import http.client
 import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1511,7 +1513,7 @@ def close_argv(a, rows_out=()):
 # checks they still exist, so a rename there fails CI here rather than at the
 # first --act run.
 USES_NSS = ("judge", "row_facts", "screen", "external_signals", "STOPPED_FROM")
-USES_CFS = ("API", "ANSI_RE", "CLOSABLE", "print_stranded", "EnvelopeUnknown", "READ_ERRORS", "build_parser", "classify",
+USES_CFS = ("API", "ANSI_RE", "CLOSABLE", "print_stranded", "EnvelopeUnknown", "READ_ERRORS", "build_parser", "classify", "codes_of",
             "git_rev_parse_dirs", "live_session_ids", "load", "open_rows", "output_moving", "page_names",
             "prepare_status", "proc_facts", "proc_table", "prompt_state", "raw_tail", "read", "readiness",
             "running_turn", "finish_since", "terminals", "transcript_facts", "wrap_cols")
@@ -3716,6 +3718,9 @@ VERDICT_RE = re.compile(r"^[A-Z][A-Z-]*$")
 # row has been in that state since.
 SINCE_FINISHED = {"FINISHED", "EXITED-FINISHED"}
 TEXT_MAX = 256
+# coord's ledger reason-code grammar (qontinui-coord overlord_passes.rs is_reason_code, MAX_REASON_CODES).
+REASON_CODE_RE = re.compile(r"[a-z][a-z0-9_.]*")  # always fullmatch: `$` would admit a trailing newline
+REASON_CODES_MAX = 32
 REASONS_MAX, REASON_CHARS = 3, 160
 # coord-revive.sh `call` takes the arguments as ONE argv entry (at most 128 KiB
 # on Linux) or, on Windows, one environment variable (32767 characters). A pass
@@ -3772,8 +3777,9 @@ def _text(value):
 def pass_row(r, observed_at):
     """The coord.overlord_pass_rows row for one screened terminal `r` (a row of
     nss.screen()), before any step acted on it. Pure, apart from the clock
-    finish_since reads for its plausibility bound. Reason codes are not emitted
-    yet: the prose reasons ride in detail.reasons.
+    finish_since reads for its plausibility bound. The reason codes are the
+    ones its reasons carry (cfs.coded), kept to what coord accepts, because one
+    bad word would refuse the whole pass; the prose rides in detail.reasons.
 
     state_since_ms prefers coord's finish time, as close-finished-sessions does:
     a finish made through coord alone leaves no runner marker, and a re-finish on
@@ -3805,7 +3811,8 @@ def pass_row(r, observed_at):
         "account": _text(r.get("account")) if r.get("account") != "?" else None,
         "screen_verdict": screen if isinstance(screen, str) and VERDICT_RE.match(screen) else None,
         "verdict": verdict,
-        "reason_codes": [],
+        "reason_codes": [c for c in cfs.codes_of(r.get("reasons"))
+                         if REASON_CODE_RE.fullmatch(c) and len(c) <= TEXT_MAX][:REASON_CODES_MAX],
         "state_since_ms": since,
         "progress_since_nudge": progress if isinstance(progress, bool) else None,
         "action": "none",
@@ -4114,12 +4121,22 @@ def direct_call(tool, args, opener=None):
     except (OSError, ValueError) as e:
         raise nss.SignalUnknown(f"{tool}: coord /mcp {type(e).__name__}: {str(e)[:80]}") from None
     try:
-        body = nss.unwrap_mcp_text(json.loads(raw), door=tool)
+        payload = json.loads(raw)
     except ValueError:
         raise nss.SignalUnknown(f"{tool}: coord /mcp answered a body that is not JSON") from None
+    return mcp_door_body(tool, payload)
+
+
+def mcp_door_body(tool, payload):
+    """The tool's body out of coord /mcp's parsed JSON-RPC answer `payload`, or
+    nss.SignalUnknown naming why not, carrying the tool's own error text uncut
+    when it answered isError."""
+    try:
+        body = nss.unwrap_mcp_text(payload, door=tool)
     except nss.EnvelopeUnknown as e:
         # The detail carries the tool's own error text; the full str() spends its length on provenance.
-        raise nss.SignalUnknown(f"{tool}: coord /mcp: {(e.detail or f'key {e.path} {e.state}')[:240]}") from None
+        raise nss.SignalUnknown(f"{tool}: coord /mcp: {(e.detail or f'key {e.path} {e.state}')[:240]}",
+                                tool_text=e.tool_text) from None
     if not isinstance(body, dict):
         raise nss.SignalUnknown(f"{tool}: body is not an object")
     return body
@@ -4140,42 +4157,125 @@ def parse_rfc3339(value):
     return t if t.tzinfo else None
 
 
+# coord refuses a pass naming a field it does not know (serde deny_unknown_fields)
+# with {"error": REFUSED_BODY, "field": null | "rows[<i>]", "accepted_fields":
+# [...], "detail": ...}. A field listed here may be dropped and the pass re-sent
+# when such a refusal names it unknown: a field newer than the coord that reads
+# it then costs only that field, not the pass. Each is one coord can store
+# NULL (UNKNOWN), never one whose absence changes what the pass means.
+REFUSED_BODY = "invalid_overlord_pass_body"
+DROPPABLE_PASS_FIELDS = frozenset({"runner_started_at"})
+DROPPABLE_ROW_FIELDS = frozenset({"nudge_measured_at"})
+REFUSED_ROW_RE = re.compile(r"^rows\[(0|[1-9][0-9]*)\]$")
+
+
+def droppable_refusal(err, doc):
+    """("pass" | "rows", sorted fields) when `err` is coord's unknown-field
+    refusal of `doc` and every field `doc` sends at the refused level that
+    coord does not accept is droppable at that level; else None.
+
+    Matched on coord's tested contract alone - `error`, `field` and the
+    `accepted_fields` set difference - never on serde's `detail` wording: a
+    coord that knows a field still names it in `accepted_fields` and in
+    serde's "expected one of" text, so a substring match would fire on every
+    refusal."""
+    text = getattr(err, "tool_text", None)
+    if not isinstance(text, str):
+        return None
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("error") != REFUSED_BODY or "field" not in body:
+        return None
+    accepted = body.get("accepted_fields")
+    if not isinstance(accepted, list) or not all(isinstance(f, str) for f in accepted):
+        return None
+    field, rows = body["field"], doc.get("rows")
+    if field is None:
+        level, sent, droppable = "pass", set(doc), DROPPABLE_PASS_FIELDS
+    else:
+        m = REFUSED_ROW_RE.fullmatch(field) if isinstance(field, str) else None
+        if m is None or not isinstance(rows, list) or int(m.group(1)) >= len(rows):
+            return None
+        level, droppable = "rows", DROPPABLE_ROW_FIELDS
+        sent = set().union(*(r for r in rows if isinstance(r, dict)))
+    unknown = sent - set(accepted)
+    if not unknown or not unknown <= droppable:
+        return None
+    return level, sorted(unknown)
+
+
+def without_fields(doc, level, fields):
+    """`doc` with `fields` removed at `level` ("pass", or every row)."""
+    if level == "pass":
+        return {k: v for k, v in doc.items() if k not in fields}
+    return dict(doc, rows=[{k: v for k, v in r.items() if k not in fields} if isinstance(r, dict) else r
+                           for r in doc["rows"]])
+
+
 def record_pass(doc, proxy=None, direct=None):
     """Write the pass, then read it back by pass_id over the door that wrote it.
     Returns the one line to print. `proxy` is the session's own door
     (nss.coord_call), `direct` coord's /mcp door; both are injectable for the
-    selftest. Raises only what a door raises that is not nss.SignalUnknown."""
+    selftest. Raises only what a door raises that is not nss.SignalUnknown.
+
+    A refusal droppable_refusal() accepts is re-sent without the refused
+    fields, at most once per level (serde names only the first unknown field,
+    and coord checks the pass and its rows separately, both before any write),
+    and the read-back is compared with the document actually sent."""
     proxy, direct = proxy or nss.coord_call, direct or direct_call
     pid, n = doc["pass_id"], len(doc["rows"])
     size = len(json.dumps(doc, separators=(",", ":")))
     call, via = proxy, ""
     if size > PROXY_ARG_MAX:
         call, via = direct, f" over coord's /mcp door (the pass is {size} bytes, more than the session door carries)"
+    sent, stripped = doc, {}
+
+    def write(door):
+        nonlocal sent
+        while True:
+            try:
+                return door(WRITE_TOOL, sent)
+            except nss.SignalUnknown as e:
+                drop = droppable_refusal(e, sent)
+                if drop is None or drop[0] in stripped:
+                    raise
+                stripped[drop[0]] = drop[1]
+                sent = without_fields(sent, *drop)
+
+    def note():
+        names = stripped.get("pass", []) + [f"rows[].{f}" for f in stripped.get("rows", [])]
+        return f" (sent without {', '.join(names)}: not in coord's accepted_fields)" if names else ""
     try:
         try:
-            answer = call(WRITE_TOOL, doc)
+            answer = write(call)
         except nss.SignalUnknown as e:
             if call is direct or not door_never_carried(e):
-                return f"ledger UNKNOWN: {e}" + ("" if call is direct else " (not re-sent: the door may have carried it)")
+                kept = "" if call is direct else " (not re-sent: the door may have carried it)"
+                return f"ledger UNKNOWN: {e}{kept}{note()}"
             why = getattr(e, "door_verdict", None) or str(e)
             call, via = direct, f" over coord's /mcp door (the session door did not carry it: {why[:120]})"
-            answer = call(WRITE_TOOL, doc)
+            answer = write(call)
         if answer.get("ok") is not True or answer.get("pass_id") != pid:
-            return f"ledger UNKNOWN: {WRITE_TOOL} answered {json.dumps(answer)[:160]}{via}"
+            return f"ledger UNKNOWN: {WRITE_TOOL} answered {json.dumps(answer)[:160]}{via}{note()}"
         back = call(READ_TOOL, {"pass_id": pid})
     except nss.SignalUnknown as e:
-        return f"ledger UNKNOWN: {e}{via}"
+        return f"ledger UNKNOWN: {e}{via}{note()}"
+    via += note()
     stored = back.get("pass") if isinstance(back.get("pass"), dict) else {}
     if stored.get("row_count") != n:
         return (f"ledger UNKNOWN: pass {pid} was written, but its read-back holds row_count="
                 f"{stored.get('row_count')!r}, not {n}{via}")
-    sent = parse_rfc3339(doc.get("runner_started_at"))
-    if sent is not None and parse_rfc3339(stored.get("runner_started_at")) != sent:
+    # Every comparison below is against `sent`: a field stripped above was
+    # never sent, so its absence from the read-back is not a loss.
+    started = parse_rfc3339(sent.get("runner_started_at"))
+    if started is not None and parse_rfc3339(stored.get("runner_started_at")) != started:
         return (f"ledger UNKNOWN: pass {pid} was written, but its read-back holds runner_started_at="
-                f"{stored.get('runner_started_at')!r}, not {doc['runner_started_at']}{via}")
+                f"{stored.get('runner_started_at')!r}, not {sent['runner_started_at']}{via}")
     # The same for each row's measured prompt: a coord that accepts the key but
     # does not store it would otherwise read back as recorded.
-    lost = measured_not_stored(doc["rows"], stored.get("rows"))
+    lost = measured_not_stored(sent["rows"], stored.get("rows"))
     if lost and not isinstance(stored.get("rows"), list):
         return (f"ledger UNKNOWN: pass {pid} was written, but its read-back carries no rows list, "
                 f"so the nudge_measured_at of {len(lost)} row(s) is unconfirmed{via}")
@@ -4332,6 +4432,9 @@ class PassRecorder:
             if at is not None and at > limit:
                 del row["nudge_measured_at"]
         # Sent only when known, for the same reason as a row's nudge_measured_at.
+        # A field added here (or to pass_row) that a deployed coord may not know
+        # yet belongs in DROPPABLE_PASS_FIELDS / DROPPABLE_ROW_FIELDS, or every
+        # pass that coord reads is refused whole until it is deployed.
         known = {"runner_started_at": rfc3339(started)} if started else {}
         return dict(self.doc, **known, runner_build=build,
                     ended_at=rfc3339(ended), exit_code=code,
@@ -4476,6 +4579,40 @@ def ledger_selftest():
         got_since = pass_row(dict(res[1], **over), "x")["state_since_ms"]
         if got_since != want_since:
             bad.append(f"pass_row state_since_ms over {over} = {got_since}, want {want_since}")
+    # The codes the reasons carry, in coord's grammar, under its cap; the prose unchanged.
+    many = [cfs.coded(f"busy.c{i}", f"cause {i}") for i in range(REASON_CODES_MAX + 2)]
+    code_cases = [
+        (["plain"], []),
+        ([cfs.coded("held.no_progress", "held 4h"), "a note", cfs.coded("active.no_marker", "m")],
+         ["held.no_progress", "active.no_marker"]),
+        ([cfs.coded("Bad Code", "x"), cfs.coded("held.ok\n", "y"), cfs.coded("z" * (TEXT_MAX + 1), "w"),
+          cfs.coded("held.ok", "v")], ["held.ok"]),
+        (many, [f"busy.c{i}" for i in range(REASON_CODES_MAX)]),
+    ]
+    for reasons, want_codes in code_cases:
+        got = pass_row(dict(res[0], reasons=reasons), "x")
+        if got["reason_codes"] != want_codes or got["detail"]["reasons"] != [str(x)[:REASON_CHARS] for x in reasons[:REASONS_MAX]]:
+            bad.append(f"pass_row(reasons={reasons[:3]}) = {got['reason_codes']} {got['detail']}, want {want_codes[:3]}")
+    # From the close screen's row through the nudge screen into the ledger row: a
+    # step that rebuilt the reasons as plain strings would send every row with no codes.
+    stubs = {"terminals": lambda: [{"id": "t-busy"}, {"id": "t-active"}], "page_names": dict, "proc_table": dict,
+             "open_rows": lambda: {"t-busy": {"claudeSessionId": sid}, "t-active": {"claudeSessionId": sid}},
+             "readiness": lambda: ({}, None),
+             "screen_one": lambda t, *a: ("BUSY", [cfs.coded("busy.idle_floor", "idle")]) if t["id"] == "t-busy"
+             else ("ACTIVE", [cfs.coded("active.no_marker", "none"), "a note"]),
+             "transcript_facts": lambda row: {"last_prompt": 5, "last_prompt_text": "fix it", "task_prompts": 1, "final_text": "ok",
+                                              "last_asst": 6, "work_tools_since_nudge": 0, "nudge_streak": 0}}
+    saved = {k: getattr(cfs, k) for k in stubs}
+    try:
+        for k, v in stubs.items():
+            setattr(cfs, k, v)
+        through = {r["terminal_id"]: r for r in (pass_row(r, "x") for r in nss.screen(15, [], 48, False, False, False)[0])}
+    finally:
+        for k, v in saved.items():
+            setattr(cfs, k, v)
+    if (through["t-busy"]["verdict"], through["t-busy"]["reason_codes"]) != ("BUSY", ["busy.idle_floor"]) or \
+            (through["t-active"]["verdict"], through["t-active"]["reason_codes"]) != ("STOPPED", ["active.no_marker"]):
+        bad.append(f"screen to ledger row lost the codes: {through}")
 
     # The recorder over those screens: the last acting step names a row's action.
     rec = PassRecorder()
@@ -4746,7 +4883,29 @@ def ledger_selftest():
     if not line.startswith("ledger: recorded"):
         bad.append(f"record_pass(no measured prompt, no rows read back) = {line!r}")
 
-    bad += door_wording_selftest()
+    # At most one re-send per level, even when a level has more than one
+    # droppable field and a coord's refusals keep naming a new one.
+    saved_droppable = DROPPABLE_PASS_FIELDS
+    try:
+        globals()["DROPPABLE_PASS_FIELDS"] = frozenset({"runner_started_at", "runner_build"})
+        writes = []
+
+        def shifting(tool, args):
+            if tool != WRITE_TOOL:
+                return {"ok": True, "pass": {"pass_id": "p-4", "row_count": 0, "rows": []}}
+            writes.append(sorted(args))
+            missing = ["runner_started_at", "runner_build", "runner_port"][len(writes) - 1]
+            raise nss.SignalUnknown("refused", tool_text=coord_refusal(
+                None, missing, [f for f in CURRENT_PASS_FIELDS if f != missing]))
+        line = record_pass({"pass_id": "p-4", "runner_port": 1, "runner_build": "b", "runner_started_at": start,
+                            "rows": []}, proxy=shifting)
+        if len(writes) != 2 or not line.startswith("ledger UNKNOWN: refused"):
+            bad.append(f"record_pass re-sent one level {len(writes) - 1} time(s): {line!r}")
+    finally:
+        globals()["DROPPABLE_PASS_FIELDS"] = saved_droppable
+
+    door_bad, proxy_ran = door_wording_selftest()
+    bad += door_bad
 
     # The device JWT: an expired source is skipped, never sent.
     home = tempfile.mkdtemp(prefix="triage-jwt-")
@@ -4770,12 +4929,16 @@ def ledger_selftest():
             os.environ.pop("COORD_DEVICE_JWT", None)
         else:
             os.environ["COORD_DEVICE_JWT"] = saved
-    bad += direct_door_selftest()
+    door_bad, direct_ran = direct_door_selftest()
+    bad += door_bad
+    shape_bad, shapes = droppable_refusal_selftest()
+    bad += shape_bad
     for b in bad:
         print("FAIL: " + b)
     print(f"ledger selftest: {3 + len(since_cases)} row cases, {len(checks)} build checks, 3 lock cases, {len(writers) + 2} never-raises "
           f"cases, outcome mappings, {len(fallback) + 1} door cases, coord-revive wording pins, 3 device-JWT cases, "
-          f"7 /mcp door cases, {len(bad)} failure(s)")
+          f"7 /mcp door cases, {proxy_ran} unknown-field refusal case(s) run over coord_call and {direct_ran} "
+          f"over direct_call, {shapes} refusal-shape cases, 1 re-send bound case, {len(bad)} failure(s)")
     return 1 if bad else 0
 
 
@@ -4869,6 +5032,168 @@ def outcome_selftest():
     return bad
 
 
+# coord's accepted sets (overlord_passes.rs RECORD_FIELDS / ROW_FIELDS), in
+# coord's order, for the refusal selftests. OLD_* is a coord predating the two
+# droppable fields: the shape a writer newer than its coord meets.
+CURRENT_PASS_FIELDS = ["pass_id", "runner_port", "runner_build", "runner_started_at", "scope", "filter", "mode",
+                       "skipped_steps", "started_at", "ended_at", "exit_code", "step_counts", "verdict_histogram",
+                       "overlord_versions", "rows"]
+CURRENT_ROW_FIELDS = ["terminal_id", "observed_at", "claude_session_id", "session_name", "tab", "account",
+                      "screen_verdict", "verdict", "reason_codes", "state_since_ms", "progress_since_nudge",
+                      "nudge_measured_at", "action", "action_outcome", "detail"]
+OLD_PASS_FIELDS = [f for f in CURRENT_PASS_FIELDS if f not in DROPPABLE_PASS_FIELDS]
+OLD_ROW_FIELDS = [f for f in CURRENT_ROW_FIELDS if f not in DROPPABLE_ROW_FIELDS]
+
+
+def coord_refusal(field, unknown, accepted):
+    """coord's unknown-field refusal as its MCP tool's error text carries it:
+    invalid_body()'s object through serde_json's to_string, keys sorted."""
+    expected = ", ".join(f"`{f}`" for f in accepted)
+    return json.dumps({"accepted_fields": accepted, "detail": f"unknown field `{unknown}`, expected one of {expected}",
+                       "error": REFUSED_BODY, "field": field}, sort_keys=True, separators=(",", ":"))
+
+
+def _fake_call_shape(tool, args):
+    """One log entry: the tool, and which tracked fields the write carried."""
+    if tool != WRITE_TOOL:
+        return tool
+    rows = [r for r in args.get("rows") or [] if isinstance(r, dict)]
+    carried = [k for k in ("runner_started_at", "brand_new_field") if k in args]
+    carried += [f"rows[].{k}" for k in ("nudge_measured_at",) if any(k in r for r in rows)]
+    return " ".join([tool] + carried)
+
+
+def fake_coord(tool, args, st, via=""):
+    """coord's two overlord-pass tools as an MCP `tools/call` result, for the
+    selftest doors (the fake coord-revive.sh and the loopback /mcp stub). `st`
+    holds what this coord accepts (`pass`, `row`), an optional `refuse` text
+    it answers every write with, the row fields it accepts but does not store
+    (`lose`), the pass it stored, and the call log. Like coord, it refuses the
+    first unknown pass field, then the first unknown field of the first row
+    carrying one, before storing anything. `via` prefixes the log entry, so
+    one log can tell two doors apart."""
+    st["log"].append(via + _fake_call_shape(tool, args))
+
+    def error(text):
+        return {"content": [{"type": "text", "text": text}], "isError": True}
+    if tool == WRITE_TOOL:
+        if st.get("refuse"):
+            return error(st["refuse"])
+        bad = [k for k in args if k not in st["pass"]]
+        if bad:
+            return error(coord_refusal(None, bad[0], st["pass"]))
+        for i, r in enumerate(args.get("rows") or []):
+            bad = [k for k in r if k not in st["row"]]
+            if bad:
+                return error(coord_refusal(f"rows[{i}]", bad[0], st["row"]))
+        st["stored"] = args
+        body = {"ok": True, "pass_id": args["pass_id"], "row_count": len(args["rows"]), "replayed": False}
+    else:
+        s = st.get("stored") or {}
+        rows = [{k: None if k in st.get("lose", []) else r.get(k) for k in st["row"]} for r in s.get("rows", [])]
+        body = {"ok": True, "pass": dict({k: s.get(k) for k in st["pass"] if k != "rows"},
+                                         row_count=len(s.get("rows", [])), rows=rows)}
+    return {"content": [{"type": "text", "text": json.dumps(body)}]}
+
+
+def refusal_scenarios():
+    """(name, coord state, pass doc, expected line prefix, substrings the line
+    must hold, expected call log, write-refusal returned UNKNOWN) for record_pass
+    over a coord that refuses unknown fields. Run through the real coord_call
+    (door_wording_selftest) and the real direct_call (direct_door_selftest)."""
+    start = "2026-11-14T10:00:00.000Z"
+    doc = {"pass_id": "p-r", "runner_port": 9876, "runner_started_at": start,
+           "rows": [{"terminal_id": "t-a", "verdict": "STOPPED", "nudge_measured_at": start},
+                    {"terminal_id": "t-b", "verdict": "BUSY"}]}
+    w, both, ok = WRITE_TOOL, f"{WRITE_TOOL} runner_started_at rows[].nudge_measured_at", "ledger: recorded pass p-r"
+    with_new = f"{WRITE_TOOL} runner_started_at brand_new_field rows[].nudge_measured_at"
+
+    def coord(pass_fields, row_fields, **more):
+        return dict({"pass": pass_fields, "row": row_fields, "log": []}, **more)
+    knows_detail = "unknown field `{0}`, expected one of `{0}`"
+    return [
+        ("pass-level strip", coord(OLD_PASS_FIELDS, CURRENT_ROW_FIELDS), doc, ok,
+         ["(sent without runner_started_at: not in coord's accepted_fields)"],
+         [both, f"{w} rows[].nudge_measured_at", READ_TOOL], False),
+        ("row-level strip", coord(CURRENT_PASS_FIELDS, OLD_ROW_FIELDS), doc, ok,
+         ["(sent without rows[].nudge_measured_at: not in coord's accepted_fields)"],
+         [both, f"{w} runner_started_at", READ_TOOL], False),
+        ("both levels, two refusals", coord(OLD_PASS_FIELDS, OLD_ROW_FIELDS), doc, ok,
+         ["(sent without runner_started_at, rows[].nudge_measured_at: not in coord's accepted_fields)"],
+         [both, f"{w} rows[].nudge_measured_at", w, READ_TOOL], False),
+        ("an unknown field that is not droppable", coord(CURRENT_PASS_FIELDS, CURRENT_ROW_FIELDS),
+         dict(doc, brand_new_field=1), "ledger UNKNOWN: ", [], [with_new], True),
+        ("a droppable and a non-droppable unknown field", coord(OLD_PASS_FIELDS, CURRENT_ROW_FIELDS),
+         dict(doc, brand_new_field=1), "ledger UNKNOWN: ", [], [with_new], True),
+        ("a pass refusal from a coord that knows the fields",
+         coord(CURRENT_PASS_FIELDS, CURRENT_ROW_FIELDS, refuse=json.dumps(
+             {"accepted_fields": CURRENT_PASS_FIELDS, "detail": knows_detail.format("runner_started_at"),
+              "error": REFUSED_BODY, "field": None}, sort_keys=True)),
+         doc, "ledger UNKNOWN: ", [], [both], True),
+        ("a row refusal from a coord that knows the fields",
+         coord(CURRENT_PASS_FIELDS, CURRENT_ROW_FIELDS, refuse=json.dumps(
+             {"accepted_fields": CURRENT_ROW_FIELDS, "detail": knows_detail.format("nudge_measured_at"),
+              "error": REFUSED_BODY, "field": "rows[0]"}, sort_keys=True)),
+         doc, "ledger UNKNOWN: ", [], [both], True),
+        # The read-back is against the stripped document, so a field that WAS
+        # sent is still observed: here coord accepts each row's measured prompt
+        # but stores none of it.
+        ("stripped, then a sent field not stored",
+         coord(OLD_PASS_FIELDS, CURRENT_ROW_FIELDS, lose=["nudge_measured_at"]), doc,
+         "ledger UNKNOWN: pass p-r was written, but its read-back holds no matching nudge_measured_at",
+         ["(sent without runner_started_at: not in coord's accepted_fields)"],
+         [both, f"{w} rows[].nudge_measured_at", READ_TOOL], False),
+    ]
+
+
+def check_refusal_scenario(name, line, log, want_prefix, want_in, want_log, refused, door):
+    """The failure lines for one refusal scenario's result."""
+    bad = []
+    if not line.startswith(want_prefix) or any(s not in line for s in want_in):
+        bad.append(f"record_pass over {door}, {name}: {line!r}")
+    if refused and door == "coord_call" and "(not re-sent: the door may have carried it)" not in line:
+        bad.append(f"record_pass over {door}, {name}: a refusal not re-sent does not say so: {line!r}")
+    if log != want_log:
+        bad.append(f"record_pass over {door}, {name}: calls {log}, want {want_log}")
+    return bad
+
+
+def droppable_refusal_selftest():
+    """droppable_refusal() on shapes no consistent coord sends, which must all
+    read as not droppable. Returns (failures, cases run). The pass carries two
+    rows, so a row index the regex must refuse is still inside the row bound."""
+    doc = {"pass_id": "p", "runner_started_at": "x",
+           "rows": [{"terminal_id": "t", "nudge_measured_at": "x"}, {"terminal_id": "u"}]}
+
+    def err(text):
+        return nss.SignalUnknown("m", tool_text=text)
+
+    def body(**over):
+        return json.dumps(dict({"error": REFUSED_BODY, "field": None, "accepted_fields": OLD_PASS_FIELDS,
+                                "detail": "unknown field `runner_started_at`"}, **over), sort_keys=True)
+    bad = []
+    if droppable_refusal(err(body()), doc) != ("pass", ["runner_started_at"]):
+        bad.append(f"droppable_refusal(pass-level) = {droppable_refusal(err(body()), doc)}")
+    if droppable_refusal(err(body(field="rows[1]", accepted_fields=OLD_ROW_FIELDS)), doc) != \
+            ("rows", ["nudge_measured_at"]):
+        bad.append("droppable_refusal(rows[1] of two rows) is not the row level")
+    shapes = (("no tool text", nss.SignalUnknown("m")), ("not JSON", err("unknown field `runner_started_at`")),
+              ("a list", err("[]")), ("another error", err(body(error="invalid_shape"))),
+              ("no field key", err(json.dumps({"error": REFUSED_BODY, "accepted_fields": OLD_PASS_FIELDS}))),
+              ("accepted_fields not a list", err(body(accepted_fields="pass_id"))),
+              ("accepted_fields not strings", err(body(accepted_fields=[1]))),
+              ("field rows[0] with trailing text", err(body(field="rows[0].x", accepted_fields=OLD_ROW_FIELDS))),
+              ("field rows[0] with a newline", err(body(field="rows[0]\n", accepted_fields=OLD_ROW_FIELDS))),
+              ("field rows[00]", err(body(field="rows[00]", accepted_fields=OLD_ROW_FIELDS))),
+              ("field rows[01]", err(body(field="rows[01]", accepted_fields=OLD_ROW_FIELDS))),
+              ("field past the rows sent", err(body(field="rows[2]", accepted_fields=OLD_ROW_FIELDS))),
+              ("field not a string", err(body(field=0))))
+    for label, e in shapes:
+        if droppable_refusal(e, doc) is not None:
+            bad.append(f"droppable_refusal({label}) = {droppable_refusal(e, doc)}, want None")
+    return bad, len(shapes) + 2
+
+
 def coord_revive_source():
     """coord-revive.sh beside this script (the repository's or the provisioned
     skills tree's), or None."""
@@ -4880,17 +5205,22 @@ def coord_revive_source():
 
 
 def door_wording_selftest():
-    """Pin the not-carried verdicts to coord-revive.sh's own text, and check that
-    nss.coord_call hands the door's whole verdict line up uncut. Returns failures."""
+    """Pin the not-carried verdicts to coord-revive.sh's own text, check that
+    nss.coord_call hands the door's whole verdict line up uncut, pin the door's
+    tool-error contract, and run the unknown-field refusal scenarios through
+    the real coord_call. Returns (failures, refusal scenarios run)."""
     bad = []
     src_path = coord_revive_source()
     if src_path is None:
-        return ["coord-revive.sh not found beside this script: the fallback's verdict words cannot be pinned"]
+        return ["coord-revive.sh not found beside this script: the fallback's verdict words cannot be pinned"], 0
     with open(src_path, encoding="utf-8", errors="replace") as f:
         src = f.read()
     for token, printed in list(NOT_CARRIED_VERDICTS.items()) + [("verdict line", DOOR_VERDICT_LINE)]:
         if printed not in src:
             bad.append(f"coord-revive.sh no longer prints {printed!r} ({token}): the /mcp fallback would never fire")
+    envelope_sh = door_envelope_sh(src_path)
+    door_pieces, contract_bad = door_result_contract(src, envelope_sh, run=os.name != "nt")
+    bad += contract_bad
     # No door at all: coord_call's own message.
     saved_door = nss.coord_door
     try:
@@ -4904,9 +5234,12 @@ def door_wording_selftest():
     finally:
         nss.coord_door = saved_door
     if os.name == "nt":
-        return bad  # the fake door below is a POSIX script
+        return bad, 0  # the fake door below is a POSIX script
+    if door_pieces is None:
+        return bad + ["the fake door cannot answer through coord-revive.sh's own call arm (see above)"], 0
     tmp = tempfile.mkdtemp(prefix="triage-door-")
     saved = os.environ.get("NSS_COORD_DOOR")
+    ran = 0
     try:
         fake = os.path.join(tmp, "door")
         line = ("coord-revive: call -> COORD_MCP_PROXY_UNAUTHORIZED (the forwarder at http://127.0.0.1:9876/coord-mcp "
@@ -4921,13 +5254,367 @@ def door_wording_selftest():
         except nss.SignalUnknown as e:
             if e.door_verdict != line or not door_never_carried(e) or "Recovery" not in str(e):
                 bad.append(f"coord_call's door_verdict = {e.door_verdict!r} (message {e})")
+        # The real rpc_print_result, alone: a coord isError result is printed on
+        # stdout with status 0, which is what lets coord_call read the refusal.
+        result = {"content": [{"type": "text", "text": coord_refusal(None, "runner_started_at", OLD_PASS_FIELDS)}],
+                  "isError": True}
+        p, why = run_bash(["bash", "-c", 'set -u; . "$1"; eval "$2"; printf %s "$3" | rpc_print_result', "rpc",
+                           envelope_sh, shell_function(src, "rpc_print_result"),
+                           json.dumps({"jsonrpc": "2.0", "id": 1, "result": result})])
+        try:
+            printed = json.loads(p.stdout) if p is not None else None
+        except ValueError:
+            printed = None
+        if p is None:
+            bad.append(f"coord-revive.sh's rpc_print_result could not be run: {why}")
+        elif p.returncode != 0 or printed != result:
+            bad.append(f"coord-revive.sh's rpc_print_result on an isError result exited {p.returncode} and printed "
+                       f"{p.stdout[:120]!r} on stdout (stderr {p.stderr[:120]!r}); coord_call reads neither")
+        # coord's sorted-key unknown-field refusal through the real coord_call,
+        # over a door that runs coord-revive.sh's extracted call arm (door_shell)
+        # for the config kind it is written for.
+        coord_py = os.path.join(tmp, "fake_coord.py")
+        with open(coord_py, "w") as f:
+            f.write(FAKE_COORD_DOOR)
+
+        def write_door(kind):
+            with open(fake, "w") as f:
+                f.write(f'#!/usr/bin/env bash\nVBODY=$("{sys.executable}" -B "{coord_py}" "{os.path.abspath(__file__)}"'
+                        f' "$@") || exit $?\n' + door_shell(door_pieces, envelope_sh, kind))
+        state = os.path.join(tmp, "coord-state.json")
+        os.environ["TS_FAKE_COORD_STATE"] = state
+
+        def not_direct(tool, _args):
+            calls.append("DIRECT " + tool)
+            raise nss.SignalUnknown("the selftest's /mcp door must not be reached")
+        # Every scenario over the proxy-kind door, and the pass-level strip
+        # again over the stdio-kind one, whose `0)` branch exits on its own line.
+        runs = [("proxy", sc) for sc in refusal_scenarios()]
+        runs += [("stdio", sc) for sc in refusal_scenarios() if sc[0] == "pass-level strip"]
+        for kind, (name, st, doc, want_prefix, want_in, want_log, refused) in runs:
+            write_door(kind)
+            with open(state, "w") as f:
+                json.dump(st, f)
+            calls = []
+            line = record_pass(doc, direct=not_direct)
+            with open(state) as f:
+                log = json.load(f)["log"] + calls
+            bad += check_refusal_scenario(f"{name} ({kind} door)", line, log, want_prefix, want_in, want_log,
+                                          refused, "coord_call")
+            ran += 1
+        write_door("proxy")
+
+        # The session door refuses a droppable field, then does not carry the
+        # re-send: the /mcp fallback must send the STRIPPED pass, and its
+        # read-back runs against that.
+        def over_mcp(tool, args):
+            with open(state) as f:
+                st = json.load(f)
+            out = fake_coord(tool, args, st, via="mcp ")
+            with open(state, "w") as f:
+                json.dump(st, f)
+            return mcp_door_body(tool, {"jsonrpc": "2.0", "id": 1, "result": out})
+        name = "proxy strip, re-send not carried, /mcp fallback"
+        st, doc = next((sc[1], sc[2]) for sc in refusal_scenarios() if sc[0] == "pass-level strip")
+        with open(state, "w") as f:
+            json.dump(dict(st, dead_after=1), f)
+        line = record_pass(doc, direct=over_mcp)
+        with open(state) as f:
+            log = json.load(f)["log"]
+        bad += check_refusal_scenario(
+            name, line, log, "ledger: recorded pass p-r",
+            ["over coord's /mcp door (the session door did not carry it: coord-revive: call -> CONNECT_REFUSED",
+             "(sent without runner_started_at: not in coord's accepted_fields)"],
+            [f"{WRITE_TOOL} runner_started_at rows[].nudge_measured_at",
+             f"mcp {WRITE_TOOL} rows[].nudge_measured_at", f"mcp {READ_TOOL}"], False, "coord_call")
+        ran += 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        os.environ.pop("TS_FAKE_COORD_STATE", None)
         if saved is None:
             os.environ.pop("NSS_COORD_DOOR", None)
         else:
             os.environ["NSS_COORD_DOOR"] = saved
-    return bad
+    return bad, ran
+
+
+# coord-revive.sh's `call` verb hands a tool's own error to coord_call through
+# its HTTP-200 arm: the body is piped through rpc_print_result, `VRC=$?`, and a
+# `case "$VRC" in` block maps that status to the script's exit. coord_call
+# reads exit 0 with the `.result` on stdout as the tool's answer. An isError
+# result is such a `.result`; were it routed to stderr, or to a non-zero exit,
+# coord_call would never see coord's refusal and record_pass could not re-send
+# without the field it names. The selftest extracts DOOR_FUNCTIONS and that
+# block from the script's text and runs them under `set -u`, as the script
+# itself runs, with DOOR_ARM_VARS set to placeholders: the block alone for
+# each status and each config kind the script assigns to OWN_CFG_KIND, and
+# pipe plus block as the fake door that coord_call is run over.
+RPC_RESULT_PIPE = """printf '%s' "$VBODY" | rpc_print_result\n"""
+VRC_CASE_OPEN = 'case "$VRC" in'
+CASE_LABEL_RE = re.compile(r"\(?\s*([^()]*?)\s*\)(.*)$")
+CASE_TERMINATORS = (";;&", ";;", ";&")
+EXIT_RE = re.compile(r"\bexit\s+([0-9]+)\b")
+# The functions the call arm runs, extracted from coord-revive.sh with it.
+DOOR_FUNCTIONS = ("rpc_print_result", "rpc_result_rows", "one_line")
+# Every variable the HTTP-200 arm and DOOR_FUNCTIONS read, beside VBODY and
+# OWN_CFG_KIND, which each run sets, and JSON_READER, which is envelope.sh's
+# reader. A variable the arm starts to read that is missing here is unbound
+# under `set -u` and fails the selftest: add it here with a placeholder.
+DOOR_ARM_VARS = {
+    "VERB": "call",
+    "CFG_URL": "http://127.0.0.1:9/coord-mcp",
+    "OWN_CFG_PATH": "/selftest/.mcp.json",
+    "CFG_KEY_HEADER": "X-Selftest-Key",
+    "CFG_CRED_PATH": "/selftest/coord-credential",
+    "CFG_DOOR_SHIM": "/selftest/coord-mcp-shim.py",
+    # The call-tenant module's scratch dir: call_tenant_after reads the body
+    # the arm stored there (plan 2026-11-23-coord-revive-call-acts-in-an-
+    # unchecked-tenant).
+    "TMPD": "/selftest/tmp",
+}
+# Functions the HTTP-200 arm calls that coord-revive.sh SOURCES from
+# lib/coord-revive-call-tenant.sh rather than defines, so shell_function cannot
+# extract them. They print only `coord-revive: TENANT...` lines (stderr) and the
+# OK line's `source=` label, never the result or the exit, so a stub that keeps
+# their output shape is enough for the exit contract this selftest pins.
+DOOR_MODULE_STUBS = (
+    "call_tenant_after() { :; }\n"
+    "cfg_ownership_label() { printf 'source=selftest'; }\n"
+)
+OWN_CFG_KIND_RE = re.compile(r"\bOWN_CFG_KIND=([A-Za-z_]+)")
+# The config kinds coord-revive.sh assigns today; the selftest fails when the
+# script stops assigning one, rather than silently running fewer.
+DOOR_CFG_KINDS = ("proxy", "stdio")
+VRC_STATUSES = (0, 1, 2, 3, 5)
+# The bodies status 0 is run with: one with no list key, and one with zero rows
+# under a known list key, which takes the arm's advisory branch.
+VRC_ZERO_BODIES = ("{}", '{"jsonrpc":"2.0","id":1,"result":{"hits":[]}}')
+SHELL_FAULTS = ("unbound variable", "command not found")
+
+
+def shell_function(src, name):
+    """The source of shell function `name` in `src` (`name() {` to the first
+    `}` in column 0), or None."""
+    m = re.search(rf"^{re.escape(name)}\(\) \{{\n.*?^\}}\n", src, re.MULTILINE | re.DOTALL)
+    return m.group(0) if m else None
+
+
+def vrc_case_block(src):
+    """The `case "$VRC" in ... esac` block that directly follows the
+    rpc_print_result pipe and `VRC=$?` in coord-revive.sh's text `src`, ending
+    at its own `esac`; or None."""
+    at = src.find(RPC_RESULT_PIPE)
+    if at < 0:
+        return None
+    lines = src[at + len(RPC_RESULT_PIPE):].split("\n")
+    if len(lines) < 2 or lines[0].strip() != "VRC=$?" or lines[1].strip() != VRC_CASE_OPEN:
+        return None
+    depth, out = 0, []
+    for ln in lines[1:]:
+        s = strip_comment(ln).strip()
+        if s.startswith("case ") and s.endswith(" in"):
+            depth += 1
+        if s == "esac" or s.startswith(("esac ", "esac;")):
+            depth -= 1
+            if depth == 0:
+                return "\n".join(out + [ln[:ln.index("esac") + 4]]) + "\n"
+        out.append(ln)
+    return None
+
+
+def strip_comment(line):
+    """`line` without its trailing shell comment (a `#` outside quotes, at the
+    start of the line or after whitespace), right-stripped."""
+    quote, i = None, 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def case_arms(block):
+    """[(patterns, code lines)] for each arm of the case block `block` (its
+    `case ... in` line first, its `esac` last), in order, or None when the text
+    does not parse as arms. Patterns are the label split on `|`, quotes
+    removed; code lines are the arm's text from after the label to the `;;`
+    (or `;&`, `;;&`) that ends it outside any nested case, comments stripped."""
+    arms, cur, depth = [], None, 0
+    for ln in block.split("\n")[1:]:
+        code = strip_comment(ln).strip()
+        if cur is None:
+            if not code:
+                continue
+            if code == "esac":
+                return arms
+            m = CASE_LABEL_RE.match(code)
+            if m is None or not m.group(1):
+                return None
+            pats = [p.strip() for p in m.group(1).split("|")]
+            cur = ([p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "'\"" else p for p in pats], [])
+            arms.append(cur)
+            code = m.group(2).strip()
+        if code.startswith("case ") and code.endswith(" in"):
+            depth += 1
+        elif depth and (code == "esac" or code.startswith(("esac ", "esac;"))):
+            depth -= 1
+        cur[1].append(code)
+        if depth == 0 and code.endswith(CASE_TERMINATORS):
+            cur = None
+    return None
+
+
+def first_arm(arms, status):
+    """The index of the arm `case` runs for `status`, or None."""
+    return next((i for i, (pats, _) in enumerate(arms) if any(fnmatch.fnmatchcase(str(status), p) for p in pats)),
+                None)
+
+
+def run_bash(argv, timeout=60):
+    """subprocess.run for the door-contract selftests: (completed, None), or
+    (None, why) when bash could not be run or did not finish."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, check=False), None
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def door_head(envelope_sh, kind):
+    """The bash text every door-contract run starts with: `set -u` (as
+    coord-revive.sh runs), envelope.sh, its reader as JSON_READER, the
+    DOOR_ARM_VARS placeholders and OWN_CFG_KIND=`kind`."""
+    return ("set -u\n" + f". {shlex.quote(envelope_sh)}\n" + 'JSON_READER="$ENVELOPE_READER"\n'
+            + "".join(f"{k}={shlex.quote(v)}\n" for k, v in DOOR_ARM_VARS.items())
+            + f"OWN_CFG_KIND={shlex.quote(kind)}\n" + DOOR_MODULE_STUBS)
+
+
+def door_shell(pieces, envelope_sh, kind):
+    """The bash text that answers like coord-revive.sh's HTTP-200 call arm for
+    config kind `kind`, reading the JSON-RPC body from $VBODY (set before it):
+    door_head, then DOOR_FUNCTIONS, the pipe, `VRC=$?` and the VRC block as
+    extracted, then `exit 97`, which only a block that falls through reaches."""
+    fns, block = pieces
+    return door_head(envelope_sh, kind) + fns + RPC_RESULT_PIPE + "VRC=$?\n" + block + "exit 97\n"
+
+
+def door_result_contract(src, envelope_sh, run=True):
+    """(pieces, failures) from coord-revive.sh's text `src`, where pieces is
+    (DOOR_FUNCTIONS' source, the VRC case block) for door_shell, or None when
+    one is gone. Checked from the text: the block parses as case arms; the arm
+    `case` takes for status 0 ends in `exit 0 ;;` (comments ignored); no arm
+    `case` takes for a status in 1..255 names `exit 0`; the script still
+    assigns every DOOR_CFG_KINDS kind. Checked by running (only when `run`),
+    each run being door_head plus DOOR_FUNCTIONS plus `VBODY`, `VRC=<status>`
+    and the block: status 0 once per kind the script assigns and per
+    VRC_ZERO_BODIES body exits 0; each status in VRC_STATUSES, and the lowest
+    status each other arm takes, exits non-zero and as that arm's own last
+    `exit N` names; no run prints a SHELL_FAULTS error."""
+    bad = []
+    fns = {name: shell_function(src, name) for name in DOOR_FUNCTIONS}
+    for name, fn in fns.items():
+        if fn is None:
+            bad.append(f"coord-revive.sh no longer defines {name}(): the door's tool-error contract is unpinned")
+    block = vrc_case_block(src)
+    if block is None:
+        gone = ("coord-revive.sh's call arm no longer pipes the body through rpc_print_result into "
+                "`VRC=$?` and a `case \"$VRC\" in` block: the door's tool-error contract is unpinned")
+        return None, bad + [gone]
+    arms = case_arms(block)
+    if arms is None:
+        return None, bad + ["coord-revive.sh's VRC case block does not parse as case arms: its contract is unpinned"]
+    zero = first_arm(arms, 0)
+    zero_code = [c for c in arms[zero][1] if c] if zero is not None else []
+    if not zero_code or not zero_code[-1].endswith("exit 0 ;;"):
+        bad.append("coord-revive.sh's VRC case does not take status 0 into an arm ending in `exit 0 ;;`: a coord "
+                   "isError refusal printed by rpc_print_result would not exit 0")
+    taken = {}
+    for status in range(1, 256):
+        taken.setdefault(first_arm(arms, status), status)
+    for i, status in taken.items():
+        if i is not None and any(m.group(1) == "0" for c in arms[i][1] for m in EXIT_RE.finditer(c)):
+            bad.append(f"coord-revive.sh's VRC arm `{'|'.join(arms[i][0])})` takes status {status} and exits 0: "
+                       "a status other than 0 reads as a result")
+    kinds = sorted(set(OWN_CFG_KIND_RE.findall(src)))
+    for kind in DOOR_CFG_KINDS:
+        if kind not in kinds:
+            bad.append(f"coord-revive.sh no longer assigns OWN_CFG_KIND={kind}: DOOR_CFG_KINDS is out of date")
+    if None in fns.values():
+        return None, bad
+    pieces = ("".join(fns[name] for name in DOOR_FUNCTIONS), block)
+    if not run:
+        return pieces, bad
+    if envelope_sh is None:
+        return None, bad + ["no envelope.sh beside coord-revive.sh to run its call arm with"]
+    runs = [(0, kind, body) for kind in kinds for body in VRC_ZERO_BODIES]
+    runs += [(s, DOOR_CFG_KINDS[0], "{}") for s in sorted(set(VRC_STATUSES[1:]) | {s for i, s in taken.items()
+                                                                                 if i is not None})]
+    for status, kind, body in runs:
+        arm = first_arm(arms, status)
+        named = [m.group(1) for c in (arms[arm][1] if arm is not None else []) for m in EXIT_RE.finditer(c)]
+        script = door_head(envelope_sh, kind) + pieces[0] + f"VBODY={shlex.quote(body)}\nVRC={status}\n" + block
+        p, why = run_bash(["bash", "-c", script + "exit 97\n"])
+        at = f"status {status}, OWN_CFG_KIND={kind}, body {body}"
+        if p is None:
+            bad.append(f"coord-revive.sh's VRC case could not be run ({at}): {why}")
+            continue
+        fault = next((ln for ln in p.stderr.splitlines() if any(s in ln for s in SHELL_FAULTS)), None)
+        if fault is not None:
+            bad.append(f"coord-revive.sh's VRC case fails under set -u ({at}): {fault[:160]}")
+        if p.returncode == 97:
+            bad.append(f"coord-revive.sh's VRC case falls through its own arm ({at}): the real script would run on "
+                       "past the call verb instead of exiting")
+        elif (p.returncode == 0) != (status == 0):
+            bad.append(f"coord-revive.sh's VRC case exits {p.returncode} ({at}): "
+                       + ("a printed result does not exit 0" if status == 0 else "a non-result exits 0"))
+        elif status and named and p.returncode != int(named[-1]):
+            bad.append(f"coord-revive.sh's VRC case exits {p.returncode} ({at}), not the exit {named[-1]} its arm "
+                       "names: coord_call would read the wrong verdict")
+    return pieces, bad
+
+
+def door_envelope_sh(src_path):
+    """The envelope.sh coord-revive.sh sources (the repository's, or its
+    bundled render), or None."""
+    here = os.path.dirname(src_path)
+    for rel in ((os.pardir, os.pardir, os.pardir, "scripts", "lib"), ("_scripts", "lib")):
+        c = os.path.normpath(os.path.join(here, *rel, "envelope.sh"))
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+# The fake coord-revive.sh `call` verb door_wording_selftest runs: fake_coord()
+# from this file, over the state file $TS_FAKE_COORD_STATE names, printed as the
+# JSON-RPC body the door's rpc_print_result reads. After `dead_after` calls it
+# carries nothing and prints a not-carried verdict, as a dead port does.
+FAKE_COORD_DOOR = (
+    "import importlib.util, json, os, sys\n"
+    "spec = importlib.util.spec_from_file_location('ts', sys.argv[1])\n"
+    "m = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(m)\n"
+    "path = os.environ['TS_FAKE_COORD_STATE']\n"
+    "with open(path) as f:\n"
+    "    st = json.load(f)\n"
+    "st['calls'] = st.get('calls', 0) + 1\n"
+    "dead = st.get('dead_after') is not None and st['calls'] > st['dead_after']\n"
+    "out = None if dead else m.fake_coord(sys.argv[3], json.loads(sys.argv[4]), st)\n"
+    "with open(path, 'w') as f:\n"
+    "    json.dump(st, f)\n"
+    "if dead:\n"
+    "    sys.stderr.write('coord-revive: call -> CONNECT_REFUSED (dead port - no listener) '\n"
+    "                     '(door http://127.0.0.1:9876/coord-mcp)\\n')\n"
+    "    sys.exit(1)\n"
+    "print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': out}))\n")
 
 
 def direct_door_selftest():
@@ -4936,10 +5623,10 @@ def direct_door_selftest():
     must not follow (the second stub must never see the bearer), and the
     refusal to send a token over plain http to a remote host. The stubs are
     reached with no proxy, so an http_proxy in the environment cannot divert
-    them. Returns failure lines."""
+    them. Returns (failure lines, unknown-field refusal scenarios run)."""
     import http.server
     import threading
-    bad, seen, elsewhere = [], [], []
+    bad, seen, elsewhere, coord_state, ran = [], [], [], {}, 0
     token = _fake_jwt(time.time() + 3600)
     no_proxy = door_opener({})
 
@@ -4960,6 +5647,12 @@ def direct_door_selftest():
         def do_POST(self):
             frame = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, self.headers.get("Authorization"), frame["params"]["name"]))
+            if "case" not in frame["params"]["arguments"]:  # a pass: the refusal scenarios' coord answers it
+                result = fake_coord(frame["params"]["name"], frame["params"]["arguments"], coord_state)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
+                return
             if frame["params"]["arguments"]["case"] == "redirect":
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{other.server_port}/mcp")
@@ -5003,6 +5696,21 @@ def direct_door_selftest():
             bad.append(f"direct_call followed a redirect and sent {len(elsewhere)} request(s) to its Location")
         if not any(isinstance(h, _NoRedirect) for h in door_opener().handlers):
             bad.append("the production opener follows redirects")
+        # coord's sorted-key unknown-field refusal through the real direct_call,
+        # reached after the session door proved it never carried the pass.
+        def no_door(_tool, _args):
+            raise nss.SignalUnknown(NO_DOOR + ", or no Git Bash to run it")
+
+        def over_mcp(tool, args):
+            return direct_call(tool, args, opener=no_proxy)
+        for name, st, doc, want_prefix, want_in, want_log, refused in refusal_scenarios():
+            coord_state.clear()
+            coord_state.update(st)
+            line = record_pass(doc, proxy=no_door, direct=over_mcp)
+            want_in = want_in + (["over coord's /mcp door"] if not refused else [])
+            bad += check_refusal_scenario(name, line, coord_state["log"], want_prefix, want_in, want_log, refused,
+                                          "direct_call")
+            ran += 1
         sent = len(seen)
         os.environ["COORD_HTTP_URL"] = "http://coord.example.invalid"
         try:
@@ -5020,7 +5728,7 @@ def direct_door_selftest():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    return bad
+    return bad, ran
 
 
 if __name__ == "__main__":

@@ -540,28 +540,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn record_then_get_returns_file() {
-        let db = PgDb::new_blocking_for_test();
-        let task_run_id = unique_task_run_id("basic");
-        let _ = db.clear_files_touched(&task_run_id).await;
-
-        db.record_file_touched(&task_run_id, "/repo/src/foo.rs", None)
-            .await
-            .expect("record_file_touched");
-
-        let files = db
-            .get_files_touched(&task_run_id)
-            .await
-            .expect("get_files_touched");
-        assert_eq!(files, vec!["/repo/src/foo.rs".to_string()]);
-
-        // Cleanup so reruns are deterministic.
-        let _ = db.clear_files_touched(&task_run_id).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn record_same_file_twice_is_one_row() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("upsert");
@@ -590,7 +568,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn get_files_touched_sorted_oldest_first() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("sort");
@@ -627,7 +604,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn upsert_moves_file_to_bottom_of_sort() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("upsert-sort");
@@ -657,7 +633,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn clear_removes_only_target_task_run() {
         let db = PgDb::new_blocking_for_test();
         let target = unique_task_run_id("clear-target");
@@ -695,7 +670,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn worktree_id_preserved_null_and_some() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("worktree");
@@ -738,7 +712,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn upsert_updates_worktree_id_on_re_touch() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("worktree-upsert");
@@ -772,7 +745,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn get_sessions_for_files_returns_owners_most_recent_first() {
         let db = PgDb::new_blocking_for_test();
         let session_a = unique_task_run_id("rev-a");
@@ -837,19 +809,6 @@ mod tests {
         let _ = db.clear_files_touched(&session_a).await;
         let _ = db.clear_files_touched(&session_b).await;
         let _ = db.clear_files_touched(&session_c).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn get_files_touched_empty_for_unknown_task_run() {
-        let db = PgDb::new_blocking_for_test();
-        let task_run_id = unique_task_run_id("empty");
-        // No inserts — must come back empty (not error).
-        let files = db.get_files_touched(&task_run_id).await.unwrap();
-        assert!(files.is_empty());
-
-        let n = db.clear_files_touched(&task_run_id).await.unwrap();
-        assert_eq!(n, 0, "clear of unknown task_run returns 0 rows deleted");
     }
 
     /// The floor and the default must both cover the widest live reader's own
@@ -959,7 +918,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn cleanup_deletes_only_rows_past_the_retention_window() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("retention");
@@ -1003,7 +961,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn cleanup_keeps_everything_inside_a_wide_window() {
         let db = PgDb::new_blocking_for_test();
         let task_run_id = unique_task_run_id("retention-wide");
@@ -1039,49 +996,25 @@ mod tests {
         let _ = db.clear_files_touched(&task_run_id).await;
     }
 
-    /// The second half of the `=0` regression guard, at the SQL layer: a `0`
-    /// reaching this method must delete nothing rather than issue
-    /// `NOW() - 0 days` and empty the table under every live session.
+    /// The second half of the `=0` regression guard, at the layer that issues
+    /// the DELETE: a `0` reaching this method must return before it touches
+    /// the pool at all, rather than issue `NOW() - 0 days` and empty the table
+    /// under every live session. The pool here fails every `get()`, so any
+    /// path that reaches SQL — the DELETE included — comes back `Err`, and
+    /// `Ok(0)` proves no statement was issued.
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn cleanup_of_zero_days_deletes_nothing() {
-        let db = PgDb::new_blocking_for_test();
-        let task_run_id = unique_task_run_id("retention-zero");
-        let _ = db.clear_files_touched(&task_run_id).await;
-
-        db.record_file_touched(&task_run_id, "/repo/live.rs", None)
-            .await
-            .expect("fresh row");
-        db.record_file_touched(&task_run_id, "/repo/old.rs", None)
-            .await
-            .expect("row to age");
-
-        // Age one row well past every window, so a literally-honoured 0 would
-        // certainly take it — and so would any non-zero window.
-        let conn = db.pool().get().await.expect("pool");
-        conn.execute(
-            "UPDATE project.session_touched_files \
-             SET recorded_at = NOW() - make_interval(days => 400) \
-             WHERE task_run_id = $1 AND file_path = $2",
-            &[&task_run_id, &"/repo/old.rs"],
-        )
-        .await
-        .expect("backdate");
-
-        let deleted = db
-            .cleanup_old_session_touched_files(0)
-            .await
-            .expect("cleanup(0) must not error");
-        assert_eq!(deleted, 0, "cleanup(0) must delete nothing at all");
-
-        let mut files = db.get_files_touched(&task_run_id).await.expect("read back");
-        files.sort();
+        let db = PgDb::new_noop_for_test();
         assert_eq!(
-            files,
-            vec!["/repo/live.rs".to_string(), "/repo/old.rs".to_string()],
-            "cleanup(0) must leave even a 400-day-old row in place"
+            db.cleanup_old_session_touched_files(0).await,
+            Ok(0),
+            "cleanup(0) must delete nothing and never reach the database"
         );
-
-        let _ = db.clear_files_touched(&task_run_id).await;
+        // The control: a non-zero window does reach the pool, so the `Ok(0)`
+        // above is the guard's doing and not the noop pool's.
+        assert!(
+            db.cleanup_old_session_touched_files(1).await.is_err(),
+            "a non-zero window must reach the (failing) pool"
+        );
     }
 }

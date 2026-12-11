@@ -95,6 +95,80 @@ fn get_playwright_tests_path() -> Option<PathBuf> {
     })
 }
 
+/// The archive's `settings.json`, with `ci_node.canonical_converge` replaced
+/// by the grant `dest` — the very file the restore is about to overwrite —
+/// holds NOW, read the way the runner's own load reads it: `dest` parsed as
+/// [`crate::settings::Settings`]. A missing file is no grant (a fresh
+/// install), and so is a file that does not parse as `Settings` (the
+/// runner's load reports it Unreadable and grants nothing). Any OTHER read error refuses the entry rather than
+/// guess, so a transient failure cannot revoke a held grant. Every other field
+/// is kept exactly as the archive has it.
+///
+/// So a restore carries the grant the overwritten file holds and can neither
+/// grant nor revoke convergence: only an owner's CI-node directive (or a hand
+/// edit) changes it. Without this, any loopback
+/// caller the origin guard admits could set `canonical_converge = true`
+/// through `POST /restore` with no directive at all. Plan
+/// `2026-11-28-a-coord-relayed-ci-node-directive-revokes-the-canonical-convergence-grant`.
+///
+/// An archive `settings.json` that is not a JSON object (or whose `ci_node`
+/// is not one) is refused, and that entry is not restored. Called with the
+/// settings write lock held.
+fn keep_device_convergence_grant(
+    archive_settings: &[u8],
+    dest: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    let mut doc: serde_json::Value = serde_json::from_slice(archive_settings).map_err(|e| {
+        format!("settings.json in the backup is not valid JSON ({e}); not restored")
+    })?;
+    let Some(fields) = doc.as_object_mut() else {
+        return Err("settings.json in the backup is not a JSON object; not restored".to_string());
+    };
+    let granted = match fs::read(dest) {
+        Ok(bytes) => match serde_json::from_slice::<crate::settings::Settings>(&bytes) {
+            Ok(current) => current.ci_node.canonical_converge,
+            // Category and position only: the serde message can quote a
+            // value out of the file, which carries credentials.
+            Err(e) => {
+                warn!(
+                    "restore: the current settings.json does not parse as Settings \
+                     (JSON {:?} error at line {} column {}); it holds no convergence \
+                     grant, so the restored file carries none",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                );
+                false
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "could not read the current settings.json ({e}); not restored"
+            ))
+        }
+    };
+    match fields
+        .entry("ci_node")
+        .or_insert_with(|| serde_json::json!({}))
+    {
+        serde_json::Value::Object(ci_node) => {
+            ci_node.insert(
+                "canonical_converge".to_string(),
+                serde_json::Value::Bool(granted),
+            );
+        }
+        _ => {
+            return Err(
+                "settings.json in the backup has a ci_node that is not an object; not restored"
+                    .to_string(),
+            )
+        }
+    }
+    serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("could not re-serialize the backup's settings.json: {e}"))
+}
+
 /// Files to backup with their archive names
 fn get_backup_files() -> Vec<(&'static str, Option<PathBuf>)> {
     vec![
@@ -322,32 +396,77 @@ pub fn restore_backup(data: &[u8]) -> Result<RestoreResult, String> {
                         continue;
                     }
 
+                    // `settings.json` is written under the process-wide settings
+                    // write lock, so the restore cannot interleave with another
+                    // writer's read-modify-write (plan
+                    // `2026-11-28-a-coord-relayed-ci-node-directive-revokes-the-canonical-convergence-grant`).
+                    // Taken only after the gate above passed.
+                    let is_settings = archive_name == "settings.json";
+                    let _settings_lock = if is_settings {
+                        match crate::settings::acquire_settings_write_lock("backup::restore_backup")
+                        {
+                            Ok(guard) => Some(guard),
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     // Read file contents
                     let mut contents = Vec::new();
                     match file.read_to_end(&mut contents) {
                         Ok(_) => {
-                            // Write to destination
-                            match File::create(&dest_path) {
-                                Ok(mut dest_file) => match dest_file.write_all(&contents) {
-                                    Ok(_) => {
-                                        info!(
-                                            "Restored: {} -> {} ({} bytes)",
-                                            archive_name,
-                                            dest_path.display(),
-                                            contents.len()
-                                        );
-                                        files_restored.push(archive_name.to_string());
-                                    }
-                                    Err(e) => {
-                                        let msg =
-                                            format!("Failed to write {}: {}", archive_name, e);
+                            // A restore never decides the convergence grant:
+                            // the device's current one is carried into the
+                            // restored document, read under the lock above.
+                            let contents = if is_settings {
+                                match keep_device_convergence_grant(&contents, &dest_path) {
+                                    Ok(kept) => kept,
+                                    Err(msg) => {
                                         error!("{}", msg);
                                         errors.push(msg);
+                                        continue;
                                     }
-                                },
-                                Err(e) => {
-                                    let msg =
-                                        format!("Failed to create file {}: {}", archive_name, e);
+                                }
+                            } else {
+                                contents
+                            };
+                            // Write to destination. `settings.json` is written
+                            // atomically, so a failed write leaves the previous
+                            // file intact rather than truncated.
+                            let written: Result<(), String> = if is_settings {
+                                crate::fs_atomic::atomic_write(&dest_path, &contents)
+                                    .map_err(|e| format!("Failed to write {}: {}", archive_name, e))
+                            } else {
+                                File::create(&dest_path)
+                                    .map_err(|e| {
+                                        format!("Failed to create file {}: {}", archive_name, e)
+                                    })
+                                    .and_then(|mut dest_file| {
+                                        dest_file.write_all(&contents).map_err(|e| {
+                                            format!("Failed to write {}: {}", archive_name, e)
+                                        })
+                                    })
+                            };
+                            // Dropped after EVERY attempt: whatever the outcome,
+                            // the next reader re-reads the file.
+                            if is_settings {
+                                crate::settings::invalidate_settings_cache();
+                            }
+                            match written {
+                                Ok(()) => {
+                                    info!(
+                                        "Restored: {} -> {} ({} bytes)",
+                                        archive_name,
+                                        dest_path.display(),
+                                        contents.len()
+                                    );
+                                    files_restored.push(archive_name.to_string());
+                                }
+                                Err(msg) => {
                                     error!("{}", msg);
                                     errors.push(msg);
                                 }
@@ -407,6 +526,229 @@ pub fn get_backup_info(data: &[u8]) -> Result<BackupManifest, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point the runner's config base inside a fresh fixture and return the
+    /// `settings.json` path a backup reads and a restore writes.
+    ///
+    /// Steered by an instance root, never `XDG_CONFIG_HOME`: under a root
+    /// `platform_dir` does not consult the machine's folders, so every OS
+    /// resolves inside the fixture. On Windows the machine config dir is the
+    /// RoamingAppData known folder, which the process resolves ONCE — every
+    /// later fixture got the first fixture's temp dir, and an XDG steer
+    /// failed this module's tests there. The ambient captures and restores
+    /// `QONTINUI_INSTANCE_ROOT`.
+    fn fixture_settings_path(amb: &crate::test_env::IsolatedAmbient) -> PathBuf {
+        std::env::set_var("QONTINUI_INSTANCE_ROOT", amb.dir().join("instance"));
+        let base = qontinui_runner_lib::instance_env::runner_config_base().expect("a config base");
+        assert!(base.starts_with(amb.dir()), "{}", base.display());
+        std::fs::create_dir_all(&base).expect("the config base");
+        let path = get_settings_path().expect("a settings path");
+        assert!(path.starts_with(amb.dir()), "{}", path.display());
+        path
+    }
+
+    fn write_device_settings(path: &std::path::Path, granted: bool) {
+        let doc = serde_json::json!({
+            "setup_completed": true,
+            "ci_node": { "enabled": true, "canonical_converge": granted },
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap())
+            .expect("write settings.json");
+    }
+
+    fn device_settings(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).expect("settings.json reads")).expect("parses")
+    }
+
+    /// A restore never decides the convergence grant, in either direction:
+    /// an archive carrying a grant does not grant it to a device without one,
+    /// and an archive without one does not revoke a device's grant. Every
+    /// other field still comes from the archive.
+    #[test]
+    fn a_restore_keeps_the_devices_convergence_grant_in_both_directions() {
+        let amb = crate::test_env::isolated_ambient();
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
+        let path = fixture_settings_path(&amb);
+
+        for archived in [true, false] {
+            // A backup made while the device held `archived`…
+            write_device_settings(&path, archived);
+            let (archive, made) = create_backup().expect("a backup");
+            assert!(made.files_backed_up.contains(&"settings.json".to_string()));
+
+            // …restored onto a device that now holds the opposite.
+            let mut device = device_settings(&path);
+            device["ci_node"]["canonical_converge"] = serde_json::Value::Bool(!archived);
+            device["setup_completed"] = serde_json::Value::Bool(false);
+            std::fs::write(&path, serde_json::to_vec_pretty(&device).unwrap()).unwrap();
+
+            let restored = restore_backup(&archive).expect("the archive opens");
+            assert!(
+                restored
+                    .files_restored
+                    .contains(&"settings.json".to_string()),
+                "{restored:?}"
+            );
+            let after = device_settings(&path);
+            assert_eq!(
+                after["ci_node"]["canonical_converge"], !archived,
+                "a restore of archived={archived} must keep the device's grant"
+            );
+            assert_eq!(
+                after["setup_completed"], true,
+                "other fields come from the archive"
+            );
+            assert_eq!(after["ci_node"]["enabled"], true);
+        }
+    }
+
+    /// A zip holding only a `settings.json` entry with `contents`.
+    fn archive_with_settings(contents: &[u8]) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        {
+            let mut zip = ZipWriter::new(std::io::Cursor::new(&mut buffer));
+            let options: FileOptions<'_, '_, ()> = FileOptions::<'_, '_, ()>::default();
+            zip.start_file("settings.json", options)
+                .expect("start entry");
+            zip.write_all(contents).expect("write entry");
+            zip.finish().expect("finish archive");
+        }
+        buffer
+    }
+
+    /// The anti-widening default: an archive carrying a grant, restored onto
+    /// a device with no `settings.json`, onto one whose `ci_node` lacks the
+    /// key, or onto one whose file does not parse as `Settings`, leaves NO
+    /// grant. Falling back to the archive's value instead turns this red.
+    #[test]
+    fn a_restore_onto_a_device_without_a_grant_never_takes_the_archives() {
+        let amb = crate::test_env::isolated_ambient();
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
+        let path = fixture_settings_path(&amb);
+        let archive = archive_with_settings(
+            &serde_json::to_vec_pretty(&serde_json::json!({
+                "setup_completed": true,
+                "ci_node": { "enabled": true, "canonical_converge": true },
+            }))
+            .unwrap(),
+        );
+
+        let devices: [(&str, Option<serde_json::Value>); 3] = [
+            ("no settings.json", None),
+            (
+                "a ci_node without the key",
+                Some(serde_json::json!({ "ci_node": { "enabled": true } })),
+            ),
+            (
+                "a file that does not parse as Settings",
+                Some(serde_json::json!({
+                    "setup_completed": "not a bool",
+                    "ci_node": { "canonical_converge": true },
+                })),
+            ),
+        ];
+        for (case, device) in devices {
+            match &device {
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Some(doc) => std::fs::write(&path, serde_json::to_vec_pretty(doc).unwrap())
+                    .expect("write settings.json"),
+            }
+            let restored = restore_backup(&archive).expect("the archive opens");
+            assert!(
+                restored
+                    .files_restored
+                    .contains(&"settings.json".to_string()),
+                "{case}: {restored:?}"
+            );
+            let after = device_settings(&path);
+            assert_eq!(
+                after["ci_node"]["canonical_converge"], false,
+                "{case}: a restore must not take the archive's grant"
+            );
+            assert_eq!(after["setup_completed"], true, "{case}");
+        }
+    }
+
+    /// An archive `settings.json` that is not a JSON object, or whose
+    /// `ci_node` is not one, is refused: the device file is left byte for byte
+    /// as it was and the refusal is reported.
+    #[test]
+    fn a_restore_refuses_an_archive_settings_document_it_cannot_carry_the_grant_into() {
+        let amb = crate::test_env::isolated_ambient();
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
+        let path = fixture_settings_path(&amb);
+        write_device_settings(&path, true);
+        let before = std::fs::read(&path).expect("settings.json reads");
+
+        for (case, contents, refusal) in [
+            ("not an object", &b"[]"[..], "is not a JSON object"),
+            (
+                "ci_node not an object",
+                &br#"{"ci_node": 1}"#[..],
+                "has a ci_node that is not an object",
+            ),
+            ("not JSON", &b"{"[..], "is not valid JSON"),
+        ] {
+            let restored = restore_backup(&archive_with_settings(contents)).expect("opens");
+            assert!(
+                !restored
+                    .files_restored
+                    .contains(&"settings.json".to_string()),
+                "{case}: {restored:?}"
+            );
+            assert!(
+                restored.errors.iter().any(|e| e.contains(refusal)),
+                "{case}: {restored:?}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("settings.json reads"),
+                before,
+                "{case}: the device file must be untouched"
+            );
+        }
+    }
+
+    /// A current `settings.json` that exists but cannot be read refuses the
+    /// entry: a read failure must neither revoke the device's grant (by
+    /// reading it as none) nor take the archive's. A directory at the path is
+    /// a read error that is not NotFound.
+    #[test]
+    fn a_restore_refuses_when_the_current_settings_cannot_be_read() {
+        let amb = crate::test_env::isolated_ambient();
+        let _root = crate::test_env::EnvVarRestore::capture(&["QONTINUI_INSTANCE_ROOT"]);
+        let path = fixture_settings_path(&amb);
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).expect("a directory where settings.json goes");
+        let archive = archive_with_settings(
+            &serde_json::to_vec_pretty(&serde_json::json!({
+                "ci_node": { "canonical_converge": true },
+            }))
+            .unwrap(),
+        );
+
+        let restored = restore_backup(&archive).expect("the archive opens");
+        assert!(
+            !restored
+                .files_restored
+                .contains(&"settings.json".to_string()),
+            "{restored:?}"
+        );
+        assert!(
+            restored
+                .errors
+                .iter()
+                .any(|e| e.contains("could not read the current settings.json")),
+            "{restored:?}"
+        );
+        assert!(path.is_dir(), "the unreadable path is left as it was");
+        assert_eq!(
+            std::fs::read_dir(&path).expect("lists").count(),
+            0,
+            "nothing was written into it"
+        );
+    }
 
     #[test]
     fn test_backup_paths() {

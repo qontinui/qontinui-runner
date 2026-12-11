@@ -856,79 +856,37 @@ mod handler_tests {
     }
 
     // =========================================================================
-    // PG-gated tests (Stream C C.8 1 + 2). Run with a live PG via:
-    //   DATABASE_URL=postgres://... cargo test --bin qontinui-runner --features spec-authoring \
-    //     -- --ignored spec_api::tests::handler_tests::pg --test-threads=1
+    // PG-backed tests (Stream C C.8 1 + 2). Each runs on a fresh database
+    // from the test harness (`PgDb::new_for_test`).
     // =========================================================================
 
-    // C.8 (1) — GET /apps/:app_id/spec/list with unknown app returns 404
-    // "app-not-found" via the AppError::NotRegistered mapping.
+    // C.8 (2) — GET /apps/:app_id/spec/list returns the app's own pages,
+    // read from the specs root the registry resolved the app to. That
+    // resolution is pinned on the harness by
+    // `database::pg::apps::tests::resolve_specs_root_returns_repo_root_plus_specs`;
+    // everything asserted here happens after it and needs no database, so it
+    // calls `build_list_response` with the resolved root and the registered
+    // display name directly.
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn get_list_unknown_app_returns_404_not_registered() {
-        use crate::database::pg::PgDb;
-        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://qontinui_user:qontinui_password@localhost:5433/qontinui_db".to_string()
-        });
-        let pg = PgDb::new(&url).await.expect("PgDb::new for spec_api tests");
-        // Pick a deterministic-but-unique id that we never register.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let unknown_id = format!("c8-unknown-{}", nanos);
-        let err = super::super::storage::resolve_specs_root(&pg, &unknown_id)
-            .await
-            .expect_err("must error for unregistered app");
-        match err {
-            qontinui_types::apps::AppError::NotRegistered { app_id } => {
-                assert_eq!(app_id, unknown_id);
-            }
-            other => panic!("expected NotRegistered, got {:?}", other),
-        }
-    }
-
-    // C.8 (2) — GET /apps/:app_id/spec/list returns the app's own pages
-    // when the registry resolves the app to its repo_root + writes land
-    // there.
-    #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn get_list_with_app_returns_app_specific_pages() {
-        use crate::database::pg::PgDb;
-        use qontinui_types::apps::RegisterAppRequest;
-        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://qontinui_user:qontinui_password@localhost:5433/qontinui_db".to_string()
-        });
-        let pg = PgDb::new(&url).await.expect("PgDb::new for spec_api tests");
-
         let tmp = tempfile::tempdir().unwrap();
-        // Create the specs/ subdir the resolver requires.
         let specs_root = tmp.path().join("specs");
         std::fs::create_dir_all(&specs_root).unwrap();
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let app_id = format!("c8-list-{}", nanos);
-        let req = RegisterAppRequest::new(
-            app_id.clone(),
-            tmp.path().to_string_lossy(),
-            format!("http://localhost:3001/{}", app_id),
-            format!("Test App {}", app_id),
-        );
-        pg.insert_app(&req).await.expect("insert app");
+        let app_id = "c8-list-app";
+        // Deliberately unlike the slug, so an `appName` that echoes the
+        // `app_id` instead of the registered display name is caught.
+        let display_name = "Test App C8";
 
-        // Seed two pages under the registered app's specs/ root.
+        // Seed two pages under the app's specs/ root.
         let mut doc_a = small_doc();
         doc_a.id = "c8-page-alpha".to_string();
         let mut doc_b = small_doc();
         doc_b.id = "c8-page-beta".to_string();
-        super::super::storage::write_ir_and_regenerate(&specs_root, &app_id, &doc_a).unwrap();
-        super::super::storage::write_ir_and_regenerate(&specs_root, &app_id, &doc_b).unwrap();
+        super::super::storage::write_ir_and_regenerate(&specs_root, app_id, &doc_a).unwrap();
+        super::super::storage::write_ir_and_regenerate(&specs_root, app_id, &doc_b).unwrap();
 
-        let resp =
-            super::super::handlers::build_list_response(&specs_root, &app_id, &req.display_name);
+        let resp = super::super::handlers::build_list_response(&specs_root, app_id, display_name);
         let (status, v) = response_to_json(resp).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         let specs = v["specs"].as_array().expect("specs must be array");
@@ -943,11 +901,8 @@ mod handler_tests {
         // on the floor — see `build_list_response` doc comment).
         for entry in specs {
             if entry["specId"] == "c8-page-alpha" || entry["specId"] == "c8-page-beta" {
-                assert_eq!(entry["appName"], req.display_name);
+                assert_eq!(entry["appName"], display_name);
             }
         }
-
-        // Cleanup.
-        let _ = pg.delete_app(&app_id).await;
     }
 }

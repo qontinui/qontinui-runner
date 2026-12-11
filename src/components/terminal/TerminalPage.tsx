@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useMemo, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useUIComponent } from "@qontinui/ui-bridge";
 import { createLogger } from "@/lib/logger";
 import { TerminalNotification } from "./TerminalNotification";
@@ -22,6 +23,11 @@ import { usePromptLibraryCommands } from "./commands/usePromptLibraryCommands";
 import { deliverApprovals } from "./approveAll";
 import { writeToTerminalById } from "./writeToTerminalById";
 import { buildSessionCloseRecord } from "./useTerminalManager";
+import {
+  listenForHandoffs,
+  paneExitDisposition,
+  type TerminalHandedOffEvent,
+} from "./terminalHandoff";
 import { buildTerminalSessionRoster } from "./terminalSessionRoster";
 import { compareByUsageHeadroom } from "../settings/types";
 import { ZoneMinimap } from "./ZoneMinimap";
@@ -48,6 +54,8 @@ import { UnzonedChip } from "./UnzonedChip";
 import { HiddenWorkersChip } from "./HiddenWorkersChip";
 import { computeQuickLaunchLayoutId } from "./useZoneLayout";
 import { buildCreatePlainTerminalAction } from "./createPlainTerminalAction";
+import { buildRosterResyncStatsAction } from "./rosterResyncAction";
+import { readWindowLabel } from "@/lib/windowLabel";
 import {
   planMaximizeZone,
   planToggleMaximizeZone,
@@ -616,6 +624,10 @@ function TerminalPageInner({
         signature: LIST_RUNNER_WINDOWS_SIGNATURE,
         handler: async () => invoke("list_runner_windows"),
       },
+      // How this window's cross-window roster resyncs ended (D3 of plan
+      // 2026-11-23-runner-terminal-page-popout-ui-bridge-and-resync-lag).
+      // Read from a pop-out with `?windowLabel=term-N`.
+      buildRosterResyncStatsAction(readWindowLabel),
       // P2 (orphan sweep) — operator-initiated cleanup of empty pop-out windows
       // (no live tab). Reuses the same backend sweep the boot-restore path uses.
       // Returns the labels swept.
@@ -1169,8 +1181,34 @@ function TerminalPageInner({
     [updateTab],
   );
 
+  // Handoff restart (plan 2026-10-21-graceful-runner-restart-detaches-holder-
+  // panes-instead-of-killing-them): a `terminal-handed-off` pane's process is
+  // still running in its PTY holder for the next runner to adopt — record it,
+  // so `handleExit` below never treats it as an exit.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void listenForHandoffs((event, handler) => listen<TerminalHandedOffEvent>(event, handler)).then(
+      (fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      },
+    );
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const handleExit = useCallback(
     (terminalId: string, exitCode: number | null) => {
+      // A handed-off pane did not exit: no record-close (it would close the
+      // record the adoption needs, queue a coord Closed and maybe revoke the
+      // workdir's coord-mcp nonce) and no tab update.
+      if (paneExitDisposition(terminalId) === "handed-off") {
+        logger.info(`terminal ${terminalId} was handed off to its PTY holder — not an exit`);
+        return;
+      }
       // Record the durable session CLOSE when a pty backing a Claude session
       // exits. Read the latest tab from the ref so this stays identity-stable.
       //
@@ -1254,8 +1292,10 @@ function TerminalPageInner({
     surfaceRef: pageRootRef,
   });
 
+  // Every line this wrapper types is a launch: the auto-command, launch
+  // command line or initial context of a pane this page just created.
   const writeWhenReady = (tabId: string, text: string, maxWaitMs = 5000) =>
-    writeWhenReadyHelper(terminalRefs.current, tabId, text, {
+    writeWhenReadyHelper(terminalRefs.current, tabId, text, "launch", {
       maxWaitMs,
       onTimeout: (id) => console.warn(`[LaunchAI] terminal ref for ${id} never became ready`),
     });
@@ -1449,7 +1489,7 @@ function TerminalPageInner({
 
   // Prefill (NO trailing \r — the operator reviews before submitting).
   const insertPromptText = (tabId: string, text: string): void => {
-    writeToTerminalById(terminalRefs.current, tabId, text);
+    writeToTerminalById(terminalRefs.current, tabId, text, "operator_action");
   };
 
   /*
@@ -1506,7 +1546,7 @@ function TerminalPageInner({
    * rather than intentions and an offscreen pane is actually approvable.
    */
   const approveAll = (tabIds: readonly string[], text: string) =>
-    deliverApprovals(tabIds, terminalRefs.current, text);
+    deliverApprovals(tabIds, terminalRefs.current, text, "operator_action");
 
   useTerminalCommands({
     spawnPlain: handleQuickLaunch,
@@ -1534,7 +1574,7 @@ function TerminalPageInner({
     spawnWithText: spawnWithPromptText,
     insertIntoFocused: (text) => {
       if (!activeId) return false;
-      writeToTerminalById(terminalRefs.current, activeId, text);
+      writeToTerminalById(terminalRefs.current, activeId, text, "operator_action");
       return true;
     },
   });

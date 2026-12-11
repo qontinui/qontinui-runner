@@ -1,19 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { RefObject } from "react";
 import type { TerminalInstanceHandle } from "./TerminalInstance";
+import { terminalWriteArgs, type WriteSource } from "./terminalWrite";
 
 const encoder = new TextEncoder();
-
-/** Encode a Uint8Array to base64 without stack overflow on large buffers. */
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const CHUNK = 8192;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
 
 /**
  * Send `text` to a terminal by tab id, whether or not its `TerminalInstance`
@@ -32,21 +22,22 @@ function uint8ToBase64(bytes: Uint8Array): string {
  * so typed-input observation (git-warn / resume sniff) fires either way.
  *
  * The Rust `terminal_write` handler (`src-tauri/src/commands/terminal.rs`)
- * takes `{ terminalId, data }` where `data` is base64 of the raw bytes — mirror
- * exactly what `TerminalInstance.writeToTerminal` sends.
+ * takes the arguments {@link terminalWriteArgs} builds — the same ones
+ * `TerminalInstance.writeToTerminal` sends, `source` included.
  */
 export function writeToTerminalById(
   terminalRefs: Map<string, RefObject<TerminalInstanceHandle | null>>,
   tabId: string,
   text: string,
+  source: WriteSource,
 ): void {
   const mounted = terminalRefs.get(tabId)?.current;
   if (mounted) {
-    mounted.writeToTerminal(text);
+    mounted.writeToTerminal(text, source);
     return;
   }
   const bytes = encoder.encode(text);
-  invoke("terminal_write", { terminalId: tabId, data: uint8ToBase64(bytes) }).catch(() => {
+  invoke("terminal_write", terminalWriteArgs(tabId, bytes, source)).catch(() => {
     // Fire-and-forget: a failed write only drops the keystroke; there is no
     // local echo to roll back and the operator can retry.
   });

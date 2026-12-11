@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 115 | 116 | 96 | 18 | 1 | 0 |
+| `os_bound_tooling` | 121 | 122 | 96 | 24 | 1 | 0 |
 
 ## `repo_layout` (66 rows)
 
@@ -107,6 +107,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/step_executor/handlers/ui_bridge.rs` | `UiBridgeHandler::execute` | `.unwrap_or("http://localhost:3001");` | 1 | unreviewed |
 | `src/step_output/script_emitter.rs` | `build_prompt_split` | `"outputPreview: \"State Recv-Q Send-Q Local Address:Port Peer Address:Port\\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:*\\nLISTEN 0 128 *:443 *:*\\...` | 1 | unreviewed |
 | `src/unified_workflow_executor/phase_helpers.rs` | `compute_embedding_sync` | `.post("http://127.0.0.1:8001/api/embeddings/compute-text")` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. |
+| `src/validation/structured_output.rs` | `detect_backend` | `base_url: "http://localhost:8000".to_string(),` | 1 | unreviewed — Moved key, not a new assumption: the same row stood unreviewed under src/workflow_generation/structured_output.rs until plan 2026-11-19-delete-the-runner-ai-workflow-loop-engine Phase 1 moved the file verbatim (R100) to src/validation/. Not yet triaged; unreviewed count unchanged. |
 | `src/workflow_generation/discovery_tools.rs` | `execute_test_api` | `test_urls.push(format!("http://localhost:8000{}", endpoint));` | 1 | unreviewed |
 | `src/workflow_generation/evaluation/mod.rs` | `detect_target_family` | `if json.contains("localhost:1420") \|\| json.contains("localhost:3001") {` | 1 | unreviewed |
 | `src/workflow_generation/generator.rs` | `generate_workflow` | `let targets_web = stage_json.contains("localhost:3001")` | 1 | unreviewed |
@@ -120,7 +121,6 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/workflow_generation/meta_workflow.rs` | `build_specification_meta_prompt` | `- 'assumptions': list of assumptions you're making (e.g., "Project uses TypeScript", "Frontend runs on localhost:3001")` | 1 | unreviewed |
 | `src/workflow_generation/meta_workflow.rs` | `build_verification_review_prompt` | `15. **Web app SDK verification**: If the workflow targets a web app (localhost:3001, localhost:1420) AND verifies interactive UI behavior...` | 1 | unreviewed |
 | `src/workflow_generation/specification.rs` | `build_specification_prompt` | `- 'assumptions': list of assumptions you're making (e.g., "Project uses TypeScript", "Frontend runs on localhost:3001")` | 1 | unreviewed |
-| `src/workflow_generation/structured_output.rs` | `detect_backend` | `base_url: "http://localhost:8000".to_string(),` | 1 | unreviewed |
 
 ## `supervisor_dependency` (57 rows)
 
@@ -245,7 +245,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (115 rows)
+## `os_bound_tooling` (121 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -264,7 +264,7 @@ _No hits._
 | `src/check_executor/analyzers/security/patterns.rs` | `const CMD_INJECTION_RUST` | `pattern: r#"Command::new\s*\(\s*['\"](?:sh\|bash\|cmd\|powershell)['\"]"#,` | 1 | unreviewed |
 | `src/ci_node/executor.rs` | `spawn_step_child` | `let mut shim = build_step_command("cmd.exe", &argv);` | 1 | unreviewed |
 | `src/ci_node/services.rs` | `reap_blocking` | `spawn("cmd.exe", &shim_argv)` | 1 | unreviewed |
-| `src/ci_node/tools.rs` | `run_capture_env` | `let mut shim = build("cmd.exe", &argv_ref, path_dir, envs);` | 1 | unreviewed |
+| `src/ci_node/tools.rs` | `run_capture_env` | `let mut shim = build("cmd.exe", &argv_ref, path_dir, policy, envs);` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `is_drive_rooted` | `cfg(windows)-only fn 'is_drive_rooted' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `resolve_subst_once` | `cfg(windows)-only fn 'resolve_subst_once' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `rewrite_msys_root` | `cfg(windows)-only fn 'rewrite_msys_root' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
@@ -329,6 +329,12 @@ _No hits._
 | `src/profile_cli.rs` | `read_path_scope` | `cfg(windows)-only fn 'read_path_scope' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/profile_cli.rs` | `read_user_path` | `cfg(windows)-only fn 'read_user_path' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/profile_cli.rs` | `write_user_path` | `cfg(windows)-only fn 'write_user_path' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
+| `src/renderer_watchdog.rs` | `exe_name_is_webview2` | `cfg(windows)-only fn 'exe_name_is_webview2' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Case-insensitive match of a PROCESSENTRY32.szExeFile C array against msedgewebview2.exe, read as raw bytes so it works whether the element type is u8 or i8. A Win32 struct field and a Windows-only process name, so there is no non-Windows sibling to write; off Windows the WebView2 process model it names does not exist and the sample is UNKNOWN. |
+| `src/renderer_watchdog.rs` | `is_descendant_of` | `cfg(windows)-only fn 'is_descendant_of' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Pure parent-chain walk deciding whether a WebView2 pid is under this process, bounded at 1024 hops so pid reuse cannot spin it. It is cfg(windows) only because the 'parent_of' map it walks comes from the Toolhelp snapshot; nothing off Windows builds that map, and the empty Snapshot returned there is UNKNOWN rather than a zero-descendant reading. |
+| `src/renderer_watchdog.rs` | `own_process_working_set` | `cfg(windows)-only fn 'own_process_working_set' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — GetProcessMemoryInfo on the current process, carried BESIDE the subtree total as Snapshot::own_process_bytes and never summed into it or checked against a ceiling — diagnostic only. Off Windows nothing publishes it, and the heartbeat field it travels in ('renderer_own_process_bytes') is omitted from the payload entirely at zero via skip_serializing_if = is_zero_u64 — the field's PRESENCE is the signal, so this value is a true absence on the wire rather than a 0. Not to be confused with 'renderer_memory_bytes', the subtree total, which is always serialized including 0. |
+| `src/renderer_watchdog.rs` | `process_command_line` | `cfg(windows)-only fn 'process_command_line' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — NtQueryInformationProcess -> PEB -> RTL_USER_PROCESS_PARAMETERS.CommandLine read, used only for the --type= kind classification and cached once per pid; every failure is None, which classifies as WebViewProcessKind::Unknown and never touches the byte counts the detector runs on. Deliberately not a Get-CimInstance shell-out. There is no such chain to read off Windows, where the whole sample is UNKNOWN. |
+| `src/renderer_watchdog.rs` | `process_facts` | `cfg(windows)-only fn 'process_facts' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Windows-only pid -> (first_seen_unix_ms, kind) cache behind PROCESS_FACTS, retained to the live pid list each tick so it cannot grow across a long uptime. There are no pids to remember off Windows: the non-Windows arm of its only caller returns an empty Snapshot that the sample loop skips as UNKNOWN on its empty-processes predicate. |
+| `src/renderer_watchdog.rs` | `process_working_set` | `cfg(windows)-only fn 'process_working_set' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — OpenProcess(WORKING_SET_ACCESS) + GetProcessMemoryInfo for one descendant pid, returning None when the process exited or the open was refused — a None is COUNTED into Snapshot::unreadable_processes rather than swallowed, because an understated total is a missed detection. The Win32 handle-and-rights model is the whole function, so a non-Windows sibling would have nothing to do: there is no subtree to enumerate there. |
 | `src/screen/dpi.rs` | `set_windows_dpi_awareness` | `cfg(windows)-only fn 'set_windows_dpi_awareness' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/session/claude_hook.rs` | `const SHELL_PROGRAMS` | `"powershell",` | 1 | fallback_correct — Shell-name stems compared against the argv[0] of a spawn on every OS, never launched or required: the env-var carrier applies only where an interactive shell resolves 'claude' through the identity shim. pwsh/powershell are two entries among ten (bash, sh, zsh, fish, dash, ksh, cmd, nu); on a box without PowerShell they match nothing and the rest decide as before. |
 | `src/session/claude_hook.rs` | `const SHELL_PROGRAMS` | `"pwsh",` | 1 | fallback_correct — Shell-name stems compared against the argv[0] of a spawn on every OS, never launched or required: the env-var carrier applies only where an interactive shell resolves 'claude' through the identity shim. pwsh/powershell are two entries among ten (bash, sh, zsh, fish, dash, ksh, cmd, nu); on a box without PowerShell they match nothing and the rest decide as before. |

@@ -55,6 +55,7 @@ fn unit(name: &str, active: &str, sub: &str, changed_at: &str) -> WatchedUnit {
             repo: None,
         },
         cgroup_oom_kill: None,
+        control_group: None,
     }
 }
 

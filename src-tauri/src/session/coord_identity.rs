@@ -38,10 +38,14 @@
 //! because evidence is not generally re-supplied: `run_reconcile` answers
 //! `LeaveAlone` for a confirmed record, so a confirmed rung-2 bind, like a hook
 //! or an R2 resume, happens once. Only `provider_registry` is read afresh every
-//! tick. A `refused` re-key retries every tick until the competing row lapses; a
-//! `rejected` one retries [`REJECTED_RETRY_LIMIT`] times and then only after
-//! [`REJECTED_COOLDOWN`], so a row coord will never accept costs one PATCH an
-//! hour rather than one a tick. Evidence that arrives before the pane has a coord
+//! tick. A `refused` re-key (another active row holds the id) is held: the same
+//! id is not re-keyed onto the same row again for [`ALREADY_BOUND_HOLD`], and
+//! the evidence is deferred and retried once the hold ends, so a competing row
+//! that never lapses costs one PATCH and one log line per hold rather than one
+//! a tick (it used to restore-and-retry every 45 s for as long as the other
+//! row lived). A `rejected` one retries [`REJECTED_RETRY_LIMIT`] times and then
+//! only after [`REJECTED_COOLDOWN`], so a row coord will never accept costs one
+//! PATCH an hour rather than one a tick. Evidence that arrives before the pane has a coord
 //! row is parked the same way, and is retried once the row exists.
 //!
 //! The drain never calls back into the registry: it writes the ledger, and this
@@ -68,6 +72,13 @@ pub const REJECTED_RETRY_LIMIT: u32 = 40;
 /// A credential outage ends and coord accepts it then, so this is a wait rather
 /// than a give-up.
 pub const REJECTED_COOLDOWN: Duration = Duration::from_secs(3600);
+
+/// How long a re-key coord refused with `409 harness_session_already_bound`
+/// (another ACTIVE row on the device holds the id) is held before the same id
+/// is tried on the same row again. coord accepts it only once the other row
+/// lapses, which nothing here can observe, so the hold trades up to this much
+/// delay after a lapse for not re-PATCHing on every tick while it lives.
+pub const ALREADY_BOUND_HOLD: Duration = Duration::from_secs(30 * 60);
 
 /// How many ticks parked evidence waits for its terminal's coord row. A pane's
 /// row is bound within seconds of the spawn, so a terminal still without one
@@ -167,6 +178,10 @@ pub enum RekeyOutcome {
     /// coord keeps rejecting this id, so it waits out [`REJECTED_COOLDOWN`] and
     /// is retried then.
     CoolingDown,
+    /// coord refused this id on this row as bound to another active row
+    /// (`harness_session_already_bound`): it is held for
+    /// [`ALREADY_BOUND_HOLD`] and retried then, not re-sent every tick.
+    BoundElsewhere,
 }
 
 /// How coord declined a re-key.
@@ -207,6 +222,14 @@ pub struct SourceCounts {
     pub rejected: u64,
 }
 
+/// A `harness_session_already_bound` refusal of one id on one session, held
+/// until `until`.
+#[derive(Debug)]
+struct BoundHold {
+    id: String,
+    until: Instant,
+}
+
 /// `rejected` answers for one id on one session.
 #[derive(Debug)]
 struct RejectedStreak {
@@ -223,7 +246,9 @@ struct SessionRekeyState {
     /// An unsettled decline, newest wins.
     declined: Option<Decline>,
     rejected: Option<RejectedStreak>,
-    /// Evidence that arrived during a cooldown, retried when it ends.
+    /// The id coord last refused as bound to another active row, held.
+    bound_elsewhere: Option<BoundHold>,
+    /// Evidence that arrived during a cooldown or a hold, retried when it ends.
     deferred: Option<(String, RekeySource)>,
 }
 
@@ -327,11 +352,14 @@ impl RekeyLedger {
             if s.declined.as_ref().is_some_and(|r| r.refused_id == id) {
                 s.declined = None;
             }
+            if s.bound_elsewhere.as_ref().is_some_and(|h| h.id == id) {
+                s.bound_elsewhere = None;
+            }
         });
     }
 
     /// The drain saw `409 harness_session_already_bound` on a `state_change`
-    /// carrying `id`.
+    /// carrying `id`. The pair is held for [`ALREADY_BOUND_HOLD`].
     pub(crate) fn note_refused(
         &self,
         session: Uuid,
@@ -339,14 +367,25 @@ impl RekeyLedger {
         previous: Option<String>,
         source: RekeySource,
     ) {
+        self.note_refused_at(session, id, previous, source, Instant::now());
+    }
+
+    fn note_refused_at(
+        &self,
+        session: Uuid,
+        id: &str,
+        previous: Option<String>,
+        source: RekeySource,
+        now: Instant,
+    ) {
         self.with(|l| {
             l.counts[source.index()].refused += 1;
-            l.sessions.entry(session).or_default().record_decline(
-                id,
-                previous,
-                source,
-                DeclineKind::AlreadyBound,
-            );
+            let s = l.sessions.entry(session).or_default();
+            s.record_decline(id, previous, source, DeclineKind::AlreadyBound);
+            s.bound_elsewhere = Some(BoundHold {
+                id: id.to_string(),
+                until: now + ALREADY_BOUND_HOLD,
+            });
         });
     }
 
@@ -419,6 +458,16 @@ impl RekeyLedger {
         })
     }
 
+    /// Is `id` on `session` held after a `harness_session_already_bound`
+    /// refusal?
+    fn bound_elsewhere(&self, session: Uuid, id: &str, now: Instant) -> bool {
+        self.with(|l| {
+            l.sessions
+                .get(&session)
+                .is_some_and(|s| s.bound_held(id, now))
+        })
+    }
+
     fn defer(&self, session: Uuid, id: &str, source: RekeySource) {
         self.with(|l| {
             l.sessions.entry(session).or_default().deferred = Some((id.to_string(), source));
@@ -445,7 +494,7 @@ impl RekeyLedger {
                     .rejected
                     .as_ref()
                     .is_some_and(|r| r.id == id && r.cooldown_until.is_some_and(|u| u > now));
-                if !cooling {
+                if !cooling && !s.bound_held(&id, now) {
                     s.deferred = None;
                     due.push((*session, id, source));
                 }
@@ -454,8 +503,9 @@ impl RekeyLedger {
         })
     }
 
-    /// End every running cooldown now, so a test can cross a cooldown's end
-    /// without waiting [`REJECTED_COOLDOWN`].
+    /// End every running cooldown and already-bound hold now, so a test can
+    /// cross their end without waiting [`REJECTED_COOLDOWN`] /
+    /// [`ALREADY_BOUND_HOLD`].
     #[cfg(test)]
     pub(crate) fn end_cooldowns_for_test(&self) {
         self.with(|l| {
@@ -463,6 +513,7 @@ impl RekeyLedger {
                 if let Some(r) = s.rejected.as_mut() {
                     r.cooldown_until = None;
                 }
+                s.bound_elsewhere = None;
             }
         });
     }
@@ -546,6 +597,13 @@ impl RekeyLedger {
 }
 
 impl SessionRekeyState {
+    /// Whether `id` is still held after coord refused it as bound elsewhere.
+    fn bound_held(&self, id: &str, now: Instant) -> bool {
+        self.bound_elsewhere
+            .as_ref()
+            .is_some_and(|h| h.id == id && h.until > now)
+    }
+
     /// Record a decline, newest wins. When the pending decline's id is the one
     /// this re-key moved the record away from, coord never held that id either,
     /// so the earlier `previous` is what a restore has to go back to.
@@ -590,12 +648,17 @@ fn settle_session_decline(registry: &SessionRegistry, session: Uuid) -> Option<R
     match registry.restore_claude_code_session_id(session, &decline.refused_id, restored_to.clone())
     {
         Ok(true) => {
+            // A `harness_session_already_bound` refusal is held, so this line
+            // prints once per hold, not once per tick.
+            let held_for_secs =
+                (decline.kind == DeclineKind::AlreadyBound).then_some(ALREADY_BOUND_HOLD.as_secs());
             tracing::info!(
                 coord_session_id = %session,
                 refused = %decline.refused_id,
                 restored_to = ?restored_to,
                 source = decline.source.as_str(),
                 kind = decline.kind.as_str(),
+                held_for_secs = ?held_for_secs,
                 "coord identity: coord declined the re-key — local record restored"
             );
             Some(Restored {
@@ -719,6 +782,17 @@ fn confirm_inner(
             "coord identity: coord keeps rejecting this id — waiting out the cooldown"
         );
         return RekeyOutcome::CoolingDown;
+    }
+    if ledger.bound_elsewhere(coord_session_id, claude_id, Instant::now()) {
+        ledger.defer(coord_session_id, claude_id, source);
+        tracing::debug!(
+            terminal_id = ?terminal_id,
+            coord_session_id = %coord_session_id,
+            session_id = %claude_id,
+            source = source.as_str(),
+            "coord identity: coord refused this id as bound to another active row — held, not re-sent"
+        );
+        return RekeyOutcome::BoundElsewhere;
     }
 
     match registry.confirm_claude_code_session_id(coord_session_id, claude_id, source) {
@@ -1720,6 +1794,63 @@ pub(crate) mod tests {
             RekeyOutcome::NoCoordRow
         );
         assert!(take().is_empty());
+    }
+
+    /// D3 (primary.log, runner e8ed487f0): coord refuses a provider-registry
+    /// re-key with `409 harness_session_already_bound`. The next tick restores
+    /// the record, and the provider row names the same id again on every tick
+    /// after it; none of those ticks re-sends the re-key while the hold runs.
+    /// Once the hold ends the evidence is tried once more.
+    #[test]
+    fn an_already_bound_refusal_is_not_resent_on_the_following_ticks() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let (reg, outbox) = registry(dir.path());
+        let row = reg
+            .register_external_with_lineage(intent(), None, Some(PIN.into()))
+            .unwrap();
+        let rows = valid_rows("t1", LIVE);
+        let lookup = |t: &str| (t == "t1").then_some(row);
+        let local = || reg.describe_by_id(row).unwrap().claude_code_session_id;
+
+        let first = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(first, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+        assert_eq!(rekeys_for(&outbox, row).len(), 1);
+        // The drain's answer.
+        let ledger = reg.coord_sync().rekeys();
+        ledger.note_refused(row, LIVE, Some(PIN.into()), RekeySource::ProviderRegistry);
+
+        for tick in 0..3 {
+            let out = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+            assert_eq!(
+                out,
+                vec![("t1".to_string(), RekeyOutcome::BoundElsewhere)],
+                "tick {tick}"
+            );
+            assert_eq!(
+                rekeys_for(&outbox, row).len(),
+                1,
+                "tick {tick}: the refused re-key is not re-sent"
+            );
+            assert_eq!(local().as_deref(), Some(PIN), "tick {tick}");
+        }
+        assert_eq!(ledger.counts(RekeySource::ProviderRegistry).queued, 1);
+        assert!(
+            ledger.bound_elsewhere(row, LIVE, Instant::now()),
+            "the pair is held"
+        );
+        assert!(
+            !ledger.bound_elsewhere(row, VALID, Instant::now()),
+            "another id is not held"
+        );
+        assert!(!ledger.bound_elsewhere(row, LIVE, Instant::now() + ALREADY_BOUND_HOLD));
+
+        // The hold ends: one more attempt.
+        ledger.end_cooldowns_for_test();
+        let out = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(out, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+        assert_eq!(rekeys_for(&outbox, row).len(), 2);
+        assert_eq!(local().as_deref(), Some(LIVE));
     }
 
     /// A then B declined in one drain window: coord never held A, so a restore
