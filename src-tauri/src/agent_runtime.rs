@@ -10756,11 +10756,11 @@ fn continuation_transcripts(
 ) -> ContinuationTranscripts {
     let mut spellings = vec![workdir.to_string()];
     if let Ok(canonical) = std::fs::canonicalize(workdir) {
-        let canonical = canonical.to_string_lossy();
-        let canonical = canonical
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&canonical)
-            .to_string();
+        // Both verbatim forms: stripping only `\\?\` turns `\\?\UNC\srv\share`
+        // into `UNC\srv\share`, a spelling no CLI records.
+        let canonical = qontinui_runner_lib::instance_env::strip_verbatim_prefix(&canonical)
+            .to_string_lossy()
+            .into_owned();
         if canonical.trim_end_matches(['/', '\\']) != workdir.trim_end_matches(['/', '\\']) {
             spellings.push(canonical);
         }
@@ -27523,8 +27523,21 @@ mod tests {
         );
         assert!(settled.closed_by_runner());
         let reason = stalled_detail(evidence, Some(3));
+        // `waited` is whole seconds of a ~150 ms window: 0, or 1 when the poll
+        // loop is descheduled near the window's end. Assert the shape and that
+        // the figure is `waited`, not a fixed digit.
+        let waited = reason
+            .strip_prefix("never started — no transcript after ")
+            .and_then(|rest| rest.split_once("s (3 attempts)"))
+            .map(|(secs, _)| secs.to_string());
+        assert_eq!(
+            waited,
+            Some(evidence.waited.as_secs().to_string()),
+            "{reason}"
+        );
+        // ...and that the watcher settled at the window, not at the 2 s ceiling.
         assert!(
-            reason.starts_with("never started — no transcript after 0s (3 attempts)"),
+            evidence.waited < std::time::Duration::from_secs(2),
             "{reason}"
         );
         assert!(!reason.contains('\n'), "{reason}");
