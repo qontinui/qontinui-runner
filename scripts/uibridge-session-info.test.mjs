@@ -137,6 +137,8 @@ import {
   selfHostingVerdict,
   tenantBadgeElementId,
   tenantBadgeExpectation,
+  tenantRowTitleFindings,
+  tenantValueSpanAttrs,
   terminalBufferText,
   verifyRosterSeed,
   zoneIndexOf,
@@ -592,6 +594,19 @@ async function fetchElement(id) {
   const d = r.data;
   const el = d && typeof d === "object" && d.element ? d.element : d;
   return { ok: true, error: null, element: el ?? null };
+}
+
+/**
+ * `GET /ui-bridge/control/element/<id>/tree?depth=N` — the rendered DOM subtree,
+ * whose `attrs` carry `title` and `data-*` for children the registry does not
+ * hold (a row's value span).
+ */
+async function fetchElementTree(id, depth) {
+  const r = await getJson(
+    `/ui-bridge/control/element/${encodeURIComponent(id)}/tree?depth=${depth}`,
+  );
+  if (!r.ok) return { ok: false, error: r.error, data: null };
+  return { ok: true, error: null, data: r.data ?? null };
 }
 
 /**
@@ -1975,6 +1990,68 @@ async function ensurePanelOpen(zoneIndex) {
     : { ok: false, error: `${panelId} did not appear after two clicks on ${triggerId}` };
 }
 
+const T4B_WHAT = "the Tenant row's hover title names every bound tenant and the coord session row";
+
+/** SKIP every arm of one dropdown pass with the same reason. */
+function skipDropdownPass(ids, label, why) {
+  skip(ids.t3, `the panel opens and renders every required field${label}`, why);
+  skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
+  skip(ids.t4b, `${T4B_WHAT}${label}`, why);
+  skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+}
+
+/**
+ * T4b — the Tenant row's hover title (plan
+ * `2026-11-12-session-info-row-title-is-unreachable-through-the-ui-bridge`).
+ * The row's registry element is its wrapper, which carries no `title`; the
+ * value span that does is reached only through the tree route, so this reads
+ * `GET /ui-bridge/control/element/terminal-session-info-tenant-<n>/tree?depth=1`
+ * and checks the span's `title` against the session's own
+ * `/control/sessions/info` tenancy: every `display.bound.tenantIds` named, and
+ * `coordRow.tenantId` when the coord row is registered.
+ */
+async function runTenantTitleArm(opened, info, id, label) {
+  const findings = [];
+  for (const zone of opened) {
+    const zl = `zone ${zone.zoneIndex}`;
+    const session = info.sessions.find(
+      (s) => s.identity?.claudeSessionId === zone.claudeSessionId && s.available,
+    );
+    if (!session) {
+      findings.push({
+        status: "FAIL",
+        detail: `${zl}: no available /control/sessions/info projection for ${zone.claudeSessionId}`,
+      });
+      continue;
+    }
+    const reopened = await ensurePanelOpen(zone.zoneIndex);
+    if (!reopened.ok) {
+      findings.push({ status: "FAIL", detail: `${zl}: ${reopened.error}` });
+      continue;
+    }
+    const rowId = infoElementId("tenant", zone.zoneIndex);
+    const tree = await fetchElementTree(rowId, 1);
+    if (!tree.ok) {
+      findings.push({ status: "FAIL", detail: `${zl}: GET ${rowId}/tree — ${tree.error}` });
+      continue;
+    }
+    const span = tenantValueSpanAttrs(tree.data);
+    if (!span.ok) {
+      findings.push({ status: "FAIL", detail: `${zl} ${rowId}: ${span.reason}` });
+      continue;
+    }
+    findings.push(
+      ...tenantRowTitleFindings({
+        title: span.attrs.title ?? null,
+        tenancy: session.tenancy ?? null,
+        label: `${zl} ${rowId}`,
+      }),
+    );
+  }
+  if (findings.length === 0) return skip(id, `${T4B_WHAT}${label}`, "no panel was opened");
+  return recordBadgeArm(id, `${T4B_WHAT}${label}`, findings);
+}
+
 async function runDropdownPass(ctx, phase, ids) {
   const { opts } = ctx;
   // Both passes need this, not just the pre-restart one: after a restart the
@@ -1987,16 +2064,12 @@ async function runDropdownPass(ctx, phase, ids) {
   const info = await fetchSessionsInfo();
   if (!info.ok) {
     const why = `GET /control/sessions/info: ${info.error}`;
-    skip(ids.t3, `the panel opens and renders every required field${label}`, why);
-    skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
-    skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+    skipDropdownPass(ids, label, why);
     return { info: null };
   }
   if (info.status !== "ok") {
     const why = `/control/sessions/info reported status='${info.status}' reason='${info.reason}'`;
-    skip(ids.t3, `the panel opens and renders every required field${label}`, why);
-    skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
-    skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+    skipDropdownPass(ids, label, why);
     return { info };
   }
 
@@ -2004,18 +2077,14 @@ async function runDropdownPass(ctx, phase, ids) {
   const bound = (z.zones || []).filter((x) => x.claudeSessionId);
   if (!z.ok) {
     const why = `GET /ui-bridge/control/elements: ${z.error}`;
-    skip(ids.t3, `the panel opens and renders every required field${label}`, why);
-    skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
-    skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+    skipDropdownPass(ids, label, why);
     return { info };
   }
 
   // --- T3: open each panel, then require the field rows -------------------
   if (opts.readOnly) {
     const why = "--read-only forbids the trigger click that opens the panel";
-    skip(ids.t3, `the panel opens and renders every required field${label}`, why);
-    skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
-    skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+    skipDropdownPass(ids, label, why);
     return { info };
   }
 
@@ -2091,6 +2160,9 @@ async function runDropdownPass(ctx, phase, ids) {
     }
   }
   assertAll(ids.t4, `rendered raw value == backend raw value, field by field${label}`, t4);
+
+  // --- T4b: the Tenant row's hover title ---------------------------------
+  await runTenantTitleArm(opened, info, ids.t4b, label);
 
   // --- T5: account + name across sessions ---------------------------------
   const projections = opened
@@ -2342,7 +2414,7 @@ async function runDropdownAssertions(ctx) {
     );
   }
 
-  await runDropdownPass(ctx, "pre-restart", { t3: "T3", t4: "T4", t5: "T5" });
+  await runDropdownPass(ctx, "pre-restart", { t3: "T3", t4: "T4", t4b: "T4b", t5: "T5" });
 }
 
 // ===========================================================================
@@ -2442,6 +2514,7 @@ async function waitForHealthy(budgetMs = HEALTH_POLL_BUDGET_MS) {
 function skipT9Pass(why) {
   skip("T9.T3", "the panel opens and renders every required field (post-restore)", why);
   skip("T9.T4", "rendered raw value == backend raw value, field by field (post-restore)", why);
+  skip("T9.T4b", `${T4B_WHAT} (post-restore)`, why);
   skip("T9.T5", "account and name are correct and distinct across sessions (post-restore)", why);
 }
 
@@ -2841,7 +2914,12 @@ async function runRestoreAssertions(ctx) {
   }
 
   // --- T9: the dropdown still tells the truth ------------------------------
-  await runDropdownPass(ctx, "post-restore", { t3: "T9.T3", t4: "T9.T4", t5: "T9.T5" });
+  await runDropdownPass(ctx, "post-restore", {
+    t3: "T9.T3",
+    t4: "T9.T4",
+    t4b: "T9.T4b",
+    t5: "T9.T5",
+  });
 
   const info2 = await fetchSessionsInfo();
   const rh = await fetchRestoreHealth();

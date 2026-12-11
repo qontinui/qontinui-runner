@@ -1448,6 +1448,16 @@ fn rfc3339_to_millis(s: &str) -> Option<i64> {
 pub async fn restart_readiness_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Json<RestartReadiness> {
+    Json(compute_restart_readiness(&state).await)
+}
+
+/// The verdict `GET /restart-readiness` serves, computed fresh. Shared with
+/// the upgrade preflight (`crate::runner_upgrade::preflight`), which reads
+/// the session and holder census from THIS verdict rather than deriving a
+/// second one (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+/// D3.1: one census, one verdict).
+pub async fn compute_restart_readiness(state: &Arc<ApiState>) -> RestartReadiness {
     use tauri::Manager;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1668,7 +1678,7 @@ pub async fn restart_readiness_handler(
     // Fresher than the 600 s background census: the systemd watchdog gate
     // reads the newest published verdict (plan 2026-10-19 Phase 2b).
     crate::sd_notify::publish_readiness_verdict(&verdict, observed_at);
-    Json(verdict)
+    verdict
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,8 +2178,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn compute_over_the_real_table_counts_an_npm_claude_and_blocks_the_restart() {
-        use crate::session::npm_claude_fixture::{NpmClaudeFixture, FIXTURE_LOCK};
-        let _serial = FIXTURE_LOCK.lock().await;
+        use crate::session::npm_claude_fixture::NpmClaudeFixture;
         let fixture = NpmClaudeFixture::spawn().await;
         let pid = fixture.pid();
         // The PID-reuse guard reads the runner's boot: before the child began,
@@ -2217,8 +2226,7 @@ mod tests {
         let report = &dropped.report;
         assert!(
             !classified(report) && !undecided(report),
-            "a `node` no record names is not a claude (any other unlistable sessions dir on \
-             this box would make it undecided instead): {report:?}"
+            "a `node` no record names is not a claude: {report:?}"
         );
         assert!(report.partition_covers_total(), "{report:?}");
 

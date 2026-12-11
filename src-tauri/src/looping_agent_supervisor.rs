@@ -575,6 +575,15 @@ pub(crate) fn start(app: &tauri::AppHandle) {
         );
     }
     app.manage(registry);
+    if instance_may_hold_fleet_slots() {
+        info!("looping_agent_supervisor: this instance races for fleet looping-agent slots");
+    } else {
+        info!(
+            "looping_agent_supervisor: this is not the primary runner instance — fleet-role \
+             looping agents (merge-shepherd) will NOT race for a fleet slot here; set {}=1 to opt in",
+            desired_state::ALLOW_SECONDARY_ENV
+        );
+    }
 
     let (tx, rx) = tokio::sync::watch::channel(false);
     let _ = SHUTDOWN_TX.set(tx);
@@ -588,6 +597,19 @@ pub(crate) fn start(app: &tauri::AppHandle) {
         crate::mcp::task_supervisor::spawn_supervised("looping-agent-supervisor", rx, run_loop);
     });
     info!("looping_agent_supervisor: started");
+}
+
+/// May this runner instance hold a fleet looping-agent slot? The primary
+/// (fail-closed [`crate::instance::owns_shared_root_state`]) or an explicit
+/// [`desired_state::ALLOW_SECONDARY_ENV`]`=1` opt-in. Both inputs are fixed at
+/// process spawn.
+fn instance_may_hold_fleet_slots() -> bool {
+    desired_state::instance_may_hold_fleet_slots(
+        crate::instance::owns_shared_root_state(),
+        std::env::var(desired_state::ALLOW_SECONDARY_ENV)
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// The supervisor loop body: boot-settle delay, then tick forever. Runs under
@@ -873,6 +895,14 @@ async fn supervise_one(
         rec.def.desired_state == DesiredState::Running,
         coord_rule,
     );
+    // A non-primary instance (supervisor temp runner, named/nameless
+    // secondary) never races for a FLEET slot unless opted in — plan
+    // `2026-12-05-a-temp-runner-wins-the-fleet-merge-shepherd-slot`. This is
+    // the one deliberate exception to "never zero `effective`" below: it is
+    // constant for the process's lifetime, so it can never release a slot
+    // whose tab is alive.
+    let effective =
+        desired_state::gate_instance(effective, role.is_some(), instance_may_hold_fleet_slots());
     log_posture_transition(&rec.def.id, &effective);
 
     // Agent-registry spawn authorization (plan
@@ -883,7 +913,10 @@ async fn supervise_one(
     // user.
     //
     // Resolved here, applied in TWO precise places below — deliberately NOT by
-    // zeroing `effective`:
+    // zeroing `effective` (the `InstanceIneligible` gate above is the one
+    // exception: it is fixed for the whole process, so the hazard below — a
+    // decision that changes mid-life releasing a live tab's slot — cannot
+    // arise from it):
     //   * Zeroing the posture would send `reconcile_slot_lease` down its
     //     "clean stop" branch, RELEASING the fleet slot lease of an agent whose
     //     tab is still alive. Another runner on a stale-but-valid registry
@@ -2603,11 +2636,19 @@ async fn spawn_looping_agent_terminal(
         ));
     }
 
-    // Spread across pages with room (the one page-capacity rule, as continuations).
-    let target_page = crate::terminal::page_placement::pick_page_for_new_session(
-        &terminal_manager,
-        crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+    // Looping agents (the Merge Shepherd among them) share the stewards'
+    // `stewards-<n>` pages (see `terminal::spawn_pages`), under the
+    // restore-aware loads of `terminal::page_placement`.
+    let placement = crate::terminal::spawn_pages::place(
+        crate::terminal::spawn_pages::SpawnGroup::Steward,
+        || {
+            crate::terminal::page_placement::page_loads(
+                &terminal_manager,
+                crate::terminal::page_placement::lifecycle_store(app).as_deref(),
+            )
+        },
     );
+    let target_page = placement.page_id().to_string();
 
     let capture_hint = crate::commands::terminal::SessionCaptureHint {
         config_dir: selected_config_dir,
@@ -2644,38 +2685,40 @@ async fn spawn_looping_agent_terminal(
         Some(format!("looping-agent:{}", def.id)),
         def.repos.first().cloned(),
     );
-    let (terminal_id, _coord_session) =
-        crate::spawn_off_worker::run_terminal_create_off_worker(move || {
-            crate::commands::terminal::create_tracked_terminal_session_backend(
-                &tm,
-                &sr,
-                create_app,
-                tab_title,
-                workdir,
-                None,
-                topic,
-                repo,
-                command,
-                None,
-                capture_hint,
-                Some(target_page),
-                // UNATTENDED spawn — respect the critical floor. A looping agent is
-                // by construction the one caller that will ask again: the supervisor
-                // re-evaluates its definitions on every tick, so a refusal now is a
-                // deferral, not a cancellation. `do_spawn` classifies the refusal by
-                // its `resource_guard:critical:` prefix and does NOT feed it to
-                // `note_spawn_failure`, so the agent restarts on the first tick after
-                // the box has commit to spare rather than sitting out an escalating
-                // backoff it did nothing to earn — a resource verdict is not a broken
-                // agent. (Without that arm the refusal would land in the generic
-                // `Err` arm and the fifth one would delay the restart by up to
-                // 15 minutes past recovery.) Overriding here would instead let a loop
-                // hammer a starved machine with new `claude` processes indefinitely —
-                // the exact shape of the 2026-08-06→07 incident.
-                false,
-            )
-        })
-        .await?;
+    let created = crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+        crate::commands::terminal::create_tracked_terminal_session_backend(
+            &tm,
+            &sr,
+            create_app,
+            tab_title,
+            workdir,
+            None,
+            topic,
+            repo,
+            command,
+            None,
+            capture_hint,
+            Some(target_page),
+            // UNATTENDED spawn — respect the critical floor. A looping agent is
+            // by construction the one caller that will ask again: the supervisor
+            // re-evaluates its definitions on every tick, so a refusal now is a
+            // deferral, not a cancellation. `do_spawn` classifies the refusal by
+            // its `resource_guard:critical:` prefix and does NOT feed it to
+            // `note_spawn_failure`, so the agent restarts on the first tick after
+            // the box has commit to spare rather than sitting out an escalating
+            // backoff it did nothing to earn — a resource verdict is not a broken
+            // agent. (Without that arm the refusal would land in the generic
+            // `Err` arm and the fifth one would delay the restart by up to
+            // 15 minutes past recovery.) Overriding here would instead let a loop
+            // hammer a starved machine with new `claude` processes indefinitely —
+            // the exact shape of the 2026-08-06→07 incident.
+            false,
+        )
+    })
+    .await;
+    // Listed by the manager now (or failed): the reservation would double-count.
+    placement.release();
+    let (terminal_id, _coord_session) = created?;
     Ok((terminal_id, pinned_session_id))
 }
 

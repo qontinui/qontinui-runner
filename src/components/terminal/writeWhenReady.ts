@@ -1,6 +1,7 @@
 import type { RefObject } from "react";
 import type { TerminalInstanceHandle } from "./TerminalInstance";
 import { buildWriteFailure, type TerminalWriteResult } from "./terminalWriteResult";
+import { takeSourceVerdict, type WriteSource } from "./terminalWrite";
 
 export type TerminalRefsMap = Map<string, RefObject<TerminalInstanceHandle | null>>;
 
@@ -32,9 +33,13 @@ export function writeWhenReady(
   terminalRefs: TerminalRefsMap,
   tabId: string,
   text: string,
+  source: WriteSource,
   options: { maxWaitMs?: number; onTimeout?: (tabId: string) => void } = {},
 ): Promise<TerminalWriteResult> {
   const { maxWaitMs = 5000, onTimeout } = options;
+  // Judged now, not when the pane is ready: the wait is an await, and the
+  // last gesture by then may be someone else's (`terminalWrite.ts`).
+  const verdict = takeSourceVerdict(source);
   const start = Date.now();
   return new Promise<TerminalWriteResult>((resolve) => {
     const poll = () => {
@@ -43,7 +48,7 @@ export function writeWhenReady(
         // `writeToTerminal` never rejects (it resolves the failure envelope),
         // but a test double or a future handle might — fold a throw into the
         // same typed envelope rather than leaking an unhandled rejection.
-        Promise.resolve(handle.writeToTerminal(text)).then(resolve, (err: unknown) =>
+        Promise.resolve(handle.writeToTerminal(text, verdict)).then(resolve, (err: unknown) =>
           resolve(buildWriteFailure(tabId, null, err)),
         );
         return;

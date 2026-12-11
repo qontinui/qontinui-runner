@@ -25,8 +25,10 @@
 //!
 //! The 30 s resource sampler cannot carry this: it is driven from
 //! `fleet::spawn_budget_republisher`, which returns early on a secondary
-//! instance, and `resource_sample::publish_once` returns before collecting
-//! when there is no `machine.json`, coord base or device JWT. A temp runner,
+//! instance (pressure stops left that loop: every instance delivers its own
+//! queue from `pressure_stop::spawn_flusher`), and
+//! `resource_sample::publish_once` returns before collecting when there is no
+//! `machine.json`, coord base or device JWT. A temp runner,
 //! or an end user's unpaired runner, would never measure anything. So the
 //! collector is its own `std::thread`, started from `run_app` before any of
 //! those gates exist, and stores an [`OsHealthSnapshot`] in a process-global

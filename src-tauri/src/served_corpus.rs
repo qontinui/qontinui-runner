@@ -1804,6 +1804,14 @@ impl<'a> Git<'a> {
     }
 }
 
+/// The git2 back end of [`RepoQuestions`] and the harness that measures it
+/// against the CLI, token by token (plan
+/// `2026-10-24-served-corpus-probe-git2-parity-decides-whether-terminal-create-needs-a-process`,
+/// Phase 1). Test-only: nothing on the population changes until that plan's
+/// Phase 2 decides from these measurements.
+#[cfg(test)]
+mod git2_parity;
+
 #[cfg(test)]
 mod tests {
     use super::*;
