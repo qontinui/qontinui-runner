@@ -772,6 +772,11 @@ mod manifest_drift_tests {
             ("GET", "/ui-bridge/control/element/{}/tree"),
             ("POST", "/ui-bridge/control/element/{}/assert"),
             ("POST", "/ui-bridge/control/batch-actions"),
+            // The SDK deleted its `executeBatchAction` route of this path
+            // (ui-bridge 84b7cde5; its batch contract is `controlBatch` at
+            // `/control/batch-execute`), so the runner's own route of the
+            // same path is now runner-only.
+            ("POST", "/ui-bridge/control/actions/batch"),
             ("POST", "/ui-bridge/circuit-breaker/reset"),
             // Terminal sessions — runner-only (terminal tabs are a Tauri-host
             // construct; SDK/web/supervisor consumers don't host PTY tabs).
@@ -1063,6 +1068,14 @@ mod manifest_drift_tests {
             // Real subsystem (CLI subprocess orchestration), not a handler;
             // tracked separately.
             ("POST", "/ui-bridge/control/sdk/spawn-headless"),
+            // SDK route added in ui-bridge 33234bb6; runner has no proxy yet.
+            ("GET", "/ui-bridge/control/component/{}/capture"),
+            // SDK route added in ui-bridge 33234bb6; runner has no proxy yet.
+            ("GET", "/ui-bridge/control/element/{}/capture"),
+            // SDK route added in ui-bridge 76d40706; runner has no proxy yet.
+            ("POST", "/ui-bridge/design/style-guide/infer"),
+            // SDK route added in ui-bridge 76d40706; runner has no proxy yet.
+            ("POST", "/ui-bridge/design/tokens/drift"),
         ]
         .into_iter()
         .collect();

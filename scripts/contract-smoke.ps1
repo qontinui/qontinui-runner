@@ -293,6 +293,15 @@ $SKIP_ROUTES = @{
 # longer declares -- is refused before any probe, -DryRun included.
 # ---------------------------------------------------------------------------
 $SDK_AHEAD_ROUTES = @{
+    # ui-bridge bdb0c2ba (the pin) declares four routes the runner does not
+    # proxy yet: component/element capture (ui-bridge 33234bb6) and design
+    # style-guide/infer + tokens/drift (ui-bridge 76d40706). Twins of the four
+    # sdk_only_baseline lines in src-tauri/src/mcp/ui_bridge/mod.rs; delete
+    # both when the runner handlers land.
+    "GET /control/component/:id/capture" = "SDK 33234bb6 route; runner has no proxy yet"
+    "GET /control/element/:id/capture"   = "SDK 33234bb6 route; runner has no proxy yet"
+    "POST /design/style-guide/infer"     = "SDK 76d40706 route; runner has no proxy yet"
+    "POST /design/tokens/drift"          = "SDK 76d40706 route; runner has no proxy yet"
 }
 
 # ---------------------------------------------------------------------------
@@ -358,7 +367,6 @@ if ($Profile -eq "ci") {
 $BODY_FIXTURES = @{
     "POST /control/element/:id/action"        = '{"action":"click"}'
     "POST /control/element/:id/expect"        = '{"state":"visible","timeoutMs":200,"pollMs":50}'
-    "POST /control/actions/batch"             = '{"actions":[]}'
     "POST /control/elements/rank"             = '{"ids":[]}'
     "POST /control/component/:id/action/:actionId" = '{}'
     "POST /control/find"                      = '{"query":"smoke"}'
