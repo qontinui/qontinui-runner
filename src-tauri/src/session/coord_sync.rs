@@ -8754,7 +8754,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unpinned_multi_bound_device_registers_under_its_default_binding() {
         let amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")
@@ -8833,7 +8832,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_close_patch_presents_the_sessions_own_tenant_credential() {
         let amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")

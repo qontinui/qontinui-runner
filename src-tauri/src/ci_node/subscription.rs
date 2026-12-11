@@ -520,8 +520,8 @@ mod tests {
             r#"{"ci_node":{"enabled":false,"repo_allowlist":["seed/repo"],"min_free_disk_gb":33}}"#,
         );
         // A usable device JWT in the fixture's credential store. Never the real
-        // OS keychain: the fixture captured this key and restores it.
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
+        // OS keychain: a test binary never reaches it
+        // (`auth::deny_os_keychain_for_this_test_process`).
         let jwt = {
             use base64::Engine as _;
             let enc = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
