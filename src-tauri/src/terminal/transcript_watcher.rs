@@ -1779,6 +1779,33 @@ async fn hand_batch_to_tailer(
     truncated: bool,
 ) {
     use crate::session::session_transcript_tailer::Admit;
+    // Token usage (plan `2026-10-09-kpi-telemetry-and-dashboards`
+    // Phase 1) — counted for every tailed session, bound or not,
+    // BEFORE the transcript gates below: binding and consent decide
+    // what is SHIPPED, at flush time, not what is counted. Same
+    // two-step: the steady state applies inline; a first sighting or
+    // a gap (which reads the file's history) goes to a blocking
+    // thread and is awaited, so this tail's batches stay ordered.
+    // Sidechains too: `usage_totals::transcript_owner` maps a
+    // `<sid>/subagents/agent-*.jsonl` key back to its parent session, so a
+    // subagent's usage lands in the parent's totals and never under its stem.
+    if !t.try_observe_usage(session_id, path, file_start, bytes) {
+        let (t, sid, p, b) = (
+            t.clone(),
+            session_id.to_string(),
+            path.to_path_buf(),
+            bytes.to_string(),
+        );
+        if let Err(e) =
+            spawn_blocking_tracked(move || t.observe_usage(&sid, &p, file_start, &b)).await
+        {
+            warn!(
+                "transcript_watcher: usage read for {} failed to run: {} (the usage \
+                 cursor is unchanged; the next batch retries)",
+                session_id, e
+            );
+        }
+    }
     let verdict = match sidechain {
         None => {
             // An append found the session unbound (coord was unreachable at
@@ -1786,32 +1813,6 @@ async fn hand_batch_to_tailer(
             // bind, which is a cheap no-op inside its throttle window.
             if !t.is_bound(session_id) {
                 crate::session::transcript_autobind::spawn_ensure_bound(t, path);
-            }
-            // Token usage (plan `2026-10-09-kpi-telemetry-and-dashboards`
-            // Phase 1) — counted for every tailed session, bound or not,
-            // BEFORE the transcript gates below: binding and consent decide
-            // what is SHIPPED, at flush time, not what is counted. Same
-            // two-step: the steady state applies inline; a first sighting or
-            // a gap (which reads the file's history) goes to a blocking
-            // thread and is awaited, so this tail's batches stay ordered.
-            // Session transcripts only: a sidechain's key is a subagent name,
-            // never a Claude Code session UUID, so it is not a usage path key.
-            if !t.try_observe_usage(session_id, path, file_start, bytes) {
-                let (t, sid, p, b) = (
-                    t.clone(),
-                    session_id.to_string(),
-                    path.to_path_buf(),
-                    bytes.to_string(),
-                );
-                if let Err(e) =
-                    spawn_blocking_tracked(move || t.observe_usage(&sid, &p, file_start, &b)).await
-                {
-                    warn!(
-                        "transcript_watcher: usage read for {} failed to run: {} (the usage \
-                         cursor is unchanged; the next batch retries)",
-                        session_id, e
-                    );
-                }
             }
             t.admit(session_id, bytes.len(), t.transcript_sync_open(session_id))
         }
