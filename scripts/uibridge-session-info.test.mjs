@@ -123,12 +123,14 @@ import {
   compareBadgeElement,
   isAncestorFromExit,
   killTargetRunner,
+  layoutVerdict,
   openResidue,
   parseZoneViewState,
   pickFixtureSessionId,
   planMenuAnswer,
   planRosterSeed,
   planSpawnRetry,
+  providerReadyIn,
   spawnRefuser,
   refusedGateIn,
   resolvePowerShellInterpreter,
@@ -139,6 +141,8 @@ import {
   tenantBadgeExpectation,
   tenantRowTitleFindings,
   tenantValueSpanAttrs,
+  TERMINAL_NAV_ID,
+  TERMINAL_PAGE_MARKER_ID,
   terminalBufferText,
   verifyRosterSeed,
   zoneIndexOf,
@@ -173,6 +177,16 @@ const FIXTURE_APPEAR_BUDGET_MS = 120_000;
  * launch gate is answered.
  */
 const FIXTURE_CONFIRM_BUDGET_MS = 180_000;
+/**
+ * Budget, AFTER confirmation, for the provider to draw its input prompt with
+ * every launch gate answered. `confirmed` flips from the SessionStart hook
+ * BEFORE the trust dialog is drawn (finding db6a44ec), so a fixture is not
+ * ready for T0.3's prompt until `providerReadyIn` says so. Measured: ~5 s
+ * from POST /terminals once both gates are answered.
+ */
+const FIXTURE_READY_BUDGET_MS = 120_000;
+/** Budget for the terminal page to lay out after `nav:terminal` is clicked. */
+const TERMINAL_PAGE_BUDGET_MS = 20_000;
 /**
  * Budget for the info triggers to mount after fixtures exist. Sized above the
  * frontend 30s `reconcileClaudeSessionIds` backfill, which is what binds a
@@ -492,15 +506,24 @@ const skip = (id, what, why) => record(id, what, SKIP, `not exercised: ${why}`);
  * PASS/FAIL/SKIP tallies, so it can never be mistaken for coverage. */
 const note = (msg) => console.log(`  [note]    ${msg}`);
 
-/** Fold a list of per-item findings into one assertion row. */
+/**
+ * Fold a list of per-item findings into one assertion row. A finding marked
+ * `unknown: true` (its subject could not be observed — e.g. it reads
+ * `no-layout`) never counts as checked: any FAIL still fails the row, and
+ * otherwise any UNKNOWN makes it a SKIP whose text says UNKNOWN, never a PASS.
+ */
 function assertAll(id, what, findings, skipReason) {
   if (skipReason) return skip(id, what, skipReason);
-  const bad = findings.filter((f) => !f.ok);
+  const bad = findings.filter((f) => !f.ok && !f.unknown);
+  const unknown = findings.filter((f) => f.unknown);
   if (findings.length === 0) {
     return skip(id, what, "no subjects to evaluate (see the rows above for why)");
   }
-  if (bad.length === 0) return pass(id, what, `${findings.length} subject(s) checked`);
-  return fail(id, what, bad.map((f) => f.detail).join("\n"));
+  if (bad.length) return fail(id, what, bad.map((f) => f.detail).join("\n"));
+  if (unknown.length) {
+    return skip(id, what, `UNKNOWN — ${unknown.map((f) => f.detail).join("\n")}`);
+  }
+  return pass(id, what, `${findings.length} subject(s) checked`);
 }
 
 function section(title) {
@@ -630,6 +653,82 @@ async function clickElement(id) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** `layoutVerdict` of one registry id, from a registry read. */
+function layoutOf(elements, id) {
+  const el = (elements ?? []).find((e) => String(e?.id ?? "") === id);
+  if (!el) return { laidOut: null, reason: `${id} is not registered` };
+  return layoutVerdict(el);
+}
+
+/**
+ * Put the TERMINAL page on screen before an on-page arm reads it, and say
+ * whether it is. The runner lands on the Projects page; there every terminal
+ * element is registered but reads `no-layout` (rect 0x0), the spawn-tenant
+ * picker is unregistered, and a badge expectation derived from that is a
+ * vacuous "absent" (finding db6a44ec). A restart re-lands on Projects, so this
+ * runs before every on-page pass, not once.
+ *
+ * The page is laid out when `TERMINAL_PAGE_MARKER_ID` reads laid out — never
+ * judged by the nav item, whose own state after the click reads `no-layout`
+ * as the route changes. A `--read-only` run never clicks: it reports the page
+ * it found. Result goes on `ctx.page`, which the on-page arms read.
+ */
+async function ensureTerminalPage(ctx, label) {
+  const reg = await fetchElements();
+  if (!reg.ok) {
+    ctx.page = { ok: false, detail: `${label}: GET /ui-bridge/control/elements: ${reg.error}` };
+    return ctx.page;
+  }
+  // The marker is a `data-testid` the SDK's id strategy registers; a build
+  // that predates it (or a changed strategy) leaves the page UNKNOWN, never ok.
+  const before = layoutOf(reg.elements, TERMINAL_PAGE_MARKER_ID);
+  if (before.laidOut === true) {
+    ctx.page = { ok: true, detail: `${label}: terminal page already laid out (${before.reason})` };
+    return ctx.page;
+  }
+  if (ctx.opts.readOnly) {
+    ctx.page = {
+      ok: false,
+      detail:
+        `${label}: the terminal page is not laid out (${before.reason}) and --read-only forbids ` +
+        `the ${TERMINAL_NAV_ID} click that would show it`,
+    };
+    return ctx.page;
+  }
+  const click = await clickElement(TERMINAL_NAV_ID);
+  if (click.ok) ctx.navigatedFrom = before.reason;
+  if (!click.ok) {
+    ctx.page = {
+      ok: false,
+      detail: `${label}: clicking ${TERMINAL_NAV_ID} failed: ${click.error} (page was: ${before.reason})`,
+    };
+    return ctx.page;
+  }
+  const deadline = Date.now() + TERMINAL_PAGE_BUDGET_MS;
+  let last = before;
+  while (Date.now() < deadline) {
+    await sleep(500);
+    const again = await fetchElements();
+    if (!again.ok) {
+      last = { laidOut: null, reason: `registry read failed: ${again.error}` };
+      continue;
+    }
+    last = layoutOf(again.elements, TERMINAL_PAGE_MARKER_ID);
+    if (last.laidOut === true) {
+      ctx.page = { ok: true, detail: `${label}: clicked ${TERMINAL_NAV_ID}; ${last.reason}` };
+      note(ctx.page.detail);
+      return ctx.page;
+    }
+  }
+  ctx.page = {
+    ok: false,
+    detail:
+      `${label}: clicked ${TERMINAL_NAV_ID}, but ${TERMINAL_PAGE_MARKER_ID} never laid out within ` +
+      `${TERMINAL_PAGE_BUDGET_MS}ms (${last.reason})`,
+  };
+  return ctx.page;
+}
 
 // ===========================================================================
 // T0 — the two gates
@@ -935,7 +1034,10 @@ async function answerLaunchGates(terminalId, alreadyAnswered = new Set()) {
     answered.push(gate.id);
     await sleep(GATE_KEY_SETTLE_MS);
   }
-  return { ok: true, answered, keys, error: null };
+  // `tail` is the read every decision above was made on; when nothing was
+  // answered it is still the current screen, so the caller judges readiness
+  // on the SAME read rather than a later one.
+  return { ok: true, answered, keys, error: null, tail };
 }
 
 /**
@@ -1182,34 +1284,62 @@ async function spawnFixtureSession(spec, ctx) {
     };
   }
 
+  // Two conditions, read separately. `confirmed` says the provider STARTED
+  // (its SessionStart hook ran); it flips ~0.4 s after the spawn, BEFORE the
+  // workspace-trust dialog is drawn (finding db6a44ec). Ready-for-input is the
+  // PTY's own word: `providerReadyIn` over the buffer, after every launch gate
+  // has been answered. Gates are answered on EVERY pass until then, and the
+  // loop ends only on a pass that answered nothing new and saw the prompt.
   const answered = new Set();
   const keys = [];
   let sessionId = null;
   let pickError = null;
   let confirmed = false;
+  let ready = { ready: false, reason: "never read" };
   const confirmDeadline = Date.now() + FIXTURE_CONFIRM_BUDGET_MS;
-  while (Date.now() < confirmDeadline) {
-    const rh = await fetchRestoreHealth();
-    if (rh.ok) {
-      const pick = pickFixtureSessionId(rh.sessions, terminalId);
-      if (pick.ok) {
-        sessionId = pick.sessionId;
-        pickError = null;
-        if (pick.row?.confirmed) {
-          confirmed = true;
-          break;
+  let readyDeadline = null;
+  while (Date.now() < (readyDeadline ?? confirmDeadline)) {
+    if (!confirmed) {
+      const rh = await fetchRestoreHealth();
+      if (rh.ok) {
+        const pick = pickFixtureSessionId(rh.sessions, terminalId);
+        if (pick.ok) {
+          sessionId = pick.sessionId;
+          pickError = null;
+          if (pick.row?.confirmed) {
+            confirmed = true;
+            readyDeadline = Date.now() + FIXTURE_READY_BUDGET_MS;
+          }
+        } else if (!pick.pending) {
+          return { ok: false, terminalId, error: `${taskName}: ${pick.error}` };
+        } else {
+          pickError = pick.error;
         }
-      } else if (!pick.pending) {
-        return { ok: false, terminalId, error: `${taskName}: ${pick.error}` };
-      } else {
-        pickError = pick.error;
       }
     }
     const gate = await answerLaunchGates(terminalId, answered);
     keys.push(...gate.keys);
     if (!gate.ok) return { ok: false, terminalId, error: `${taskName}: ${gate.error}` };
     for (const g of gate.answered) answered.add(g);
+    if (confirmed && gate.answered.length === 0) {
+      ready = providerReadyIn(gate.tail);
+      if (ready.ready) break;
+    }
     await sleep(FIXTURE_POLL_INTERVAL_MS);
+  }
+  if (confirmed && !ready.ready) {
+    const buf = await readTerminalText(terminalId);
+    const tail = buf.ok
+      ? buf.text.slice(-360).replace(/\s+/g, " ").trim()
+      : `(PTY buffer unreadable: ${buf.error})`;
+    return {
+      ok: false,
+      terminalId,
+      error:
+        `${taskName}: confirmed, but never READY for input within ${FIXTURE_READY_BUDGET_MS}ms ` +
+        `of confirming (${ready.reason}; gates answered: ${[...answered].join(", ") || "none"}). ` +
+        `A prompt submitted now would be swallowed. PTY tail: ${tail}`,
+    };
   }
   if (!confirmed) {
     const buf = await readTerminalText(terminalId);
@@ -1330,6 +1460,11 @@ async function createFixtures(ctx) {
     `fixtures: cwd ${ctx.fixtureCwd}; page ${view.view.pageId} (get-zone-view-state, layout ` +
       `${view.view.layoutId ?? "?"}); accounts ${accounts.join(", ")}; launch: bare 'claude', account-pinned`,
   );
+
+  // T0.2b reads the one-terminal page right after the first fixture lands, so
+  // the terminal page must be ON SCREEN before the first spawn.
+  await ensureTerminalPage(ctx, "fixtures");
+  if (!ctx.page.ok) note(ctx.page.detail);
 
   const specs = [
     { taskName: "uibridge-fixture-a", account: accounts[0] },
@@ -1675,6 +1810,13 @@ function recordBadgeArm(id, what, findings) {
  * layout SKIPs naming it — this arm never changes the layout.
  */
 async function runSingleZoneBadgeArm(ctx, fixture) {
+  if (!ctx.page?.ok) {
+    return skip(
+      "T0.2b",
+      T02B_WHAT,
+      `UNKNOWN — the terminal page is not shown, so nothing on it can be read: ${ctx.page?.detail ?? "never navigated"}`,
+    );
+  }
   const v = await fetchZoneViewState(ctx.build);
   if (!v.ok) return skip("T0.2b", T02B_WHAT, `get-zone-view-state: ${v.error}`);
   if (v.view.zoneCount !== 1) {
@@ -1707,13 +1849,41 @@ async function runSingleZoneBadgeArm(ctx, fixture) {
           detail: `${triggerId} absent after ${TRIGGER_MOUNT_BUDGET_MS}ms on the one-terminal page`,
         },
   );
+  // The trigger is the subject the layout is read from: an unlaid-out strip
+  // makes every reading below UNKNOWN, never a PASS (finding db6a44ec).
+  // The PAGE's layout (the marker) decides what an absent picker means; the
+  // trigger's own layout on a shown page is a product property (self-hiding).
+  const pageReg = await fetchElements();
+  const pageLayout = pageReg.ok
+    ? layoutOf(pageReg.elements, TERMINAL_PAGE_MARKER_ID)
+    : { laidOut: null, reason: `GET /ui-bridge/control/elements: ${pageReg.error}` };
+  if (pageLayout.laidOut !== true) {
+    findings.push({
+      status: "UNKNOWN",
+      detail: `${pageLayout.reason} — the terminal page is not laid out, so the strip cannot be judged`,
+    });
+    return recordBadgeArm("T0.2b", T02B_WHAT, findings);
+  }
+  if (reg.ids.has(triggerId)) {
+    const triggerLayout = layoutOf(pageReg.elements, triggerId);
+    if (triggerLayout.laidOut === false) {
+      findings.push({
+        status: "FAIL",
+        detail: `${triggerLayout.reason} on the shown terminal page — the trigger self-hides`,
+      });
+    } else if (triggerLayout.laidOut === null) {
+      findings.push({ status: "UNKNOWN", detail: triggerLayout.reason });
+    }
+  }
   const info = await fetchSessionsInfo();
   const sid = fixture.session?.identity?.claudeSessionId;
   const session = info.ok ? info.sessions.find((s) => s.identity?.claudeSessionId === sid) : null;
   const tenancy = session ? (session.tenancy ?? null) : (fixture.session?.tenancy ?? null);
   const expectation = tenantBadgeExpectation({
-    pickerPresent: reg.ids.has(SPAWN_TENANT_PICKER_ID),
+    // Same snapshot as pageLayout, so picker absence and page layout agree.
+    pickerPresent: pageReg.elements.some((e) => e?.id === SPAWN_TENANT_PICKER_ID),
     tenancy,
+    pageLaidOut: pageLayout.laidOut,
   });
   const badge = await readBadgeElement(reg.ids, zone);
   if (!badge.ok) {
@@ -1760,14 +1930,38 @@ async function runMultiZoneBadgeArm(ctx, z, info) {
       `UNKNOWN — /control/sessions/info ${info.ok ? `status='${info.status}'` : info.error}, so no zone's tenancy is known`,
     );
   }
+  if (!ctx.page?.ok) {
+    return skip(
+      "T2b",
+      T2B_WHAT,
+      `UNKNOWN — the terminal page is not shown, so nothing on it can be read: ${ctx.page?.detail ?? "never navigated"}`,
+    );
+  }
   const ids = new Set((z.registry || []).map((e) => String(e?.id ?? "")));
   const pickerPresent = ids.has(SPAWN_TENANT_PICKER_ID);
+  const pageLayout = layoutOf(z.registry, TERMINAL_PAGE_MARKER_ID);
+  if (pageLayout.laidOut !== true) {
+    return skip(
+      "T2b",
+      T2B_WHAT,
+      `UNKNOWN — ${pageLayout.reason}: the terminal page is not laid out`,
+    );
+  }
   const findings = [];
   const zonesExp = [];
   for (const zone of bound) {
     const session = info.sessions.find((s) => s.identity?.claudeSessionId === zone.claudeSessionId);
     const tenancy = session?.tenancy ?? null;
-    const expectation = tenantBadgeExpectation({ pickerPresent, tenancy });
+    const layout = layoutOf(z.registry, infoElementId("trigger", zone.zoneIndex));
+    if (layout.laidOut !== true) {
+      findings.push({
+        status: "UNKNOWN",
+        detail: `zone ${zone.zoneIndex}: ${layout.reason} — its strip is not laid out, so its badge cannot be judged`,
+      });
+      zonesExp.push({ zoneIndex: zone.zoneIndex, expect: "unknown" });
+      continue;
+    }
+    const expectation = tenantBadgeExpectation({ pickerPresent, tenancy, pageLaidOut: true });
     zonesExp.push({ zoneIndex: zone.zoneIndex, expect: expectation.expect });
     const badge = await readBadgeElement(ids, zone.zoneIndex);
     if (!badge.ok) {
@@ -2054,6 +2248,8 @@ async function runTenantTitleArm(opened, info, id, label) {
 
 async function runDropdownPass(ctx, phase, ids) {
   const { opts } = ctx;
+  // Before EVERY pass: a restart (T7/T10) re-lands the runner on Projects.
+  await ensureTerminalPage(ctx, `dropdown ${phase}`);
   // Both passes need this, not just the pre-restart one: after a restart the
   // tabs re-acquire their `claudeSessionId` through the same periodic backfill,
   // so a post-restore pass sampled immediately reports triggers and panels
@@ -2082,6 +2278,13 @@ async function runDropdownPass(ctx, phase, ids) {
   }
 
   // --- T3: open each panel, then require the field rows -------------------
+  if (!ctx.page?.ok) {
+    const why = `UNKNOWN — the terminal page is not shown, so no panel can be opened: ${ctx.page?.detail ?? "never navigated"}`;
+    skip(ids.t3, `the panel opens and renders every required field${label}`, why);
+    skip(ids.t4, `rendered raw value == backend raw value, field by field${label}`, why);
+    skip(ids.t5, `account and name are correct and distinct across sessions${label}`, why);
+    return { info };
+  }
   if (opts.readOnly) {
     const why = "--read-only forbids the trigger click that opens the panel";
     skipDropdownPass(ids, label, why);
@@ -2092,6 +2295,15 @@ async function runDropdownPass(ctx, phase, ids) {
   const opened = [];
   for (const zone of bound) {
     const triggerId = infoElementId("trigger", zone.zoneIndex);
+    const layout = layoutOf(z.registry, triggerId);
+    if (layout.laidOut !== true) {
+      t3.push({
+        ok: false,
+        unknown: true,
+        detail: `zone ${zone.zoneIndex}: ${layout.reason} — not clicked, its panel is UNKNOWN`,
+      });
+      continue;
+    }
     const click = await clickElement(triggerId);
     if (!click.ok) {
       t3.push({
@@ -2258,6 +2470,7 @@ async function waitForTriggersToMount(expected = 0, budgetMs = TRIGGER_MOUNT_BUD
 
 async function runDropdownAssertions(ctx) {
   section("T1-T5 — dropdown");
+  await ensureTerminalPage(ctx, "dropdown");
 
   // T1/T2 read the zone headers and triggers directly, BEFORE runDropdownPass
   // gets its own wait, so they need this too. Idempotent: it returns at once
@@ -2361,12 +2574,30 @@ async function runDropdownAssertions(ctx) {
     const present = new Set((z.registry || []).map((e) => String(e?.id ?? "")));
     const findings = bound.map((zone) => {
       const id = infoElementId("trigger", zone.zoneIndex);
-      return present.has(id)
-        ? { ok: true, detail: "" }
-        : {
-            ok: false,
-            detail: `${id} is absent from the UI Bridge registry although zone ${zone.zoneIndex} is bound to session ${zone.claudeSessionId} — the trigger must render even when the backing read (or the PR ledger) is unavailable (G5)`,
-          };
+      if (!present.has(id)) {
+        return {
+          ok: false,
+          detail: `${id} is absent from the UI Bridge registry although zone ${zone.zoneIndex} is bound to session ${zone.claudeSessionId} — the trigger must render even when the backing read (or the PR ledger) is unavailable (G5)`,
+        };
+      }
+      // "Does not self-hide" is a LAYOUT property: judged only on a page that
+      // is shown, where a trigger with no box IS hiding itself.
+      if (!ctx.page?.ok) {
+        return {
+          ok: false,
+          unknown: true,
+          detail: `${id}: whether it self-hides is UNKNOWN — ${ctx.page?.detail ?? "never navigated"}`,
+        };
+      }
+      const layout = layoutOf(z.registry, id);
+      if (layout.laidOut === true) return { ok: true, detail: "" };
+      if (layout.laidOut === false) {
+        return {
+          ok: false,
+          detail: `${layout.reason} on the shown terminal page — the trigger self-hides`,
+        };
+      }
+      return { ok: false, unknown: true, detail: layout.reason };
     });
     assertAll(
       "T2",
@@ -3429,6 +3660,10 @@ async function main() {
     rosterSeed: null,
     fixtureCwd: null,
     ownedCwd: null,
+    // `ensureTerminalPage`'s last verdict, which every on-page arm reads, and
+    // whether it navigated (reported at the end, never silent).
+    page: null,
+    navigatedFrom: null,
   };
 
   try {
@@ -3438,6 +3673,14 @@ async function main() {
     await runHonestyAssertions(ctx);
   } finally {
     await teardown(ctx);
+    if (ctx.navigatedFrom) {
+      // Not undone: which page the operator had open is not recorded anywhere
+      // this run can read back. Said, so the change is never silent.
+      note(
+        `this run clicked ${TERMINAL_NAV_ID} and LEFT the runner on the Terminal page ` +
+          `(it was not shown: ${ctx.navigatedFrom})`,
+      );
+    }
   }
 
   return report(opts);
