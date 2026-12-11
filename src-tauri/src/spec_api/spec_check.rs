@@ -302,9 +302,9 @@ pub(crate) async fn fetch_fresh_snapshot(
 
 /// The SDK branch of [`fetch_fresh_snapshot`] after dispatch, with the
 /// canonical hasher injected — the seam that lets a test prove a hasher
-/// refusal costs only `content_sha256` (None) and never the fetch. Today's
-/// `canonical_hash` cannot refuse a `serde_json::Value`, so a refusal can
-/// only be injected.
+/// refusal costs only `content_sha256` (None) and never the fetch. A real
+/// refusal is reachable (a body holding an integer beyond ±2^53-1 is
+/// `UnsafeInteger`); the seam keeps the test deterministic and transport-free.
 fn wrap_sdk_snapshot<H>(
     value: serde_json::Value,
     app_id: String,
@@ -1716,8 +1716,8 @@ mod tests {
     #[test]
     fn sdk_snapshot_hash_refusal_still_fetches_with_hash_absent() {
         // The SDK branch of fetch_fresh_snapshot: a canonical-hash refusal
-        // must cost only content_sha256 (None), never the fetch. Injected,
-        // because today's canonical_hash cannot refuse a serde_json::Value.
+        // must cost only content_sha256 (None), never the fetch. Injected at
+        // the seam for determinism (a real refusal needs an unsafe integer).
         let envelope = json!({ "success": true, "data": { "timestamp": 1_700_000_000_000i64 } });
         let (snap, fp, snapshot_id, hash) = wrap_sdk_snapshot(
             envelope,
@@ -1757,9 +1757,9 @@ mod tests {
         // whose telemetry hash is refused still fetches AND evaluates, with
         // `snapshot_sha256` absent. The fetch tuple is carried into
         // `evaluate_one` exactly as `post_spec_check_batch` carries it.
-        // (Not entered through POST: the route reaches a live SDK client,
-        // and today's canonical_hash cannot refuse a serde_json::Value, so a
-        // refusal can only be injected at the `wrap_sdk_snapshot` seam.)
+        // (Not entered through POST: the route reaches a live SDK client, so
+        // the refusal is injected at the `wrap_sdk_snapshot` seam; a real one
+        // is reachable through a body holding an integer beyond ±2^53-1.)
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let doc = minimal_ir_doc("refused-hash-page");
