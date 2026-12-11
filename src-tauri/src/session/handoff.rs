@@ -1850,6 +1850,7 @@ fn registry_record_from_restore_payload(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     }
 }
 
