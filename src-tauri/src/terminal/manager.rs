@@ -2562,10 +2562,8 @@ mod tests {
     /// worktree, each a linked worktree of its own primary checkout, both under
     /// `<ws>/agent-worktrees/<agent>/`, plus an account dir.
     struct MultiWorktree {
-        // Field order is drop order: `_restore` must drop while `_amb` still
-        // holds the env lock, so the dial and worktree-root vars are put back
-        // before a concurrent fixture can take the lock and set its own.
-        _restore: crate::test_env::EnvVarRestore,
+        // The dial and worktree-root vars this fixture sets are ambient keys,
+        // so `_amb` restores them under its own env lock when it drops.
         _amb: crate::test_env::IsolatedAmbient,
         cwd: String,
         sibling: std::path::PathBuf,
@@ -2581,14 +2579,11 @@ mod tests {
     ) -> MultiWorktree {
         use crate::claude_session::trust_gate::test_fixtures::git;
         let amb = crate::test_env::isolated_ambient();
-        // `isolated_ambient` holds the env lock; the dial override and the two
-        // worktree-root overrides `agent_worktree_root` honours are captured
-        // and restored under it.
-        let restore = crate::test_env::EnvVarRestore::capture(&[
-            "QONTINUI_TRUST_GATE_TIER",
-            "QONTINUI_WORKTREE_ROOT",
-            "COORD_WORKTREE_ROOT",
-        ]);
+        // `isolated_ambient` holds the env lock for the fixture's life and
+        // restores every ambient key when it drops. That includes the dial
+        // override and the two worktree-root overrides `agent_worktree_root`
+        // honours (`AMBIENT_ENV_KEYS`), so they are set here with no capture of
+        // their own.
         std::env::remove_var("QONTINUI_WORKTREE_ROOT");
         std::env::remove_var("COORD_WORKTREE_ROOT");
         std::env::set_var("QONTINUI_TRUST_GATE_TIER", tier);
@@ -2631,7 +2626,6 @@ mod tests {
         let config_file = account_dir.join(crate::claude_session::workspace_trust::CONFIG_FILE);
         let fx = MultiWorktree {
             _amb: amb,
-            _restore: restore,
             cwd: cwd_wt.to_string_lossy().into_owned(),
             sibling,
             sibling_primary,

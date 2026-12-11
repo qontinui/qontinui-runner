@@ -10382,9 +10382,12 @@ async fn run_unobserved_hold(
                 }
             })
             .await;
-            // Phase 2, bounded exactly like `Held`: the pane is gone, and a
-            // child that lingers (or a pid read on liveness alone) must not pin
-            // the dispatch claim forever.
+            // Phase 2, bounded by the same `bound` as `Held`: the pane is gone,
+            // and a child that lingers (or a pid read on liveness alone) must
+            // not pin the dispatch claim forever. A child with no recorded
+            // identity reads differently: Dead here, so the hold ends as soon
+            // as the pane does, where `Held` reads it Alive and waits out the
+            // bound.
             let end = hold_unobserved_start(bound, poll, || {
                 child.map_or(ChildReading::Dead, &read_child)
             })
