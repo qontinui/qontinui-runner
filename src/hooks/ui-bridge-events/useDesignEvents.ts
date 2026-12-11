@@ -67,8 +67,8 @@ const ENVELOPE_KEYS = new Set(["requestId", "type", "windowLabel", "params"]);
  */
 export function designAuditRequestOf(payload: UIBridgeRequestPayload): Record<string, unknown> {
   const body: Record<string, unknown> = { ...(payload.params ?? {}) };
-  for (const [key, value] of Object.entries(payload)) {
-    if (!ENVELOPE_KEYS.has(key) && value !== undefined) body[key] = value;
+  for (const [field, value] of Object.entries(payload)) {
+    if (!ENVELOPE_KEYS.has(field) && value !== undefined) body[field] = value;
   }
   return body;
 }
