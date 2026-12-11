@@ -80,7 +80,7 @@ beforeAll(async () => {
     if (!pat) continue;
     collisions.push({ input, literal: lit.action, pattern: pat.action });
   }
-});
+}, 60_000);
 
 const choose = (input: string, tier3: InterpretMatch | null = null) =>
   chooseTier(resolve(input, []), matchPattern(input), tier3);

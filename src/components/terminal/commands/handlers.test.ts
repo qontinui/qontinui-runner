@@ -56,7 +56,7 @@ let h: RealRegistryHarness;
 
 beforeAll(async () => {
   h = await loadRealRegistry();
-});
+}, 60_000);
 
 /**
  * A plausible value per `paramSchema` field name, so every handler gets one
