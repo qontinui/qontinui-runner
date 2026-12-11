@@ -2522,6 +2522,13 @@ mod tests {
             "the user's Android SDK install (`~/Android/Sdk`)",
         ),
         (
+            "mcp/adb_helper.rs",
+            1,
+            "`resolve_adb_binary`: the user's Android SDK installs (`~/Android/Sdk`, \
+             `~/.local/android-build/sdk`) searched read-only for `platform-tools/adb` — \
+             the user's SDK, not runner state",
+        ),
+        (
             "terminal/session.rs",
             1,
             "a terminal with no working dir opens in the user's home",
