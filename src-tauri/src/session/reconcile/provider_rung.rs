@@ -42,9 +42,23 @@
 //!   one under its lock.
 //!
 //! The re-bind keeps the re-key's guards: exactly one open record on the pane,
-//! a successor id that keys no open record elsewhere (the occupied guard), no
-//! OTHER live pane whose argv names either id (the argv guard; an unreadable
-//! argv table re-binds nothing), and a compare-and-set write.
+//! a successor id that keys no open record on a live (or unknown) pane
+//! elsewhere (the occupied guard), no OTHER live pane whose argv names either
+//! id (the argv guard; an unreadable argv table re-binds nothing), and a
+//! compare-and-set write.
+//!
+//! It also keeps the re-key's dead-pane arm: a successor id whose open record
+//! sits on a terminal absent from the live set (after a runner
+//! restart, a prior-boot record held open on its gone pane for the lazy boot
+//! restore, while the operator `/resume`d the session in a live, confirmed
+//! pane) is not an occupant to protect. The re-bind EVICTS that record in the
+//! same write that opens the successor
+//! ([`PlannedRebind::dead_occupant_terminal`]); the successor inherits only its
+//! session-scoped fields. Without the arm neither owner re-bound that pane:
+//! the repair skips the confirmed record, and the occupied guard refused the
+//! successor. An unread live set (`None`) evicts nothing, and the store
+//! evicts only a record the prior process left that is not a worker's
+//! (`evictable_dead_occupant`).
 //!
 //! Both withhold a pane [`binder_exclusion`] names (2026-10-23 review fix 1):
 //! one whose valid row names an id another live pane's valid row also names
@@ -55,7 +69,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::identity_repair::{note_occupied, AnchorArgvIds};
+use super::identity_repair::{is_gone_terminal, note_occupied, AnchorArgvIds};
 use super::{
     bind_record, BindOrigin, LivePty, ProviderSessionIndex, ProviderSessionMeta, ReconcileAction,
     TranscriptCandidate,
@@ -240,16 +254,35 @@ pub struct PlannedRebind {
     pub ai_pid: u32,
     pub zone_index: i32,
     pub rebind: RegistryRebind,
+    /// The gone pane an open record already keyed by the successor id sits on,
+    /// which the re-bind evicts; `None` when no open record is keyed by it.
+    pub dead_occupant_terminal: Option<String>,
 }
 
 /// The decision half of [`rebind_confirmed_from_registry`]: every live PTY
 /// with a confirmed record whose pane's valid row names a different id
 /// ([`decide_registry_rebind`]) and that no [`binder_exclusion`] withholds,
 /// where that record is the ONLY open record on the pane and no open record
-/// is already keyed by the new id (the identity repair's single-record and
-/// occupied guards, logged once per pair like the repair's). Reads no files
-/// and writes nothing, so a caller on the async runtime can probe the
-/// transcripts and the argv off it before [`apply_registry_rebinds`].
+/// on a live (or unknown) terminal is already keyed by the new id (the
+/// identity repair's single-record and occupied guards, logged once per pair
+/// like the repair's). An open record keyed by the new id on a terminal
+/// `read_live_terminals` positively omits ([`is_gone_terminal`]) does not
+/// refuse: the re-bind is planned to evict it
+/// ([`PlannedRebind::dead_occupant_terminal`]). Reads no files and writes
+/// nothing, so a caller on the async runtime can probe the transcripts and
+/// the argv off it before [`apply_registry_rebinds`].
+///
+/// `read_live_terminals` returns the live terminal ids
+/// (`TerminalManager::rebind_live_terminal_ids`: open, in-flight and
+/// boot-sweep holder panes), or `None` when they are not known (then every
+/// terminal counts as live and an occupied successor id is refused, exactly
+/// as before the dead-pane arm). It is called AFTER the store is read — the
+/// order `PreEvidenceSnapshot::with_live_terminals` keeps — so a pane that
+/// was open, being built or held by the boot sweep when the store was read is
+/// in the set. A record on a terminal none of those name (a Phase-2 worker's,
+/// keyed by its task run) can still look gone here; the store's
+/// `evictable_dead_occupant` refuses those, and anything this process has
+/// seen, under its lock.
 ///
 /// Also forgets deferred-re-bind log entries for terminals that are no
 /// longer live, so that set does not grow for the runner's lifetime.
@@ -259,6 +292,7 @@ pub fn plan_registry_rebinds<N>(
     index: &N,
     snapshot: &ProcessSnapshot,
     exclusions: &HandoffExclusions,
+    read_live_terminals: impl FnOnce() -> Option<HashSet<String>>,
 ) -> Vec<PlannedRebind>
 where
     N: ProviderSessionIndex,
@@ -267,6 +301,7 @@ where
     let rows = valid_rows_for_ptys(live.iter(), index, snapshot);
     let forked = forked_session_ids(live.iter(), &rows);
     let open = store.open_records();
+    let live_terminals = read_live_terminals();
     let mut open_on_terminal: HashMap<&str, usize> = HashMap::new();
     let mut terminal_of_open: HashMap<&str, &str> = HashMap::new();
     for r in &open {
@@ -308,15 +343,22 @@ where
             );
             continue;
         }
-        if let Some(other_terminal) = terminal_of_open.get(rb.to_session_id.as_str()) {
-            note_occupied(&rb.from_session_id, &rb.to_session_id, other_terminal);
-            continue;
-        }
+        let dead_occupant_terminal = match terminal_of_open.get(rb.to_session_id.as_str()) {
+            None => None,
+            Some(other_terminal) if is_gone_terminal(live_terminals.as_ref(), other_terminal) => {
+                Some((*other_terminal).to_string())
+            }
+            Some(other_terminal) => {
+                note_occupied(&rb.from_session_id, &rb.to_session_id, other_terminal);
+                continue; // the occupied guard
+            }
+        };
         out.push(PlannedRebind {
             pty: pty.clone(),
             ai_pid,
             zone_index: rec.zone_index,
             rebind: rb,
+            dead_occupant_terminal,
         });
     }
     out
@@ -356,7 +398,11 @@ fn retain_live_terminals(set: &mut HashSet<(String, String)>, live: &[LivePty]) 
 /// the store's lock by the write itself, so a record that moved between the
 /// two is never overwritten; the hand-off half is still check-then-write, so a
 /// hand-off can land in that gap (round-14 review S2): the window is
-/// NARROWED, not closed.
+/// NARROWED, not closed. The successor-id half (the occupied guard and the
+/// dead-pane eviction) is checked ONLY under the store's lock: the write
+/// admits an open record under the successor id solely when it still sits on
+/// the planned dead terminal, and answers `Occupied` (logged like the plan's
+/// refusal) for one that moved or appeared meanwhile.
 pub fn apply_registry_rebinds(
     store: &SessionLifecycleStore,
     planned: Vec<(PlannedRebind, bool)>,
@@ -375,6 +421,7 @@ pub fn apply_registry_rebinds(
             ai_pid,
             zone_index,
             rebind: rb,
+            dead_occupant_terminal,
         } = p;
         if let Err(why) = rebind_still_applies(store, &rb, &exclusions) {
             tracing::debug!(
@@ -420,7 +467,11 @@ pub fn apply_registry_rebinds(
             true,
             zone_index,
         );
-        match store.open_successor_if_unchanged(&rb.from_session_id, successor) {
+        match store.open_successor_if_unchanged(
+            &rb.from_session_id,
+            successor,
+            dead_occupant_terminal.as_deref(),
+        ) {
             SuccessorOutcome::Opened(_) => {}
             SuccessorOutcome::Occupied => {
                 let holder = store
@@ -451,6 +502,7 @@ pub fn apply_registry_rebinds(
             from_session = %rb.from_session_id,
             to_session = %rb.to_session_id,
             pid = ai_pid,
+            evicted_from_dead_terminal = dead_occupant_terminal.as_deref().unwrap_or(""),
             "session binder: re-bound a confirmed record from the provider's live registry"
         );
         out.push(ReconcileAction::Bind {
@@ -485,7 +537,10 @@ fn argv_withholds(rb: &RegistryRebind, argv: &AnchorArgvIds) -> Option<&'static 
 /// record is still the confirmed `rb.from_session_id` the plan saw, and
 /// [`binder_exclusion`] (over freshly read `exclusions`) still names nothing.
 /// The fork test is the plan's: it reads the process table, which this
-/// re-check does not re-read.
+/// re-check does not re-read. The successor id's own record (the occupied
+/// guard, and the dead-pane eviction's "still on the dead terminal") is not
+/// re-checked here: the store re-checks it under its lock in the write
+/// ([`SessionLifecycleStore::open_successor_if_unchanged`]).
 fn rebind_still_applies(
     store: &SessionLifecycleStore,
     rb: &RegistryRebind,
@@ -514,14 +569,21 @@ fn rebind_still_applies(
 /// runtime (and the tests); `refresh_titles_pass` probes on the blocking pool
 /// and reads the argv itself instead.
 ///
+/// `live_terminals` is the live terminal ids, `None` when
+/// unknown ([`plan_registry_rebinds`]' `read_live_terminals`). A caller passing
+/// `Some` must have read it after any record it could hold was opened; the
+/// async pass instead hands the plan a reader it calls after its store read.
+///
 /// A pane [`binder_exclusion`] names (forked id, migration hand-off) is never
 /// re-bound.
+#[allow(clippy::too_many_arguments)]
 pub fn rebind_confirmed_from_registry<N, F>(
     store: &SessionLifecycleStore,
     live: &[LivePty],
     index: &N,
     snapshot: &ProcessSnapshot,
     exclusions: &HandoffExclusions,
+    live_terminals: Option<&HashSet<String>>,
     argv: &AnchorArgvIds,
     transcript_exists: F,
 ) -> Vec<ReconcileAction>
@@ -529,17 +591,19 @@ where
     N: ProviderSessionIndex,
     F: Fn(&str, &str, &str) -> bool,
 {
-    let planned = plan_registry_rebinds(store, live, index, snapshot, exclusions)
-        .into_iter()
-        .map(|p| {
-            let found = transcript_exists(
-                &p.rebind.config_dir,
-                &p.pty.working_dir,
-                &p.rebind.to_session_id,
-            );
-            (p, found)
-        })
-        .collect();
+    let planned = plan_registry_rebinds(store, live, index, snapshot, exclusions, || {
+        live_terminals.cloned()
+    })
+    .into_iter()
+    .map(|p| {
+        let found = transcript_exists(
+            &p.rebind.config_dir,
+            &p.pty.working_dir,
+            &p.rebind.to_session_id,
+        );
+        (p, found)
+    })
+    .collect();
     apply_registry_rebinds(store, planned, argv, chrono::Utc::now().timestamp_millis())
 }
 
@@ -797,6 +861,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            None,
             &no_argv(),
             |_, _, _| true,
         );
@@ -827,6 +892,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            None,
             &no_argv(),
             |_, _, _| true
         )
@@ -842,6 +908,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            None,
             &no_argv(),
             |_, _, _| false
         )
@@ -1080,6 +1147,7 @@ mod tests {
             &index,
             &snapshot,
             &ex,
+            None,
             &no_argv(),
             |_, _, _| true,
         );
@@ -1099,6 +1167,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            None,
             &no_argv(),
             |_, _, _| true,
         );
@@ -1119,8 +1188,8 @@ mod tests {
     ///
     /// Mutation checks: letting the repair re-key a confirmed record (deleting
     /// both the `snapshot.confirmed` skip in `plan_rekeys` and the
-    /// `confirmed_at.is_none()` admit in `rekey_identity_if_unchanged`) re-keys
-    /// S to N in the first arm; writing the re-bind with `rekey_session`
+    /// `confirmed_at.is_none()` admit in `rekey_identity_over_if_unchanged`)
+    /// re-keys S to N in the first arm; writing the re-bind with `rekey_session`
     /// instead of `open_successor_if_unchanged` deletes S and hands N its
     /// finish in the second.
     #[test]
@@ -1163,6 +1232,7 @@ mod tests {
                 &index,
                 &snapshot,
                 &none(),
+                None,
                 &no_argv(),
                 |_, _, _| transcript,
             );
@@ -1248,6 +1318,7 @@ mod tests {
                 &index(to),
                 &snapshot,
                 &none(),
+                None,
                 argv,
                 |_, _, _| true,
             )
@@ -1315,7 +1386,7 @@ mod tests {
 
         // No predecessor on the pane.
         assert!(matches!(
-            store.open_successor_if_unchanged("p", succ("n")),
+            store.open_successor_if_unchanged("p", succ("n"), None),
             SuccessorOutcome::Stale
         ));
         // An UNCONFIRMED predecessor is the re-key's, not a successor's.
@@ -1324,25 +1395,291 @@ mod tests {
             ..confirmed("p", "term-1")
         });
         assert!(matches!(
-            store.open_successor_if_unchanged("p", succ("n")),
+            store.open_successor_if_unchanged("p", succ("n"), None),
             SuccessorOutcome::Stale
         ));
         store.confirm_session("p");
         // Occupied by an open record on another pane.
         store.record_open(confirmed("busy", "term-9"));
         assert!(matches!(
-            store.open_successor_if_unchanged("p", succ("busy")),
+            store.open_successor_if_unchanged("p", succ("busy"), None),
             SuccessorOutcome::Occupied
         ));
         assert_eq!(store.get("busy").unwrap().terminal_id, "term-9");
         // A closed record under the id is re-opened here.
         store.record_close("busy", "exited");
         assert!(matches!(
-            store.open_successor_if_unchanged("p", succ("busy")),
+            store.open_successor_if_unchanged("p", succ("busy"), None),
             SuccessorOutcome::Opened(_)
         ));
         assert_eq!(store.get("busy").unwrap().terminal_id, "term-1");
         assert_eq!(store.get("p").unwrap().state, "closed");
+    }
+
+    /// A1 (the dead-pane arm): after a runner restart, session S's prior-boot
+    /// record is still open on its gone pane `term-gone` (held from the orphan
+    /// close for the lazy boot restore), while the operator `/resume`d S in
+    /// the live pane `term-live`, whose record P is CONFIRMED, and no
+    /// SessionStart hook landed. The identity repair skips P (confirmed), so
+    /// the re-bind is the only owner: with the live set in hand it opens S on
+    /// the live pane, evicting the gone pane's record (S keeps its
+    /// session-scoped name, handle and finish — the one eviction carry — and
+    /// not the gone pane's restore stamp), and closes P keeping P's own
+    /// handle.
+    ///
+    /// Mutation checks: deleting the `is_gone_terminal` arm in
+    /// `plan_registry_rebinds` (always `note_occupied`) re-binds nothing;
+    /// passing `None` for `evict_dead` in `apply_registry_rebinds` gets
+    /// `Occupied` from the store and re-binds nothing; dropping the
+    /// `m.remove` eviction (merging over the occupant through `open_locked`)
+    /// keeps the gone pane's `restore_pending_at` on S.
+    #[test]
+    fn a_rebind_onto_an_id_whose_record_sits_on_a_dead_terminal_evicts_it() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(TerminalSessionRecord {
+            handle: Some("handle-p".into()),
+            ..confirmed("p-conf", "term-live")
+        });
+        store.record_open(TerminalSessionRecord {
+            config_dir: Some("C:/old-cfg".into()),
+            session_name: Some("resumed work".into()),
+            handle: Some("handle-s".into()),
+            restore_pending_at: Some(9),
+            finished_at: Some(3),
+            ..confirmed("s-resumed", "term-gone")
+        });
+        let s_opened_at = store.get("s-resumed").unwrap().opened_at;
+        let live = vec![pty_anchored("term-live", 100, 1_000, "C:/repo")];
+        let snapshot = snap(&[100]);
+        let index = Rows(
+            [(100, vec![meta_row("s-resumed", "C:/cfg", Some(FT))])]
+                .into_iter()
+                .collect(),
+        );
+        let live_set: HashSet<String> = ["term-live".to_string()].into_iter().collect();
+        let run = |store: &SessionLifecycleStore| {
+            rebind_confirmed_from_registry(
+                store,
+                &live,
+                &index,
+                &snapshot,
+                &none(),
+                Some(&live_set),
+                &no_argv(),
+                |_, _, _| true,
+            )
+        };
+
+        assert_eq!(
+            run(&store),
+            vec![ReconcileAction::Bind {
+                terminal_id: "term-live".into(),
+                session_id: "s-resumed".into(),
+                config_dir: "C:/cfg".into(),
+                origin: BindOrigin::Authoritative,
+                confirmed: true,
+            }]
+        );
+        let s = store.get("s-resumed").unwrap();
+        assert_eq!(
+            (s.state.as_str(), s.terminal_id.as_str()),
+            ("open", "term-live")
+        );
+        assert!(s.confirmed_at.is_some());
+        assert_eq!(
+            s.config_dir.as_deref(),
+            Some("C:/cfg"),
+            "the pane's account"
+        );
+        assert_eq!(s.session_name.as_deref(), Some("resumed work"));
+        assert_eq!(s.handle.as_deref(), Some("handle-s"));
+        assert_eq!(s.opened_at, s_opened_at, "the session's first-open time");
+        assert_eq!(
+            s.restore_pending_at, None,
+            "the restore-pending stamp described the gone pane's restore, not this pane's run"
+        );
+        assert_eq!(
+            s.finished_at,
+            Some(3),
+            "the finish is the session's: kept, as every re-open path keeps it"
+        );
+        let p = store.get("p-conf").unwrap();
+        assert_eq!(p.state, "closed");
+        assert_eq!(
+            p.close_reason.as_deref(),
+            Some(crate::session::session_lifecycle_store::CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE)
+        );
+        assert_eq!(
+            p.handle.as_deref(),
+            Some("handle-p"),
+            "P keeps its own handle"
+        );
+        assert!(
+            store
+                .open_records()
+                .iter()
+                .all(|r| r.terminal_id != "term-gone"),
+            "nothing is left open on the gone pane"
+        );
+
+        // Converged: the next tick writes nothing.
+        assert!(run(&store).is_empty());
+    }
+
+    /// A1: the dead-pane arm evicts only on a terminal the live set
+    /// POSITIVELY omits. The occupant's pane still live, or the live set
+    /// unknown (`None`), refuses exactly as before: S stays on its pane and P
+    /// stays open.
+    ///
+    /// Mutation check: making `is_gone_terminal` ignore `live` being `None`
+    /// (`live.is_none_or(..)`) re-binds the unknown arm.
+    #[test]
+    fn a_rebind_onto_an_id_on_a_live_or_unknown_terminal_is_still_refused() {
+        let live = vec![pty_anchored("term-live", 100, 1_000, "C:/repo")];
+        let snapshot = snap(&[100]);
+        let index = Rows(
+            [(100, vec![meta_row("s-occ", "C:/cfg", Some(FT))])]
+                .into_iter()
+                .collect(),
+        );
+        let both: HashSet<String> = ["term-live".to_string(), "term-other".to_string()]
+            .into_iter()
+            .collect();
+        for live_set in [Some(&both), None] {
+            let dir = tempdir().unwrap();
+            let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+            store.record_open(confirmed("p-occ", "term-live"));
+            store.record_open(confirmed("s-occ", "term-other"));
+            let actions = rebind_confirmed_from_registry(
+                &store,
+                &live,
+                &index,
+                &snapshot,
+                &none(),
+                live_set,
+                &no_argv(),
+                |_, _, _| true,
+            );
+            assert!(actions.is_empty(), "{live_set:?}: {actions:?}");
+            assert_eq!(store.get("s-occ").unwrap().terminal_id, "term-other");
+            assert_eq!(store.get("s-occ").unwrap().state, "open");
+            assert_eq!(store.get("p-occ").unwrap().state, "open");
+        }
+    }
+
+    /// Review r2 A1: a record absent from the live set is evicted only under
+    /// the store's own rule. A Phase-2 worker's record (keyed to its task
+    /// run, which no live set lists) and a record THIS process wrote or saw
+    /// (a pane between its identity seam and the manager's insert, or any
+    /// live set that missed a pane) are refused: S stays where it is and P
+    /// stays open.
+    ///
+    /// Mutation checks: deleting the `task_run_id` term of
+    /// `evictable_dead_occupant` moves the worker record onto `term-live`;
+    /// deleting its `last_seen_at < boot_ms` term evicts the this-boot one.
+    #[test]
+    fn a_rebind_never_evicts_a_worker_record_or_one_this_process_saw() {
+        let live = vec![pty_anchored("term-live", 100, 1_000, "C:/repo")];
+        let snapshot = snap(&[100]);
+        let index = Rows(
+            [(100, vec![meta_row("s-kept", "C:/cfg", Some(FT))])]
+                .into_iter()
+                .collect(),
+        );
+        let live_set: HashSet<String> = ["term-live".to_string()].into_iter().collect();
+        for case in ["worker", "this-boot"] {
+            let dir = tempdir().unwrap();
+            let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+            store.record_open(confirmed("p-kept", "term-live"));
+            let occupant_terminal = match case {
+                "worker" => {
+                    // A worker record sits on its task run id, no PTY.
+                    store.record_open(TerminalSessionRecord {
+                        task_run_id: Some("run-7".into()),
+                        ..confirmed("s-kept", "run-7")
+                    });
+                    "run-7"
+                }
+                _ => {
+                    // Written after this process booted: a pane still being
+                    // built, missing from the manager's list.
+                    store.set_boot_ms_for_test(0);
+                    store.record_open(confirmed("s-kept", "term-building"));
+                    "term-building"
+                }
+            };
+            let actions = rebind_confirmed_from_registry(
+                &store,
+                &live,
+                &index,
+                &snapshot,
+                &none(),
+                Some(&live_set),
+                &no_argv(),
+                |_, _, _| true,
+            );
+            assert!(actions.is_empty(), "{case}: {actions:?}");
+            let s = store.get("s-kept").unwrap();
+            assert_eq!(
+                (s.state.as_str(), s.terminal_id.as_str()),
+                ("open", occupant_terminal),
+                "{case}"
+            );
+            assert_eq!(store.get("p-kept").unwrap().state, "open", "{case}");
+            assert_eq!(
+                store
+                    .find_open_by_terminal("term-live")
+                    .unwrap()
+                    .task_run_id,
+                None,
+                "{case}: a PTY pane never gains a worker's task run"
+            );
+        }
+    }
+
+    /// Review r2 A6: the plan reads the store BEFORE the live set. A record
+    /// for the successor id opened between the two reads (here, by the
+    /// reader itself, on a pane the reader then reports live) is not in the
+    /// plan's store read at all, so the plan carries no eviction, and the
+    /// write finds the record under its lock and refuses it as occupied.
+    /// Nothing is evicted.
+    ///
+    /// Mutation check: reading the live set before `store.open_records()` in
+    /// `plan_registry_rebinds` still evicts nothing here (the store refuses a
+    /// this-boot record), so this pins the outcome, not the order alone.
+    #[test]
+    fn a_record_opened_between_the_store_read_and_the_live_read_is_not_evicted() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.set_boot_ms_for_test(0);
+        store.record_open(confirmed("p-race", "term-live"));
+        let live = vec![pty_anchored("term-live", 100, 1_000, "C:/repo")];
+        let snapshot = snap(&[100]);
+        let index = Rows(
+            [(100, vec![meta_row("s-race", "C:/cfg", Some(FT))])]
+                .into_iter()
+                .collect(),
+        );
+        let planned = plan_registry_rebinds(&store, &live, &index, &snapshot, &none(), || {
+            store.record_open(confirmed("s-race", "term-new"));
+            Some(
+                ["term-live".to_string(), "term-new".to_string()]
+                    .into_iter()
+                    .collect(),
+            )
+        });
+        assert_eq!(planned.len(), 1, "the plan saw no occupant");
+        assert_eq!(planned[0].dead_occupant_terminal, None);
+        let actions = apply_registry_rebinds(
+            &store,
+            planned.into_iter().map(|p| (p, true)).collect(),
+            &no_argv(),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(store.get("s-race").unwrap().terminal_id, "term-new");
+        assert_eq!(store.get("p-race").unwrap().state, "open");
     }
 
     /// A7: rung 2½ withholds a bind when the row's session is open on ANOTHER
@@ -1507,6 +1844,7 @@ mod tests {
             &index,
             &snapshot,
             &none(),
+            None,
             &no_argv(),
             probe
         )
@@ -1537,6 +1875,7 @@ mod tests {
                 &index,
                 &snapshot,
                 &none(),
+                None,
                 &no_argv(),
                 probe
             ),
@@ -1576,6 +1915,7 @@ mod tests {
                 to_session_id: format!("sid-new-{term}"),
                 config_dir: "C:/claude/.claude-r13s3".to_string(),
             },
+            dead_occupant_terminal: None,
         };
         let now = chrono::Utc::now().timestamp_millis();
         let dir = tempdir().unwrap();
@@ -1660,7 +2000,7 @@ mod tests {
             complete: true,
         };
         let look = crate::terminal::graceful_exit::PaneLook::image_only(&snap(&[100]));
-        let out = super::super::refresh_titles_pass(&store, &live, &look, &raw).await;
+        let out = super::super::refresh_titles_pass(&store, &live, &look, &raw, || None).await;
         assert_eq!(out.titles.len(), 1, "{:?}", out.titles);
         assert_eq!(
             store

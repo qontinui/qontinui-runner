@@ -1395,11 +1395,19 @@ pub fn refresh_titles<N: ProviderSessionIndex>(
 /// runs another id: [`identity_repair`] re-keys only unconfirmed records (see
 /// `provider_rung`'s module doc), and only when something is planned does it
 /// read the anchors' argv, for the re-key's argv guard.
+///
+/// `read_live_terminals` returns the live terminal ids
+/// (`TerminalManager::rebind_live_terminal_ids`)
+/// (`None` when unknown). The re-bind's plan calls it after its own store read,
+/// and evicts a successor id's open record only when it sits on a terminal the
+/// set positively omits — a prior-boot record on a gone pane
+/// ([`plan_registry_rebinds`]).
 pub async fn refresh_titles_pass(
     store: &SessionLifecycleStore,
     live: &[LivePty],
     look: &PaneLook,
     registry: &RawRegistry,
+    read_live_terminals: impl FnOnce() -> Option<HashSet<String>>,
 ) -> TitlesPassOutcome {
     let snapshot = look.snapshot();
     let live = anchor_live_ptys(live, look);
@@ -1408,7 +1416,14 @@ pub async fn refresh_titles_pass(
         Vec::new() // unknown table: no row can be validated this tick
     } else {
         let exclusions = HandoffExclusions::current(store, chrono::Utc::now().timestamp_millis());
-        let planned = plan_registry_rebinds(store, &live, &index, snapshot, &exclusions);
+        let planned = plan_registry_rebinds(
+            store,
+            &live,
+            &index,
+            snapshot,
+            &exclusions,
+            read_live_terminals,
+        );
         if planned.is_empty() {
             Vec::new()
         } else {

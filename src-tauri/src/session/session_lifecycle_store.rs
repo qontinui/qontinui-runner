@@ -460,16 +460,61 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// Whether `occupant` — an open record keyed by the id a re-key or a
+/// successor re-bind is about to write — may be EVICTED instead of refusing
+/// the write as occupied. The one rule for both evicting paths
+/// ([`SessionLifecycleStore::rekey_identity_over_dead_pane_if_unchanged`],
+/// [`SessionLifecycleStore::open_successor_if_unchanged`]), checked under the
+/// store's lock. All of:
+///
+/// - it is open on exactly `dead_terminal_id`, a non-blank terminal the
+///   caller found absent from its live set (a blank one is a record held for
+///   an account choice, detached from any pane — never gone);
+/// - it carries no `task_run_id`: a Phase-2 orchestration worker's record
+///   sits on its task run id, which no live-terminal set lists — absence from
+///   one says nothing about the worker;
+/// - it was last seen BEFORE this process booted (`last_seen_at < boot_ms`):
+///   a row the PRIOR process left. Anything this process opened, re-asserted
+///   or found alive (the poll's KeepAlive touches it) is past the line, so a
+///   live set that missed a pane — however it missed it — cannot evict that
+///   pane's record. This is also the liveness re-check the write does under
+///   the lock: a record touched since the caller's read no longer qualifies.
+pub(crate) fn evictable_dead_occupant(
+    occupant: &TerminalSessionRecord,
+    dead_terminal_id: Option<&str>,
+    boot_ms: i64,
+) -> bool {
+    dead_terminal_id.is_some_and(|dead| {
+        !dead.trim().is_empty() && occupant.state == "open" && occupant.terminal_id == dead
+    }) && occupant.task_run_id.is_none()
+        && occupant.last_seen_at < boot_ms
+}
+
 /// Carry a session's own fields from `occupant` — a record keyed by the same
 /// session id, left on a pane that no longer exists — onto `rec`, the record
-/// re-keyed to that id over it ([`SessionLifecycleStore::rekey_where`]).
+/// written to that id over it ([`SessionLifecycleStore::rekey_where`],
+/// [`SessionLifecycleStore::open_successor_if_unchanged`]). The ONE eviction
+/// carry, so every path that replaces such a record agrees.
 ///
 /// The occupant is the session's earlier record, so what belongs to the
-/// SESSION (its name, fleet handle, tenant, task run, gate continuation and
-/// first-open time) comes from it when it has a value; what belongs to the
-/// PANE (terminal, page, zone, title, account, grade) stays `rec`'s. Without
-/// this the eviction would drop a continuation's gate identity, and the
-/// session could no longer report it.
+/// SESSION comes from it when it has a value: its name, fleet handle, tenant,
+/// gate continuation, first-open time, adoption provenance, and its finish
+/// (`finished_at` with `finish_reason`, `finish_synced`,
+/// `finish_coord_session_id`, `finish_coord_readdressed`, carried as one
+/// group). The finish is carried for the same reason the other paths keep it:
+/// re-opening a CLOSED record under the id (`open_locked`'s merge — the
+/// SessionStart hook, the closed-occupant arm of a successor re-bind) leaves
+/// it in place, and only an explicit unmark
+/// ([`SessionLifecycleStore::set_finished`] with `None`) clears it. Dropping
+/// it here alone would make a resumed finished session's state depend on
+/// which path bound it, and leave coord saying finished with no unmark sent.
+///
+/// What belongs to the PANE (terminal, page, zone, title, account, grade,
+/// the restore stamps and wind-down stamps of the gone pane's run) stays
+/// `rec`'s. `task_run_id` is never carried: an occupant carrying one is never
+/// evicted ([`evictable_dead_occupant`]), and a PTY pane's record must not
+/// gain a worker's task run. Without this carry the eviction would drop a
+/// continuation's gate identity, and the session could no longer report it.
 pub(crate) fn inherit_session_fields(
     rec: &mut TerminalSessionRecord,
     occupant: &TerminalSessionRecord,
@@ -483,13 +528,20 @@ pub(crate) fn inherit_session_fields(
     prefer(&mut rec.name_source, &occupant.name_source);
     prefer(&mut rec.handle, &occupant.handle);
     prefer(&mut rec.tenant_id, &occupant.tenant_id);
-    prefer(&mut rec.task_run_id, &occupant.task_run_id);
     prefer(&mut rec.gate_id, &occupant.gate_id);
     prefer(
         &mut rec.gate_consuming_device_id,
         &occupant.gate_consuming_device_id,
     );
     prefer(&mut rec.gate_bound_boot_ms, &occupant.gate_bound_boot_ms);
+    prefer(&mut rec.adopted_from, &occupant.adopted_from);
+    if occupant.finished_at.is_some() {
+        rec.finished_at = occupant.finished_at;
+        rec.finish_reason = occupant.finish_reason.clone();
+        rec.finish_synced = occupant.finish_synced;
+        rec.finish_coord_session_id = occupant.finish_coord_session_id;
+        rec.finish_coord_readdressed = occupant.finish_coord_readdressed;
+    }
     rec.opened_at = rec.opened_at.min(occupant.opened_at);
 }
 

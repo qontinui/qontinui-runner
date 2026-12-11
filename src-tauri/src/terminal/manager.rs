@@ -1113,6 +1113,37 @@ impl TerminalManager {
         ids
     }
 
+    /// The terminal ids a session record may sit on while its pane is still
+    /// (or about to be) live — the set the session binder judges a record's
+    /// terminal GONE against before it evicts that record
+    /// (`session::reconcile::identity_repair::is_gone_terminal`). One builder
+    /// for both owners of that eviction (the identity repair's re-key and the
+    /// provider rung's successor re-bind):
+    ///
+    /// - the holder panes the boot sweep still holds or is adopting
+    ///   ([`super::holder_boot_sweep::live_holder_terminal_ids`]) — `None`
+    ///   while its census is not in, and then this is `None` (unknown: nothing
+    ///   is gone);
+    /// - the ids being built ([`Self::in_flight_ids`]): a pane between its
+    ///   identity seam's record write and its insert;
+    /// - the open panes ([`Self::list`]).
+    ///
+    /// Read in that order: an id moves holder-pending → in flight → listed,
+    /// and each later read sees where an earlier one missed it.
+    ///
+    /// NOT in it, by design: a Phase-2 worker record's terminal id (its
+    /// `task_run_id`, no PTY at all). The store never evicts a record carrying
+    /// `task_run_id`, so the set does not need to name them.
+    pub fn rebind_live_terminal_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let mut ids: std::collections::HashSet<String> =
+            super::holder_boot_sweep::live_holder_terminal_ids()?
+                .into_iter()
+                .collect();
+        ids.extend(self.in_flight_ids());
+        ids.extend(self.list().into_iter().map(|t| t.id));
+        Some(ids)
+    }
+
     /// The registry half of [`Self::create_with_io`] and
     /// [`Self::adopt_holder_pane`]: build the session around `io` under `id`,
     /// insert it, emit `terminal-created`.

@@ -62,8 +62,10 @@ pub enum SuccessorOutcome {
     /// predecessor closed (`superseded-terminal-reuse`); carries the successor
     /// as written.
     Opened(Box<TerminalSessionRecord>),
-    /// The successor's id already keys an OPEN record (on any terminal):
-    /// refused rather than pull that record onto this pane.
+    /// The successor's id already keys an OPEN record that may not be evicted
+    /// — on any terminal but the call's `evict_dead` one, or there but failing
+    /// [`evictable_dead_occupant`]: refused rather than pull that record onto
+    /// this pane.
     Occupied,
     /// The predecessor is no longer the ONE open, confirmed record on the
     /// successor's terminal (or the call was malformed: an unconfirmed
@@ -169,12 +171,16 @@ impl SessionLifecycleStore {
     }
 
     /// [`Self::rekey_identity_if_unchanged`], except that a record already
-    /// keyed by `new_id` is evicted when it is still open on
-    /// `dead_terminal_id` — a pane the caller found absent from the terminal
-    /// manager. The re-keyed record replaces it in the same write and inherits
-    /// its session-scoped fields ([`inherit_session_fields`]). An occupant on
-    /// any other terminal (it moved since the caller looked), or a closed one,
-    /// still refuses ([`RekeyOutcome::Occupied`]).
+    /// keyed by `new_id` is evicted when [`evictable_dead_occupant`] admits
+    /// it: still open on `dead_terminal_id` — a pane the caller found absent
+    /// from its live set (`TerminalManager::rebind_live_terminal_ids`) — with
+    /// no `task_run_id`, and last seen before this process booted. The
+    /// re-keyed record replaces it in the same write and inherits its
+    /// session-scoped fields ([`inherit_session_fields`]). Any other occupant
+    /// (another terminal — it moved since the caller looked — a worker
+    /// record, or one this process has seen) still refuses
+    /// ([`RekeyOutcome::Occupied`]); a closed one is not an occupant here
+    /// either way and refuses too.
     ///
     /// The case: after a runner restart the session's pre-restart record still
     /// sits open on its old, gone pane, while the live pane — spawned with a
@@ -214,6 +220,7 @@ impl SessionLifecycleStore {
         confirmed_at_ms: i64,
     ) -> RekeyOutcome {
         let update = update.clone().normalized();
+        let boot_ms = self.boot_ms.load(Ordering::Relaxed);
         self.rekey_where(
             old_id,
             new_id,
@@ -223,13 +230,7 @@ impl SessionLifecycleStore {
                     && rec.terminal_id == expected_terminal_id
                     && rec.config_dir.as_deref() == expected_config_dir
             },
-            |occupant| {
-                dead_terminal_id.is_some_and(|dead| {
-                    !dead.trim().is_empty()
-                        && occupant.state == "open"
-                        && occupant.terminal_id == dead
-                })
-            },
+            |occupant| evictable_dead_occupant(occupant, dead_terminal_id, boot_ms),
             |rec| {
                 update.apply(rec);
                 rec.origin = Some(ORIGIN_OBSERVED.to_string());
@@ -259,10 +260,44 @@ impl SessionLifecycleStore {
     /// and opening it here would pull the record across panes; a CLOSED record
     /// under the id is re-opened, as a `/resume` of it), and the compare-and-set
     /// on the predecessor.
+    ///
+    /// ## The dead-pane arm (`evict_dead`)
+    ///
+    /// `evict_dead` names a terminal the caller found ABSENT from its live set
+    /// (`TerminalManager::rebind_live_terminal_ids`). An open record keyed by
+    /// the successor's id that [`evictable_dead_occupant`] admits — open on
+    /// exactly that non-blank terminal, no `task_run_id`, last seen before this
+    /// process booted — is no longer an occupant to protect: it is the
+    /// session's own earlier record, left by the prior process on a pane that
+    /// is gone. After a runner restart such a record is held open on its dead
+    /// pane for the lazy boot restore, and an operator `/resume` of that
+    /// session in a live, confirmed pane is exactly this call. The boot-line
+    /// and worker checks are made HERE, under the lock, so they also stand in
+    /// for a liveness re-check of the caller's read: a record this process has
+    /// touched since is not evicted.
+    ///
+    /// It is EVICTED in the same write, the way
+    /// [`Self::rekey_identity_over_dead_pane_if_unchanged`] evicts one: removed
+    /// from the map, and the successor opened in its place as a new record
+    /// that first takes the occupant's SESSION-scoped fields through the one
+    /// eviction carry, [`inherit_session_fields`] — name, handle, tenant, gate
+    /// binding, adoption provenance, the earlier `opened_at`, and its finish
+    /// group (so a finished session resumed here reads exactly as it would had
+    /// its record been closed first and re-opened by the closed-occupant arm
+    /// below or by the SessionStart hook; neither clears a finish). What is
+    /// NOT carried is the gone pane's own: terminal, page, zone, title,
+    /// account, grade, and the restore and wind-down stamps of that pane's
+    /// run, which describe a restore and a wind-down of a pane that no longer
+    /// exists, not of the run now bound here. That is why the record is not
+    /// merged through [`Self::open_locked`]'s sticky path, which keeps those
+    /// too. The predecessor is closed `superseded-terminal-reuse` exactly as
+    /// on the ordinary arm. Any other open occupant, or `evict_dead` blank or
+    /// `None`, still refuses ([`SuccessorOutcome::Occupied`]).
     pub fn open_successor_if_unchanged(
         &self,
         predecessor_id: &str,
         successor: TerminalSessionRecord,
+        evict_dead: Option<&str>,
     ) -> SuccessorOutcome {
         let terminal_id = successor.terminal_id.clone();
         if terminal_id.trim().is_empty()
@@ -292,12 +327,36 @@ impl SessionLifecycleStore {
             if !unchanged {
                 return SuccessorOutcome::Stale;
             }
-            if m.get(&successor.claude_session_id)
-                .is_some_and(|r| r.state == "open")
-            {
-                return SuccessorOutcome::Occupied;
+            let successor_id = successor.claude_session_id.clone();
+            let boot_ms = self.boot_ms.load(Ordering::Relaxed);
+            let evicted = match m.get(&successor_id) {
+                Some(occupant) if occupant.state == "open" => {
+                    if !evictable_dead_occupant(occupant, evict_dead, boot_ms) {
+                        return SuccessorOutcome::Occupied;
+                    }
+                    m.remove(&successor_id)
+                }
+                _ => None,
+            };
+            let mut successor = successor;
+            if let Some(occupant) = &evicted {
+                inherit_session_fields(&mut successor, occupant);
             }
-            let (merged, superseded) = Self::open_locked(&mut m, successor, now);
+            let (mut merged, superseded) = Self::open_locked(&mut m, successor, now);
+            if let Some(occupant) = &evicted {
+                // `open_locked` stamps a brand-new record's `opened_at` with
+                // `now`; the session first opened when its evicted record did.
+                if let Some(entry) = m.get_mut(&successor_id) {
+                    entry.opened_at = entry.opened_at.min(occupant.opened_at);
+                    merged = entry.clone();
+                }
+                info!(
+                    terminal_id = %terminal_id,
+                    session = %successor_id,
+                    evicted_from_dead_terminal = %occupant.terminal_id,
+                    "session_lifecycle_store: successor opened over its own record on a gone pane — that record was evicted"
+                );
+            }
             self.persist(m, &open_deltas(&merged, &superseded));
             (merged, superseded)
         };
@@ -560,5 +619,263 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The successor write's dead-pane arm: an open record under the
+    /// successor id refuses (`Occupied`) unless it sits on exactly the
+    /// non-blank terminal named dead. That one is evicted in the same write:
+    /// the successor takes the live pane with only the occupant's
+    /// session-scoped fields (its finish included), and the predecessor is closed.
+    ///
+    /// Mutation check: comparing `occupant.terminal_id` with anything but
+    /// `dead` (e.g. dropping the comparison) admits the `term-other` call.
+    #[test]
+    fn open_successor_over_a_dead_panes_record_evicts_only_that_terminal() {
+        let (_d, store) = open_store();
+        store.record_open(rec("os-pred", "term-live", Some(DIR_A)));
+        let mut stale = rec("os-sess", "term-dead", Some(DIR_A));
+        stale.session_name = Some("the session".to_string());
+        stale.gate_id = Some("0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11".to_string());
+        stale.restore_pending_at = Some(5);
+        stale.finished_at = Some(4);
+        store.record_open(stale);
+        let occupant_opened_at = store.get("os-sess").unwrap().opened_at;
+        let successor = || {
+            let mut s = rec("os-sess", "term-live", Some(DIR_B));
+            s.confirmed_at = Some(2);
+            s.title = Some("pane title".to_string());
+            s
+        };
+
+        for evict_dead in [None, Some(""), Some("  "), Some("term-other")] {
+            assert!(
+                matches!(
+                    store.open_successor_if_unchanged("os-pred", successor(), evict_dead),
+                    SuccessorOutcome::Occupied
+                ),
+                "{evict_dead:?}"
+            );
+            assert_eq!(store.get("os-sess").unwrap().terminal_id, "term-dead");
+            assert_eq!(store.get("os-pred").unwrap().state, "open");
+        }
+
+        let out = store.open_successor_if_unchanged("os-pred", successor(), Some("term-dead"));
+        assert!(matches!(out, SuccessorOutcome::Opened(_)), "{out:?}");
+        let moved = store.get("os-sess").unwrap();
+        assert_eq!(
+            (moved.state.as_str(), moved.terminal_id.as_str()),
+            ("open", "term-live")
+        );
+        assert_eq!(moved.config_dir.as_deref(), Some(DIR_B));
+        assert_eq!(moved.title.as_deref(), Some("pane title"));
+        assert_eq!(moved.session_name.as_deref(), Some("the session"));
+        assert_eq!(
+            moved.gate_id.as_deref(),
+            Some("0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11")
+        );
+        assert_eq!(moved.opened_at, occupant_opened_at);
+        assert_eq!(
+            moved.restore_pending_at, None,
+            "the gone pane's restore stamp is not this run's"
+        );
+        assert_eq!(
+            moved.finished_at,
+            Some(4),
+            "the finish is the session's, carried as a re-open keeps it"
+        );
+        let pred = store.get("os-pred").unwrap();
+        assert_eq!(pred.state, "closed");
+        assert_eq!(
+            pred.close_reason.as_deref(),
+            Some(CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE)
+        );
+        assert_eq!(
+            store
+                .open_records()
+                .iter()
+                .filter(|r| r.claude_session_id == "os-sess")
+                .count(),
+            1
+        );
+    }
+
+    /// Review r2 A1/A6: the eviction rule is the store's, under its lock, and
+    /// the same for both evicting paths. A held occupant (terminal `""`, with
+    /// `evict_dead` `""`), a worker occupant (carrying `task_run_id`, on its
+    /// task run id) and an occupant this process saw (`last_seen_at` past the
+    /// boot line) each refuse, on the successor write and on the re-key.
+    ///
+    /// Mutation checks: dropping the blank-terminal term of
+    /// `evictable_dead_occupant` admits the held case; dropping its
+    /// `task_run_id` term admits the worker; dropping its boot-line term
+    /// admits the this-boot case.
+    #[test]
+    fn an_eviction_refuses_a_held_a_worker_or_a_this_boot_occupant() {
+        for (case, occupant_terminal, dead) in [
+            ("held", "", ""),
+            ("worker", "run-9", "run-9"),
+            ("this-boot", "term-gone", "term-gone"),
+        ] {
+            let (_d, store) = open_store();
+            store.record_open(rec("ev-pred", "term-live", Some(DIR_A)));
+            let mut pin = rec("ev-pin", "term-pin", Some(DIR_A));
+            pin.confirmed_at = None;
+            store.record_open(pin);
+            let mut occ = rec("ev-sess", occupant_terminal, Some(DIR_A));
+            if case == "worker" {
+                occ.task_run_id = Some("run-9".to_string());
+            }
+            if case == "held" {
+                // Detached for an account choice: written exactly, since an
+                // open with a blank terminal keeps whatever terminal it had.
+                store.restore_record_exact(occ);
+            } else {
+                store.record_open(occ);
+            }
+            if case == "this-boot" {
+                store.set_boot_ms_for_test(0);
+            }
+            assert_eq!(store.get("ev-sess").unwrap().terminal_id, occupant_terminal);
+
+            let mut succ = rec("ev-sess", "term-live", Some(DIR_B));
+            succ.confirmed_at = Some(2);
+            assert!(
+                matches!(
+                    store.open_successor_if_unchanged("ev-pred", succ, Some(dead)),
+                    SuccessorOutcome::Occupied
+                ),
+                "{case}"
+            );
+            assert!(
+                matches!(
+                    store.rekey_identity_over_dead_pane_if_unchanged(
+                        "ev-pin",
+                        "ev-sess",
+                        "term-pin",
+                        Some(DIR_A),
+                        dead,
+                        &dir_update(DIR_B),
+                        3
+                    ),
+                    RekeyOutcome::Occupied
+                ),
+                "{case}"
+            );
+            let occ = store.get("ev-sess").unwrap();
+            assert_eq!(
+                (occ.state.as_str(), occ.terminal_id.as_str()),
+                ("open", occupant_terminal),
+                "{case}"
+            );
+            assert_eq!(store.get("ev-pred").unwrap().state, "open", "{case}");
+            assert!(store.get("ev-pin").is_some(), "{case}");
+        }
+    }
+
+    /// Review r2 A2: ONE rule for a resumed finished session, whichever path
+    /// binds it. S, finished, is resumed in a confirmed pane once by EVICTING
+    /// its open record on a gone pane, and once through the closed-occupant
+    /// arm (its record closed first, then re-opened by the same successor
+    /// write). Both leave the same finish, finish bookkeeping, adoption
+    /// provenance, name and handle on S's record — and the re-key's eviction
+    /// carries them the same way.
+    ///
+    /// Mutation check: removing the finish group from
+    /// `inherit_session_fields` leaves `finished_at: None` on the eviction
+    /// arm and the re-key, and the comparison fails.
+    #[test]
+    fn a_resumed_finished_session_reads_the_same_by_eviction_or_by_reopen() {
+        let coord_sid = uuid::Uuid::from_u128(7);
+        let finished_s = |terminal: &str| {
+            let mut s = rec("fin-s", terminal, Some(DIR_A));
+            s.finished_at = Some(40);
+            s.finish_reason = Some("operator".to_string());
+            s.finish_synced = true;
+            s.finish_coord_session_id = Some(coord_sid);
+            s.finish_coord_readdressed = true;
+            s.adopted_from = Some("adopt-src".to_string());
+            s.session_name = Some("the work".to_string());
+            s.handle = Some("handle-s".to_string());
+            s
+        };
+        let successor = || {
+            let mut s = rec("fin-s", "term-live", Some(DIR_B));
+            s.confirmed_at = Some(2);
+            s
+        };
+        type Finish = (
+            Option<i64>,
+            Option<String>,
+            bool,
+            Option<uuid::Uuid>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let finish = |r: &TerminalSessionRecord| -> Finish {
+            (
+                r.finished_at,
+                r.finish_reason.clone(),
+                r.finish_synced,
+                r.finish_coord_session_id,
+                r.finish_coord_readdressed,
+                r.adopted_from.clone(),
+                r.session_name.clone(),
+                r.handle.clone(),
+            )
+        };
+
+        // By eviction: S still open on its gone pane.
+        let (_d1, evicting) = open_store();
+        evicting.record_open(rec("fin-p", "term-live", Some(DIR_A)));
+        evicting.record_open(finished_s("term-gone"));
+        assert!(matches!(
+            evicting.open_successor_if_unchanged("fin-p", successor(), Some("term-gone")),
+            SuccessorOutcome::Opened(_)
+        ));
+        let by_eviction = evicting.get("fin-s").unwrap();
+
+        // By the closed-occupant arm: S's record closed first.
+        let (_d2, reopening) = open_store();
+        reopening.record_open(rec("fin-p", "term-live", Some(DIR_A)));
+        reopening.record_open(finished_s("term-gone"));
+        reopening.record_close("fin-s", "exited");
+        assert!(matches!(
+            reopening.open_successor_if_unchanged("fin-p", successor(), None),
+            SuccessorOutcome::Opened(_)
+        ));
+        let by_reopen = reopening.get("fin-s").unwrap();
+
+        // By the re-key's eviction.
+        let (_d3, rekeying) = open_store();
+        let mut pin = rec("fin-pin", "term-live", Some(DIR_A));
+        pin.confirmed_at = None;
+        rekeying.record_open(pin);
+        rekeying.record_open(finished_s("term-gone"));
+        assert!(matches!(
+            rekeying.rekey_identity_over_dead_pane_if_unchanged(
+                "fin-pin",
+                "fin-s",
+                "term-live",
+                Some(DIR_A),
+                "term-gone",
+                &dir_update(DIR_B),
+                3
+            ),
+            RekeyOutcome::Rekeyed(_)
+        ));
+        let by_rekey = rekeying.get("fin-s").unwrap();
+
+        assert_eq!(by_eviction.finished_at, Some(40));
+        assert_eq!(finish(&by_eviction), finish(&by_reopen));
+        assert_eq!(finish(&by_rekey), finish(&by_reopen));
+        for r in [&by_eviction, &by_reopen, &by_rekey] {
+            assert_eq!(
+                (r.state.as_str(), r.terminal_id.as_str()),
+                ("open", "term-live")
+            );
+            assert_eq!(r.task_run_id, None);
+        }
     }
 }

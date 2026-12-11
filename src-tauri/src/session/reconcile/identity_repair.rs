@@ -37,12 +37,15 @@
 //! the row's grade (`observed`, confirmed) and its config dir in the same
 //! write. Every guard below applies to it too, plus one: an id that already
 //! keys another open record is never re-keyed onto (logged once per pair) —
-//! unless that record sits on a pane the terminal manager no longer has
-//! ([`PreEvidenceSnapshot::with_live_terminals`]). That record is the
+//! unless that record sits on a pane absent from the live set
+//! ([`PreEvidenceSnapshot::with_live_terminal_set`], built by
+//! `TerminalManager::rebind_live_terminal_ids`). That record is the
 //! session's pre-restart one, left on its gone pane while the live pane runs
 //! the session; it is evicted in the re-key's own write
 //! ([`SessionLifecycleStore::rekey_identity_over_dead_pane_if_unchanged`]),
-//! which carries its session-scoped fields onto the re-keyed record.
+//! which admits it only under the store's own rule (no `task_run_id`, last
+//! seen before this process booted — `evictable_dead_occupant`) and carries
+//! its session-scoped fields onto the re-keyed record.
 //!
 //! Only an UNCONFIRMED record is re-keyed. A re-key moves the record whole —
 //! its `finished_at`, `handle`, `task_run_id`, gate binding and restore stamps
@@ -107,7 +110,8 @@ use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 #[derive(Debug, Clone, Default)]
 pub struct PreEvidenceSnapshot {
     by_session: HashMap<String, (String, Option<String>)>,
-    /// The terminal manager's live terminal ids, read AFTER the store (so a
+    /// The live terminal ids (`TerminalManager::rebind_live_terminal_ids`:
+    /// open, in-flight and boot-sweep holder panes), read AFTER the store (so a
     /// pane created before the read is in it). `None` = not read: every
     /// terminal counts as live, and an occupied re-key is refused.
     live_terminals: Option<HashSet<String>>,
@@ -143,15 +147,19 @@ impl PreEvidenceSnapshot {
         self
     }
 
+    /// [`Self::with_live_terminals`] from the live-set builder's answer
+    /// (`TerminalManager::rebind_live_terminal_ids`): `None` (unknown — the
+    /// boot sweep's census is not in) leaves every terminal live.
+    pub fn with_live_terminal_set(mut self, live: Option<HashSet<String>>) -> Self {
+        self.live_terminals = live;
+        self
+    }
+
     /// Whether `terminal_id` is positively gone: the live set was read and
     /// does not hold it. A blank id (a record held for an account choice,
     /// detached from any pane) is never "gone".
     fn is_dead_terminal(&self, terminal_id: &str) -> bool {
-        !terminal_id.trim().is_empty()
-            && self
-                .live_terminals
-                .as_ref()
-                .is_some_and(|live| !live.contains(terminal_id))
+        is_gone_terminal(self.live_terminals.as_ref(), terminal_id)
     }
 
     /// The open records on each terminal, as `(session id, config dir)`.
@@ -402,6 +410,18 @@ fn plan_rekeys<'a>(
         });
     }
     out
+}
+
+/// Whether `terminal_id` is positively gone: `live`
+/// (`TerminalManager::rebind_live_terminal_ids`) was read and does not hold
+/// it. That is necessary for an eviction, not sufficient: the store admits
+/// one only under `evictable_dead_occupant` (no `task_run_id`, last seen
+/// before this process booted), because a live set can miss a pane. `None` (not read) is UNKNOWN, so
+/// nothing is gone; a blank id (a record held for an account choice, detached
+/// from any pane) is never gone. The one rule both owners of a re-bind — the
+/// re-key here and the provider rung's successor re-bind — evict by.
+pub(crate) fn is_gone_terminal(live: Option<&HashSet<String>>, terminal_id: &str) -> bool {
+    !terminal_id.trim().is_empty() && live.is_some_and(|live| !live.contains(terminal_id))
 }
 
 /// Log, at `info!` and ONCE per `(old id, new id)` pair, that a re-key (or the
@@ -1086,11 +1106,20 @@ mod tests {
 
     /// The occupied guard still holds when the other record's pane is LIVE,
     /// and when the live set was never read (every pane counts as live).
+    ///
+    /// The re-key candidate is UNCONFIRMED (`open_pinned`): a confirmed one is
+    /// skipped by `plan_rekeys` before the occupied guard is ever reached, and
+    /// the test would pass whatever that guard did.
+    ///
+    /// Mutation check: making `is_dead_terminal` return
+    /// `self.live_terminals.is_some()` (every terminal dead once the set is
+    /// read) evicts `term-9`'s record and re-keys `rk-live-occ` in the first
+    /// arm.
     #[test]
     fn a_rekey_onto_an_id_whose_record_sits_on_a_live_terminal_is_still_refused() {
         for live_set in [Some(vec!["term-1".to_string(), "term-9".to_string()]), None] {
             let (_d, store) = store();
-            open_confirmed(&store, "rk-live-occ", "term-1", ROOT_A);
+            open_pinned(&store, "rk-live-occ", "term-1", ROOT_A);
             open_confirmed(&store, "rk-live-occ-live", "term-9", ROOT_B);
             let rows = ProviderRows::from_pairs([valid("term-1", "rk-live-occ-live", ROOT_B)]);
             let mut snapshot = PreEvidenceSnapshot::take(&store);
@@ -1291,8 +1320,8 @@ mod tests {
     ///
     /// Mutation checks: deleting the `snapshot.confirmed` skip in
     /// `plan_rekeys` re-keys `rk-snap` (the second arm); deleting the
-    /// `confirmed_at.is_none()` admit in `rekey_identity_if_unchanged` re-keys
-    /// `rk-late` (the third).
+    /// `confirmed_at.is_none()` admit in `rekey_identity_over_if_unchanged`
+    /// re-keys `rk-late` (the third).
     #[test]
     fn a_confirmed_record_is_never_rekeyed_to_its_panes_new_id() {
         // The ordinary case: confirmed in the snapshot and in the store.

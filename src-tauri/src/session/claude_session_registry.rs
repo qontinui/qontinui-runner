@@ -947,8 +947,9 @@ fn read_registry_file_once(path: &Path) -> Result<String, String> {
 /// `.claude-Erik` from settings and `.claude-erik` from the scan) is read
 /// ONCE on Windows, by [`crate::terminal::migration_identity::same_config_path`]:
 /// reading it twice would hand every consumer two copies of each row. Off
-/// Windows that comparison is text, so a case-only pair on a case-insensitive
-/// macOS volume is read twice (see `same_config_path` for why).
+/// Windows that comparison is case-sensitive `Path` equality, so a case-only
+/// pair on a case-insensitive macOS volume is read twice (see
+/// `same_config_path` for why).
 pub fn read_raw_registry(config_dirs: &[std::path::PathBuf]) -> RawRegistry {
     let mut raw = RawRegistry {
         complete: true,
