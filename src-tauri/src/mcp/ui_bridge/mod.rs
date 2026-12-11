@@ -748,6 +748,14 @@ mod manifest_drift_tests {
             // ^0.8.0 bump landed the SDK declarations.)
             ("POST", "/ui-bridge/batch"),
             ("POST", "/ui-bridge/control/batch"),
+            // (b) ui-bridge 84b7cde5 (in 0.69.0) deleted the SDK's
+            // `/control/actions/batch` (`executeBatchAction`) in favour of the
+            // one `controlBatch` contract (`/control/batch-execute`); the
+            // runner still serves its own handler. Recorded as a
+            // spawned_followup cf60e5f2 of plan
+            // 2026-11-11-ui-bridge-request-path-loses-fields-successor-runner-twins-and-non-recurrence: move
+            // the runner onto controlBatch and delete this route and line.
+            ("POST", "/ui-bridge/control/actions/batch"),
             ("POST", "/ui-bridge/render-log"),
             ("POST", "/ui-bridge/control/render-log"),
             ("POST", "/ui-bridge/control/assert"),
@@ -1063,6 +1071,21 @@ mod manifest_drift_tests {
             // Real subsystem (CLI subprocess orchestration), not a handler;
             // tracked separately.
             ("POST", "/ui-bridge/control/sdk/spawn-headless"),
+            // Declared by ui-bridge 0.69.0, the version the runner pins since
+            // plan 2026-11-11-ui-bridge-request-path-loses-fields-successor-runner-twins-and-non-recurrence
+            // Phase 6 moved the sibling pin from b154df2a to the release
+            // commit 9a1feb68. Known divergence with an owner, not new drift:
+            //   - design style-guide/infer + tokens/drift: served by the open
+            //     runner PR qontinui/qontinui-runner#3134 (runner design events
+            //     adopt the shared ui-bridge runtime). Delete these two lines
+            //     there.
+            //   - element/component capture: no runner handler yet; recorded
+            //     as spawned_followup a1ff56c1 of that plan. Delete these two lines
+            //     with the handler.
+            ("POST", "/ui-bridge/design/style-guide/infer"),
+            ("POST", "/ui-bridge/design/tokens/drift"),
+            ("GET", "/ui-bridge/control/element/{}/capture"),
+            ("GET", "/ui-bridge/control/component/{}/capture"),
         ]
         .into_iter()
         .collect();
