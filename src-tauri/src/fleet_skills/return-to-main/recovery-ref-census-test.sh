@@ -92,9 +92,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 b64url() { base64 | tr -d '\n=' | tr '/+' '_-'; }
-jwt() { # <tenant>
+jwt() { # <tenant> [issuer] -- the runner's tokens carry iss=runner
   printf '%s.%s.c2ln' "$(printf '{"alg":"none"}' | b64url)" \
-    "$(printf '{"tenant_id":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)"
+    "$(printf '{"tenant_id":"%s","exp":%s,"iss":"%s"}' "$1" "$(( $(date +%s) + 3600 ))" "${2:-coord}" | b64url)"
+}
+payload() { # the bearer's decoded JWT payload, read from the -H @file
+  local t seg
+  [ -n "$hdr" ] && [ -r "$hdr" ] || return 0
+  t="$(sed -n 's/^Authorization: Bearer //p' "$hdr" | tr -d '\r\n')"
+  seg="$(printf '%s' "$t" | cut -d. -f2 | tr '_-' '/+')"
+  case $(( ${#seg} % 4 )) in 2) seg="$seg==" ;; 3) seg="$seg=" ;; esac
+  printf '%s' "$seg" | base64 -d 2>/dev/null
 }
 claim() { # the bearer's tenant_id claim, read from the -H @file
   local t seg
@@ -105,6 +113,11 @@ claim() { # the bearer's tenant_id claim, read from the -H @file
   printf '%s' "$seg" | base64 -d 2>/dev/null | sed -n 's/.*"tenant_id": *"\([^"]*\)".*/\1/p'
 }
 case "$url" in
+  */ui-bridge/invoke/get_coord_device_token)
+    printf '%s\n' "$body" >>"$STUB_DIR/runner.log"
+    t="$(printf '%s' "$body" | sed -n 's/.*"tenantId": *"\([^"]*\)".*/\1/p')"
+    [ "${STUB_RUNNER:-}" = ok ] || { printf 000; exit 7; }
+    printf '{"success":true,"data":"%s","error":null}' "$(jwt "$t" runner)" >"$out"; printf 200; exit 0 ;;
   */agents/credential)
     t="$(printf '%s' "$body" | sed -n 's/.*"tenant_id": *"\([^"]*\)".*/\1/p')"
     { [ "${STUB_MINT:-honour}" = honour ] && [ -n "$t" ]; } || t="$TP"
@@ -124,6 +137,12 @@ case "$url" in
   */coord/agent-gates)
     key="$(printf '%s' "$rk" | tr -c 'A-Za-z0-9._-' '_')"
     printf '%s\n' "$rk" >>"$STUB_DIR/queried.log"
+    if [ "${STUB_RUNNER_401:-}" = 1 ]; then
+      case "$(payload)" in *'"iss":"runner"'*)
+        printf 'runner\n' >>"$STUB_DIR/gates-401.log"
+        printf '{"error":"unauthorized"}' >"$out"; printf 401; exit 0 ;;
+      esac
+    fi
     printf '%s\n' "$(claim)" >>"$STUB_DIR/gates-claims.log"
     if [ -f "$STUB_DIR/$key.json" ]; then cat "$STUB_DIR/$key.json" >"$out"; else printf '{"gates":[],"count":0,"shown":0,"total":0,"offset":0,"truncated":false}' >"$out"; fi
     if [ -f "$STUB_DIR/$key.code" ]; then cat "$STUB_DIR/$key.code"; else printf 200; fi
@@ -293,6 +312,28 @@ run "$WS"
 eq "H10 a non-GitHub origin -> exit 3" 3 "$RC"
 has "H11 ... UNKNOWN, saying why" "not a github.com owner/name" "$OUT"
 
+# --- R: coord answers 401 to the local runner's token -------------------------------
+# (#1543 follow-up) The runner rung is asked first; a 401 at /coord/agent-gates
+# drops that token and re-stages ONCE, so the mint still runs -- the ref is
+# looked up, never UNKNOWN for a credential the next rung could supply.
+WS="$SANDBOX/wsR"; mkdir -p "$WS"; export STUB_DIR="$SANDBOX/stubR"; mkdir -p "$STUB_DIR"
+REF="$(mkrepo "$WS" r1)"
+fixture "$STUB_DIR" "$DEV:r1:$REF" "[$(row "$DEV:r1:$REF" open run_skill null)]"
+CTC_NO_RUNNER=0 STUB_RUNNER=ok STUB_RUNNER_401=1 run "$WS"
+eq "R1 a 401 to the runner's token re-stages and the gate is found: exit 0" 0 "$RC"
+if [ -s "$STUB_DIR/runner.log" ]; then ok "R2 ... the runner rung was asked"; else bad "R2 ... the runner rung was asked" "no runner.log"; fi
+eq "R3 ... coord refused the runner's token exactly once" 1 "$(cat "$STUB_DIR/gates-401.log" 2>/dev/null | wc -l | tr -d ' ')"
+eq "R4 ... the retry was read under the owning tenant's minted token" "$TA" "$(sort -u "$STUB_DIR/gates-claims.log" 2>/dev/null)"
+WS="$SANDBOX/wsR5"; mkdir -p "$WS"; export STUB_DIR="$SANDBOX/stubR5"; mkdir -p "$STUB_DIR"
+REF="$(mkrepo "$WS" r5)"
+# The owner is proven under the runner's token (the author-session door does
+# not 401 it), so the re-stage after the 401 is the ONLY step that can fail:
+# the mint ignores tenant_id (STUB_MINT=ignore), so no rung can serve $TA.
+CTC_NO_RUNNER=0 STUB_RUNNER=ok STUB_RUNNER_401=1 STUB_MINT=ignore run "$WS"
+eq "R5 a 401 to the runner's token with no other rung -> exit 3" 3 "$RC"
+has "R6 ... UNKNOWN, naming the refused re-stage" 'runner(401)' "$OUT"
+lacks "R7 ... and no registration is offered" '"status":"NEEDS_GATE"' "$OUT"
+
 # --- mutation control ---------------------------------------------------------------
 if ! mc_is_mutant; then
   echo "  -- mutation control"
@@ -306,6 +347,7 @@ if ! mc_is_mutant; then
   mc_expect_red "M2 rows outside the requested anchor are trusted" "$SUBJECT_REAL" 's/        sys.exit(3)  # the door did not honour the filter.*/        continue/' -- bash "$SELF"
   mc_expect_red "M3 the registration's retention window drifts from 14 days" "$SUBJECT_REAL" 's/"duration_secs":1209600/"duration_secs":86400/' -- bash "$SELF"
   mc_expect_red "M4 a ref stops naming the tenant its gates were read in" "$SUBJECT_REAL" 's/\\"tenant_id\\":\$(jsn "\$tenant"),//' -- bash "$SELF"
+  mc_expect_red "M5 a 401 to the runner's token no longer re-stages" "$SUBJECT_REAL" 's/\[\[ "\$rcred" == runner\* \]\]/false/' -- bash "$SELF"
   if [ "$MC_RED" -lt "$MC_DECLARED" ]; then
     FAIL=$((FAIL + 1)); echo "  FAIL mutation control: $MC_RED of $MC_DECLARED declared mutation(s) reddened the suite"
   fi

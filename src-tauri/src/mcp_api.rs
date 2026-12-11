@@ -2991,6 +2991,15 @@ async fn health(
         // is a PowerShell process creation), and when an open fallback
         // circuit closes.
         "processTable": crate::process_capture::process_table::health_json(),
+        // Operator-input emitter (plan 2026-09-20-agents-sustained-per-
+        // operator-hour-needs-an-operator-touch-record, Phase 2): `emitter:
+        // true` says this build carries it. coord's coverage read counts a
+        // device as emitting only once it has posted a row, so this is where
+        // a silent box is told from one without the emitter;
+        // `by_caller_class.automated` climbing while nothing is emitted for it
+        // is the proof automated writers are seen and not recorded. No kill
+        // switch and no enable flag — see `crate::terminal::operator_input`.
+        "operatorInput": crate::terminal::operator_input::health_json(),
         "storage": {
             "apiPort": api_port,
             "namespaceSuffix": storage_namespace_suffix,
@@ -4531,8 +4540,8 @@ fn terminal_leg(
 ///
 /// ## Why it refuses instead of ranking
 ///
-/// The store's `open_authority_key` — `(confirmed_at.is_some(),
-/// last_seen_at, opened_at)` — is the right tie-break for RESTORE, and the
+/// The store's `open_authority_key`, which ranks confirmation first, is the
+/// right tie-break for RESTORE, and the
 /// wrong one here. In the dangerous window (a reused terminal between PTY
 /// spawn and the new session's SessionStart-hook confirmation) the STALE row
 /// is the confirmed one and the fresh row is not, so authority-ranking
@@ -12437,6 +12446,16 @@ pub fn create_router(
         last_fallback: api_state.vision_last_fallback.clone(),
     });
 
+    // Same seam, same heartbeat, for the renderer-memory watchdog (plan
+    // 2026-06-09-runner-renderer-memory-watchdog-and-twin-slo, Phase 3.1).
+    // The handles come from the watchdog's own process-global state rather than
+    // from `api_state`, because the PRODUCER is the watchdog task — which is
+    // spawned from the same Tauri `setup` hook as this server and may win or
+    // lose that race. `heartbeat_handles()` is safe to call either way: the
+    // handles exist from first touch and read as an honest zero baseline until
+    // the first sample lands.
+    crate::fleet::publish_renderer_memory_handles(crate::renderer_watchdog::heartbeat_handles());
+
     // Register api_state as Tauri-managed so `#[tauri::command]` functions taking
     // `State<'_, Arc<ApiState>>` can resolve it.
     app_handle.manage(api_state.clone());
@@ -14013,6 +14032,7 @@ pub fn create_router(
         .merge(crate::mcp::agent_tokens::routes())
         .merge(crate::install_effects_producer::routes())
         .merge(crate::session::resume_door::routes())
+        .merge(crate::runner_upgrade::routes::routes())
         .merge(crate::mcp::token_analytics::routes())
         .merge(crate::mcp::otel_status::routes())
         .merge(crate::mcp::container_status::routes())
@@ -14091,6 +14111,12 @@ pub fn create_router(
     // declaration in `mcp/mod.rs`, so a release build has neither.
     #[cfg(debug_assertions)]
     let base_router = base_router.merge(crate::mcp::debug_graceful_exit::routes());
+
+    // Debug-only wire hold (`POST /__debug/terminals/{id}/wire-hold`) for the
+    // A5 reattach acceptance: pauses a remote tab's wire so drift can accrue
+    // before a relay kick. Same cfg gate as its module declaration.
+    #[cfg(debug_assertions)]
+    let base_router = base_router.merge(crate::mcp::debug_wire_hold::routes());
 
     // Canonical JSON 404 for unmatched routes. axum's default fallback returns
     // an empty body with no Content-Type, which both breaks the canonical
@@ -15513,9 +15539,9 @@ mod self_id_chain_tests {
     ///
     /// The fixture is the dangerous window deliberately: the STALE row is the
     /// CONFIRMED one and the fresh row is not, which is precisely the shape
-    /// where the store's `open_authority_key` (`confirmed_at.is_some()`,
-    /// `last_seen_at`, `opened_at`) would rank the WRONG session first. So the
-    /// leg refuses rather than ranks.
+    /// where the store's `open_authority_key`, which ranks confirmation first,
+    /// would rank the WRONG session first. So the leg refuses rather than
+    /// ranks.
     #[test]
     fn terminal_selection_refuses_two_open_rows_on_one_terminal() {
         let mut stale = rec(ANCHOR_A, Some("D:/repo"), 100);

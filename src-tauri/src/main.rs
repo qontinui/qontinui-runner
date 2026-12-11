@@ -139,6 +139,9 @@ mod runner_close_sites;
 mod runner_spawn_sites;
 #[cfg(test)]
 mod spawn_key_guard;
+// The runner upgrades itself: preflight, executor, rollback guard, probation
+// (plan 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, Phase 5).
+mod runner_upgrade;
 // `embedded_pg` lives in the LIB crate as of P4 (lib-side consumers need it).
 // Re-bound here as `pub(crate)` so every existing `crate::embedded_pg::...`
 // path in this binary - including mcp_api.rs's /health reporting - keeps
@@ -272,6 +275,12 @@ mod recording;
 mod recurring_agent_reconciler;
 mod reflection;
 mod regression_api;
+/// Renderer-memory self-watchdog (plan
+/// `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`, Phase 1 + the
+/// Phase 3.1 producer): samples the WebView2 subtree's working set, self-heals
+/// through `webview_recovery`'s pong-verified ladder before a hard OOM, and
+/// publishes the memory/reload telemetry the device heartbeat reports.
+mod renderer_watchdog;
 mod repo_detection;
 /// Spawn-time resource gate (plan
 /// `2026-08-07-runner-resource-guard-and-session-protection` §Part D). Top-level
@@ -287,6 +296,7 @@ mod safe_lock;
 mod saved_api_requests;
 mod scenarios;
 mod scheduler;
+mod scheduler_command;
 mod scheduler_limit_relaunch;
 mod scheduler_probe;
 mod scheduler_remote_agent;
@@ -1778,6 +1788,15 @@ fn main() {
         std::process::exit(code as i32);
     }
 
+    // The upgrade's headless doors (`--provenance`, `--upgrade-guard <record>`)
+    // — same posture and the same reason as the manifest above: before the
+    // single-instance plugin, so the guard and a candidate's identity read
+    // never reach a running GUI. A bare launch, a deep link and
+    // `--upgrade-successor` fall through.
+    if let Some(code) = runner_upgrade::cli::try_headless_upgrade_door() {
+        std::process::exit(code);
+    }
+
     // Pre-GUI CLI mode (Phase 1a — devenv enrollment). `qontinui-runner env
     // <sub> …` runs the enrollment CLI (enroll / capture / show) and exits
     // BEFORE any Tauri/GUI init, so the installed runner binary doubles as the
@@ -1923,6 +1942,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // N, source, mallopt's return code. An attempt, not proof; the health
     // monitor's `allocator` line carries the arena count that shows it holds.
     qontinui_runner_lib::malloc_tuning::log_startup_attempt();
+
+    // A self-managed upgrade's successor (`--upgrade-successor <record>`)
+    // waits for its predecessor to exit BEFORE it adopts the inherited API
+    // listener (two processes accepting on one socket would split clients
+    // between a booting successor and a runner that may yet abort the
+    // upgrade) and BEFORE the single-instance plugin registers: while the
+    // predecessor lives, the plugin would forward this launch to it and exit
+    // (plan
+    // 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, D1).
+    match runner_upgrade::cli::wait_for_predecessor_if_successor() {
+        Ok(true) => {
+            info!("runner upgrade: the predecessor has exited; this successor continues its boot")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            error!("runner upgrade: not starting as the successor: {e}");
+            std::process::exit(1);
+        }
+    }
 
     // What `main` took from LISTEN_FDS before logging existed, then — when an
     // `api` listener was inherited — start answering it NOW, on the dedicated
@@ -2226,6 +2264,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // Pressure-stop delivery rides this thread too, but UNGATED:
+                // every instance's guard refuses its own spawns and queues
+                // its own stops, so every instance flushes its own queue
+                // (plan 2026-12-09-pressure-stops-from-secondary-runners-
+                // never-reach-coord). The republisher above stays primary-only.
+                pressure_stop::spawn_flusher();
                 // The `runner_database` report rides this thread too: it must
                 // keep reporting when the box is in trouble, which is exactly
                 // when the publishers runtime is blocked.
@@ -3167,6 +3211,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::remote_attach::terminal_remote_interactivity,
             commands::remote_attach::remote_interactivity_probe,
             commands::remote_end::remote_session_end,
+            commands::operator_remote_end::operator_remote_session_end,
             commands::sessions_settings::finished_session_close_get,
             commands::sessions_settings::finished_session_close_set,
             commands::remote_create::remote_create_preference_get,
@@ -5861,6 +5906,18 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // undrained box, where the wind-down executor does nothing.
                 session::continuation_finish_relay::start();
 
+                // Renderer-memory self-watchdog (plan
+                // `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`,
+                // Phase 1). Started unconditionally, including in server mode:
+                // the sampler and the Phase 3.1 heartbeat telemetry are worth
+                // having on every runner, and the self-heal gates itself —
+                // `webview_recovery::trigger_ui_recovery` answers
+                // `Skipped { why: "server_mode" | "no_main_window" }`, which the
+                // watchdog latches so it stops attempting and keeps sampling.
+                // Its first sample is one tick (30s default) away, so it does
+                // not race the main-window build below.
+                renderer_watchdog::start(app.handle().clone());
+
                 // Session-tracking health check (plan 2026-07-03-runner-
                 // session-tracking-drift-and-guardrails Phase 3 item 2): every
                 // 10 min cross-reference the live claude descendants of this
@@ -6238,6 +6295,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => error!("MCP API server error: {}", e),
                 }
             });
+
+            // Upgrade probation (plan 2026-11-24-runner-upgrades-itself-daily-
+            // keeping-sessions-alive-with-no-outage-and-automatic-rollback,
+            // Phase 5): when an in-flight upgrade names THIS build as its
+            // to-sha, prove it before the rollback guard fires; then report
+            // any concluded upgrade coord has not heard about. A no-op when
+            // no upgrade record exists.
+            runner_upgrade::probation::spawn_at_boot(app.handle().clone(), api_port);
 
             // The 3s `ui-bridge-ping` emitter, on its OWN OS thread — never a
             // tokio task. It used to be a `tokio::spawn` in

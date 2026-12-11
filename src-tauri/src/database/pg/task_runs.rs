@@ -594,7 +594,9 @@ impl PgDb {
         }
     }
 
-    /// Append a commit checkpoint for an iteration (read-modify-write on iteration_commits JSON column).
+    /// Append a commit checkpoint for an iteration (read-modify-write on
+    /// iteration_commits JSON column). `Err` when no `task_runs` row `id`
+    /// exists: the checkpoint would be stored nowhere.
     #[expect(
         clippy::disallowed_methods,
         reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
@@ -633,12 +635,21 @@ impl PgDb {
         let json = serde_json::to_string(&commits)
             .map_err(|e| format!("Failed to serialize iteration commits: {}", e))?;
 
-        conn.execute(
-            "UPDATE task_runs SET iteration_commits = $1, updated_at = NOW() WHERE id = $2",
-            &[&json, &id],
-        )
-        .await
-        .map_err(|e| crate::database::pg::pg_err("PG append_iteration_commit write", &e))?;
+        let updated = conn
+            .execute(
+                "UPDATE task_runs SET iteration_commits = $1, updated_at = NOW() WHERE id = $2",
+                &[&json, &id],
+            )
+            .await
+            .map_err(|e| crate::database::pg::pg_err("PG append_iteration_commit write", &e))?;
+        // The commits live on the run's own row: with no row there is nowhere
+        // to keep the checkpoint, and an `Ok` would report a rollback point
+        // that was never recorded.
+        if updated == 0 {
+            return Err(format!(
+                "PG append_iteration_commit: no task_runs row {id:?} to record the commit on"
+            ));
+        }
 
         Ok(())
     }
@@ -2217,12 +2228,7 @@ mod tests {
     /// worker. The fix binds `serde_json::Value` via `try_get`. This test
     /// round-trips through the write path (store_verification_phase_result) and
     /// all three read functions to prove the jsonb bind works end-to-end.
-    ///
-    /// `#[ignore]` because it needs a live PG fixture (a self-provisioned /
-    /// ephemeral PG via DATABASE_URL — NOT the canonical DB). Run manually:
-    /// `cargo test -p qontinui-runner database::pg::task_runs::tests::verification_result_json_round_trip_no_panic -- --ignored --nocapture`
     #[tokio::test]
-    #[ignore = "needs PG fixture (DATABASE_URL with workflow_verification_phase_results)"]
     async fn verification_result_json_round_trip_no_panic() {
         let pg = PgDb::new_blocking_for_test();
 
@@ -2232,6 +2238,14 @@ mod tests {
             "phases": [{ "name": "phase-a", "passed": true }],
             "unicode": "naïve résumé",
         });
+
+        // The result rows reference `task_runs` by foreign key.
+        pg.create_task_run(&CreateTaskRunInput::new(
+            task_run_id.clone(),
+            "vpr-roundtrip",
+        ))
+        .await
+        .expect("seed the parent task_run");
 
         // Write path: binds serde_json::Value into the jsonb column.
         pg.store_verification_phase_result(&task_run_id, 0, &payload)

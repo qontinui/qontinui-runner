@@ -209,7 +209,7 @@ fn no_bearer_error(reason: BearerReason) -> AppError {
 pub(crate) async fn web_backend_user_bearer_classified(
     auth_manager: &AuthManager,
 ) -> Result<String, BearerReason> {
-    let (bearer, class) = refresh_cognito_bearer(auth_manager).await;
+    let (bearer, class) = refresh_cognito_bearer(auth_manager, false).await;
     bearer_reason_code(bearer.as_deref(), class)
 }
 
@@ -1947,7 +1947,7 @@ fn miss_saw_dead_slots(cause: &crate::auth::NoCredential) -> (bool, bool) {
         N::Slot(s) => (dead(s), false),
         N::DefaultBindingFallback { own, legacy } => (dead(own), dead(legacy)),
         N::DefaultBindingClaimMismatch { own, .. } => (dead(own), false),
-        N::UnresolvedOnMultiBound { .. } => (false, false),
+        N::UnresolvedOnMultiBound { .. } | N::Unbacked { .. } => (false, false),
     }
 }
 

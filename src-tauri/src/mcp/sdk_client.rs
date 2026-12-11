@@ -5084,6 +5084,50 @@ async fn handle_design_audit(
     }
 }
 
+/// POST /ui-bridge/sdk/design/style-guide/infer — Infer a draft style guide
+async fn handle_design_infer_style_guide(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "inferStyleGuide",
+        ws_payload,
+        Method::POST,
+        "/design/style-guide/infer",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/tokens/drift — Diff used values against declared tokens
+async fn handle_design_tokens_drift(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "diffDesignTokens",
+        ws_payload,
+        Method::POST,
+        "/design/tokens/drift",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
 /// POST /ui-bridge/sdk/design/style-guide/load — Load a style guide
 async fn handle_design_load_style_guide(
     State(state): State<Arc<ApiState>>,
@@ -6433,14 +6477,23 @@ async fn handle_execute_batch_action(
     Json(response)
 }
 
-/// The steps of a `ControlBatchRequest` that act on an element
-/// (`type: "action"`); `wait` and `snapshot` steps act on nothing.
+/// The steps of a `ControlBatchRequest` that act: an element `action` or a
+/// `componentAction`; `wait` and `snapshot` steps act on nothing. The step array
+/// is `actions`, or its alias `steps` when `actions` is absent, as ui-bridge
+/// core's `controlBatch` reads it.
 fn control_batch_action_steps(body: &serde_json::Value) -> Vec<serde_json::Value> {
-    body.get("actions")
+    ["actions", "steps"]
+        .into_iter()
+        .find_map(|key| body.get(key))
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .filter(|step| step.get("type").and_then(|t| t.as_str()) == Some("action"))
+        .filter(|step| {
+            matches!(
+                step.get("type").and_then(|t| t.as_str()),
+                Some("action" | "componentAction")
+            )
+        })
         .cloned()
         .collect()
 }
@@ -7791,6 +7844,14 @@ pub fn routes() -> Router<Arc<ApiState>> {
             post(handle_design_responsive),
         )
         .route("/ui-bridge/sdk/design/audit", post(handle_design_audit))
+        .route(
+            "/ui-bridge/sdk/design/style-guide/infer",
+            post(handle_design_infer_style_guide),
+        )
+        .route(
+            "/ui-bridge/sdk/design/tokens/drift",
+            post(handle_design_tokens_drift),
+        )
         .route(
             "/ui-bridge/sdk/design/style-guide/load",
             post(handle_design_load_style_guide),
@@ -9884,6 +9945,81 @@ async fn ",
             }
             assert_eq!(sent, body, "{transport:?}: the body is forwarded whole");
         }
+    }
+}
+
+/// Which steps of a `ControlBatchRequest` the SDK batch route's journey record
+/// counts as acting (plan
+/// `2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door`,
+/// Phase 2): a `componentAction` step acts on a component the way an `action`
+/// step acts on an element, and ui-bridge core reads the step array under
+/// either `actions` or `steps`. `record_sdk_batch` needs a live `ApiState`, so
+/// these tests pin the two pure halves it composes.
+#[cfg(test)]
+mod sdk_batch_journey_tests {
+    use super::control_batch_action_steps;
+    use crate::journey::cursor::{ActionSpec, TriggerTarget};
+    use serde_json::json;
+
+    fn component_step(component: &str, action: &str) -> serde_json::Value {
+        json!({ "type": "componentAction", "componentId": component, "actionId": action })
+    }
+
+    fn element_step(element: &str) -> serde_json::Value {
+        json!({ "type": "action", "elementId": element, "action": "click" })
+    }
+
+    #[test]
+    fn element_and_component_steps_act_but_wait_and_snapshot_do_not() {
+        let body = json!({ "actions": [
+            { "type": "wait", "ms": 10 },
+            component_step("grid", "refresh"),
+            { "type": "snapshot" },
+            element_step("save"),
+        ]});
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh"), element_step("save")],
+            "the acting steps, in order, with the wait and the snapshot dropped"
+        );
+    }
+
+    #[test]
+    fn the_steps_spelling_is_read_when_actions_is_absent() {
+        let body = json!({ "steps": [component_step("grid", "refresh"), element_step("save")] });
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh"), element_step("save")]
+        );
+    }
+
+    #[test]
+    fn actions_wins_when_both_spellings_are_present() {
+        // The first present key, as `resolve_batch_steps` reads the twin's body.
+        let body = json!({
+            "actions": [component_step("grid", "refresh")],
+            "steps": [element_step("elsewhere")],
+        });
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh")]
+        );
+    }
+
+    #[test]
+    fn a_component_first_batch_is_recorded_on_its_component() {
+        let body = json!({ "steps": [component_step("grid", "refresh"), element_step("save")] });
+        let spec = ActionSpec::batch(&control_batch_action_steps(&body))
+            .expect("two acting steps are a batch that acted");
+        assert_eq!(spec.action_type, "batch:2");
+        assert_eq!(
+            spec.target,
+            TriggerTarget::Component {
+                component_id: "grid".into(),
+                action_id: "refresh".into(),
+            },
+            "the batch is one trigger on its FIRST acting step, a component here"
+        );
     }
 }
 

@@ -81,19 +81,22 @@ jobs:
           persist-credentials: false
           path: qontinui-runner
 
+      # qontinui and multistate through the same sanctioned materialiser, so the
+      # tree the executor freezes is the one `.github/sibling-pins.conf` records
+      # (and the one python-bridge/poetry.lock was resolved against), not
+      # whatever those repos' default branches hold at run time. A declared
+      # adaptation PR still outranks the pin.
       - name: Check out sibling qontinui
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: ./qontinui-runner/.github/actions/checkout-sibling
         with:
-          persist-credentials: false
-          repository: qontinui/qontinui
-          path: qontinui
+          repo: qontinui/qontinui
+          path: ${{ github.workspace }}/qontinui
 
       - name: Check out sibling multistate
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: ./qontinui-runner/.github/actions/checkout-sibling
         with:
-          persist-credentials: false
-          repository: qontinui/multistate
-          path: multistate
+          repo: qontinui/multistate
+          path: ${{ github.workspace }}/multistate
 
       # qontinui-schemas only through the sanctioned materialiser
       # (forbid-sibling-clone.yml). It honours .github/sibling-pins.conf, the
@@ -103,8 +106,16 @@ jobs:
         with:
           path: ${{ github.workspace }}/qontinui-schemas
 
-      # qontinui-train (the optional `ml` group) is deliberately NOT checked
-      # out: `poetry install` without `--with ml` skips an optional group.
+      # qontinui-train (the optional `ml` group) is not needed to INSTALL
+      # (`poetry install` without `--with ml` skips an optional group), but
+      # `poetry lock` resolves every group, so the lock gate below needs it.
+      # Checked out on the one leg that runs that gate.
+      - name: Check out sibling qontinui-train (lock gate)
+        if: matrix.name == 'linux-x64'
+        uses: ./qontinui-runner/.github/actions/checkout-sibling
+        with:
+          repo: qontinui/qontinui-train
+          path: ${{ github.workspace }}/qontinui-train
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -119,6 +130,32 @@ jobs:
           version: 2.4.1
           virtualenvs-create: true
           virtualenvs-in-project: true
+
+      # snok/install-poetry on Windows puts poetry in %USERPROFILE%\.local\bin
+      # but announces it as a Git-Bash path, which the default pwsh shell of
+      # the later steps cannot resolve ("poetry: not recognized").
+      - name: Put poetry on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"$env:USERPROFILE\.local\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH'
+
+      # Lock honesty. `poetry check --lock` compares only the pyproject
+      # content-hash; Poetry takes a path dependency's METADATA (its own
+      # dependency list, markers and sources) from the sibling checkout, so a
+      # sibling that gained or changed a dependency leaves the lock stale with
+      # no hash change, and the executor is frozen without it. Re-resolving and
+      # requiring a byte-identical lock catches that. One platform is enough:
+      # the lock is platform-independent.
+      - name: Gate - python-bridge lock matches the pinned siblings
+        if: matrix.name == 'linux-x64'
+        working-directory: qontinui-runner/python-bridge
+        run: |
+          poetry check --lock
+          poetry lock
+          git diff --exit-code -- poetry.lock || {
+            echo "::error::python-bridge/poetry.lock is stale against the pinned qontinui/multistate/qontinui-schemas/qontinui-train checkouts. Re-run 'poetry lock' (Poetry 2.4.1) with the siblings at the .github/sibling-pins.conf commits and commit the result."
+            exit 1
+          }
 
       - name: Cache Poetry dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -237,7 +274,10 @@ jobs:
         run: |
           set -euo pipefail
           exe="binaries/qontinui-executor-${TARGET}"
-          if [ ! -f "${exe}" ]; then exe="${exe}.exe"; fi
+          # Prefer the .exe: Git Bash's `-f` resolves the extensionless name to
+          # it on Windows, but the Python smoke script then opens the literal
+          # extensionless path and reports "not found".
+          if [ -f "${exe}.exe" ]; then exe="${exe}.exe"; fi
           # The binary must be built for the target's architecture: a
           # mislabelled artifact passes the protocol probe on its own host.
           case "${TARGET}" in
