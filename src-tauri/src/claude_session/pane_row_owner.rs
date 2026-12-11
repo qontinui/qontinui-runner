@@ -146,7 +146,12 @@ impl From<Option<PaneRowFacts>> for PaneRowLookup {
 pub(crate) fn tenant_from_scope(scope: crate::auth::TenantScope) -> NewSessionTenant {
     match scope {
         crate::auth::TenantScope::Owned(t) => NewSessionTenant::Stated(t),
-        _ => NewSessionTenant::Undetermined,
+        // The owner is KNOWN and this device holds no credential for it: the
+        // standing `Refused` answer, not a re-resolvable `Undetermined`.
+        crate::auth::TenantScope::Unbacked(_) => NewSessionTenant::Refused,
+        crate::auth::TenantScope::Device | crate::auth::TenantScope::Unresolved => {
+            NewSessionTenant::Undetermined
+        }
     }
 }
 
