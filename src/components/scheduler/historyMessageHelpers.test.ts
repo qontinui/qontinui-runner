@@ -13,8 +13,15 @@ import { historyMessage } from "./historyMessageHelpers";
 describe("historyMessage", () => {
   it("shows a successful run's message as a neutral note", () => {
     expect(
-      historyMessage({ success: true, errorMessage: "launched (detached; exit not observed)" }),
-    ).toEqual({ label: "Note", tone: "muted", text: "launched (detached; exit not observed)" });
+      historyMessage({
+        success: true,
+        errorMessage: "launched (detached; exit not observed); pid=1234",
+      }),
+    ).toEqual({
+      label: "Note",
+      tone: "muted",
+      text: "launched (detached; exit not observed); pid=1234",
+    });
   });
 
   it("shows a failed run's message as an error", () => {
