@@ -591,6 +591,15 @@ mod tests {
     use super::*;
     use crate::security::policy::ActionPolicy;
 
+    #[test]
+    fn detached_launch_message_appends_the_pid_only_when_known() {
+        assert_eq!(detached_launch_message(None), DETACHED_LAUNCH_MESSAGE);
+        assert_eq!(
+            detached_launch_message(Some(7)),
+            format!("{DETACHED_LAUNCH_MESSAGE}; pid=7")
+        );
+    }
+
     fn permissive() -> SecurityPolicy {
         SecurityPolicy::permissive()
     }
