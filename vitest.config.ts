@@ -2,11 +2,33 @@ import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import { resolve } from "path";
 
+// Timeouts are a LOAD allowance, not a test budget. On a loaded runner a cheap
+// test or hook (one readFileSync, one registry load) can pass in isolation and
+// still time out at vitest's 5000 / 10000 ms defaults, failing the required
+// `Frontend unit tests (vitest)` check on a PR that touches nothing under src/
+// (coord dossier `runner-vitest-load-timeouts`). Under CI the hook value
+// matches the 60_000 per-file bound already used at crossRoute.test.ts:171 and
+// copyNames.registry.test.ts:21. Locally the values are double the defaults and
+// stay below CI, so a test that has become genuinely slow still fails locally
+// first. Raising these is not licence to absorb a slow test: a timeout at the
+// CI values is a finding to diagnose (suite duration vs import time), not a
+// reason to raise them again.
+const ciEnv = process.env.CI;
+const onCi = ciEnv !== undefined && ciEnv !== "" && ciEnv !== "false" && ciEnv !== "0";
+const testTimeout = onCi ? 30_000 : 10_000;
+const hookTimeout = onCi ? 60_000 : 20_000;
+if (onCi) {
+  // Positive evidence in every CI log of which values governed the run.
+  console.log(`[vitest.config] CI timeouts: test=${testTimeout}ms hook=${hookTimeout}ms`);
+}
+
 export default defineConfig({
   plugins: [react()],
   test: {
     globals: true,
     environment: "node",
+    testTimeout,
+    hookTimeout,
     include: ["src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}"],
     exclude: ["node_modules", "src-tauri"],
     coverage: {
