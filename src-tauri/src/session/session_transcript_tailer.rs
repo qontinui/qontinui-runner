@@ -851,12 +851,13 @@ impl SessionTranscriptTailer {
     /// Queue a `usage_totals` row for every BOUND session whose totals changed
     /// since its last row, then forget sessions idle past [`USAGE_IDLE_EVICT`].
     ///
-    /// Gate 1 (`Settings.cloud_sync_enabled`) is honoured as for transcript
-    /// bytes: with consent off nothing is queued and the totals stay pending
+    /// `sync_permitted` is the transcript-bytes gate
+    /// ([`crate::egress::transcript_sync_permitted`]: `Settings.cloud_sync_enabled`
+    /// AND the tenant's `egress_transcript_sync`): when it is closed nothing is queued and the totals stay pending
     /// (they are cumulative, so the first row after consent returns carries
     /// everything). An unbound session produces no row — it is the KPI
     /// layer's "uncovered", never a $0 session — and no binding is invented.
-    pub fn flush_usage_once(&self, cloud_sync_enabled: bool) -> UsageFlush {
+    pub fn flush_usage_once(&self, sync_permitted: bool) -> UsageFlush {
         let mut out = UsageFlush::default();
         // Rows coord answered 404 for (it did not know the session yet) are
         // owed again, on the ledger's capped backoff.
@@ -868,7 +869,7 @@ impl SessionTranscriptTailer {
             .usage_emit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cloud_sync_enabled {
+        if sync_permitted {
             for d in self.usage.dirty() {
                 if Uuid::parse_str(&d.claude_session_id).is_err() {
                     // coord keys usage on the Claude Code session UUID and
@@ -911,12 +912,12 @@ impl SessionTranscriptTailer {
     /// lower outbox seq). Delivery order is the drain's: a `usage_totals` row
     /// on its transient-failure backoff can reach coord after the `Closed`
     /// row, which is harmless to an upsert of cumulative totals.
-    pub fn flush_usage_on_close(&self, session_key: &str, cloud_sync_enabled: bool) {
+    pub fn flush_usage_on_close(&self, session_key: &str, sync_permitted: bool) {
         let _emit = self
             .usage_emit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cloud_sync_enabled {
+        if sync_permitted {
             if let Some(d) = self.usage.snapshot(session_key) {
                 let payload = usage_totals_payload(&d.claude_session_id, &d.models);
                 if let Err(e) = self.registrar.record_usage_totals(session_key, payload) {
@@ -936,7 +937,7 @@ impl SessionTranscriptTailer {
     /// Holds the tailer weakly: the registrar outlives nothing it should keep
     /// alive.
     pub fn attach_usage_close_hook(self: &Arc<Self>) {
-        self.attach_usage_close_hook_gated(crate::settings::get_cloud_sync_enabled);
+        self.attach_usage_close_hook_gated(crate::egress::transcript_sync_permitted);
     }
 
     /// [`Self::attach_usage_close_hook`] with Gate 1 supplied, so tests never
@@ -960,7 +961,7 @@ impl SessionTranscriptTailer {
                 // the async runtime.
                 let t = tailer.clone();
                 let f = match qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
-                    move || t.flush_usage_once(crate::settings::get_cloud_sync_enabled()),
+                    move || t.flush_usage_once(crate::egress::transcript_sync_permitted()),
                 )
                 .await
                 {
