@@ -280,10 +280,15 @@ gate; just list it.
   `{gate_id, reason}`, or its HTTP twin `POST .../coord/gates/:gate_id/withdraw`
   `{reason}` (registrant-only; it also cancels a still-pending continuation, so
   it alone suffices when you registered the prior gate). A cancel leaves the
-  verdict `open`, so a superseded gate that is only cancelled sits in the open
-  set forever; mute is for noise, not retirement. On a not-the-registrant
-  refusal (MCP error / HTTP 403), cancel + mute and name the gate id in your
-  closeout. (canonical spec:
+  verdict `open`, so a superseded gate that is only cancelled stays in the open
+  set until its own predicate clears — forever, if it never can; mute is for
+  noise, not retirement. On a not-the-registrant
+  refusal (MCP error / HTTP 403), cancel its continuation and never mute it
+  (`coordination` `gate-lifecycle-end`): a gate that can still clear on its own
+  predicate then clears inert, and one that never can is retired with
+  `coord_retire_gate` where coord serves it, or else left for coord's
+  terminal-anchor retirement and recorded in a finding naming the gate id and
+  the evidence. Name the gate id in your closeout. (canonical spec:
   `_gate-registration` → "Continuation cancel + refresh", and → "How long you
   actually have" for the window.)
 

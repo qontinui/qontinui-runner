@@ -1094,8 +1094,7 @@ Phase 3). `/implement-phase`'s Part 0.0 runs this same block; keep the two in sy
      once the cancel landed.
    - **Not the registrant** (the net came from another device, the two agent
      ids differ, or the net records no registrant): the procedure's Fallback,
-     the cancel alone and never the mute
-     (its Responses bullet's "then mute" is stale, finding `1696ccb1`). Read
+     the cancel alone and never the mute. Read
      the row back for `continuation_cancelled_at`, then report
      `vet net: cancelled <gate_id> (not the registrant; it clears inert)`. A
      read-back without it leaves the net armed: `vet net: left armed
@@ -2083,7 +2082,7 @@ registrant identity (`caller_is_registrant`, `gates.rs:9029`); it is refused on 
 different device, on the same device when both sides carry differing agent ids,
 or on a NULL registrant. You see the MCP error *"only the gate's registrant may
 withdraw it; …"* or HTTP **403** — never the word `NotRegistrant` (full list:
-`_gate-registration` → "Continuation cancel + refresh", point 2). Then, and only then, fall back to two calls on the same
+`_gate-registration` → "Continuation cancel + refresh", point 2). Then, and only then, fall back to one call on the same
 gate: the cancel above, and **never the mute** (served `coordination`
 `gate-lifecycle-end`: a muted gate is skipped by the sweep and stays open for
 ever, while a gate whose continuation is cancelled still clears on its own
@@ -2125,10 +2124,10 @@ plan, where that section does not run.
 is the **device-authed** read door — the operator `GET /coord/gates` is
 `TenantId`-only and 403s this session's device JWT. **Every write here is
 device-authed too**: the withdraw (`coord_withdraw_gate`, or the bare
-`POST /coord/gates/<id>/withdraw`), and — for the optional cancel and the
-fallback mute — `coord_cancel_continuation` / `coord_mute_gate` natively, or
-their `/agent/` infix REST twins `POST /coord/gates/<id>/agent/continuation-cancel`
-and `POST /coord/gates/<id>/agent/mute`. So this session does the whole loop
+`POST /coord/gates/<id>/withdraw`), and — for the optional cancel, which is
+also the `NotRegistrant` fallback — `coord_cancel_continuation` natively, or its
+`/agent/` infix REST twin `POST /coord/gates/<id>/agent/continuation-cancel`.
+So this session does the whole loop
 itself. A parenthetical here once said "the cancel below stays operator-only";
 that was false, and it is what let gate `7902e457` spawn a redundant terminal on
 2026-08-20.)
@@ -2156,7 +2155,7 @@ Responses:
   Narrate the `gate_id`.
 - **Withdraw refused as not-the-registrant** (MCP *"only the gate's registrant
   may withdraw it"* / HTTP 403 — another device or agent registered the net). Take
-  the fallback above: cancel, then mute, plus the closeout line.
+  the fallback above: cancel only, never mute, plus the closeout line.
 - **Withdraw refused because the verdict is not `open`** — the net already
   reached a terminal verdict (it fired and cleared, or an earlier run withdrew
   it). It is out of the open set; nothing to withdraw. If it cleared with a
@@ -2168,9 +2167,9 @@ Responses:
   Say so honestly: a second session may now be working this plan, so reconcile
   before launching phase agents rather than claiming a clean takeover. **The
   withdraw still follows.**
-- **401 `operator context missing; SSO required`** on the cancel or the mute —
+- **401 `operator context missing; SSO required`** on the cancel —
   **you used the OPERATOR route.** A wrong door, not a permissions wall: call the
-  `/agent/` infix twins named above (`cancelled_by` derives from the JWT and is
+  `/agent/` infix twin named above (`cancelled_by` derives from the JWT and is
   not a body field). The withdraw has no operator route at all. Reporting "the
   net is still armed, a redundant terminal may still spawn" on the strength of
   this 401 is exactly the mistake that let gate `7902e457` spawn a redundant
@@ -2908,13 +2907,12 @@ once per run, not per phase):
 4. **On `NotRegistrant`, fall back — and say so in the closeout.** Withdraw is
    registrant-only (`caller_is_registrant`), so a net armed from another device
    or agent, or with no recorded registrant, refuses it (MCP error or HTTP 403;
-   causes: `_gate-registration` → "Continuation cancel + refresh", point 2). Then fire that cancel, **then** the mute — `coord_mute_gate`
-   `{gate_id}` natively, or its `/agent/` infix REST twin
-   `POST "$COORD_HTTP_URL/coord/gates/<gate_id>/agent/mute"` — and write one line
-   naming the gate id in the session closeout, since a muted net stays in the
-   open set until plan
-   `2026-09-27-agent-gate-cleanup-verbs-cover-every-gate-an-agent-finds` ships
-   `coord_retire_gate` (`continuation_retired_and_muted`). Act on the gate that
+   causes: `_gate-registration` → "Continuation cancel + refresh", point 2). Then fire that cancel alone and
+   **never mute** the net: a muted gate is skipped by `run_gate_sweep` and stays
+   open forever (`coordination` `gate-lifecycle-end`), while a net whose
+   continuation is cancelled still clears on its own `time_elapsed` predicate,
+   dispatching nothing. Write one line naming the gate id in the session
+   closeout. Act on the gate that
    carried the continuation (the net — never a hold gate, see Step 0.5),
    **never on `unit_ready`**: withdrawing (or muting)
    the last counted gate on a unit leaves `all_unit_gates_cleared` with
@@ -6701,15 +6699,14 @@ retirement.** The pre-dispatch cancel — `coord_cancel_continuation`
 `POST $COORD_HTTP_URL/coord/gates/:gate_id/agent/continuation-cancel` `{reason}` —
 MAY precede the withdraw as a race optimisation. If the withdraw answers
 `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2), fall back to that cancel
-**followed by** the mute — `coord_mute_gate` `{gate_id}`, or its REST twin
-`POST $COORD_HTTP_URL/coord/gates/:gate_id/agent/mute` — and name the gate id in
-the session closeout until `coord_retire_gate` ships (plan
-`2026-09-27-agent-gate-cleanup-verbs-cover-every-gate-an-agent-finds`). Never
+alone — **never mute**: a cancelled gate dispatches nothing and stays open until
+its own predicate clears; one that can never clear takes `_gate-registration` → "Continuation cancel + refresh" point 2's never-clear arm (`coord_retire_gate` where coord serves it, else leave it for coord's terminal-anchor retirement and record a finding naming the gate id and the evidence) — and name the gate id in the session closeout. Never
 withdraw the `unit_ready` record gate you still need cleared. (The unprefixed
-cancel/mute routes are the operator's and answer an agent 401.) Best-effort, never
+cancel route is the operator's and answers an agent 401.) Best-effort, never
 blocking: 404 = no such gate; **409 `already_consumed` on the cancel = a spawn
 already happened, report it honestly** rather than claiming the cancel landed —
-and withdraw regardless. Narrate the retired `gate_id`. (canonical spec:
+and withdraw regardless. Narrate the withdrawn `gate_id` (on the `NotRegistrant`
+arm, the cancelled one, still open unless point 2's never-clear arm retired it). (canonical spec:
 `_gate-registration` → "Continuation cancel + refresh".)
 
 ### Step 7: Run `/unattended` (mandatory, last action)

@@ -1697,6 +1697,14 @@ export function tenantValueSpanAttrs(data) {
 }
 
 /**
+ * The value the tree route serves for a content-axis attribute (`title`,
+ * `aria-label`) inside a `data-bridge-redact` boundary
+ * (`src/hooks/ui-bridge-events/elementDomTree.ts`). The instrument cannot read
+ * the real value, so a comparison against it is UNKNOWN, never PASS or FAIL.
+ */
+export const REDACTED_ATTR_VALUE = "[REDACTED]";
+
+/**
  * Compare the Tenant row's hover title with what `/control/sessions/info`
  * says the row must disclose. Mirrors `tenantRowTitle` (`useSessionInfo.ts`)
  * for the two legs a session cannot be seen to verify anywhere else:
@@ -1724,6 +1732,14 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
       {
         status: "UNKNOWN",
         detail: `${label}: /control/sessions/info carries no tenancy.display, so the row's title has no tenancy to compare against`,
+      },
+    ];
+  }
+  if (title === REDACTED_ATTR_VALUE) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: the title reads ${REDACTED_ATTR_VALUE} — the span sits inside a data-bridge-redact boundary, so the UI Bridge cannot read it`,
       },
     ];
   }
@@ -1865,4 +1881,99 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
     );
   }
   return findings;
+}
+
+/** JSON with object keys sorted, so two reads of one value compare equal whatever their key order. */
+function stableJson(v) {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/**
+ * The verdict of ONE T4b reading of a zone: `/control/sessions/info` read
+ * BEFORE the tree read, the tree read of the Tenant row, and
+ * `/control/sessions/info` read AFTER it. The frontend polls tenancy and the
+ * title carries the coord-row leg, which moves, so the title is compared only
+ * against a tenancy that both reads agree on; a tenancy that changed between
+ * them is UNKNOWN ("tenancy changed during the read"), never a FAIL. Only
+ * the legs the title renders (`display`, `coordRow`) are compared.
+ *
+ * - a child whose overflow marker reads [REDACTED] (a redaction boundary) → UNKNOWN;
+ * - tree read failed, or no single value span → FAIL (the Bridge gap);
+ * - either info read unusable, or the session missing / unavailable in it → UNKNOWN;
+ * - tenancy differs between the reads → UNKNOWN;
+ * - otherwise `tenantRowTitleFindings` against the agreed tenancy.
+ *
+ * Pure. Every finding is `{status: "PASS"|"FAIL"|"UNKNOWN", detail}`.
+ *
+ * @param {{before:any, after:any, tree:{ok:boolean, error?:string|null, data?:any},
+ *          claudeSessionId:string, label:string}} input
+ */
+export function tenantTitleReadVerdict({ before, after, tree, claudeSessionId, label }) {
+  if (!tree?.ok) {
+    return [{ status: "FAIL", detail: `${label}: tree read — ${tree?.error ?? "no answer"}` }];
+  }
+  // Inside a data-bridge-redact boundary the tree route redacts the value axis
+  // too, so the span's own `data-session-info-overflow` marker reads
+  // [REDACTED] and no child can be picked as the value span. That is the
+  // instrument's blind spot, not a Bridge gap: UNKNOWN, never FAIL.
+  const kids = Array.isArray(tree.data?.tree?.children) ? tree.data.tree.children : [];
+  if (kids.some((c) => c?.attrs?.[SESSION_INFO_OVERFLOW_ATTR] === REDACTED_ATTR_VALUE)) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: the row's children read ${SESSION_INFO_OVERFLOW_ATTR}=${REDACTED_ATTR_VALUE} — the row sits inside a data-bridge-redact boundary, so the UI Bridge cannot read its title`,
+      },
+    ];
+  }
+  const span = tenantValueSpanAttrs(tree.data);
+  if (!span.ok) return [{ status: "FAIL", detail: `${label}: ${span.reason}` }];
+
+  const sessionIn = (info, when) => {
+    if (!info?.ok)
+      return {
+        error: `/control/sessions/info ${when} the tree read: ${info?.error ?? "no answer"}`,
+      };
+    if (info.status !== "ok") {
+      return {
+        error: `/control/sessions/info ${when} the tree read reported status='${info.status}' reason='${info.reason}'`,
+      };
+    }
+    const s = (info.sessions ?? []).find(
+      (x) => x?.identity?.claudeSessionId === claudeSessionId && x.available,
+    );
+    return s
+      ? { session: s }
+      : {
+          error: `no available /control/sessions/info projection for ${claudeSessionId} ${when} the tree read`,
+        };
+  };
+  const b = sessionIn(before, "before");
+  if (b.error) return [{ status: "UNKNOWN", detail: `${label}: ${b.error}` }];
+  const a = sessionIn(after, "after");
+  if (a.error) return [{ status: "UNKNOWN", detail: `${label}: ${a.error}` }];
+  // Only the legs the title renders (tenantRowTitle reads `display` and
+  // `coordRow`); a refresh of any other leg (repoExpected timestamps, the
+  // credential posture) does not move the title and must not mask a FAIL.
+  const rendered = (s) =>
+    stableJson({ display: s.tenancy?.display, coordRow: s.tenancy?.coordRow });
+  if (rendered(b.session) !== rendered(a.session)) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: tenancy changed during the read (the /control/sessions/info reads before and after the tree read differ), so the title has no settled tenancy to compare against`,
+      },
+    ];
+  }
+  return tenantRowTitleFindings({
+    title: span.attrs.title ?? null,
+    tenancy: a.session.tenancy ?? null,
+    label,
+  });
 }
