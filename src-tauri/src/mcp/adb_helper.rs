@@ -134,30 +134,143 @@ pub fn is_adb_serial(s: &str) -> bool {
 /// List all devices visible to the local adb server.
 ///
 /// Returns an empty vec on error so callers can treat "no devices" uniformly.
+/// A caller that must tell "adb answered: none" from "adb did not answer" (the
+/// `device:android` capability) uses [`list_devices_checked`].
 pub async fn list_devices() -> Vec<AdbDeviceInfo> {
-    spawn_blocking_tracked(|| -> Vec<AdbDeviceInfo> {
-        let mut server = ADBServer::new(default_server_addr());
-        let devices = match server.devices_long() {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::debug!(error = %e, "adb_client: devices_long failed");
-                return Vec::new();
-            }
-        };
+    list_devices_checked().await.unwrap_or_default()
+}
 
-        devices
-            .into_iter()
-            .map(|d| {
-                // DeviceLong::Display renders fields; extract via the struct directly
-                // by formatting and parsing. adb_client's DeviceLong exposes fields
-                // but they vary across versions, so fall back to Debug when needed.
-                let rendered = format!("{d}");
-                parse_device_line(&rendered)
-            })
-            .collect()
+/// List all devices visible to the local adb server, surfacing a failure to
+/// reach it as `Err` rather than an empty list. The server is started from the
+/// adb binary [`resolve_adb_binary`] finds, so an SDK installed off `PATH` is
+/// still used.
+pub async fn list_devices_checked() -> Result<Vec<AdbDeviceInfo>, String> {
+    spawn_blocking_tracked(|| -> Result<Vec<AdbDeviceInfo>, String> {
+        let adb_path = resolve_adb_binary().map(|p| p.to_string_lossy().into_owned());
+        let mut server = ADBServer::new_from_path(default_server_addr(), adb_path);
+        match server.devices_long() {
+            Ok(devices) => Ok(devices
+                .into_iter()
+                .map(|d| {
+                    // DeviceLong::Display renders fields; extract via the struct directly
+                    // by formatting and parsing. adb_client's DeviceLong exposes fields
+                    // but they vary across versions, so fall back to Debug when needed.
+                    let rendered = format!("{d}");
+                    parse_device_line(&rendered)
+                })
+                .collect()),
+            Err(e) => {
+                // adb_client parses every line with `?`, so ONE line it cannot
+                // parse (a Linux `no permissions (missing udev rules? ...)`
+                // device) fails the whole listing and hides every ready device
+                // beside it. The server itself answered or the call above would
+                // have started it; ask it directly and parse line by line.
+                tracing::debug!(error = %e, "adb_client: devices_long failed; trying the raw host query");
+                raw_host_query(default_server_addr(), "host:devices-l")
+                    .map(|text| parse_devices_l_text(&text))
+                    .map_err(|raw| format!("{e}; raw host:devices-l: {raw}"))
+            }
+        }
     })
     .await
-    .unwrap_or_default()
+    .map_err(|e| format!("adb list task failed: {e}"))?
+}
+
+// ----------------------------------------------------------------------------
+// adb binary resolution
+// ----------------------------------------------------------------------------
+
+/// Explicit adb binary override.
+pub(crate) const ENV_ADB: &str = "QONTINUI_ADB";
+
+/// The adb binary the local server is started from, or `None` (then
+/// `adb_client` falls back to a bare `adb` on `PATH`, which fails on a box
+/// without one). First hit wins: `$QONTINUI_ADB`, `adb` on `PATH`, then
+/// `platform-tools/adb` (`adb.exe` on Windows) under `$ANDROID_HOME`,
+/// `$ANDROID_SDK_ROOT`, `%LOCALAPPDATA%\Android\Sdk`, `~/Android/Sdk` and
+/// `~/.local/android-build/sdk` (plan
+/// `2026-12-09-a-phone-bound-verification-is-dispatched-to-boxes-with-no-android-device`,
+/// Phase 1).
+pub(crate) fn resolve_adb_binary() -> Option<std::path::PathBuf> {
+    let env = |k: &str| std::env::var_os(k);
+    resolve_adb(
+        &env,
+        dirs::home_dir().as_deref(),
+        cfg!(target_os = "windows"),
+        is_runnable_file,
+    )
+}
+
+/// A regular file this process could execute: on Unix an execute bit must be
+/// set (as the `PATH` arm requires), so a non-executable `adb` is skipped
+/// rather than resolved and then failing to spawn inside `adb_client`.
+fn is_runnable_file(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// The SDK roots searched after `PATH`, in order. Pure over its inputs.
+fn sdk_roots(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut roots = Vec::new();
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(v) = env(var).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    if let Some(v) = env("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(v).join("Android").join("Sdk"));
+    }
+    if let Some(h) = home {
+        roots.push(h.join("Android").join("Sdk"));
+        roots.push(h.join(".local").join("android-build").join("sdk"));
+    }
+    roots
+}
+
+/// [`resolve_adb_binary`] over injected inputs. An explicit `$QONTINUI_ADB`
+/// naming no file resolves NOTHING rather than falling through: an operator
+/// who pointed the runner at a binary meant that one.
+fn resolve_adb(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<&std::path::Path>,
+    windows: bool,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Some(explicit) = env(ENV_ADB).filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        let p = PathBuf::from(explicit);
+        return is_file(&p).then_some(p);
+    }
+    if let Some(path) = env("PATH") {
+        let exts: Option<Vec<String>> = windows.then(|| {
+            crate::fleet::parse_pathext(
+                env("PATHEXT")
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .as_deref(),
+            )
+        });
+        if let Some(hit) =
+            crate::fleet::resolve_in_dirs("adb", std::env::split_paths(&path), exts.as_deref())
+        {
+            return Some(hit);
+        }
+    }
+    let exe = if windows { "adb.exe" } else { "adb" };
+    sdk_roots(env, home)
+        .into_iter()
+        .map(|r| r.join("platform-tools").join(exe))
+        .find(|p| is_file(p))
 }
 
 /// Whether `serial` is currently listed by the local adb server as a device.
@@ -190,6 +303,83 @@ fn parse_device_line(line: &str) -> AdbDeviceInfo {
         state,
         model,
     }
+}
+
+/// Parse the text of an adb `host:devices-l` answer, one device per line,
+/// skipping a line it cannot read instead of failing the listing. The state is
+/// the second field, except `no permissions`, which runs on to the `;`/`(`
+/// that follows and is reported as `no permissions`. Pure.
+pub(crate) fn parse_devices_l_text(text: &str) -> Vec<AdbDeviceInfo> {
+    text.lines()
+        .map(|l| l.trim_end_matches('\r').trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('*') && *l != "List of devices attached")
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let serial = parts.next()?.to_string();
+            let second = parts.next()?;
+            let state = if second == "no"
+                && parts
+                    .clone()
+                    .next()
+                    .is_some_and(|p| p.starts_with("permissions"))
+            {
+                "no permissions".to_string()
+            } else {
+                second.to_string()
+            };
+            let model = l
+                .split_whitespace()
+                .find(|p| p.starts_with("model:"))
+                .map(|p| p.trim_start_matches("model:").to_string());
+            Some(AdbDeviceInfo {
+                serial,
+                state,
+                model,
+            })
+        })
+        .collect()
+}
+
+/// One adb host-protocol request (`<4 hex length><request>`), answered `OKAY`
+/// then `<4 hex length><payload>`. Bounded: 2 s connect, 2 s per read/write.
+fn raw_host_query(addr: SocketAddrV4, request: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let timeout = std::time::Duration::from_secs(2);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr.into(), timeout)
+        .map_err(|e| format!("connect: {e}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(format!("{:04x}{request}", request.len()).as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+    let mut status = [0u8; 4];
+    stream
+        .read_exact(&mut status)
+        .map_err(|e| format!("status: {e}"))?;
+    if &status != b"OKAY" {
+        return Err(format!(
+            "server answered {}",
+            String::from_utf8_lossy(&status)
+        ));
+    }
+    let mut len = [0u8; 4];
+    stream
+        .read_exact(&mut len)
+        .map_err(|e| format!("length: {e}"))?;
+    let len = usize::from_str_radix(&String::from_utf8_lossy(&len), 16)
+        .map_err(|e| format!("length: {e}"))?;
+    if len > 1024 * 1024 {
+        return Err(format!("answer of {len} bytes refused"));
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| format!("body: {e}"))?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Run a shell command on a device and return stdout as bytes.
@@ -610,6 +800,166 @@ fn _keep_cursor_in_scope() -> Cursor<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::{resolve_adb, ENV_ADB};
+
+    #[test]
+    fn devices_l_text_skips_what_it_cannot_read_and_keeps_the_rest() {
+        let text = "R58\tdevice usb:1-1 product:p model:Pixel_7 device:panther transport_id:1\n\
+Z\tno permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-2 transport_id:3\n\
+Y\tno permissions; see [http://developer.android.com/tools/device.html]\n\
+X\tunauthorized usb:1-3 transport_id:4\n\
+garbage\n\
+emulator-5554\tdevice product:sdk model:sdk transport_id:5\r\n";
+        let got: Vec<(String, String)> = super::parse_devices_l_text(text)
+            .into_iter()
+            .map(|d| (d.serial, d.state))
+            .collect();
+        let want: Vec<(String, String)> = [
+            ("R58", "device"),
+            ("Z", "no permissions"),
+            ("Y", "no permissions"),
+            ("X", "unauthorized"),
+            ("emulator-5554", "device"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            super::parse_devices_l_text("R58\tdevice model:Pixel_7\n")[0]
+                .model
+                .as_deref(),
+            Some("Pixel_7")
+        );
+    }
+
+    #[test]
+    fn raw_host_query_speaks_the_adb_host_protocol() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match listener.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4 + 14];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"000ehost:devices-l");
+            let body = "R58\tdevice\n";
+            s.write_all(format!("OKAY{:04x}{body}", body.len()).as_bytes())
+                .unwrap();
+        });
+        assert_eq!(
+            super::raw_host_query(addr, "host:devices-l").unwrap(),
+            "R58\tdevice\n"
+        );
+        server.join().unwrap();
+        // A closed port is an Err, never an empty answer.
+        assert!(super::raw_host_query(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            "host:devices-l"
+        )
+        .is_err());
+    }
+
+    // --- adb binary resolution (plan 2026-12-09-a-phone-bound-verification-...) ---
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let m: std::collections::HashMap<String, std::ffi::OsString> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), std::ffi::OsString::from(v)))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn adb_resolution_explicit_override_wins_and_never_falls_through() {
+        use std::path::{Path, PathBuf};
+        let home = PathBuf::from("/home/u");
+        let env = env_of(&[(ENV_ADB, "/opt/adb"), ("ANDROID_HOME", "/sdk")]);
+        assert_eq!(
+            resolve_adb(&env, Some(&home), false, |p| p == Path::new("/opt/adb")),
+            Some(PathBuf::from("/opt/adb"))
+        );
+        // The explicit path is not a file: nothing, even though the SDK has one.
+        assert_eq!(
+            resolve_adb(&env, Some(&home), false, |p| p
+                == Path::new("/sdk/platform-tools/adb")),
+            None
+        );
+    }
+
+    #[test]
+    fn adb_resolution_sdk_roots_in_order() {
+        use std::path::{Path, PathBuf};
+        let home = PathBuf::from("/home/u");
+        let env = env_of(&[("ANDROID_HOME", "/a"), ("ANDROID_SDK_ROOT", "/b")]);
+        assert_eq!(
+            resolve_adb(&env, Some(&home), false, |p| p
+                == Path::new("/a/platform-tools/adb")
+                || p == Path::new("/b/platform-tools/adb")),
+            Some(PathBuf::from("/a/platform-tools/adb"))
+        );
+        assert_eq!(
+            resolve_adb(&env, Some(&home), false, |p| p
+                == Path::new("/b/platform-tools/adb")),
+            Some(PathBuf::from("/b/platform-tools/adb"))
+        );
+        let env = env_of(&[]);
+        let local = Path::new("/home/u/.local/android-build/sdk/platform-tools/adb");
+        let android = Path::new("/home/u/Android/Sdk/platform-tools/adb");
+        assert_eq!(
+            resolve_adb(&env, Some(&home), false, |p| p == local),
+            Some(local.to_path_buf())
+        );
+        assert_eq!(
+            resolve_adb(&env, Some(&home), false, |p| p == local || p == android),
+            Some(android.to_path_buf())
+        );
+        assert_eq!(resolve_adb(&env, Some(&home), false, |_| false), None);
+    }
+
+    #[test]
+    fn adb_resolution_windows_uses_adb_exe_and_localappdata() {
+        use std::path::{Path, PathBuf};
+        let env = env_of(&[("LOCALAPPDATA", "C:/Users/u/AppData/Local")]);
+        let want = PathBuf::from("C:/Users/u/AppData/Local")
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools")
+            .join("adb.exe");
+        let w2 = want.clone();
+        assert_eq!(
+            resolve_adb(&env, None, true, move |p| p == w2.as_path()),
+            Some(want)
+        );
+        let env = env_of(&[("ANDROID_HOME", "C:/sdk")]);
+        assert_eq!(
+            resolve_adb(&env, None, true, |p| p
+                == Path::new("C:/sdk/platform-tools/adb")),
+            None,
+            "the extensionless name is never resolved on Windows"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_resolution_finds_an_executable_on_path_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("qontinui-adb-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let adb = dir.join("adb");
+        std::fs::write(&adb, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let env = env_of(&[("PATH", path.as_str()), ("ANDROID_HOME", "/sdk")]);
+        let got = resolve_adb(&env, None, false, |p| {
+            p == std::path::Path::new("/sdk/platform-tools/adb")
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(adb));
+    }
     use super::is_adb_serial;
 
     #[test]
