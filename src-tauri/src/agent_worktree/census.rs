@@ -605,9 +605,44 @@ impl ChunkEmitter {
 struct ChunkPoster {
     dest: Option<(reqwest::Client, String)>,
     device_id: Uuid,
+    /// `machine.json`'s default as read at walk start. NOT a scope: whether
+    /// this device can present it is re-decided on every send
+    /// ([`census_tenant_scope`]), because a walk runs for hours and the cached
+    /// volumes poster for the process's life — a scope frozen at construction
+    /// would keep declaring a tenant after its slot died, or keep declaring
+    /// nothing after the refresher minted one.
     tenant_id: Option<Uuid>,
     posted: u32,
     failed: u32,
+}
+
+/// The scope a census walk declares: the device default (`machine.json`'s
+/// `active_tenant_id`), `Owned` only when this device can present that
+/// tenant's credential.
+///
+/// Ungated, a default naming a tenant with no usable slot was declared in the
+/// body while the bearer lookup found nothing, so the POST went out
+/// unauthenticated under that tenant's id (`/coord/worktree-census/:device_id`
+/// is on coord's anonymous-mutating census). The same rule `fleet.rs`'s
+/// pull-decision and `repo_tenant` already apply, through the same gated
+/// constructor (plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-usable-binding-gate`).
+fn census_tenant_scope(
+    tenant_id: Option<Uuid>,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> crate::auth::TenantScope {
+    crate::auth::TenantScope::for_bound_device_default(tenant_id, device_is_bound_to)
+}
+
+/// Decide a census body's scope at send time and make the body agree with it:
+/// the declared `tenant_id` is exactly what the returned scope presents.
+fn scope_census_body(
+    mut body: WorktreeCensusReq,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> (WorktreeCensusReq, crate::auth::TenantScope) {
+    let scope = census_tenant_scope(body.tenant_id, device_is_bound_to);
+    body.tenant_id = scope.declared_tenant();
+    (body, scope)
 }
 
 impl ChunkPoster {
@@ -691,14 +726,28 @@ impl ChunkPoster {
             return;
         }
         let volumes = chunk.volumes.unwrap_or_default();
-        let body = WorktreeCensusReq {
+        let body = self.body(volumes, chunk.rows, None);
+        self.send(body, true).await;
+    }
+
+    /// The raw census body this poster sends: it carries `machine.json`'s
+    /// default as `tenant_id`, which [`ChunkPoster::send`] then gates through
+    /// [`scope_census_body`] (rewritten to the presentable value, or dropped).
+    /// Leaving it `None` here would make every send `TenantScope::Device` and
+    /// present the DEFAULT binding for this machine's tenant.
+    fn body(
+        &self,
+        volumes: Vec<VolumeReport>,
+        worktrees: Vec<WorktreeCensus>,
+        cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
+    ) -> WorktreeCensusReq {
+        WorktreeCensusReq {
             device_id: self.device_id,
             tenant_id: self.tenant_id,
             volumes,
-            worktrees: chunk.rows,
-            cargo_locks: None,
-        };
-        self.send(body, true).await;
+            worktrees,
+            cargo_locks,
+        }
     }
 
     /// POST a **volumes-only** body (`worktrees: []`) — the decoupled
@@ -727,13 +776,7 @@ impl ChunkPoster {
         if volumes.is_empty() {
             return;
         }
-        let body = WorktreeCensusReq {
-            device_id: self.device_id,
-            tenant_id: self.tenant_id,
-            volumes,
-            worktrees: Vec::new(),
-            cargo_locks,
-        };
+        let body = self.body(volumes, Vec::new(), cargo_locks);
         self.send(body, false).await;
     }
 
@@ -744,25 +787,22 @@ impl ChunkPoster {
         let Some((client, url)) = &self.dest else {
             return;
         };
-        // Tenant-scoped: the census row this POST carries declares
-        // `tenant_id`, so the bearer must come from THAT binding's slot and
-        // not the device default. `attach_device_auth_for` degrades to
-        // unauthenticated on a slot miss rather than presenting another
-        // tenant's credential (`auth::select_device_bearer`), so the worst
-        // case is the pre-existing anonymous send — never a cross-tenant
-        // attribution, which would be worse than the status quo.
+        let (body, scope) = scope_census_body(body, &crate::auth::device_holds_usable_binding);
+        // Tenant-scoped: when the body declares `tenant_id` the scope is
+        // `Owned` and the bearer comes from THAT binding's slot. An unbacked
+        // default declares nothing and is `Unbacked`: it presents no
+        // credential at all, never the default binding's.
         //
-        // `for_device_default`: `self.tenant_id` is `resolve_tenant_id()`, i.e.
-        // `machine.json::active_tenant_id`. A machine that names no default is
-        // `Unpinned`, not `Unresolvable` (the same split
-        // `session::tenant_pin::TenantPin` draws), so its absence must NOT arm
-        // the D2 degrade — the census is this device's own view of itself.
-        match crate::auth::attach_device_auth_for(
-            client.post(url).json(&body),
-            crate::auth::TenantScope::for_device_default(self.tenant_id),
-        )
-        .send()
-        .await
+        // `scope` is [`census_tenant_scope`], decided for THIS send:
+        // `machine.json`'s default, `Owned` only when this device can present
+        // it, and the body's `tenant_id` rewritten from the same value. A
+        // machine that names no default is `Device`, not `Unresolved` (the
+        // same split `session::tenant_pin::TenantPin` draws), so its absence
+        // must NOT arm the D2 degrade — the census is this device's own view
+        // of itself.
+        match crate::auth::attach_device_auth_for(client.post(url).json(&body), scope)
+            .send()
+            .await
         {
             Ok(resp) if resp.status().is_success() => {
                 self.posted += 1;
@@ -3916,6 +3956,98 @@ async fn census_cycle<F, Fut>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body a poster actually builds carries the machine's tenant into
+    /// the gate, so a presentable default is declared AND presented (never
+    /// `Device`, which would present the default binding instead), and an
+    /// unpresentable one is `Unbacked`. Drives [`ChunkPoster::body`], the
+    /// builder both `post` and `post_volumes` use.
+    #[test]
+    fn chunk_poster_body_feeds_the_machine_tenant_into_the_gate() {
+        use crate::auth::TenantScope;
+        let t = Uuid::from_u128(0xC0FFEE);
+        let poster = ChunkPoster {
+            dest: None,
+            device_id: Uuid::from_u128(1),
+            tenant_id: Some(t),
+            posted: 0,
+            failed: 0,
+        };
+        let (body, scope) =
+            scope_census_body(poster.body(Vec::new(), Vec::new(), None), &|x| *x == t);
+        assert_eq!(scope, TenantScope::Owned(t));
+        assert_eq!(body.tenant_id, Some(t));
+
+        let (body, scope) =
+            scope_census_body(poster.body(Vec::new(), Vec::new(), None), &|_| false);
+        assert_eq!(scope, TenantScope::Unbacked(t));
+        assert_eq!(body.tenant_id, None);
+    }
+
+    /// A census body declares the device default only when this device can
+    /// present it: an unbacked default declares nothing (and presents no
+    /// tenant slot), a backed one declares itself, and a machine naming no
+    /// default stays `Device` (no D2 degrade).
+    #[test]
+    fn census_declares_the_device_default_only_when_it_is_presentable() {
+        use crate::auth::TenantScope;
+        let t = Uuid::from_u128(0xC0FFEE);
+
+        let unbacked = census_tenant_scope(Some(t), &|_| false);
+        assert_eq!(unbacked, TenantScope::Unbacked(t));
+        assert_eq!(unbacked.declared_tenant(), None);
+
+        let backed = census_tenant_scope(Some(t), &|x| *x == t);
+        assert_eq!(backed, TenantScope::Owned(t));
+        assert_eq!(backed.declared_tenant(), Some(t));
+
+        assert_eq!(census_tenant_scope(None, &|_| false), TenantScope::Device);
+    }
+
+    /// The census body's declared tenant is rewritten from the SAME scope the
+    /// send presents, decided per send: an unbacked default is stripped from
+    /// the body, a backed one kept, and the presentability check is consulted
+    /// on every call (so a slot that dies or appears mid-walk is seen).
+    #[test]
+    fn census_body_tenant_and_bearer_come_from_one_per_send_scope() {
+        use crate::auth::TenantScope;
+        use std::cell::Cell;
+        let t = Uuid::from_u128(0xC0FFEE);
+        let body = || WorktreeCensusReq {
+            device_id: Uuid::from_u128(1),
+            tenant_id: Some(t),
+            volumes: Vec::new(),
+            worktrees: Vec::new(),
+            cargo_locks: None,
+        };
+        let live = Cell::new(true);
+        let calls = Cell::new(0u32);
+        let check = |x: &Uuid| {
+            calls.set(calls.get() + 1);
+            live.get() && *x == t
+        };
+
+        let (b, scope) = scope_census_body(body(), &check);
+        assert_eq!(scope, TenantScope::Owned(t));
+        assert_eq!(b.tenant_id, Some(t));
+
+        live.set(false);
+        let (b, scope) = scope_census_body(body(), &check);
+        assert_eq!(scope, TenantScope::Unbacked(t));
+        assert_eq!(b.tenant_id, None);
+        assert_eq!(calls.get(), 2, "presentability must be re-read per send");
+
+        // No default: `Device`, and the body stays tenant-less.
+        let (b, scope) = scope_census_body(
+            WorktreeCensusReq {
+                tenant_id: None,
+                ..body()
+            },
+            &check,
+        );
+        assert_eq!(scope, TenantScope::Device);
+        assert_eq!(b.tenant_id, None);
+    }
 
     /// Phase 3 (plan 2026-09-23-…-ungated): at a CRITICAL verdict the periodic
     /// census tick never starts the walk — zero `git` spawns — across any

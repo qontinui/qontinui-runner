@@ -89,10 +89,18 @@ mod serve;
 mod vcs_pr;
 
 use drain::drain_handler;
-pub(crate) use serve::lan_reachable_for_bound_addr;
 use serve::{not_found_handler, runner_panic_handler};
 pub use serve::{start_early_api_if_inherited, start_server};
 use vcs_pr::vcs_create_pull_request_handler;
+
+/// Test-only seams shared with other modules' tests: heartbeat.rs tests derive
+/// `lan_reachable` through the same seam [`start_server`] uses. A braced module
+/// rather than a gated `use`, because [`production_files`] skips a column-0
+/// `#[cfg(test)]` only by a braced `mod`/`fn` or an out-of-line `mod name;`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::serve::lan_reachable_for_bound_addr;
+}
 
 /// Every source file of the `mcp_api` module, as `(path relative to src/, text)`:
 /// this root file first, then every `*.rs` under `src/mcp_api/` (recursive),
@@ -2983,6 +2991,15 @@ async fn health(
         // is a PowerShell process creation), and when an open fallback
         // circuit closes.
         "processTable": crate::process_capture::process_table::health_json(),
+        // Operator-input emitter (plan 2026-09-20-agents-sustained-per-
+        // operator-hour-needs-an-operator-touch-record, Phase 2): `emitter:
+        // true` says this build carries it. coord's coverage read counts a
+        // device as emitting only once it has posted a row, so this is where
+        // a silent box is told from one without the emitter;
+        // `by_caller_class.automated` climbing while nothing is emitted for it
+        // is the proof automated writers are seen and not recorded. No kill
+        // switch and no enable flag — see `crate::terminal::operator_input`.
+        "operatorInput": crate::terminal::operator_input::health_json(),
         "storage": {
             "apiPort": api_port,
             "namespaceSuffix": storage_namespace_suffix,
@@ -4523,8 +4540,8 @@ fn terminal_leg(
 ///
 /// ## Why it refuses instead of ranking
 ///
-/// The store's `open_authority_key` — `(confirmed_at.is_some(),
-/// last_seen_at, opened_at)` — is the right tie-break for RESTORE, and the
+/// The store's `open_authority_key`, which ranks confirmation first, is the
+/// right tie-break for RESTORE, and the
 /// wrong one here. In the dangerous window (a reused terminal between PTY
 /// spawn and the new session's SessionStart-hook confirmation) the STALE row
 /// is the confirmed one and the fresh row is not, so authority-ranking
@@ -6588,6 +6605,13 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_retract_intent_attestation",
     "coord_secret_presence",
     "coord_send_message",
+    // The sender's read-back of the messages it sent (delivered_at /
+    // delivered_via / read_at / acked_at / blocked_reason per message): the
+    // messaging family's other sender-side read beside `coord_message_status`.
+    // Read-only, scoped by coord to the caller session it proves from the
+    // injected header; coord's own `send_message` answers name it as the way
+    // to confirm a delivery, so withheld here that advice answered -32601.
+    "coord_sent_messages",
     // Plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account
     // Phase 3: the cross-account session census read (coord grants it via
     // DEVICE_DEFAULT_TOOLS; this list only forwards).
@@ -7944,6 +7968,10 @@ async fn post_coord_mcp_drift_finding(coord_base: String, bearer: String, drifte
         ),
         "kind": "caveat",
         "topic": "coord-mcp",
+        // Every occurrence names its dossier, so the findings steward folds it
+        // by slug (route c) instead of by key overlap, and coord's
+        // `findings_held_on_at_cap_dossier_head_2d` count can see it.
+        "dossier_slug": "coord-mcp-allowlist-drift",
         "resource_keys": ["qontinui-runner/src-tauri/src/mcp_api.rs"],
     });
     let client = match reqwest::Client::builder()
@@ -12229,8 +12257,10 @@ pub fn create_router(
     crate::util::egress_context::init_process_start();
     // …and start the healthy-state baseline. A count captured mid-episode is a
     // number with nothing to compare it to unless a baseline was already being
-    // emitted BEFORE the episode.
-    crate::util::egress_context::spawn_baseline_logger();
+    // emitted BEFORE the episode. Supervised: a panic restarts it.
+    crate::util::egress_context::spawn_baseline_logger(
+        crate::util::egress_context::BASELINE_INTERVAL,
+    );
 
     // Get dev_logs path for session manager
     let dev_logs_path = get_workspace_paths_internal()
@@ -12416,6 +12446,16 @@ pub fn create_router(
         last_fallback: api_state.vision_last_fallback.clone(),
     });
 
+    // Same seam, same heartbeat, for the renderer-memory watchdog (plan
+    // 2026-06-09-runner-renderer-memory-watchdog-and-twin-slo, Phase 3.1).
+    // The handles come from the watchdog's own process-global state rather than
+    // from `api_state`, because the PRODUCER is the watchdog task — which is
+    // spawned from the same Tauri `setup` hook as this server and may win or
+    // lose that race. `heartbeat_handles()` is safe to call either way: the
+    // handles exist from first touch and read as an honest zero baseline until
+    // the first sample lands.
+    crate::fleet::publish_renderer_memory_handles(crate::renderer_watchdog::heartbeat_handles());
+
     // Register api_state as Tauri-managed so `#[tauri::command]` functions taking
     // `State<'_, Arc<ApiState>>` can resolve it.
     app_handle.manage(api_state.clone());
@@ -12428,7 +12468,11 @@ pub fn create_router(
     app_handle.manage(api_state.supervision_state.clone());
 
     // Spawn the background sweeper that drops rows whose reservation lapsed.
-    crate::mcp::app_registry::spawn_sweeper(api_state.app_registry.clone());
+    // Supervised: a panic restarts it.
+    crate::mcp::app_registry::spawn_sweeper(
+        api_state.app_registry.clone(),
+        crate::mcp::app_registry::SWEEP_INTERVAL,
+    );
 
     // Set up UI Bridge response listener
     // This listens for "ui-bridge-response" events from the React frontend
@@ -13035,13 +13079,12 @@ pub fn create_router(
     // runs when settings.helper_tasks.emit_enabled is on OR the store already
     // has tasks/answers (pausing emission must not pause collection), and is
     // device-JWT-gated — spawning unconditionally adds no always-on traffic
-    // for an opted-out runner with an empty store.
-    {
-        tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-            crate::helper_tasks::poller::run_forever().await;
-        });
-    }
+    // for an opted-out runner with an empty store. Supervised: a panic
+    // restarts it.
+    crate::helper_tasks::poller::spawn_poller(
+        crate::helper_tasks::poller::POLL_START_DELAY,
+        crate::helper_tasks::poller::POLL_INTERVAL,
+    );
 
     // Restore persisted coord-mcp proxy nonces + reconcile session configs to
     // the current bound port (plan 2026-06-13 Phases 3b + 3c, plan 2026-07-07
@@ -13392,8 +13435,8 @@ pub fn create_router(
     // Keep the canonical-generation rung's mirror of qontinui-claude-config
     // fresh (plan 2026-09-03-served-corpus-provenance-at-spawn, Phase 6). A
     // background timer, never a spawn path: registry resolution only READS the
-    // last loaded snapshot.
-    crate::canonical_corpus::start_refresh_loop();
+    // last loaded snapshot. Supervised: a panic restarts it.
+    crate::canonical_corpus::spawn_refresh_loop(crate::canonical_corpus::REFRESH_START_DELAY);
 
     // Phase 3b — the stale-`.coord-mcp-status` sweep, beside the boot heal that
     // runs inside `reconcile_session_configs` above.
@@ -13410,10 +13453,14 @@ pub fn create_router(
             .app_state
             .api_port
             .load(std::sync::atomic::Ordering::Relaxed);
-        crate::coord_mcp::start_stale_breadcrumb_sweep(sweep_port);
+        crate::coord_mcp::spawn_stale_breadcrumb_sweep(
+            sweep_port,
+            crate::coord_mcp::STALE_BREADCRUMB_SWEEP_INTERVAL,
+        );
     }
 
-    // Start zombie task run sweep (detects and cleans up stale "running" tasks)
+    // Start zombie task run sweep (detects and cleans up stale "running" tasks).
+    // Supervised: a panic restarts it.
     {
         let sweep_handle = app_handle.clone();
         let sweep_sm: Arc<crate::claude_session::SessionManager> = app_handle
@@ -13425,22 +13472,23 @@ pub fn create_router(
             .app_state
             .api_port
             .load(std::sync::atomic::Ordering::Relaxed);
-        crate::zombie_sweep::start_zombie_sweep(sweep_pg, sweep_sm, sweep_handle, sweep_port);
+        crate::zombie_sweep::spawn_zombie_sweep(
+            sweep_pg,
+            sweep_sm,
+            crate::zombie_sweep::frontend_notifier(sweep_handle),
+            sweep_port,
+            crate::zombie_sweep::STARTUP_GRACE,
+        );
     }
 
-    // Periodic file registry cleanup (sweep stale entries every 60s)
-    {
-        let cleanup_registry = api_state.app_state.file_registry_manager.clone();
-        let cleanup_db = api_state.app_state.pg_db.clone();
-        tokio::spawn(async move {
-            // Wait for server to fully start
-            tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-            loop {
-                cleanup_registry.cleanup_stale(&cleanup_db).await;
-                tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
-            }
-        });
-    }
+    // Periodic file registry cleanup (sweep stale entries every 60s, after the
+    // server has had 10s to start). Supervised: a panic restarts it.
+    crate::executor::file_registry::spawn_stale_sweep(
+        api_state.app_state.file_registry_manager.clone(),
+        api_state.app_state.pg_db.clone(),
+        crate::executor::file_registry::STALE_SWEEP_START_DELAY,
+        crate::executor::file_registry::STALE_SWEEP_INTERVAL,
+    );
 
     // One-time audit event cleanup based on audit_retention_days setting
     {
@@ -13532,85 +13580,21 @@ pub fn create_router(
     );
 
     // mDNS LAN discovery (if enabled)
-    // Discovers UI Bridge instances advertising themselves on the local network.
-    {
-        let state = api_state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-
-            let mobile_settings = crate::settings::get_mobile_settings();
-            if !mobile_settings.lan_discovery_enabled {
-                tracing::debug!("LAN discovery disabled, skipping mDNS scanner");
-                return;
-            }
-
-            let (event_tx, mut event_rx) =
-                tokio::sync::mpsc::channel::<crate::mcp::discovery::mdns_scanner::MdnsEvent>(32);
+    // Discovers UI Bridge instances advertising themselves on the local network
+    // and registers each as a LAN transport. The closure below runs once, in
+    // the event loop's first run after its start delay; the drain is
+    // supervised (a panic restarts it, draining the same receiver at once),
+    // while the browse thread `scanner.start` spawns is a bare std::thread.
+    crate::mcp::discovery::mdns_scanner::spawn_event_loop(
+        api_state.physical_device_registry.clone(),
+        &crate::settings::get_mobile_settings(),
+        crate::mcp::discovery::mdns_scanner::MDNS_EVENTS_START_DELAY,
+        |event_tx| {
             let scanner = crate::mcp::discovery::mdns_scanner::MdnsScanner::new();
             scanner.start(event_tx);
-
-            // Keep the scanner alive for the duration of the task
-            let _scanner = scanner;
-
-            // Process mDNS discovery events
-            while let Some(event) = event_rx.recv().await {
-                match event {
-                    crate::mcp::discovery::mdns_scanner::MdnsEvent::Discovered(info) => {
-                        if let Some(&addr) = info.addresses.first() {
-                            let socket_addr = std::net::SocketAddr::new(addr, info.port);
-                            tracing::info!(
-                                "mDNS device found: {} at {}",
-                                info.device_id,
-                                socket_addr
-                            );
-
-                            // Register as a LAN transport in the physical device registry.
-                            // We proxy directly to the device's IP/port; no local TCP proxy
-                            // is needed for same-LAN connections.
-                            let now = chrono::Utc::now().timestamp_millis();
-                            // Determine OS from the "platform" TXT record if present
-                            let os = match info
-                                .txt_records
-                                .get("platform")
-                                .map(|s| s.to_lowercase())
-                                .as_deref()
-                            {
-                                Some("ios") | Some("iphone") | Some("ipad") => {
-                                    crate::mcp::transport::DeviceOs::Ios
-                                }
-                                _ => crate::mcp::transport::DeviceOs::Android,
-                            };
-                            let device_info = crate::mcp::physical_device::PhysicalDeviceInfo {
-                                id: info.device_id.clone(),
-                                os,
-                                device_kind: "physical".to_string(),
-                                model: info.txt_records.get("model").cloned(),
-                                app_id: info.txt_records.get("app_id").cloned(),
-                                ui_bridge_version: info.txt_records.get("version").cloned(),
-                                first_seen_at: now,
-                            };
-                            let transport = crate::mcp::physical_device::ActiveTransport {
-                                kind: crate::mcp::transport::TransportKind::Lan,
-                                proxy_url: format!("http://{}", socket_addr),
-                                established_at: now,
-                                last_healthy_at: now,
-                                fail_count: 0,
-                            };
-                            state
-                                .physical_device_registry
-                                .register(device_info, transport)
-                                .await;
-                        }
-                    }
-                    crate::mcp::discovery::mdns_scanner::MdnsEvent::Removed(name) => {
-                        tracing::debug!("mDNS device removed: {}", name);
-                        // The health monitor will evict the transport when health
-                        // checks start failing; no immediate action needed here.
-                    }
-                }
-            }
-        });
-    }
+            scanner
+        },
+    );
 
     // Start cascade event buffer (collects cascade detection events for /cascade/events).
     // Supervised; each run subscribes to the broadcast channel afresh.
@@ -14048,6 +14032,7 @@ pub fn create_router(
         .merge(crate::mcp::agent_tokens::routes())
         .merge(crate::install_effects_producer::routes())
         .merge(crate::session::resume_door::routes())
+        .merge(crate::runner_upgrade::routes::routes())
         .merge(crate::mcp::token_analytics::routes())
         .merge(crate::mcp::otel_status::routes())
         .merge(crate::mcp::container_status::routes())
@@ -14126,6 +14111,12 @@ pub fn create_router(
     // declaration in `mcp/mod.rs`, so a release build has neither.
     #[cfg(debug_assertions)]
     let base_router = base_router.merge(crate::mcp::debug_graceful_exit::routes());
+
+    // Debug-only wire hold (`POST /__debug/terminals/{id}/wire-hold`) for the
+    // A5 reattach acceptance: pauses a remote tab's wire so drift can accrue
+    // before a relay kick. Same cfg gate as its module declaration.
+    #[cfg(debug_assertions)]
+    let base_router = base_router.merge(crate::mcp::debug_wire_hold::routes());
 
     // Canonical JSON 404 for unmatched routes. axum's default fallback returns
     // an empty body with no Content-Type, which both breaks the canonical
@@ -15548,9 +15539,9 @@ mod self_id_chain_tests {
     ///
     /// The fixture is the dangerous window deliberately: the STALE row is the
     /// CONFIRMED one and the fresh row is not, which is precisely the shape
-    /// where the store's `open_authority_key` (`confirmed_at.is_some()`,
-    /// `last_seen_at`, `opened_at`) would rank the WRONG session first. So the
-    /// leg refuses rather than ranks.
+    /// where the store's `open_authority_key`, which ranks confirmation first,
+    /// would rank the WRONG session first. So the leg refuses rather than
+    /// ranks.
     #[test]
     fn terminal_selection_refuses_two_open_rows_on_one_terminal() {
         let mut stale = rec(ANCHOR_A, Some("D:/repo"), 100);
@@ -18122,6 +18113,7 @@ mod coord_mcp_body_gate_tests {
             "coord_inbox",
             "coord_message_status",
             "coord_send_message",
+            "coord_sent_messages",
         ] {
             assert!(coord_mcp_tool_is_allowed(tool), "{tool} must forward");
             assert!(!coord_mcp_withholding_is_deliberate(tool));
@@ -23857,9 +23849,6 @@ mod supervised_workers_health_tests {
     /// moves with them and reads `boot_tasks::spawn_all` instead.
     #[test]
     fn every_create_router_boot_task_is_classified() {
-        const PHASE2: &str = "migration target of plan \
-            2026-11-12-runner-create-router-starts-six-long-lived-loops-unsupervised Phase 2";
-
         // (site, needle in create_router, file under src/, entry fn signature
         // at column 0, worker_supervisor registry name).
         const SUPERVISED: &[(Site, &str, &str, &str, &str)] = &[
@@ -23897,6 +23886,62 @@ mod supervised_workers_health_tests {
                 "mcp/cascade.rs",
                 "pub fn spawn_buffer_task(",
                 "cascade.buffer",
+            ),
+            (
+                Site::Call,
+                "crate::helper_tasks::poller::spawn_poller(",
+                "helper_tasks/poller.rs",
+                "pub fn spawn_poller(",
+                "helper_tasks.poller",
+            ),
+            (
+                Site::Call,
+                "crate::executor::file_registry::spawn_stale_sweep(",
+                "executor/file_registry.rs",
+                "pub fn spawn_stale_sweep(",
+                "file_registry.stale_sweep",
+            ),
+            (
+                Site::Call,
+                "crate::mcp::discovery::mdns_scanner::spawn_event_loop(",
+                "mcp/discovery/mdns_scanner.rs",
+                "pub fn spawn_event_loop<S, G>(",
+                "mdns_scanner.events",
+            ),
+            (
+                Site::Call,
+                "crate::util::egress_context::spawn_baseline_logger(",
+                "util/egress_context.rs",
+                "pub(crate) fn spawn_baseline_logger(",
+                "egress_context.baseline_logger",
+            ),
+            (
+                Site::Call,
+                "crate::mcp::app_registry::spawn_sweeper(",
+                "mcp/app_registry.rs",
+                "pub fn spawn_sweeper(",
+                "app_registry.sweeper",
+            ),
+            (
+                Site::Call,
+                "crate::canonical_corpus::spawn_refresh_loop(",
+                "canonical_corpus.rs",
+                "pub(crate) fn spawn_refresh_loop(",
+                "canonical_corpus.refresh_loop",
+            ),
+            (
+                Site::Call,
+                "crate::coord_mcp::spawn_stale_breadcrumb_sweep(",
+                "coord_mcp.rs",
+                "pub(crate) fn spawn_stale_breadcrumb_sweep(",
+                "coord_mcp.stale_breadcrumb_sweep",
+            ),
+            (
+                Site::Call,
+                "crate::zombie_sweep::spawn_zombie_sweep(",
+                "zombie_sweep.rs",
+                "pub fn spawn_zombie_sweep(",
+                "zombie_sweep.task_run_sweep",
             ),
         ];
         // (site, needle, reason).
@@ -24024,63 +24069,15 @@ mod supervised_workers_health_tests {
         // still on a bare spawn: a panic ends them silently.
         const DEFERRED: &[(Site, &str, &str, &str)] = &[
             (
-                Site::Spawn,
-                "crate::helper_tasks::poller::run_forever()",
-                "helper_tasks.poller",
-                PHASE2,
-            ),
-            (
-                Site::Spawn,
-                "cleanup_registry.cleanup_stale(&cleanup_db)",
-                "file_registry.stale_sweep",
-                PHASE2,
-            ),
-            (
-                Site::Spawn,
-                "crate::mcp::discovery::mdns_scanner::MdnsScanner::new()",
-                "mdns_scanner.events",
-                PHASE2,
-            ),
-            (
                 Site::Call,
                 "scanner.start(event_tx)",
                 "mdns_scanner.browse_thread",
                 "MdnsScanner::start spawns a bare std::thread that drains the mdns-sd browse \
                  receiver into event_tx for the life of the process; a panic in it ends LAN \
-                 discovery silently (event_tx drops with it, so the mdns_scanner.events task \
-                 then returns too). \
+                 discovery silently (event_tx drops with it, so the supervised \
+                 mdns_scanner.events run then returns and reads `exited`). \
                  worker_supervisor supervises tokio tasks, not threads, so this needs its own \
                  design — not one-shot, not supervised",
-            ),
-            (
-                Site::Call,
-                "crate::util::egress_context::spawn_baseline_logger()",
-                "egress_context.baseline_logger",
-                PHASE2,
-            ),
-            (
-                Site::Call,
-                "crate::mcp::app_registry::spawn_sweeper(",
-                "app_registry.sweeper",
-                PHASE2,
-            ),
-            (
-                Site::Call,
-                "crate::canonical_corpus::start_refresh_loop()",
-                "canonical_corpus.refresh_loop",
-                PHASE2,
-            ),
-            (
-                Site::Call,
-                "crate::coord_mcp::start_stale_breadcrumb_sweep(",
-                "coord_mcp.stale_breadcrumb_sweep",
-                PHASE2,
-            ),
-            (
-                Site::Call,
-                "crate::zombie_sweep::start_zombie_sweep(",
-                "zombie_sweep.task_run_sweep",
-                PHASE2,
             ),
             (
                 Site::Spawn,
@@ -24282,7 +24279,8 @@ mod supervised_workers_health_tests {
         for (_, needle, file, signature, name) in SUPERVISED {
             let fn_name = signature
                 .trim_start_matches("pub fn ")
-                .split('(')
+                .trim_start_matches("pub(crate) fn ")
+                .split(['(', '<'])
                 .next()
                 .unwrap_or_default();
             if !needle.ends_with(&format!("{fn_name}(")) {

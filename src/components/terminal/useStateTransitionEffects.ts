@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { deliverApprovals } from "./approveAll";
+import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
 import { evaluateTransitions } from "./transitionAutomation";
 import { instanceStorage } from "@/lib/instance-storage";
 import type { SessionState } from "./useZoneLayout";
@@ -20,7 +20,7 @@ export interface UseStateTransitionEffectsParams {
    * `2026-07-28-runner-many-sessions-performance` §0 A1).
    */
   getLastOutputLines: (tabId: string) => string[];
-  terminalRefs: Map<string, React.RefObject<{ writeToTerminal: (data: string) => void } | null>>;
+  terminalRefs: Map<string, React.RefObject<ApprovalWriteTarget | null>>;
   stateEntryTimeRef: React.MutableRefObject<Record<string, number>>;
   stateTimeAccumRef: React.MutableRefObject<Record<SessionState, number>>;
   setFocusedZone: (z: number) => void;
@@ -188,8 +188,7 @@ export function useStateTransitionEffects(
     // Dwell-time accounting + history, in observation order.
     for (const change of stateChanges) {
       if (change.from && stateEntryTimeRef.current[change.tabId]) {
-        stateTimeAccumRef.current[change.from] +=
-          now - stateEntryTimeRef.current[change.tabId];
+        stateTimeAccumRef.current[change.from] += now - stateEntryTimeRef.current[change.tabId];
       }
       stateEntryTimeRef.current[change.tabId] = now;
 
@@ -254,7 +253,9 @@ export function useStateTransitionEffects(
     // is still waiting.
     for (const tabId of approvals) {
       const tab = tabs.find((t) => t.id === tabId);
-      void deliverApprovals([tabId], terminalRefs, "y\r").then((report) => {
+      // `auto_approve`: the rule answered, not a person — the runner records
+      // no operator input for it.
+      void deliverApprovals([tabId], terminalRefs, "y\r", "auto_approve").then((report) => {
         if (report.delivered === 0) return;
         setAutoApproveCount((c) => c + report.delivered);
         addHistoryEvent("Auto-approved", tab?.title ?? tabId, undefined, "#9ece6a");

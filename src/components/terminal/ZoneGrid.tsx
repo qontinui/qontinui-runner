@@ -780,10 +780,10 @@ function ZoneGridInner({
               // Route through writeToTerminalById so approving from a
               // virtualized (unmounted) zone falls back to `terminal_write`
               // instead of silently no-op'ing on a missing instance ref.
-              if (cmTab) writeToTerminalById(terminalRefs, cmTab.id, "y\r");
+              if (cmTab) writeToTerminalById(terminalRefs, cmTab.id, "y\r", "operator_action");
             }}
             onReject={() => {
-              if (cmTab) writeToTerminalById(terminalRefs, cmTab.id, "n\r");
+              if (cmTab) writeToTerminalById(terminalRefs, cmTab.id, "n\r", "operator_action");
             }}
             onSwap={(targetZone) => {
               if (cmTab && onAssignTab) {

@@ -67,6 +67,10 @@
 //!   bootstrap — see [`gate_registration_outcome`].
 //! - `event_kind = "finding_posted"` → `POST /coord/agent-findings` with the
 //!   payload forwarded verbatim. Best-effort.
+//! - `event_kind = "gate_continuation_outcome"` → `POST /coord/gates/:gate_id/
+//!   continuation-consumed` with the OUTCOME-shape body
+//!   ([`super::continuation_outcome_outbox`]). NOT best-effort and exempt from
+//!   quarantine ([`is_quarantine_exempt_kind`]): retried until coord answers.
 //!
 //! ## Idempotency
 //!
@@ -269,6 +273,13 @@ struct CoordSyncInner {
     /// ([`super::coord_identity`]) reads it to restore a refused re-key. A
     /// shared read, never a callback from the drain into the registry.
     rekeys: Arc<super::coord_identity::RekeyLedger>,
+    /// Whether this device can present a credential for a given tenant — the
+    /// gate that decides whether a body may DECLARE its session's tenant.
+    ///
+    /// A field rather than a direct call so it is injectable: the production
+    /// value reads the real credential store, and a test can pin it without a
+    /// store on disk (plan `2026-09-03-runner-tests-read-ambient-machine-state`).
+    binding_check: fn(&Uuid) -> bool,
 }
 
 /// Boxed `finished`-ACK callback (see `CoordSyncInner::finished_ack_observer`).
@@ -332,19 +343,39 @@ impl CoordSync {
                 )),
                 held: Mutex::new(HashSet::new()),
                 rekeys: Arc::default(),
+                // Cached: this is asked once per outbox RECORD.
+                binding_check: crate::auth::device_holds_usable_binding_cached,
             }),
         }
     }
 
-    /// Test-only constructor. Pins the coord URL and runs heartbeats on
-    /// the millisecond cadence the tests need without polluting global
-    /// env vars.
+    /// Test-only constructor. Pins the coord URL, runs heartbeats on the
+    /// millisecond cadence the tests need without polluting global env vars,
+    /// and answers the binding gate with "this device can present every
+    /// tenant" — the right DEFAULT for a suite that asserts on tenant PLUMBING
+    /// (which id reaches which body/slot), not on the gate. A test box has no
+    /// credential store, so the real predicate would answer `false` for every
+    /// synthetic id. Use [`CoordSync::new_for_test_with_binding_check`] to
+    /// drive the gate.
     #[cfg(test)]
     pub fn new_for_test(
         outbox: Arc<OutboxWriter>,
         coord_url: String,
         heartbeat: Duration,
         stale: Duration,
+    ) -> Self {
+        Self::new_for_test_with_binding_check(outbox, coord_url, heartbeat, stale, |_| true)
+    }
+
+    /// [`CoordSync::new_for_test`] with the binding gate pinned explicitly —
+    /// for the tests that are ABOUT the gate.
+    #[cfg(test)]
+    pub fn new_for_test_with_binding_check(
+        outbox: Arc<OutboxWriter>,
+        coord_url: String,
+        heartbeat: Duration,
+        stale: Duration,
+        binding_check: fn(&Uuid) -> bool,
     ) -> Self {
         Self {
             inner: Arc::new(CoordSyncInner {
@@ -368,6 +399,7 @@ impl CoordSync {
                 outside_observer: None,
                 held: Mutex::new(HashSet::new()),
                 rekeys: Arc::default(),
+                binding_check,
             }),
         }
     }
@@ -553,7 +585,9 @@ impl CoordSync {
         timeout: Duration,
     ) -> Result<(), CoordRegistrationFailure> {
         let failure = match tokio::time::timeout(timeout, push_record(&self.inner, rec)).await {
-            Ok(PushOutcome::Acked) => {
+            // Only a `started` row comes here, so an `operator_input` answer
+            // cannot; it would leave the queue as any accepted row does.
+            Ok(PushOutcome::Acked | PushOutcome::AckedOperatorInput(_)) => {
                 if let Err(e) = self.inner.outbox.ack(&[(rec.session_id, rec.seq)]) {
                     // Coord HAS the row, so the confirmation stands; the drain
                     // will replay it once the hold drops.
@@ -892,7 +926,19 @@ pub(crate) fn session_outbox_health_json() -> JsonValue {
         .lock()
         .map(|h| h.clone())
         .unwrap_or_default();
-    render_session_outbox_health(&snapshot)
+    let mut block = render_session_outbox_health(&snapshot);
+    // The gate-continuation outcome rows' own count and ceiling, read live
+    // from the store: they are exempt from the cap trim, so nothing else
+    // bounds them (plan
+    // 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume).
+    if let Some(obj) = block.as_object_mut() {
+        let store = super::continuation_outcome_outbox::global();
+        obj.insert(
+            "continuationOutcomes".into(),
+            super::continuation_outcome_outbox::health_json(store.as_deref()),
+        );
+    }
+    block
 }
 
 /// Render one `sessionOutbox` block from an explicit snapshot (so a test can
@@ -1356,6 +1402,38 @@ pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
         .unwrap_or_else(|| "rate limited".to_string())
 }
 
+/// The ONE scope a `commit_report` push both presents and names in its
+/// `X-Qontinui-Tenant-Id` header: the session's scope, except that an
+/// `Unresolved` session is backfilled from the machine pin through
+/// [`crate::auth::TenantScope::or_device_default`]'s rule — only on a
+/// single-bound device, and only when this device can present the pin's
+/// credential. Returning the scope (not just the header tenant) is what keeps
+/// the BACKFILLED header and the bearer from disagreeing: a backfilled
+/// `Owned(pin)` presents pin's own slot, the one `device_is_bound_to` checked.
+///
+/// A session's OWN `Owned(t)` arrives here already gated: the scope comes from
+/// [`record_session_tenant`], which builds it with
+/// [`crate::auth::TenantScope::for_bound_session`], so a session whose slot is
+/// dead is `Unbacked` (declares nothing, presents nothing) before it reaches
+/// this function.
+///
+/// Every input injected so the rule is testable without touching
+/// `machine.json`, `paired_user.json` or the credential store; the pin and
+/// the binding count are read only on the `Unresolved` arm.
+fn commit_report_scope(
+    scope: crate::auth::TenantScope,
+    machine_pin: impl FnOnce() -> Option<Uuid>,
+    binding_count: impl FnOnce() -> usize,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> crate::auth::TenantScope {
+    match scope {
+        crate::auth::TenantScope::Unresolved => {
+            scope.or_device_default_with_count(machine_pin(), binding_count(), device_is_bound_to)
+        }
+        other => other,
+    }
+}
+
 /// Kinds drained under the BEST-EFFORT posture: a transport failure skips the
 /// record instead of breaking the batch, and the record is Ack-dropped once
 /// [`BEST_EFFORT_MAX_ATTEMPTS`] is spent.
@@ -1363,9 +1441,10 @@ pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
 /// All these are coord writes that are NOT session lifecycle events — a
 /// helper task, the two closeout kinds from plan
 /// `2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline`, an
-/// agent-notification, and an operator touch (plan
+/// agent-notification, an operator touch (plan
 /// `2026-08-27-operator-touch-observation-runner-emitter` §2c: "Emit is
-/// best-effort and must never block or slow a session"). Stalling a
+/// best-effort and must never block or slow a session"), and an operator
+/// input (watching the keyboard must never cost it). Stalling a
 /// session's `started`/`closed` behind any of them would be worse than
 /// losing one of them, which is exactly the trade the posture encodes.
 fn is_best_effort_kind(kind: &str) -> bool {
@@ -1374,6 +1453,47 @@ fn is_best_effort_kind(kind: &str) -> bool {
         || kind == SessionEventKind::FindingPosted.as_str()
         || kind == SessionEventKind::AgentNotification.as_str()
         || kind == SessionEventKind::OperatorTouch.as_str()
+        || kind == SessionEventKind::OperatorInput.as_str()
+}
+
+/// The fate of a dropped `operator_input` row, for `/health`
+/// `operatorInput.delivery` (`None` for every other kind): the emitter's own
+/// `emitted` stops at the outbox, so a drop here is otherwise invisible.
+/// `drain_tick` counts it once the ACK lands.
+fn operator_input_fate(
+    rec: &OutboxRecord,
+    fate: crate::terminal::operator_input::Delivery,
+) -> Option<crate::terminal::operator_input::Delivery> {
+    (rec.event_kind == SessionEventKind::OperatorInput.as_str()).then_some(fate)
+}
+
+/// Kinds whose failures never count toward
+/// [`QUARANTINE_AFTER_SERVING_FAILURES`]: their lane backs off and retries for
+/// as long as coord keeps failing it, however many OTHER rows coord takes
+/// meanwhile.
+///
+/// Only `gate_continuation_outcome` (plan
+/// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
+/// Phase 2). A partial brownout — 500 on the consume route while coord serves
+/// session rows — is exactly the 2026-10-22 shape, and quarantining the lane
+/// there would turn a durable consume record back into a fire-few one. Each
+/// lane is ONE gate, so a lane that keeps failing blocks only that gate.
+///
+/// Only a confirmed 2xx or a content refusal (400/404/409/422) ends such a
+/// row. A request-level 4xx (401, 403, 408, any other 4xx but 429) is retried
+/// and logged at ERROR, bounded only by the lane's 60 s backoff ceiling — so a
+/// broken credential keeps such a row retrying until someone fixes it, by
+/// design, rather than dropping the only record of a consume.
+fn is_quarantine_exempt_kind(kind: &str) -> bool {
+    kind == SessionEventKind::GateContinuationOutcome.as_str()
+}
+
+/// A retried request-level 4xx (anything 4xx but 429) on an
+/// [`is_quarantine_exempt_kind`] row. Its retry is about the request — the
+/// device credential, a proxy — not about whether coord is serving, so it must
+/// not trip the tick-wide abort that puts the whole drain on outage backoff.
+fn is_exempt_request_refusal(kind: &str, status: Option<u16>) -> bool {
+    is_quarantine_exempt_kind(kind) && status.is_some_and(|s| (400..500).contains(&s) && s != 429)
 }
 
 /// How many per-session push chains run at once (plan
@@ -1398,12 +1518,13 @@ struct ChainOutcome {
     /// whether another session's failure counts toward quarantine) and
     /// `/health` `lastAckAt`. `succeeded` also holds rows ACK-dropped after a
     /// spent best-effort budget or a 4xx, and those say nothing about whether
-    /// coord is up. An unconfirmed `finished` answer does NOT set this: coord
-    /// answered without applying the write, so it took nothing.
+    /// coord is up. An unconfirmed `finished` answer does NOT set this, nor
+    /// does an `operator_input` answer that stored nothing: coord answered
+    /// without applying the write, so it took nothing.
     acked_by_coord: bool,
     /// Coord ANSWERED at least one request of this chain — every case that sets
-    /// [`Self::acked_by_coord`], plus an unconfirmed `finished` answer. Moves
-    /// only the reachability signals: no outage verdict for the tick, and
+    /// [`Self::acked_by_coord`], plus those two answers. Moves only the
+    /// reachability signals: no outage verdict for the tick, and
     /// `has_been_online`.
     answered_by_coord: bool,
     /// Updated best-effort attempt counters for this session's records.
@@ -1423,6 +1544,10 @@ struct ChainOutcome {
     /// ACK-dropped after a failed push (one entry per row, also in
     /// `succeeded`). Counted by the tick once the ACK lands.
     heartbeat_failure_drops: Vec<&'static str>,
+    /// What became of each `operator_input` row this chain ACKs: coord's 2xx
+    /// answer, a 4xx refusal, or a spent best-effort budget. Counted by the
+    /// tick once the ACK lands, like `heartbeat_failure_drops`.
+    operator_input_fates: Vec<crate::terminal::operator_input::Delivery>,
     /// A quarantined session's keep-alive heartbeat chain: it never touches the
     /// session's retry/quarantine state (set by the caller).
     keepalive: bool,
@@ -1457,6 +1582,7 @@ async fn push_chain(
         blocked_row: None,
         aborted: false,
         heartbeat_failure_drops: Vec::new(),
+        operator_input_fates: Vec::new(),
         keepalive: false,
     };
 
@@ -1473,6 +1599,35 @@ async fn push_chain(
                 out.succeeded.push((rec.session_id, rec.seq));
                 out.cleared.push((rec.session_id, rec.seq));
                 notify_finished_ack(&inner, &rec);
+            }
+            PushOutcome::AckedOperatorInput(fate) => {
+                // Coord answered. Only a row it took is serving evidence; a
+                // `recorded: false` answer is coord unable to write.
+                out.answered_by_coord = true;
+                out.acked_by_coord |= fate.coord_took_it();
+                let key = (rec.session_id, rec.seq);
+                if fate.retry_may_store() {
+                    // A database blip can clear: the best-effort budget a 5xx
+                    // gets, without its outage verdict. Three attempts, one
+                    // busy tick apart, cover about two seconds; a longer
+                    // outage drops the row, counted as lost.
+                    let tries = attempts.entry(key).or_insert(0);
+                    *tries += 1;
+                    if *tries < BEST_EFFORT_MAX_ATTEMPTS {
+                        tracing::warn!(
+                            session = %rec.session_id,
+                            seq = rec.seq,
+                            attempt = *tries,
+                            "coord_sync: coord could not reach its database for an \
+                             operator-input row — will retry"
+                        );
+                        continue;
+                    }
+                    attempts.remove(&key);
+                }
+                out.succeeded.push(key);
+                out.cleared.push(key);
+                out.operator_input_fates.push(fate);
             }
             PushOutcome::Conflict { row } => {
                 out.acked_by_coord = true;
@@ -1517,6 +1672,10 @@ async fn push_chain(
                             "coord_sync: best-effort push failed {BEST_EFFORT_MAX_ATTEMPTS} \
                              time(s) — dropping"
                         );
+                        out.operator_input_fates.extend(operator_input_fate(
+                            &rec,
+                            crate::terminal::operator_input::Delivery::DroppedAfterRetries,
+                        ));
                         out.succeeded.push(key);
                         out.cleared.push(key);
                         attempts.remove(&key);
@@ -1622,7 +1781,12 @@ async fn push_chain(
                 out.blocked_row = Some(rec.clone());
                 // Stop THIS chain — preserves (session, seq) order on retry.
                 // The unACKed tail stays in the file for a later tick.
-                if trip_abort {
+                //
+                // A request-level 4xx (401/403/408/…) on a quarantine-exempt
+                // row is retried, but it is about the credential, not about
+                // coord being up — so it never trips the tick-wide abort, and
+                // never puts the whole drain on the outage backoff.
+                if trip_abort && !is_exempt_request_refusal(&rec.event_kind, fail_status) {
                     abort.store(true, Ordering::Relaxed);
                 }
                 break;
@@ -1646,6 +1810,10 @@ async fn push_chain(
                     body = %snippet(&reason),
                     "coord_sync: coord refused the row (4xx) — ACK-dropping it locally"
                 );
+                out.operator_input_fates.extend(operator_input_fate(
+                    &rec,
+                    crate::terminal::operator_input::Delivery::Refused,
+                ));
                 out.succeeded.push((rec.session_id, rec.seq));
                 out.cleared.push((rec.session_id, rec.seq));
                 if rec.event_kind == SessionEventKind::Heartbeat.as_str() {
@@ -1922,6 +2090,14 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         if held.contains(&rec.session_id) {
             continue;
         }
+        // A gate continuation's consume outcome being posted DIRECTLY right
+        // now (plan 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+        // Phase 2): its lane sits this tick out, so the same row is never on
+        // the wire twice. Checked after the snapshot; the hold is taken before
+        // the row is appended, so a row in the snapshot is still held or done.
+        if super::continuation_outcome_outbox::lane_held_by_direct_post(rec.session_id) {
+            continue;
+        }
         // A front-eligible session's heartbeats are placed above.
         if is_front_candidate(state, &rec) {
             continue; // in `front_heartbeat` (newest) or superseded
@@ -2007,6 +2183,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     let mut answered = false;
     let mut blocked: Vec<(Uuid, String, Option<OutboxRecord>)> = Vec::new();
     let mut heartbeat_failure_drops: Vec<&'static str> = Vec::new();
+    let mut operator_input_fates: Vec<crate::terminal::operator_input::Delivery> = Vec::new();
     for outcome in outcomes {
         // A keep-alive heartbeat is never serving evidence. `ack_ticks` is ONE
         // counter across sessions, so a held session's own keep-alive would
@@ -2021,6 +2198,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         took_any |= outcome.acked_by_coord;
         answered |= outcome.acked_by_coord || outcome.answered_by_coord;
         heartbeat_failure_drops.extend(outcome.heartbeat_failure_drops);
+        operator_input_fates.extend(outcome.operator_input_fates);
         succeeded.extend(outcome.succeeded);
         had_transport_error |= outcome.had_transport_error;
         for (key, attempts) in outcome.attempts {
@@ -2091,7 +2269,13 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         // An unconfirmed finish has its own bound (below): it never counts
         // toward the whole-session quarantine either.
         let unconfirmed = fail_kind == super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_KIND;
-        if serving && !rate_limited && !unconfirmed {
+        // An `is_quarantine_exempt_kind` row (a gate continuation's consume
+        // outcome) keeps its backoff but never earns quarantine: it is the only
+        // record of a consume, so it retries for as long as coord fails it.
+        let quarantine_exempt = blocked_row
+            .as_ref()
+            .is_some_and(|r| is_quarantine_exempt_kind(&r.event_kind));
+        if serving && !rate_limited && !unconfirmed && !quarantine_exempt {
             entry.serving_failures += 1;
         }
         entry.next_attempt_at = now + SessionRetry::backoff(entry.failures);
@@ -2199,6 +2383,9 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
                         by_kind = ?heartbeats_dropped_on_failure_by_kind,
                         "coord_sync: dropped heartbeat rows after a failed push"
                     );
+                }
+                for fate in operator_input_fates {
+                    crate::terminal::operator_input::note_delivery(fate);
                 }
             }
             Err(e) => tracing::warn!(error = %e, "coord_sync: ack write failed"),
@@ -2327,6 +2514,10 @@ fn notify_finished_unconfirmed(inner: &CoordSyncInner, rec: &OutboxRecord) {
 enum PushOutcome {
     /// Coord accepted the row (2xx).
     Acked,
+    /// Coord answered an `operator_input` row with a 2xx, and its body said
+    /// this about the row. Counted by `drain_tick` once the outbox ACK lands,
+    /// so a row re-pushed after a failed ACK is never counted twice.
+    AckedOperatorInput(crate::terminal::operator_input::Delivery),
     /// Coord returned 409 on `POST /sessions` — a peer holds the row.
     /// The runner flips the session to `PendingResolution` and surfaces
     /// the conflict to the frontend.
@@ -2472,9 +2663,25 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // POST /sessions with the full create body. The runner
             // already stamped the row's id + intent into the payload at
             // session start; we just forward it.
-            let body = rebuild_create_body(rec);
+            //
+            // The body's declared tenant is GATED by the same scope that
+            // selects the bearer (`gate_create_body_tenant`), so a body never
+            // names a tenant this request cannot authenticate as. It does NOT
+            // fail closed: deferring `started` sets the shared abort flag for
+            // every other session's chain and never clears on a runner holding
+            // no binding for the tenant, so an unpresentable tenant is sent as
+            // coord's nil resolve-server-side signal instead.
+            let mut body = rebuild_create_body(rec);
+            // ONE effective scope for both halves: the bearer is attached with
+            // the very scope the declaration was judged against.
+            let effective = gate_create_body_tenant(
+                &mut body,
+                scope,
+                &inner.binding_check,
+                crate::auth::device_binding_count(),
+            );
             let url = format!("{base}/sessions");
-            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), scope)
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), effective)
                 .send()
                 .await
         }
@@ -2718,6 +2925,47 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 Err(e) => PushOutcome::Transport(transport_error(&e)),
             };
         }
+        "gate_continuation_outcome" => {
+            // A gate continuation's consume OUTCOME (plan
+            // 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+            // Phase 2). The row is written AHEAD of every durable outcome post
+            // and ACKed by that post's direct answer or, failing that, here. POST /coord/gates/{gate_id}/continuation-consumed with
+            // the OUTCOME-shape body, under the DEVICE credential (the lane is
+            // synthetic, so `scope` above is `Unresolved` and is not used).
+            //
+            // ⚠️ THIS ARM IS LOAD-BEARING. On the SpawnDespiteClaimError path
+            // the queued `spawned` is the ONLY record of the consume; without
+            // the arm the `other` catch-all would ACK and drop it and coord
+            // would later expire live work as never-run. Not best-effort, and
+            // exempt from the serving-failure quarantine
+            // (`is_quarantine_exempt_kind`).
+            return match super::continuation_outcome_outbox::push(&inner.http, base, rec).await {
+                super::continuation_outcome_outbox::ReplayVerdict::Acked => PushOutcome::Acked,
+                super::continuation_outcome_outbox::ReplayVerdict::Retry(e) => {
+                    PushOutcome::Transport(e)
+                }
+                super::continuation_outcome_outbox::ReplayVerdict::Drop(e) => {
+                    PushOutcome::PermanentFailure(e)
+                }
+            };
+        }
+        "operator_input" => {
+            // The payload `crate::terminal::operator_input` built, sent
+            // VERBATIM: it carries the idempotency key and the harness session
+            // id coord attributes the row by; coord takes tenant and device
+            // from the JWT. Best-effort: a 422 is ACK-dropped, never blocking
+            // lifecycle rows. coord fails OPEN, so the 2xx ladder reads its
+            // `recorded` answer.
+            //
+            // ⚠️ LOAD-BEARING, as "operator_touch" above: without this arm the
+            // kind falls to the catch-all and is ACK-dropped, and every
+            // operator-hour reads a clean, wrong zero
+            // (`every_session_outbox_kind_has_a_dispatch_arm`).
+            let url = format!("{base}/coord/sessions/operator-input");
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&rec.payload), scope)
+                .send()
+                .await
+        }
         "agent_notification" => {
             // Sensitive-action notification (plan
             // 2026-09-18-notifications-are-agent-actions-and-alerts-are-agent-work,
@@ -2733,16 +2981,25 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // resolves the session server-side from (repo, branch). Tenant
             // comes from the X-Qontinui-Tenant-Id header (post_device_register
             // posture) — Phase 8b: the OWNING SESSION's binding wins; the
-            // machine.json default only backfills tenant-less legacy rows.
+            // machine.json default only backfills an `Unresolved` session, and
+            // only through `or_device_default`: on a single-bound device, and
+            // only when this device can present the default's credential. The
+            // raw pin used to backfill here, which on a multi-bound device (no
+            // bearer is sent for `Unresolved`) or for an unbacked pin sent an
+            // UNAUTHENTICATED report naming a tenant in its header —
+            // `/coord/commits/report` is on coord's anonymous-mutating census.
             let url = format!("{base}/coord/commits/report");
+            let scope = commit_report_scope(
+                scope,
+                || crate::session::tenant_pin::resolve_tenant_pin().pinned(),
+                crate::auth::device_binding_count,
+                &crate::auth::device_holds_usable_binding,
+            );
             let mut rb = crate::auth::attach_device_auth_for(
                 inner.http.post(&url).json(&rec.payload),
                 scope,
             );
-            if let Some(tid) = scope
-                .declared_tenant()
-                .or_else(|| crate::session::tenant_pin::resolve_tenant_pin().pinned())
-            {
+            if let Some(tid) = scope.declared_tenant() {
                 rb = rb.header("X-Qontinui-Tenant-Id", tid.to_string());
             }
             rb.send().await
@@ -2891,6 +3148,15 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                             PushOutcome::PermanentFailure(format!("{status}: {}", snippet(&body)))
                         }
                     };
+                }
+                if kind == "operator_input" {
+                    // A 2xx is not a stored row: coord answers 200 with
+                    // `recorded: false` for every database outcome it fails
+                    // open on. `push_chain` decides what each answer costs.
+                    let answer = resp.json::<JsonValue>().await.unwrap_or(JsonValue::Null);
+                    return PushOutcome::AckedOperatorInput(
+                        crate::terminal::operator_input::delivery_of_answer(&answer),
+                    );
                 }
                 drain_body(resp).await;
                 // `landed` moves ONLY here — coord accepted the id.
@@ -3182,8 +3448,12 @@ fn record_session_tenant(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> Ten
         .or_else(|| rec.payload.get("tenant_id"))
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s.trim()).ok());
-    if let Some(t) = from_payload {
-        return TenantScope::Owned(t);
+    if from_payload.is_some() {
+        // GATED for the same reason the registry arm below is: this scope both
+        // selects the bearer and (on `started`) decides what the body may
+        // declare, so a tenant this device cannot present must not become a
+        // declared tenant on an unauthenticated request.
+        return TenantScope::for_bound_session(from_payload, &inner.binding_check);
     }
     session_tenant_by_id(inner, rec.session_id)
 }
@@ -3199,7 +3469,7 @@ fn record_session_tenant(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> Ten
 /// [`TenantScope::Device`]: a session row HAS an owning tenant, so failing to
 /// find it is a failure, and the D2 degrade is what should decide the outcome.
 fn session_tenant_by_id(inner: &Arc<CoordSyncInner>, session_id: Uuid) -> TenantScope {
-    TenantScope::for_session(
+    TenantScope::for_bound_session(
         inner
             .registry
             .lock()
@@ -3208,6 +3478,7 @@ fn session_tenant_by_id(inner: &Arc<CoordSyncInner>, session_id: Uuid) -> Tenant
             .and_then(Weak::upgrade)
             .and_then(|reg| reg.describe_by_id(session_id).ok())
             .and_then(|d| d.intent.tenant_id),
+        &inner.binding_check,
     )
 }
 
@@ -3773,6 +4044,69 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
     body
 }
 
+/// Gate the tenant a `POST /sessions` body DECLARES against the scope whose
+/// bearer the request carries (plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-binding-gate`).
+///
+/// [`rebuild_create_body`] fills the body's `tenant_id` from the intent, the
+/// payload, or the machine pin. That value is kept only when the request can
+/// present it:
+///
+/// - the scope is `Owned(t)` for that same tenant (already gated by
+///   [`TenantScope::for_bound_session`] in [`record_session_tenant`]); or
+/// - the scope is `Unresolved` and [`TenantScope::or_device_default`] would
+///   present that tenant — a SINGLE-bound device whose default it is, backed by
+///   a usable credential (the machine-pin fill on a single-tenant box).
+///
+/// Anything else — an `Unbacked` owner, a multi-bound device with no
+/// resolved owner — becomes coord's nil resolve-server-side signal. An
+/// explicit JSON `null` (a session whose tenant was deliberately withheld)
+/// is left alone.
+///
+/// Returns the scope the caller must attach the bearer with: the scope the
+/// kept declaration was judged against (so "declares t" implies "presents
+/// t" by construction), else the original scope.
+fn gate_create_body_tenant(
+    body: &mut JsonValue,
+    scope: TenantScope,
+    binding_check: &dyn Fn(&Uuid) -> bool,
+    binding_count: usize,
+) -> TenantScope {
+    let Some(named) = body
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .filter(|t| !t.is_nil())
+    else {
+        return scope;
+    };
+    // `Ok` keeps the declaration (and presents that scope); `Err` drops it to
+    // nil and presents the carried scope instead.
+    let effective = match scope {
+        TenantScope::Owned(t) if t == named => Ok(scope),
+        TenantScope::Unresolved => {
+            match scope.or_device_default_with_count(Some(named), binding_count, binding_check) {
+                owned @ TenantScope::Owned(t) if t == named => Ok(owned),
+                // The pin is KNOWN and this device cannot present it: keep the
+                // `Unbacked` so the bearer presents nothing, exactly as
+                // `commit_report_scope` does for the same session. Falling
+                // back to `Unresolved` would let D2's single-bound arm present
+                // the default binding for a row whose tenant is someone else.
+                unbacked @ TenantScope::Unbacked(_) => Err(unbacked),
+                _ => Err(scope),
+            }
+        }
+        _ => Err(scope),
+    };
+    match effective {
+        Ok(effective) => effective,
+        Err(carried) => {
+            body["tenant_id"] = JsonValue::String(Uuid::nil().to_string());
+            carried
+        }
+    }
+}
+
 /// The `POST /sessions` body the drain would send for `rec` — the wire body a
 /// test asserts on, so a tenant the payload omits is seen as what the drain
 /// FILLS rather than as an absent key.
@@ -4185,6 +4519,57 @@ mod tests {
     use super::*;
     use crate::session::transport::{DynTransport, Transport, TransportError, TransportHandle};
 
+    /// `commit_report` presents and names ONE scope: the machine pin
+    /// backfills an `Unresolved` session only on a single-bound device whose
+    /// credential store holds the pin — and then as `Owned(pin)`, so the bearer
+    /// is pin's own slot — while the session's own tenant wins whenever it is
+    /// declared, without reading the pin or the binding count.
+    #[test]
+    fn commit_report_backfills_the_pin_only_when_presentable_and_single_bound() {
+        let pin = Uuid::from_u128(0xA1);
+        let session = Uuid::from_u128(0xB2);
+        let bound = |t: &Uuid| *t == pin;
+        let unbound = |_: &Uuid| false;
+        let no_pin_read = || -> Option<Uuid> { panic!("pin read off the Unresolved arm") };
+        let no_count_read = || -> usize { panic!("binding count read off the Unresolved arm") };
+
+        // The session's own tenant wins; neither the pin nor the count is read.
+        assert_eq!(
+            commit_report_scope(
+                TenantScope::Owned(session),
+                no_pin_read,
+                no_count_read,
+                &bound
+            ),
+            TenantScope::Owned(session)
+        );
+        // Single-bound, pin presentable: the pin is both named AND presented.
+        let backfilled = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &bound);
+        assert_eq!(backfilled, TenantScope::Owned(pin));
+        assert_eq!(backfilled.declared_tenant(), Some(pin));
+        // Single-bound, pin NOT presentable: `Unbacked` — nothing named and
+        // nothing presented (not the D2 default slot `Unresolved` would send).
+        let unbacked = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &unbound);
+        assert_eq!(unbacked, TenantScope::Unbacked(pin));
+        assert_eq!(unbacked.declared_tenant(), None);
+        // Multi-bound: stays `Unresolved` — no bearer is sent, nothing named.
+        assert_eq!(
+            commit_report_scope(TenantScope::Unresolved, || Some(pin), || 2, &bound),
+            TenantScope::Unresolved
+        );
+        // No pin, single-bound: `Device` — the default slot, nothing named
+        // (the single-tenant shape, unchanged).
+        assert_eq!(
+            commit_report_scope(TenantScope::Unresolved, || None, || 1, &bound),
+            TenantScope::Device
+        );
+        // No pin, multi-bound: stays `Unresolved`.
+        assert_eq!(
+            commit_report_scope(TenantScope::Unresolved, || None, || 2, &bound),
+            TenantScope::Unresolved
+        );
+    }
+
     // Phase 4 of plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-
     // not-move-session-status: drain-level tests of the observed finish ACK,
     // kept out of this file.
@@ -4200,7 +4585,7 @@ mod tests {
     /// this drain never sees it), and `HandoffRequest` / `AttachRequest`
     /// (never pushed by the runner — they fall to `push_record`'s ACK-drop
     /// catch-all on purpose).
-    const DRAINED_KINDS: [SessionEventKind; 18] = [
+    const DRAINED_KINDS: [SessionEventKind; 19] = [
         SessionEventKind::Started,
         SessionEventKind::StateChange,
         SessionEventKind::Closed,
@@ -4217,6 +4602,7 @@ mod tests {
         SessionEventKind::CoordTransportRung,
         SessionEventKind::AgentNotification,
         SessionEventKind::OperatorTouch,
+        SessionEventKind::OperatorInput,
         SessionEventKind::SpawnFailedReport,
         SessionEventKind::LaunchConsumedAck,
     ];
@@ -4253,6 +4639,12 @@ mod tests {
                 kind.as_str()
             );
         }
+        // `SessionEventKind::GateContinuationOutcome`, by its wire name.
+        assert!(
+            dispatch.contains("\"gate_continuation_outcome\" =>"),
+            "gate_continuation_outcome has NO dispatch arm — the catch-all would ACK and \
+             DROP the only record of a consume"
+        );
     }
 
     /// The finished marker must ride `PATCH /sessions/:id`, where the target is
@@ -4466,6 +4858,12 @@ mod tests {
         events_status: Option<u16>,
         /// Bodies accepted by `POST /coord/sessions/operator-touch`.
         operator_touches: Vec<JsonValue>,
+        /// Bodies accepted by `POST /coord/sessions/operator-input`.
+        operator_inputs: Vec<JsonValue>,
+        /// When set, `POST /coord/sessions/operator-input` answers this
+        /// `(status, raw JSON body)` instead of `200 {"recorded": true}`
+        /// (still recording the body) — drives the delivery arms.
+        operator_input_answer: Option<(u16, String)>,
     }
 
     impl CoordRecorder {
@@ -4857,6 +5255,25 @@ mod tests {
                             })),
                         )
                             .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/coord/sessions/operator-input",
+                post(
+                    |AxumState(state): AxumState<Arc<TokMutex<CoordRecorder>>>,
+                     Json(body): Json<JsonValue>| async move {
+                        let mut g = state.lock().await;
+                        g.operator_inputs.push(body.clone());
+                        if let Some((code, raw)) = g.operator_input_answer.clone() {
+                            return (
+                                AxumStatus::from_u16(code).unwrap(),
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                raw,
+                            )
+                                .into_response();
+                        }
+                        (AxumStatus::OK, Json(json!({ "recorded": true }))).into_response()
                     },
                 ),
             )
@@ -5419,6 +5836,10 @@ mod tests {
         .await;
     }
 
+    // The `operator_input` kind's drain tests:
+    // `session/coord_sync/tests/operator_input_drain_tests.rs`.
+    mod operator_input_drain_tests;
+
     /// The three drop counters are process-wide and each test below asserts
     /// the OTHER two did not move, so they serialise on one lock — the
     /// same shared-static remedy as `series_lock` in `mcp_api`'s tests.
@@ -5698,6 +6119,111 @@ mod tests {
             JsonValue::String(tenant.to_string()),
             "the stamped intent carries the session tenant too"
         );
+    }
+
+    /// The gate, on the drain path: a session whose stamped tenant this device
+    /// cannot present must NOT have that tenant declared in the create body.
+    ///
+    /// The sibling above pins the presentable case; this one pins the arm that
+    /// used to inject a row into a tenant the request could not authenticate
+    /// as. It also pins the DECISION not to fail closed here — the create is
+    /// still sent, with coord's nil resolve-server-side signal, because
+    /// deferring `started` sets the shared abort flag for every other session's
+    /// chain and never clears on a runner that holds no binding for the tenant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_declares_no_tenant_when_the_device_cannot_present_it() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        let coord = CoordSync::new_for_test_with_binding_check(
+            outbox.clone(),
+            base,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+            // This device can present NOTHING.
+            |_| false,
+        );
+        let registry = build_registry(coord.clone());
+        let tenant = Uuid::from_bytes([0x77; 16]);
+        let mut intent = make_test_intent();
+        intent.tenant_id = Some(tenant);
+        let _handle = registry.start(intent).unwrap();
+        let _drain = coord.start_drain_task();
+
+        wait_until(Duration::from_secs(5), || {
+            let r = rec.try_lock();
+            r.map(|g| !g.posts.is_empty()).unwrap_or(false)
+        })
+        .await;
+
+        let g = rec.lock().await;
+        assert_eq!(
+            g.posts.len(),
+            1,
+            "exactly one create POST, and no retry storm"
+        );
+        assert_eq!(
+            g.posts[0]["tenant_id"],
+            JsonValue::String(Uuid::nil().to_string()),
+            "an unpresentable tenant must not be declared — coord resolves it server-side"
+        );
+        assert_eq!(
+            g.posts[0]["intent"]["tenant_id"],
+            JsonValue::String(tenant.to_string()),
+            "the intent blob is forwarded verbatim; it is the top-level declaration that is gated"
+        );
+    }
+
+    /// `gate_create_body_tenant`, table-driven: a declared tenant survives
+    /// only when the scope's bearer can present it.
+    #[test]
+    fn gate_create_body_tenant_keeps_only_a_presentable_tenant() {
+        let t = Uuid::from_bytes([0x31; 16]);
+        let other = Uuid::from_bytes([0x32; 16]);
+        let nil = Uuid::nil().to_string();
+        let run = |scope: TenantScope, check: &dyn Fn(&Uuid) -> bool, count: usize| {
+            let mut body = json!({ "tenant_id": t.to_string() });
+            let eff = gate_create_body_tenant(&mut body, scope, check, count);
+            (body["tenant_id"].as_str().unwrap().to_string(), eff)
+        };
+        assert_eq!(
+            run(TenantScope::Owned(t), &|_| true, 1),
+            (t.to_string(), TenantScope::Owned(t))
+        );
+        assert_eq!(
+            run(TenantScope::Owned(other), &|_| true, 1),
+            (nil.clone(), TenantScope::Owned(other))
+        );
+        assert_eq!(
+            run(TenantScope::Unbacked(t), &|_| true, 1),
+            (nil.clone(), TenantScope::Unbacked(t))
+        );
+        assert_eq!(
+            run(TenantScope::Device, &|_| true, 1),
+            (nil.clone(), TenantScope::Device)
+        );
+        // The machine-pin fill on a single-tenant box: kept, and the bearer is
+        // that tenant's own slot.
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| true, 1),
+            (t.to_string(), TenantScope::Owned(t))
+        );
+        // ...but not when the pin is unbacked, nor on a multi-bound device.
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| false, 1),
+            (nil.clone(), TenantScope::Unbacked(t)),
+            "an unbacked pin presents nothing, never the default binding"
+        );
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| true, 2),
+            (nil.clone(), TenantScope::Unresolved)
+        );
+        // An explicit null is a deliberate withholding and is left alone.
+        let mut withheld = json!({ "tenant_id": JsonValue::Null });
+        let eff = gate_create_body_tenant(&mut withheld, TenantScope::Unresolved, &|_| true, 1);
+        assert_eq!(withheld["tenant_id"], JsonValue::Null);
+        assert_eq!(eff, TenantScope::Unresolved);
     }
 
     /// Phase 8b slot-selector resolution: payload intent wins, then the
@@ -9660,7 +10186,7 @@ mod tests {
         );
         // The stamp is the current resolution, untouched by the row's tenant.
         assert_ne!(
-            registry.tenant_scope_of(persisted),
+            registry.tenant_scope_of_with(persisted, &|_| true),
             crate::auth::TenantScope::Owned(created_under)
         );
     }
@@ -10441,6 +10967,8 @@ mod tests {
             SessionEventKind::HelperTaskCreated,
             SessionEventKind::GateRegistration,
             SessionEventKind::FindingPosted,
+            SessionEventKind::OperatorTouch,
+            SessionEventKind::OperatorInput,
         ] {
             assert!(is_best_effort_kind(kind.as_str()), "{kind:?}");
         }
@@ -10453,6 +10981,8 @@ mod tests {
         ] {
             assert!(!is_best_effort_kind(kind.as_str()), "{kind:?}");
         }
+        // The one record of a claim-error consume: never budget-dropped.
+        assert!(!is_best_effort_kind("gate_continuation_outcome"));
     }
 
     /// Source guard for the boot path's coord-sync spawn block in `main.rs`
@@ -10654,10 +11184,11 @@ mod tests {
 
         /// 409 `harness_session_already_bound` → `refused` +1 (never `landed`),
         /// the row leaves the queue, the next tick restores the local id and
-        /// re-queues; once the competing row lapses a 2xx gives `landed` +1 and
-        /// the tick after that queues nothing.
+        /// HOLDS the pair (no re-queue while the hold runs); once the hold ends
+        /// and the competing row has lapsed, the retry's 2xx gives `landed` +1
+        /// and the tick after that queues nothing.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_rekey_is_counted_restored_and_requeued_until_it_lands() {
+        async fn a_refused_rekey_is_counted_restored_held_and_lands_after_the_hold() {
             let _amb = crate::test_env::isolated_ambient();
             let (reg, coord, outbox, rec, _dir) = harness().await;
             rec.lock().await.rekey_conflict_ids = vec![LIVE.to_string()];
@@ -10685,9 +11216,21 @@ mod tests {
             );
             assert_eq!(ledger.last_landed(row), None);
 
-            // Next tick: restored to what coord holds, then re-queued by rung 2.
+            // Next tick: restored to what coord holds, and the same evidence
+            // is held, not re-queued.
             let tick2 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
-            assert_eq!(tick2, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+            assert_eq!(
+                tick2,
+                vec![("t1".to_string(), RekeyOutcome::BoundElsewhere)]
+            );
+            assert!(rekey_rows(&outbox, row).is_empty(), "held, not re-sent");
+            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+
+            // The hold ends and the competing row has lapsed: coord accepts.
+            ledger.end_cooldowns_for_test();
+            rec.lock().await.rekey_conflict_ids.clear();
+            let tick3 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
+            assert_eq!(tick3, vec![("t1".to_string(), RekeyOutcome::Queued)]);
             let rows = rekey_rows(&outbox, row);
             assert_eq!(rows.len(), 1, "one re-key per tick: {rows:?}");
             assert_eq!(
@@ -10695,9 +11238,6 @@ mod tests {
                 json!(PIN),
                 "local id restored before the re-queue"
             );
-
-            // The competing row lapses: coord accepts.
-            rec.lock().await.rekey_conflict_ids.clear();
             coord.drain_once_for_test().await;
             assert_eq!(
                 ledger.counts(RekeySource::Rung2),
@@ -10710,18 +11250,19 @@ mod tests {
             );
             assert_eq!(ledger.last_landed(row).as_deref(), Some(LIVE));
 
-            let tick3 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
+            let tick4 = apply_reconcile_tick(&reg, &rung2("t1", LIVE), lookup);
             assert_eq!(
-                tick3,
+                tick4,
                 vec![("t1".to_string(), RekeyOutcome::AlreadyCurrent)]
             );
             assert!(rekey_rows(&outbox, row).is_empty());
         }
 
         /// A refused HOOK re-key has no per-tick evidence to re-supply it, so
-        /// the settle step re-queues the refused id itself.
+        /// the settle step keeps it: held (deferred) while the hold runs, and
+        /// re-queued by the tick once the hold ends.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_hook_rekey_is_requeued_by_the_settle_step() {
+        async fn a_refused_hook_rekey_is_requeued_once_its_hold_ends() {
             let _amb = crate::test_env::isolated_ambient();
             let (reg, coord, outbox, rec, _dir) = harness().await;
             rec.lock().await.rekey_conflict_ids = vec![LIVE.to_string()];
@@ -10735,6 +11276,13 @@ mod tests {
             coord.drain_once_for_test().await;
             assert_eq!(coord.rekeys().counts(RekeySource::Hook).refused, 1);
 
+            apply_reconcile_tick(&reg, &[], |_| None);
+            assert!(rekey_rows(&outbox, row).is_empty(), "held, not re-sent");
+            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+            apply_reconcile_tick(&reg, &[], |_| None);
+            assert!(rekey_rows(&outbox, row).is_empty(), "still held");
+
+            coord.rekeys().end_cooldowns_for_test();
             apply_reconcile_tick(&reg, &[], |_| None);
             let rows = rekey_rows(&outbox, row);
             assert_eq!(rows.len(), 1, "{rows:?}");
@@ -11242,11 +11790,14 @@ mod tests {
                     .all(|a| matches!(a, ReconcileAction::LeaveAlone { .. })),
                 "a confirmed record is never re-bound: {second:?}"
             );
+            // The refusal is held: the tick restores the record and keeps the
+            // evidence, but sends nothing while the hold runs.
             apply_reconcile_tick(&reg, &second, lookup);
             coord.drain_once_for_test().await;
-            assert_eq!(coord.rekeys().counts(RekeySource::Rung2).refused, 2);
-            assert_eq!(coord_rekey_patches(&*rec.lock().await, row), 2);
+            assert_eq!(coord.rekeys().counts(RekeySource::Rung2).refused, 1);
+            assert_eq!(coord_rekey_patches(&*rec.lock().await, row), 1);
 
+            coord.rekeys().end_cooldowns_for_test();
             rec.lock().await.rekey_conflict_ids.clear();
             apply_reconcile_tick(&reg, &second, lookup);
             coord.drain_once_for_test().await;
@@ -11266,7 +11817,7 @@ mod tests {
             coord.drain_once_for_test().await;
             assert_eq!(
                 coord_rekey_patches(&*rec.lock().await, row),
-                3,
+                2,
                 "nothing more once it landed"
             );
         }
@@ -11708,7 +12259,7 @@ mod outbox_tenant_decision_tests {
         assert_ne!(rehomed, persisted, "a foreign-tenant row is not resumed");
         assert!(registry.describe_by_id(persisted).is_err());
         assert_eq!(
-            registry.tenant_scope_of(rehomed),
+            registry.tenant_scope_of_with(rehomed, &|_| true),
             crate::auth::TenantScope::Owned(decided)
         );
         assert_eq!(registry.row_tenant_of(rehomed), Some(RowTenant::Authored));
@@ -11776,7 +12327,7 @@ mod outbox_tenant_decision_tests {
         );
         assert!(registry.describe_by_id(persisted).is_err());
         assert_eq!(
-            registry.tenant_scope_of(fresh),
+            registry.tenant_scope_of_with(fresh, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "no tenant, never the pin"
         );
@@ -11826,7 +12377,7 @@ mod outbox_tenant_decision_tests {
             "the persisted row must not be probed"
         );
         assert_eq!(
-            registry.tenant_scope_of(persisted),
+            registry.tenant_scope_of_with(persisted, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "no tenant, never the pin"
         );
@@ -11901,7 +12452,7 @@ mod outbox_tenant_decision_tests {
             .unwrap();
         assert_ne!(fresh, gone);
         assert_eq!(
-            registry.tenant_scope_of(fresh),
+            registry.tenant_scope_of_with(fresh, &|_| true),
             crate::auth::TenantScope::Owned(decided)
         );
         assert_eq!(
@@ -11913,8 +12464,630 @@ mod outbox_tenant_decision_tests {
             .await
             .unwrap();
         assert_eq!(
-            registry.tenant_scope_of(undecided),
+            registry.tenant_scope_of_with(undecided, &|_| true),
             crate::auth::TenantScope::Owned(pin)
+        );
+    }
+}
+
+// The drain half of plan
+// `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`
+// Phase 2: a `gate_continuation_outcome` row is retried through transport
+// failures, 5xx and request-level 4xx — past the best-effort budget and past
+// the serving-failure quarantine — and terminated exactly once by coord's
+// answer.
+//
+// The fake coord is the shared raw-TCP one
+// (`continuation_outcome_outbox::fake_coord`), because the first test needs a
+// TRANSPORT failure (a connection closed with no response).
+#[cfg(test)]
+mod continuation_outcome_drain_tests {
+    use super::*;
+    use crate::session::continuation_outcome_outbox::fake_coord::{self, recorded, Reply};
+    use crate::session::continuation_outcome_outbox::{
+        self as coo, ContinuationOutcomeOutbox, ContinuationOutcomeRecord, DirectFailure,
+        FailureDisposition, Installer, WriteAhead,
+    };
+    use std::collections::VecDeque;
+
+    /// The coord-served `dispatched_at`, passed through verbatim.
+    const SERVED_AT: &str = "2026-10-22T18:48:46.123456+00:00";
+
+    fn outcome_record(gate: Uuid, outcome: &str) -> ContinuationOutcomeRecord {
+        ContinuationOutcomeRecord {
+            gate_id: gate,
+            device_id: Uuid::from_u128(0xeb21_55ed_0000_4000_8000_0000_0000_0001),
+            outcome: outcome.to_string(),
+            detail: None,
+            claude_code_session_id: Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into()),
+            dispatched_at: Some(SERVED_AT.to_string()),
+        }
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        outbox: Arc<OutboxWriter>,
+        coord: CoordSync,
+        installer: Installer,
+    }
+
+    fn store_of(rig: &Rig) -> Arc<ContinuationOutcomeOutbox> {
+        rig.installer.store().expect("installed")
+    }
+
+    /// The outcome kind is the only one the serving-failure quarantine
+    /// exempts.
+    #[test]
+    fn only_the_outcome_kind_is_quarantine_exempt() {
+        assert!(is_quarantine_exempt_kind(
+            SessionEventKind::GateContinuationOutcome.as_str()
+        ));
+        for kind in [
+            SessionEventKind::Started,
+            SessionEventKind::Heartbeat,
+            SessionEventKind::GateRegistration,
+            SessionEventKind::OutputChunk,
+        ] {
+            assert!(!is_quarantine_exempt_kind(kind.as_str()), "{kind:?}");
+        }
+    }
+
+    fn rig(base: String) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        let installer = Installer::new();
+        assert!(installer.install(Arc::new(ContinuationOutcomeOutbox::new(
+            outbox.clone(),
+            Uuid::new_v4()
+        ))));
+        Rig {
+            _dir: dir,
+            outbox,
+            coord,
+            installer,
+        }
+    }
+
+    fn pending_for(outbox: &OutboxWriter, gate: Uuid) -> usize {
+        outbox
+            .pending()
+            .unwrap()
+            .iter()
+            .filter(|r| r.session_id == coo::lane(gate))
+            .count()
+    }
+
+    /// Make every backed-off lane due now, so a test drives ticks without
+    /// waiting out the real backoff.
+    fn make_due(state: &mut DrainState) {
+        for r in state.retry.values_mut() {
+            r.next_attempt_at = Instant::now();
+        }
+    }
+
+    /// Transport error, then success: the record written ahead by the
+    /// PRODUCTION path and kept by its failure handling is retried, ACKed
+    /// once, and never posted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transport_failure_then_success_is_acked_exactly_once() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([Reply::Drop]));
+
+        // The direct post failed in transport: these are the calls
+        // `post_continuation_outcome` makes.
+        let rec = outcome_record(gate, "spawned");
+        let written = r.installer.write_ahead(&rec, true);
+        assert_eq!(written, WriteAhead::Head);
+        let disposition = coo::handle_direct_failure(
+            &r.installer,
+            &written,
+            &DirectFailure::Transport("[timeout] operation timed out".into()),
+            &rec,
+        );
+        assert_eq!(disposition, FailureDisposition::Queued);
+        assert_eq!(pending_for(&r.outbox, gate), 1, "queued durably");
+
+        let mut state = DrainState::default();
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert_eq!(
+            pending_for(&r.outbox, gate),
+            1,
+            "a transport error keeps it"
+        );
+        assert!(state.retry.contains_key(&coo::lane(gate)));
+
+        make_due(&mut state);
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert_eq!(pending_for(&r.outbox, gate), 0, "acked after the success");
+        make_due(&mut state);
+        drain_tick(&r.coord.inner, &mut state).await;
+
+        let s = script.lock().await;
+        assert_eq!(
+            s.answered(gate),
+            vec![0, 200],
+            "one dropped attempt, then exactly one delivered post — no duplicate"
+        );
+        let (_, body, _) = s.seen.iter().rfind(|(g, _, _)| *g == gate).unwrap();
+        assert_eq!(body["outcome"], json!("spawned"));
+        assert_eq!(body["dispatched_at"], json!(SERVED_AT), "passed verbatim");
+        assert_eq!(
+            body["device_id"],
+            json!("eb2155ed-0000-4000-8000-000000000001")
+        );
+        assert_eq!(
+            body["claude_code_session_id"],
+            json!("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+        );
+        assert!(body.get("gate_id").is_none(), "the gate rides the path");
+    }
+
+    /// A 5xx more than `BEST_EFFORT_MAX_ATTEMPTS` times is still retried — the
+    /// kind is not best-effort, so the budget never drops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_5xx_past_the_best_effort_budget_is_still_retried_then_acked() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = Uuid::new_v4();
+        let failures = BEST_EFFORT_MAX_ATTEMPTS as usize + 2;
+        script.lock().await.replies.insert(
+            gate,
+            (0..failures)
+                .map(|_| Reply::Status(500, json!({"error": "db_error"})))
+                .collect(),
+        );
+        store_of(&r)
+            .enqueue(&outcome_record(gate, "spawned"))
+            .unwrap();
+
+        let mut state = DrainState::default();
+        for i in 0..failures {
+            make_due(&mut state);
+            drain_tick(&r.coord.inner, &mut state).await;
+            assert_eq!(
+                pending_for(&r.outbox, gate),
+                1,
+                "dropped after {} failures",
+                i + 1
+            );
+        }
+        make_due(&mut state);
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert_eq!(pending_for(&r.outbox, gate), 0);
+        let answered = script.lock().await.answered(gate);
+        assert_eq!(answered.len(), failures + 1);
+        assert_eq!(answered.last(), Some(&200));
+    }
+
+    /// A 401, a 403, a 408, and a 200 that does not confirm the consume are
+    /// all retried, not dropped — the record is ACKed only by the confirmed
+    /// answer that follows them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_level_4xx_and_an_unconfirmed_200_are_retried() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = Uuid::new_v4();
+        script.lock().await.replies.insert(
+            gate,
+            VecDeque::from([
+                Reply::Status(401, json!({"error": "unauthorized"})),
+                Reply::Status(403, json!({"error": "forbidden"})),
+                Reply::Status(408, json!({})),
+                Reply::Status(200, json!({"gate_id": gate})),
+            ]),
+        );
+        store_of(&r)
+            .enqueue(&outcome_record(gate, "spawned"))
+            .unwrap();
+        let mut state = DrainState::default();
+        for _ in 0..4 {
+            make_due(&mut state);
+            drain_tick(&r.coord.inner, &mut state).await;
+            assert_eq!(pending_for(&r.outbox, gate), 1, "kept for retry");
+        }
+        make_due(&mut state);
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert_eq!(pending_for(&r.outbox, gate), 0, "ACKed by the confirmation");
+        assert_eq!(
+            script.lock().await.answered(gate),
+            vec![401, 403, 408, 200, 200]
+        );
+        assert!(!quarantine_path(&r.outbox).exists());
+    }
+
+    /// A lane answering 5xx for more than `QUARANTINE_AFTER_SERVING_FAILURES`
+    /// ticks while coord ACKs other lanes is never quarantined, and its backoff
+    /// keeps growing rather than resetting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_lane_is_never_quarantined_while_coord_serves_others() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let stuck = Uuid::new_v4();
+        let ticks = QUARANTINE_AFTER_SERVING_FAILURES as usize + 4;
+        script.lock().await.replies.insert(
+            stuck,
+            (0..ticks * 2)
+                .map(|_| Reply::Status(500, json!({"error": "db_error"})))
+                .collect(),
+        );
+        store_of(&r)
+            .enqueue(&outcome_record(stuck, "spawned"))
+            .unwrap();
+
+        let mut state = DrainState::default();
+        for _ in 0..ticks {
+            // A healthy gate's record ACKs in the same tick: coord is serving.
+            store_of(&r)
+                .enqueue(&outcome_record(Uuid::new_v4(), "spawned"))
+                .unwrap();
+            make_due(&mut state);
+            drain_tick(&r.coord.inner, &mut state).await;
+        }
+
+        let lane = coo::lane(stuck);
+        assert!(state.ack_ticks as usize >= ticks, "coord took other rows");
+        assert!(state.quarantined.is_empty(), "the lane was quarantined");
+        assert_eq!(state.retry[&lane].serving_failures, 0);
+        assert_eq!(state.retry[&lane].failures as usize, ticks);
+        assert!(
+            state.retry[&lane].next_attempt_at > Instant::now() + Duration::from_secs(30),
+            "the per-lane backoff grew to its ceiling instead of resetting"
+        );
+        assert_eq!(pending_for(&r.outbox, stuck), 1, "still queued for retry");
+        assert!(
+            !quarantine_path(&r.outbox).exists(),
+            "nothing reached the quarantine sidecar"
+        );
+        assert_eq!(
+            r.outbox.pending().unwrap().len(),
+            1,
+            "every healthy lane was ACKed"
+        );
+    }
+
+    /// Backoff is per LANE and survives the head record ACKing: a second
+    /// record failing on the same lane continues the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lane_backoff_does_not_reset_per_record() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = Uuid::new_v4();
+        script.lock().await.replies.insert(
+            gate,
+            VecDeque::from([
+                Reply::Status(503, json!({})),
+                Reply::Status(503, json!({})),
+                recorded("spawned"),
+                Reply::Status(503, json!({})),
+            ]),
+        );
+        store_of(&r)
+            .enqueue(&outcome_record(gate, "spawned"))
+            .unwrap();
+        store_of(&r)
+            .enqueue(&outcome_record(gate, "work_unreported"))
+            .unwrap();
+        let mut state = DrainState::default();
+        for _ in 0..3 {
+            make_due(&mut state);
+            drain_tick(&r.coord.inner, &mut state).await;
+        }
+        assert_eq!(
+            pending_for(&r.outbox, gate),
+            1,
+            "spawned acked, work_unreported left"
+        );
+        assert_eq!(state.retry[&coo::lane(gate)].failures, 3);
+        let s = script.lock().await;
+        let order: Vec<&str> = s
+            .seen
+            .iter()
+            .filter(|(g, _, _)| *g == gate)
+            .map(|(_, b, _)| b["outcome"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            ["spawned", "spawned", "spawned", "work_unreported"],
+            "the lane keeps spawned ahead of work_unreported"
+        );
+    }
+
+    /// Drive one record through one push against `reply` and assert it is
+    /// TERMINAL: gone from the outbox, never posted again, never quarantined.
+    async fn assert_terminal_after_one_push(reply: Reply) {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([reply.clone()]));
+        store_of(&r)
+            .enqueue(&outcome_record(gate, "spawned"))
+            .unwrap();
+        let mut state = DrainState::default();
+        for _ in 0..3 {
+            make_due(&mut state);
+            drain_tick(&r.coord.inner, &mut state).await;
+        }
+        assert_eq!(pending_for(&r.outbox, gate), 0, "{reply:?} must terminate");
+        assert_eq!(
+            script.lock().await.answered(gate).len(),
+            1,
+            "{reply:?} must not be retried"
+        );
+        assert!(!quarantine_path(&r.outbox).exists());
+    }
+
+    /// 200 with a DIFFERENT `outcome_recorded`: a legal supersede — ACKed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_differing_outcome_recorded_is_acked_not_retried() {
+        assert_terminal_after_one_push(recorded("work_completed")).await;
+    }
+
+    /// 200 with `outcome_recorded: null`: ACK (+ ERROR), never retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_null_echo_is_acked_not_retried() {
+        assert_terminal_after_one_push(Reply::Status(
+            200,
+            json!({"consumed": true, "outcome_recorded": null}),
+        ))
+        .await;
+    }
+
+    /// 409 `cancelled`: ACK (+ ERROR), never retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_409_is_acked_not_retried() {
+        assert_terminal_after_one_push(Reply::Status(
+            409,
+            json!({"error": "cancelled", "cancel_reason": "withdrawn"}),
+        ))
+        .await;
+    }
+
+    /// 404: ACK-dropped (+ ERROR), never retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_404_is_ack_dropped() {
+        assert_terminal_after_one_push(Reply::Status(404, json!({"error": "gate_not_found"})))
+            .await;
+    }
+
+    /// Restart: an un-ACKed record written through one `OutboxWriter` is
+    /// replayed by a fresh writer (and drain) over the same file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unacked_record_is_replayed_after_a_restart() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.jsonl");
+        let gate = Uuid::new_v4();
+        {
+            let outbox = Arc::new(OutboxWriter::open(&path).unwrap());
+            let store = ContinuationOutcomeOutbox::new(outbox, Uuid::new_v4());
+            store.enqueue(&outcome_record(gate, "spawned")).unwrap();
+        }
+        let outbox = Arc::new(OutboxWriter::open(&path).unwrap());
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        let mut state = DrainState::default();
+        drain_tick(&coord.inner, &mut state).await;
+        assert_eq!(pending_for(&outbox, gate), 0);
+        assert_eq!(script.lock().await.answered(gate), vec![200]);
+    }
+
+    /// While a direct post holds its gate's lane, the drain does not post
+    /// that lane at all — the same row is never on the wire twice — and it
+    /// takes the row as soon as the hold drops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drain_skips_a_lane_held_by_a_direct_post() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = Uuid::new_v4();
+        let (written, hold) = r
+            .installer
+            .write_ahead_held(&outcome_record(gate, "spawned"), true);
+        assert_eq!(written, WriteAhead::Head);
+        assert!(hold.is_held());
+
+        let mut state = DrainState::default();
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert!(
+            script.lock().await.answered(gate).is_empty(),
+            "the drain posted a lane a direct attempt was holding"
+        );
+        assert_eq!(pending_for(&r.outbox, gate), 1, "still queued");
+
+        drop(hold);
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert_eq!(script.lock().await.answered(gate), vec![200]);
+        assert_eq!(pending_for(&r.outbox, gate), 0);
+    }
+
+    /// A request-level 4xx (401) on an outcome row is retried, but it does NOT
+    /// trip the tick-wide abort: a tick whose only failure is that 401 is not
+    /// an outage. A transport failure on the same kind still is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_401_on_an_outcome_row_is_not_an_outage() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let refused = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+        {
+            let mut s = script.lock().await;
+            s.replies.insert(
+                refused,
+                VecDeque::from([Reply::Status(401, json!({"error": "unauthorized"}))]),
+            );
+            s.replies.insert(dropped, VecDeque::from([Reply::Drop]));
+        }
+        store_of(&r)
+            .enqueue(&outcome_record(refused, "spawned"))
+            .unwrap();
+        let mut state = DrainState::default();
+        let tick = drain_tick(&r.coord.inner, &mut state).await;
+        assert_eq!(script.lock().await.answered(refused), vec![401]);
+        assert_eq!(pending_for(&r.outbox, refused), 1, "retried, not dropped");
+        assert!(
+            !tick.outage,
+            "a credential 4xx put the whole drain on outage backoff"
+        );
+        assert!(is_exempt_request_refusal(
+            SessionEventKind::GateContinuationOutcome.as_str(),
+            Some(403)
+        ));
+        assert!(!is_exempt_request_refusal(
+            SessionEventKind::GateContinuationOutcome.as_str(),
+            Some(429)
+        ));
+        assert!(!is_exempt_request_refusal("started", Some(401)));
+
+        // Control: a transport failure on the same kind is still an outage.
+        let r2 = rig(r.coord.inner.coord_url.clone());
+        store_of(&r2)
+            .enqueue(&outcome_record(dropped, "spawned"))
+            .unwrap();
+        let mut state2 = DrainState::default();
+        let tick2 = drain_tick(&r2.coord.inner, &mut state2).await;
+        assert_eq!(script.lock().await.answered(dropped), vec![0]);
+        assert!(tick2.outage, "a transport failure is still an outage");
+    }
+}
+
+// Arming test for plan
+// 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+// Phase 2: a queued `gate_continuation_outcome` row is DELIVERED by the drain
+// (POSTed to the gate's continuation-consumed route), not ACK-dropped by the
+// catch-all arm. It enters where every queued row enters, `drain_tick`, over a
+// row planted as raw JSON so it compiles against the pre-change drain too.
+#[cfg(test)]
+mod outcome_row_drain_arming {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A coord that answers every request 200 `{"consumed":true,
+    // "outcome_recorded":"spawned"}` and counts the requests whose request
+    // line names a continuation-consumed route.
+    async fn counting_coord() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let request = read_request(&mut sock).await;
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    if line.contains("/continuation-consumed") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = r#"{"consumed":true,"outcome_recorded":"spawned"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    // Read one HTTP/1.1 request: headers, then `content-length` body bytes.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            got.extend_from_slice(&buf[..n]);
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let want = String::from_utf8_lossy(&got[..end])
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + want {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_outcome_row_is_posted_to_coord_by_the_drain() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, hits) = counting_coord().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.jsonl");
+        let gate = Uuid::new_v4();
+        let row = json!({
+            "machine_id": Uuid::new_v4(),
+            "session_id": Uuid::new_v4(),
+            "seq": 1,
+            "event_kind": "gate_continuation_outcome",
+            "payload": {
+                "gate_id": gate,
+                "device_id": Uuid::new_v4(),
+                "outcome": "spawned",
+                "detail": null,
+                "claude_code_session_id": null,
+                "dispatched_at": null,
+            },
+            "recorded_at": "2026-10-30T00:00:00Z",
+            "acked_at": null,
+        });
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let writer = Arc::new(OutboxWriter::open(&path).unwrap());
+        let coord = CoordSync::new_for_test(
+            writer.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        let mut state = DrainState::default();
+        drain_tick(&coord.inner, &mut state).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the queued consume outcome must reach coord's continuation-consumed route \
+             exactly once, not be ACKed and dropped unsent"
+        );
+        assert!(
+            writer.pending().unwrap().is_empty(),
+            "coord's recorded answer settles the row"
         );
     }
 }

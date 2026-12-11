@@ -250,6 +250,7 @@ fn assertion_2_event_broadcast_shape() {
         ],
         invoked_via: "http".into(),
         at_ms: invoked_at_ms,
+        app_id: "qontinui-runner".into(),
     })
     .expect("emit invoked");
 
@@ -263,6 +264,7 @@ fn assertion_2_event_broadcast_shape() {
         eval_error_count: 0,
         total_duration_ms: 12,
         at_ms: completed_at_ms,
+        app_id: "qontinui-runner".into(),
     })
     .expect("emit completed");
 

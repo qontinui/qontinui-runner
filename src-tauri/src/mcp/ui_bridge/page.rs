@@ -33,22 +33,37 @@ use super::request::{
 };
 use super::{ipc_handler_get, ipc_handler_post};
 
-// Macro-generated IPC forwarders for SDK-relayed page-control routes.
-// These forward `params` to the webview via `ui_bridge_request_sync` using the
-// IPC `kind` shown in each macro invocation. The matching React command
-// handlers live in
+// IPC forwarders for SDK-relayed page-control routes. These forward `params`
+// to the webview via `ui_bridge_request_sync` using the IPC `kind` each one
+// names: the two macro-generated ones below, then the hand-written
+// viewport-constraints handler, which fits a root-width budget first. The
+// matching React command handlers live in
 // `D:\qontinui-root\ui-bridge\packages\ui-bridge\src\react\commandHandlers.ts`
 // (only `setViewportConstraints` is currently registered there; the other two
 // kinds will return "handler not found" until added).
-ipc_handler_post!(
-    ui_bridge_set_viewport_constraints_handler,
-    "set_viewport_constraints"
-);
 ipc_handler_get!(ui_bridge_page_get_routes_handler, "get_routes");
 ipc_handler_post!(
     ui_bridge_page_navigate_to_handler_dispatch,
     "navigate_by_adapter"
 );
+
+/// `POST /ui-bridge/control/viewport-constraints`. The runner window answers it with
+/// ui-bridge's `viewportConstraintsOf`, under the same root-width lock as
+/// `design/responsive`, so its `budgetMs` is fitted under the IPC wait the same
+/// way (`design::root_width_payload`).
+pub async fn ui_bridge_set_viewport_constraints_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    wrap_ipc_result(
+        ui_bridge_request_sync(
+            &state,
+            "set_viewport_constraints",
+            super::design::root_width_payload(body),
+        )
+        .await,
+    )
+}
 
 /// Journey ledger choke point (plan
 /// 2026-09-20-ui-bridge-represents-the-users-path-and-the-passage-of-time, M3):
@@ -742,7 +757,7 @@ async fn ui_bridge_page_hard_refresh_handler_dispatch(
 // Plan `2026-08-19-runner-blocked-ui-thread-cannot-be-closed`, Phase 3.
 //
 // `window.close()` is NOT a call — it is an enqueue.
-// `tauri-runtime-wry-2.11.2/src/lib.rs:2270-2277` deliberately bypasses
+// `tauri-runtime-wry-2.12.3/src/lib.rs:2120-2127` deliberately bypasses
 // `send_user_message` and does a bare
 // `proxy.send_event(Message::Window(id, WindowMessage::Close))`, carrying
 // upstream's own NOTE saying so. Onto a wedged loop that queues exactly like
@@ -1175,8 +1190,8 @@ fn parse_force_close_body(body: &str) -> ForceCloseRequest {
 ///
 /// Everything else routes through the blocked loop.
 /// [`ui_bridge_page_close_request_handler`] enqueues `WindowMessage::Close`;
-/// `AppHandle::exit(0)` (`tauri-2.11.1/src/app.rs:573-580` → `request_exit`,
-/// `tauri-runtime-wry-2.11.2/src/lib.rs:2751-2757`) is *structurally
+/// `AppHandle::exit(0)` (`tauri-2.12.5/src/app.rs:581-587` → `request_exit`,
+/// `tauri-runtime-wry-2.12.3/src/lib.rs:2597-2603`) is *structurally
 /// identical* — a bare `proxy.send_event(Message::RequestExit(code))` that
 /// also bypasses `send_user_message`. Its internal `std::process::exit` escape
 /// hatch fires only when `send_event` returns `Err`, i.e. when the loop is

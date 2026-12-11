@@ -50,6 +50,7 @@
 
 import { writePtyById } from "./writePtyById";
 import type { TerminalWriteResult } from "./terminalWriteResult";
+import { takeSourceVerdict, type WriteSource } from "./terminalWrite";
 import { describeThrown } from "@/lib/utils";
 
 /** Machine-readable failure code: the write path gave back no envelope. */
@@ -72,7 +73,7 @@ export const TERMINAL_WRITE_UNREPORTED = "TERMINAL_WRITE_UNREPORTED";
  * {@link readEnvelope} is the one place that decides what a non-envelope means.
  */
 export interface ApprovalWriteTarget {
-  writeToTerminal: (text: string) => unknown;
+  writeToTerminal: (text: string, source: WriteSource) => unknown;
 }
 
 /** The mounted-pane map, in the narrowest shape this module needs. */
@@ -107,6 +108,7 @@ export type WriteById = (
   terminalId: string,
   text: string,
   exit: { exitCode: number | null } | null,
+  source: WriteSource,
 ) => Promise<TerminalWriteResult>;
 
 /**
@@ -138,6 +140,14 @@ function failureOf(envelope: TerminalWriteResult | null): Pick<ApprovalDelivery,
  * which is what an operator watching the grid expects and what an automation
  * client asserting on `terminal_write` can rely on.
  *
+ * @param source  who is answering (see `terminalWrite.ts`): `operator_action`
+ *                for an operator's approve / reject, `auto_approve` for the
+ *                auto-approve rule — which the runner never counts as a person.
+ *                A word is judged once, at entry, under the gesture this call
+ *                was made under, and every pane is written with that verdict:
+ *                each write after the first runs after an await, when the last
+ *                gesture may be someone else's. A door that calls this once
+ *                per pane takes the verdict itself and passes it in.
  * @param exitOf  the pane's known liveness, so a write to a pane already known
  *                dead is refused BEFORE the IPC rather than reported as an IPC
  *                failure. Defaults to "presumed live", in which case the Rust
@@ -147,11 +157,13 @@ export async function deliverApprovals(
   tabIds: readonly string[],
   terminalRefs: ApprovalRefs,
   text: string,
+  source: WriteSource,
   opts: {
     writeById?: WriteById;
     exitOf?: (tabId: string) => { exitCode: number | null } | null;
   } = {},
 ): Promise<ApprovalReport> {
+  const verdict = takeSourceVerdict(source);
   const writeById = opts.writeById ?? writePtyById;
   const deliveries: ApprovalDelivery[] = [];
 
@@ -162,8 +174,8 @@ export async function deliverApprovals(
     try {
       envelope = readEnvelope(
         mounted
-          ? await mounted.writeToTerminal(text)
-          : await writeById(tabId, text, opts.exitOf?.(tabId) ?? null),
+          ? await mounted.writeToTerminal(text, verdict)
+          : await writeById(tabId, text, opts.exitOf?.(tabId) ?? null, verdict),
       );
     } catch (err) {
       // A throw is a failed delivery like any other; it must not abort the
@@ -220,6 +232,7 @@ export async function writeToPaneOrReport(
   refs: ApprovalRefs,
   tabId: string,
   text: string,
+  source: WriteSource,
   what: string,
 ): Promise<boolean> {
   const handle = refs.get(tabId)?.current;
@@ -227,7 +240,7 @@ export async function writeToPaneOrReport(
     console.warn(`[terminal] ${what}: pane ${tabId} has no mounted handle; nothing was written`);
     return false;
   }
-  const envelope = readEnvelope(await handle.writeToTerminal(text));
+  const envelope = readEnvelope(await handle.writeToTerminal(text, source));
   if (envelope?.success) return true;
   const { code, error } = failureOf(envelope);
   console.warn(`[terminal] ${what}: write to ${tabId} did not land (${code}): ${error}`);
