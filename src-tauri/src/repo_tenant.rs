@@ -835,10 +835,13 @@ pub async fn is_repo_registered(slug: &str) -> bool {
 /// [`TenantScope::Device`] is unreachable from here **by construction**, and
 /// that is a decision, not an omission: a work unit, a drift alarm and a commit
 /// observation all HAVE an owning tenant, so "this route carries no tenancy"
-/// is never a true statement about them. Only `Owned` and `Unresolved` are
-/// honest answers, and `Unresolved` is safe — on a single-bound device D2 still
-/// presents the default (nothing regresses today), while on a multi-bound one
-/// it degrades to unauthenticated, which is the point.
+/// is never a true statement about them. The honest answers are `Owned`,
+/// `Unresolved` (coord did not answer, or the row carries no tenant — the owner
+/// is genuinely UNKNOWN from here) and [`TenantScope::Unbacked`] (the owner is
+/// KNOWN and this device cannot present it). The last distinction matters:
+/// `Unresolved` lets D2 present the default binding on a single-bound device,
+/// which is right when nobody knows the owner and wrong when the owner is known
+/// to be someone else — that would file this repo's row under another tenant.
 fn scope_from_lookup(
     repos: Result<&CanonicalRepos, &str>,
     slug: &str,
@@ -867,16 +870,33 @@ fn scope_from_lookup(
         // the write would go out unauthenticated under a foreign tenant id.
         // UNKNOWN is the honest answer from where this device stands.
         [t] if device_is_bound_to(t) => TenantScope::Owned(*t),
-        [_] => TenantScope::Unresolved,
+        // The owner is POSITIVELY KNOWN (coord's registry said so) and this
+        // device cannot present it: `TenantScope::Unbacked`, never
+        // `Unresolved`. `Unresolved` would let D2's single-bound arm present
+        // the DEFAULT binding's credential for this repo's row — a
+        // cross-tenant presentation, which is the same class as the
+        // cross-tenant declaration the `device_is_bound_to` arm above stops.
+        [t] => TenantScope::Unbacked(*t),
         // Registered, `tenant_id IS NULL` — the state ALL FIVE live rows were
         // in when Phase 1 measured them. Coord answered honestly, and the
         // answer is "nobody has claimed this repo yet".
         [] => TenantScope::Unresolved,
         // Several owners. The map used to collapse these to the last row
         // served, which picked an owner nobody chose; a credential decision
-        // must not guess between tenants, so this is the same ambiguity
-        // answer as an unattributable row.
-        _ => TenantScope::Unresolved,
+        // must not guess between tenants. Narrow by what this device can
+        // present: exactly one presentable owner is that owner; none means
+        // every owner is KNOWN and foreign, so `Unbacked` (presents nothing —
+        // `Unresolved` would let D2 present the default binding for a row whose
+        // owners are known to be someone else); more than one is a genuine
+        // ambiguity and stays `Unresolved`.
+        several => {
+            let mut bound = several.iter().filter(|t| device_is_bound_to(t));
+            match (bound.next(), bound.next()) {
+                (Some(t), None) => TenantScope::Owned(*t),
+                (None, _) => TenantScope::Unbacked(several[0]),
+                (Some(_), Some(_)) => TenantScope::Unresolved,
+            }
+        }
     }
 }
 
@@ -1285,10 +1305,11 @@ mod tests {
         );
         assert_eq!(
             super::scope_from_lookup(Ok(&m), "other/theirs", &bound_to_mine_only),
-            TenantScope::Unresolved,
-            "a registry answer naming a tenant this device cannot present must not \
-             become a declared tenant: the body would claim it while the bearer \
-             found no slot"
+            TenantScope::Unbacked(theirs),
+            "a registry answer naming a tenant this device cannot present must not become a \
+             declared tenant: the body would claim it while the bearer found no slot. It must \
+             also not be `Unresolved`, whose single-bound arm would present the DEFAULT \
+             binding's credential for a repo owned by someone else"
         );
         // And therefore nothing is ever declared for it on the wire.
         assert_eq!(
@@ -1751,6 +1772,25 @@ mod tests {
             scope_from_lookup_all_bound(Ok(&m), "acme/shared"),
             TenantScope::Unresolved
         );
+    }
+
+    /// Several owners narrowed by what this device can present: exactly one
+    /// presentable owner is that owner, and none is `Unbacked` — never the
+    /// `Unresolved` that would let D2 present the default binding for a row
+    /// whose owners are all known and foreign.
+    #[test]
+    fn several_owners_narrow_to_the_presentable_one() {
+        let m = map(&[("acme/shared", Some(T1)), ("acme/shared", Some(T2))]);
+        let t1 = Uuid::parse_str(T1).unwrap();
+        let only_t1 = move |t: &Uuid| *t == t1;
+        assert_eq!(
+            scope_from_lookup(Ok(&m), "acme/shared", &only_t1),
+            TenantScope::Owned(t1)
+        );
+        assert!(matches!(
+            scope_from_lookup(Ok(&m), "acme/shared", &|_| false),
+            TenantScope::Unbacked(_)
+        ));
     }
 
     fn slug(s: &str) -> RepoProbe {

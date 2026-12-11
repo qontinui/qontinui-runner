@@ -1908,7 +1908,11 @@ mod tests {
         };
         // The direct answer completed the first row in the book, but its
         // outbox ACK did not land; the same record is then written again.
-        s.lock().by_gate.remove(&g);
+        {
+            let mut book = s.lock();
+            book.by_gate.remove(&g);
+            s.publish_count(&book);
+        }
         let Enqueued::Queued { seq: second, .. } = s.enqueue(&rec).unwrap() else {
             panic!("a record gone from the book is written again");
         };

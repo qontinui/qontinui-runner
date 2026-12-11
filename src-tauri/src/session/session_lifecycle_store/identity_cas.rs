@@ -127,6 +127,62 @@ impl SessionLifecycleStore {
         update: &SessionIdentityUpdate,
         confirmed_at_ms: i64,
     ) -> RekeyOutcome {
+        self.rekey_identity_over_if_unchanged(
+            old_id,
+            new_id,
+            expected_terminal_id,
+            expected_config_dir,
+            None,
+            update,
+            confirmed_at_ms,
+        )
+    }
+
+    /// [`Self::rekey_identity_if_unchanged`], except that a record already
+    /// keyed by `new_id` is evicted when it is still open on
+    /// `dead_terminal_id` — a pane the caller found absent from the terminal
+    /// manager. The re-keyed record replaces it in the same write and inherits
+    /// its session-scoped fields ([`inherit_session_fields`]). An occupant on
+    /// any other terminal (it moved since the caller looked), or a closed one,
+    /// still refuses ([`RekeyOutcome::Occupied`]).
+    ///
+    /// The case: after a runner restart the session's pre-restart record still
+    /// sits open on its old, gone pane, while the live pane — spawned with a
+    /// fresh pin, then resumed into the session — runs it. Refusing there left
+    /// the live pane unbound for good.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rekey_identity_over_dead_pane_if_unchanged(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        expected_terminal_id: &str,
+        expected_config_dir: Option<&str>,
+        dead_terminal_id: &str,
+        update: &SessionIdentityUpdate,
+        confirmed_at_ms: i64,
+    ) -> RekeyOutcome {
+        self.rekey_identity_over_if_unchanged(
+            old_id,
+            new_id,
+            expected_terminal_id,
+            expected_config_dir,
+            Some(dead_terminal_id),
+            update,
+            confirmed_at_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rekey_identity_over_if_unchanged(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        expected_terminal_id: &str,
+        expected_config_dir: Option<&str>,
+        dead_terminal_id: Option<&str>,
+        update: &SessionIdentityUpdate,
+        confirmed_at_ms: i64,
+    ) -> RekeyOutcome {
         let update = update.clone().normalized();
         self.rekey_where(
             old_id,
@@ -135,6 +191,13 @@ impl SessionLifecycleStore {
                 rec.state == "open"
                     && rec.terminal_id == expected_terminal_id
                     && rec.config_dir.as_deref() == expected_config_dir
+            },
+            |occupant| {
+                dead_terminal_id.is_some_and(|dead| {
+                    !dead.trim().is_empty()
+                        && occupant.state == "open"
+                        && occupant.terminal_id == dead
+                })
             },
             |rec| {
                 update.apply(rec);
@@ -337,5 +400,67 @@ mod tests {
         assert_eq!(moved.config_dir.as_deref(), Some(DIR_B));
         assert_eq!(moved.origin.as_deref(), Some(ORIGIN_OBSERVED));
         assert_eq!(moved.confirmed_at, Some(5));
+    }
+
+    /// Re-keying over a record left on a dead pane: an occupant on another
+    /// terminal than the one named dead still refuses; the one on the dead
+    /// pane is replaced in the same write, and its session-scoped fields
+    /// (name, gate) carry over while the pane's own fields stay.
+    #[test]
+    fn a_rekey_over_a_dead_panes_record_evicts_it_and_keeps_its_session_fields() {
+        let (_d, store) = open_store();
+        let mut pinned = rec("rk-pin", "term-live", Some(DIR_A));
+        pinned.confirmed_at = None;
+        pinned.title = Some("pane title".to_string());
+        store.record_open(pinned);
+        let mut stale = rec("rk-sess", "term-dead", Some(DIR_A));
+        stale.session_name = Some("the session".to_string());
+        stale.gate_id = Some("0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11".to_string());
+        store.record_open(stale);
+
+        assert!(matches!(
+            store.rekey_identity_over_dead_pane_if_unchanged(
+                "rk-pin",
+                "rk-sess",
+                "term-live",
+                Some(DIR_A),
+                "term-other",
+                &dir_update(DIR_B),
+                7
+            ),
+            RekeyOutcome::Occupied
+        ));
+        assert_eq!(store.get("rk-sess").unwrap().terminal_id, "term-dead");
+        assert!(store.get("rk-pin").is_some());
+
+        let out = store.rekey_identity_over_dead_pane_if_unchanged(
+            "rk-pin",
+            "rk-sess",
+            "term-live",
+            Some(DIR_A),
+            "term-dead",
+            &dir_update(DIR_B),
+            7,
+        );
+        assert!(matches!(out, RekeyOutcome::Rekeyed(_)), "{out:?}");
+        assert!(store.get("rk-pin").is_none());
+        let moved = store.get("rk-sess").unwrap();
+        assert_eq!(moved.terminal_id, "term-live");
+        assert_eq!(moved.config_dir.as_deref(), Some(DIR_B));
+        assert_eq!(moved.title.as_deref(), Some("pane title"));
+        assert_eq!(moved.session_name.as_deref(), Some("the session"));
+        assert_eq!(
+            moved.gate_id.as_deref(),
+            Some("0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11")
+        );
+        assert_eq!(moved.confirmed_at, Some(7));
+        assert_eq!(
+            store
+                .open_records()
+                .iter()
+                .filter(|r| r.claude_session_id == "rk-sess")
+                .count(),
+            1
+        );
     }
 }

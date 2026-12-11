@@ -36,6 +36,7 @@ import argparse
 import bisect
 import collections
 import contextlib
+import ast
 import datetime as dt
 import glob
 import http.client
@@ -2083,6 +2084,7 @@ def selftest():
     if two["t"]["claudeSessionId"] != "new":
         bad.append("a terminal with two open rows must resolve to the newest openedAt")
     finish_cases, condition_one_cases = finish_time_cases(bad)
+    reason_code_selftest(bad)
     roster_checks = roster_cases(bad)
     stranded_n = stranded_cases(bad)
     opener_n = opener_cases(bad)
@@ -2265,6 +2267,55 @@ def stranded_cases(bad):
 
 
 T0_CELLS = 1_790_000_000_000  # the t0 of finish_time_cases, stop_hook_transcript and opener_cases
+CLOSE_REASON_CODES = {
+    "active.no_marker", "active.unanswered_prompt", "active.work_remains_phrase", "busy.idle_floor",
+    "busy.no_process_table", "busy.output_moving", "busy.output_unsampled", "busy.pending_tool",
+    "busy.prompt_not_found", "busy.prompt_text", "busy.runner_veto", "busy.running_turn", "busy.screen_unreadable",
+    "busy.tool_shell", "busy.wait_loop", "closeout.phrase_no_marker", "contradicted.coord_status",
+    "contradicted.phrase_veto", "custody.not_clean_worktree", "custody.runner_halves", "exited.claude_gone",
+    "exited.pane_gone", "finished.coord_closeout_phrase", "finished.coord_footer_state",
+    "finished.coord_status_untimed", "finished.signal_read", "footer_finished.footer_final_state",
+    "footer_only.compliance_footer", "held.finish_stranded", "limited.menu_open", "limited.usage_limit",
+    "revived.coord_finished_no_closeout", "revived.in_band_turn", "revived.reopened_after_finish",
+    "revived.worked_after_finish", "self.own_terminal", "shell.no_session", "unknown.foreign_process",
+    "unknown.pid_absent", "unknown.session_mismatch", "unknown.transcript_missing", "unknown.untimed_mark",
+    "unrecorded.coord_status",
+}
+
+
+def reason_code_selftest(bad):
+    """The coded-reason primitive, and the source pins: every literal verdict site
+    of the close screen names a code, and every code is one coord accepts (a word
+    outside its grammar would otherwise be dropped from the row without a sound)."""
+    r = coded("held.example", "because of 3 things")
+    if r != "because of 3 things" or not isinstance(r, str) or json.dumps(r) != '"because of 3 things"':
+        bad.append(f"a coded reason must read as its own text: {r!r}")
+    if codes_of([r, "a note", coded("busy.x", "y"), r] + ["z"]) != ["held.example", "busy.x"] or codes_of(None) != []:
+        bad.append("codes_of must keep order, take each code once and read a plain str as no code")
+    if getattr(r + " more", "code", None) or getattr(f"{r}!", "code", None):
+        bad.append("prose stitched from a coded reason must not keep its code")
+    with open(__file__, encoding="utf-8") as f:
+        source = f.read()
+    missing, codes, loose = verdict_site_audit(source, {"classify_row", "screen_one", "finish_coded"}, carried=("BUSY",),
+                                              finishers=("finish_coded", "qualified"), built=("finish",))
+    if missing or loose:
+        bad.append(f"verdict site(s) with no reason code: {missing}; code(s) that are not literals: {loose}")
+    # The roster is pinned because a code is a grouping key across passes: renaming
+    # one silently starts a new series, so that has to be a decision made here.
+    if codes != CLOSE_REASON_CODES:
+        bad.append(f"close screen's codes moved: added {sorted(codes - CLOSE_REASON_CODES)}, "
+                   f"removed {sorted(CLOSE_REASON_CODES - codes)}")
+    for code in codes:
+        if not re.fullmatch(r"[a-z][a-z0-9_.]*", code):
+            bad.append(f"reason code {code!r} is outside coord's grammar")
+    fixture = ('def v(a, busy):\n    busy.append("plain")\n    busy += ["plain"]\n    if a:\n        return "HELD", ["plain"]\n'
+               '    if a > 1:\n        return "HELD", [coded("x" + a, "y")]\n    if a > 2:\n        return "BUSY", ["plain"]\n'
+               '    if a > 3:\n        return "BUSY", busy\n    busy.extend(["plain"])\n    coded(code="k", text="t")\n'
+               '    return ("A" if a else "B"), [coded("a.b" if a else "c.d", "x")]\n')
+    got = verdict_site_audit(fixture, {"v"}, carried=("BUSY",))
+    if (sorted(got[0]), got[1], sorted(got[2])) != (sorted(["v:2", "v:3", "v:5", "v:9", "v:12"]), {"a.b", "c.d"},
+                                                     sorted(["v:7", "v:13"])):
+        bad.append(f"verdict_site_audit misread its fixture: {got}")
 
 
 def finish_time_cases(bad):
@@ -2720,6 +2771,32 @@ def finish_time_cases(bad):
                                       for f in ((frag,) if isinstance(frag, str) else frag)):
                 bad.append(f"classify(row={row}, readiness={rp}, final={tx['final_text'][:20]!r}) = {got} {why}, "
                            f"want {want} with {frag!r}")
+            if not codes_of(why):
+                bad.append(f"classify(row={row}, readiness={rp}) = {got} with no reason code: {why}")
+        # The fall-through: no marker and no closeout is ACTIVE, never closable.
+        g["transcript_facts"] = lambda r: dict(base)
+        got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
+        if got != "ACTIVE" or got in CLOSABLE or codes_of(why) != ["active.no_marker"]:
+            bad.append(f"classify(no marker, no closeout) = {got} {why}, want ACTIVE (active.no_marker)")
+        # Each screen-read BUSY cause is named for that cause, one at a time.
+        idle = dict(base, pending_tool=False)
+        g["transcript_facts"] = lambda r: dict(idle)
+        for name, stub, want_code in [
+                ("raw_tail", lambda tid, chars=30000: None, "busy.screen_unreadable"),
+                ("running_turn", lambda text: True, "busy.running_turn"),
+                ("prompt_state", lambda raw, cols=None: ("text", "draft"), "busy.prompt_text"),
+                ("prompt_state", lambda raw, cols=None: ("unknown", ""), "busy.prompt_not_found")]:
+            g[name] = stub
+            got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
+            g[name] = stubs[name]
+            if got != "BUSY" or codes_of(why) != [want_code]:
+                bad.append(f"classify({name}) = {got} {codes_of(why)}, want BUSY {want_code}")
+        # The stray note and the finished qualifier carry none.
+        busy_tx = dict(base, pending_tool=True, last_activity=now)
+        g["transcript_facts"] = lambda r: dict(busy_tx)
+        got, why = classify(term, {"claudeSessionId": "s1", "finished": True}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
+        if got != "BUSY" or codes_of(why) != ["busy.pending_tool", "busy.idle_floor"] or not why[0].startswith("marked finished, but "):
+            bad.append(f"classify(BUSY) = {got} {why}, codes {codes_of(why)}")
         for row, rp, tx in condition_one:
             g["transcript_facts"] = lambda r, tx=tx: dict(tx)
             got, why = classify(term, dict(row, claudeSessionId="s1"), {10: (1, ["bash"])}, 15, "", {"s1": rp})
@@ -6960,6 +7037,32 @@ def marker_at(row):
     return None
 
 
+def qualified(reason, prefix):
+    """`reason` with `prefix` put before its text, keeping its code (a str built
+    from a coded reason by concatenation would drop it)."""
+    return coded(getattr(reason, "code", None), prefix + reason)
+
+
+def finish_coded(fs):
+    """fs.why with its first line carrying the code of the finish rule that decided
+    it; the lines after it are qualifiers and stay plain. Pure."""
+    if not fs.why:
+        return []
+    head, rest = fs.why[0], list(fs.why[1:])
+    if fs.state == "contradicted":
+        head = coded("contradicted.phrase_veto", head) if fs.rule == "phrase_veto" else coded("contradicted.coord_status", head)
+    elif fs.state == "revived":
+        head = coded("revived.worked_after_finish", head) if fs.rule == "kept_working" \
+            else coded("revived.reopened_after_finish", head)
+    elif fs.state == "in_band":
+        head = coded("revived.in_band_turn", head)
+    elif fs.state == "unconfirmed":
+        head = coded("unknown.untimed_mark", head) if fs.rule == "untimed_mark" else coded("finished.coord_status_untimed", head)
+    else:
+        head = coded("finished.signal_read", head)
+    return [head] + rest
+
+
 def stranded_line(fs, row):
     """The `finish_stranded.<rule>: ...` reason line for a finish a screen rule
     holds, or None: no rule, or a finish signal not positively read (a runner
@@ -7066,6 +7169,80 @@ def runner_halves_refusal(rp):
                    + (f" ({reason})" if isinstance(reason, str) else "")
                    + f": {meaning}" + (f" - {detail[:160]}" if isinstance(detail, str) and detail else ""))
     return "; ".join(why) or None
+class CodedReason(str):
+    """A reason sentence plus the stable code the pass ledger groups on. It is a
+    plain str to everything that prints, joins or compares reasons, so a verdict
+    keeps its (verdict, reasons) shape; building a new string from one drops the
+    code, so prose stitched from it can never carry a stale one."""
+    code = None
+
+
+def coded(code, text):
+    """The reason `text`, carrying `code` (`<family>.<snake>`, coord's
+    is_reason_code grammar). Numbers and names stay in the prose: a code is what
+    lets passes be grouped over time, so it never varies per row."""
+    reason = CodedReason(text)
+    reason.code = code
+    return reason
+
+
+def codes_of(reasons):
+    """The codes a reasons list carries, in order and once each. A plain str
+    carries none: notes such as the stray-loop count do not change why a row has
+    its verdict, so they must not break a run of unchanged passes."""
+    return list(dict.fromkeys(c for c in (getattr(r, "code", None) for r in reasons or []) if c))
+
+
+def _names(call):
+    return getattr(call.func, "id", getattr(call.func, "attr", ""))
+
+
+def verdict_site_audit(source, funcs, carried=(), relays=(), finishers=(), built=()):
+    """(missing, codes, loose) over `funcs` of `source`. `missing`: each
+    "<func>:<line>" that makes a reason with no code, being a `return <literal
+    verdict>, <reasons>` naming no coded() call (`carried` lists the verdicts that
+    may hand on a list built elsewhere, as a bare name only) or an append to `busy`
+    with none.
+    `codes`: every code those functions can emit. `loose`: each code that is not
+    a literal, which is what would let a code vary per row. `relays` are functions
+    taking a code as their first argument; inside one its `code` parameter is
+    allowed, and every call to one counts as a coded() call."""
+    missing, codes, loose = [], set(), []
+    relays, finishers = set(relays), set(finishers)
+
+    def coding(node):
+        return any(isinstance(n, ast.Call) and _names(n) in {"coded"} | relays | finishers for n in ast.walk(node))
+    for fn in ast.walk(ast.parse(source)):
+        if not isinstance(fn, ast.FunctionDef) or fn.name not in funcs:
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call) and _names(node) in {"coded"} | relays and not node.args:
+                loose.append(f"{fn.name}:{node.lineno}")  # a keyword code: not read here, so not vouched for
+            elif isinstance(node, ast.Call) and _names(node) in {"coded"} | relays:
+                first = node.args[0]
+                leaves = [first] if not isinstance(first, ast.IfExp) else [first.body, first.orelse]
+                for leaf in leaves:
+                    if isinstance(leaf, ast.Constant) and isinstance(leaf.value, str):
+                        codes.add(leaf.value)
+                    elif not (fn.name in relays and isinstance(leaf, ast.Name) and leaf.id == "code"):
+                        loose.append(f"{fn.name}:{node.lineno}")
+            elif isinstance(node, ast.Call) and _names(node) in ("append", "extend") \
+                    and getattr(node.func.value, "id", "") == "busy":
+                if not coding(node):
+                    missing.append(f"{fn.name}:{node.lineno}")
+            elif isinstance(node, ast.AugAssign) and getattr(node.target, "id", "") == "busy" and not coding(node.value):
+                missing.append(f"{fn.name}:{node.lineno}")
+            elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) and len(node.value.elts) == 2:
+                head, why = node.value.elts
+                literal = [n.value for n in ast.walk(head) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                lead = why
+                while isinstance(lead, ast.BinOp):
+                    lead = lead.left
+                handed_on = (set(literal) <= set(carried) and isinstance(why, ast.Name)) or (
+                    isinstance(lead, ast.Name) and lead.id in built)
+                if literal and not handed_on and not coding(why):
+                    missing.append(f"{fn.name}:{node.lineno}")
+    return missing, codes, loose
 
 
 def classify(term, row, table, idle_min, own_tid, ready, strays=None):
@@ -7083,44 +7260,48 @@ def classify(term, row, table, idle_min, own_tid, ready, strays=None):
 def classify_row(term, row, table, idle_min, own_tid, ready, strays):
     """classify()'s verdict, with the pane's stray wait loops appended to `strays`."""
     if term["id"] == own_tid:
-        return "SELF", ["the terminal running this command"]
+        return "SELF", [coded("self.own_terminal", "the terminal running this command")]
     if row is None:
-        return "SHELL", ["no Claude session registered for this terminal"]
+        return "SHELL", [coded("shell.no_session", "no Claude session registered for this terminal")]
     finished = bool(row.get("finished"))
     if not term.get("isAlive") and (table is None or term.get("pid") not in table):
-        return ("EXITED-FINISHED" if finished else "EXITED"), ["the pane's process has exited"]
+        return ("EXITED-FINISHED" if finished else "EXITED"), [coded("exited.pane_gone", "the pane's process has exited")]
     if table is None:
-        return "BUSY", ["no process table (neither /proc nor Windows CIM answered): "
-                        "cannot prove no tool is running"]
+        return "BUSY", [coded("busy.no_process_table", "no process table (neither /proc nor Windows CIM answered): "
+                              "cannot prove no tool is running")]
     if term.get("pid") not in table:
-        return "UNKNOWN", [f"the pane's pid {term.get('pid')} is not in the process table"]
+        return "UNKNOWN", [coded("unknown.pid_absent", f"the pane's pid {term.get('pid')} is not in the process table")]
     claudes, shells, other = proc_facts(table, term["pid"])
     if not claudes:
         if other:
-            return "UNKNOWN", ["no claude process, but the pane runs: " + " ".join(table[other[0]][1])[:80]]
-        return ("EXITED-FINISHED" if finished else "EXITED"), ["claude has exited; only a shell is left"]
+            return "UNKNOWN", [coded("unknown.foreign_process",
+                                     "no claude process, but the pane runs: " + " ".join(table[other[0]][1])[:80])]
+        return ("EXITED-FINISHED" if finished else "EXITED"), [coded("exited.claude_gone",
+                                                                     "claude has exited; only a shell is left")]
     live = live_session_ids(claudes)
     if live and row.get("claudeSessionId") not in live:
-        return "UNKNOWN", [f"claude now runs session {sorted(live)[0][:8]}, not the registry's "
-                           f"{str(row.get('claudeSessionId'))[:8]} (after /clear?)"]
+        return "UNKNOWN", [coded("unknown.session_mismatch",
+                                 f"claude now runs session {sorted(live)[0][:8]}, not the registry's "
+                                 f"{str(row.get('claudeSessionId'))[:8]} (after /clear?)")]
     binding = [] if live else ["(session binding unverified: " + (
         "Windows' open-handle list is not reachable from the stdlib)" if WINDOWS
         else "claude holds no <session-id>/tasks dir open)")]
     tx = transcript_facts(row)
     if tx is None:
-        return "UNKNOWN", ["transcript not found under " + (row.get("configDir") or "~/.claude")]
+        return "UNKNOWN", [coded("unknown.transcript_missing",
+                                 "transcript not found under " + (row.get("configDir") or "~/.claude"))]
 
     work, found, waits = split_strays(table, shells, idle_min)
     strays.extend(found)
     busy = []
     if work:
-        busy.append(f"{len(work)} tool shell(s) running under claude (Bash/Monitor/background task)")
-        busy += waits
+        busy.append(coded("busy.tool_shell", f"{len(work)} tool shell(s) running under claude (Bash/Monitor/background task)"))
+        busy += [coded("busy.wait_loop", w) for w in waits]
     if tx["pending_tool"]:
-        busy.append("last assistant turn has a tool call with no result")
+        busy.append(coded("busy.pending_tool", "last assistant turn has a tool call with no result"))
     idle_for = (time.time() * 1000 - (tx["last_activity"] or 0)) / 60000
     if idle_for < idle_min:
-        busy.append(f"last turn activity {idle_for:.0f}m ago (< {idle_min}m idle floor)")
+        busy.append(coded("busy.idle_floor", f"last turn activity {idle_for:.0f}m ago (< {idle_min}m idle floor)"))
     rp = ready.get(row.get("claudeSessionId")) or {}
     wind_down = rp.get("windDown")
     veto = wind_down_veto(wind_down)
@@ -7150,36 +7331,39 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
             and wind_down["reason"] in MENU_VETOES:
         veto = None
     if veto:
-        busy.append(veto)
+        busy.append(coded("busy.runner_veto", veto))
     if raw is None:
-        busy.append("screen unreadable")
+        busy.append(coded("busy.screen_unreadable", "screen unreadable"))
     elif not menu:
         if running_turn(ANSI_RE.sub("", raw[-4000:])):
-            busy.append("screen shows a running turn ('esc to interrupt' after the last turn end)")
+            busy.append(coded("busy.running_turn", "screen shows a running turn ('esc to interrupt' after the last turn end)"))
         state, typed = prompt_state(raw, cols=wrap_cols(term))
         if state == "text":
-            busy.append(f"text at the input prompt (unsent draft or a dialog): {typed[:50]!r}")
+            busy.append(coded("busy.prompt_text", f"text at the input prompt (unsent draft or a dialog): {typed[:50]!r}"))
         elif state == "unknown":
-            # The detail says which: no prompt or cursor on the screen, or a walk-back bound past which an
-            # empty replay left a draft unruled out (a bound whose replay shows text reads as text, above).
-            busy.append(f"input prompt not read: {typed}")
+            # The detail says which: no prompt or cursor on the screen, no absolute cursor position before the
+            # prompt to replay it from, or a walk-back bound past which an empty replay left a draft unruled
+            # out (a bound whose replay shows text reads as text, above).
+            busy.append(coded("busy.prompt_not_found", f"input prompt not read: {typed}"))
     coord_finished = rp.get("sessionStatus") == "finished"
     if busy:
         if finished or coord_finished:
-            busy[0] = "marked finished, but " + busy[0]
+            busy[0] = qualified(busy[0], "marked finished, but ")
         return "BUSY", busy
 
     if LIMIT_RE.search(tx["final_text"][-300:]):
         # An open menu is named beside the message (MENU_OPEN_LINE), so a consumer
         # routes the row to the step that answers the menu and never types into it.
-        return "LIMITED", (["stopped by an account usage limit mid-work: " + tx["final_text"].strip()[-80:]]
-                           + ([MENU_OPEN_LINE] if menu else []))
+        return "LIMITED", ([coded("limited.usage_limit",
+                                  "stopped by an account usage limit mid-work: " + tx["final_text"].strip()[-80:])]
+                           + ([coded("limited.menu_open", MENU_OPEN_LINE)] if menu else []))
     # Read after the transcript's limit, so a row that has one keeps the reason
     # that quotes its message.
     if menu:
-        return "LIMITED", [MENU_OPEN_LINE, "the final reply carries no limit message (e.g. a background subagent's stop)"]
+        return "LIMITED", [coded("limited.menu_open", MENU_OPEN_LINE),
+                           "the final reply carries no limit message (e.g. a background subagent's stop)"]
     if tx["last_prompt"] and (tx["last_asst"] or 0) < tx["last_prompt"]:
-        return "ACTIVE", [f"a prompt from {fmt_age(tx['last_prompt'])} ago has no reply"]
+        return "ACTIVE", [coded("active.unanswered_prompt", f"a prompt from {fmt_age(tx['last_prompt'])} ago has no reply")]
     # A runner mark /unattended set relaxes how the final reply's wording is read
     # (plan 2026-11-08-...-hedge-words Phase 3): a trusted row's hedge, work-remains
     # and promise phrases neither veto it nor contradict its finish. The trust
@@ -7195,55 +7379,64 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
     # does not confirm (`unrecorded`), and condition 3 every one whose directory is
     # not a linked worktree (custody_refusal).
     fs = finish_state(row, rp, tx, now, (pos, [] if trusted else neg))
-    held = [line for line in [stranded_line(fs, row)] if line]  # finish_stranded.<rule> (plan Phase 2)
+    held = [coded("held.finish_stranded", line) for line in [stranded_line(fs, row)] if line]  # finish_stranded.<rule> (plan Phase 2)
     if fs is not None and fs.state == "contradicted":
-        return "CONTRADICTED", fs.why + binding + held
+        return "CONTRADICTED", finish_coded(fs) + binding + held
     if neg and not trusted:
-        return "ACTIVE", ["final message says work remains: " + neg[0]]
+        return "ACTIVE", [coded("active.work_remains_phrase", "final message says work remains: " + neg[0])]
     unrecorded = coord_unfinished(rp)
     footer = FOOTER_RE.search(tx["final_text"][-2500:])
     stated = footer_nothing_owed(tx["final_text"][-2500:]) if footer else None
     if fs is None:
         # No finish signal at all: the reply's own words, which coord has not recorded.
         if pos:
-            return "CLOSEOUT", ["closeout phrase without a finished marker: " + pos[0], unrecorded] + binding
+            return "CLOSEOUT", [coded("closeout.phrase_no_marker", "closeout phrase without a finished marker: " + pos[0]),
+                                coded("unrecorded.coord_status", unrecorded)] + binding
         if stated:
-            return "FOOTER-FINISHED", [f"footer final state, no marker: {stated[:90]!r}", unrecorded] + binding
+            return "FOOTER-FINISHED", [coded("footer_finished.footer_final_state",
+                                             f"footer final state, no marker: {stated[:90]!r}"),
+                                       coded("unrecorded.coord_status", unrecorded)] + binding
         if footer:
-            return "FOOTER-ONLY", ["only a POLICY_COMPLIANCE footer - printed every turn, not proof of finish"]
-        return "ACTIVE", ["no finished marker, no closeout phrase"]
+            return "FOOTER-ONLY", [coded("footer_only.compliance_footer",
+                                         "only a POLICY_COMPLIANCE footer - printed every turn, not proof of finish")]
+        return "ACTIVE", [coded("active.no_marker", "no finished marker, no closeout phrase")]
     if fs.state == "revived" and fs.by == "marker" and pos and unrecorded:
         # Revived after its runner mark, then closed out again in its final reply: on a
         # runner build predating plan Phase 3 a re-finish leaves finishedAt where it
         # was, so only coord can record it (condition 1). The mark is the finish time
         # only while coord does not read finished, so `unrecorded` is set here.
-        return "CLOSEOUT", fs.why + [unrecorded] + binding
+        return "CLOSEOUT", finish_coded(fs) + [coded("unrecorded.coord_status", unrecorded)] + binding
     if fs.state in ("revived", "in_band"):
-        return "REVIVED", fs.why + held
+        return "REVIVED", finish_coded(fs) + held
     if fs.state == "unconfirmed":
         # Coord says finished with no usable time: the coord-only rule, where the
         # final reply's own closeout or nothing-owed footer is the evidence. A runner
         # mark with no usable time beside it (finish_state's untimed_mark) dates
         # nothing: UNKNOWN, never closed. Nothing reopened it, so it is not REVIVED.
         if fs.rule == "untimed_mark":
-            return "UNKNOWN", fs.why + binding
+            return "UNKNOWN", finish_coded(fs) + binding
         if pos:
-            finish = ["coord session_status=finished, closeout phrase: " + pos[0]] + fs.why[1:]
+            finish = [coded("finished.coord_closeout_phrase",
+                            "coord session_status=finished, closeout phrase: " + pos[0])] + fs.why[1:]
         elif stated:
-            finish = [f"coord session_status=finished, footer final state: {stated[:90]!r}"] + fs.why[1:]
+            finish = [coded("finished.coord_footer_state",
+                            f"coord session_status=finished, footer final state: {stated[:90]!r}")] + fs.why[1:]
         elif footer:
-            return "FOOTER-ONLY", ["only a POLICY_COMPLIANCE footer - printed every turn, not proof of finish"]
+            return "FOOTER-ONLY", [coded("footer_only.compliance_footer",
+                                         "only a POLICY_COMPLIANCE footer - printed every turn, not proof of finish")]
         else:
-            return "REVIVED", ["coord says finished, but the final message is not a closeout"] + fs.why[1:]
+            return "REVIVED", [coded("revived.coord_finished_no_closeout",
+                                     "coord says finished, but the final message is not a closeout")] + fs.why[1:]
     elif unrecorded:
         # The runner mark settles the finish, but the runner serves no coord status: UNKNOWN.
-        return "UNKNOWN", fs.why + note + [unrecorded] + binding
+        return "UNKNOWN", finish_coded(fs) + note + [coded("unrecorded.coord_status", unrecorded)] + binding
     else:
-        finish = fs.why
+        finish = finish_coded(fs)
     custody = custody_refusal(tx.get("cwd"))
     halves = runner_halves_refusal(rp)
     if custody or halves:
-        return "CUSTODY", finish + note + [x for x in (custody, halves) if x] + binding
+        return "CUSTODY", finish + note + ([coded("custody.not_clean_worktree", custody)] if custody else []) + (
+            [coded("custody.runner_halves", halves)] if halves else []) + binding
     return "FINISHED", finish + note + binding
 
 
@@ -7254,7 +7447,8 @@ def screen_one(term, row, table, idle_min, own, ready, strays=None):
         moving = output_moving(term["id"])
         if moving is not False:
             verdict = "BUSY"
-            why = ["terminal output still moving" if moving else "terminal output could not be sampled"] + why
+            why = [coded("busy.output_moving", "terminal output still moving") if moving
+                   else coded("busy.output_unsampled", "terminal output could not be sampled")] + why
     return verdict, why
 
 

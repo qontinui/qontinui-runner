@@ -1103,14 +1103,18 @@ pub(crate) fn extract_response_data(response: &serde_json::Value) -> serde_json:
 /// the classifier assigned to it.
 ///
 /// 400 for everything the frontend refused about the CALLER's request — which
-/// is nearly all of it, and is why the default stays put. The exception is the
-/// case iteration 26 found: `GET /ui-bridge/control/specs` failing because the
+/// is nearly all of it, and is why the default stays put. There are three
+/// exceptions. The first is the case iteration 26 found:
+/// `GET /ui-bridge/control/specs` failing because the
 /// frontend's own spec fetch failed answered **HTTP 400 with
 /// `code: "INTERNAL_ERROR"`**, a pair that cannot both be true. 400 says the
 /// caller sent something bad; `INTERNAL_ERROR` says the server broke; and
 /// `code_for_status(400)` is `INVALID_JSON`, so the status and the code did not
 /// even name the same kind of event. Neither described what happened, which was
-/// that a DEPENDENCY answered badly — a 502.
+/// that a DEPENDENCY answered badly — a 502. The other two are the outcomes of
+/// ui-bridge's root-width lock, read back from the shared design runtime's
+/// `UB-*` codes: `ACTION_TIMEOUT` (503, a wait the page gave up on; retry) and
+/// `ACTION_REJECTED` (409, the page is mid-mutation).
 ///
 /// Deliberately a lookup on the code and not a general status ladder: making
 /// every unclassified inner failure a 500 would move a large, well-tested
@@ -1121,6 +1125,11 @@ pub(crate) fn extract_response_data(response: &serde_json::Value) -> serde_json:
 pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
     match code {
         UiBridgeErrorCode::UpstreamFetchFailed => StatusCode::BAD_GATEWAY,
+        // A wait the frontend gave up on (the root-width lock): nothing was
+        // wrong with the request and nothing changed, so retry — not a 400.
+        UiBridgeErrorCode::ActionTimeout => StatusCode::SERVICE_UNAVAILABLE,
+        // A well-formed request refused because the page is mid-mutation.
+        UiBridgeErrorCode::ActionRejected => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }
 }
@@ -1151,9 +1160,13 @@ pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
 /// Note: this is a **back-compat shift** for callers that previously saw
 /// `HTTP 200 + {success:false, ...}` on soft failures — they now get HTTP 400.
 ///
-/// ## The one status the inner-failure arm does NOT serve as 400
+/// ## The statuses the inner-failure arm does NOT serve as 400
 ///
-/// See [`status_for_inner_failure`].
+/// `UPSTREAM_FETCH_FAILED` (502), `ACTION_TIMEOUT` (503) and `ACTION_REJECTED`
+/// (409); see [`status_for_inner_failure`].
+// The Err is the `(StatusCode, Json<ApiResponse<_>>)` pair the route handlers
+// return unchanged; boxing it would only move the unbox into every caller.
+#[allow(clippy::result_large_err)]
 pub(crate) fn wrap_ipc_result(
     result: Result<serde_json::Value, String>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
@@ -1194,6 +1207,9 @@ pub(crate) fn wrap_ipc_result(
 /// the verdict fields (`success` + [`FAILURE_VERDICT_FIELDS`]). A failure with
 /// no payload forwards nothing — `data` stays absent. Success and transport
 /// arms are identical to [`wrap_ipc_result`].
+// The Err is the `(StatusCode, Json<ApiResponse<_>>)` pair the route handlers
+// return unchanged; boxing it would only move the unbox into every caller.
+#[allow(clippy::result_large_err)]
 pub(crate) fn wrap_ipc_result_keeping_failure_data(
     result: Result<serde_json::Value, String>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<serde_json::Value>>)>
@@ -1203,7 +1219,8 @@ pub(crate) fn wrap_ipc_result_keeping_failure_data(
             if data.get("success").and_then(|v| v.as_bool()) == Some(false) {
                 // Inner-failure envelope: flatten to a flat error body, at the
                 // status `status_for_inner_failure` picks for the classified
-                // code (400 for everything but `UPSTREAM_FETCH_FAILED`).
+                // code (400 except `UPSTREAM_FETCH_FAILED` 502,
+                // `ACTION_TIMEOUT` 503 and `ACTION_REJECTED` 409).
                 let error_msg = data
                     .get("error")
                     .and_then(|v| v.as_str())
