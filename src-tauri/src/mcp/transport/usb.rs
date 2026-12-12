@@ -221,17 +221,6 @@ impl UsbTransport {
         forwards.get(adb_serial).copied()
     }
 
-    /// Enumerate connected ADB devices via the pure-Rust `adb_client` crate.
-    /// Returns `(serial, state, model_option)` tuples so callers remain compatible
-    /// with the previous subprocess-based API.
-    pub async fn scan_devices(&self) -> Vec<(String, String, Option<String>)> {
-        adb_helper::list_devices()
-            .await
-            .into_iter()
-            .map(|d| (d.serial, d.state, d.model))
-            .collect()
-    }
-
     /// Enable ADB TCP/IP mode on the device so it can be reached over Wi-Fi.
     /// After this succeeds, `{device_ip}:{port}` accepts `adb connect` requests.
     pub async fn enable_tcpip(&self, adb_serial: &str, port: u16) -> Result<(), TransportError> {
