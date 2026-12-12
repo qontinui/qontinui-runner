@@ -246,14 +246,18 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // workspace member: a bare `cargo test --no-run` from `src-tauri` builds
     // only `qontinui-runner`'s tests, so the kernel's would never run in the
     // required job nor reach the ingest. So is the interim host CLI built on
-    // it (same plan, Phase 40). All three packages are named, each as a whole
-    // token: `-p session-lifecycle` is a prefix of `-p session-lifecycle-cli`,
-    // so a substring test would let the kernel's name go missing unnoticed.
+    // it (same plan, Phase 40), and so is the spec-check crate (plan
+    // 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass,
+    // Phase 1c), whose verdict tests ran in no CI job before it was named.
+    // Every package is named, each as a whole token: `-p session-lifecycle`
+    // is a prefix of `-p session-lifecycle-cli`, so a substring test would
+    // let the kernel's name go missing unnoticed.
     let build_tokens: Vec<&str> = build_run.split_whitespace().collect();
     for package in [
         "-p qontinui-runner",
         "-p session-lifecycle",
         "-p session-lifecycle-cli",
+        "-p qontinui-spec-check",
     ] {
         let name = package.trim_start_matches("-p ");
         assert!(
