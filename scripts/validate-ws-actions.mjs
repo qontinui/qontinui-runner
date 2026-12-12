@@ -81,7 +81,7 @@ function readFile(path) {
 // action name.
 const DISPATCH_SITE =
   String.raw`\b(?:(?:dispatch_app_request(?:_action)?(?:_typed)?|try_ws_dispatch)\(\s*&state,\s*` +
-  String.raw`|dispatch_app_request_by_id\(\s*&state,\s*&?[A-Za-z_][A-Za-z0-9_.]*,\s*)` +
+  String.raw`|dispatch_app_request_by_id(?:_typed)?\(\s*&state,\s*&?[A-Za-z_][A-Za-z0-9_.]*,\s*)` +
   String.raw`"([^"]+)"`;
 
 export function extractRunnerActions(src) {
