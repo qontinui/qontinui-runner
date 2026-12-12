@@ -4241,7 +4241,8 @@ pub async fn ui_bridge_click_by_text_handler(
 
 /// Click an element by its visible text content.
 /// POST /ui-bridge/control/page/click-by-text
-/// Body: { "text": "Submit", "tag": "button", "exact": true }
+/// Body: { "text": "Submit", "tag": "button", "exact": true, "position": {"x": 4, "y": 4} }
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at.
 async fn ui_bridge_click_by_text_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
@@ -4268,7 +4269,7 @@ async fn ui_bridge_click_by_text_handler_dispatch(
     // Bust the vision cache: a click can change rendered pixels.
     crate::mcp::ui_bridge::vision_routes::bump_mutation_id(&state);
 
-    let payload = text_action_ipc_payload(&body, &["text", "tag", "exact"]);
+    let payload = text_action_ipc_payload(&body, &["text", "tag", "exact", "position"]);
     wrap_ipc_result(ui_bridge_request_sync(&state, "click_by_text", payload).await)
 }
 
@@ -4288,7 +4289,8 @@ pub async fn ui_bridge_click_by_selector_handler(
 
 /// Click an element by CSS selector.
 /// POST /ui-bridge/control/page/click-by-selector
-/// Body: { "selector": "button[type='submit']", "index": 0 }
+/// Body: { "selector": "button[type='submit']", "index": 0, "position": {"x": 4, "y": 4} }
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at.
 async fn ui_bridge_click_by_selector_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
@@ -4305,7 +4307,7 @@ async fn ui_bridge_click_by_selector_handler_dispatch(
     // Bust the vision cache: a click can change rendered pixels.
     crate::mcp::ui_bridge::vision_routes::bump_mutation_id(&state);
 
-    let payload = text_action_ipc_payload(&body, &["selector", "index"]);
+    let payload = text_action_ipc_payload(&body, &["selector", "index", "position"]);
     wrap_ipc_result(ui_bridge_request_sync(&state, "click_by_selector", payload).await)
 }
 
@@ -7790,6 +7792,21 @@ mod text_action_helper_tests {
         );
         assert_eq!(p["windowLabel"], "pop");
         assert_eq!(p["params"], json!({"text": "x", "tag": "b", "exact": true}));
+    }
+
+    #[test]
+    fn click_payloads_forward_position() {
+        let pos = json!({"x": 3, "y": 7});
+        let p = text_action_ipc_payload(
+            &json!({"text": "x", "position": pos}),
+            &["text", "tag", "exact", "position"],
+        );
+        assert_eq!(p["params"]["position"], pos);
+        let p = text_action_ipc_payload(
+            &json!({"selector": "#a", "index": 1, "position": pos}),
+            &["selector", "index", "position"],
+        );
+        assert_eq!(p["params"], json!({"selector": "#a", "index": 1, "position": pos}));
     }
 
     #[test]

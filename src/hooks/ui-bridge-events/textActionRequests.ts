@@ -2,6 +2,7 @@ import {
   findByTextPrimitive,
   clickByTextPrimitive,
   clickBySelectorPrimitive,
+  primaryClickSyncAt,
 } from "@qontinui/ui-bridge/control";
 import { REDACTED_VALUE, isContentRedacted } from "@qontinui/ui-bridge";
 import type { FindByTextHit, ClickEcho } from "@qontinui/ui-bridge/control";
@@ -36,10 +37,47 @@ function tagName(tag: string | undefined): string | undefined {
   return tag && tag !== "*" ? tag : undefined;
 }
 
-/** Scroll into view, then click: what the direct HTTP handler's JS twin did. */
-function scrollAndClick(el: HTMLElement): void {
-  el.scrollIntoView({ block: "center" });
-  el.click();
+/** A click point; the SDK reads it relative to the target (the centre when unset). */
+export type ClickPosition = { x: number; y: number };
+
+/**
+ * The clicker both click requests hand the primitives: scroll the target into
+ * view, then send the SDK's shared primary-click sequence (pointer + mouse
+ * events, focus, `click`) at `position`. `primaryClickSyncAt` does not scroll,
+ * so the scroll stays here, before the click reads the target's box. A native
+ * `el.click()` fired no pointer events and carried no point, so a canvas or
+ * pointer-driven handler never saw the click.
+ */
+function scrollAndClickAt(position: ClickPosition | undefined): (el: HTMLElement) => void {
+  return (el) => {
+    el.scrollIntoView({ block: "center" });
+    primaryClickSyncAt(el, position);
+  };
+}
+
+/**
+ * Absent or `null` means "no position" (the centre). Anything else must be an
+ * object with finite numeric `x` and `y`; a malformed one is refused, naming
+ * it, rather than clicking somewhere the caller did not ask for.
+ */
+function parsePosition(
+  position: unknown,
+): { ok: true; value: ClickPosition | undefined } | { ok: false; outcome: TextActionOutcome<never> } {
+  if (position === undefined || position === null) return { ok: true, value: undefined };
+  if (typeof position === "object" && !Array.isArray(position)) {
+    const { x, y } = position as { x?: unknown; y?: unknown };
+    if (typeof x === "number" && Number.isFinite(x) && typeof y === "number" && Number.isFinite(y)) {
+      return { ok: true, value: { x, y } };
+    }
+  }
+  return {
+    ok: false,
+    outcome: {
+      success: false,
+      error: `'position' must be an object with finite numeric 'x' and 'y', got ${JSON.stringify(position)}`,
+      code: "INVALID_PARAMS",
+    },
+  };
 }
 
 export function runFindByTextRequest(params: {
@@ -75,6 +113,7 @@ export function runClickByTextRequest(params: {
   tag?: string;
   exact?: boolean;
   index?: unknown;
+  position?: unknown;
 }): TextActionOutcome<{ clicked: true; element: ClickEcho }> {
   // The HTTP door refuses `index` here; the relay door must not quietly
   // click a different element than the caller asked for.
@@ -86,11 +125,13 @@ export function runClickByTextRequest(params: {
       code: "INVALID_PARAMS",
     };
   }
+  const position = parsePosition(params.position);
+  if (!position.ok) return position.outcome;
   return outcome(
     clickByTextPrimitive(
       params.text,
       { tag: tagName(params.tag), exact: params.exact ?? undefined },
-      scrollAndClick,
+      scrollAndClickAt(position.value),
     ),
   );
 }
@@ -98,14 +139,17 @@ export function runClickByTextRequest(params: {
 export function runClickBySelectorRequest(params: {
   selector?: string;
   index?: unknown;
+  position?: unknown;
 }): TextActionOutcome<{ clicked: true; element: ClickEcho }> {
   const bad = invalidIndex(params.index);
   if (bad) return bad;
+  const position = parsePosition(params.position);
+  if (!position.ok) return position.outcome;
   return outcome(
     clickBySelectorPrimitive(
       params.selector,
       (params.index as number | null | undefined) ?? undefined,
-      scrollAndClick,
+      scrollAndClickAt(position.value),
     ),
   );
 }
