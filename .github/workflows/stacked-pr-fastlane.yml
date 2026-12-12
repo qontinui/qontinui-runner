@@ -360,10 +360,10 @@ jobs:
 
   # Frontend arm. Mirrors ci.yml's standalone `frontend-tests` job — which is
   # green on main and deliberately clones no sibling repos, because the vitest
-  # suite imports @qontinui/* exclusively from npm — and adds the lint and
-  # typecheck steps ci.yml otherwise only runs inside its heavy `test` matrix.
-  # Neither addition needs a sibling checkout (tsconfig.json includes `src`
-  # only; its sole path alias is `@/* -> src/*`).
+  # suite imports @qontinui/* exclusively from npm. That job owns the Linux
+  # lint, effect-fixture, typecheck (`pnpm run build`) and vitest checks; this
+  # arm runs lint, typecheck and vitest. None needs a sibling checkout
+  # (tsconfig.json includes `src` only; its sole path alias is `@/* -> src/*`).
   frontend-fast:
     name: Fast lane - frontend (lint, typecheck, vitest)
     needs: scope
@@ -398,7 +398,7 @@ jobs:
         run: pnpm run lint
 
       # Cheap fail-fast on consumer-side camelCase / deny_unknown_fields drift
-      # from qontinui-schemas, same rationale as ci.yml's typecheck step.
+      # from qontinui-schemas (ci.yml gets the same `tsc` from `pnpm run build`).
       - name: Typecheck frontend code
         run: pnpm run typecheck
 

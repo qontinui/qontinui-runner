@@ -918,8 +918,9 @@ fn no_step_after_the_build_half_invokes_cargo_again() {
     // the step text can see that. So a pass here does not prove the job has
     // no second compile. `Live AI extractor smoke` ran `cargo test` there until
     // this test was added, with no bound of its own and no compile throttle. It stayed
-    // dormant only because its secret is unset. Later steps run the binaries
-    // the build half produced, as the run half does.
+    // dormant only because its secret was unset, and was deleted in plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 3.
+    // Later steps run the binaries the build half produced, as the run half does.
     //
     // Unnamed steps are checked too. `step_name` returns `None` for them, and
     // skipping them would let an anonymous `run: cargo test` through.
@@ -2063,6 +2064,113 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
     }
 }
 
+/// The CI Tauri dev build skips only the frontend rebuild in tauri.conf.json's
+/// `beforeBuildCommand` (plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 1).
+/// The hook is `npm run build && npm run bundle:profile-sidecar`. Its first half
+/// rebuilt the frontend `Build frontend` already built in the same job, so it
+/// goes. Its second half stays: `--no-bundle` never reads the three sidecars it
+/// builds, but its `cargo build --release` is ci.yml's only release-profile
+/// compile of the runner lib, two CLI bins and the pty holder, and the only one
+/// a merge candidate runs, so dropping it would narrow the gate. Four things
+/// must hold together:
+///
+/// 1. the build step passes the CI config file (and still `--no-bundle`);
+/// 2. that file's hook is tauri.conf.json's hook minus `npm run build` and
+///    nothing else, so a change to either hook re-opens this decision here;
+/// 3. `Build frontend` precedes the build in the same job, so the embedded
+///    `dist/` is real (`refuse_unbuilt_embedded_frontend` refuses a stub anyway);
+/// 4. a step after it proves the build wrote a fresh, non-empty exe, since the
+///    Windows contract smoke runs that exe.
+#[test]
+fn the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild() {
+    const TAURI_BUILD: &str = "Build Tauri app (development)";
+    const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
+    const CI_CONFIG: &str = "src-tauri/tauri.ci.conf.json";
+    const FRONTEND_REBUILD: &str = "npm run build";
+    const SIDECAR_BUILD: &str = "npm run bundle:profile-sidecar";
+
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+
+    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+    let invocation = build
+        .lines()
+        .find(|l| l.contains("tauri build"))
+        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
+    assert!(
+        invocation.contains(&format!("--config {CI_CONFIG}")),
+        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+         tauri.conf.json's whole `beforeBuildCommand`, including a second frontend \
+         build of the `dist/` this job already built. Got: {invocation}"
+    );
+    assert!(
+        invocation.contains("--no-bundle"),
+        "the frontend rebuild is skippable only because nothing bundles: `--no-bundle` must stay. Got: {invocation}"
+    );
+
+    let hook_of = |rel: &str| -> String {
+        let path = repo_root().join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let config: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        config
+            .pointer("/build/beforeBuildCommand")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("{rel} sets no string `build.beforeBuildCommand`"))
+            .to_string()
+    };
+    let full_hook = hook_of("src-tauri/tauri.conf.json");
+    let full_parts: Vec<&str> = full_hook.split("&&").map(str::trim).collect();
+    assert!(
+        full_parts.contains(&FRONTEND_REBUILD) && full_parts.contains(&SIDECAR_BUILD),
+        "tauri.conf.json's `beforeBuildCommand` changed ({full_hook:?}); decide again what \
+         {CI_CONFIG}'s hook must keep, then update this test"
+    );
+    let expected = full_parts
+        .iter()
+        .copied()
+        .filter(|part| *part != FRONTEND_REBUILD)
+        .collect::<Vec<_>>()
+        .join(" && ");
+    assert_eq!(
+        hook_of(CI_CONFIG),
+        expected,
+        "{CI_CONFIG} must keep every part of tauri.conf.json's hook except `{FRONTEND_REBUILD}`: \
+         `{SIDECAR_BUILD}` is ci.yml's only release-profile compile and a merge candidate's \
+         only one, so dropping it narrows the gate"
+    );
+
+    assert!(
+        position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
+        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook's frontend rebuild \
+         skipped it is the only thing that produces the `dist/` the exe embeds"
+    );
+
+    let assert_at = position(&steps, ASSERT_EXE);
+    assert_eq!(
+        assert_at,
+        position(&steps, TAURI_BUILD) + 1,
+        "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}`"
+    );
+    let check = command_lines(&steps[assert_at], ASSERT_EXE);
+    for needle in [
+        "target/debug/qontinui-runner",
+        "-s \"$exe\"",
+        "-nt \"$RUNNER_TEMP/tauri-build-start\"",
+    ] {
+        assert!(
+            check.contains(needle),
+            "`{ASSERT_EXE}` must check `{needle}`; got:\n{check}"
+        );
+    }
+    assert!(
+        build.contains("touch \"$RUNNER_TEMP/tauri-build-start\""),
+        "`{TAURI_BUILD}` must stamp its start time for `{ASSERT_EXE}`'s freshness check"
+    );
+}
+
 /// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
 /// `holder-changes` is git + python3 only and waited 42 min on the hosted queue
 /// for a 1 s job, so it runs on the light lane. Two neighbours are pinned HOSTED
@@ -2102,5 +2210,197 @@ fn holder_changes_runs_on_the_light_lane_and_its_two_hosted_neighbours_stay_host
             && !holder.contains("\"Linux\""),
         "`holder-crates`' ubuntu arm stays hosted until its tests are proven safe on a shared \
          light host: {holder}"
+    );
+}
+
+/// The Linux frontend checks are owned by `frontend-tests` (plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 2). The ubuntu `test` leg ran lint, the effect fixture, `tsc` and
+/// vitest a second time on Linux, ~4 min behind the cargo critical path. That
+/// de-dup is certified only while all of this holds together:
+///
+/// 1. `frontend-tests` runs lint, the effect fixture, `pnpm run build` (its
+///    typecheck) and vitest, and carries no `needs`, `if` or `continue-on-error`
+///    (no `needs`/`if` is what makes it run on every event the ubuntu leg runs
+///    on; ci.yml has no `paths` filter at workflow level, also pinned here);
+/// 2. the shared test steps gate lint, the effect fixture and vitest to the
+///    windows leg, and `Build frontend` runs `pnpm run build` there and
+///    `pnpm exec vite build` (no `tsc`) on ubuntu;
+/// 3. no separate `Typecheck frontend code` step comes back: `pnpm run build`
+///    already runs `tsc` in the same job.
+#[test]
+fn frontend_checks_are_owned_by_frontend_tests() {
+    const WINDOWS_ONLY: &str = "matrix.platform == 'windows-latest'";
+    const BUILD_FRONTEND: &str = "Build frontend";
+    // Step name -> the command it must run in `frontend-tests`.
+    const OWNED: [(&str, &str); 4] = [
+        ("Lint frontend code", "pnpm run lint"),
+        (
+            "Verify component-action effect fixture",
+            "pnpm run effect:fixture:check",
+        ),
+        (BUILD_FRONTEND, "pnpm run build"),
+        ("Run frontend unit tests", "pnpm test"),
+    ];
+
+    let doc = ci_workflow();
+
+    // 1. `frontend-tests` owns all four, in that order, unconditionally.
+    let job = doc
+        .get("jobs")
+        .and_then(|j| j.get("frontend-tests"))
+        .expect("ci.yml has a `frontend-tests` job");
+    assert_eq!(
+        job.get("name").and_then(|v| v.as_str()),
+        Some("Frontend unit tests (vitest)"),
+        "`frontend-tests` is a required context under this name; renaming it breaks the ruleset"
+    );
+    for key in ["needs", "if", "continue-on-error"] {
+        assert!(
+            job.get(key).is_none(),
+            "`frontend-tests` must carry no `{key}`: the ubuntu `test` leg dropped \
+             its frontend checks only because this job runs, and fails, on every \
+             event that leg runs on"
+        );
+    }
+    // `on` may parse as YAML 1.1's boolean `true`; look it up under both, and
+    // require it, so a missing or misread block cannot pass this vacuously.
+    let on = doc
+        .get("on")
+        .or_else(|| {
+            doc.as_mapping()
+                .and_then(|m| m.get(serde_yaml::Value::Bool(true)))
+        })
+        .expect("ci.yml has an `on:` block");
+    assert!(
+        on.get("push").is_some() && on.get("pull_request").is_some(),
+        "ci.yml `on:` must name `push` and `pull_request` as mappings; got {on:?}"
+    );
+    for event in ["push", "pull_request", "merge_group"] {
+        if let Some(trigger) = on.get(event) {
+            assert!(
+                trigger.get("paths").is_none() && trigger.get("paths-ignore").is_none(),
+                "ci.yml `on.{event}` must not filter on paths: `frontend-tests` and \
+                 the `test` leg would then stop running on the same event set"
+            );
+        }
+    }
+    let fe_steps = job_steps(&doc, "frontend-tests");
+    let mut last: Option<usize> = None;
+    for (name, command) in OWNED {
+        let step = find_step(&fe_steps, name);
+        assert!(
+            step.get("if").is_none() && step.get("continue-on-error").is_none(),
+            "`frontend-tests` step `{name}` must run unconditionally and gate"
+        );
+        assert_eq!(
+            command_lines(step, name).trim(),
+            command,
+            "`frontend-tests` step `{name}` must run `{command}`"
+        );
+        let at = position(&fe_steps, name);
+        assert!(
+            last.map_or(true, |l| at > l),
+            "`frontend-tests` must run lint, effect fixture, build, vitest in that order"
+        );
+        last = Some(at);
+    }
+
+    // 2. The shared heavy-leg steps: windows-only checks, per-leg build.
+    let steps = job_steps(&doc, "test");
+    for (name, command) in OWNED.iter().filter(|(n, _)| *n != BUILD_FRONTEND) {
+        let step = find_step(&steps, name);
+        assert_eq!(
+            step.get("if").and_then(|v| v.as_str()),
+            Some(WINDOWS_ONLY),
+            "`{name}` in the shared test steps must run on the windows leg only: \
+             `frontend-tests` owns it on Linux, and the windows leg keeps it (D3)"
+        );
+        assert_eq!(command_lines(step, name).trim(), *command);
+    }
+    let build = find_step(&steps, BUILD_FRONTEND);
+    assert!(
+        build.get("if").is_none(),
+        "`{BUILD_FRONTEND}` must run on both legs: the Tauri build embeds its `dist/`"
+    );
+    assert_eq!(
+        run_body(build, BUILD_FRONTEND).trim(),
+        "${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}",
+        "`{BUILD_FRONTEND}` must run `pnpm run build` (tsc + vite) on windows and \
+         `pnpm exec vite build` alone on ubuntu, where `frontend-tests` runs the tsc"
+    );
+
+    // 3. No second tsc in the heavy legs.
+    assert!(
+        steps
+            .iter()
+            .all(|s| step_name(s) != Some("Typecheck frontend code")),
+        "`Typecheck frontend code` ran the `tsc` that `pnpm run build` already runs in \
+         the same job; it must not come back"
+    );
+}
+
+/// Plan `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 3: the format check runs first and the zero-evidence steps are gone.
+///
+/// 1. `Format Rust code check` directly follows `Setup Rust`, ahead of apt,
+///    the caches, the frontend and the Rust build: it compiles nothing, so an
+///    unformatted file should red the leg in seconds.
+/// 2. `Live AI extractor smoke` does not come back. Its secret is unset, so it
+///    exited 0 before running anything (main run 47376960996 logs "secret not
+///    set — skipping", and run 48949460451 spent 0 s in it); it was
+///    `continue-on-error` besides.
+/// 3. `security` runs no `pnpm audit` that cannot fail: one with any `||`
+///    fallback on its line, inside an `if` or after `set +e`, or in a
+///    `continue-on-error` step, is zero evidence. A gating audit may come back
+///    (qontinui-runner#3498 adds one) once main's lockfile passes it.
+#[test]
+fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
+    const FMT: &str = "Format Rust code check";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    assert_eq!(
+        position(&steps, FMT),
+        position(&steps, "Setup Rust") + 1,
+        "`{FMT}` must directly follow `Setup Rust`"
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|s| step_name(s) != Some("Live AI extractor smoke")),
+        "`Live AI extractor smoke` exited before running anything (its secret is unset); it must not come back"
+    );
+    // An audit that cannot fail: any `||` fallback on the line that runs it,
+    // an `if` around it, `set +e` in its step, or a `continue-on-error` step.
+    let non_failing_audits: Vec<String> = job_steps(&doc, "security")
+        .iter()
+        .filter(|s| s.get("run").is_some())
+        .filter_map(|s| {
+            let label = step_name(s).unwrap_or("<unnamed>").to_string();
+            let command = command_lines(s, &label);
+            // Join `\`-continued lines, so a fallback on a continuation line
+            // is read with the `pnpm audit` it belongs to.
+            let joined = command.replace("\\\n", " ");
+            let audit_lines: Vec<&str> = joined
+                .lines()
+                .filter(|l| l.contains("pnpm audit"))
+                .collect();
+            if audit_lines.is_empty() {
+                return None;
+            }
+            let swallowed = audit_lines
+                .iter()
+                .any(|l| l.contains("||") || l.trim_start().starts_with("if "))
+                || command.contains("set +e")
+                || s.get("continue-on-error")
+                    .is_some_and(|v| v.as_bool() != Some(false));
+            swallowed.then_some(label)
+        })
+        .collect();
+    assert!(
+        non_failing_audits.is_empty(),
+        "`security` must run no `pnpm audit` that cannot fail (a `||` fallback, an `if` \
+         or `set +e` wrapper, or `continue-on-error`): it is zero evidence. Gate it with a \
+         bare `pnpm audit` line, or delete it: {non_failing_audits:?}"
     );
 }
