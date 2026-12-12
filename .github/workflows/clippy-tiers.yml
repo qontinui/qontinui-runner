@@ -52,8 +52,11 @@ jobs:
   # `--all-targets` compiles #[cfg(test)] modules too, surfacing warn-tier rot
   # loudly once a day
   # (and on-demand via workflow_dispatch) without gating any PR. It is allowed to
-  # fail on its own to make rot visible; it is NOT a required check and blocks
-  # nothing. Runs on schedule/manual only.
+  # fail on its own to make rot visible. It is NOT REQUIRED BY GITHUB, but that
+  # is not what keeps it from holding a PR: coord's CI rollup is red on ANY red
+  # check on a PR head, required or not (see `clippy-diff` below). On a pull
+  # request this job's `if:` skips it, and coord counts a `skipped` row as
+  # passing; it never runs on a merge candidate.
   clippy-nightly-unscoped:
     name: Clippy nightly (unscoped, all-targets)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -204,10 +207,14 @@ jobs:
   # lint added in #[cfg(test)] code gets no annotation here (ci.yml's
   # `clippy-windows` prints it without blocking, and fails on deny-tier ones).
   #
-  # ADVISORY / NOT A REQUIRED CHECK — do NOT add to required-status-checks or
-  # branch protection. Promote to required only after burn-in (plan Phase 2).
-  # Being non-required guarantees it cannot wedge the coord merge train even if
-  # reviewdog misbehaves.
+  # NOT REQUIRED BY GITHUB; COORD STILL HOLDS ON IT. Do NOT add it to
+  # required-status-checks or branch protection; promote it to required only
+  # after burn-in (plan Phase 2). Being non-required does NOT keep it from
+  # wedging the coord merge train: any red check on a PR head, required or not,
+  # makes coord's CI rollup red, so coord will not admit the PR until this check
+  # passes, or until an operator attests coord's advisory-CI override for that
+  # head. A reviewdog setup failure holds a PR exactly as a lint finding does
+  # (the retried failure classes below record one that parked #3025 ~45 h).
   #
   # NOT LIVE-VERIFIED at authoring time: reviewdog's clippy errorformat +
   # diff_context behavior on this Tauri crate — treat the first live PR run as
