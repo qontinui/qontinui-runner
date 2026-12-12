@@ -166,7 +166,9 @@ beforeAll(async () => {
       crossAction.push(claim);
     }
   }
-});
+  // The full 91,784-input cross is CPU-bound; on a loaded CI runner it has
+  // exceeded vitest's 10s default hookTimeout (main red at 4c7dc1def).
+}, 60_000);
 
 describe("cross-route equality — the corpus really contains both-route inputs", () => {
   /**

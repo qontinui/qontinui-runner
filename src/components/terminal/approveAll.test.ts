@@ -12,7 +12,7 @@
  * — the same leaf-module split as `terminalWriteResult.ts`.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   deliverApprovals,
@@ -21,6 +21,8 @@ import {
   type ApprovalWriteTarget,
   type WriteById,
 } from "./approveAll";
+import { noteGesture, resetGesturesForTest } from "./gestureTrust";
+import { takeSourceVerdict, type TerminalWriteSource } from "./terminalWrite";
 import { TERMINAL_EXITED, type TerminalWriteResult } from "./terminalWriteResult";
 
 type Refs = ApprovalRefs;
@@ -40,17 +42,20 @@ const exitedEnvelope: TerminalWriteResult = {
   exitCode: 1,
 };
 
-/** A by-id writer that records what it was asked to send. */
+/** A by-id writer that records what it was asked to send, and what it declared. */
 function recordingWriteById(result: TerminalWriteResult): {
   write: WriteById;
   wire: Array<[string, string]>;
+  sources: Array<TerminalWriteSource | undefined>;
 } {
   const wire: Array<[string, string]> = [];
-  const write: WriteById = async (terminalId, text) => {
+  const sources: Array<TerminalWriteSource | undefined> = [];
+  const write: WriteById = async (terminalId, text, _exit, source) => {
     wire.push([terminalId, text]);
+    sources.push(takeSourceVerdict(source).declared);
     return result;
   };
-  return { write, wire };
+  return { write, wire, sources };
 }
 
 describe("deliverApprovals — the count is deliveries, not intentions", () => {
@@ -58,9 +63,15 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
     // The exact fixture the old code silently skipped. There is no handle, so
     // the optional chain used to short-circuit and the tab was counted anyway.
     const { write, wire } = recordingWriteById(okEnvelope);
-    const report = await deliverApprovals(["tab-a", "tab-b"], new Map() as Refs, "y\r", {
-      writeById: write,
-    });
+    const report = await deliverApprovals(
+      ["tab-a", "tab-b"],
+      new Map() as Refs,
+      "y\r",
+      "operator_action",
+      {
+        writeById: write,
+      },
+    );
     // It went to the wire for BOTH panes, in tab order, with the exact bytes.
     expect(wire).toEqual([
       ["tab-a", "y\r"],
@@ -72,7 +83,7 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
 
   it("counts ZERO when the by-id write fails, and says why", async () => {
     const { write } = recordingWriteById(exitedEnvelope);
-    const report = await deliverApprovals(["tab-a"], new Map() as Refs, "y\r", {
+    const report = await deliverApprovals(["tab-a"], new Map() as Refs, "y\r", "operator_action", {
       writeById: write,
     });
     expect(report.targeted).toBe(1);
@@ -87,7 +98,9 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
   it("prefers a mounted handle and reads ITS envelope", async () => {
     const refs: Refs = new Map([["tab-a", mounted(okEnvelope)]]);
     const { write, wire } = recordingWriteById(okEnvelope);
-    const report = await deliverApprovals(["tab-a"], refs, "y\r", { writeById: write });
+    const report = await deliverApprovals(["tab-a"], refs, "y\r", "operator_action", {
+      writeById: write,
+    });
     expect(report.delivered).toBe(1);
     expect(report.deliveries[0].route).toBe("mounted");
     // The by-id path is NOT also used — one keystroke, one pane.
@@ -99,7 +112,7 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
       ["live", mounted(okEnvelope)],
       ["dead", mounted(exitedEnvelope)],
     ]);
-    const report = await deliverApprovals(["live", "dead"], refs, "y\r", {
+    const report = await deliverApprovals(["live", "dead"], refs, "y\r", "operator_action", {
       writeById: recordingWriteById(okEnvelope).write,
     });
     expect(report.targeted).toBe(2);
@@ -113,7 +126,9 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
     // neither counted nor retried.
     const refs: Refs = new Map([["tab-a", mounted(undefined)]]);
     const { write, wire } = recordingWriteById(okEnvelope);
-    const report = await deliverApprovals(["tab-a"], refs, "y\r", { writeById: write });
+    const report = await deliverApprovals(["tab-a"], refs, "y\r", "operator_action", {
+      writeById: write,
+    });
     expect(report.delivered).toBe(0);
     expect(report.deliveries[0].code).toBe(TERMINAL_WRITE_UNREPORTED);
     expect(wire).toEqual([]);
@@ -132,7 +147,7 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
       ["b", throwing],
       ["c", mounted(okEnvelope)],
     ]);
-    const report = await deliverApprovals(["a", "b", "c"], refs, "y\r");
+    const report = await deliverApprovals(["a", "b", "c"], refs, "y\r", "operator_action");
     expect(report.targeted).toBe(3);
     expect(report.delivered).toBe(2);
     expect(report.deliveries[1]).toMatchObject({ delivered: false, code: "TERMINAL_WRITE_THREW" });
@@ -141,7 +156,7 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
   it("an EMPTY target list is an honest zero, not an error", async () => {
     // `/approve-all` with nothing waiting. Legitimate, and it must report a
     // zero the status line can render as a no-op.
-    const report = await deliverApprovals([], new Map() as Refs, "y\r");
+    const report = await deliverApprovals([], new Map() as Refs, "y\r", "operator_action");
     expect(report).toEqual({ targeted: 0, delivered: 0, deliveries: [] });
   });
 
@@ -154,10 +169,82 @@ describe("deliverApprovals — the count is deliveries, not intentions", () => {
       seen.push(exit);
       return exitedEnvelope;
     };
-    await deliverApprovals(["gone"], new Map() as Refs, "y\r", {
+    await deliverApprovals(["gone"], new Map() as Refs, "y\r", "operator_action", {
       writeById: write,
       exitOf: () => ({ exitCode: 137 }),
     });
     expect(seen).toEqual([{ exitCode: 137 }]);
+  });
+});
+
+describe("deliverApprovals — the declared source rides both routes", () => {
+  // The runner classes a write by the door it declares (`terminalWrite.ts`):
+  // an operator's approve counts as a person, the auto-approve rule never
+  // does. A route that dropped the declaration would turn the rule's `y` into
+  // an unspecified write and the operator's into one too.
+  it("hands the source to a mounted pane and to the by-id writer alike", async () => {
+    const live = mounted(okEnvelope);
+    const refs: Refs = new Map([["live", live]]);
+    const { write, sources } = recordingWriteById(okEnvelope);
+    await deliverApprovals(["live", "unmounted"], refs, "y\r", "auto_approve", {
+      writeById: write,
+    });
+    expect(live.current?.writeToTerminal).toHaveBeenCalledWith("y\r", {
+      declared: "auto_approve",
+    });
+    expect(sources).toEqual(["auto_approve"]);
+  });
+});
+
+describe("deliverApprovals — one verdict for every pane", () => {
+  // Each write after the first runs after an await, and a gesture can land in
+  // that gap. The verdict is the one taken when the call was made, so neither
+  // a person's scroll during an agent's approve-all nor a UI Bridge click
+  // during a person's can decide who answered the later panes.
+  afterEach(() => resetGesturesForTest());
+
+  /** A by-id writer that lands a gesture of the given kind after each write. */
+  function interleaving(trusted: boolean): {
+    write: WriteById;
+    sources: Array<TerminalWriteSource | undefined>;
+  } {
+    const { write: record, sources } = recordingWriteById(okEnvelope);
+    const write: WriteById = async (...args) => {
+      const envelope = await record(...args);
+      noteGesture(trusted, performance.now());
+      return envelope;
+    };
+    return { write, sources };
+  }
+
+  it("an agent's approve-all stays the agent's when a person acts mid-loop", async () => {
+    noteGesture(false, performance.now());
+    const { write, sources } = interleaving(true);
+    await deliverApprovals(["a", "b", "c"], new Map(), "y\r", "operator_action", {
+      writeById: write,
+    });
+    expect(sources).toEqual(["ui_bridge_action", "ui_bridge_action", "ui_bridge_action"]);
+  });
+
+  it("a person's approve-all stays the person's when the UI Bridge acts mid-loop", async () => {
+    noteGesture(true, performance.now());
+    const { write, sources } = interleaving(false);
+    await deliverApprovals(["a", "b", "c"], new Map(), "y\r", "operator_action", {
+      writeById: write,
+    });
+    expect(sources).toEqual(["operator_action", "operator_action", "operator_action"]);
+  });
+
+  it("hands a mounted pane the same verdict object as the rest", async () => {
+    noteGesture(true, performance.now());
+    const live = mounted(okEnvelope);
+    const { write, sources } = interleaving(false);
+    await deliverApprovals(["a", "live"], new Map([["live", live]]), "y\r", "operator_action", {
+      writeById: write,
+    });
+    expect(sources).toEqual(["operator_action"]);
+    expect(live.current?.writeToTerminal).toHaveBeenCalledWith("y\r", {
+      declared: "operator_action",
+    });
   });
 });

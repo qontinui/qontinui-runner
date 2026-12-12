@@ -49,15 +49,19 @@ Three shapes:
      verbatim after them.
 2. **Call the tool.** `coord_pr_status` is in the read-only tool allow-set, so a
    normal session can call it directly. If it comes back
-   unknown/method-not-found (per-agent allow-set masking), fall back to the HTTP
+   unknown/method-not-found (per-agent allow-set masking), or the session's
+   coord-mcp server failed to connect, fall back to the HTTP
    route via `pr-status.sh`, which sits next to this SKILL.md — run it as
    `bash <path-to-this-skill-dir>/pr-status.sh --mine` (or
    `--repo <owner/repo> --number <n>`, or
    `--repo <owner/repo> --head-branch <branch>`), never through a `qontinui-claude-config`
-   checkout, which a provisioned copy of this skill does not have.
+   checkout, which a provisioned copy of this skill does not have. A provisioned
+   copy on a device with no config checkout cannot open a stdio entry yet, and
+   reports `STDIO_SHIM_PARSER_ABSENT`: the skill's render does not carry the shim.
    It mirrors the `/gate` transport
-   cascade: first a sweep of the runner-written `.mcp.json` proxy doors
-   (loopback only), then the acting-bearer token. **Never** claim a status you
+   cascade: first a sweep of the runner-written `.mcp.json` doors (loopback
+   only; a proxy-shaped entry, or a stdio `coord-mcp-shim.py` entry opened through
+   the shim's `--print-door`), then the acting-bearer token. **Never** claim a status you
    did not read from the twin. If it fails, the error names WHY (a local fault
    is reported as one, never as "coord unreachable"); if the transport is fine
    and coord declined the call, it says so and stops rather than retrying.
@@ -107,13 +111,21 @@ Three shapes:
    single line, whatever its length:
 
    ```
-   declared successor: <successor> (<successor_state>, read <successor_read>, successor land <successor_land_stamp>, content <content.tree>, <content.identical>/<content.paths> paths identical) — verify content before closing
-   refused successor: <successor> (<arm>, <author_association>, refused <refused_at>, <successor_state>, read <successor_read>, successor land <successor_land_stamp>) — verify content by hand
+   declared successor: <successor> (<successor_state>, read <successor_read>, successor land <successor_land_stamp> <successor_land.merge_commit>, content <content.tree>, <content.identical>/<content.paths> paths identical, differing <content.differing as JSON>) — verify content before closing
+   refused successor: <successor> (<arm>, <author_association>, refused <refused_at>, <successor_state>, read <successor_read>, successor land <successor_land_stamp> <successor_land.merge_commit>) — verify content by hand
    ```
 
    `successor land` is the successor's land, not proof this PR's code is
    on the base, and `content noop` alone is not equivalence: print the counts
    beside it.
+
+   The commit is what a reader compares this PR against to verify content. Coord
+   fills `successor_land` only when the stamp is `terminal`, so any other stamp
+   prints `?` there, and a `?` leaves nothing to compare against. A `?` for
+   `content` is UNKNOWN, not "not equivalent". Print `differing` as the JSON array
+   coord serves, because a path can hold a comma or a parenthesis. It is capped at
+   20 paths and can be `[]` while the counts disagree, so only the counts say
+   whether every path is identical.
 
    The other values of `superseded_by_status`, each printed as a single line:
 
@@ -181,7 +193,7 @@ Three shapes:
 
    On every supersession line (declared, refused, pending, declares
    supersession), the same two rules apply:
-   - A `null` or missing field prints `?`, never a guess.
+   - A `null` or missing field, or an empty string, prints `?`, never a guess.
    - A value of `backfill.state`, `lookup_error` or a `declares_supersession`
      `state` outside the sets above prints
      `? UNKNOWN (unrecognised <field> <value>)`.

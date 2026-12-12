@@ -55,6 +55,11 @@ pub enum DesiredSource {
     /// No armed coord rule (absent, disarmed, or coord unreachable) — the
     /// runner-local registry decided.
     LocalRegistry,
+    /// This runner INSTANCE may not hold a fleet slot (a supervisor temp
+    /// runner, a named or nameless secondary) and was not opted in, so a
+    /// fleet-role agent is held off here whatever coord or the registry said.
+    /// See [`gate_instance`].
+    InstanceIneligible,
 }
 
 /// The resolved answer for one agent this tick.
@@ -115,6 +120,56 @@ pub fn resolve(
             slots: 1,
             source: DesiredSource::LocalRegistry,
         },
+    }
+}
+
+/// The env var that opts a NON-primary runner instance into racing for fleet
+/// looping-agent slots. Exactly `1` opts in; anything else (absent, `0`,
+/// `true`) does not. It exists so a supervisor temp runner can still be used
+/// to live-test the Merge Shepherd itself (pass it via `spawn-test`'s
+/// `extra_env`).
+pub const ALLOW_SECONDARY_ENV: &str = "QONTINUI_LOOPING_AGENT_ALLOW_SECONDARY";
+
+/// May this runner instance hold a FLEET looping-agent slot?
+///
+/// * `is_primary` — the canonical instance (the bin's
+///   `instance::owns_shared_root_state()`, which fails closed: a nameless
+///   secondary on a non-default port reads as NOT primary).
+/// * `opt_in` — the raw value of [`ALLOW_SECONDARY_ENV`], if set.
+///
+/// Plan `2026-12-05-a-temp-runner-wins-the-fleet-merge-shepherd-slot`: a
+/// supervisor `spawn-test` temp runner shares the primary's device id and
+/// tenant, so nothing fleet-side can tell it apart; it won the tenant's Merge
+/// Shepherd slot and drove real PRs from a process whose lifetime is a test.
+pub fn instance_may_hold_fleet_slots(is_primary: bool, opt_in: Option<&str>) -> bool {
+    is_primary || opt_in == Some("1")
+}
+
+/// Gate the resolved posture on whether this INSTANCE may hold fleet slots.
+///
+/// A fleet-role agent (`has_fleet_role`) on an instance that may not hold
+/// fleet slots resolves NOT running, with [`DesiredSource::InstanceIneligible`]
+/// so the edge-triggered posture log names why; `slots` is kept for the log.
+/// Every other case passes `effective` through unchanged — an agent with no
+/// fleet role holds no slot and is supervised from the local registry alone.
+///
+/// Zeroing the posture is safe HERE, unlike for the authz refusal or a coord
+/// exclusion (which change during a process's life and would release a slot
+/// whose tab is alive — the #1025 hazard): process env and instance identity
+/// are fixed at spawn, so a gated process never holds a slot to release.
+pub fn gate_instance(
+    effective: EffectiveDesired,
+    has_fleet_role: bool,
+    instance_may_hold_fleet_slots: bool,
+) -> EffectiveDesired {
+    if has_fleet_role && !instance_may_hold_fleet_slots {
+        EffectiveDesired {
+            running: false,
+            slots: effective.slots,
+            source: DesiredSource::InstanceIneligible,
+        }
+    } else {
+        effective
     }
 }
 
@@ -228,6 +283,88 @@ mod tests {
             rule_for_role(&rules, "gardener").is_none(),
             "an unknown role must resolve to no rule (→ local fallback), not a wrong rule"
         );
+    }
+
+    #[test]
+    fn only_a_primary_or_an_exact_one_may_hold_fleet_slots() {
+        assert!(instance_may_hold_fleet_slots(true, None));
+        assert!(instance_may_hold_fleet_slots(true, Some("0")));
+        assert!(instance_may_hold_fleet_slots(false, Some("1")));
+        for v in [None, Some("0"), Some("true"), Some(""), Some(" 1")] {
+            assert!(
+                !instance_may_hold_fleet_slots(false, v),
+                "a non-primary must not hold fleet slots with opt-in {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_armed_coord_rule_on_a_non_primary_is_held_off() {
+        let coord_posture = resolve(true, true, Some(&coord("merge_shepherd", 2, true)));
+        let r = gate_instance(
+            coord_posture,
+            true,
+            instance_may_hold_fleet_slots(false, None),
+        );
+        assert_eq!(
+            r,
+            EffectiveDesired {
+                running: false,
+                slots: 2,
+                source: DesiredSource::InstanceIneligible,
+            },
+            "a temp runner must not race for the fleet slot even when coord arms the role"
+        );
+    }
+
+    #[test]
+    fn opting_in_leaves_the_coord_posture_unchanged_on_a_non_primary() {
+        let coord_posture = resolve(false, false, Some(&coord("merge_shepherd", 1, true)));
+        let r = gate_instance(
+            coord_posture,
+            true,
+            instance_may_hold_fleet_slots(false, Some("1")),
+        );
+        assert_eq!(r, coord_posture);
+        for v in [Some("0"), Some("true"), None] {
+            let r = gate_instance(coord_posture, true, instance_may_hold_fleet_slots(false, v));
+            assert!(!r.running, "opt-in {v:?} must not opt in");
+            assert_eq!(r.source, DesiredSource::InstanceIneligible);
+        }
+    }
+
+    #[test]
+    fn the_primary_is_never_gated() {
+        let coord_posture = resolve(false, false, Some(&coord("merge_shepherd", 1, true)));
+        assert_eq!(
+            gate_instance(
+                coord_posture,
+                true,
+                instance_may_hold_fleet_slots(true, None)
+            ),
+            coord_posture
+        );
+        let local = resolve(true, true, None);
+        assert_eq!(
+            gate_instance(local, true, instance_may_hold_fleet_slots(true, None)),
+            local
+        );
+    }
+
+    #[test]
+    fn a_role_less_agent_on_a_non_primary_is_not_gated() {
+        let local = resolve(true, true, None);
+        assert_eq!(gate_instance(local, false, false), local);
+    }
+
+    #[test]
+    fn a_local_registry_posture_on_a_non_primary_is_gated_too() {
+        // Coord silent or unreachable: the seeded-enabled local registry would
+        // otherwise race this instance for slot 0.
+        let r = gate_instance(resolve(true, true, None), true, false);
+        assert!(!r.running);
+        assert_eq!(r.slots, 1);
+        assert_eq!(r.source, DesiredSource::InstanceIneligible);
     }
 
     #[test]

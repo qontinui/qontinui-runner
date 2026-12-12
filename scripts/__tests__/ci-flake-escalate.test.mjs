@@ -737,6 +737,10 @@ test("fetchRunJobs: only the escape-sequence refusal is retried — any other re
 // ---------------------------------------------------------------------------
 
 /** A job log with the shape ci.yml's `test (…)` job really has: gate, ingest, smoke, build. */
+// A HISTORICAL log shape: the second, non-gating `cargo test` step is the
+// `Live AI extractor smoke`, deleted from ci.yml in 2026-12 together with
+// `test_extract_paths_via_ai_real_call`. Kept as an inert fixture because the
+// slicer must still drop any non-gating step's test output.
 const FULL_JOB_LOG = [
   `${TS}##[group]Run pnpm test`,
   `${TS}[36;1mpnpm test[0m`,

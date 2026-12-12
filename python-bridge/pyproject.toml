@@ -16,6 +16,28 @@ pillow = "^13"
 # (the old `embeddings` extra was folded into `ml`).
 qontinui = {path = "../../qontinui", develop = true, extras = ["ml"]}
 qontinui-schemas = {path = "../../qontinui-schemas", develop = true}
+# Per-platform torch stack. MUST mirror qontinui/pyproject.toml (the `ml` extra
+# resolves through the path dependency above, and Poetry takes sources and
+# platform markers from the parent project):
+#  - linux / windows: the cu128 index (`pytorch-cu128` source below).
+#  - macOS arm64: plain PyPI, the same 2.11.x / 0.26.x line.
+#  - macOS x86_64: NO torch/torchvision (PyPI ships no wheel for that platform),
+#    so the torch-carrier packages below carry a marker excluding it. The
+#    frozen executor there runs without the torch stack; torch-dependent code
+#    degrades (see qontinui's lazy imports behind the `ml` extra).
+torch = [
+    { version = "^2.2", source = "pytorch-cu128", markers = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { version = "~2.11.0", markers = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
+]
+torchvision = [
+    { version = ">=0.26", source = "pytorch-cu128", markers = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { version = ">=0.26,<0.27", markers = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
+]
+accelerate = { version = "^1.15", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
+timm = { version = ">=1.0.22", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
+ultralytics = { version = "^8.0", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
+easyocr = { version = "^1.7", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
+sentence-transformers = { version = "^5.6", markers = "sys_platform != 'darwin' or platform_machine == 'arm64'" }
 websockets = "^15.0.1"
 requests = "^2.31"
 pynput = "^1.7"

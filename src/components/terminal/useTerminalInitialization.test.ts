@@ -303,33 +303,52 @@ describe("recordBelongsToRestore (orphan-page adoption)", () => {
   });
 });
 
-// Phase 3 (mount-hydration lift): the convergence backstop must run once PER
-// PAGEID, not once per mount. The single TerminalPage instance now persists
-// across terminal-page switches (the session provider was lifted above it), so
-// the guard is keyed by pageId.
-describe("claimInitForPage (once-per-pageId guard)", () => {
+// Phase 3 (mount-hydration lift): the convergence backstop must run once per
+// page SCOPE, not once per TerminalPage mount. The single TerminalPage instance
+// persists across terminal-page switches (the session provider was lifted above
+// it), so the guard is keyed by pageId plus the page scope's mount.
+describe("claimInitForPage (once-per-page-scope guard)", () => {
+  // A page scope's identity, as the hook passes it: that scope's own
+  // `setInitialized`, stable for one mount and new on a remount.
+  const scopeA = () => {};
+  const scopeB = () => {};
+
   it("runs init the first time a page is seen", () => {
-    const seen = new Set<string>();
-    expect(claimInitForPage(seen, "default")).toBe(true);
+    const seen = new Map<string, unknown>();
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(true);
   });
 
   it("does NOT re-run init for a page already initialized", () => {
-    const seen = new Set<string>();
-    expect(claimInitForPage(seen, "default")).toBe(true);
-    expect(claimInitForPage(seen, "default")).toBe(false);
-    expect(claimInitForPage(seen, "default")).toBe(false);
+    const seen = new Map<string, unknown>();
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(true);
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(false);
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(false);
   });
 
   it("runs init independently for each pageId (page switch ⇒ new page inits once)", () => {
-    const seen = new Set<string>();
+    const seen = new Map<string, unknown>();
     // First visit to page A initializes it.
-    expect(claimInitForPage(seen, "page-a")).toBe(true);
+    expect(claimInitForPage(seen, "page-a", scopeA)).toBe(true);
     // Switch to page B (no remount) — B initializes once.
-    expect(claimInitForPage(seen, "page-b")).toBe(true);
+    expect(claimInitForPage(seen, "page-b", scopeB)).toBe(true);
     // Switching back to A does NOT re-init (state survived the switch).
-    expect(claimInitForPage(seen, "page-a")).toBe(false);
+    expect(claimInitForPage(seen, "page-a", scopeA)).toBe(false);
     // ...and B is likewise already converged.
-    expect(claimInitForPage(seen, "page-b")).toBe(false);
+    expect(claimInitForPage(seen, "page-b", scopeB)).toBe(false);
+  });
+
+  it("re-runs init when a reused page id comes back with a NEW scope", () => {
+    // `post-merge-1` was viewed, then emptied and pruned (its scope
+    // unmounted); the next post-merge spawn re-minted the same id, and its new
+    // scope starts at `initialized = false`. Keyed by page id alone, this claim
+    // returned false and the page sat on "Loading terminals..." for good.
+    const seen = new Map<string, unknown>();
+    const firstLife = () => {};
+    const secondLife = () => {};
+    expect(claimInitForPage(seen, "post-merge-1", firstLife)).toBe(true);
+    expect(claimInitForPage(seen, "post-merge-1", secondLife)).toBe(true);
+    // ...and the new scope, once initialized, is again claimed exactly once.
+    expect(claimInitForPage(seen, "post-merge-1", secondLife)).toBe(false);
   });
 });
 
@@ -1568,6 +1587,31 @@ describe("restore re-runs — one run per page, one cold resume per session (rev
     expect(guard.tryClaim("sess-1")).toBe(false);
     guard.release("sess-1");
     expect(guard.tryClaim("sess-1")).toBe(true);
+  });
+});
+
+describe("RestoreRerunQueue.forget — a re-minted page id restores in full", () => {
+  it("drops the dead scope's restored mark and pending recheck ids", () => {
+    const queue = new RestoreRerunQueue();
+    // Life 1: a full restore completed, then a late recheck owed two ids.
+    expect(queue.begin("post-merge-1")).toBeUndefined();
+    expect(queue.finish("post-merge-1", "restored")).toBeNull();
+    expect(queue.schedule("post-merge-1", ["s1", "s2"])).toBe(true);
+    expect(queue.owes("post-merge-1")).toBe(true);
+    // The scope unmounted and the id was re-minted: the new scope's run is
+    // its FIRST restore, in full, not a recheck of the old life's ids.
+    queue.forget("post-merge-1");
+    expect(queue.owes("post-merge-1")).toBe(false);
+    expect(queue.restoredOnce("post-merge-1")).toBe(false);
+    expect(queue.begin("post-merge-1")).toBeUndefined();
+  });
+
+  it("leaves other pages alone", () => {
+    const queue = new RestoreRerunQueue();
+    queue.begin("page-a");
+    queue.finish("page-a", "restored");
+    queue.forget("post-merge-1");
+    expect(queue.restoredOnce("page-a")).toBe(true);
   });
 });
 

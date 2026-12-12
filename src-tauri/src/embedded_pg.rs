@@ -1146,7 +1146,8 @@ enum VectorColumns {
     Bytea,
     /// A server that ships pgvector (an external test server opted into
     /// through the harness's `QONTINUI_TEST_PG_URL`): the dump's own column
-    /// types and indexes, with the extension created first. This is the one
+    /// types and indexes, except the trigram index both renderings drop, with
+    /// the extension created first. This is the one
     /// shape the transform cannot emulate, and the reason that opt-in exists.
     Native,
 }
@@ -1159,16 +1160,24 @@ enum VectorColumns {
 /// extension shipped with Postgres (unlike pgvector); the schema uses
 /// `public.gen_random_bytes()` / `digest()` in column DEFAULTs, which must exist
 /// before the CREATE TABLEs, and the dump does not emit the extension (the
-/// dev/CI Postgres already has it). [`VectorColumns`] decides the rest.
+/// dev/CI Postgres already has it).
+///
+/// Both renderings also drop every `gin_trgm_ops` index ([`is_trigram_index`]).
+/// [`VectorColumns`] decides the rest.
 fn canonical_schema_sql(vectors: VectorColumns) -> String {
-    let idempotent = CANONICAL_SCHEMA.replace("CREATE SCHEMA ", "CREATE SCHEMA IF NOT EXISTS ");
+    let idempotent: String = CANONICAL_SCHEMA
+        .replace("CREATE SCHEMA ", "CREATE SCHEMA IF NOT EXISTS ")
+        .lines()
+        .filter(|l| !is_trigram_index(l))
+        .collect::<Vec<_>>()
+        .join("\n");
     match vectors {
         VectorColumns::Bytea => {
             let body: String = idempotent
                 .replace("public.vector(384)", "bytea")
                 .replace("public.vector(512)", "bytea")
                 .lines()
-                .filter(|l| !l.contains("ivfflat") && !l.contains("public.vector_cosine_ops"))
+                .filter(|l| !is_pgvector_index(l))
                 .collect::<Vec<_>>()
                 .join("\n");
             format!("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n{body}")
@@ -1178,6 +1187,29 @@ fn canonical_schema_sql(vectors: VectorColumns) -> String {
              CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n{idempotent}"
         ),
     }
+}
+
+/// A dump line that builds an index on pgvector's operator classes or access
+/// methods (`ivfflat`, and `hnsw` through `vector_cosine_ops`). Transform 2 of
+/// [`apply_canonical_schema`].
+fn is_pgvector_index(line: &str) -> bool {
+    line.contains("ivfflat") || line.contains("public.vector_cosine_ops")
+}
+
+/// A dump line that builds a `pg_trgm` index — today one,
+/// `ix_work_artifacts_slug_trgm` on `agent.work_artifacts`, which qontinui-web
+/// adds to serve the plan library's substring search over `slug`.
+///
+/// Dropped from BOTH renderings, because nothing in the runner reads it: no
+/// query under `src-tauri/queries/` and no SQL in `src-tauri/src` touches
+/// `agent.work_artifacts`, since the runner reaches the plan library over HTTP.
+/// Keeping it would make every server the schema is applied to carry `pg_trgm`.
+/// The bundled 18.6.0 linux-x86_64 archive does ship it, but no other
+/// platform's archive has been checked, and a missing extension fails the
+/// whole single-batch apply. The dump emits no `CREATE EXTENSION pg_trgm` line,
+/// so this index is the only trigram construct to drop.
+fn is_trigram_index(line: &str) -> bool {
+    line.contains("gin_trgm_ops")
 }
 
 /// Apply the bundled canonical schema to a freshly-created embedded database.
@@ -1197,6 +1229,8 @@ fn canonical_schema_sql(vectors: VectorColumns) -> String {
 ///      `coord.memory_records`, which the same `vector_cosine_ops` filter
 ///      catches (they require pgvector and only accelerate similarity queries
 ///      the runner never issues).
+///
+/// Both renderings also drop the `pg_trgm` indexes ([`is_trigram_index`]).
 ///
 /// Applied whenever [`schema_applied`] reports the schema missing (fresh
 /// database, or a prior apply that crashed/rolled back).
@@ -1557,6 +1591,7 @@ mod tests {
             "USING ivfflat",
             "USING hnsw",
             "CREATE EXTENSION IF NOT EXISTS vector",
+            "gin_trgm_ops",
         ] {
             assert!(
                 !sql.contains(pgvector_only),
@@ -1597,10 +1632,41 @@ mod tests {
             sql.matches("public.vector_cosine_ops").count(),
             CANONICAL_SCHEMA.matches("public.vector_cosine_ops").count()
         );
+        assert!(
+            !sql.contains("gin_trgm_ops"),
+            "the native rendering still holds a pg_trgm index, so every external \
+             server would need pg_trgm"
+        );
         assert_eq!(
             create_table_lines(&sql),
             create_table_lines(CANONICAL_SCHEMA)
         );
+    }
+
+    /// Every line either filter drops is a whole single-line `CREATE INDEX`
+    /// statement. A filtered token on one line of a multi-line statement would
+    /// leave a dangling fragment, and one in a `COMMENT` would drop that
+    /// comment without anyone noticing. The test also fails if a filter drops
+    /// nothing, because then it is not filtering anything the dump holds.
+    #[test]
+    fn the_filters_drop_only_whole_create_index_statements() {
+        for (name, filter) in [
+            ("pgvector", is_pgvector_index as fn(&str) -> bool),
+            ("pg_trgm", is_trigram_index),
+        ] {
+            let dropped: Vec<&str> = CANONICAL_SCHEMA.lines().filter(|l| filter(l)).collect();
+            assert!(
+                !dropped.is_empty(),
+                "the {name} filter drops nothing from the dump"
+            );
+            for line in dropped {
+                assert!(
+                    line.starts_with("CREATE INDEX ") && line.ends_with(';'),
+                    "the {name} filter drops a line that is not a whole CREATE INDEX \
+                     statement: {line:?}"
+                );
+            }
+        }
     }
 
     // ---- Data-root isolation (manual-test-loop iter 18, item 2) ----

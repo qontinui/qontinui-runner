@@ -34,6 +34,9 @@ regexes = [
   # 40-character entry used to excuse both, the second only as a substring.
   '''^ghp_1234567890abcdefABCDEF1234567890abcd$''',
   '''^ghp_1234567890abcdefABCDEF1234567890abcdef$''',
+  # Synthetic token fixture in src-tauri/src/fleet/computer/slice_oom.rs's own
+  # unit tests (keyboard-sequence filler, not a credential); exact and anchored.
+  '''^ghp_0123456789abcdefABCDEF0123456789abcd$''',
   '''^eyJhbGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIiwiZXhwIjoxNzg3NzM1MjMzfQ\.c2lnbmF0dXJl$''',
   # Synthetic report-token fixtures in src-tauri/src/agent_runtime.rs's own unit
   # tests (all inside `#[cfg(test)]`, which begins well above every use). The

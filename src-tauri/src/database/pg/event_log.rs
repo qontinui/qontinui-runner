@@ -49,18 +49,6 @@ impl EventType {
     }
 }
 
-/// A single event in the workflow event log.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkflowEvent {
-    pub id: i64,
-    pub execution_id: String,
-    pub node_id: String,
-    pub event_type: EventType,
-    pub event_data: Option<serde_json::Value>,
-    pub cursor: i64,
-    pub created_at: String,
-}
-
 // ============================================================================
 // Database operations
 // ============================================================================
@@ -116,72 +104,6 @@ impl PgDb {
             })?;
 
         Ok(row.get::<_, i64>(0))
-    }
-
-    /// Replay events from a given cursor position (inclusive).
-    ///
-    /// Returns events ordered by cursor ASC so callers can process them in
-    /// emission order to reconstruct execution state.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn event_log_replay_from(
-        &self,
-        execution_id: &str,
-        from_cursor: i64,
-    ) -> Result<Vec<WorkflowEvent>, String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool error: {}", e))?;
-
-        let rows = conn
-            .query(
-                r#"
-                SELECT id, execution_id, node_id, event_type, event_data, cursor, created_at::TEXT
-                FROM workflow_event_log
-                WHERE execution_id = $1 AND cursor >= $2
-                ORDER BY cursor ASC
-                "#,
-                &[&execution_id, &from_cursor],
-            )
-            .await
-            .map_err(|e| {
-                error!(
-                    "event_log_replay_from failed for execution {}: {}",
-                    execution_id, e
-                );
-                format!("Failed to replay event log: {}", e)
-            })?;
-
-        let events = rows
-            .iter()
-            .map(|r| {
-                let event_type_str: String = r.get(3);
-                let event_data_raw: Option<String> = r.get(4);
-                let event_data = event_data_raw.and_then(|s| {
-                    serde_json::from_str(&s)
-                        .map_err(|e| {
-                            warn!("Failed to parse event_data JSON: {}", e);
-                            e
-                        })
-                        .ok()
-                });
-                WorkflowEvent {
-                    id: r.get::<_, i64>(0),
-                    execution_id: r.get::<_, String>(1),
-                    node_id: r.get::<_, String>(2),
-                    event_type: EventType::from_str(&event_type_str).unwrap_or(EventType::Started),
-                    event_data,
-                    cursor: r.get::<_, i64>(5),
-                    created_at: r.get::<_, String>(6),
-                }
-            })
-            .collect();
-
-        Ok(events)
     }
 
     /// Check if a node has a completed event, returning its output data if so.
@@ -346,33 +268,6 @@ impl PgDb {
 
         Ok(row.get::<_, i64>(0))
     }
-
-    /// Delete all events for an execution (cleanup after completion or cancellation).
-    ///
-    /// Returns the number of rows deleted.
-    pub async fn event_log_delete_execution(&self, execution_id: &str) -> Result<u64, String> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| format!("PG pool error: {}", e))?;
-
-        let affected = conn
-            .execute(
-                "DELETE FROM workflow_event_log WHERE execution_id = $1",
-                &[&execution_id],
-            )
-            .await
-            .map_err(|e| {
-                error!(
-                    "event_log_delete_execution failed for execution {}: {}",
-                    execution_id, e
-                );
-                format!("Failed to delete execution events: {}", e)
-            })?;
-
-        Ok(affected)
-    }
 }
 
 // ============================================================================
@@ -415,27 +310,14 @@ mod tests {
         assert_eq!(EventType::Completed.as_str(), "completed");
     }
 
-    // ── PG-gated integration tests ───────────────────────────────────────────
+    // ── Postgres integration tests ───────────────────────────────────────────
     //
-    // These follow the repo convention for `database/pg/*`: `#[ignore]` with an
-    // explicit reason, so they are NOT run (and cannot report a vacuous green)
-    // unless deliberately selected:
-    //
-    //   cargo test --lib database::pg::event_log -- --ignored --nocapture
-    //
-    // Every assertion below is an unconditional `assert*` — there is no
-    // in-test "skip if no DB" arm, so a missing database fails the test loudly
-    // rather than passing empty.
+    // Run on the bundled-Postgres test harness (`PgDb::new_for_test`): each
+    // test gets a fresh database, and a harness that cannot start fails the
+    // test rather than skipping it.
 
-    async fn test_db() -> PgDb {
-        // Deliberately NOT `PgDb::new_blocking_for_test()`: that spins its own
-        // tokio runtime and `block_on` panics when called from inside the
-        // `#[tokio::test]` runtime.
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://localhost:5432/qontinui_test".to_string());
-        PgDb::new(&url)
-            .await
-            .expect("PgDb connection for test (set DATABASE_URL)")
+    async fn test_db() -> std::sync::Arc<PgDb> {
+        PgDb::new_for_test().await
     }
 
     /// Unique per test so concurrent runs on a shared PG never collide.
@@ -464,6 +346,41 @@ mod tests {
         .expect("seed task_runs row");
     }
 
+    /// One logged event, as the read-back below sees it.
+    #[derive(Debug)]
+    struct Logged {
+        cursor: i64,
+        node_id: String,
+        event_type: EventType,
+        event_data: Option<serde_json::Value>,
+    }
+
+    /// Every event of `execution_id` at or after `from_cursor`, in cursor
+    /// order — read straight from the table, so the assertions do not lean on
+    /// a production reader of their own.
+    async fn logged_from(db: &PgDb, execution_id: &str, from_cursor: i64) -> Vec<Logged> {
+        let conn = db.pool.get().await.expect("PG pool for read-back");
+        conn.query(
+            "SELECT cursor, node_id, event_type, event_data FROM workflow_event_log \
+             WHERE execution_id = $1 AND cursor >= $2 ORDER BY cursor",
+            &[&execution_id, &from_cursor],
+        )
+        .await
+        .expect("read back the event log")
+        .iter()
+        .map(|r| Logged {
+            cursor: r.try_get(0).expect("cursor"),
+            node_id: r.try_get(1).expect("node_id"),
+            event_type: EventType::from_str(&r.try_get::<_, String>(2).expect("event_type"))
+                .expect("a known event_type"),
+            event_data: r
+                .try_get::<_, Option<String>>(3)
+                .expect("event_data")
+                .map(|t| serde_json::from_str(&t).expect("event_data is JSON")),
+        })
+        .collect()
+    }
+
     /// `ON DELETE CASCADE` on the FK takes the event rows with it.
     async fn drop_execution(db: &PgDb, execution_id: &str) {
         let conn = db.pool.get().await.expect("PG pool for cleanup");
@@ -473,8 +390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn append_assigns_monotonic_cursors_and_replay_returns_them_in_order() {
+    async fn append_assigns_monotonic_cursors_and_round_trips_event_data() {
         let db = test_db().await;
         let exec = unique_execution_id("append");
         seed_execution(&db, &exec).await;
@@ -495,10 +411,7 @@ mod tests {
         assert_eq!(c1, 1, "first append starts the per-execution cursor at 1");
         assert_eq!(c2, 2, "cursor increments per execution");
 
-        let events = db
-            .event_log_replay_from(&exec, 0)
-            .await
-            .expect("replay from 0");
+        let events = logged_from(&db, &exec, 0).await;
         assert_eq!(events.len(), 2, "both appended events are replayed");
         assert_eq!(events[0].cursor, 1);
         assert_eq!(events[0].event_type, EventType::Started);
@@ -509,10 +422,7 @@ mod tests {
             "event_data survives the TEXT round-trip"
         );
 
-        let tail = db
-            .event_log_replay_from(&exec, 2)
-            .await
-            .expect("replay from 2");
+        let tail = logged_from(&db, &exec, 2).await;
         assert_eq!(tail.len(), 1, "from_cursor is inclusive and filters");
 
         assert_eq!(
@@ -526,7 +436,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn node_completed_reads_back_the_latest_completion_only() {
         let db = test_db().await;
         let exec = unique_execution_id("completed");
@@ -596,7 +505,6 @@ mod tests {
     /// record too — so a crash after one checkpoint re-executed (and re-billed)
     /// the whole upstream DAG.
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn prune_is_scoped_to_the_loop_node_and_siblings_survive() {
         let db = test_db().await;
         let exec = unique_execution_id("prune-scope");
@@ -686,7 +594,6 @@ mod tests {
     /// `node_id` is workflow-authored text. A `LIKE`-based prefix match would
     /// read `_` as a single-character wildcard and delete a sibling's rows.
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn prune_prefix_match_does_not_treat_node_id_as_a_wildcard_pattern() {
         let db = test_db().await;
         let exec = unique_execution_id("prune-wildcard");
@@ -714,10 +621,7 @@ mod tests {
             .expect("prune a_b");
         assert_eq!(deleted, 1, "exactly the `a_b/` subtree is pruned");
 
-        let survivors = db
-            .event_log_replay_from(&exec, 0)
-            .await
-            .expect("replay survivors");
+        let survivors = logged_from(&db, &exec, 0).await;
         let ids: Vec<&str> = survivors.iter().map(|e| e.node_id.as_str()).collect();
         assert!(
             ids.contains(&"axb/iter0"),
@@ -731,7 +635,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn prune_keeps_rows_at_or_after_the_cursor() {
         let db = test_db().await;
         let exec = unique_execution_id("prune-cursor");
@@ -740,8 +643,15 @@ mod tests {
         db.event_log_append(&exec, "loop-a/iter0/body", &EventType::Completed, None)
             .await
             .expect("append iter0");
+        // `event_log_node_completed` reads `event_data`, and answers `None` for a
+        // row that stored none, so the kept row carries a payload to be seen.
         let keep_from = db
-            .event_log_append(&exec, "loop-a/iter1/body", &EventType::Completed, None)
+            .event_log_append(
+                &exec,
+                "loop-a/iter1/body",
+                &EventType::Completed,
+                Some(&serde_json::json!({"kept": true})),
+            )
             .await
             .expect("append iter1");
 
@@ -756,36 +666,6 @@ mod tests {
                 .expect("query kept row")
                 .is_some(),
             "the checkpoint row itself is retained"
-        );
-
-        drop_execution(&db, &exec).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    async fn delete_execution_removes_every_node_and_latest_cursor_resets() {
-        let db = test_db().await;
-        let exec = unique_execution_id("delete");
-        seed_execution(&db, &exec).await;
-
-        db.event_log_append(&exec, "node-a", &EventType::Completed, None)
-            .await
-            .expect("append a");
-        db.event_log_append(&exec, "node-b", &EventType::Failed, None)
-            .await
-            .expect("append b");
-
-        let deleted = db
-            .event_log_delete_execution(&exec)
-            .await
-            .expect("delete execution");
-        assert_eq!(deleted, 2);
-        assert_eq!(
-            db.event_log_latest_cursor(&exec)
-                .await
-                .expect("latest cursor after delete"),
-            0,
-            "a drained execution reports cursor 0"
         );
 
         drop_execution(&db, &exec).await;

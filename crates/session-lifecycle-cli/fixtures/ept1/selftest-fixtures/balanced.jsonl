@@ -1,0 +1,2 @@
+{"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-11-26T10:00:10Z"}
+{"type": "queue-operation", "operation": "remove", "timestamp": "2026-11-26T10:00:11Z", "reason": "absorbed_mid_turn"}

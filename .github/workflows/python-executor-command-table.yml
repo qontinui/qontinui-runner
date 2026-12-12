@@ -15,7 +15,17 @@ name: Python executor command table
 # and neither pyautogui nor mouseinfo, which would bring back the python3-xlib
 # fork (same plan, phase 3).
 #
-# Hermetic: no network, no credentials. NOT a merge gate (absent from the repo
+# Since plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+# Phase 10 it also runs every other python-bridge test file that passes headless
+# with the bridge's light runtime deps (opencv-python-headless, requests,
+# truststore, fastapi, uvicorn, pinned to python-bridge/poetry.lock) and the
+# qontinui-schemas sibling (pydantic only) installed -- not the qontinui library,
+# its ML extras or a display. The one kept file that needs the qontinui library
+# and an X display, tests/test_event_translator_paths.py, is not run here.
+#
+# The TESTS are hermetic (no network, no credentials); setup fetches the pip
+# packages and the pinned qontinui-schemas sibling with the job's read-only
+# token. NOT a merge gate (absent from the repo
 # ruleset's required contexts). It is inside ci-integrity.yml's scope
 # (`.github/workflows/**`) on a main-based PR, so the PR that adds or edits this
 # file needs `ci:gate-change=declared`.
@@ -27,16 +37,23 @@ on:
       - "python-bridge/**"
       - "src-tauri/src/**"
       - ".github/workflows/python-executor-command-table.yml"
+      - ".github/actions/checkout-sibling/**"
+      - ".github/sibling-pins.conf"
   pull_request:
     branches: [main]
     paths:
       - "python-bridge/**"
       - "src-tauri/src/**"
       - ".github/workflows/python-executor-command-table.yml"
+      - ".github/actions/checkout-sibling/**"
+      - ".github/sibling-pins.conf"
   workflow_dispatch:
 
+# `pull-requests: read`: the checkout-sibling action reads this PR's labels to
+# resolve the qontinui-schemas ref (see the action's header).
 permissions:
   contents: read
+  pull-requests: read
 
 # PR-SCOPED SUPERSESSION (shared hosted-job cap relief, 2026-10-05). A FIRST-
 # attempt `pull_request` run joins a per-workflow, per-PR group and cancels the
@@ -69,6 +86,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # screenshot_service.py imports qontinui_schemas.common, so the bridge tests
+      # need the sibling. Only through the sanctioned materialiser
+      # (forbid-sibling-clone.yml); it honours .github/sibling-pins.conf. It lands
+      # under the job's temp dir, NOT the default `$GITHUB_WORKSPACE/..`: on the
+      # light self-hosted lane `_work/qontinui-runner/` survives between jobs, so
+      # a previous job's sibling is already there and the action refuses to
+      # overwrite it (first run of this step, job 145354104651). The runner
+      # empties RUNNER_TEMP at every job start, and nothing here path-depends on
+      # the sibling's location: pip installs it from this path.
+      - name: Check out sibling qontinui-schemas
+        uses: ./.github/actions/checkout-sibling
+        with:
+          path: ${{ runner.temp }}/qontinui-schemas
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -81,9 +112,27 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install pytest numpy pillow
+          "$RUNNER_TEMP/venv/bin/python" -m pip install pytest numpy pillow \
+            "opencv-python-headless==4.13.0.92" "requests==2.34.2" "truststore==0.10.4" \
+            "fastapi==0.136.3" "uvicorn==0.38.0" "$RUNNER_TEMP/qontinui-schemas"
 
       - name: Run the command-table and temp-debug-log guards
         # conftest.py imports `models`, so pytest must run from python-bridge/.
         working-directory: python-bridge
-        run: python -m pytest tests/test_executor_command_table.py tests/test_no_temp_debug_logs.py tests/test_event_path_no_temp_writes.py tests/test_single_xlib_owner.py -q
+        run: >-
+          python -m pytest -q
+          tests/test_executor_command_table.py
+          tests/test_no_temp_debug_logs.py
+          tests/test_event_path_no_temp_writes.py
+          tests/test_single_xlib_owner.py
+          tests/test_action_execution_record.py
+          tests/test_embedding_server_config.py
+          tests/test_integration.py
+          tests/test_integration_testing_run_status.py
+          tests/test_os_trust.py
+          tests/test_runner_api.py
+          tests/test_runtime_metadata_flow.py
+          tests/test_screenshot_service.py
+          tests/test_unified_data_collector.py
+          tests/test_unified_data_collector_paths.py
+          tests/services/test_trajectory_logger_wsm.py

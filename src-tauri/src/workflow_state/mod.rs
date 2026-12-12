@@ -30,15 +30,13 @@
 //! }
 //!
 //! // Use the state machine
-//! let mut sm = StateMachine::new(db, execution_id, MyWorkflowState::Created);
-//! sm.transition_to(MyWorkflowState::Running)?;
+//! let sm = StateMachine::new(db, execution_id, workflow_type, MyWorkflowState::Running);
 //! sm.persist()?;
 //! ```
 
 mod checkpoint;
 mod progress;
 mod progress_parser;
-mod transitions;
 
 pub use checkpoint::{
     in_stage, select_replayable, CheckpointManager, StepCheckpoint, StepCheckpointStatus,
@@ -49,11 +47,10 @@ pub mod progress_markers {
     //! Re-export of marker type constants.
     pub use super::progress::marker_types::*;
 }
-pub use transitions::{StateTransition, StateTransitionError};
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::database::pg::PgDb;
 
@@ -84,11 +81,10 @@ pub trait WorkflowState:
     }
 }
 
-/// Generic state machine that manages workflow state transitions.
+/// Generic state machine that holds and persists a workflow state.
 ///
 /// The state machine:
 /// - Tracks the current state
-/// - Records transition history
 /// - Persists state to the database
 /// - Supports restoration from a saved state
 pub struct StateMachine<S: WorkflowState> {
@@ -98,8 +94,6 @@ pub struct StateMachine<S: WorkflowState> {
     workflow_type: String,
     /// Current state
     current_state: S,
-    /// History of state transitions
-    transition_history: Vec<StateTransition<S>>,
     /// PostgreSQL database for persistence
     pg_db: Arc<PgDb>,
 }
@@ -110,7 +104,6 @@ impl<S: WorkflowState> std::fmt::Debug for StateMachine<S> {
             .field("execution_id", &self.execution_id)
             .field("workflow_type", &self.workflow_type)
             .field("current_state", &self.current_state)
-            .field("transition_history_len", &self.transition_history.len())
             .field("pg_db", &"<PgDb>")
             .finish()
     }
@@ -128,7 +121,6 @@ impl<S: WorkflowState> StateMachine<S> {
             execution_id: execution_id.into(),
             workflow_type: workflow_type.into(),
             current_state: initial_state,
-            transition_history: Vec::new(),
             pg_db,
         }
     }
@@ -146,71 +138,6 @@ impl<S: WorkflowState> StateMachine<S> {
     /// Get the workflow type.
     pub fn workflow_type(&self) -> &str {
         &self.workflow_type
-    }
-
-    /// Get the transition history.
-    pub fn transition_history(&self) -> &[StateTransition<S>] {
-        &self.transition_history
-    }
-
-    /// Transition to a new state.
-    ///
-    /// This records the transition in history but does NOT persist to the database.
-    /// Call `persist()` after transitioning to save the state.
-    pub fn transition_to(&mut self, new_state: S) -> Result<(), StateTransitionError> {
-        let old_state_name = self.current_state.name();
-        let new_state_name = new_state.name();
-
-        // Record the transition
-        let transition = StateTransition {
-            from_state: self.current_state.clone(),
-            to_state: new_state.clone(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            reason: None,
-        };
-
-        info!(
-            execution_id = %self.execution_id,
-            from = %old_state_name,
-            to = %new_state_name,
-            "Workflow state transition"
-        );
-
-        self.transition_history.push(transition);
-        self.current_state = new_state;
-
-        Ok(())
-    }
-
-    /// Transition to a new state with a reason.
-    pub fn transition_to_with_reason(
-        &mut self,
-        new_state: S,
-        reason: impl Into<String>,
-    ) -> Result<(), StateTransitionError> {
-        let old_state_name = self.current_state.name();
-        let new_state_name = new_state.name();
-        let reason_str = reason.into();
-
-        let transition = StateTransition {
-            from_state: self.current_state.clone(),
-            to_state: new_state.clone(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            reason: Some(reason_str.clone()),
-        };
-
-        info!(
-            execution_id = %self.execution_id,
-            from = %old_state_name,
-            to = %new_state_name,
-            reason = %reason_str,
-            "Workflow state transition"
-        );
-
-        self.transition_history.push(transition);
-        self.current_state = new_state;
-
-        Ok(())
     }
 
     /// Persist the current state to the database (PG via block_in_place).
@@ -299,7 +226,6 @@ impl<S: WorkflowState> StateMachine<S> {
                     execution_id: execution_id.to_string(),
                     workflow_type: workflow_type.to_string(),
                     current_state: state,
-                    transition_history: Vec::new(), // History not restored
                     pg_db,
                 }))
             }
@@ -328,81 +254,4 @@ pub struct WorkflowExecutionStateRecord {
     pub phase: Option<String>,
     pub iteration: Option<u32>,
     pub updated_at: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::database::pg::PgDb;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-    enum TestState {
-        Created,
-        Running,
-        Completed,
-        Failed { reason: String },
-    }
-
-    impl WorkflowState for TestState {
-        fn name(&self) -> &'static str {
-            match self {
-                TestState::Created => "created",
-                TestState::Running => "running",
-                TestState::Completed => "completed",
-                TestState::Failed { .. } => "failed",
-            }
-        }
-
-        fn is_terminal(&self) -> bool {
-            matches!(self, TestState::Completed | TestState::Failed { .. })
-        }
-
-        fn is_resumable(&self) -> bool {
-            matches!(self, TestState::Running)
-        }
-    }
-
-    #[test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    fn test_state_machine_transitions() {
-        let db = PgDb::new_blocking_for_test();
-        let mut sm = StateMachine::new(db, "test-exec-1", "test", TestState::Created);
-
-        assert_eq!(sm.current_state().name(), "created");
-        assert!(!sm.is_terminal());
-
-        sm.transition_to(TestState::Running).unwrap();
-        assert_eq!(sm.current_state().name(), "running");
-        assert!(sm.is_resumable());
-
-        sm.transition_to(TestState::Completed).unwrap();
-        assert_eq!(sm.current_state().name(), "completed");
-        assert!(sm.is_terminal());
-        assert!(!sm.is_resumable());
-
-        assert_eq!(sm.transition_history().len(), 2);
-    }
-
-    #[test]
-    #[ignore = "requires PG via DATABASE_URL"]
-    fn test_state_machine_with_reason() {
-        let db = PgDb::new_blocking_for_test();
-        let mut sm = StateMachine::new(db, "test-exec-2", "test", TestState::Created);
-
-        sm.transition_to_with_reason(
-            TestState::Failed {
-                reason: "Test failure".to_string(),
-            },
-            "Intentional test failure",
-        )
-        .unwrap();
-
-        assert!(sm.is_terminal());
-        let last_transition = sm.transition_history().last().unwrap();
-        assert_eq!(
-            last_transition.reason,
-            Some("Intentional test failure".to_string())
-        );
-    }
 }

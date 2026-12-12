@@ -28,8 +28,15 @@ const refs = (result: TerminalWriteResult | (() => Promise<TerminalWriteResult>)
 
 describe("writeWhenReady", () => {
   it("resolves the handle's OK envelope", async () => {
-    const out = await writeWhenReady(refs({ success: true, bytes: 7 }), "tab-1", "x");
+    const out = await writeWhenReady(refs({ success: true, bytes: 7 }), "tab-1", "x", "launch");
     expect(out).toEqual({ success: true, bytes: 7 });
+  });
+
+  it("hands the declared source to the handle", async () => {
+    const writeToTerminal = vi.fn(async () => ({ success: true, bytes: 1 }) as TerminalWriteResult);
+    const handles = new Map([["tab-1", { current: { writeToTerminal } }]]) as never;
+    await writeWhenReady(handles, "tab-1", "x", "launch");
+    expect(writeToTerminal).toHaveBeenCalledWith("x", { declared: "launch" });
   });
 
   it("propagates a TERMINAL_EXITED refusal instead of swallowing it", async () => {
@@ -41,13 +48,13 @@ describe("writeWhenReady", () => {
       terminalId: "tab-1",
       exitCode: 1,
     };
-    const out = await writeWhenReady(refs(failure), "tab-1", "x");
+    const out = await writeWhenReady(refs(failure), "tab-1", "x", "launch");
     expect(out).toEqual(failure);
   });
 
   it("a ref that never becomes ready resolves the SAME typed envelope, not void", async () => {
     const onTimeout = vi.fn();
-    const out = await writeWhenReady(new Map() as never, "ghost", "x", {
+    const out = await writeWhenReady(new Map() as never, "ghost", "x", "launch", {
       maxWaitMs: 0,
       onTimeout,
     });
@@ -67,6 +74,7 @@ describe("writeWhenReady", () => {
       }),
       "tab-1",
       "x",
+      "launch",
     );
     expect(out.success).toBe(false);
     if (out.success) throw new Error("unreachable");

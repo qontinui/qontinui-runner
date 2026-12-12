@@ -1,0 +1,394 @@
+# Per-test wall times for the runner's Rust suite, on both CI operating
+# systems. Plan 2026-12-02-runner-ci-duration, Phase 8a ("measure, outside the
+# gate"): the input that decides which slow tests Phase 8b fixes, and how much
+# Phase 8c's parallel binaries could save.
+#
+# WHAT IT IS: a `workflow_dispatch`-only measurement. It builds the test
+# binaries the way ci.yml's `test` job build half does (same toolchain, same
+# siblings, same packages, same system deps, same env, the same restored
+# cache), then runs them under `cargo nextest run --profile timings`
+# (.config/nextest.toml), which writes a JUnit report with one wall time per
+# test. It uploads the JUnit and prints the top 50 tests by wall time, with
+# which of them live in files that call `env_lock(` (src-tauri/src/ambient.rs).
+#
+# WHAT IT IS NOT: a gate, or an ingest. It has no `pull_request` / `push`
+# trigger, so coord never sees it as a required context or a main baseline
+# (coord's `establishes_main_baseline` ignores `workflow_dispatch`; see
+# src-tauri/tests/workflow_paths_self_inclusion.rs), and it needs no
+# `.qontinui/ci-targets.toml` row (ci_targets_map_covers_every_gating_job.rs
+# counts `workflow_dispatch` as a non-gating trigger, and the map names gating
+# jobs "and nothing else").
+#
+# WHY THIS SHARES NOTHING WITH THE REVERTED NEXTEST SHADOW (7ff875ec4; the
+# history is in scripts/ci-test-results-ingest.mjs:8-49). That shadow was a
+# SECOND, full-suite nextest run inside the gating `test` job, and it was
+# reverted for three reasons, none of which apply here:
+#   1. Cost on every PR. Process-per-test cost ~37 min/platform (~235 ms/test,
+#      ~30x libtest), ~74 added job-minutes per PR. This runs only when someone
+#      dispatches it; no PR pays for it.
+#   2. It could take the gate down. A `continue-on-error` step with its own
+#      `timeout-minutes` was observed to cancel the job (run 33545829387; a
+#      later controlled run 35730892188 saw the opposite, and the ingest header
+#      records the pair as UNRECONCILED), and an unbounded nextest pool starved
+#      the ubuntu runner until it lost contact (run 33534421105). Here there is
+#      no gate in the job to take down, NO step-level `timeout-minutes` and no
+#      `continue-on-error` on the run step (the job-level cap below is the only
+#      bound), and the pool is bounded by the `test-threads` input.
+#   3. It fed coord. The shadow POSTed its JUnit to coord's
+#      `/coord/test-results/ingest`. This workflow never calls
+#      scripts/ci-test-results-ingest.mjs or any other coord route: its output
+#      is an artifact and a job summary, read by a person or an agent.
+#
+# TWO DELIBERATE DIFFERENCES FROM THE `test` JOB, both forced by the tool:
+#   - The build is `cargo nextest list --list-type binaries-only`, not
+#     `cargo test --no-run --verbose`. It runs that same `cargo test --no-run`
+#     for the same three packages (nextest drives cargo), but also records the
+#     binaries as JSON so the run step can hand them to nextest with
+#     `--binaries-metadata` and invoke NO cargo build. A second cargo build
+#     would recompile qontinui-runner from scratch: the package is an input to
+#     itself (tauri-codegen's OUT_DIR assets; ci.yml's `Run Rust tests` comment
+#     has the measurement), which is why ci.yml's own run half never calls
+#     cargo either.
+#   - nextest runs each test in its OWN PROCESS. A time here includes that
+#     process's startup, and `env_lock()` (an in-process mutex) serialises
+#     nothing across tests. The ranking is the useful output; an absolute
+#     time is an upper bound on the test's in-process libtest time.
+#     nextest also exports cargo-config `[env]` (POSTGRESQL_VERSION,
+#     SCCACHE_SERVER_PORT), CARGO_* and NEXTEST_* into each test process; the
+#     gate runs the binaries directly with none of these, so a test that
+#     BEHAVES differently here is an environment difference, not a timing fact.
+#
+# Frontend lint, typecheck, unit tests, fmt and clippy from the `test` job are
+# omitted: they are not part of building or running the Rust tests. The
+# frontend BUILD is kept, because `tauri::generate_context!()` embeds it.
+name: Rust test timings (dispatch only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-threads:
+        description: >-
+          nextest test threads (processes running at once). 2 is the bound the
+          reverted shadow ran under (windows completed at it in ~37 min;
+          ubuntu was cancelled by a step cap and never completed); 1 gives the
+          least contended per-test times at roughly twice the wall time.
+        required: false
+        default: "2"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same reason as ci.yml: the `postgresql_embedded` build script enumerates
+  # GitHub releases at compile time, and unauthenticated api.github.com is
+  # 60 req/hr on a shared hosted IP.
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  timings:
+    name: timings (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    # The only bound on this job. ci.yml's windows `test` leg measured a job
+    # p50 of ~91 min with the build alone allowed 90; the nextest run took
+    # ~37 min on windows at 2 threads when the shadow measured it. 300 leaves
+    # room for a 1-thread run without letting a hang burn GitHub's 360 default.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      # The same three siblings, through the same resolver, as the `test`
+      # job. On workflow_dispatch there is no pull request, so each resolves
+      # to the commit pinned in .github/sibling-pins.conf. ui-bridge is needed
+      # at RUN time: sdk_manifest_routes_are_exposed_by_runner reads it and
+      # silently skips without it.
+      - name: Check out sibling qontinui-schemas
+        uses: ./.github/actions/checkout-sibling
+
+      - name: Check out sibling qontinui-web
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/qontinui-web
+
+      - name: Check out sibling ui-bridge
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/ui-bridge
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      # No `cache:` here, on purpose: setup-node SAVES the pnpm store on a key
+      # miss, and this workflow must not write any cache the gate reads.
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Install dependencies (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            libatspi2.0-dev \
+            at-spi2-core \
+            zsh
+
+      - name: Free disk space (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Add swapfile (Ubuntu — guard against link-time OOM)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h
+
+      - name: Configure pagefile (Windows — guard against link-time OOM)
+        if: matrix.platform == 'windows-latest'
+        uses: al-cheb/configure-pagefile-action@v1.4
+        with:
+          minimum-size: 32GB
+          maximum-size: 32GB
+          disk-root: "D:"
+
+      # RESTORE-ONLY. The same entry the `test` job restores (`shared-key:
+      # "test"`, same workspace, same OS-keyed scope), so the build starts warm
+      # when main's github-hosted leg has saved an entry (self-hosted main runs
+      # never save; the restore log says which),
+      # and `save-if: false` so this run never writes an entry: a dispatch
+      # run's save would compete with main's under the repo's 10 GB cap, which
+      # is the eviction ci.yml's `save-if` comment records.
+      - name: Cache Rust dependencies (restore only)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "test"
+          save-if: false
+
+      - name: Purge cached bundled-PostgreSQL units that do not match the pin
+        run: node scripts/ci/purge-stale-bundled-postgres.mjs
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm run build
+
+      # Copied from ci.yml's `Poison ambient state` step (its comment has the
+      # why): the suite is measured under the same poisoned home and env the
+      # gate runs it under, so a test that reads machine state behaves here as
+      # it does there.
+      - name: Poison ambient state
+        run: |
+          set -euo pipefail
+
+          # A v4-shaped UUID: `uuidgen` on ubuntu (util-linux), python where bash
+          # ships none (Git Bash on windows), and 16 bytes of /dev/urandom laid
+          # out 8-4-4-4-12 as the last resort — `Uuid::parse_str` accepts any hex
+          # in that layout, so the readers (`tenant_pin`, `agent_runtime`
+          # `load_local_device_id`) take every arm as a real id.
+          rand_uuid() {
+            if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'; return; fi
+            if command -v python3 >/dev/null 2>&1; then python3 -c 'import uuid; print(uuid.uuid4())'; return; fi
+            if command -v python >/dev/null 2>&1; then python -c 'import uuid; print(uuid.uuid4())'; return; fi
+            local hex
+            hex="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+            printf '%s-%s-%s-%s-%s\n' "${hex:0:8}" "${hex:8:4}" "${hex:12:4}" "${hex:16:4}" "${hex:20:12}"
+          }
+          DEVICE_ID="$(rand_uuid)"
+          TENANT_ID="$(rand_uuid)"
+          HOST="$(hostname 2>/dev/null || echo "${HOSTNAME:-ci-poison-host}")"
+
+          homes=("$HOME")
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            profile_dir="$(cygpath -u "$USERPROFILE")"
+            echo "HOME=$HOME"
+            echo "USERPROFILE=$USERPROFILE (bash: $profile_dir)"
+            if [ "${profile_dir%/}" != "${HOME%/}" ]; then
+              echo "::warning::HOME and USERPROFILE name different directories — poisoning both"
+              homes+=("$profile_dir")
+            fi
+          fi
+
+          for h in "${homes[@]}"; do
+            q="$h/.qontinui"
+            if [ -e "$q" ]; then
+              echo "::warning::$q already exists before poisoning — this runner's home is not the clean one this step assumes:"
+              ls -la "$q"
+            fi
+            mkdir -p "$q"
+            # `DeviceFile` (bin/qontinui_profile.rs): device_id + hostname; the
+            # tenant pin (`tenant_pin.rs`) reads the sibling `active_tenant_id`.
+            cat > "$q/machine.json" <<EOF
+          {
+            "device_id": "$DEVICE_ID",
+            "hostname": "$HOST",
+            "active_tenant_id": "$TENANT_ID"
+          }
+          EOF
+            # `ProfilesFile` (profiles.rs): `active` names the profile the loader
+            # picks when `QONTINUI_ENV` is unset; `dev` is the loader's own
+            # fallback name, so a reader that hard-codes it is poisoned too.
+            cat > "$q/profiles.json" <<EOF
+          {
+            "active": "poison",
+            "profiles": {
+              "poison": { "coord_url": "http://poison.invalid" },
+              "dev":    { "coord_url": "http://poison.invalid" }
+            }
+          }
+          EOF
+            # Three dot-separated base64url-charset parts, so the fleet's
+            # `jwt_shaped` check accepts it and it would be SENT — but NO part
+            # starts with `eyJ` (base64 of `{"`): gitleaks' `jwt` rule keys on
+            # two `ey…` segments, and a literal that matched it redded Secret
+            # Scan on this PR's first push. The reader only checks shape.
+            printf '%s\n' 'poison-header-not-a-jwt.poison-payload-ci-ambient-state.poison-not-a-signature' > "$q/coord-device-jwt"
+            echo "=== poisoned $q ==="
+            ls -la "$q"
+            cat "$q/machine.json" "$q/profiles.json"
+          done
+
+          # A workspace root that does not exist: `default_canonical_path` must
+          # fail closed naming `$QONTINUI_ROOT`, never resolve.
+          POISON_ROOT="$RUNNER_TEMP/qontinui-root-poison-does-not-exist"
+          rm -rf "$POISON_ROOT"
+          {
+            echo "COORD_HTTP_URL=http://poison.invalid"
+            echo "QONTINUI_ROOT=$POISON_ROOT"
+            echo "QONTINUI_SERVER_MODE=1"
+            echo "QONTINUI_RUNNER_TIER=local"
+          } >> "$GITHUB_ENV"
+          echo "=== exported via GITHUB_ENV ==="
+          echo "COORD_HTTP_URL=http://poison.invalid"
+          echo "QONTINUI_ROOT=$POISON_ROOT"
+          echo "QONTINUI_SERVER_MODE=1"
+          echo "QONTINUI_RUNNER_TIER=local"
+          echo "device_id=$DEVICE_ID active_tenant_id=$TENANT_ID"
+
+      - name: Build Rust tests
+        env:
+          QONTINUI_DISABLE_KEYCHAIN: "1"
+          # ci.yml's hosted value on both legs (its `Build Rust tests` comment
+          # holds the OOM ladder that put both at 1).
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          set -o pipefail
+          cd src-tauri
+          # The holder binary the Linux-only terminal::daemon_pane_io tests
+          # drive; a bin of another package, so the test build never makes it.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            cargo build -p qontinui-pty-holder
+          fi
+          # One cargo invocation that builds every test binary of the same
+          # three packages the `test` job builds, and records them for the run
+          # step. stdout is the JSON; cargo's progress goes to stderr (the log).
+          cargo nextest list \
+            -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli \
+            --list-type binaries-only --message-format json \
+            > "$RUNNER_TEMP/binaries-metadata.json"
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
+          # Refuse a vacuous run, as ci.yml's run half does.
+          count="$(node -e 'const m=require(process.argv[1]); console.log(Object.keys(m["rust-binaries"]||{}).length)' "$RUNNER_TEMP/binaries-metadata.json")"
+          if [ "${count:-0}" -eq 0 ]; then
+            echo "::error title=No test binaries::nextest recorded no test binaries; refusing to time zero tests."
+            exit 1
+          fi
+          echo "built $count test binaries"
+
+      # No `timeout-minutes` and no `continue-on-error` (see the header). A
+      # failing test reds this step, and the steps below still run.
+      - name: Run Rust tests under nextest (timings profile)
+        env:
+          QONTINUI_DISABLE_KEYCHAIN: "1"
+          QONTINUI_REQUIRE_ZSH_MARKS: ${{ matrix.platform == 'ubuntu-22.04' && '1' || '' }}
+          TEST_THREADS: ${{ inputs.test-threads }}
+        run: |
+          case "$TEST_THREADS" in
+            ''|*[!0-9]*|0) echo "::error::test-threads must be a positive integer, got '$TEST_THREADS'"; exit 1 ;;
+          esac
+          # Run from src-tauri like ci.yml; nextest itself sets each test's
+          # cwd to its package's manifest dir (cargo's contract).
+          cd src-tauri
+          # --binaries-metadata / --cargo-metadata: run what the build step
+          # built, without invoking cargo build again.
+          cargo nextest run \
+            --profile timings \
+            --binaries-metadata "$RUNNER_TEMP/binaries-metadata.json" \
+            --cargo-metadata "$RUNNER_TEMP/cargo-metadata.json" \
+            --test-threads "$TEST_THREADS"
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timings-junit-${{ matrix.platform }}
+          path: target/nextest/timings/junit.xml
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Top 50 tests by wall time
+        if: always()
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          PY=python3
+          "$PY" -c 'import sys' 2>/dev/null || PY=python
+          "$PY" scripts/ci/test-timings-summary.py \
+            --junit target/nextest/timings/junit.xml \
+            --label "$PLATFORM" \
+            --top 50 \
+            | tee -a "$GITHUB_STEP_SUMMARY"

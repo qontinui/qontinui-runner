@@ -3,7 +3,7 @@
 //! The table is authored declaratively in `atlas/schema.hcl` AND mirrored as
 //! a `CREATE TABLE IF NOT EXISTS` self-heal in `pg/mod.rs::PgDb::new` so a
 //! fresh PG without Atlas applied still boots. Query style follows
-//! `pg/spec_proposals.rs` / `pg/proposal_events.rs` — direct `tokio_postgres`,
+//! `pg/spec_proposals.rs` — direct `tokio_postgres`,
 //! no Clorinde codegen.
 //!
 //! All public methods take a slug-style `app_id` validated by

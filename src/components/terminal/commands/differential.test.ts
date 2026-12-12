@@ -70,7 +70,7 @@ let base: PipelineState;
 beforeAll(async () => {
   const h = await loadRealRegistry();
   base = { name: "registry@HEAD", actions: h.actions };
-});
+}, 60_000);
 
 afterAll(async () => {
   // captureSnapshot installs states into the module registry; put the real

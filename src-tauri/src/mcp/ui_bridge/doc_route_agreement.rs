@@ -91,7 +91,10 @@ struct DocLiteral {
 }
 
 /// Every bundled markdown doc as `(name, text)`: the commands from
-/// `FLEET_COMMANDS`, plus every `.md` file under the embedded skills tree.
+/// `FLEET_COMMANDS`, every `.md` file under the embedded skills tree, and the
+/// `builtin-ui-bridge-core` context. That last one is authored in this repo
+/// (`src-tauri/src/context/builtins/ui_bridge_core.md`), so the bundle sync
+/// never carries it, and it is the doc an agent reads for the control surface.
 fn bundled_docs() -> Vec<(String, &'static str)> {
     fn walk(dir: &'static include_dir::Dir<'static>, out: &mut Vec<(String, &'static str)>) {
         for file in dir.files() {
@@ -110,6 +113,10 @@ fn bundled_docs() -> Vec<(String, &'static str)> {
         .map(|(name, text)| (format!("fleet_commands/{name}.md"), *text))
         .collect();
     walk(&crate::fleet_skills::FLEET_SKILLS, &mut docs);
+    docs.push((
+        "context/builtins/ui_bridge_core.md".to_string(),
+        include_str!("../../context/builtins/ui_bridge_core.md"),
+    ));
     docs
 }
 
@@ -428,6 +435,105 @@ fn removed_route_passes_only_in_a_deletion_paragraph() {
     assert!(offenders(&extract_literals("d", note), &routes).is_empty());
     let call = "Call `POST /ui-bridge/control/screenshot` for a frame.\n";
     assert_eq!(offenders(&extract_literals("d", call), &routes).len(), 1);
+}
+
+/// The context id the runner serves `ui_bridge_core.md` under.
+const BUILTIN_UI_BRIDGE_CORE_ID: &str = "builtin-ui-bridge-core";
+
+/// The text the runner serves as the `builtin-ui-bridge-core` context. It is
+/// authored in THIS repo, so the qontinui-claude-config bundle sync never
+/// carries it, and it was the one doc an agent reads for the control surface
+/// that nothing scanned.
+fn builtin_ui_bridge_core_text() -> String {
+    crate::context::builtins::get_builtin_contexts()
+        .into_iter()
+        .find(|c| c.id == BUILTIN_UI_BRIDGE_CORE_ID)
+        .unwrap_or_else(|| panic!("the {BUILTIN_UI_BRIDGE_CORE_ID} context is registered"))
+        .content
+}
+
+/// `bundled_docs()` carries the builtin context, and carries exactly the text
+/// the registry serves: a second copy that drifted from it would pass the scan
+/// while the served doc named a dead route.
+#[test]
+fn the_builtin_ui_bridge_core_context_is_in_the_scanned_bundle() {
+    let bundled: Vec<(String, &'static str)> = bundled_docs()
+        .into_iter()
+        .filter(|(name, _)| name.ends_with("ui_bridge_core.md"))
+        .collect();
+    assert_eq!(
+        bundled.len(),
+        1,
+        "bundled_docs() must carry the {BUILTIN_UI_BRIDGE_CORE_ID} text exactly once, found {:?}",
+        bundled.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        bundled[0].1,
+        builtin_ui_bridge_core_text(),
+        "the scanned copy differs from the text the context registry serves"
+    );
+}
+
+/// The existing check asks only whether a named route is SERVED, so a doc that
+/// sent an agent to the runner's own UI route when it meant a connected app's
+/// would pass it. This pins the SDK component-action literal itself: the doc
+/// has to name the route that reaches a connected SDK app, and it has to say
+/// the control route beside it is the runner's own UI.
+#[test]
+fn the_builtin_doc_names_the_sdk_component_action_route_and_labels_the_control_one() {
+    const SDK_COMPONENT_ACTION: &str = "POST /ui-bridge/sdk/component/:id/action/:actionId";
+    const CONTROL_COMPONENT_ACTION: &str = "/ui-bridge/control/component/:id/action/:actionId";
+    let doc = builtin_ui_bridge_core_text();
+    assert!(
+        doc.contains(SDK_COMPONENT_ACTION),
+        "the builtin ui-bridge core doc must name `{SDK_COMPONENT_ACTION}`: it is the route that \
+         reaches a connected SDK app, and the doc had no `/sdk/` mention at all"
+    );
+    let literals = extract_literals("ui_bridge_core.md", &doc);
+    let sdk = literals
+        .iter()
+        .find(|l| l.path == "/ui-bridge/sdk/component/:id/action/:actionId")
+        .expect("the extractor reads the SDK component-action literal as a runner path");
+    assert!(
+        served_route_templates()
+            .iter()
+            .any(|r| names_served(&sdk.path, r)),
+        "{} is not a route the runner serves",
+        sdk.path
+    );
+    let control_row = doc
+        .lines()
+        .find(|l| l.starts_with('|') && l.contains(CONTROL_COMPONENT_ACTION))
+        .expect("the endpoint table lists the control component-action route");
+    assert!(
+        control_row.contains("runner's own UI"),
+        "the table row for `{CONTROL_COMPONENT_ACTION}` must say it acts on the runner's own UI: \
+         {control_row}"
+    );
+}
+
+/// Mutation check for the new scan: a call to a route the runner does not
+/// serve, put into the builtin doc's text, is caught; the doc as it stands is
+/// clean.
+#[test]
+fn a_dead_route_added_to_the_builtin_doc_is_caught() {
+    let doc = bundled_docs()
+        .into_iter()
+        .find(|(name, _)| name.ends_with("ui_bridge_core.md"))
+        .map(|(_, text)| text)
+        .expect("bundled_docs() carries the builtin ui-bridge core doc");
+    let mutated = format!(
+        "{doc}\n\nRun a scene step:\n\n\
+         curl -s -X POST http://127.0.0.1:9876/ui-bridge/sdk/scene/step\n"
+    );
+    let routes = served_route_templates();
+    let bad = offenders(&extract_literals("ui_bridge_core.md", &mutated), &routes);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("/ui-bridge/sdk/scene/step"), "{bad:?}");
+    assert!(
+        offenders(&extract_literals("ui_bridge_core.md", doc), &routes).is_empty(),
+        "the builtin doc as shipped names only served routes"
+    );
 }
 
 #[test]

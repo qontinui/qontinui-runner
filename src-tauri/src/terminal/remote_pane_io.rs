@@ -324,6 +324,11 @@ struct InteractivityState {
     /// ever increments, under this lock, so seq is strictly increasing per
     /// grant (one pane == one grant) whichever writer sends.
     next_seq: u64,
+    /// The [`PtyWriteCaller`](crate::terminal::session::PtyWriteCaller) tag of
+    /// the write in flight (`PaneIo::note_writer`), stamped onto the frame as
+    /// `writer`. Diagnostic only. `None` for a write that did not come through
+    /// the session funnel.
+    writer_tag: Option<String>,
     snapshot: RemoteInteractivity,
     /// `Some` from a grant swap until the new grant is bound: input typed in
     /// that window would carry a jti the relay does not yet know
@@ -409,7 +414,8 @@ fn lost_input_notice(bytes: usize, why: &str) -> Vec<u8> {
 }
 
 /// Queue one `remote_terminal_input` frame under the caller's `interactivity`
-/// guard, so seq order on the wire is seq order here. A seq whose frame
+/// guard, so seq order on the wire is seq order here. `writer` is the
+/// producing `PtyWriteCaller` tag, stamped by [`input_frame`]. A seq whose frame
 /// failed to queue is consumed anyway: seq need only be strictly increasing,
 /// and reusing one would let a late ack for it acknowledge a different
 /// keystroke.
@@ -419,22 +425,94 @@ fn send_input_frame(
     jti: &str,
     terminal_id: &str,
     buf: &[u8],
+    writer: Option<&str>,
 ) -> Result<(), String> {
     let seq = g.next_seq;
     g.next_seq = g.next_seq.saturating_add(1);
-    sink.send_frame(json!({
-        "type": "remote_terminal_input",
-        "grant_jti": jti,
-        "terminal_id": terminal_id,
-        "data": STANDARD.encode(buf),
-        "seq": seq,
-    }))?;
+    sink.send_frame(input_frame(jti, terminal_id, buf, seq, writer))?;
     g.snapshot.last_input_sent = Some(InputSent {
         seq,
         at_ms: now_epoch_ms(),
         bytes: buf.len() as u64,
     });
     Ok(())
+}
+
+/// Which reattach path the TARGET took, derived on the source from fields
+/// already on the wire (plan
+/// `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`,
+/// Phase 3). Derived rather than echoed: qontinui-web's relay rebuilds
+/// `remote_terminal_attached` from a fixed field set, so a target-side arm
+/// field would be dropped in transit — and deriving also catches a
+/// `have_offset` that was itself dropped. See [`classify_reattach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReattachArm {
+    /// The arm cannot be decided: the reply carried no `ring_start_offset`
+    /// (old target or relay), or the target reports FEWER bytes produced
+    /// than this pane holds (its offsets were reset, e.g. a target restart).
+    Unknown,
+    /// The drift was within the bounded attach tail, where both arms ship the
+    /// same bytes — the reattach proves nothing either way.
+    Indistinguishable,
+    /// The target's ring rolled past what this pane held: a REAL loss, which
+    /// both arms would mark.
+    RingRolled,
+    /// The target shipped from the offset this pane presented — no false loss.
+    ReattachFromHave,
+    /// The ring still held `[have, start)` but the target shipped a bounded
+    /// tail from `start` anyway: a FALSE loss (the qontinui-web#1294 defect).
+    FreshTail,
+}
+
+/// Classify a reattach reply against the `have_offset` this pane sent.
+/// Rows are decided IN ORDER; see [`ReattachArm`] for each meaning.
+///
+/// `H` = `have`, `S` = `ring.start_offset`, `R` = `ring.history_start`
+/// (`ring_start_offset` on the wire), `T` = `ring.total_bytes_produced`.
+pub fn classify_reattach(have: u64, ring: &AttachedRing, tail_bytes: u64) -> ReattachArm {
+    let Some(ring_start) = ring.history_start else {
+        return ReattachArm::Unknown;
+    };
+    // The target produced FEWER bytes than this pane holds: its offsets were
+    // reset (a target restart), so no comparison below means anything.
+    if ring.total_bytes_produced < have {
+        return ReattachArm::Unknown;
+    }
+    // A real loss is a real loss whatever the drift — decided before the
+    // "too small to tell" row, so a small ring or a reset is never
+    // reported as proving nothing.
+    if ring_start > have {
+        return ReattachArm::RingRolled;
+    }
+    if ring.total_bytes_produced - have <= tail_bytes {
+        return ReattachArm::Indistinguishable;
+    }
+    if ring.start_offset <= have {
+        return ReattachArm::ReattachFromHave;
+    }
+    ReattachArm::FreshTail
+}
+
+/// The last reattach this pane spliced — what `terminal_remote_identities`
+/// reports so an acceptance harness can assert the arm on the SOURCE.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReattachRecord {
+    /// `H` — the `have_offset` this pane presented in its reattach frame.
+    pub have_offset: u64,
+    /// `S` — the first byte of the ring the target shipped.
+    pub start_offset: u64,
+    /// `R` — the first byte the target's ring still held; `None` from a
+    /// target that predates the field.
+    pub ring_start_offset: Option<u64>,
+    /// `T` — the target's total bytes produced at reply time.
+    pub total_bytes_produced: u64,
+    pub arm: ReattachArm,
+    /// Bytes the splice reported lost with an in-band marker (`0` = none).
+    pub lost_bytes_marked: u64,
+    /// When the reply was spliced, RFC 3339 UTC.
+    pub at: String,
 }
 
 /// A [`PaneIo`] over the backend relay for one remote terminal.
@@ -505,6 +583,11 @@ pub struct RemotePaneIo {
     )>,
     /// Shut in [`Self::mark_exit`]; every writer holds it too.
     close_gate: Arc<CloseGate>,
+    /// The `request_id` and `have_offset` the last [`Self::reattach_frame`]
+    /// carried — the `H` a reply to THAT attempt is classified against.
+    last_reattach_have: Mutex<Option<(String, u64)>>,
+    /// The last spliced reattach, see [`Self::record_reattach`].
+    last_reattach: Mutex<Option<ReattachRecord>>,
 }
 
 impl RemotePaneIo {
@@ -563,6 +646,7 @@ impl RemotePaneIo {
             interactivity: Arc::new(Mutex::new(InteractivityState {
                 next_seq: 1,
                 parked: None,
+                writer_tag: None,
                 snapshot: RemoteInteractivity {
                     attached_at_ms: now_epoch_ms(),
                     last_input_sent: None,
@@ -581,6 +665,8 @@ impl RemotePaneIo {
             })),
             close_gate: Arc::new(CloseGate::default()),
             report: OnceLock::new(),
+            last_reattach_have: Mutex::new(None),
+            last_reattach: Mutex::new(None),
         }
     }
 
@@ -741,7 +827,7 @@ impl RemotePaneIo {
                 why = "were lost: the tab could not send them";
                 continue;
             }
-            if let Err(e) = send_input_frame(g, &self.sink, &jti, &self.terminal_id, &chunk) {
+            if let Err(e) = send_input_frame(g, &self.sink, &jti, &self.terminal_id, &chunk, None) {
                 warn!(grant_jti = %jti, error = %e, "remote pane: parked input could not be sent");
                 lost += chunk.len();
                 why = "were lost: the tab could not send them, and further input is not \
@@ -1253,9 +1339,8 @@ impl RemotePaneIo {
         Ok(())
     }
 
-    /// The `remote_terminal_attach` frame a reconnect re-presents for this
-    /// pane. `request_id` is the caller's correlation key.
     /// The frame that re-presents this pane's grant after a relay drop.
+    /// `request_id` is the caller's correlation key.
     ///
     /// `have_offset` is the absolute offset of the last byte this pane has
     /// delivered, and it is what stops a reconnect from claiming a loss that
@@ -1266,17 +1351,86 @@ impl RemotePaneIo {
     /// — so a 20-second drop over a chatty session wrote a "N bytes of output
     /// were lost here" marker for bytes the target's ring still held. Telling
     /// the target where to start makes the reported loss the real one.
+    ///
+    /// The offset sent is also recorded, so the reply can be classified
+    /// against exactly what was presented ([`Self::record_reattach`]).
     pub fn reattach_frame(&self, request_id: &str) -> Value {
         let (cols, rows) = self.dims();
+        let have = self.remote_offset();
+        if let Ok(mut slot) = self.last_reattach_have.lock() {
+            *slot = Some((request_id.to_string(), have));
+        }
         json!({
             "type": "remote_terminal_attach",
             "request_id": request_id,
             "grant": self.grant(),
             "cols": cols,
             "rows": rows,
-            "have_offset": self.remote_offset(),
+            "have_offset": have,
         })
     }
+
+    /// Classify a reattach reply and record it as this pane's
+    /// [`ReattachRecord`]. Call BEFORE [`Self::splice_replay`]:
+    /// `lost_bytes_marked` is computed from the same offset the splice's
+    /// loss test reads. A reply with no recorded `have_offset` for ITS
+    /// `request_id` — no reattach frame was built, or the reply answers an
+    /// earlier attempt than the last one sent — is classified
+    /// [`ReattachArm::Unknown`] against the pane's current offset.
+    pub fn record_reattach(
+        &self,
+        request_id: &str,
+        ring: &AttachedRing,
+        tail_bytes: u64,
+    ) -> ReattachRecord {
+        let current = self.remote_offset();
+        let sent = self.last_reattach_have.lock().ok().and_then(|h| {
+            h.as_ref()
+                .filter(|(rid, _)| rid == request_id)
+                .map(|(_, have)| *have)
+        });
+        let (have, arm) = match sent {
+            Some(h) => (h, classify_reattach(h, ring, tail_bytes)),
+            None => (current, ReattachArm::Unknown),
+        };
+        let record = ReattachRecord {
+            have_offset: have,
+            start_offset: ring.start_offset,
+            ring_start_offset: ring.history_start,
+            total_bytes_produced: ring.total_bytes_produced,
+            arm,
+            // `splice_replay` writes a marker exactly when `current < start`
+            // (then `current < end` too, so its early return cannot fire).
+            lost_bytes_marked: ring.start_offset.saturating_sub(current),
+            at: chrono::Utc::now().to_rfc3339(),
+        };
+        if let Ok(mut slot) = self.last_reattach.lock() {
+            *slot = Some(record.clone());
+        }
+        record
+    }
+
+    /// The last reattach this pane spliced, if any.
+    pub fn last_reattach(&self) -> Option<ReattachRecord> {
+        self.last_reattach.lock().ok().and_then(|r| r.clone())
+    }
+}
+
+/// One `remote_terminal_input` frame. `writer` is the producing
+/// `PtyWriteCaller` tag when the write came through the session funnel —
+/// diagnostic only (the draft's writer, metrics), never authority.
+fn input_frame(jti: &str, terminal_id: &str, buf: &[u8], seq: u64, writer: Option<&str>) -> Value {
+    let mut frame = json!({
+        "type": "remote_terminal_input",
+        "grant_jti": jti,
+        "terminal_id": terminal_id,
+        "data": STANDARD.encode(buf),
+        "seq": seq,
+    });
+    if let Some(w) = writer {
+        frame["writer"] = json!(w);
+    }
+    frame
 }
 
 /// `Write` that ships each write as one `remote_terminal_input` frame,
@@ -1310,6 +1464,11 @@ impl Write for FrameWriter {
         #[cfg(test)]
         self.attempts.fetch_add(1, Ordering::AcqRel);
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+        // One tag per write, taken before anything can refuse it, so a later
+        // write that skips the funnel is unstamped. A parked write's tag is
+        // dropped with it: the flush after the bind sends its chunks unstamped
+        // (the tag is diagnostic only, and parked chunks may be merged).
+        let writer = g.writer_tag.take();
         let jti = self
             .ident
             .read()
@@ -1346,8 +1505,15 @@ impl Write for FrameWriter {
                 }
             };
         }
-        send_input_frame(&mut g, &self.sink, &jti, &self.terminal_id, buf)
-            .map_err(std::io::Error::other)?;
+        send_input_frame(
+            &mut g,
+            &self.sink,
+            &jti,
+            &self.terminal_id,
+            buf,
+            writer.as_deref(),
+        )
+        .map_err(std::io::Error::other)?;
         Ok(buf.len())
     }
 
@@ -1357,6 +1523,11 @@ impl Write for FrameWriter {
 }
 
 impl PaneIo for RemotePaneIo {
+    fn note_writer(&self, tag: &str) {
+        let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
+        g.writer_tag = Some(tag.to_string());
+    }
+
     fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
         self.out.take_reader()
     }
@@ -1511,6 +1682,35 @@ pub(crate) mod tests {
         assert_eq!(frames[0]["grant_jti"], "jti-1");
         assert_eq!(frames[0]["terminal_id"], "term-9");
         assert_eq!(frames[0]["data"], STANDARD.encode(b"ls -la\r"));
+    }
+
+    /// Phase 16 (c) step 4: every relayed input frame carries the tag of the
+    /// `PtyWriteCaller` that produced it, one per write; a write that skipped
+    /// the funnel is unstamped.
+    #[test]
+    fn input_frames_are_stamped_with_the_writer_per_caller() {
+        use crate::terminal::session::PtyWriteCaller as C;
+        let sink = Arc::new(RecordingSink::default());
+        let pane = pane(&sink, AttachedRing::default());
+        let mut w = pane.writer().expect("writer");
+        let callers = [
+            C::TauriTerminalWrite,
+            C::TauriInvokeProxy,
+            C::HttpWrite,
+            C::WebSocketInput,
+            C::RemoteTerminalInput(Default::default()),
+        ];
+        for c in &callers {
+            pane.note_writer(&c.tag());
+            w.write_all(b"x").unwrap();
+        }
+        w.write_all(b"y").unwrap(); // no funnel
+        let frames = sink.frames();
+        assert_eq!(frames.len(), callers.len() + 1);
+        for (frame, c) in frames.iter().zip(&callers) {
+            assert_eq!(frame["writer"], c.tag().as_ref());
+        }
+        assert!(frames.last().unwrap().get("writer").is_none());
     }
 
     /// A1: every input frame carries a strictly increasing `seq` — across
@@ -2204,6 +2404,136 @@ pub(crate) mod tests {
         expected.extend_from_slice(&lost_output_marker(5));
         expected.extend_from_slice(b"XYZ");
         assert_eq!(read_to_end_blocking(reader), expected);
+    }
+
+    /// Phase 3 (A5): one case per row of the reattach classification table,
+    /// in the order the rows are decided.
+    #[test]
+    fn classify_reattach_decides_each_row_in_order() {
+        const TAIL: u64 = 64 * 1024;
+        let ring = |start: u64, ring_start: Option<u64>, total: u64| AttachedRing {
+            buffer: Vec::new(),
+            start_offset: start,
+            total_bytes_produced: total,
+            history_start: ring_start,
+        };
+        let h = 100_000;
+        // 1. R absent → unknown, whatever else holds.
+        assert_eq!(
+            classify_reattach(h, &ring(h, None, h + 10 * TAIL), TAIL),
+            ReattachArm::Unknown
+        );
+        // 2. T < H → unknown: the target's offsets were reset.
+        assert_eq!(
+            classify_reattach(h, &ring(h, Some(0), h - 1), TAIL),
+            ReattachArm::Unknown
+        );
+        // 3. R > H → the ring rolled past what we hold: a real loss — even
+        // when the drift is within the tail (a ring smaller than the tail).
+        assert_eq!(
+            classify_reattach(h, &ring(h + 500, Some(h + 1), h + 2 * TAIL), TAIL),
+            ReattachArm::RingRolled
+        );
+        assert_eq!(
+            classify_reattach(h, &ring(h + 50, Some(h + 10), h + 100), TAIL),
+            ReattachArm::RingRolled
+        );
+        // 4. T - H <= tail → indistinguishable (boundary inclusive), even
+        // when S > H would otherwise read as a fresh tail.
+        assert_eq!(
+            classify_reattach(h, &ring(h + 5, Some(0), h + TAIL), TAIL),
+            ReattachArm::Indistinguishable
+        );
+        // 5. S <= H → shipped from have (equal and below both qualify).
+        assert_eq!(
+            classify_reattach(h, &ring(h, Some(0), h + 2 * TAIL), TAIL),
+            ReattachArm::ReattachFromHave
+        );
+        assert_eq!(
+            classify_reattach(h, &ring(h - 10, Some(h - 10), h + 2 * TAIL), TAIL),
+            ReattachArm::ReattachFromHave
+        );
+        // 6. R <= H < S → fresh tail: the false loss.
+        assert_eq!(
+            classify_reattach(h, &ring(h + 1, Some(h), h + 2 * TAIL), TAIL),
+            ReattachArm::FreshTail
+        );
+    }
+
+    /// The arm serializes as the snake_case names a harness asserts on, and
+    /// the record's fields in camelCase like the identity carrying it.
+    #[test]
+    fn reattach_record_wire_shape() {
+        let rec = ReattachRecord {
+            have_offset: 1,
+            start_offset: 2,
+            ring_start_offset: None,
+            total_bytes_produced: 3,
+            arm: ReattachArm::ReattachFromHave,
+            lost_bytes_marked: 0,
+            at: "2026-09-30T00:00:00+00:00".into(),
+        };
+        let v = serde_json::to_value(&rec).unwrap();
+        assert_eq!(v["arm"], "reattach_from_have");
+        assert_eq!(v["haveOffset"], 1);
+        assert_eq!(v["ringStartOffset"], Value::Null);
+        assert_eq!(v["lostBytesMarked"], 0);
+        assert_eq!(
+            serde_json::to_value(ReattachArm::FreshTail).unwrap(),
+            "fresh_tail"
+        );
+    }
+
+    /// A reply with no reattach frame behind it has no `H` to classify
+    /// against, so it says `unknown` rather than guessing.
+    #[test]
+    fn record_reattach_without_a_frame_is_unknown() {
+        let sink = Arc::new(RecordingSink::default());
+        let p = pane(
+            &sink,
+            AttachedRing {
+                buffer: b"abc".to_vec(),
+                start_offset: 0,
+                total_bytes_produced: 3,
+                history_start: Some(0),
+            },
+        );
+        let rec = p.record_reattach(
+            "reattach:jti-1#1",
+            &AttachedRing {
+                buffer: Vec::new(),
+                start_offset: 3,
+                total_bytes_produced: 1_000_000,
+                history_start: Some(0),
+            },
+            64 * 1024,
+        );
+        assert_eq!(rec.arm, ReattachArm::Unknown);
+        assert_eq!(rec.have_offset, 3);
+        assert_eq!(p.last_reattach(), Some(rec));
+    }
+
+    /// A late reply to an earlier attempt is not classified against the
+    /// `have_offset` a LATER attempt sent.
+    #[test]
+    fn record_reattach_for_another_attempt_is_unknown() {
+        let sink = Arc::new(RecordingSink::default());
+        let p = pane(&sink, AttachedRing::default());
+        let _ = p.reattach_frame("reattach:jti-1#2");
+        let ring = AttachedRing {
+            buffer: Vec::new(),
+            start_offset: 0,
+            total_bytes_produced: 1_000_000,
+            history_start: Some(0),
+        };
+        assert_eq!(
+            p.record_reattach("reattach:jti-1#1", &ring, 64 * 1024).arm,
+            ReattachArm::Unknown
+        );
+        assert_ne!(
+            p.record_reattach("reattach:jti-1#2", &ring, 64 * 1024).arm,
+            ReattachArm::Unknown
+        );
     }
 
     /// Lazy scrollback: the history range is exactly the target ring below

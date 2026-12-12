@@ -411,6 +411,12 @@ async fn run_tsc(tsc: &Path, tsconfig: &Path) -> Envelope {
         .arg("--pretty")
         .arg("false")
         .current_dir(project_dir)
+        // The timeout below drops `wait_with_output`'s future, and with it the
+        // child. That ends a timed-out `tsc` on Unix, where the `tsc` shebang
+        // execs `node` in the spawned pid. On Windows the spawned pid is the
+        // `cmd.exe` running `tsc.cmd`, so only that wrapper is killed and the
+        // `node.exe` grandchild survives a timeout.
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -636,13 +642,23 @@ Found 2 errors.";
     /// LIVE: requires a repo-local `tsc` in the runner frontend. Skips (passes)
     /// when unavailable. Asserts a deliberate type error is observed and a clean
     /// project is `ok`.
+    ///
+    /// `tsc` is a `node` image, so it runs inside an
+    /// [`crate::test_env::IsolatedAmbient`] (`session::npm_claude_fixture`
+    /// says why). The scope and `tsc` are resolved first, under the env lock,
+    /// because the sandbox's empty `QONTINUI_ROOT` would hide the scope. The
+    /// root is read through
+    /// [`crate::workspace_paths::workspace_root_readonly`]: with the env lock
+    /// held, the settings door `default_ts_scope` uses could save the real
+    /// `settings.json` (the qontinui-runner#1769 class). Not
+    /// gated on [`is_available`]: that probe runs `tsc --version` into a
+    /// process-wide `Lazy`, so it would either run unsandboxed or cache
+    /// `available = false` for the whole test process.
     #[tokio::test]
     async fn live_tsc_observes_a_deliberate_type_error() {
-        if !is_available() {
-            eprintln!("skipping live tsc test: no repo-local tsc for the default scope");
-            return;
-        }
-        let scope = match default_ts_scope() {
+        let _env = crate::test_env::env_lock();
+        let root = crate::workspace_paths::workspace_root_readonly();
+        let scope = match crate::mcp::code_semantics::scope::default_ts_scope_in(root.as_deref()) {
             Some(s) => s,
             None => {
                 eprintln!("skipping live tsc test: no default TS scope");
@@ -653,6 +669,15 @@ Found 2 errors.";
             Some(t) => t,
             None => {
                 eprintln!("skipping live tsc test: tsc not found from scope");
+                return;
+            }
+        };
+        // `tsc` runs on `node` (its shebang, or `tsc.cmd` on Windows), found on
+        // PATH, which the sandbox leaves untouched.
+        let node = match crate::automation_stack::which("node") {
+            Some(p) => p,
+            None => {
+                eprintln!("skipping live tsc test: `node` is not on PATH");
                 return;
             }
         };
@@ -668,18 +693,60 @@ Found 2 errors.";
         let bad = tmp.path().join("bad.ts");
         std::fs::write(&bad, "const n: number = \"not a number\";\n").unwrap();
 
-        let env = run_tsc(&tsc, &tmp.path().join("tsconfig.json")).await;
-        if env.provenance == PROV_TSC {
-            assert_eq!(env.coverage, 1.0);
-            let errs = env.result["errors"].as_array().unwrap();
-            assert!(!errs.is_empty(), "tsc should flag the type mismatch");
-            assert_eq!(env.result["ok"], false);
-            assert_eq!(errs[0]["code"], "TS2322");
-        } else {
-            eprintln!(
-                "live tsc test: tolerating non-observe envelope provenance={}",
-                env.provenance
-            );
+        let _ambient = crate::test_env::isolated_ambient();
+        // Confirm `node` runs inside the sandbox; otherwise skip with the
+        // cause. Bounded, so a wedged `node` cannot hold the env lock
+        // indefinitely (`kill_on_drop` ends it when the timeout drops the
+        // future).
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::process::Command::new(&node)
+                .arg("--version")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match probe {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                eprintln!(
+                    "skipping live tsc test: {} --version exited {} inside the sandbox \
+                     (HOME points at an empty dir there; if this is a version-manager shim \
+                     it cannot resolve its target)",
+                    node.display(),
+                    out.status
+                );
+                return;
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "skipping live tsc test: {} could not run: {e}",
+                    node.display()
+                );
+                return;
+            }
+            Err(_) => {
+                eprintln!(
+                    "skipping live tsc test: {} --version did not answer within 10s",
+                    node.display()
+                );
+                return;
+            }
         }
+
+        // `tsc` and `node` both resolved and `node` runs, so an unavailable
+        // envelope is a failure, not an environment to tolerate.
+        let env = run_tsc(&tsc, &tmp.path().join("tsconfig.json")).await;
+        assert_eq!(
+            env.provenance, PROV_TSC,
+            "tsc did not observe; unavailable reason: {}",
+            env.result
+        );
+        assert_eq!(env.coverage, 1.0);
+        let errs = env.result["errors"].as_array().unwrap();
+        assert!(!errs.is_empty(), "tsc should flag the type mismatch");
+        assert_eq!(env.result["ok"], false);
+        assert_eq!(errs[0]["code"], "TS2322");
+        eprintln!("live tsc test ran: tsc observed {}", errs[0]["code"]);
     }
 }
