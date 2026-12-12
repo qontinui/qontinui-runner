@@ -185,11 +185,22 @@ pub(crate) fn refuse_unnormalized_key(
     Ok(())
 }
 
-/// Request body for updating scheduler settings
+/// Request body for updating scheduler settings.
+///
+/// The wire spelling is camelCase, the same spelling `GET /scheduler/settings`
+/// serves and the runner's own Settings UI sends. Before this was declared the
+/// struct read snake_case only, so the UI's `maxConcurrent` and
+/// `defaultAutoFixOnFailure` were silently dropped while the PUT answered
+/// success (finding 69a83ed9). The snake_case aliases keep existing callers
+/// working. An unknown key is refused (422) rather than ignored, so a
+/// misspelled field can never again read as a successful update.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateSchedulerSettingsRequest {
     pub enabled: Option<bool>,
+    #[serde(alias = "max_concurrent")]
     pub max_concurrent: Option<u32>,
+    #[serde(alias = "default_auto_fix_on_failure")]
     pub default_auto_fix_on_failure: Option<bool>,
     /// Absent = leave the zone alone; `null` = clear it back to local time;
     /// a string = set it. Serde folds `null` into the outer `None` by default,
@@ -1214,6 +1225,54 @@ mod tests {
         let set: UpdateSchedulerSettingsRequest =
             serde_json::from_str(r#"{"timezone":"Europe/Berlin"}"#).unwrap();
         assert_eq!(set.timezone, Some(Some("Europe/Berlin".to_string())));
+    }
+
+    /// Finding 69a83ed9: the Settings UI sends camelCase (the spelling GET
+    /// serves). Both spellings must reach the fields, not be dropped.
+    #[test]
+    fn camel_case_and_snake_case_keys_both_reach_the_fields() {
+        let camel: UpdateSchedulerSettingsRequest = serde_json::from_str(
+            r#"{"enabled":true,"maxConcurrent":3,"defaultAutoFixOnFailure":true,"timezone":"UTC"}"#,
+        )
+        .unwrap();
+        assert_eq!(camel.enabled, Some(true));
+        assert_eq!(camel.max_concurrent, Some(3));
+        assert_eq!(camel.default_auto_fix_on_failure, Some(true));
+        assert_eq!(camel.timezone, Some(Some("UTC".to_string())));
+
+        let snake: UpdateSchedulerSettingsRequest =
+            serde_json::from_str(r#"{"max_concurrent":4,"default_auto_fix_on_failure":false}"#)
+                .unwrap();
+        assert_eq!(snake.max_concurrent, Some(4));
+        assert_eq!(snake.default_auto_fix_on_failure, Some(false));
+        assert_eq!(snake.enabled, None);
+        assert_eq!(snake.timezone, None);
+    }
+
+    /// An unknown key is refused, never a silent success that changed nothing.
+    #[test]
+    fn an_unknown_key_is_refused_not_ignored() {
+        let err = serde_json::from_str::<UpdateSchedulerSettingsRequest>(r#"{"maxConcurrnt":3}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    /// What GET serves round-trips through the PUT body: no served field is
+    /// one the strict body would refuse.
+    #[test]
+    fn the_get_shape_round_trips_through_the_put_body() {
+        let served = serde_json::to_value(crate::scheduler::SchedulerSettings {
+            enabled: false,
+            max_concurrent: 2,
+            default_auto_fix_on_failure: true,
+            timezone: Some("Europe/Berlin".to_string()),
+        })
+        .unwrap();
+        let back: UpdateSchedulerSettingsRequest = serde_json::from_value(served).unwrap();
+        assert_eq!(back.enabled, Some(false));
+        assert_eq!(back.max_concurrent, Some(2));
+        assert_eq!(back.default_auto_fix_on_failure, Some(true));
+        assert_eq!(back.timezone, Some(Some("Europe/Berlin".to_string())));
     }
 
     fn probe(cmd: &str) -> crate::scheduler::ProbeCondition {
