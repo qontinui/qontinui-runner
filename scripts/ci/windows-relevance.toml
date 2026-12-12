@@ -27,7 +27,7 @@ deferred_legs = ["test (windows-latest)"]
 # Policy-named invariant tests (served testing
 # `policy-named-invariants-are-never-deselected`) that run ONLY on the deferred
 # leg. Any entry keeps the leg on EVERY candidate (clause item 4, last line).
-# Enumerated empty at 2026-12-12 (plan Phase 3 P4 re-reads it before arming);
+# Not yet enumerated: plan Phase 3 P4 enumerates it before arming;
 # adding a name is ordinary work, removing one is a policy change.
 windows_only_invariant_tests = []
 
@@ -43,6 +43,8 @@ t_max_hours = 24
 # R1: content markers in a changed .rs file (at either end) that make it
 # Windows-relevant. Matched as regular expressions on the file text.
 r1_content = [
+  # the `windows` crate (windows-rs)
+  '\bwindows::',
   # A platform predicate inside cfg(...), cfg_attr(...) or cfg!(...).
   '\bcfg(_attr)?\s*!?\s*\([^\n]*\b(windows|unix|target_os|target_family|target_env)\b',
   '\bportable_pty\b',
@@ -114,7 +116,7 @@ globs = [
   "Cargo.lock",
   "rust-toolchain",
   "rust-toolchain.toml",
-  ".cargo/**",
+  "**/.cargo/**",
   "package.json",
   "pnpm-lock.yaml",
   ".npmrc",
@@ -135,7 +137,11 @@ globs = [
 
 [[r4_policy_scope]]
 reason = "security surface (served security-and-autonomy security-surface-globs)"
-globs = ["**/jwt*", "**/auth*", "**/*token*", "**/credential*", "**/agent_tool_access.rs"]
+globs = [
+  "**/jwt*", "**/auth*", "**/*token*", "**/credential*", "**/agent_tool_access.rs",
+  # The same names as a directory: every file beneath counts.
+  "**/jwt*/**", "**/auth*/**", "**/*token*/**", "**/credential*/**",
+]
 
 [[r4_policy_scope]]
 reason = "migrations"

@@ -84,7 +84,7 @@ def manifest_for(api, repo: str, sha: str) -> dict | None:
 def window(api, repo: str, cwd: str, head: str, rules: dict) -> dict:
     """(G, HEAD]: the lands since the last main sha whose deferred legs passed."""
     parent = ws.git(cwd, "rev-parse", f"{head}^1").strip()
-    walk = ws.backstop_walk(api, repo, cwd, parent, rules, 0.0, apply_t_max=False)
+    walk = ws.backstop_walk(api, repo, cwd, parent, rules, 0.0, apply_t_max=False, skip_red=True)
     g = walk["g"]
     if not g:
         raise ws.GatherError(f"no Windows-verified main sha before {head}: {walk['suspended']}")
@@ -145,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         code, level, msg = 1, "error", f"windows-deferral escape UNKNOWN: internal error {e!r}; runbook {RUNBOOK}"
     title = "windows-deferral" if level == "notice" else (
         "windows-deferral escape candidate" if "candidate" in msg else "windows-deferral escape UNKNOWN")
-    print(f"::{level} title={title}::{msg}")
+    print(f"::{level} title={title}::{ws._escape_workflow_command(msg)}")
     summary = env.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as f:

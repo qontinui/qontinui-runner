@@ -168,18 +168,10 @@ def read_blob(cwd: str, rev: str, path: str) -> str | None:
 
     Raises GatherError when existence cannot be established.
     """
-    try:
-        r = subprocess.run(
-            ["git", "cat-file", "-e", f"{rev}:{path}"],
-            cwd=cwd,
-            capture_output=True,
-            timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise GatherError(f"git cat-file {rev}:{path}: {e}") from e
-    if r.returncode != 0:
-        # Distinguish "absent" from "unreadable": the tree must resolve.
-        git(cwd, "rev-parse", "--verify", f"{rev}^{{tree}}")
+    # Existence from the TREE (always local, even on a blob:none clone);
+    # a lazy blob fetch that fails then raises instead of reading "absent".
+    listed = git(cwd, "ls-tree", "-z", "--name-only", rev, "--", path)
+    if path not in listed.split("\0"):
         return None
     return git(cwd, "show", f"{rev}:{path}")
 
@@ -195,7 +187,10 @@ _PLATFORM_IN_ATTR = re.compile(
 
 
 def r1_hits(text: str, rules: dict) -> bool:
-    return any(p.search(text) for p in rules["r1"])
+    # rustfmt wraps a long `#[cfg(any(\n target_os = ...))]`; match the text
+    # with whitespace collapsed too, so a wrapped predicate still counts.
+    flat = re.sub(r"\s+", " ", text)
+    return any(p.search(text) or p.search(flat) for p in rules["r1"])
 
 
 def _module_decl_gated(decl_text: str, name: str) -> bool | None:
@@ -210,25 +205,26 @@ def _module_decl_gated(decl_text: str, name: str) -> bool | None:
         if not decl.search(line):
             continue
         found = True
-        # Contiguous attribute lines (and blank/comment lines between them)
-        # directly above the declaration.
+        # The attribute block above the declaration: every line back to the
+        # end of the previous item (a line ending `;`, `}` or `{`), joined and
+        # whitespace-collapsed, so a rustfmt-wrapped cfg is read whole.
         j = i - 1
+        block = []
         while j >= 0:
             s = lines[j].strip()
-            if _ATTR_LINE.match(lines[j]):
-                if _PLATFORM_IN_ATTR.search(lines[j]):
-                    return True
-            elif s.startswith("//") or s == "":
-                pass
-            elif s.endswith(")]") or s.endswith(",") or s.endswith("("):
-                # Continuation of a multi-line attribute.
-                if _PLATFORM_IN_ATTR.search(lines[j]) or re.search(
-                    r"\b(windows|unix|target_os|target_family|target_env)\b", lines[j]
-                ):
-                    return True
-            else:
+            if s.endswith((";", "}", "{")) and not s.startswith("//"):
                 break
+            if not s.startswith("//"):
+                block.append(s)
             j -= 1
+        joined = re.sub(r"\s+", " ", " ".join(reversed(block)))
+        if _PLATFORM_IN_ATTR.search(joined):
+            return True
+        # A declaration inside an open `cfg_if!` block is platform-gated.
+        before = "\n".join(lines[:i])
+        at = before.rfind("cfg_if!")
+        if at >= 0 and before.count("{", at) > before.count("}", at):
+            return True
     return False if found else None
 
 
@@ -361,7 +357,10 @@ def open_pr_for_head(api, repo: str, sha: str) -> bool:
 
 
 def main_push_runs(api, repo: str) -> dict:
-    """head_sha -> newest push-event ci.yml run on main."""
+    """head_sha -> every push-event ci.yml run on main for it (newest first).
+
+    A re-pushed sha has several runs; a red in ANY of them counts.
+    """
     data = api.get(
         f"/repos/{repo}/actions/workflows/ci.yml/runs",
         {"branch": "main", "event": "push", "per_page": 100},
@@ -372,8 +371,8 @@ def main_push_runs(api, repo: str) -> dict:
     out: dict = {}
     for r in runs:  # newest first
         sha = r.get("head_sha")
-        if sha and sha not in out:
-            out[sha] = r
+        if sha:
+            out.setdefault(sha, []).append(r)
     return out
 
 
@@ -391,18 +390,24 @@ def run_jobs(api, repo: str, run_id: int) -> list:
         jobs.extend(got)
         if len(got) < 100:
             break
+    total = data.get("total_count")
+    if isinstance(total, int) and total > len(jobs):
+        raise GatherError(f"jobs of run {run_id} truncated: read {len(jobs)} of {total}")
     return jobs
 
 
 def backstop_walk(
-    api, repo: str, cwd: str, start: str, rules: dict, now: float, *, apply_t_max: bool = True
+    api, repo: str, cwd: str, start: str, rules: dict, now: float, *, apply_t_max: bool = True,
+    skip_red: bool = False,
 ) -> dict:
     """Clause item 3 health walk over `start`'s first-parent ancestors.
 
     Returns {"g": sha|None, "walked": [...], "suspended": reason|None}. A
     sha is G when every deferred leg concluded `success` on its newest main
     push run. Any completed non-success verdict suspends. A sha with no
-    verdict older than T_max suspends (when apply_t_max). Raises
+    verdict older than T_max suspends (when apply_t_max). With skip_red
+    (the backstop check's window), a red sha is walked past instead: the
+    answer is then the newest sha whose deferred legs all passed. Raises
     GatherError on unreadable input.
     """
     out = git(cwd, "log", "--first-parent", f"-n{rules['walk_max_shas']}", "--format=%H %ct", start)
@@ -414,10 +419,12 @@ def backstop_walk(
     for sha, ct in shas:
         row = {"sha": sha, "committed_at": int(ct), "verdicts": {}}
         walked.append(row)
-        run = runs.get(sha)
-        if run is not None:
-            jobs = run_jobs(api, repo, run["id"])
-            row["run_id"] = run["id"]
+        sha_runs = runs.get(sha) or []
+        if sha_runs:
+            jobs = []
+            for run in sha_runs:
+                jobs.extend(run_jobs(api, repo, run["id"]))
+            row["run_ids"] = [run["id"] for run in sha_runs]
             verdicts = {}
             for leg in legs:
                 # Clause item 3: a push whose leg ended in anything but
@@ -434,6 +441,8 @@ def backstop_walk(
                     verdicts[leg] = None
             row["verdicts"] = verdicts
             bad = {leg: c for leg, c in verdicts.items() if c is not None and c != "success"}
+            if bad and skip_red:
+                continue
             if bad:
                 leg, c = sorted(bad.items())[0]
                 return {"g": None, "walked": walked,
@@ -564,7 +573,7 @@ def gather(
         g = record["backstop"]["g"]
         if not g:
             return record
-        names = git(cwd, "diff", "--name-only", "--no-renames", g, "HEAD").splitlines()
+        names = git(cwd, "diff", "-z", "--name-only", "--no-renames", g, "HEAD").split("\0")
         names = sorted(n for n in names if n.strip())
         digest = hashlib.sha256("\n".join(names).encode("utf-8")).hexdigest()
         diff: dict = {"count": len(names), "sha256": digest}
