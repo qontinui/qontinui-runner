@@ -529,6 +529,14 @@ class ModuleGate(unittest.TestCase):
         text = "cfg_if::cfg_if! {\n    if #[cfg(windows)] {\n        mod imp;\n    }\n}\nmod plain;\n"
         self.assertFalse(ws._module_decl_gated(text, "plain"))
 
+    def test_attribute_with_a_trailing_comment_gates(self):
+        self.assertTrue(ws._module_decl_gated("#[cfg(windows)] // see note;\nmod imp;\n", "imp"))
+
+    def test_a_platform_word_after_a_cfg_is_not_r1(self):
+        self.assertFalse(ws.platform_cfg("#[cfg(test)]\nmod t {} // close all windows\n"))
+        self.assertTrue(ws.platform_cfg("#[cfg(any(\n  test,\n  target_os = \"windows\"\n))]\n"))
+        self.assertTrue(ws.platform_cfg("if cfg!(windows) { }"))
+
     def test_undeclared_module_is_none(self):
         self.assertIsNone(ws._module_decl_gated("mod other;\n", "imp"))
 
