@@ -41,10 +41,12 @@ function useDispatcher() {
 function target(): { el: HTMLElement; events: string[]; clickAt: () => [number, number] | null } {
   document.body.innerHTML = `<button id="t">Go now</button>`;
   const el = document.getElementById("t")!;
-  el.scrollIntoView = vi.fn();
+  const events: string[] = [];
+  el.scrollIntoView = vi.fn(() => {
+    events.push("scroll");
+  });
   el.getBoundingClientRect = () =>
     ({ left: 100, top: 50, width: 40, height: 20, right: 140, bottom: 70, x: 100, y: 50 }) as DOMRect;
-  const events: string[] = [];
   let at: [number, number] | null = null;
   for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
     el.addEventListener(t, (e) => {
@@ -67,7 +69,7 @@ describe("usePageEvents positioned click", () => {
     expect(handled).toBe(true);
     expect(sendResponse.mock.calls[0][0]).toMatchObject({ requestId: "r-1", success: true });
     expect(el.scrollIntoView).toHaveBeenCalledWith({ block: "center" });
-    expect(events).toEqual(["pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
+    expect(events).toEqual(["scroll", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
     expect(clickAt()).toEqual([103, 57]);
   });
 
