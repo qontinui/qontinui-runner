@@ -94,7 +94,7 @@ describe("WebIntegrationSettings status load", () => {
   let onLog: Mock<LogFunction>;
 
   /**
-   * The request guard: any request that reaches the real network layer
+   * The request guard: any `fetch` that reaches the real network layer
    * fails the test that made it, rather than settling after teardown as an
    * unhandled rejection attributed to no test.
    */
@@ -135,12 +135,16 @@ describe("WebIntegrationSettings status load", () => {
   }
 
   afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-    vi.clearAllTimers();
-    vi.useRealTimers();
-    const escaped = fetchGuard.mock.calls.map(([input]) => String(input));
-    vi.unstubAllGlobals();
+    let escaped: string[];
+    try {
+      act(() => root.unmount());
+      container.remove();
+      vi.clearAllTimers();
+    } finally {
+      vi.useRealTimers();
+      escaped = fetchGuard.mock.calls.map(([input]) => String(input));
+      vi.unstubAllGlobals();
+    }
     expect(escaped, "requests that left the test process").toEqual([]);
   });
 

@@ -61,8 +61,9 @@ import {
  * all of `src/` on purpose — that walk IS half of what is under test — and the
  * enumeration tests walk it again (`textualCandidates`, `unresolvedDelegates`,
  * `registryHandlerCallSites`, `sourceFiles`). On a loaded CI host one walk has
- * run past the 30 s CI-wide per-test bound in `vitest.config.ts`, so the
- * describes that walk carry this instead of the global default.
+ * run past the 30 s CI-wide per-test bound in `vitest.config.ts`. The
+ * enumeration describe carries it as a describe option; the falsification
+ * tests pass it per `it`.
  */
 const WALK_TIMEOUT = 120_000;
 
