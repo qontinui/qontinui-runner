@@ -357,7 +357,7 @@ pub(crate) const CASES: &[Case] = &[
     Case {
         file: "T43-exit-residue",
         json: include_str!("../../fixtures/conformance/T43-exit-residue.json"),
-        ignore: Some("decision surface lands in Phase 40: the interim CLI's journal-driven residue clear (session-lifecycle-cli)"),
+        ignore: Some("not a kernel decision: the interim host's journal-driven residue clear, pinned by session-lifecycle-cli's T43 cell (act::residue::tests::t43_*)"),
         deferred_test: false,
     },
     Case {
@@ -1166,7 +1166,7 @@ fn t42_own_exit_record() {
 }
 
 #[test]
-#[ignore = "decision surface lands in Phase 40: the interim CLI's journal-driven residue clear (session-lifecycle-cli)"]
+#[ignore = "not a kernel decision: the interim host's journal-driven residue clear, pinned by session-lifecycle-cli's T43 cell (act::residue::tests::t43_*)"]
 fn t43_exit_residue() {
     super::check("T43-exit-residue");
 }

@@ -8,9 +8,10 @@
 //! [`build_id`]); I2 (the composer witness) is [`witness`], admitted by Phases
 //! 52 and 54.
 //!
-//! PR 1 of 4 carried, and PR 2 adds the `adapters`, `paste` and `own_tasks`
-//! modules below (PR 3: the journal and the typed exit; PR 4: the coord
-//! adapter and the run loop). PR 1:
+//! PR 1 of 4 carried, PR 2 added the `adapters`, `paste` and `own_tasks`
+//! modules below, and PR 3 adds the journal, the typed exit, the T43 residue
+//! clear and the remedies under [`act`] (PR 4: the coord adapter and the run
+//! loop). PR 1:
 //!
 //! - [`build_id`] — I1: the running build's `/health` `provenance` matched
 //!   against the compiled-in `allowlist.toml`, the R3 self-retirement verdict,
@@ -19,7 +20,11 @@
 //! - [`witness`] — the VT composer witness and the `/exit` echo read;
 //! - [`act`] — the actuators' home, holding for now only the dated backstop
 //!   (architecture §9.5) that fails CI from 2027-02-01 while `act/` exists;
-//!   PR 2 adds the registry-gated paste ([`act::paste`]);
+//!   PR 2 added the registry-gated paste ([`act::paste`]) and PR 3 the
+//!   journal ([`act::journal`]), the typed exit ([`act::exit`]), the residue
+//!   clear ([`act::residue`]), the remedies ([`act::remedy`]) and their seams
+//!   ([`act::doors`], where the unbuilt lease, census and C3 doors fail
+//!   closed with `door_absent`);
 //! - [`adapters`] (PR 2) — the read-only `/proc` and Claude-file adapters;
 //! - [`paste`] (PR 2) — lane L-c's five-conjunct admission predicate (E-PT1);
 //! - [`own_tasks`] (PR 2) — a session's live background tasks, classified by
