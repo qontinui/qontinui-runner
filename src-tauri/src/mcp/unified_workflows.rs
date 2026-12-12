@@ -1867,45 +1867,14 @@ pub async fn run_unified_workflow(
 
             // D1: an automation run's `spec_check` steps write the
             // `workflow_verification_phase_results` row coord's spec-drift
-            // watcher and the runner's recap/specs readers read.
-            if let Err(e) =
-                crate::step_executor::spec_check_phase_result::record_spec_check_phase_result(
-                    &*app_state.pg_db,
-                    &execution_id,
-                    &result.steps,
-                )
-                .await
-            {
-                warn!(
-                    "Failed to write spec_check phase result for {}: {}",
-                    execution_id, e
-                );
-            }
-
-            if result.success {
-                let complete_err = app_state.pg_db.complete_task_run(&execution_id).await.err();
-                if let Some(e) = complete_err {
-                    warn!(
-                        "Failed to mark task_run {} as completed: {}",
-                        execution_id, e
-                    );
-                }
-            } else {
-                let error_msg = result
-                    .steps
-                    .iter()
-                    .find(|s| !s.success)
-                    .and_then(|s| s.error.as_ref())
-                    .map(|s| s.as_str())
-                    .unwrap_or("Unknown error");
-                if let Err(e) = app_state
-                    .pg_db
-                    .fail_task_run(&execution_id, error_msg)
-                    .await
-                {
-                    warn!("Failed to mark task_run {} as failed: {}", execution_id, e);
-                }
-            }
+            // watcher and the runner's recap/specs readers read; then the
+            // task run is completed or failed.
+            crate::step_executor::spec_check_phase_result::finish_automation_run(
+                &*app_state.pg_db,
+                &execution_id,
+                &result,
+            )
+            .await;
         },
     );
 
@@ -2434,45 +2403,13 @@ pub async fn execute_inline_workflow(
     );
 
     // D1: see `run_unified_workflow` — the inline automation run writes its
-    // `spec_check` phase-result row the same way.
-    if let Err(e) = crate::step_executor::spec_check_phase_result::record_spec_check_phase_result(
+    // `spec_check` phase-result row and settles its task run the same way.
+    crate::step_executor::spec_check_phase_result::finish_automation_run(
         &*state.app_state.pg_db,
         &execution_id,
-        &result.steps,
+        &result,
     )
-    .await
-    {
-        warn!(
-            "Failed to write spec_check phase result for {}: {}",
-            execution_id, e
-        );
-    }
-
-    // Update task_run status
-    if result.success {
-        if let Err(e) = state.app_state.pg_db.complete_task_run(&execution_id).await {
-            warn!(
-                "Failed to mark task_run {} as completed: {}",
-                execution_id, e
-            );
-        }
-    } else {
-        let error_msg = result
-            .steps
-            .iter()
-            .find(|s| !s.success)
-            .and_then(|s| s.error.as_ref())
-            .map(|s| s.as_str())
-            .unwrap_or("Unknown error");
-        if let Err(e) = state
-            .app_state
-            .pg_db
-            .fail_task_run(&execution_id, error_msg)
-            .await
-        {
-            warn!("Failed to mark task_run {} as failed: {}", execution_id, e);
-        }
-    }
+    .await;
 
     Ok(Json(ApiResponse::success(result)))
 }
@@ -3174,18 +3111,25 @@ mod tests {
     /// placeholder), and the opening brace is located by the first ` {\n` after
     /// the signature, which a reformatted signature or a `where` clause could
     /// move. This is a source scan, not a parser.
+    fn run_unified_workflow_body() -> &'static str {
+        function_body("pub async fn run_unified_workflow(")
+    }
+
+    /// The body of the function whose signature starts with `signature`,
+    /// sliced by the brace match `run_unified_workflow_body` documents (same
+    /// two fragilities).
     #[expect(
         clippy::string_slice,
         reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
     )]
-    fn run_unified_workflow_body() -> &'static str {
+    fn function_body(signature: &str) -> &'static str {
         let start = THIS_SOURCE
-            .find("pub async fn run_unified_workflow(")
-            .expect("run_unified_workflow not found — this scan is looking at the wrong function");
+            .find(signature)
+            .unwrap_or_else(|| panic!("`{signature}` not found"));
         let rest = &THIS_SOURCE[start..];
         let open = rest
             .find(" {\n")
-            .expect("run_unified_workflow has no body brace");
+            .unwrap_or_else(|| panic!("`{signature}` has no body brace"));
         let mut depth = 0i32;
         for (offset, ch) in rest[open..].char_indices() {
             match ch {
@@ -3199,7 +3143,7 @@ mod tests {
                 _ => {}
             }
         }
-        panic!("unbalanced braces scanning run_unified_workflow");
+        panic!("unbalanced braces scanning `{signature}`");
     }
 
     /// Every identifier read as `overrides.get("<ident>")` in `source`.
@@ -3348,5 +3292,59 @@ mod tests {
             !body.contains(FOLLOWING_ITEM),
             "the slice swallowed the item following the function"
         );
+    }
+
+    /// Plan `2026-11-19-delete-the-runner-ai-workflow-loop-engine`, Phase 2
+    /// (D1): both automation exits write their `spec_check` phase-result row
+    /// through `spec_check_phase_result::finish_automation_run`, whose behavior
+    /// (`spec_check` row written, then the task run completed/failed) is pinned
+    /// by that module's `automation_exit_*` tests.
+    ///
+    /// Why a source scan rather than calling the entry points: both take an
+    /// `ApiState`, which owns a `tauri::AppHandle` and a live `PgDb` no test
+    /// can build (the same reason `mcp_api`'s
+    /// `production_constructs_exactly_one_relay_binding` is a scan). So the
+    /// wiring is pinned here and the behavior there. Deleting the call from
+    /// EITHER function fails the count below; dropping its `.await` (a future
+    /// built and never polled, which writes nothing) fails the second
+    /// assertion. Like the override-roster scans above, this proves the call
+    /// is in the function, not which branch reaches it.
+    #[test]
+    fn both_automation_exits_finish_through_finish_automation_run() {
+        const CALL: &str = "spec_check_phase_result::finish_automation_run(";
+        for signature in [
+            "pub async fn run_unified_workflow(",
+            "pub async fn execute_inline_workflow(",
+        ] {
+            let body = function_body(signature);
+            assert!(
+                body.starts_with(signature) && body.ends_with('}'),
+                "the slice for `{signature}` is not one function"
+            );
+            assert_eq!(
+                body.matches(CALL).count(),
+                1,
+                "`{signature}` must settle its automation run through \
+                 `finish_automation_run` exactly once — without it the run's \
+                 spec_check steps write no workflow_verification_phase_results \
+                 row and coord's spec-drift watcher goes blind"
+            );
+            let statement = body
+                .split(CALL)
+                .nth(1)
+                .and_then(|after| after.split(';').next())
+                .expect("counted above")
+                .trim_end();
+            assert!(
+                statement.ends_with(".await"),
+                "`{signature}`'s finish_automation_run call is not awaited, so \
+                 the future is dropped unpolled and nothing is written: {statement:?}"
+            );
+            assert!(
+                !body.contains("record_spec_check_phase_result("),
+                "`{signature}` writes the phase result directly again — route it \
+                 through finish_automation_run so the tested exit is the one that runs"
+            );
+        }
     }
 }
