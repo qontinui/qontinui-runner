@@ -6990,6 +6990,13 @@ const COORD_MCP_DELIBERATE_EXCLUSIONS: &[&str] = &[
     // sweep. Sessions use the device-JWT HTTP twin instead
     // (`COORD_MCP_DELIBERATE_EXCLUSION_DOORS`), which the -32601 names.
     "coord_request_expedited_land",
+    // Plan 2026-12-12-coord-lands-a-consolidation-batch-next-instead-of-at-the-back-of-the-queue
+    // Phase 3b (D6 "Proxy access"). A scheduling lever, withheld for the reason
+    // `coord_request_expedited_land` is: a leaked session nonce must not reach
+    // it. Sessions use the device-JWT HTTP twin
+    // (`COORD_MCP_DELIBERATE_EXCLUSION_DOORS`), which the -32601 names. Its
+    // read-back `coord_query_front_of_queue` rides the `coord_query_` prefix.
+    "coord_request_front_of_queue",
     "coord_request_merge",
     "coord_request_policy",
     "coord_reserve_resource",
@@ -7001,11 +7008,18 @@ const COORD_MCP_DELIBERATE_EXCLUSIONS: &[&str] = &[
 /// mechanical pointer, not authority: coord enforces its own checks on that
 /// door (`security-and-autonomy` content trigger 6 — the denial names an
 /// alternative path, deliberately).
-const COORD_MCP_DELIBERATE_EXCLUSION_DOORS: &[(&str, &str)] = &[(
-    "coord_request_expedited_land",
-    "POST /pr-merge/repos/:repo/pulls/:number/agent/expedite on coord with a device JWT and \
-     your session id as X-Coord-Caller-Session (the expedited-land HTTP twin)",
-)];
+const COORD_MCP_DELIBERATE_EXCLUSION_DOORS: &[(&str, &str)] = &[
+    (
+        "coord_request_expedited_land",
+        "POST /pr-merge/repos/:repo/pulls/:number/agent/expedite on coord with a device JWT and \
+         your session id as X-Coord-Caller-Session (the expedited-land HTTP twin)",
+    ),
+    (
+        "coord_request_front_of_queue",
+        "POST /pr-merge/repos/:repo/pulls/:number/agent/front-of-queue on coord with a device \
+         JWT and your session id as X-Coord-Caller-Session (the front-of-queue HTTP twin)",
+    ),
+];
 
 /// The sanctioned alternative door for a deliberately-excluded tool, if any.
 fn coord_mcp_deliberate_exclusion_door(name: &str) -> Option<&'static str> {
@@ -20185,6 +20199,46 @@ mod coord_mcp_body_gate_tests {
                 .deliberate
                 .iter()
                 .filter(|t| *t == "coord_request_expedited_land")
+                .count(),
+            1
+        );
+    }
+
+    /// Plan 2026-12-12-coord-lands-a-consolidation-batch-next-instead-of-at-the-back-of-the-queue
+    /// Phase 3b: the proxy masks the front-of-queue REQUEST as `deliberate`,
+    /// never `drift`, and its -32601 names the HTTP twin; the READ-BACK
+    /// `coord_query_front_of_queue` is forwarded by the `coord_query_` prefix.
+    #[test]
+    fn front_of_queue_request_is_deliberate_and_read_is_allowed() {
+        assert!(!super::coord_mcp_tool_is_allowed(
+            "coord_request_front_of_queue"
+        ));
+        assert!(super::coord_mcp_withholding_is_deliberate(
+            "coord_request_front_of_queue"
+        ));
+        let d = super::coord_mcp_refusal_cause("coord_request_front_of_queue", None);
+        assert_eq!(d.cause, super::CoordMcpRefusalCause::Deliberate);
+        assert!(
+            d.remedy
+                .contains("POST /pr-merge/repos/:repo/pulls/:number/agent/front-of-queue")
+                && d.remedy.contains("device")
+                && d.remedy.contains("X-Coord-Caller-Session"),
+            "{}",
+            d.remedy
+        );
+        assert!(super::coord_mcp_tool_is_allowed(
+            "coord_query_front_of_queue"
+        ));
+        assert!(!super::coord_mcp_withholding_is_deliberate(
+            "coord_query_front_of_queue"
+        ));
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("parses");
+        assert_eq!(
+            parsed
+                .deliberate
+                .iter()
+                .filter(|t| *t == "coord_request_front_of_queue")
                 .count(),
             1
         );
