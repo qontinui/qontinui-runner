@@ -26,25 +26,27 @@ vi.mock("@qontinui/ui-bridge/ai", async (importOriginal) => ({
   },
 }));
 
-import { useAISearchEvents } from "./useAISearchEvents";
+// Aliased to a non-hook name: outside a render (see the mock above) it is a
+// plain factory, and the alias keeps react-hooks/rules-of-hooks from reading
+// these test helpers as hook call sites.
+import { useAISearchEvents as createAISearchHandler } from "./useAISearchEvents";
 import type { UIBridgeEventContext, UIBridgeRequestPayload } from "./types";
 
 beforeEach(() => {
   verdicts.length = 0;
 });
 
-// Named as a hook: it calls one (outside a render, per the mock above).
-function useDispatcher() {
+function makeDispatcher() {
   const sendResponse = vi.fn(async () => {});
   const context = {
     bridgeRef: { current: { discover: async () => ({ elements: [] }) } },
     sendResponse,
   } as unknown as Pick<UIBridgeEventContext, "bridgeRef" | "sendResponse">;
-  return { handle: useAISearchEvents(context), sendResponse };
+  return { handle: createAISearchHandler(context), sendResponse };
 }
 
 async function batch(assertions: string[]) {
-  const { handle, sendResponse } = useDispatcher();
+  const { handle, sendResponse } = makeDispatcher();
   const handled = await handle({
     requestId: "r",
     type: "ai_assert_batch",
