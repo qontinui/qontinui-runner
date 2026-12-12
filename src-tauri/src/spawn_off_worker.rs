@@ -422,6 +422,13 @@ mod tests {
         (
             "agent_runtime.rs",
             AGENT_RUNTIME,
+            "run_agent_terminal",
+            "run_terminal_create_off_worker",
+            "create_tracked_terminal_session_backend",
+        ),
+        (
+            "agent_runtime.rs",
+            AGENT_RUNTIME,
             "run_condition_check_terminal",
             "run_terminal_create_off_worker",
             "create_tracked_terminal_session_backend",
