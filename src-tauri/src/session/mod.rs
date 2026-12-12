@@ -76,12 +76,14 @@ pub mod handoff;
 pub mod identity_stamp; // Reports every session id this machine can resolve (account root + names, live or ended) to coord's POST /coord/session-identity/:device_id (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 pub mod intent;
+pub mod live_holders; // The ONE pid -> runner-pane attribution for live claude processes (plan 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity, Phase 2)
 pub mod local_store;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod npm_claude_fixture; // A real-process npm-installed `claude` (`node`, registry-named) for tests that cross the real /proc table and registry read (plan 2026-11-18-runner-npm-claude-liveness-follow-ups-arming-through-population-entries-and-round-3-nits, Phase 1)
 pub mod observation_epoch; // The last instant the liveness poll could SEE the process table — bounds open-row restore admission (plan 2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set, Phase 2)
 pub mod operator_touch; // Operator-touch idempotency-key + payload builder, shared by every B2 trigger (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_pipe;
+pub mod pane_label; // The ONE composition of a pane's conversation label, `<name> · <id8>` (plan 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity, Phase 4)
 pub mod pane_store;
 pub mod past_sessions;
 pub mod permission_accept; // The ONE decision on whether the runner pad answers a PermissionRequest dialog, behind the permission_auto_accept dial (plan 2026-10-23-runner-sessions-stop-at-permission-dialogs-so-accept-them-by-default-with-a-tenant-switch, Phase 2)
