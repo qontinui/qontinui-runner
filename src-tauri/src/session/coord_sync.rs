@@ -5841,8 +5841,8 @@ mod tests {
     mod operator_input_drain_tests;
 
     /// The three drop counters are process-wide and each test below asserts
-    /// the OTHER two did not move, so they serialise on one lock — the
-    /// same shared-static remedy as `series_lock` in `mcp_api`'s tests.
+    /// the OTHER two did not move, so they serialise on one lock. (`mcp_api`'s
+    /// tests replaced the same remedy with per-test counter handles.)
     fn drop_counter_lock() -> &'static TokMutex<()> {
         static LOCK: OnceLock<TokMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| TokMutex::new(()))
