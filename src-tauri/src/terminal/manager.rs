@@ -88,7 +88,10 @@ pub struct TerminalManager {
 }
 
 /// How [`TerminalManager::close_all`] treats the panes at shutdown — STATED by
-/// the caller (the close request that started the teardown), never inferred.
+/// the door that started the teardown, never inferred: a close request states
+/// it in its body ([`CloseMode::from_request_body`]); the runner upgrade's
+/// handoff exit and a SIGTERM / SIGHUP each state [`CloseMode::Handoff`]
+/// (`crate::runner_upgrade::routes`, `crate::shutdown_signals`).
 /// Plan `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloseMode {
@@ -96,10 +99,15 @@ pub enum CloseMode {
     /// request that did not ask for a handoff.
     #[default]
     Kill,
-    /// Restart: a holder-backed pane is DETACHED and its process left running
-    /// for the next runner's boot sweep to adopt; an in-process pane is still
-    /// killed. Only an explicit `{"handoff":"holders"}` close request asks
-    /// for it.
+    /// Restart or stop: a holder-backed pane is DETACHED and its process left
+    /// running for the next runner's boot sweep to adopt; an in-process pane
+    /// is still killed. A close request asks for it only with an explicit
+    /// `{"handoff":"holders"}`; the runner upgrade's handoff exit runs it; a
+    /// SIGTERM / SIGHUP always runs it, because a signal death never ended a
+    /// holder running in its own scope or session (one that fell back into
+    /// the unit's cgroup dies with the unit either way). A successor is NOT
+    /// implied: after a plain `systemctl --user stop` the detached panes wait
+    /// for whichever runner next boots on this instance.
     Handoff,
 }
 
