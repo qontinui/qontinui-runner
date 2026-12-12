@@ -417,7 +417,11 @@ fn pick_from_highest_expected<'a>(
 /// therefore runs over [`spread_pool`]: the usable targets with fewer than
 /// [`BURST_CAP`] handoffs inside [`BURST_WINDOW`], or, once every usable
 /// target is at the cap, the least-loaded ones — so a burst round-robins
-/// rather than strands. Traffic under the cap is unaffected.
+/// rather than strands. Traffic under the cap is unaffected. When the pool
+/// holds no under-pace account, the fallback ranking below orders it by
+/// `usage_rank` (how far over its pace each account runs), so the account
+/// furthest over pace is the last RANKED one a burst reaches; an account
+/// with no fresh usage sample is reached only after every ranked one.
 pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
     let all_dirs: Vec<String> = settings::get_claude_config_dirs()
         .into_iter()
@@ -428,28 +432,31 @@ pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
     let now = Instant::now();
     prune_handoffs(&mut ledger, now);
     let loads = burst_loads(&ledger, now);
-    let config_dirs = spread_pool(
-        &all_dirs,
-        |d| {
+    // One usability read per dir, shared by the spreading, the under-pace
+    // pick and the fallback ranking.
+    let usable: std::collections::HashSet<&str> = all_dirs
+        .iter()
+        .map(String::as_str)
+        .filter(|d| {
             super::oauth_refresh::has_valid_credentials(d)
                 && !super::config::is_account_cooled_down(d)
                 && !super::config::account_known_exhausted(d)
-        },
+        })
+        .collect();
+    let config_dirs = spread_pool(
+        &all_dirs,
+        |d| usable.contains(d),
         |d| loads.get(d).copied().unwrap_or(0),
         BURST_CAP,
     );
-    if config_dirs.len() < all_dirs.len() {
+    if !usable.is_empty() && config_dirs.len() < usable.len() {
         info!(
             pool = config_dirs.len(),
-            roster = all_dirs.len(),
+            usable = usable.len(),
             "pick_migration_target: burst spreading narrowed the target pool"
         );
     }
-    let under = under_pace_candidates(&config_dirs, |d| {
-        super::oauth_refresh::has_valid_credentials(d)
-            && !super::config::is_account_cooled_down(d)
-            && !super::config::account_known_exhausted(d)
-    });
+    let under = under_pace_candidates(&config_dirs, |d| usable.contains(d));
     let chosen = choose_handoff_target(
         crate::claude_accounts::effective_selection_mode(),
         &under,
@@ -457,12 +464,15 @@ pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
         rand::random::<f64>(),
     )
     .or_else(|| {
+        // Rank over the same usability read the pool was built from: a
+        // re-read here could find every pool member flipped unusable and
+        // refuse while capped usable targets outside the pool remain.
         pick_target_from(
             &config_dirs,
-            |d| super::oauth_refresh::has_valid_credentials(d),
-            |d| super::config::is_account_cooled_down(d),
-            |d| super::config::usage_rank(d),
-            |d| super::config::account_known_exhausted(d),
+            |d| usable.contains(d),
+            |_| false,
+            super::config::usage_rank,
+            |_| false,
         )
     });
     if let Some(dir) = &chosen {
@@ -1069,8 +1079,13 @@ mod tests {
             picks.push(pick);
         }
         let count = |d: &str| picks.iter().filter(|p| *p == d).count();
-        // The first 3 * 4 picks fill every target to the cap, ben first.
-        assert_eq!(&picks[..3], &dirs(&["ben", "ben", "ben"])[..]);
+        // The first 3 * 4 picks fill every target to the cap, ben first,
+        // then each other target in roster order.
+        let mut fill = Vec::new();
+        for d in ["ben", "lukas", "paktis", "iris"] {
+            fill.extend(std::iter::repeat(d.to_string()).take(BURST_CAP));
+        }
+        assert_eq!(&picks[..12], &fill[..]);
         for d in ["ben", "lukas", "paktis", "iris"] {
             assert_eq!(count(d), 5, "{d} got {}", count(d));
         }
