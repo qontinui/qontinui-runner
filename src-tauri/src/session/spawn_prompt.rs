@@ -2089,6 +2089,15 @@ mod script_tests {
                 allow.curl_args
             );
         }
+        // `-q` FIRST: curl reads no `.curlrc`, so a planted one (via CURL_HOME,
+        // HOME, XDG_CONFIG_HOME, APPDATA) cannot add `trace-ascii` and leak
+        // the key header.
+        assert_eq!(
+            allow.curl_args.first().map(String::as_str),
+            Some("-q"),
+            "{:?}",
+            allow.curl_args
+        );
         for absent in ["--data-binary", "@-", PR_NONCE] {
             assert!(
                 !allow.curl_args.iter().any(|a| a.contains(absent)),

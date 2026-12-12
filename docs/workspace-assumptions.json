@@ -2041,6 +2041,33 @@
     },
     {
       "class": "repo_layout",
+      "file": "src/session/claude_hook.rs",
+      "symbol": "const QONTINUI_ROOT_ENV",
+      "excerpt": "pub const QONTINUI_ROOT_ENV: &str = \"QONTINUI_ROOT\";",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Names the variable the runner exports to a spawned session so the workspace hook dispatcher can find the workspace root when ${CLAUDE_PROJECT_DIR} is a session worktree (plan 2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree). The value is the runner's resolved workspace root (workspace_paths::workspace_root: an inherited $QONTINUI_ROOT outranks the Workspace root setting), never this literal."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/claude_hook/workspace.rs",
+      "symbol": "qontinui_root_env_edit",
+      "excerpt": "None => ChildEnvEdit::Remove(QONTINUI_ROOT_ENV),",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Sets QONTINUI_ROOT to the spawn's RESOLVED workspace root; when no root resolves it REMOVES the variable rather than letting an inherited value name a root whose settings the carrier did not merge. No path is guessed. Same plan as const QONTINUI_ROOT_ENV."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/claude_hook/workspace.rs",
+      "symbol": "qontinui_root_env_edit",
+      "excerpt": "Some(root) => ChildEnvEdit::Set(QONTINUI_ROOT_ENV, root.to_string_lossy().into_owned()),",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Sets QONTINUI_ROOT to the spawn's RESOLVED workspace root; when no root resolves it REMOVES the variable rather than letting an inherited value name a root whose settings the carrier did not merge. No path is guessed. Same plan as const QONTINUI_ROOT_ENV."
+    },
+    {
+      "class": "repo_layout",
       "file": "src/slash_commands.rs",
       "symbol": "commands_directory_in",
       "excerpt": "\"<workspace-root>/qontinui-claude-config/.claude/commands\",",
