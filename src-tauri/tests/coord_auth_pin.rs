@@ -945,6 +945,7 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
     ("claude_session/spawn_preconditions.rs", "device", 1),
     ("claude_session/trust_gate.rs", "device", 1),
     ("commands/ai_settings.rs", "device", 1),
+    ("commands/tenant.rs", "device", 1),
     ("commands/claims.rs", "session-noop", 1),
     // `GET /coord/devices/me/drain` (plan
     // `2026-09-13-drained-runner-never-reaches-idle`): `me` resolves to the
@@ -1110,7 +1111,7 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
 /// server-side. So `session-noop` 12 -> 13 (main's 12 already counts
 /// `agent_runtime/pending_launches.rs`'s consumed ack).
 const EXPECTED_TENANT_SCOPE_TOTALS: &[(&str, usize)] = &[
-    ("device", 23),
+    ("device", 24),
     ("session-noop", 13),
     ("session-owed", 0),
     ("work-owed", 9),
@@ -1272,8 +1273,8 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         "every scanned defaulting call site should have been classified"
     );
     assert_eq!(
-        sites, 46,
-        "expected 46 defaulting call sites — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
+        sites, 47,
+        "expected 47 defaulting call sites (+1 over 46: commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names). Earlier history: 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
          session-scoped ones Phase 5 moved onto the tenant-STATING seam (52 - 12 = 40), plus 1 \
          new work-owed defaulting call site (mcp/plan_library.rs's upstream_get_raw, the \
          body-export forward, which shares upstream_get's qontinui-web base and its \
