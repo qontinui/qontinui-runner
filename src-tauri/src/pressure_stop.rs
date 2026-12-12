@@ -30,7 +30,7 @@
 //! - **It never blocks or panics the guard.** [`record_observation`] takes one
 //!   short in-process lock to decide coalescing, reads cached or cheap gauges
 //!   (each behind `catch_unwind`), and pushes onto an in-memory queue. Delivery
-//!   happens elsewhere ([`flush`], on the fleet republisher tick).
+//!   happens elsewhere ([`flush`], on the [`spawn_flusher`] tick).
 //! - **A storm is one event per minute per kind.** The looping-agent supervisor
 //!   retries every tick with no backoff, so the emitter coalesces per
 //!   `(stop_kind, lane, what_class)`: the first stop posts, further ones inside
@@ -56,6 +56,27 @@
 //! numeric stamp grammar the continuation stamps already use. No command
 //! lines, paths, branch names or prompts. The per-machine switch
 //! `Settings.report_pressure_stops` (default on) turns filling the queue off.
+//!
+//! ## Every instance delivers its own queue
+//!
+//! The queue is per PROCESS, and so is the stream: each runner instance's
+//! guard refuses its own spawns. [`spawn_flusher`] therefore runs on EVERY
+//! instance — the primary, a named runner and a `spawn-test` temp runner alike
+//! (plan `2026-12-09-pressure-stops-from-secondary-runners-never-reach-coord`).
+//! It is deliberately NOT the fleet budget republisher, which stays gated to
+//! the instance that owns shared machine-wide state: the budget and the
+//! resource samples are machine-wide and are published once, a stop is not.
+//!
+//! A secondary posts under the machine's `device_id` (`machine.json` is not
+//! instance-scoped) with the shared device JWT when it has one; a rooted
+//! subject with no bearer gets coord's 401/403, which [`triage`] requeues as
+//! class `auth` — nothing is ever recorded anonymously. Every event says which
+//! instance refused in `box_stats.instance`, and which of its counts are this
+//! process's alone in `box_stats.counts_scope` — on EVERY instance, the
+//! primary included, because the primary's own terminal manager, CI admission
+//! state, census subtree and thread table exclude what a secondary hosts
+//! ([`instance_box_stats`]). Duplicates cannot arise: each process owns its own
+//! static emitter, and coord keys on `(tenant_id, device_id, client_event_id)`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -541,6 +562,15 @@ impl Emitter {
         self.queue.len()
     }
 
+    /// Whether an event with this id is still queued — a NON-draining read,
+    /// for tests that share the process-global emitter.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, client_event_id: &str) -> bool {
+        self.queue
+            .iter()
+            .any(|e| e.client_event_id == client_event_id)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -943,12 +973,116 @@ pub(crate) fn collect_box_stats() -> BoxStats {
     }
 }
 
+/// [`instance_box_stats`] for THIS process. Uses the non-logging
+/// `instance::data_subdir_quiet` (the token `instance::data_subdir` answers),
+/// so a nameless secondary's supervisor-bug `error!` is not re-logged per stop.
+pub(crate) fn this_instance_box_stats() -> serde_json::Map<String, Value> {
+    instance_box_stats(
+        crate::instance::owns_shared_root_state(),
+        crate::instance::data_subdir_quiet(),
+    )
+}
+
+/// The counts that are THIS PROCESS's, not the box's — on every instance, the
+/// primary included. Each classification follows the code that produces it:
+///
+/// - `session_count_terminal`: `resource_sample::live_terminal_session_count`
+///   counts this process's own `TerminalManager`.
+/// - `session_count_live_claude`: `tracking_health::latest`'s
+///   `live_claude_total`, the live `claude` processes in this runner's
+///   process subtree plus its own PTY-holder panes.
+/// - `active_ci_runners`, `ci_jobs_queued`: `ci_node::admission::occupancy`,
+///   this process's CI admission state.
+/// - `thread_count`: `health_monitor::thread_count_reading_memoized` (over
+///   `thread_count_reading`), the threads of this process's own PID.
+pub(crate) const PER_INSTANCE_COUNTS: [&str; 5] = [
+    "session_count_terminal",
+    "session_count_live_claude",
+    "active_ci_runners",
+    "ci_jobs_queued",
+    "thread_count",
+];
+
+/// The readings that ARE the box's: `free_commit_bytes` is
+/// `resource_sample::available_commit_bytes`, the system-wide commit headroom
+/// (`MEMORYSTATUSEX` / `/proc/meminfo`), whichever instance reads it.
+pub(crate) const BOX_WIDE_READINGS: [&str; 1] = ["free_commit_bytes"];
+
+/// The instance facts every event's `box_stats` carries, measured and
+/// trailing alike, merged LAST ([`finish_box_stats`]):
+///
+/// - `instance: {"kind": "primary" | "secondary", "id": <data subdir>}`. The
+///   id is the allowlisted `instance::resolve_data_subdir` token, never the raw
+///   instance name or root path: `null` for the primary; otherwise
+///   `instance-<sanitized name>` for a named runner, `instance-root-<16 hex>`
+///   for a nameless subject under an instance root, or
+///   `instance-unnamed-<api port>` for a nameless secondary (quarantined).
+/// - `counts_scope: {"instance": [PER_INSTANCE_COUNTS], "box":
+///   [BOX_WIDE_READINGS]}` on EVERY instance, so a fleet-health reader never
+///   takes one runner's counts as the box's.
+pub(crate) fn instance_box_stats(
+    owns_shared_root_state: bool,
+    data_subdir: Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let kind = if owns_shared_root_state {
+        "primary"
+    } else {
+        "secondary"
+    };
+    out.insert(
+        "instance".into(),
+        json!({ "kind": kind, "id": data_subdir }),
+    );
+    out.insert("counts_scope".into(), counts_scope());
+    out
+}
+
+/// `counts_scope`: a constant, so it is emitted even when the instance read
+/// fails.
+fn counts_scope() -> Value {
+    json!({ "instance": PER_INSTANCE_COUNTS, "box": BOX_WIDE_READINGS })
+}
+
+/// Run an instance reader behind `catch_unwind`. A reader that panics costs
+/// the same on the measured and the trailing path: the event is kept, with
+/// `instance: null` (UNKNOWN) and the constant `counts_scope`.
+pub(crate) fn read_instance(
+    instance: impl FnOnce() -> serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    catch_unwind(AssertUnwindSafe(instance)).unwrap_or_else(|_| {
+        warn!(
+            "pressure_stop: reading this instance's facts panicked — the event carries \
+             instance: null"
+        );
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("instance".into(), Value::Null);
+        unknown.insert("counts_scope".into(), counts_scope());
+        unknown
+    })
+}
+
+/// The one merge order for an event's `box_stats`, measured or trailing: the
+/// readings, then the hook site's `extra`, then the instance facts LAST — so
+/// an `extra` can never overwrite `instance` or `counts_scope`.
+pub(crate) fn finish_box_stats(
+    readings: Value,
+    extra: &Value,
+    instance: &serde_json::Map<String, Value>,
+) -> Value {
+    let mut box_stats = merge_extra(readings, extra);
+    if let Value::Object(map) = &mut box_stats {
+        map.extend(instance.clone());
+    }
+    box_stats
+}
+
 // ===========================================================================
 // The process-global sink — what the hook sites call
 // ===========================================================================
 
 /// `Settings.report_pressure_stops`, cached. Starts ON (the shipped default)
-/// and is read from settings when the republisher starts, on every flush tick
+/// and is read from settings when the flusher starts, on every flush tick
 /// and on save; an unreadable settings file keeps the last known value. A stop
 /// queued while the cache still said ON on a box whose setting is OFF never
 /// leaves the machine: [`flush`] re-reads the switch BEFORE posting and
@@ -980,7 +1114,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Re-read the switch; a non-authoritative (unreadable) settings load leaves
-/// the cached value as it was. Called when the republisher starts, so the
+/// the cached value as it was. Called when the flusher starts, so the
 /// cache reflects the setting from the loop's first moment.
 pub(crate) fn refresh_enabled_from_settings() {
     if let Some(v) = crate::settings::get_report_pressure_stops() {
@@ -992,7 +1126,13 @@ pub(crate) fn refresh_enabled_from_settings() {
 /// refusal returns. Never blocks on I/O, never panics, never changes the
 /// verdict: when the switch is off it does nothing at all.
 pub(crate) fn record(stop: Stop) {
-    record_into(emitter(), enabled(), stop, collect_box_stats);
+    record_into(
+        emitter(),
+        enabled(),
+        stop,
+        collect_box_stats,
+        this_instance_box_stats,
+    );
 }
 
 /// One stop, as a hook site describes it.
@@ -1039,11 +1179,15 @@ pub(crate) fn trailing_stats() -> BoxStats {
         fleet_calibration: fleet_calibration_snapshot(),
         box_stats: json!({
             "trailing": true,
+            "thread_count": null,
+            "free_commit_bytes": null,
             "unknown": {
                 "session_count_terminal": why,
                 "session_count_live_claude": why,
                 "active_ci_runners": why,
                 "ci_jobs_queued": why,
+                "thread_count": why,
+                "free_commit_bytes": why,
             },
         }),
     }
@@ -1051,12 +1195,30 @@ pub(crate) fn trailing_stats() -> BoxStats {
 
 /// Queue a trailing event for every expired window that still holds
 /// suppressed stops ([`Emitter::take_trailing`]). Returns how many it queued.
+/// Each carries THIS instance's facts ([`this_instance_box_stats`]), like
+/// every measured event.
 pub(crate) fn queue_trailing(em: &mut Emitter, now: Instant) -> usize {
+    queue_trailing_for(em, now, this_instance_box_stats)
+}
+
+/// [`queue_trailing`] with the instance reader given, so a secondary's
+/// trailing event is testable from any process. The reader runs once, only
+/// when a window actually trails, behind `catch_unwind`: a reader that panics
+/// leaves `instance` null (UNKNOWN) rather than losing the trailing count.
+pub(crate) fn queue_trailing_for(
+    em: &mut Emitter,
+    now: Instant,
+    instance: impl FnOnce() -> serde_json::Map<String, Value>,
+) -> usize {
     let trailing = em.take_trailing(now);
     let n = trailing.len();
+    if n == 0 {
+        return 0;
+    }
+    let instance = read_instance(instance);
     for (stop, at, others) in trailing {
         let stats = BoxStats {
-            box_stats: merge_extra(trailing_stats().box_stats, &stop.extra),
+            box_stats: finish_box_stats(trailing_stats().box_stats, &stop.extra, &instance),
             ..trailing_stats()
         };
         em.push(build_event(
@@ -1074,16 +1236,21 @@ pub(crate) fn queue_trailing(em: &mut Emitter, now: Instant) -> usize {
     n
 }
 
-/// [`record`] over an explicit emitter, switch and stats reader, so the
-/// off-switch, the coalescing and a failing reader are testable without the
-/// process globals. Returns whether an event was queued. Never panics: a
-/// reader (or anything else here) that panics queues nothing and returns
-/// `false`.
+/// [`record`] over an explicit emitter, switch, stats reader and instance
+/// reader (its facts merged last, [`finish_box_stats`]), so the off-switch,
+/// the coalescing and a failing reader are testable without the process
+/// globals. Both readers run only for a stop that will post — never when the
+/// switch is off, never for a suppressed stop — each behind `catch_unwind`.
+/// Returns whether an event was queued. Never panics: a stats reader (or
+/// anything else here) that panics queues nothing and returns `false`; an
+/// instance reader that panics keeps the event with `instance: null`
+/// ([`read_instance`]), exactly as on the trailing path.
 pub(crate) fn record_into(
     sink: &Mutex<Emitter>,
     enabled: bool,
     stop: Stop,
     collect: impl FnOnce() -> BoxStats,
+    instance: impl FnOnce() -> serde_json::Map<String, Value>,
 ) -> bool {
     if !enabled {
         return false;
@@ -1097,13 +1264,16 @@ pub(crate) fn record_into(
             return false;
         };
         // Stats are read OUTSIDE the emitter lock: they take other locks. A
-        // read that panics gives the carried count back to the window.
+        // read that panics gives the carried count back to the window. The
+        // instance facts are read after them: a failed instance read keeps
+        // the event, with `instance: null` ([`read_instance`]).
         let Ok(stats) = catch_unwind(AssertUnwindSafe(collect)) else {
             lock().restore_suppressed(&stop, suppressed);
             return false;
         };
+        let instance = read_instance(instance);
         let stats = BoxStats {
-            box_stats: merge_extra(stats.box_stats, &stop.extra),
+            box_stats: finish_box_stats(stats.box_stats, &stop.extra, &instance),
             ..stats
         };
         let event = build_event(
@@ -1237,7 +1407,7 @@ pub(crate) fn record_ci_headroom(term: crate::ci_node::admission::HeadroomTerm) 
 }
 
 // ===========================================================================
-// Delivery — one batch per fleet republisher tick
+// Delivery — one batch per flusher tick, on every instance
 // ===========================================================================
 
 /// `POST {base}/coord/devices/{device_id}/resource-stop`.
@@ -1285,10 +1455,40 @@ fn log_lines(lines: Vec<(LogLevel, String)>) {
     }
 }
 
-/// Deliver one batch of queued stops. Called from the fleet republisher loop
-/// beside `resource_sample::publish_once`, so it rides that loop's
-/// primary-only gate and cadence. Best-effort: no device, no coord base or no
-/// client leaves the queue as it is.
+/// Start the pressure-stop delivery loop on THIS instance. Called on every
+/// instance — primary and secondary alike, never behind the machine-state
+/// gate (see the module doc, "Every instance delivers its own queue").
+///
+/// Same cadence and shape as the fleet republisher it used to ride: the
+/// jittered resource-sample interval, a sleep per iteration (a slow tick
+/// delays the next, never a catch-up burst), and the switch read as SET before
+/// the first tick. Supervised, so a panic rebuilds the loop.
+pub(crate) fn spawn_flusher() {
+    let sample_secs = crate::fleet::resource_sample::sample_interval_secs();
+    info!(
+        instance = ?crate::instance::data_subdir_quiet(),
+        "pressure_stop::flusher: starting, interval={sample_secs}s"
+    );
+    crate::worker_supervisor::spawn_supervised_with_heartbeat(
+        "pressure_stop.flusher",
+        move |hb| async move {
+            // The pressure-stop switch as SET, from this loop's first moment;
+            // `flush` re-reads it every tick and discards the queue when off.
+            refresh_enabled_from_settings();
+            loop {
+                tokio::time::sleep(crate::fleet::resource_sample::jittered_sleep(sample_secs))
+                    .await;
+                hb.tick();
+                flush().await;
+            }
+        },
+    );
+}
+
+/// Deliver one batch of THIS process's queued stops. Called from
+/// [`spawn_flusher`]'s loop, which every instance runs, so a secondary
+/// delivers its own queue. Best-effort: no device, no coord base or no client
+/// leaves the queue as it is.
 pub(crate) async fn flush() {
     refresh_enabled_from_settings();
     if !enabled() {
@@ -1307,20 +1507,30 @@ pub(crate) async fn flush() {
     let Some(client) = crate::coord_http::coord_client() else {
         return;
     };
+    let url = stop_url(&base, &device.device_id);
+    flush_to(emitter(), client, &url).await;
+}
+
+/// The posting half of [`flush`], once the target is resolved: take one batch
+/// from `sink` (unless it is backing off), POST it, and apply coord's answer
+/// to the queue. Returns how many events were sent (0 when nothing was).
+pub(crate) async fn flush_to(sink: &Mutex<Emitter>, client: &reqwest::Client, url: &str) -> usize {
+    let lock = || sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let batch = {
-        let mut em = lock_emitter();
+        let mut em = lock();
         if em.backing_off(Instant::now()) {
-            return;
+            return 0;
         }
         em.take_batch(MAX_BATCH)
     };
     if batch.is_empty() {
-        return;
+        return 0;
     }
-    let url = stop_url(&base, &device.device_id);
-    let delivery = send_batch(client, &url, &batch).await;
-    let lines = lock_emitter().apply(delivery, batch, Instant::now());
+    let sent = batch.len();
+    let delivery = send_batch(client, url, &batch).await;
+    let lines = lock().apply(delivery, batch, Instant::now());
     log_lines(lines);
+    sent
 }
 
 #[cfg(test)]

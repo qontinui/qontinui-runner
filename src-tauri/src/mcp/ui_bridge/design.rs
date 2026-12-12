@@ -10,6 +10,10 @@
 //!
 //! The `/ai/design-audit` alias also lives here since it points at the
 //! design-audit handler defined below.
+//!
+//! Element styles, snapshot, responsive and audit send their request as
+//! `{params: <body>}` (see `params_payload`), the shape every route answered
+//! by ui-bridge's shared design runtime uses.
 
 use std::sync::Arc;
 
@@ -22,7 +26,83 @@ use tracing::info;
 
 use crate::mcp::types::{ApiResponse, ApiState};
 
-use super::request::{ui_bridge_request_sync, wrap_ipc_result};
+use super::request::{
+    get_ui_bridge_timeout_ms, ui_bridge_request_sync, wrap_ipc_result, TARGET_WINDOW_FIELD,
+};
+
+/// The IPC payload for a request the frontend answers through ui-bridge's
+/// shared request runtime: the HTTP body under `params`, the same wrapping the
+/// `ipc_handler_post!` routes apply (`mod.rs`), so `useDesignEvents` reads a
+/// request's fields from `payload.params` and nowhere else. An absent body is
+/// `{}` — every one of these requests has defaults for all of its fields — so
+/// these routes stay body-optional where the macro's `Json` extractor would
+/// refuse a bodyless POST.
+///
+/// A body `windowLabel` is routing, not request data: it is lifted OUT of
+/// `params` onto the outer payload, where `split_target_window` reads it, so
+/// these routes still address a pop-out window the way they did when the body
+/// was forwarded unwrapped (CONTRACT.md, "windowLabel").
+fn params_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
+    let mut params = body
+        .map(|Json(b)| b)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let window = params
+        .as_object_mut()
+        .and_then(|fields| fields.remove(TARGET_WINDOW_FIELD));
+    let mut payload = serde_json::json!({ "params": params });
+    if let (Some(window), Some(outer)) = (window, payload.as_object_mut()) {
+        outer.insert(TARGET_WINDOW_FIELD.to_string(), window);
+    }
+    payload
+}
+
+/// How much of the IPC wait a root-width request leaves for the round trip:
+/// ui-bridge's relay keeps the same margin (`ROOT_WIDTH_RELAY_MARGIN_MS`).
+const ROOT_WIDTH_MARGIN_MS: u64 = 1_000;
+
+/// The lock wait the page applies to a request that names no `budgetMs`:
+/// ui-bridge's `DEFAULT_ROOT_WIDTH_BUDGET_MS`. The package does not export it,
+/// so `the_root_width_constants_match_the_pinned_sdk` reads it, and the relay's
+/// margin above, out of the pinned ui-bridge sibling: a pin bump that moves
+/// either fails there.
+const PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS: u64 = 7_000;
+
+/// [`params_payload`] for a request that takes ui-bridge's root-width lock
+/// (`design/responsive`, `control/viewport-constraints`), with `params.budgetMs` —
+/// how long the page may wait for the lock — fitted under this envelope's own
+/// wait, as the SDK's relay fits it under its command timeout
+/// (`fitRootWidthBudget`). Without it a caller's budget past the IPC wait let
+/// the page go on narrowing and restoring the root after the HTTP call had
+/// already answered TIMEOUT. A larger budget becomes the cap; a smaller one is
+/// kept; a malformed one is passed through for the page to refuse. An absent
+/// budget is left to the page's own default while that fits under the cap, and
+/// becomes the cap only when it does not. A request that names no budget
+/// therefore waits the page's own 7 s, the deadline `design/responsive` had
+/// before this fit existed. (`control/viewport-constraints` took no lock at all
+/// before the shared runtime answered it.)
+pub(super) fn root_width_payload(body: Option<Json<serde_json::Value>>) -> serde_json::Value {
+    fit_root_width_budget(params_payload(body), get_ui_bridge_timeout_ms())
+}
+
+fn fit_root_width_budget(mut payload: serde_json::Value, ipc_wait_ms: u64) -> serde_json::Value {
+    let cap = ipc_wait_ms.saturating_sub(ROOT_WIDTH_MARGIN_MS).max(1);
+    let Some(params) = payload
+        .get_mut("params")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return payload;
+    };
+    let over_cap = match params.get("budgetMs") {
+        None | Some(serde_json::Value::Null) => PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS > cap,
+        Some(asked) => asked
+            .as_f64()
+            .is_some_and(|ms| ms.is_finite() && ms > cap as f64),
+    };
+    if over_cap {
+        params.insert("budgetMs".to_string(), serde_json::json!(cap));
+    }
+    payload
+}
 
 /// Get extended computed styles for a single element.
 pub async fn ui_bridge_design_element_styles_handler(
@@ -31,9 +111,7 @@ pub async fn ui_bridge_design_element_styles_handler(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     info!("UI Bridge API: Design - get element styles for {}", id);
 
-    let payload = serde_json::json!({
-        "elementId": id
-    });
+    let payload = serde_json::json!({ "params": { "elementId": id } });
 
     wrap_ipc_result(ui_bridge_request_sync(&state, "design_get_element_styles", payload).await)
 }
@@ -68,26 +146,31 @@ pub async fn ui_bridge_design_snapshot_handler(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     info!("UI Bridge API: Design - get design snapshot");
 
-    let payload = body.map(|Json(b)| b).unwrap_or(serde_json::json!({}));
-
-    wrap_ipc_result(ui_bridge_request_sync(&state, "design_get_snapshot", payload).await)
+    wrap_ipc_result(
+        ui_bridge_request_sync(&state, "design_get_snapshot", params_payload(body)).await,
+    )
 }
 
 /// Capture responsive snapshots at multiple viewport widths.
 pub async fn ui_bridge_design_responsive_handler(
     State(state): State<Arc<ApiState>>,
-    Json(body): Json<serde_json::Value>,
+    body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     info!("UI Bridge API: Design - get responsive snapshots");
 
-    wrap_ipc_result(ui_bridge_request_sync(&state, "design_get_responsive", body).await)
+    wrap_ipc_result(
+        ui_bridge_request_sync(&state, "design_get_responsive", root_width_payload(body)).await,
+    )
 }
 
 /// Run a style audit against a loaded or provided style guide.
 ///
-/// On inner-error responses (e.g. no style guide loaded), `wrap_ipc_result`
-/// flattens the two-tier `{success:true, data:{success:false}}` envelope
-/// into a flat HTTP 400 with `{success:false, error:"..."}`. The happy path
+/// With no style guide in the body or loaded, the audit runs ui-bridge's
+/// built-in heuristics and answers 200 (`mode: "heuristic"`). On inner-error
+/// responses (e.g. a `rootFontSizePx` that is not a positive number, refused as
+/// `INVALID_REQUEST`), `wrap_ipc_result` flattens the two-tier
+/// `{success:true, data:{success:false}}` envelope into a flat HTTP 400 with
+/// `{success:false, error:"..."}`. The happy path
 /// is unchanged: HTTP 200 with `{success:true, data:<audit report>}`. This
 /// is the F2 fix originally landed here as `unwrap_inner_audit_error` and
 /// now centralized in `wrap_ipc_result` (sweep 2026-04-22).
@@ -97,9 +180,7 @@ pub async fn ui_bridge_design_audit_handler(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     info!("UI Bridge API: Design - run style audit");
 
-    let payload = body.map(|Json(b)| b).unwrap_or(serde_json::json!({}));
-
-    wrap_ipc_result(ui_bridge_request_sync(&state, "design_run_audit", payload).await)
+    wrap_ipc_result(ui_bridge_request_sync(&state, "design_run_audit", params_payload(body)).await)
 }
 
 /// Load a style guide for subsequent audits.
@@ -132,6 +213,35 @@ pub async fn ui_bridge_design_clear_style_guide_handler(
     let payload = serde_json::json!({});
 
     wrap_ipc_result(ui_bridge_request_sync(&state, "design_clear_style_guide", payload).await)
+}
+
+/// Infer a draft style guide and a ranked token inventory from the computed
+/// styles of the registered elements (SDK action `inferStyleGuide`,
+/// `POST /design/style-guide/infer`). A relay: the inference is ui-bridge's
+/// shared request runtime, run in the webview (`design_infer_style_guide`).
+pub async fn ui_bridge_design_infer_style_guide_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    info!("UI Bridge API: Design - infer style guide");
+
+    wrap_ipc_result(
+        ui_bridge_request_sync(&state, "design_infer_style_guide", params_payload(body)).await,
+    )
+}
+
+/// Report drift between the values the registered elements use and the
+/// declared design tokens (SDK action `diffDesignTokens`,
+/// `POST /design/tokens/drift`). Same relay shape as the infer route.
+pub async fn ui_bridge_design_tokens_drift_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    info!("UI Bridge API: Design - diff design tokens");
+
+    wrap_ipc_result(
+        ui_bridge_request_sync(&state, "design_diff_tokens", params_payload(body)).await,
+    )
 }
 
 /// Manual design-review routes (does not include the macro-generated
@@ -200,6 +310,14 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
             post(ui_bridge_design_audit_handler),
         )
         .route(
+            "/ui-bridge/design/style-guide/infer",
+            post(ui_bridge_design_infer_style_guide_handler),
+        )
+        .route(
+            "/ui-bridge/design/tokens/drift",
+            post(ui_bridge_design_tokens_drift_handler),
+        )
+        .route(
             "/ui-bridge/design/style-guide/load",
             post(ui_bridge_design_load_style_guide_handler),
         )
@@ -233,6 +351,8 @@ pub fn route_entries() -> &'static [(&'static str, &'static str)] {
         ("POST", "/ui-bridge/design/snapshot"),
         ("POST", "/ui-bridge/design/responsive"),
         ("POST", "/ui-bridge/design/audit"),
+        ("POST", "/ui-bridge/design/style-guide/infer"),
+        ("POST", "/ui-bridge/design/tokens/drift"),
         ("POST", "/ui-bridge/design/style-guide/load"),
         ("GET", "/ui-bridge/design/style-guide"),
         ("DELETE", "/ui-bridge/design/style-guide"),
@@ -242,6 +362,122 @@ pub fn route_entries() -> &'static [(&'static str, &'static str)] {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+mod params_payload_tests {
+    //! The design routes answered by ui-bridge's shared runtime send their
+    //! body under `params` — the one place `useDesignEvents` reads a field —
+    //! so a caller's `viewports` on `/design/responsive` is no longer dropped.
+    use super::{
+        fit_root_width_budget, params_payload, PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS,
+        ROOT_WIDTH_MARGIN_MS,
+    };
+    use axum::response::Json;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_body_is_sent_under_params() {
+        assert_eq!(
+            params_payload(Some(Json(json!({ "viewports": [480] })))),
+            json!({ "params": { "viewports": [480] } })
+        );
+    }
+
+    #[test]
+    fn an_absent_body_is_empty_params() {
+        assert_eq!(params_payload(None), json!({ "params": {} }));
+    }
+
+    /// A body `windowLabel` stays where `split_target_window` reads it — on
+    /// the outer payload — so snapshot / responsive / audit still reach a
+    /// pop-out window instead of silently answering from the main one.
+    #[test]
+    fn a_body_window_label_is_lifted_out_of_params() {
+        assert_eq!(
+            params_payload(Some(Json(
+                json!({ "windowLabel": "term-1", "viewports": [480] })
+            ))),
+            json!({ "windowLabel": "term-1", "params": { "viewports": [480] } })
+        );
+    }
+
+    /// A root-width budget never outlasts the IPC wait (10 s here, so the cap
+    /// is 9 s): a larger one is cut to it, a smaller one is kept, a malformed
+    /// one reaches the page to refuse, and an absent one is left to the page's
+    /// own 7 s default, which fits.
+    #[test]
+    fn a_root_width_budget_is_fitted_under_the_ipc_wait() {
+        let fit = |body: serde_json::Value| {
+            fit_root_width_budget(params_payload(Some(Json(body))), 10_000)["params"]["budgetMs"]
+                .clone()
+        };
+        assert_eq!(fit(json!({})), json!(null));
+        assert_eq!(fit(json!({ "budgetMs": null })), json!(null));
+        assert_eq!(fit(json!({ "budgetMs": 60_000 })), json!(9000));
+        assert_eq!(fit(json!({ "budgetMs": 2_500 })), json!(2500));
+        assert_eq!(fit(json!({ "budgetMs": -1 })), json!(-1));
+        assert_eq!(fit(json!({ "budgetMs": "soon" })), json!("soon"));
+    }
+
+    /// Under an IPC wait too short for the page's 7 s default, an absent
+    /// budget becomes the cap.
+    #[test]
+    fn an_absent_budget_becomes_the_cap_when_the_page_default_does_not_fit() {
+        let fitted = fit_root_width_budget(params_payload(None), 5_000);
+        assert_eq!(fitted["params"]["budgetMs"], json!(4000));
+    }
+
+    #[test]
+    fn a_tiny_ipc_wait_still_leaves_a_positive_budget() {
+        let fitted = fit_root_width_budget(params_payload(None), 500);
+        assert_eq!(fitted["params"]["budgetMs"], json!(1));
+    }
+
+    /// One `const <name> = <integer literal>;` out of the pinned ui-bridge
+    /// sibling's source, or `None` when the sibling is not checked out beside
+    /// qontinui-runner. That skip is the same one
+    /// `sdk_manifest_routes_are_exposed_by_runner` makes: CI checks the sibling
+    /// out at the pin in `.github/sibling-pins.conf`.
+    fn pinned_sdk_const(file: &str, name: &str) -> Option<u64> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ui-bridge/packages/ui-bridge/src")
+            .join(file);
+        let src = match std::fs::read_to_string(&path) {
+            Ok(src) => src,
+            Err(e) => {
+                eprintln!("skip {name}: {} unreadable ({e})", path.display());
+                return None;
+            }
+        };
+        let pattern = format!(r"\bconst\s+{name}\s*=\s*([0-9_]+)\s*;");
+        let re = regex::Regex::new(&pattern).expect("pattern compiles");
+        let caps = re
+            .captures(&src)
+            .unwrap_or_else(|| panic!("{name} not found in {}", path.display()));
+        Some(
+            caps[1]
+                .replace('_', "")
+                .parse()
+                .expect("an integer literal"),
+        )
+    }
+
+    /// The two root-width figures this module copies from ui-bridge, which the
+    /// package does not export, still match the pinned SDK.
+    #[test]
+    fn the_root_width_constants_match_the_pinned_sdk() {
+        if let Some(ms) =
+            pinned_sdk_const("core/root-width-lock.ts", "DEFAULT_ROOT_WIDTH_BUDGET_MS")
+        {
+            assert_eq!(ms, PAGE_DEFAULT_ROOT_WIDTH_BUDGET_MS);
+        }
+        if let Some(ms) = pinned_sdk_const("server/relay-handlers.ts", "ROOT_WIDTH_RELAY_MARGIN_MS")
+        {
+            assert_eq!(ms, ROOT_WIDTH_MARGIN_MS);
+        }
+    }
+}
 
 #[cfg(test)]
 mod design_audit_envelope_tests {
@@ -262,7 +498,9 @@ mod design_audit_envelope_tests {
     #[test]
     fn inner_failure_with_explicit_error_is_unwrapped() {
         // The exact wire shape observed during manual testing 2026-04-25 when
-        // posting to /ai/design-audit without first loading a style guide.
+        // posting to /ai/design-audit without first loading a style guide. The
+        // runner no longer sends it (a guide-less audit now runs the
+        // heuristics), but it is still the shape of an untyped inner failure.
         let data = serde_json::json!({
             "error": "No style guide provided or loaded. Load one with design_load_style_guide first, or pass a guide in the request.",
             "requestId": "req-123",

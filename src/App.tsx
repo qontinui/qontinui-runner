@@ -65,6 +65,7 @@ import { OsHealthBanner } from "./components/OsHealthBanner";
 import { AutoUpdateChecker } from "./components/AutoUpdateChecker";
 import { ConflictModal } from "./components/ConflictModal";
 import { StolenBanner } from "./components/StolenBanner";
+import { RendererMemoryWatchdogNotices } from "./components/RendererMemoryWatchdogNotices";
 import { IncomingHandoffToastBridge } from "./components/session/IncomingHandoffToastBridge";
 import { WebIntegrationAuthBanner } from "./components/WebIntegrationAuthBanner";
 import { BindingGapAskBanner } from "./components/BindingGapAskBanner";
@@ -974,6 +975,14 @@ function AppContent() {
           */}
             <ConflictModal />
             <StolenBanner />
+            {/*
+              Plan 2026-06-09-runner-renderer-memory-watchdog-and-twin-slo
+              Phase 1 — the two surfaces the renderer-memory self-watchdog owes
+              its operator: §6 Q2's pre-reload countdown (announced, not
+              cancellable) and §6 Q3's persistent "restart recommended" banner.
+              Renders nothing until `renderer-memory-watchdog` fires.
+            */}
+            <RendererMemoryWatchdogNotices showToast={showToast} />
           </div>
         </div>
         {/*

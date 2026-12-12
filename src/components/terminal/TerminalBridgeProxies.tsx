@@ -320,7 +320,12 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                 // THROW, never type its own name.
                 const { keys } = args as { keys?: unknown };
                 return throwIfWriteFailed(
-                  await writePtyById(terminalId, toPtySequence(keys), exitRef.current),
+                  await writePtyById(
+                    terminalId,
+                    toPtySequence(keys),
+                    exitRef.current,
+                    "ui_bridge_action",
+                  ),
                 );
               },
               { valuesCheckedBy: "handler" },
@@ -364,7 +369,9 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                 // perfectly valid falsy string `"0"`.
                 const { text } = args as { text?: unknown };
                 const value = requireTextPayload(text, WRITE_TEXT_INVALID, "writeToTerminal");
-                return throwIfWriteFailed(await writePtyById(terminalId, value, exitRef.current));
+                return throwIfWriteFailed(
+                  await writePtyById(terminalId, value, exitRef.current, "ui_bridge_action"),
+                );
               },
               { valuesCheckedBy: "handler" },
             ),
@@ -409,7 +416,9 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                 text,
                 await bracketedPasteFor(terminalId, exitRef.current),
               );
-              return throwIfWriteFailed(await writePtyById(terminalId, prepared, exitRef.current));
+              return throwIfWriteFailed(
+                await writePtyById(terminalId, prepared, exitRef.current, "ui_bridge_action"),
+              );
             },
           },
           pasteText: {
@@ -456,7 +465,7 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
                   await bracketedPasteFor(terminalId, exitRef.current),
                 );
                 return throwIfWriteFailed(
-                  await writePtyById(terminalId, prepared, exitRef.current),
+                  await writePtyById(terminalId, prepared, exitRef.current, "ui_bridge_action"),
                 );
               },
               { valuesCheckedBy: "handler" },
@@ -535,14 +544,16 @@ const TerminalBridgeProxy = memo(function TerminalBridgeProxy({
       tabIndex={-1}
       aria-hidden="true"
       data-terminal-bridge-proxy={terminalId}
-      // `opacity: 0` ON THE TEXTAREA ITSELF, not merely on the host, and this
-      // is load-bearing. The SDK's auto-register DOM walker matches every
-      // `textarea` and skips only elements whose OWN computed style is
-      // `display:none` / `visibility:hidden` / `opacity:0` / zero-sized
-      // (`useAutoRegister` → `isElementVisible`). `opacity` does not inherit as
-      // a computed value, so a textarea inside an `opacity:0` host still reads
-      // `1` and gets auto-registered a SECOND time under a generated id
-      // (`textarea-main-1`).
+      // `opacity: 0` ON THE TEXTAREA ITSELF is load-bearing. The SDK's
+      // auto-register DOM walker matches every `textarea` and skips an element
+      // whose own computed style is `display:none` / `visibility:hidden` /
+      // `opacity:0` / zero-sized, or that sits under an `opacity:0` ancestor on
+      // its paint-parent chain (`useAutoRegister` → `isElementVisible`;
+      // `data-ui-bridge-persist="true"` bypasses it). Whether an ancestor
+      // `opacity:0` is also checked depends on the ui-bridge release and scan
+      // path, so the textarea carries its own `opacity: 0`: otherwise a
+      // textarea inside an `opacity:0` host reads `1` and gets auto-registered
+      // a SECOND time under a generated id (`textarea-main-1`).
       //
       // That second registration breaks custom actions outright: the SDK
       // dispatches an unknown action via `registry.findByDOMElement(element)`,

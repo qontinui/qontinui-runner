@@ -388,9 +388,21 @@ pub struct ProbeVerdict {
 /// (including the inline wait). So two concurrent evaluations of the SAME task
 /// serialize — the second sees the first's spent result and cannot also be
 /// admitted — while evaluations of different tasks never wait on each other.
-#[derive(Default)]
 pub struct ProbeGate {
     states: StdMutex<HashMap<String, Arc<Mutex<ProbeState>>>>,
+    /// How long a launching evaluation waits inline: [`INLINE_GRACE`] in
+    /// production. Only tests shorten it, so the probe that must outlast it
+    /// can be a 3 s sleep rather than a 12 s one.
+    inline_grace: Duration,
+}
+
+impl Default for ProbeGate {
+    fn default() -> Self {
+        Self {
+            states: StdMutex::default(),
+            inline_grace: INLINE_GRACE,
+        }
+    }
 }
 
 fn effective_poll(config: &ProbeCondition) -> Duration {
@@ -414,6 +426,16 @@ impl ProbeGate {
         Self::default()
     }
 
+    /// A gate whose launching evaluation waits `inline_grace` instead of
+    /// [`INLINE_GRACE`]. Test-only: the scheduler always uses [`Self::new`].
+    #[cfg(test)]
+    fn with_inline_grace(inline_grace: Duration) -> Self {
+        Self {
+            inline_grace,
+            ..Self::default()
+        }
+    }
+
     fn cell(&self, task_id: &str, config: &ProbeCondition) -> Arc<Mutex<ProbeState>> {
         let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
         states
@@ -433,8 +455,8 @@ impl ProbeGate {
     /// it here equivalent to spending it on the run.
     ///
     /// Otherwise: launches a probe when none is running and one poll interval
-    /// has passed since the last launch, waiting up to [`INLINE_GRACE`] for
-    /// it, and reports the latest unexpired result (NOT met) or that none is
+    /// has passed since the last launch, waiting up to the gate's inline
+    /// grace ([`INLINE_GRACE`] for [`Self::new`]) for it, and reports the latest unexpired result (NOT met) or that none is
     /// available (NOT met).
     pub async fn evaluate(
         &self,
@@ -479,7 +501,7 @@ impl ProbeGate {
             let timeout = effective_timeout(config);
             let mut handle = tokio::spawn(async move { run_probe(&command, timeout).await });
             state.last_started = Some(now);
-            match tokio::time::timeout(INLINE_GRACE, &mut handle).await {
+            match tokio::time::timeout(self.inline_grace, &mut handle).await {
                 Ok(joined) => {
                     let outcome = join_outcome(joined);
                     outcome.log(task_id, &config.command);
@@ -738,39 +760,66 @@ mod tests {
         );
     }
 
+    /// The slow-probe cases' inline grace, shortened from [`INLINE_GRACE`] so a
+    /// probe that outlasts it need not take 12 s. Plan
+    /// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+    /// Phase 8b: at 10 s grace + a 12 s probe these three tests took 24.0,
+    /// 24.0 and 14.0 s on ubuntu (test-timings run 48025475608).
+    const SLOW_PROBE_GRACE: Duration = Duration::from_millis(500);
+    /// A probe that outlasts [`SLOW_PROBE_GRACE`] by 2.5 s: more than the 2 s
+    /// the old 12 s probe had over the 10 s grace.
+    const SLOW_PROBE: &str = "sleep 3; exit 0";
+    /// How long after the inline grace the test waits before relying on the
+    /// probe having exited: the probe is done ~3 s after launch, and this
+    /// leaves 2.5 s for a slow process start on a loaded runner (the old
+    /// 12 s probe and 4 s wait left 2 s).
+    const SLOW_PROBE_SETTLE: Duration = Duration::from_secs(5);
+
+    fn slow_probe_gate() -> ProbeGate {
+        ProbeGate::with_inline_grace(SLOW_PROBE_GRACE)
+    }
+
+    #[test]
+    fn the_scheduler_gate_waits_the_production_inline_grace() {
+        assert_eq!(ProbeGate::new().inline_grace, INLINE_GRACE);
+        assert_eq!(ProbeGate::default().inline_grace, INLINE_GRACE);
+    }
+
     /// A result is aged from its probe's LAUNCH. A slow probe launched at t0
     /// that finishes long before anyone looks, and is only collected after
     /// its window (poll + timeout) has passed, must not admit a run.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_met_collected_after_its_window_does_not_admit_a_run() {
-        let mut config = probe(sh("sleep 12; exit 0"));
+        let mut config = probe(sh(SLOW_PROBE));
         config.timeout_seconds = 30;
-        let gate = ProbeGate::new();
+        let gate = slow_probe_gate();
         let t0 = Instant::now();
         let v = gate.evaluate("t", &config, t0).await;
         assert_eq!(v.detail, "probe running; awaiting its result");
-        tokio::time::sleep(Duration::from_secs(4)).await; // the probe has now exited 0
-                                                          // Collected 300 s after launch (> 60 + 30): expired. The relaunch this
-                                                          // evaluation makes takes 12 s, longer than the inline grace.
+        // The probe has now exited 0.
+        tokio::time::sleep(SLOW_PROBE_SETTLE).await;
+        // Collected 300 s after launch (> 60 + 30): expired. The relaunch this
+        // evaluation makes outlasts the inline grace too.
         let v = gate
             .evaluate("t", &config, t0 + Duration::from_secs(300))
             .await;
         assert!(!v.met, "{v:?}");
     }
 
-    /// The reviewer's scenario: ~12 s probe, poll 60, fire on its result, skip
+    /// The reviewer's scenario: a probe slower than the inline grace (it was
+    /// ~12 s against the production 10 s grace), poll 60, fire on its result, skip
     /// evaluations for more than a poll, re-evaluate -> NOT met. The run that
     /// fired spent the result and aborted anything still in flight.
     #[cfg(unix)]
     #[tokio::test]
     async fn after_a_fire_a_later_evaluation_needs_a_fresh_exit_zero() {
-        let mut config = probe(sh("sleep 12; exit 0"));
+        let mut config = probe(sh(SLOW_PROBE));
         config.timeout_seconds = 30;
-        let gate = ProbeGate::new();
+        let gate = slow_probe_gate();
         let t0 = Instant::now();
         assert!(!gate.evaluate("t", &config, t0).await.met);
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::time::sleep(SLOW_PROBE_SETTLE).await;
         let fired = gate
             .evaluate("t", &config, t0 + Duration::from_secs(60))
             .await;
@@ -822,14 +871,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_probe_is_collected_by_a_later_evaluation() {
-        let mut config = probe(sh("sleep 12; exit 0"));
+        let mut config = probe(sh(SLOW_PROBE));
         config.timeout_seconds = 30;
-        let gate = ProbeGate::new();
+        let gate = slow_probe_gate();
         let t0 = Instant::now();
         let v = gate.evaluate("t", &config, t0).await;
         assert!(!v.met);
         assert_eq!(v.detail, "probe running; awaiting its result");
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::time::sleep(SLOW_PROBE_SETTLE).await;
         let v = gate
             .evaluate("t", &config, t0 + Duration::from_secs(20))
             .await;

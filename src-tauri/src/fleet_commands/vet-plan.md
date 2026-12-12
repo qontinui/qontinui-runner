@@ -207,7 +207,7 @@ and prints `PROPOSED …`. A caller holding coord's MCP door that wants
 `coord_create_pr` sets `LAND_PLAN_STAMP_NO_PR=1` — the helper then pushes and
 reads back the branch, prints it, and opens nothing — and opens the PR itself
 in `/implement-plan` Step 4.5b's served door order (the runner's loopback door
-sits between the coord door and the `gh` fallback). A non-zero exit means the plan is NOT published. The failure this
+sits between the coord door and the `gh` fallback). When stderr carries a `SUPERSEDES_SUFFIX` line, append its value (it begins with a space; keep it) to the title you open the PR with; when it carries a `SUPERSEDES_BODY_LINE` line, put that line's value on its own paragraph just above the body's `Plan:` line. A non-zero exit means the plan is NOT published. The failure this
 guards is real: a branch pushed with no pull request, onto a repo that needs one,
 never reaches the default branch, so the plan is on `origin` and still unreadable
 to every peer who reads `origin/main` — which defeats the same attestation this
@@ -355,9 +355,19 @@ of plan `2026-05-21-coordination-improvements.md` — Phase 1.1 added the
 `tenant_id` column on `coord.device_status`; Phase 1.3 wires the
 dashboard's `MachineCard` to render it. This step fills the row.
 
-The UPSERT is keyed on `device_id`, so each call overwrites the prior
-row for this machine. Skip-and-warn if `device_id` cannot be resolved —
-status publication is observability, not gating.
+The UPSERT is keyed on `(device_id, tenant_id)`, so there is one row per
+machine and tenant (coord falls back to `device_id` alone only against a
+database without that composite key). The
+row's typed columns are `current_task`, `current_repo`, `current_branch`
+and `free_text`; this skill never writes `free_text`, so it never needs
+to clear it. Once coord keeps omitted fields (plan
+`2026-11-27-coord-status-upsert-blanks-omitted-typed-columns` Phase 4),
+a post is a per-field write, not an overwrite: a typed field it omits is
+left as stored, and only an explicit JSON `null` clears it. Until then an
+omitted field is cleared. So both posts below send the three they write,
+as a value or as `null`, which is correct either way. Skip-and-warn if
+`device_id` cannot be resolved — status publication is observability,
+not gating.
 
 **Resolution chain:**
 
@@ -376,12 +386,18 @@ status publication is observability, not gating.
    `--git-common-dir` resolves to the main checkout's `.git` from a worktree and
    from the canonical checkout alike, and `--path-format=absolute` (git >= 2.31)
    keeps it from returning a relative `.git`. **If it prints nothing or `.`** —
-   not a git tree — omit `current_repo` rather than sending what the expression
+   not a git tree — send `"current_repo": null` rather than what the expression
    then evaluates to (the parent directory's name, a wrong-but-plausible repo).
-   (Inside a git submodule it yields `modules`; no submodules exist here.)
-3. **`current_branch`.** `git symbolic-ref --short HEAD`.
+   Never omit the field: once coord keeps omitted fields, an omitted one keeps
+   the PREVIOUS task's repo beside this one. (Inside a git submodule it yields
+   `modules`; no submodules exist here.)
+3. **`current_branch`.** `git symbolic-ref --short HEAD`. If it fails (a
+   detached HEAD, or not a git tree), send `"current_branch": null`, for the
+   same reason.
 4. **`tenant_id`.** Env `QONTINUI_TENANT_ID` if set; otherwise omit
-   the field (coord column is nullable).
+   the field (coord then uses the device's sole binding, else its legacy
+   `coord.devices.tenant_id` pointer; a `tenant_id` the device is not
+   bound to is refused 422 `tenant_not_bound`).
 5. **Coord HTTP base.** Env `COORD_HTTP_URL` first, else
    `https://coord.qontinui.io`.
 
@@ -399,8 +415,8 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
   "current_task": "vet-plan: <plan-stem>",
   "current_repo": "<repo basename>",
   "current_branch": "<branch name>",
-  "details": {},
-  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>"
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
+  "details": {}
 }
 EOF
 )"
@@ -411,8 +427,9 @@ warning (`⚠️ coord status publish failed: <status> <body>`) and the
 skill continues. NEVER abort vetting on a status publication error.
 
 **Clear on completion (Step 6).** After Step 5 stamps the plan as
-VETTED, fire a clearing UPSERT with `current_task: null` so the
-dashboard tile stops showing this vet session as in-flight:
+VETTED, fire a clearing UPSERT with `current_task`, `current_repo` and
+`current_branch` all `null` so the dashboard tile stops showing this vet
+session as in-flight:
 
 ```bash
 curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
@@ -421,18 +438,38 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
 {
   "device_id": "<device_id>",
   "current_task": null,
-  "current_repo": "<repo basename>",
-  "current_branch": "<branch name>",
+  "current_repo": null,
+  "current_branch": null,
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
   "details": {}
 }
 EOF
 )"
 ```
 
+The three typed fields this skill writes go as `null`, not their
+values: re-sending `current_repo` and `current_branch` would keep a
+finished session's repo and branch on the row, where coord's
+`repo_pull` timing reads `current_repo` as a session still active on
+that repo. `tenant_id` goes
+as the initial post sent it: without it coord resolves the tenant
+itself, and on a device bound to more than one tenant that can be a
+different row from the one this run wrote.
+
+**The trade-off this clear makes.** It is unconditional, so if another
+session of this tenant on this device posted after this run, the clear
+nulls that session's later task too (on a database without the composite
+key, any tenant's session on the device). Not clearing would instead
+leave this run's finished task on the row for up to about an hour
+(until coord keeps omitted fields, the next post to the row clears it
+sooner). A coord-side conditional clear (null a column only while it
+still holds this run's value) would remove the trade-off; until coord
+offers one, this run clears.
+
 If the skill aborts before Step 5 (e.g. the plan was already SHIPPED
 and the user declined to overwrite), fire the clearing POST
-best-effort. If that also fails, `prune_stale()` TTLs the row within
-an hour.
+best-effort. If that also fails, coord clears a typed column about an
+hour after its last write.
 
 ### 0.2. Reserve the PLAN in coord (before the first edit)
 
@@ -711,7 +748,11 @@ three ways relative to a whole-plan vet:
    a new branch with `--create` and open a PR) or a ruleset probe GitHub did not
    answer — a rate limit or a transport failure (retry once the GitHub budget
    resets or the network answers, or publish this single plan file through
-   `scripts/land-plan-stamp.sh`, which rides both). The
+   `scripts/land-plan-stamp.sh`, which rides both). Exit 8 `SHAPE` means the
+   file you staged is not an edit of the blob you read — a different first H1
+   (another plan: re-stage at a unique `mktemp` path and re-read), an EOL-only
+   rewrite, or a collapse; pass `--allow-retitle plans/<stem>.md` only when
+   the vet deliberately retitles the plan. The
    scoped entry reads:
    ```
    Phase N: VETTED <date> (session <short-id>) — see § Phase N.
@@ -974,8 +1015,8 @@ still holds, and why:
   index refuses that stop. A false negative here falls through to the stamp
   arms, which still guard, while a false STOP has no guard after it.
 - **`phases_complete_scope: true` satisfies the coverage half by itself** (a
-  non-empty `phases_declared_indices` is still required). coord (on a coord carrying the `phases_complete_scope` change — the qontinui-coord PR is pending)
-  serves it `true` only when a LANDED, non-document citation's `Plan:`
+  non-empty `phases_declared_indices` is still required). coord (qontinui-coord#3873,
+  landed in `fa8e64d8b`) serves it `true` only when a LANDED, non-document citation's `Plan:`
   marker declared `delivers: complete` — a landed PR attributed the whole plan,
   so the stop still rests on a PR, not on attestations. Its residue — an author
   over-declaring `complete` — is the same trust as a wrongly scoped `phases:`
@@ -1238,13 +1279,10 @@ The property is served policy `verification-and-evidence`
 `independence-is-context-not-credential` — read the clause live, do not restate
 it here [policy: never-pin-a-mutable-policy-value].
 
-**Pass `effort` on this Agent call** (served policy `production-and-cost`
-`spawn-effort-profiles`). Vetting a plan is research, so pass the effort of the `research` profile in
-`agent_playbook/spawn-effort-profiles`. Read it with
-`/policy get agent_playbook spawn-effort-profiles`; never take the level
-from this file or from memory. If the playbook cannot be read, or the Agent tool has no `effort` parameter
-(it has none while `CLAUDE_CODE_EFFORT_LEVEL` is set), pass none and say so in
-the report. Never guess a level.
+**Effort and ultracode for this Agent call:** read
+`agent_playbook/spawn-effort-profiles` (`/policy get agent_playbook
+spawn-effort-profiles`, in the tenant that owns the repo) and apply it. This
+file sets no level.
 
 **Spawn unconditionally — including when this session did not author the
 plan.** A session cannot reliably tell whether its context carries authoring
@@ -1349,6 +1387,49 @@ silence [policy: unknown-must-not-render-as-a-default].
 
 Wait for the verdict on a bounded timer, per the **Parallelize research** rule
 under Rules; never end a turn purely awaiting it.
+
+### 1.6. For a plan that designs a surface: a second independent pass, the user advocate
+
+When the plan is in the scope of §3's audience audit, spawn the `user-advocate`
+agent beside the Step 1.5 subagent. It speaks for the people who will use the
+surface, and it derives what they come for BEFORE it opens the design.
+
+- **The prompt carries these things, and nothing else:** the plan's path; the
+  name of the surface; the `audience_profile` documents the surface's audience
+  needs, saved as files and read under the tenant that owns the plan's
+  repository; the smallest and largest width the product supports. No defect
+  list, no author's reasoning, no summary of this session. Add one sentence:
+  where the plan has no `## Audience and questions` section, write the
+  derivation first, then read the whole plan.
+- **Where the harness lists no `user-advocate` agent type**, spawn a
+  `general-purpose` subagent and give it that agent definition's body (the
+  session's `.claude/agents/user-advocate.md`) as its brief, adding that it may
+  use only Read, Grep and Glob: the body's sentence about its tools is then
+  untrue. Say which you did. Where no copy of the definition is present either,
+  make no advocate pass and write `Advocate: none (agent not installed)` on the
+  stamp's `Advocate:` line (§5).
+- **Where the spawn is refused because the user deselected the agent, or no
+  spawn is possible at all** (Step 1.5's no-spawn case), do not spawn. Do its
+  pass inline and write `Advocate: inline (deselected)` or `Advocate: inline
+  (no spawn)` on the stamp's `Advocate:` line (§5). Never report that pass as
+  independent.
+- **It returns** its own per-role question list, a per-role reading of the
+  first screen, and numbered objections marked `answers-nobody`,
+  `not-on-first-screen` or `other`.
+- **You file** each `answers-nobody` objection as a §3 Misaligned defect and
+  each `not-on-first-screen` objection as a §3 Missing defect **only when the
+  Step 1.5 subagent confirms it against the profile**: an element it can tie
+  to no profile question, or an every-visit question the profile states that
+  the first screen does not answer per unit of work. Once both have returned,
+  send it the objections (continue it where the harness can; otherwise a
+  fresh subagent given the plan's path, the profile files and the objections;
+  on the self path you confirm them). An unconfirmed objection is counted on
+  the stamp's `Advocate:` line (§5) as `advisory` and changes nothing: the
+  reviewer raised both kinds on a question-shaped design in 3 of 3 canary
+  runs (plan
+  `2026-11-23-agents-design-a-page-from-what-each-audience-comes-to-it-to-do`
+  Phase 3). An `other` objection goes to the report notes. Where the Step 1.5
+  verdict and the advocate disagree, both go in the §6 report.
 
 ### 2. Verify every concrete claim
 
@@ -1732,7 +1813,7 @@ verdict shape named there; you apply it. Its categories:
 **A phase with no parseable `Arming:` line is a Missing defect** *(plan
 `2026-09-20-a-landed-change-is-never-observed-to-run-on-the-population-it-was-written-for` Phase 4)*. Every phase carries one beside `Gate:` —
 `<seam_class> | <what is observed to change> | <entry point>` (`seam_class`:
-gate, sentinel, sweep_narrowing, convention, detect_deliver, counter), or
+gate, sentinel, sweep_narrowing, convention, detect_deliver, counter, library), or
 `none — <reason>`. A phase that has none, or one whose value does not parse,
 is **Missing** — it names how the code is proved correct and never what will be
 observed to change on the population it was written for. **Scope:** the
@@ -1741,6 +1822,39 @@ rule applies to phases NOT YET SHIPPED, in plans dated on or after 2026-10-07
 retro-failed; under `--phase N` it applies to phase N only. This is THE
 enforcement point: plans reach the corpus by direct push, so no CI gate sees
 them, and the corpus measurement (check #75) only counts.
+
+**Audit `## Audience and questions` — a surface is derived from what its audiences
+come to it to do** *(served `ux-priorities`
+`a-surface-is-designed-from-what-its-audiences-come-to-do`; the template is
+`/create-plan` §5)*. **Scope:** a plan dated on or after 2026-11-30 (the date
+plans are expected to be authored against that template; the same population
+cutoff as check #105, `scripts/lint-plan-audience.py`) with an
+unshipped phase that creates a page, screen or panel, or changes what one shows
+or its order; a restyle, a copy fix or a bug fix that changes neither is out of
+scope. Read the cited `audience_profile` documents and the surface's
+`domain_spec` yourself, under the tenant that owns the plan's repository. Five
+checks, each failure a defect:
+
+1. **Section absent → Missing, and NOT fixable by mapping.** Never propose a
+   section written around the layout the plan already has. Say so, and leave
+   the section to the independent pass.
+2. **A question id that does not resolve in the served profile's per-surface
+   section → Wrong.** The fix is the profile write, marked `proposed`, then the
+   citation. A profile that reads `unedited_seed: true` is no audience.
+3. **An every-visit question with no element on the first screen of the role
+   that asks it, at a width the plan names → Missing.**
+4. **A first-screen element that answers no question, or an order that follows
+   modules, navigation entries or a permission table → Misaligned.** Propose
+   the removal, the move behind one step, or the re-order. An empty answer to
+   "what did you decide NOT to put on this surface" is the same defect.
+5. **A definition for an unanswerable top question parked as a question for the
+   operator → Wrong.** The clause's tier is proceed. Propose the fix: record
+   the definition as an assumption in the surface's spec and the profile, and
+   remove the open question. Only the clause's two named cases are surfaced.
+   Such a definition is not a "surfaced for user" product/scope call in the
+   Step 1.5 verdict and not `escalation-closed-list` item 3: the clause's more
+   specific trigger and its tier decide it [policy: clause-precedence;
+   policy-answers-before-the-operator].
 
 **Audit `## Done when` — acceptance is a served claim** *(plan
 `2026-10-05-declared-intent-drives-autonomous-work-selection` Phase 2; the
@@ -1788,7 +1902,12 @@ the subagent returns each failure as a defect in the Step 1.5 verdict shape:
    non-blank `reason`), `verified_at` (RFC 3339 UTC), `verified_against` — plus
    the OPTIONAL `addressed_by: <plan-stem>#<phase>[, …]` (stem
    `[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+`, naming THIS plan when present; its
-   absence is not a defect). Coord's parser
+   absence is not a defect). `<phase>` must be a phase index (`5`, or the
+   `phase5` / `Phase-5` spellings coord also reads) or a lettered phase heading
+   label (`A1`, `B5`; coord upper-cases a leading lower-case letter, so `b5`
+   is not a defect) — `AddressedBy::phase_index`,
+   `delivery_view::normalize_phase_label`; a token that is neither (`5-g2`,
+   `S1a`) reads `phase_unaddressable`, never fires, and is **Wrong**. Coord's parser
    ignores every other key, so a misspelled key is silently dropped: treat any
    key outside those five as **Wrong**. Inside the plan the block must sit in a
    `text` fence; a `probe` fence there is **Wrong** — it is parsed as a live claim
@@ -1806,6 +1925,20 @@ the subagent returns each failure as a defect in the Step 1.5 verdict shape:
 by name in §6 every time. A reason that only asserts difficulty ("hard to
 probe") rather than naming why no served anchor can observe the outcome is
 **Missing**: propose the claim instead.
+
+**Audit a declared `**Intake-exempt:** <class> — <reason>` header line** *(plan
+`2026-11-28-repo-intake-read-is-intermittent-and-step-0-47-proceeds-on-one-unknown`)*.
+It lets `/implement-plan` Step 0.47 and `/vet-imp-sweep` Step 3 proceed on a
+repo whose intake reads HOLD or UNKNOWN, so it must be honest against the plan's
+content: `fixer` / `steward` / `shepherd` only for a plan that IS that drain lane's
+work, `control-repair` only for a plan that repairs the intake control itself,
+and `throughput` only for a plan whose phases measurably cut CI or land time on the
+held repo itself (served clause `a-throughput-repair-of-a-held-repo-is-drain-class`).
+The exemption itself is served policy
+[policy: planning-and-scope/a-repair-of-the-intake-cap-is-drain-class]; this audit
+is what keeps it honest. A class the plan's phases do not bear out is **Wrong** — delete the line, reported
+by name in §6. A class outside those five is unparseable and already read as
+absent; delete it as **Wrong** too.
 
 Don't flag style preferences or hypothetical concerns — only material defects.
 
@@ -1843,6 +1976,30 @@ Use `Edit` (not `Write`) to surgically fix the plan, preserving the author's voi
   before `## Risks`, in `/create-plan` §5's shape — appended probe blocks in a
   `text` fence, never a `probe` fence. Fix a Wrong citation by replacing it with
   the served id it meant, never by deleting it and leaving the section empty.
+- **Never write a missing `## Audience and questions` around the layout the plan
+  has** (the §3 audience audit, check 1). Record the spawned advocate's own
+  per-role question list as the section's questions, headed `derived at vet by
+  an independent pass`, and write them into the profile as `proposed` (a
+  served-document write: post the notification finding first where the
+  document's authorship tier asks for one [policy:
+  agent-authorship-is-the-default]). Apply each
+  objection you filed (a confirmed one, §1.6; an `advisory` one changes
+  nothing) as a change to the phases, under the same rule as any
+  other defect, then write the section's first-screen table for the phases as
+  changed, each element against one of those question ids, and keep the
+  advocate's own reading of the first screen beside it as `first screen as
+  submitted`. Only a spawned pass is recorded as the section. After an inline
+  pass (§1.6), which read the design before it listed any question, or after
+  none at all, leave the section absent and say so on the stamp's `Advocate:`
+  line (`section: absent`): an absent section is honest, a rationalised one is
+  not. The check-1 Missing defect then counts in "Defects found" and not in
+  "Auto-fixed"; it is not a "Surfaced for user" item, which stays exactly the
+  Step 1.5 verdict's set. The plan is stamped VETTED only with the
+  derived section or a recorded reason for its absence: the `Advocate:` line's
+  pass kind (`inline (…)` or `none (…)`) is that reason.
+- **Turn a parked definition into a recorded assumption** (check 5): write it
+  into the surface's spec and the profile, cite it in the section, and delete
+  the open question.
 - **Verify `Depends-On:` targets exist** — see [Depends-On verification](#depends-on-verification) below.
 - **Don't gut sections that are already correct** — the goal is targeted fixes, not a rewrite.
 
@@ -1950,7 +2107,12 @@ use, so the lifecycle reads cleanly:
 > line>. Served
 > policy <names>@<versions>.
 > Independence: context — the reviewer did not hold the author's reasoning.
+> Advocate: <spawned (user-advocate|general-purpose) | inline (deselected|no spawn) | none (agent not installed)>; advisory: <n>; section: <derived at vet|present|absent>
 ```
+
+**The `Advocate:` line** is written for a plan in the scope of §3's audience
+audit (§1.6, §4) and omitted otherwise. It carries no `Area:`, `Depends-On:` or
+`Initiative-Item:`, which the plan adapter parses off any stamp line.
 
 **The stamp records WHO vetted, and with what context** *(plan
 `2026-09-08-vetting-is-not-independent-and-nothing-records-that-it-was`)*. The
@@ -1977,6 +2139,7 @@ lifecycle still reads it:
 > <summary as above>.
 > Vetted-by: the invoking session (no subagent: <why the spawn was not made>).
 > Independence: NONE — vetted in the invoking session's context.
+> Advocate: <as above>
 ```
 
 The test-equivalent, stated so it can be checked: **a vet run with the spawn
@@ -2721,13 +2884,14 @@ whose PR coord already landed (plan
 `2026-09-10-stamp-pushes-reuse-a-landed-branch-and-strand-the-first-pr-unobserved`).
 Its single stdout line — `LANDED <commit|unchanged> <blob>` or
 `PROPOSED <pr-url|branch> <branch>` — is the evidence the stamp is published;
-quote it in the §6 report. **A non-zero exit means the stamp is NOT published**:
+quote it in the §6 report. A `PROPOSED` stamp that declares supersession (its title ends `(supersedes #…)`, including a suffix you appended from `SUPERSEDES_SUFFIX`, or its body carries the `Supersedes (earlier stamps of this plan by this session)` line) obliges you to park each named predecessor and register its close, per `git-operations` `park-the-predecessor-while-its-successor-is-in-flight`. **A non-zero exit means the stamp is NOT published**:
 report the exit and the failure it names, and do not describe the plan as
 VETTED-on-`origin` until a later run prints the line.
 
 After stamping, fire the clearing `POST /coord/status` documented in
-Step 0 with `current_task: null` so the dashboard tile stops showing
-this vet session as in-flight.
+Step 0 with `current_task`, `current_repo` and `current_branch` all
+`null` so the dashboard tile stops showing this vet session as
+in-flight.
 
 **Then release the plan reserve — only if THIS run acquired it.** In the same
 try/finally (so it fires on every abort path too, including the step 0.2 conflict
@@ -2999,8 +3163,10 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > stops publishing "ready, dispatchable work" for the whole window. And
 > `cancel_continuation` writes only the `continuation_*` columns — **the verdict
 > is untouched** — so a chain that cancels and walks away leaves the net gate
-> open FOREVER, pinning `unit_ready` open with it: the silent fail-open this
-> section exists to prevent, merely relocated. `/implement-plan` Step 0.5
+> open until its own 30-minute predicate clears, pinning `unit_ready` open with it
+> for that whole window, delaying `unit_ready` from publishing the unit as ready
+> by up to 30 minutes.
+> `/implement-plan` Step 0.5
 > therefore **withdraws** the net — `coord_withdraw_gate` `{gate_id, reason}`, or
 > its HTTP twin, the bare device-authed `POST .../coord/gates/<id>/withdraw`
 > `{reason}` (no `/agent/` infix exists for withdraw). `withdraw_gate_core`
@@ -3036,11 +3202,10 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > (`caller_is_registrant`, `gates.rs:9029`), so when THIS vet and the
 > implementing session run on different devices (or other not-the-registrant
 > cases — MCP error or HTTP 403; `_gate-registration` → "Continuation cancel +
-> refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel plus the mute
-> (`coord_mute_gate` `{gate_id}`, or its twin
-> `POST .../coord/gates/<id>/agent/mute`) and names the gate id in its closeout,
-> until plan `2026-09-27-agent-gate-cleanup-verbs-cover-every-gate-an-agent-finds`
-> ships `coord_retire_gate`.
+> refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel alone,
+> never a mute (a cancelled net still clears on its own predicate, dispatching
+> nothing; a muted one stays open forever — `coordination`
+> `gate-lifecycle-end`), and names the gate id in its closeout.
 >
 > | window at the IN PROGRESS stamp | remedy from THIS session |
 > |---|---|
@@ -3269,7 +3434,12 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    refreshing, retire the prior net gate** so the old queued runner-terminal spawn
    does not fire alongside the new one: for any OPEN **prior net** row in that GET — an
    armed `time_elapsed` gate under `phase_name` `vet→implement safety net` (or
-   under a non-canonical name, per step 8) — carrying a
+   under a non-canonical name, per step 8, but
+   never a gate whose `phase_name` begins `repo_intake hold`: `/implement-plan`
+   Step 0.47's hold falls back to a 24 h `time_elapsed` gate on that anchor (its
+   step 3: coord does not serve the `repo_intake` kind, or a registration is
+   dropped), an armed timer under a non-canonical name that is the held plan's
+   trigger) — carrying a
    `continuation_spawn` that is not yet consumed or cancelled — **pre-dispatch
    rows included**, which under the 30-minute net is the usual state — **withdraw
    it**: `coord_withdraw_gate` `{gate_id, reason}`, or its HTTP twin, the bare
@@ -3284,12 +3454,12 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    device-authed `/agent/` **infix** twin of `coord_cancel_continuation`), may
    precede the withdraw as a race optimisation; it is legal pre-dispatch.
    If the withdraw answers `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2),
-   fall back to that cancel **then**
-   `POST $COORD_HTTP_URL/coord/gates/:gate_id/agent/mute` (`coord_mute_gate`)
-   on the same gate, and name the gate id in this session's closeout. The device
+   fall back to that cancel alone — never a mute — on the same gate (one that can
+   never clear takes that same point 2's never-clear arm), and name
+   the gate id in this session's closeout. The device
    session does the whole loop itself: `/coord/agent-gates` discovers the row.
    `cancelled_by` derives from the JWT and is not a body field. (The unprefixed
-   cancel/mute routes are the operator's and answer an agent 401.) Never withdraw
+   cancel route is the operator's and answers an agent 401.) Never withdraw
    the `unit_ready` record gate you are refreshing — refresh it.
    Best-effort: a 409 `already_consumed` on the cancel = a spawn already happened
    (report it, don't pretend the cancel landed; still withdraw).
@@ -3793,7 +3963,15 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    answer this step exists to prevent
    [policy: `verification-and-evidence` `unknown-must-not-render-as-a-default`].
    If you find an armed `time_elapsed` row under a non-canonical `phase_name`,
-   say so and note it needs correcting; do not call it absent.
+   say so and note it needs correcting; do not call it absent. The exception
+   is a row whose `phase_name` begins `repo_intake hold`, which
+   is an intake hold, never the net: `/implement-plan` Step 0.47's hold falls
+   back to a 24 h `time_elapsed` gate on that anchor (its step 3: coord does
+   not serve the `repo_intake` kind, or a registration is dropped), an armed
+   timer under a non-canonical name that is the held plan's trigger, and its
+   `repo_intake` hold gates sit on the same anchor. Count no such row as the
+   net, in the table above or in any count this step asserts, report none as
+   needing correction, and never withdraw, mute or cancel one (step 3).
 
    **Read `armed` and `will_dispatch` TOGETHER on the net row.** `armed: true`
    says a continuation is ATTACHED, never that anything would run — an inert
@@ -4383,9 +4561,9 @@ leave it in the report.
   `pr_ci_red`, `pr_conflicting`,
   `release_in_sync`, `branch_reapable`,
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
-  `migration_at_head`, `infra_drift_clear`, `file_exists`, `sql_count`,
+  `migration_at_head`, `infra_drift_clear`, `file_exists`, `content_matches`, `sql_count`,
   `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
-  `schema_object_exists`, `alert_open`; plus — **exception cases only,
+  `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt`). **HTTP fallback** when MCP is unavailable — for a
   plan-anchored gate it is now TWO device-authed calls on coord's `require_jwt`
@@ -4580,9 +4758,10 @@ leave it in the report.
   twin; `cancel_continuation` is deliberately unguarded on
   `continuation_dispatched_at`) — may precede it as a race optimisation. On
   `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2) fall back to that
-  cancel **followed by** the mute — `coord_mute_gate` `{gate_id}` (native MCP) or
-  its REST twin `POST .../coord/gates/:gate_id/agent/mute` — and name the gate id
-  in the session closeout. These are the device-authed doors, so a device
+  cancel alone — **never mute**: a cancelled gate dispatches nothing and stays
+  open until its own predicate clears; one that can never clear takes `_gate-registration` → "Continuation cancel + refresh" point 2's never-clear arm (`coord_retire_gate` where coord serves it, else leave it for coord's terminal-anchor retirement and record a finding naming the gate id and the evidence) — and name the gate id in the
+  session closeout.
+  These are the device-authed doors, so a device
   session does the whole loop itself. `cancelled_by` derives from the JWT and is
   not a body field. Best-effort. (This bullet used to say the cancel "stays
   operator-only" and that a device session had to reach an operator door; that
@@ -4604,8 +4783,8 @@ gate rots open until a human clicks it).
   the device loopback forwarder `POST http://127.0.0.1:{runner_port}/coord-mcp/gates/{gate_id}/attest`
   (header `X-Coord-Mcp-Proxy-Key`, or `Authorization: Bearer <nonce>` on configs
   written after the Phase 2 header move, a `${QONTINUI_COORD_MCP_NONCE_<K>:-<nonce>}`
-  value expanded from your own environment first — `mcp_expand_env_ref`,
-  `scripts/lib/mcp-env-ref.sh`, never sent literally — no body bearer; maskless fallback), then the
+  value expanded from your own environment first — `mcp_expand_env_ref_for_url <var> <door url> <value>`, `scripts/lib/mcp-env-ref.sh`,
+  handed the SAME url you send to: it reads the environment only for `127.0.0.1:$QONTINUI_RUNNER_API_PORT` and gives every other door the file's own default (never the plain `mcp_expand_env_ref`, which reads it for any destination), never sent literally — no body bearer; maskless fallback), then the
   direct device-authed `POST $COORD_HTTP_URL/coord/gates/:gate_id/attest`. Tenant
   derives server-side — never pass it. Legal only on an OPEN `operator_approval`
   gate with `clearance_audience = 'agent'` in the caller's own tenant; coord flips
@@ -4718,6 +4897,6 @@ instruction fired and `/vet-imp`'s Steps 3-5 were never reached.
 - **Cite the code.** Every claim added to the plan should reference a file:line. "Almost certainly exists" is not good enough.
 - **Verify memories before quoting them.** `MEMORY.md` entries are point-in-time observations; check the current code before treating a memory as fact.
 - **Don't add new phases or scope.** If you find work the plan missed, note it in the report — adding a new phase is a decision for the user.
-- **Parallelize research.** Use Glob, Grep, and Read in parallel; spawn `Explore` for broad surveys (passing the `research` profile's `effort`, under Step 1.5's rule; or, where the session has a Workflow tool, as Workflow agents passing `opts.effort`). When you spawn agents, never end a turn purely "awaiting notification" on their results — completion notifications are an optimization, never a guarantee (the wake-up channel is at-most-once); re-check for finished results on a bounded timer and proceed on evidence. On any nudge / system-reminder wake, FIRST re-check whether the awaited research already finished (evidence over memory), collect it, and continue — never re-spawn completed research.
+- **Parallelize research.** Use Glob, Grep, and Read in parallel; spawn `Explore` for broad surveys (or, where the session has a Workflow tool, Workflow agents; effort and ultracode per `agent_playbook/spawn-effort-profiles`, as Step 1.5 points to). When you spawn agents, never end a turn purely "awaiting notification" on their results — completion notifications are an optimization, never a guarantee (the wake-up channel is at-most-once); re-check for finished results on a bounded timer and proceed on evidence. On any nudge / system-reminder wake, FIRST re-check whether the awaited research already finished (evidence over memory), collect it, and continue — never re-spawn completed research.
 - **No new files.** The plan file is the only thing you should be writing to.
 - **Decide; don't escalate.** Engineering trade-offs surfaced during vetting must be resolved in the plan using the Decision policy. Effort and backward compatibility are not factors. Only kick a question up to the user when it is in the verdict's **surfaced for user** set (Step 1.5): an operator-resource need, a plan too large for orchestration, or a genuine product/scope call on the `escalation-closed-list`.
