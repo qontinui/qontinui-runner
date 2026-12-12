@@ -4571,13 +4571,9 @@ mod tests {
     }
 
     // Phase 4 of plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-
-    // not-move-session-status: drain-level tests of the observed finish ACK,
-    // kept out of this file.
-    // `include!` resolves beside this file (a `#[path]` inside an inline
-    // module would resolve under `coord_sync/tests/`, which does not exist).
-    mod finish_ack_drain_tests {
-        include!("coord_sync_finish_ack_drain_tests.rs");
-    }
+    // not-move-session-status: drain-level tests of the observed finish ACK:
+    // `session/coord_sync/tests/finish_ack_drain_tests.rs`.
+    mod finish_ack_drain_tests;
 
     /// Every kind the coord session drain pushes — shared by the dispatch-arm
     /// guard and the credential-scope test so the two cannot cover different
