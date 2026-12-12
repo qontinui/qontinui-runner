@@ -2788,6 +2788,106 @@ jobs:
             *)          emit "$both" "unrecognised selector output: ${verdict}" ;;
           esac
 
+  # R19 — Windows test-leg deferral on merge candidates, SHADOW (plan
+  # qontinui-dev-notes 2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request,
+  # Phase 1; served `testing` `a-platform-leg-deferral-is-certified-by-its-paired-lanes`).
+  #
+  # Decides, on every merge-candidate push, whether `test (windows-latest)`
+  # COULD be deferred, and writes one `windows-deferral-manifest` notice that
+  # `scripts/ci/windows_scope.py --replay` recomputes. In this phase NO job
+  # needs it and the decision is always `run` unless the repo variable
+  # RUNNER_CI_WINDOWS_CANDIDATE_DEFERRAL reads exactly `armed` — and even then
+  # nothing reads the output until the arming PR adds `needs: windows-scope`
+  # to `test-windows`. The script always exits 0 (a red row would red the
+  # candidate); an unreadable input answers `run`.
+  #
+  # Light lane like `holder-changes` (git + python3 with tomllib, no Rust).
+  # Skipped at once on every other event, so PR, main and dispatch runs gain
+  # no wait.
+  # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+  windows-scope:
+    if: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/merge-candidate/') || startsWith(github.ref, 'refs/heads/merge-candidate-batch/') || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    outputs:
+      decision: ${{ steps.scope.outputs.decision }}
+      would_defer: ${{ steps.scope.outputs.would_defer }}
+    steps:
+      # Full history, no blobs: the merge-base and the first-parent walk need
+      # history; the few .rs blobs R1/R2 read are fetched lazily.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Decide the Windows test-leg deferral (shadow)
+        id: scope
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFERRAL_MODE: ${{ vars.RUNNER_CI_WINDOWS_CANDIDATE_DEFERRAL }}
+        run: python3 -I scripts/ci/windows_scope.py
+
+  # Hermetic self-tests of the deferral selector and the main backstop check
+  # (R19, Phases 1-2). Their own job on the light lane because they need
+  # Python >= 3.11 (`tomllib`), which the hosted ubuntu-22.04 floor of `test`
+  # lacks; every event runs them, so a broken script reds the PR that breaks
+  # it. Nothing needs this job.
+  # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+  windows-deferral-selftest:
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: windows_scope.py hermetic tests
+        shell: bash
+        run: python3 -I scripts/tests/test_windows_scope.py
+      - name: windows_backstop_check.py hermetic tests
+        shell: bash
+        run: python3 -I scripts/tests/test_windows_backstop_check.py
+
+  # R19 Phase 2 — the main backstop's escape DETECTOR. Runs only on a push to
+  # `main`, after both test legs. When `test (windows-latest)` is red while
+  # `test (ubuntu-22.04)` passed, it reads the window (G, HEAD] and each
+  # land's `windows-deferral-manifest`; a land that was deferred (or a window
+  # it cannot read) fails this job with an annotation naming the window, the
+  # lands and the runbook scripts/ci/windows-candidate-deferral.md. Main is
+  # already red in that case, so this adds no hold; it points the red-main
+  # fixer at the escape procedure. It never sets the latch.
+  # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+  windows-backstop-check:
+    needs: [test, test-windows]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Check a Windows-only red against the deferred lands
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LEG_RESULT: ${{ needs.test-windows.result }}
+          COUNTERPART_RESULT: ${{ needs.test.result }}
+        run: python3 -I scripts/ci/windows_backstop_check.py
+
   # Tests + clippy for the standalone workspace crates that the `test` job
   # never reaches.
   #

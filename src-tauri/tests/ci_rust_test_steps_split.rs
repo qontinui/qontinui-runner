@@ -2404,3 +2404,88 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
          bare `pnpm audit` line, or delete it: {non_failing_audits:?}"
     );
 }
+
+/// R19 Phases 1-2 (plan
+/// `2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request`;
+/// served `testing` `a-platform-leg-deferral-is-certified-by-its-paired-lanes`).
+/// The deferral selector is SHADOW until the arming PR: it runs only on
+/// merge-candidate pushes, nothing `needs` it, and it carries no cargo. The
+/// main backstop check runs only on a push to `main`, after both test legs,
+/// under `always()` so a red leg still reaches it. Version 1 defers only
+/// `test (windows-latest)`: `clippy-windows` and `holder-crates` never wait on
+/// the selector.
+#[test]
+fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
+    let doc = ci_workflow();
+    let scope_if = doc
+        .get("jobs")
+        .and_then(|j| j.get("windows-scope"))
+        .and_then(|j| j.get("if"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        scope_if,
+        "${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/merge-candidate/') \
+         || startsWith(github.ref, 'refs/heads/merge-candidate-batch/') \
+         || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}",
+        "`windows-scope` must run on merge-candidate pushes only"
+    );
+    assert!(job_needs(&doc, "windows-scope").is_empty(), "`windows-scope` waits on nothing");
+    assert_eq!(job_runs_on(&doc, "windows-scope"), LIGHT_LANE_RUNS_ON);
+    assert_eq!(job_runs_on(&doc, "windows-backstop-check"), LIGHT_LANE_RUNS_ON);
+    assert_eq!(job_runs_on(&doc, "windows-deferral-selftest"), LIGHT_LANE_RUNS_ON);
+
+    // SHADOW: no job reads the selector's decision before the arming PR.
+    let jobs = doc
+        .get("jobs")
+        .and_then(|j| j.as_mapping())
+        .expect("ci.yml has a jobs mapping");
+    for (id, _) in jobs {
+        let id = id.as_str().unwrap_or_default();
+        assert!(
+            !job_needs(&doc, id).iter().any(|n| n == "windows-scope"),
+            "`{id}` needs `windows-scope`: arming is a separate gated PR (plan Phase 3)"
+        );
+    }
+
+    let mut needs = job_needs(&doc, "windows-backstop-check");
+    needs.sort();
+    assert_eq!(needs, ["test", "test-windows"]);
+    let backstop_if = doc
+        .get("jobs")
+        .and_then(|j| j.get("windows-backstop-check"))
+        .and_then(|j| j.get("if"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        backstop_if,
+        "${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        "`windows-backstop-check` must run on every main push, red legs included"
+    );
+
+    for job in ["windows-scope", "windows-backstop-check", "windows-deferral-selftest"] {
+        for step in job_steps(&doc, job) {
+            if let Some(run) = step.get("run").and_then(|r| r.as_str()) {
+                assert!(
+                    !run.contains("cargo ") && !run.contains("sudo ") && !run.contains("apt-get"),
+                    "`{job}` must stay free of cargo, sudo and apt (light lane): {run}"
+                );
+            }
+        }
+    }
+    let selftest: Vec<String> = job_steps(&doc, "windows-deferral-selftest")
+        .iter()
+        .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))
+        .collect();
+    for script in [
+        "python3 -I scripts/tests/test_windows_scope.py",
+        "python3 -I scripts/tests/test_windows_backstop_check.py",
+    ] {
+        assert!(
+            selftest.iter().any(|r| r.trim() == script),
+            "`windows-deferral-selftest` must run `{script}`"
+        );
+    }
+}
