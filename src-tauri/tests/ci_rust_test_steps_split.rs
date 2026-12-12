@@ -2063,6 +2063,84 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
     }
 }
 
+/// The CI Tauri dev build skips `beforeBuildCommand` (plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 1).
+/// The hook rebuilt the frontend `Build frontend` already built in the same
+/// job, and release-built three sidecars only the bundler reads, which
+/// `--no-bundle` skips: ~4.5 min ubuntu, ~5.6 min windows of work nothing
+/// consumed. Three things must hold together:
+///
+/// 1. the build step passes the CI config file, and that file empties the hook
+///    (an empty hook is the tauri CLI's "skip");
+/// 2. `Build frontend` precedes it in the same job, so the embedded `dist/` is
+///    real (`refuse_unbuilt_embedded_frontend` refuses a stub anyway);
+/// 3. a step after it proves the build wrote a fresh, non-empty exe, since the
+///    contract smoke and the resource report consume that exe.
+#[test]
+fn the_ci_tauri_build_skips_before_build_command() {
+    const TAURI_BUILD: &str = "Build Tauri app (development)";
+    const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
+    const CI_CONFIG: &str = "src-tauri/tauri.ci.conf.json";
+
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+
+    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+    let invocation = build
+        .lines()
+        .find(|l| l.contains("tauri build"))
+        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
+    assert!(
+        invocation.contains(&format!("--config {CI_CONFIG}")),
+        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+         tauri.conf.json's `beforeBuildCommand` (a second frontend build plus a \
+         release build of three sidecars `--no-bundle` never reads). Got: {invocation}"
+    );
+    assert!(
+        invocation.contains("--no-bundle"),
+        "the hook is skippable only because nothing bundles: `--no-bundle` must stay. Got: {invocation}"
+    );
+
+    let path = repo_root().join(CI_CONFIG);
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let config: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    assert_eq!(
+        config.pointer("/build/beforeBuildCommand"),
+        Some(&serde_json::Value::String(String::new())),
+        "{CI_CONFIG} must set `build.beforeBuildCommand` to \"\" (the CLI skips an empty hook)"
+    );
+
+    assert!(
+        position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
+        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook skipped it is \
+         the only thing that produces the `dist/` the exe embeds"
+    );
+
+    let assert_at = position(&steps, ASSERT_EXE);
+    assert_eq!(
+        assert_at,
+        position(&steps, TAURI_BUILD) + 1,
+        "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}`"
+    );
+    let check = command_lines(&steps[assert_at], ASSERT_EXE);
+    for needle in [
+        "target/debug/qontinui-runner",
+        "-s \"$exe\"",
+        "-nt \"$RUNNER_TEMP/tauri-build-start\"",
+    ] {
+        assert!(
+            check.contains(needle),
+            "`{ASSERT_EXE}` must check `{needle}`; got:\n{check}"
+        );
+    }
+    assert!(
+        build.contains("touch \"$RUNNER_TEMP/tauri-build-start\""),
+        "`{TAURI_BUILD}` must stamp its start time for `{ASSERT_EXE}`'s freshness check"
+    );
+}
+
 /// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
 /// `holder-changes` is git + python3 only and waited 42 min on the hosted queue
 /// for a 1 s job, so it runs on the light lane. Two neighbours are pinned HOSTED
