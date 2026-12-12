@@ -867,12 +867,16 @@ export function useAISearchEvents(
               });
             }),
           );
-          const allPassed = results.every((r) => r.passed);
+          // Three-state fold, the SDK's own (`BatchAssertionResult` shape):
+          // any failed -> failed, else any unknown -> unknown, and an EMPTY
+          // batch is unknown(no_results) -- never a pass.
+          const { foldOutcomes } = await import("@qontinui/ui-bridge");
+          const folded = foldOutcomes(results);
           await sendResponse({
             requestId,
             type,
             success: true,
-            data: { passed: allPassed, results },
+            data: { ...folded, results },
             timestamp: Date.now(),
           });
           return true;

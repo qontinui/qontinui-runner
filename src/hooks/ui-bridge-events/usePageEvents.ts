@@ -542,6 +542,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
                 tag?: string;
                 exact?: boolean;
                 index?: unknown;
+                position?: unknown;
               },
             );
             await sendResponse({ requestId, type, ...outcome, timestamp: Date.now() });
@@ -560,7 +561,11 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
         case "click_by_selector": {
           try {
             const outcome = runClickBySelectorRequest(
-              (payload.params || {}) as { selector?: string; index?: unknown },
+              (payload.params || {}) as {
+                selector?: string;
+                index?: unknown;
+                position?: unknown;
+              },
             );
             await sendResponse({ requestId, type, ...outcome, timestamp: Date.now() });
           } catch (err) {
