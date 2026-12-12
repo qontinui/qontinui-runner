@@ -11094,6 +11094,7 @@ mod tests {
             TranscriptCandidate, TranscriptIndex,
         };
         use crate::session::session_lifecycle_store::SessionLifecycleStore;
+        use crate::session::ResumePin;
 
         const PIN: &str = "2711c738-0000-4000-8000-000000000001";
         const LIVE: &str = "44348633-0000-4000-8000-000000000002";
@@ -11278,7 +11279,10 @@ mod tests {
 
             apply_reconcile_tick(&reg, &[], |_| None);
             assert!(rekey_rows(&outbox, row).is_empty(), "held, not re-sent");
-            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+            // Not restored to the register-time pin: the hook named the id the
+            // process runs NOW, and nothing running-observed ever landed the
+            // pin (`restore_target`).
+            assert_eq!(local_id(&reg, row), None);
             apply_reconcile_tick(&reg, &[], |_| None);
             assert!(rekey_rows(&outbox, row).is_empty(), "still held");
 
@@ -11288,7 +11292,7 @@ mod tests {
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0]["claude_code_session_id"], json!(LIVE));
             assert_eq!(rows[0]["rekey_source"], json!("hook"));
-            assert_eq!(rows[0]["rekey_previous"], json!(PIN));
+            assert_eq!(rows[0]["rekey_previous"], JsonValue::Null);
             assert_eq!(local_id(&reg, row).as_deref(), Some(LIVE));
         }
 
@@ -11363,7 +11367,8 @@ mod tests {
             apply_reconcile_tick(&reg, &[], |_| None);
             let rows = rekey_rows(&outbox, row);
             assert_eq!(rows.len(), 1, "{rows:?}");
-            assert_eq!(rows[0]["rekey_previous"], json!(PIN));
+            // Restored to no id, not the unconfirmed register-time pin.
+            assert_eq!(rows[0]["rekey_previous"], JsonValue::Null);
 
             rec.lock().await.patch_status = None;
             coord.drain_once_for_test().await;
@@ -11402,7 +11407,7 @@ mod tests {
             // In the cooldown: the tick's retry is deferred and queues nothing.
             apply_reconcile_tick(&reg, &[], |_| None);
             assert!(rekey_rows(&outbox, row).is_empty());
-            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+            assert_eq!(local_id(&reg, row), None);
             assert_eq!(
                 confirm_for_session(&reg, row, LIVE, RekeySource::Hook),
                 RekeyOutcome::CoolingDown
@@ -11443,7 +11448,7 @@ mod tests {
             reg.close_by_id(row).unwrap();
             apply_reconcile_tick(&reg, &[], |_| None);
             assert!(rekey_rows(&outbox, row).is_empty());
-            assert_eq!(local_id(&reg, row).as_deref(), Some(PIN));
+            assert_eq!(local_id(&reg, row), None);
         }
 
         /// A tick that has both a refusal to retry and newer evidence for the
@@ -11469,7 +11474,7 @@ mod tests {
         }
 
         /// Phase 2: a `Found` resume of a persisted row last keyed X queues the
-        /// re-activation and THEN its own re-key to the pane's pin P; the probe
+        /// re-activation and THEN its own re-key to the pane's CONFIRMED pin P; the probe
         /// body stays `{state, heartbeat}`; the re-key lands on drain.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_found_resume_rekeys_the_row_to_the_panes_pin() {
@@ -11477,7 +11482,11 @@ mod tests {
             let (reg, coord, outbox, rec, _dir) = harness().await;
             let persisted = Uuid::new_v4();
             let resumed = reg
-                .resume_external(persisted, make_test_intent(), Some(LIVE.into()))
+                .resume_external(
+                    persisted,
+                    make_test_intent(),
+                    Some(ResumePin::Confirmed(LIVE.into())),
+                )
                 .await
                 .unwrap();
             assert_eq!(resumed, persisted);
@@ -11515,6 +11524,40 @@ mod tests {
             assert_eq!(coord.rekeys().counts(RekeySource::R2Resume).landed, 1);
         }
 
+        /// 2026-12-12 (terminals `5c76baf4` / `ab3dddf7`): a `Found` resume
+        /// whose pin is UNCONFIRMED — a shell pane the restore then types
+        /// `claude --resume <id>` into — re-activates the row but queues NO
+        /// re-key to the pin: the harness runs `<id>`, and the pin is a phantom
+        /// the lifecycle store evicts. The row's re-key is left to the hook /
+        /// provider registry, which name the id the harness runs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_found_resume_never_rekeys_the_row_to_an_unconfirmed_pin() {
+            let _amb = crate::test_env::isolated_ambient();
+            let (reg, coord, outbox, _rec, _dir) = harness().await;
+            let persisted = Uuid::new_v4();
+            let resumed = reg
+                .resume_external(
+                    persisted,
+                    make_test_intent(),
+                    Some(ResumePin::Unconfirmed(PIN.into())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resumed, persisted);
+            assert!(rekey_rows(&outbox, persisted).is_empty());
+            assert_eq!(coord.rekeys().counts(RekeySource::R2Resume).queued, 0);
+            assert_ne!(local_id(&reg, persisted).as_deref(), Some(PIN));
+
+            // The harness's own evidence (the resumed id) is what re-keys it.
+            assert_eq!(
+                confirm_for_session(&reg, persisted, LIVE, RekeySource::ProviderRegistry),
+                RekeyOutcome::Queued
+            );
+            let rows = rekey_rows(&outbox, persisted);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["claude_code_session_id"], json!(LIVE));
+        }
+
         /// Phase 2: the 404 fallback's fresh `Started` row carries the pin, so
         /// no second re-key is queued.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11524,7 +11567,11 @@ mod tests {
             rec.lock().await.patch_returns_404 = true;
             let gone = Uuid::new_v4();
             let fresh = reg
-                .resume_external(gone, make_test_intent(), Some(PREV_BOOT.into()))
+                .resume_external(
+                    gone,
+                    make_test_intent(),
+                    Some(ResumePin::Unconfirmed(PREV_BOOT.into())),
+                )
                 .await
                 .unwrap();
             assert_ne!(fresh, gone);
@@ -11539,7 +11586,7 @@ mod tests {
         }
 
         /// Phase 2: with coord unreachable the resume is optimistic and still
-        /// queues the `r2_resume` re-key.
+        /// queues the `r2_resume` re-key to a CONFIRMED pin.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_unreachable_resume_probe_still_queues_the_rekey() {
             let _amb = crate::test_env::isolated_ambient();
@@ -11554,7 +11601,11 @@ mod tests {
             let reg = build_registry(coord.clone());
             let persisted = Uuid::new_v4();
             let resumed = reg
-                .resume_external(persisted, make_test_intent(), Some(LIVE.into()))
+                .resume_external(
+                    persisted,
+                    make_test_intent(),
+                    Some(ResumePin::Confirmed(LIVE.into())),
+                )
                 .await
                 .unwrap();
             assert_eq!(resumed, persisted);
@@ -11566,16 +11617,20 @@ mod tests {
         }
 
         /// Phase 2: a probe coord REFUSED (401/403) resumes optimistically and
-        /// still queues the `r2_resume` re-key.
+        /// still queues the `r2_resume` re-key to a CONFIRMED pin.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_refused_resume_probe_still_queues_the_rekey() {
             let _amb = crate::test_env::isolated_ambient();
             let (reg, coord, outbox, rec, _dir) = harness().await;
             rec.lock().await.patch_status = Some(401);
             let persisted = Uuid::new_v4();
-            reg.resume_external(persisted, make_test_intent(), Some(LIVE.into()))
-                .await
-                .unwrap();
+            reg.resume_external(
+                persisted,
+                make_test_intent(),
+                Some(ResumePin::Confirmed(LIVE.into())),
+            )
+            .await
+            .unwrap();
             let rows = rekey_rows(&outbox, persisted);
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0]["rekey_source"], json!("r2_resume"));

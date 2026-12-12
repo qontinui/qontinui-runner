@@ -13,7 +13,7 @@ use crate::session::pane_store::{PaneKey, PaneSessionStore, TerminalCoordBinding
 use crate::session::session_lifecycle_store::{
     CloseOutcome, SessionLifecycleStore, TerminalSessionRecord,
 };
-use crate::session::{Intent, SessionKind, SessionRegistry};
+use crate::session::{Intent, ResumePin, SessionKind, SessionRegistry};
 use crate::terminal::visibility::VisibilityTier;
 use crate::terminal::{strip_ansi, TerminalManager};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -150,6 +150,15 @@ fn wait_until(bound: std::time::Duration, ready: impl Fn() -> bool) -> bool {
     }
 }
 
+/// The [`ResumePin`] an adopted pane's resumed row is keyed by: the id its
+/// terminal's CONFIRMED lifecycle record names, else its spawn pin, unconfirmed.
+fn adopted_resume_pin(confirmed: Option<String>, spawn_pin: &str) -> ResumePin {
+    match confirmed {
+        Some(id) => ResumePin::Confirmed(id),
+        None => ResumePin::Unconfirmed(spawn_pin.to_string()),
+    }
+}
+
 /// [`rebind_adopted_coord_session`] wired to this app: the registry and pane
 /// store from managed state, `resume_external` blocked on from the boot
 /// sweep's plain OS thread. The sweep can adopt before `setup()` has managed
@@ -199,11 +208,21 @@ pub(crate) fn rebind_adopted_terminal(
     let resume_claim: std::cell::RefCell<Option<crate::session::pane_store::ResumeClaim>> =
         std::cell::RefCell::new(None);
     let resume_registry = registry.clone();
-    // Re-key the resumed row to the harness session id this pane's process was
-    // pinned to at spawn, exactly as `terminal_create`'s resume arm does (plan
+    // Re-key the resumed row to the harness session id this pane's process
+    // runs (plan
     // 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row,
-    // Phase 2): the adopted pane runs the very same process.
-    let pinned_session_id = Some(session.pinned_session_id().to_string());
+    // Phase 2): the adopted pane runs the very same process, so a CONFIRMED
+    // lifecycle record on this terminal (a SessionStart hook fired, or a
+    // start-anchored bind proved it) names that id. With none, the spawn pin is
+    // UNCONFIRMED — a `claude --resume <id>` typed into the pane runs `<id>`,
+    // and the pin is a phantom — so the resumed row is not re-keyed to it.
+    let pinned_session_id = Some(adopted_resume_pin(
+        app_handle
+            .try_state::<Arc<SessionLifecycleStore>>()
+            .and_then(|store| store.find_confirmed_open_by_terminal(terminal_id))
+            .map(|rec| rec.claude_session_id),
+        session.pinned_session_id(),
+    ));
     // The boot sweep runs on its own OS thread, and the wiring needs a tokio
     // runtime: the exit hook captures its handle, and the output pipe is a
     // tokio task.
@@ -4374,6 +4393,22 @@ mod adoption_coord_tests {
 mod tests {
     use super::*;
     use crate::terminal::graceful_exit::PaneProcesses;
+
+    /// An adopted pane's resumed row is re-keyed only to an id a CONFIRMED
+    /// lifecycle record names; with none the spawn pin is unconfirmed (a typed
+    /// `claude --resume <id>` keeps `<id>`, so the pin is a phantom).
+    #[test]
+    fn an_adopted_pane_resumes_with_a_confirmed_pin_only_when_its_record_is_confirmed() {
+        let pin = "cc0dd21b-82e7-4b31-bb8c-7ae6642fdf09";
+        let real = "b354c2e7-b90a-4afd-8933-85f7716fc5d0";
+        assert_eq!(
+            adopted_resume_pin(Some(real.to_string()), pin),
+            ResumePin::Confirmed(real.to_string())
+        );
+        let unconfirmed = adopted_resume_pin(None, pin);
+        assert_eq!(unconfirmed, ResumePin::Unconfirmed(pin.to_string()));
+        assert_eq!(unconfirmed.confirmed(), None);
+    }
 
     /// The Tauri finish door retires the session's nets BEFORE the mark, and
     /// never on an unmark (plan
