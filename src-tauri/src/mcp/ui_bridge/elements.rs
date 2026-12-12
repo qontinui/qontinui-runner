@@ -4191,7 +4191,8 @@ pub(crate) fn validate_position_param(
     body: &serde_json::Value,
 ) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
     let finite = |v: Option<&serde_json::Value>| {
-        v.and_then(serde_json::Value::as_f64).is_some_and(f64::is_finite)
+        v.and_then(serde_json::Value::as_f64)
+            .is_some_and(f64::is_finite)
     };
     match body.get("position") {
         None | Some(serde_json::Value::Null) => Ok(()),
@@ -7842,7 +7843,10 @@ mod text_action_helper_tests {
             &json!({"selector": "#a", "index": 1, "position": pos}),
             CLICK_BY_SELECTOR_IPC_KEYS,
         );
-        assert_eq!(p["params"], json!({"selector": "#a", "index": 1, "position": pos}));
+        assert_eq!(
+            p["params"],
+            json!({"selector": "#a", "index": 1, "position": pos})
+        );
     }
 
     #[test]
