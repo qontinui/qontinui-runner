@@ -707,9 +707,12 @@ pub fn terminal_write(
 /// frontend's xterm.js `onTitleChange` handler (see
 /// `components/terminal/ZoneGrid.tsx`) invokes this whenever it
 /// observes a new OSC 0/2 title in a `terminal-output` paint. The
-/// runner mirrors the new title onto `TerminalSession.title` and emits
-/// a `terminal-title-changed` event so other webview windows / WS
-/// subscribers stay consistent.
+/// runner stores it as `TerminalSession::activity_title` and emits a
+/// `terminal-title-changed` event (`{id, activityTitle}`) so other webview
+/// windows / WS subscribers stay consistent. It writes ONLY the activity
+/// title: never `TerminalSession.title` and never the lifecycle record's
+/// `title`, which names the conversation (plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
 ///
 #[tauri::command]
 pub fn terminal_set_title(

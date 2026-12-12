@@ -106,12 +106,22 @@ export interface TerminalTab {
   id: string;
   title: string;
   /**
-   * Immutable spawn-time session name (D3). Unlike `title` — which OSC 0/2
-   * rewrites to the shell cwd via `renameTab` — this is set once from the
-   * backend terminal info and never touched by rename/title changes. Display
-   * goes through `resolveDisplayTitle` (`displayTitle.tsx`).
+   * Immutable spawn-time session name (D3). Unlike `title` — which
+   * `renameTab` rewrites (an operator rename, auto-naming from the first
+   * input or the cwd; no longer the OSC 0/2 title, which is
+   * {@link activityTitle}) — this is set once from the backend terminal info
+   * and never touched by rename/title changes. Display goes through
+   * `resolveDisplayTitle` (`displayTitle.tsx`).
    */
   spawnName?: string;
+  /**
+   * The child's current-activity title: the latest OSC 0/2 string its xterm
+   * reported (`ZoneGrid.onTitleChange`), e.g. Claude Code's "Fix Phase 5b
+   * round 11". The secondary line of the pane label, never its identity
+   * (plan `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`,
+   * D3). For a plain shell (no `claudeSessionId`) it is the shell's title.
+   */
+  activityTitle?: string;
   pid: number | null;
   isAlive: boolean;
   exitCode: number | null;
@@ -1935,6 +1945,7 @@ export function useTerminalManager(
           | "isReconnecting"
           | "resumeFailed"
           | "restoreTerminalOnly"
+          | "activityTitle"
         >
       >,
     ) => {
