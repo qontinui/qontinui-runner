@@ -103,6 +103,8 @@ fn is_session_uuid(s: &str) -> bool {
 /// frontend-command / continuation-poller writers (structural dedup by
 /// session id means a frontend re-record simply refreshes this row); (2)
 /// invoke `register_coord` (production routes the sniffed session through
+/// [`route_sniffed_session_coord`]: a re-key of the pane's OWN coord row when
+/// it has one, else
 /// [`crate::claude_session::coord_register::AiCoordRegistrar::register_sniffed_session`]
 /// — session-identity fabric Phase 3) — AFTER the record_open, so the
 /// registrar's handle hook can read the record's `terminal_id`, and ONLY when
@@ -195,6 +197,57 @@ pub(crate) fn apply_typed_resume_effects(
     }
 }
 
+/// Where a sniffed typed resume's coord identity goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SniffedCoordRoute {
+    /// The pane already has its own coord row: re-key THAT row to the sniffed
+    /// id through the coord-identity seam. No new row is registered.
+    RekeyPaneRow(uuid::Uuid),
+    /// The pane has no coord row: register the sniffed session as its own row
+    /// (`AiCoordRegistrar::register_sniffed_session`).
+    RegisterNewRow,
+}
+
+/// Route a sniffed `claude --resume <id>` / `--session-id <id>` to coord.
+///
+/// `pane_row` is the typing terminal's own coord row
+/// (`TerminalSession::coord_session_id`). When it is `Some`, the id is the
+/// session that pane now runs, so the pane's row is re-keyed to it (`rekey`)
+/// and NO second row is registered. A second row would carry the same
+/// `claude_code_session_id`, and coord binds an id to one active row per
+/// device: the pane's own re-key would then be refused with
+/// `409 harness_session_already_bound` for as long as the duplicate lives
+/// (measured 2026-12-12 on restore: `ai_coord_register: registered AI session
+/// b354c2e7… as coord session 01a26a7d…` 3 ms after the sniff, then coord
+/// refusing pane row 01a21fe1…'s re-key to b354c2e7… with holder 01a26a7d…).
+///
+/// The re-key is queued as rung-2 evidence (the id the pane's `claude` argv
+/// names): it does not advance the registrar's pane-row owner, so a later
+/// hook / provider-registry id the process actually runs still wins.
+///
+/// Only a pane with no row (`None`) registers a new one (`register`).
+pub(crate) fn route_sniffed_session_coord(
+    pane_row: Option<uuid::Uuid>,
+    rekey: impl FnOnce(uuid::Uuid),
+    register: impl FnOnce(),
+) -> SniffedCoordRoute {
+    match pane_row {
+        Some(row) => {
+            info!(
+                coord_session_id = %row,
+                "typed claude resume sniff: pane already has a coord row — re-keying it \
+                 instead of registering a second row"
+            );
+            rekey(row);
+            SniffedCoordRoute::RekeyPaneRow(row)
+        }
+        None => {
+            register();
+            SniffedCoordRoute::RegisterNewRow
+        }
+    }
+}
+
 /// Dispatch the effects of a recognized typed resume line off the PTY write
 /// hot path. Mirrors `coord_warn::spawn_check_and_warn`: a detached async
 /// task, all failures swallowed. `tauri::async_runtime::spawn` (not bare
@@ -219,20 +272,49 @@ pub fn spawn_register_typed_resume(
         // dedupe on claude_session_id absorbs re-sniffs; the Phase-1 handle
         // hook then mints/rebinds the fsh_ handle with task_run_id: None).
         // Best-effort: an unmanaged registrar (tests, early boot) is a no-op.
+        //
+        // EXCEPT when the pane already has its own coord row (every
+        // runner-created terminal does — a restored pane is a plain shell
+        // whose row was bound before the restore types this line). Then the
+        // sniffed id is routed to THAT row via the re-key seam, and no second
+        // row is minted: a second row would hold the id first and coord would
+        // refuse the pane's own re-key with `harness_session_already_bound`
+        // (see [`route_sniffed_session_coord`]).
         let register_handle = app_handle.clone();
+        let register_terminal_id = terminal_id.clone();
         let register_csid = parsed.claude_session_id.clone();
         let register_title = title.clone();
         let register_coord = move || {
-            let Some(registrar) = register_handle
-                .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>()
-            else {
-                debug!(
-                    claude_session = %register_csid,
-                    "typed claude resume sniff: AiCoordRegistrar not managed — skipping coord registration"
-                );
-                return;
-            };
-            registrar.register_sniffed_session(&register_csid, &register_title, None);
+            // Read at effect time (after record_open), not at sniff time: the
+            // pane's row may have been bound while this task was queued.
+            let pane_row = register_handle
+                .try_state::<Arc<crate::terminal::TerminalManager>>()
+                .and_then(|tm| tm.get(&register_terminal_id))
+                .and_then(|s| s.coord_session_id());
+            route_sniffed_session_coord(
+                pane_row,
+                |_row| {
+                    crate::session::coord_identity::confirm_for_terminal_in_app(
+                        &register_handle,
+                        &register_terminal_id,
+                        &register_csid,
+                        crate::session::coord_identity::RekeySource::Rung2,
+                    );
+                },
+                || {
+                    let Some(registrar) = register_handle
+                        .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>(
+                        )
+                    else {
+                        debug!(
+                            claude_session = %register_csid,
+                            "typed claude resume sniff: AiCoordRegistrar not managed — skipping coord registration"
+                        );
+                        return;
+                    };
+                    registrar.register_sniffed_session(&register_csid, &register_title, None);
+                },
+            );
         };
         apply_typed_resume_effects(
             store.as_deref(),
@@ -325,6 +407,64 @@ mod tests {
         ] {
             assert!(parse(&line).is_none(), "must NOT parse: {line:?}");
         }
+    }
+
+    #[test]
+    fn route_rekeys_the_pane_row_and_registers_no_second_row() {
+        // The 2026-12-12 restore defect: the pane already holds its own coord
+        // row, so the typed resume must re-key THAT row and mint nothing.
+        let row = uuid::Uuid::parse_str("01a21fe1-fb88-7beb-af9b-a0434020f5b8").unwrap();
+        let rekeyed = Cell::new(None);
+        let registered = Cell::new(false);
+        let route = route_sniffed_session_coord(
+            Some(row),
+            |r| rekeyed.set(Some(r)),
+            || registered.set(true),
+        );
+        assert_eq!(route, SniffedCoordRoute::RekeyPaneRow(row));
+        assert_eq!(rekeyed.get(), Some(row), "the pane's own row is re-keyed");
+        assert!(
+            !registered.get(),
+            "a pane with a coord row must NOT get a second coord row"
+        );
+    }
+
+    #[test]
+    fn route_registers_a_new_row_only_when_the_pane_has_none() {
+        let rekeyed = Cell::new(false);
+        let registered = Cell::new(false);
+        let route =
+            route_sniffed_session_coord(None, |_| rekeyed.set(true), || registered.set(true));
+        assert_eq!(route, SniffedCoordRoute::RegisterNewRow);
+        assert!(
+            registered.get(),
+            "no pane row → register the sniffed session"
+        );
+        assert!(!rekeyed.get(), "no pane row → nothing to re-key");
+    }
+
+    #[test]
+    fn apply_effects_routes_a_resume_in_a_bound_pane_to_its_row() {
+        // End to end through the effect trio: the coord effect fires after
+        // the record lands and, for a pane with a row, re-keys rather than
+        // registers.
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let parsed = parse(&format!("claude --resume {UUID}")).unwrap();
+        let row = uuid::Uuid::parse_str("01a26a7f-a654-7886-b697-26ef20e99cfc").unwrap();
+        let route = Cell::new(None);
+        apply_typed_resume_effects(
+            Some(&store),
+            &parsed,
+            "term-1",
+            "C:/repo",
+            "default",
+            "Terminal 1",
+            || route.set(Some(route_sniffed_session_coord(Some(row), |_| {}, || {}))),
+            || {},
+        );
+        assert_eq!(store.open_records().len(), 1);
+        assert_eq!(route.get(), Some(SniffedCoordRoute::RekeyPaneRow(row)));
     }
 
     #[test]
