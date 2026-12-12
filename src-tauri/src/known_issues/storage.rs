@@ -5,7 +5,7 @@
 //! pure sorting/scoring logic that callers apply to issues already
 //! loaded from PG.
 
-use super::types::{IssueSeverity, KnownIssue};
+use qontinui_runner_lib::known_issue_types::{IssueSeverity, KnownIssue};
 
 /// Tokenize a string into lowercase words, filtering out words shorter than 3 characters.
 fn tokenize(text: &str) -> Vec<String> {
