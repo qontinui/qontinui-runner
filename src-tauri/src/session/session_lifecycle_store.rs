@@ -4692,7 +4692,40 @@ impl SessionLifecycleStore {
         &self,
         terminal_id: &str,
     ) -> Option<TerminalSessionRecord> {
-        self.ranked_open_on_terminal(terminal_id, |r| r.confirmed_at.is_some())
+        self.ranked_open_on_terminal(terminal_id, is_confirmed)
+    }
+
+    /// [`Self::find_confirmed_open_by_terminal`] for many terminals at once:
+    /// `terminal id -> the row that lookup returns`, with a terminal that has
+    /// no confirmed open row absent from the map. Same admission (confirmed
+    /// only) and the same ranking ([`Self::latest_open_on_terminal`]'s
+    /// order), so a terminal carrying several open rows maps to the ranked
+    /// one, never to whichever the `HashMap` yields last — and a plain
+    /// shell's provisional seam row maps to nothing.
+    ///
+    /// Takes the `map` lock ONCE for the whole batch rather than once per
+    /// terminal, so a page-wide read (`GET /terminal-pages`) does not queue
+    /// behind every lifecycle write once per pane.
+    pub fn confirmed_open_by_terminals<'a>(
+        &self,
+        terminal_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, TerminalSessionRecord> {
+        let m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on confirmed_open_by_terminals");
+                return HashMap::new();
+            }
+        };
+        terminal_ids
+            .into_iter()
+            .filter_map(|terminal_id| {
+                let id = self.ranked_open_id(&m, terminal_id, is_confirmed)?;
+                m.get(&id)
+                    .cloned()
+                    .map(|rec| (terminal_id.to_string(), rec))
+            })
+            .collect()
     }
 
     /// Record that a provider's SessionStart hook just reported
@@ -6225,6 +6258,14 @@ fn detach_held_rows(map: &mut HashMap<String, TerminalSessionRecord>, now_ms: i6
 /// it never resolves to an unbound row (a held one, or any uncorrelated row).
 fn open_on_terminal(r: &TerminalSessionRecord, terminal_id: &str) -> bool {
     r.state == "open" && !terminal_id.trim().is_empty() && r.terminal_id == terminal_id
+}
+
+/// The confirmed gate of the terminal lookups that light up session-scoped
+/// UI ([`SessionLifecycleStore::find_confirmed_open_by_terminal`] and
+/// [`SessionLifecycleStore::confirmed_open_by_terminals`]): a provider hook or
+/// a start-anchored bind proved a real session here.
+fn is_confirmed(r: &TerminalSessionRecord) -> bool {
+    r.confirmed_at.is_some()
 }
 
 /// Is `r` held open for an account choice at `now_ms`? An `open`, unfinished
