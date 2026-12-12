@@ -2063,6 +2063,113 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
     }
 }
 
+/// The CI Tauri dev build skips only the frontend rebuild in tauri.conf.json's
+/// `beforeBuildCommand` (plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 1).
+/// The hook is `npm run build && npm run bundle:profile-sidecar`. Its first half
+/// rebuilt the frontend `Build frontend` already built in the same job, so it
+/// goes. Its second half stays: `--no-bundle` never reads the three sidecars it
+/// builds, but its `cargo build --release` is ci.yml's only release-profile
+/// compile of the runner lib, two CLI bins and the pty holder, and the only one
+/// a merge candidate runs, so dropping it would narrow the gate. Four things
+/// must hold together:
+///
+/// 1. the build step passes the CI config file (and still `--no-bundle`);
+/// 2. that file's hook is tauri.conf.json's hook minus `npm run build` and
+///    nothing else, so a change to either hook re-opens this decision here;
+/// 3. `Build frontend` precedes the build in the same job, so the embedded
+///    `dist/` is real (`refuse_unbuilt_embedded_frontend` refuses a stub anyway);
+/// 4. a step after it proves the build wrote a fresh, non-empty exe, since the
+///    Windows contract smoke runs that exe.
+#[test]
+fn the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild() {
+    const TAURI_BUILD: &str = "Build Tauri app (development)";
+    const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
+    const CI_CONFIG: &str = "src-tauri/tauri.ci.conf.json";
+    const FRONTEND_REBUILD: &str = "npm run build";
+    const SIDECAR_BUILD: &str = "npm run bundle:profile-sidecar";
+
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+
+    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+    let invocation = build
+        .lines()
+        .find(|l| l.contains("tauri build"))
+        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
+    assert!(
+        invocation.contains(&format!("--config {CI_CONFIG}")),
+        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+         tauri.conf.json's whole `beforeBuildCommand`, including a second frontend \
+         build of the `dist/` this job already built. Got: {invocation}"
+    );
+    assert!(
+        invocation.contains("--no-bundle"),
+        "the frontend rebuild is skippable only because nothing bundles: `--no-bundle` must stay. Got: {invocation}"
+    );
+
+    let hook_of = |rel: &str| -> String {
+        let path = repo_root().join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let config: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        config
+            .pointer("/build/beforeBuildCommand")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("{rel} sets no string `build.beforeBuildCommand`"))
+            .to_string()
+    };
+    let full_hook = hook_of("src-tauri/tauri.conf.json");
+    let full_parts: Vec<&str> = full_hook.split("&&").map(str::trim).collect();
+    assert!(
+        full_parts.contains(&FRONTEND_REBUILD) && full_parts.contains(&SIDECAR_BUILD),
+        "tauri.conf.json's `beforeBuildCommand` changed ({full_hook:?}); decide again what \
+         {CI_CONFIG}'s hook must keep, then update this test"
+    );
+    let expected = full_parts
+        .iter()
+        .copied()
+        .filter(|part| *part != FRONTEND_REBUILD)
+        .collect::<Vec<_>>()
+        .join(" && ");
+    assert_eq!(
+        hook_of(CI_CONFIG),
+        expected,
+        "{CI_CONFIG} must keep every part of tauri.conf.json's hook except `{FRONTEND_REBUILD}`: \
+         `{SIDECAR_BUILD}` is ci.yml's only release-profile compile and a merge candidate's \
+         only one, so dropping it narrows the gate"
+    );
+
+    assert!(
+        position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
+        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook's frontend rebuild \
+         skipped it is the only thing that produces the `dist/` the exe embeds"
+    );
+
+    let assert_at = position(&steps, ASSERT_EXE);
+    assert_eq!(
+        assert_at,
+        position(&steps, TAURI_BUILD) + 1,
+        "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}`"
+    );
+    let check = command_lines(&steps[assert_at], ASSERT_EXE);
+    for needle in [
+        "target/debug/qontinui-runner",
+        "-s \"$exe\"",
+        "-nt \"$RUNNER_TEMP/tauri-build-start\"",
+    ] {
+        assert!(
+            check.contains(needle),
+            "`{ASSERT_EXE}` must check `{needle}`; got:\n{check}"
+        );
+    }
+    assert!(
+        build.contains("touch \"$RUNNER_TEMP/tauri-build-start\""),
+        "`{TAURI_BUILD}` must stamp its start time for `{ASSERT_EXE}`'s freshness check"
+    );
+}
+
 /// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
 /// `holder-changes` is git + python3 only and waited 42 min on the hosted queue
 /// for a 1 s job, so it runs on the light lane. Two neighbours are pinned HOSTED
