@@ -154,8 +154,10 @@ pub struct TerminalPageEntry {
     pub id: String,
     pub title: String,
     pub is_alive: bool,
-    /// The conversation id bound to this pane's open lifecycle record.
-    /// Omitted when no conversation is bound (a plain shell).
+    /// The conversation id bound to this pane's CONFIRMED open lifecycle
+    /// record (the ranked one, as `sessionIdsByTerminal` binds it). Omitted
+    /// when no conversation is bound (a plain shell, whose only row is the
+    /// spawn-time provisional one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
     /// The conversation's name (the record's live-registry name, else its
@@ -194,8 +196,9 @@ impl TerminalPageEntry {
 /// Pure: group live terminals into pages, each entry carrying its
 /// conversation identity and activity title, then lay the pages out by the
 /// webview's registered labels ([`terminal_pages_response`]).
-/// `records_by_terminal` holds the OPEN lifecycle records keyed by terminal
-/// id; `activity_by_terminal` holds [`TerminalManager::activity_titles`].
+/// `records_by_terminal` holds each terminal's CONFIRMED open lifecycle
+/// record ([`confirmed_records_by_terminal`]); `activity_by_terminal` holds
+/// [`TerminalManager::activity_titles`].
 pub fn group_terminal_pages(
     terminals: Vec<TerminalInfo>,
     records_by_terminal: &HashMap<String, TerminalSessionRecord>,
@@ -214,20 +217,27 @@ pub fn group_terminal_pages(
     terminal_pages_response(grouped, labels)
 }
 
-/// The OPEN lifecycle records keyed by terminal id, or an empty map when the
-/// store is not managed (no record is then bound, and every entry's label is
-/// `no conversation bound`).
-fn open_records_by_terminal(state: &ApiState) -> HashMap<String, TerminalSessionRecord> {
-    state
-        .app_handle
-        .try_state::<Arc<SessionLifecycleStore>>()
-        .map(|store| {
-            store
-                .open_records()
-                .into_iter()
-                .map(|r| (r.terminal_id.clone(), r))
-                .collect()
-        })
+/// Each terminal's CONFIRMED open lifecycle record, keyed by terminal id —
+/// the row [`SessionLifecycleStore::find_confirmed_open_by_terminal`] returns,
+/// which is the row `terminal_list`'s `sessionIdsByTerminal` binds to the tab
+/// (through [`crate::terminal::layout::join_terminals`]). So the HTTP surface
+/// and the webview name the same conversation for a pane:
+///
+/// - a terminal carrying several open rows (a pane whose operator ran
+///   `/resume` keeps its original confirmed row open beside the resumed one)
+///   maps to the RANKED row, never to whichever one a `HashMap` collection
+///   happened to keep last;
+/// - a terminal whose only open row is the spawn-time identity seam's
+///   provisional one (every plain shell has one) maps to nothing, so its entry
+///   omits `claudeSessionId` and reads `no conversation bound`.
+///
+/// Empty when the store is not managed (`store` is `None`).
+fn confirmed_records_by_terminal(
+    store: Option<&SessionLifecycleStore>,
+    terminals: &[TerminalInfo],
+) -> HashMap<String, TerminalSessionRecord> {
+    store
+        .map(|s| s.confirmed_open_by_terminals(terminals.iter().map(|t| t.id.as_str())))
         .unwrap_or_default()
 }
 
@@ -1084,9 +1094,12 @@ pub async fn list_terminal_pages_handler(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let terminal_manager = get_terminal_manager(&state);
     let labels = crate::terminal::layout::page_labels().snapshot();
+    let terminals = terminal_manager.list();
+    let store = state.app_handle.try_state::<Arc<SessionLifecycleStore>>();
+    let records = confirmed_records_by_terminal(store.as_deref().map(Arc::as_ref), &terminals);
     let response = group_terminal_pages(
-        terminal_manager.list(),
-        &open_records_by_terminal(&state),
+        terminals,
+        &records,
         &terminal_manager.activity_titles(),
         &labels,
     );
@@ -1743,6 +1756,134 @@ mod tests {
                 "{absent} is omitted for a plain shell"
             );
         }
+    }
+
+    /// An authoritative open row, as the spawn-time identity seam and the
+    /// session-open hook write it.
+    fn seam_record(id: &str, terminal: &str) -> TerminalSessionRecord {
+        let mut rec = open_record(id, terminal, Some(id));
+        rec.origin =
+            Some(crate::session::session_lifecycle_store::ORIGIN_AUTHORITATIVE.to_string());
+        rec
+    }
+
+    /// A pane whose operator ran `/resume` keeps its own confirmed row open
+    /// beside the resumed one, and `/terminal-pages` must name the RANKED row
+    /// — the one `find_confirmed_open_by_terminal` (and so the webview's
+    /// `sessionIdsByTerminal`) returns — on every pane. Without the fix the
+    /// map was `open_records()` collected by terminal id, which keeps
+    /// whichever of the two rows the store's `HashMap` iterates last: an
+    /// independent coin flip per pane, so across 32 panes it names the
+    /// resumed row everywhere with probability 2^-32.
+    #[test]
+    fn terminal_pages_bind_each_pane_to_its_ranked_confirmed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let mut terminals = Vec::new();
+        for n in 0..32 {
+            let term = format!("t-{n:02}");
+            // The pane's own session first, then the resumed one: both
+            // confirmed, the resumed one's SessionStart hook the later.
+            for id in [format!("pane-{n:02}"), format!("resumed-{n:02}")] {
+                store.record_open(seam_record(&id, &term));
+                store.confirm_session(&id);
+                store.note_session_start_hook(&id);
+            }
+            assert_eq!(
+                store.get(&format!("pane-{n:02}")).unwrap().state,
+                "open",
+                "precondition: the pane's own row stays open beside the resumed one"
+            );
+            terminals.push(info(&term, "p1", "claude"));
+        }
+
+        let records = confirmed_records_by_terminal(Some(&store), &terminals);
+        assert_eq!(records.len(), 32);
+        for n in 0..32 {
+            let term = format!("t-{n:02}");
+            assert_eq!(records[&term].claude_session_id, format!("resumed-{n:02}"));
+            assert_eq!(
+                Some(records[&term].claude_session_id.clone()),
+                store
+                    .find_confirmed_open_by_terminal(&term)
+                    .map(|r| r.claude_session_id),
+                "the HTTP surface agrees with the webview's lookup on {term}"
+            );
+        }
+
+        let resp = group_terminal_pages(
+            terminals,
+            &records,
+            &HashMap::new(),
+            &crate::terminal::layout::PageLabels::default(),
+        );
+        let wire = serde_json::to_value(&resp).unwrap();
+        assert_eq!(wire["pages"][0]["terminals"].as_array().unwrap().len(), 32);
+        for row in wire["pages"][0]["terminals"].as_array().unwrap() {
+            let n = row["id"].as_str().unwrap().trim_start_matches("t-");
+            assert_eq!(row["claudeSessionId"], format!("resumed-{n}"));
+            assert_eq!(row["conversationName"], format!("resumed-{n}"));
+        }
+    }
+
+    /// The spawn-time identity seam writes a provisional open row for EVERY
+    /// terminal, a plain shell included. That row must not bind a
+    /// conversation: the entry omits `claudeSessionId` and `conversationName`
+    /// and reads `no conversation bound`, as the field docs say and as the
+    /// webview's confirmed `sessionIdsByTerminal` has it. Without the fix the
+    /// map admitted every open row, so this entry carried the seam's minted id
+    /// and a `Terminal 2 · seam-she` label — deterministically.
+    #[test]
+    fn a_plain_shells_provisional_seam_row_binds_no_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let mut seam = seam_record("seam-shell-0001", "t-shell");
+        seam.title = Some("Terminal 2".to_string());
+        store.record_open(seam);
+        assert!(
+            store
+                .open_records()
+                .iter()
+                .any(|r| r.terminal_id == "t-shell" && r.confirmed_at.is_none()),
+            "precondition: the provisional row is open on the shell's terminal"
+        );
+
+        let terminals = vec![info("t-shell", "p1", "Terminal 2")];
+        let records = confirmed_records_by_terminal(Some(&store), &terminals);
+        assert!(records.is_empty(), "{records:?}");
+
+        let resp = group_terminal_pages(
+            terminals,
+            &records,
+            &HashMap::new(),
+            &crate::terminal::layout::PageLabels::default(),
+        );
+        let wire = serde_json::to_value(&resp).unwrap();
+        let shell = &wire["pages"][0]["terminals"][0];
+        assert_eq!(shell["id"], "t-shell");
+        assert_eq!(shell["conversationLabel"], "no conversation bound");
+        for absent in ["claudeSessionId", "conversationName"] {
+            assert!(
+                shell.get(absent).is_none(),
+                "{absent} is omitted for a plain shell: {shell}"
+            );
+        }
+    }
+
+    /// The pages handler builds its map with the confirmed, ranked selector —
+    /// not the bare `open_records()` collection a later edit could restore.
+    #[test]
+    fn the_pages_handler_binds_confirmed_ranked_rows() {
+        let src = include_str!("terminals.rs");
+        let body = src
+            .split_once("pub async fn list_terminal_pages_handler(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        assert!(body.contains("confirmed_records_by_terminal("), "{body}");
+        assert!(!body.contains("open_records()"), "{body}");
     }
 
     #[test]
