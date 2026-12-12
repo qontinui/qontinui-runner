@@ -565,7 +565,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           python3 -c 'import yaml' 2>/dev/null || {
-            echo "::error title=self-hosted host not provisioned::python3 cannot import yaml (install python3-yaml on this host). The HOST is at fault, not this change."
+            echo "::error title=host not provisioned::python3 cannot import yaml on ${RUNNER_NAME:-this runner} (${RUNNER_ENVIRONMENT:-unknown} host; install python3-yaml). The HOST is at fault, not this change."
             exit 1
           }
           bash scripts/tests/ci-integrity/run-scenarios.sh

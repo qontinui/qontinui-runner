@@ -2440,4 +2440,13 @@ fn the_ci_integrity_guard_runs_right_after_checkout() {
     ] {
         assert!(body.contains(line), "`{GUARD}` must still run `{line}`");
     }
+    // Running ahead of the self-hosted package check, the guard names a host
+    // without PyYAML itself, before its scenarios fail on the import.
+    const PROBE: &str = "python3 -c 'import yaml'";
+    let probe_at = body.find(PROBE);
+    let scenarios_at = body.find("bash scripts/tests/ci-integrity/run-scenarios.sh");
+    assert!(
+        matches!((probe_at, scenarios_at), (Some(p), Some(s)) if p < s),
+        "`{GUARD}` must probe `{PROBE}` before it runs its scenarios"
+    );
 }
