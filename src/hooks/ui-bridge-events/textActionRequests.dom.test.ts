@@ -131,6 +131,9 @@ describe("click position", () => {
     const el = document.getElementById("a")!;
     box(el);
     const seen: string[] = [];
+    el.scrollIntoView = vi.fn(() => {
+      seen.push("scroll");
+    });
     let at: [number, number] | null = null;
     for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
       el.addEventListener(t, (e) => {
@@ -141,7 +144,7 @@ describe("click position", () => {
     const r = runClickByTextRequest({ text: "go now", tag: "button", position: { x: 3, y: 7 } });
     expect(r.success).toBe(true);
     expect(el.scrollIntoView).toHaveBeenCalledWith({ block: "center" });
-    expect(seen).toEqual(["pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
+    expect(seen).toEqual(["scroll", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
     expect(at).toEqual([103, 57]);
   });
 
