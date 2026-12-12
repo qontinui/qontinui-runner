@@ -102,6 +102,14 @@ function spawnNamesFrom(data: unknown): SpawnNamesByTerminal {
   return m && typeof m === "object" ? (m as SpawnNamesByTerminal) : {};
 }
 
+/** Why a lost PTY holder's session was not relaunched (runner: `WithheldReason`). */
+export type RelaunchWithheldReason =
+  | "still-hosted"
+  | "liveness-unknown"
+  | "holder-unreachable"
+  /** The webview's restore re-run declined the relaunch (review r2, N3). */
+  | "restore-declined";
+
 export interface TerminalTab {
   id: string;
   title: string;
@@ -165,6 +173,20 @@ export interface TerminalTab {
    * (`reduceCreatedTerminal`).
    */
   awaitingSurfaceVerdict?: boolean;
+  /**
+   * Set on a DEAD tab whose PTY holder was lost and whose session the runner
+   * did NOT hand back for a relaunch (plan
+   * `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+   * Phase 6): a live process still hosts the session, its liveness could not
+   * be read, or the holder could not be ended (its `claude` may still be
+   * running). `ResumeFailedBanner` shows it with a Resume action, which
+   * re-checks liveness before anything is typed.
+   */
+  relaunchWithheld?: {
+    sessionId: string;
+    pageId: string | null;
+    reason: RelaunchWithheldReason;
+  };
   /**
    * F1/F2 — the tenant this session was spawned under, as sent to
    * `terminal_create` (and therefore exactly what the Rust registry stamped
@@ -740,7 +762,10 @@ export function backfillClaudeSessionIds(
  * monotonic max (`noteTabTotalBytes`), so a stale or lower reading is harmless
  * and a missing / non-finite value is skipped rather than recorded.
  */
-export function seedTotalBytesFromList(store: TerminalHotStore, terminals: readonly TerminalInfo[]): void {
+export function seedTotalBytesFromList(
+  store: TerminalHotStore,
+  terminals: readonly TerminalInfo[],
+): void {
   for (const t of terminals) {
     const total = (t as { totalBytesProduced?: unknown }).totalBytesProduced;
     if (typeof total !== "number" || !Number.isFinite(total)) continue;

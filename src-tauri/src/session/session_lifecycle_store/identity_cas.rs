@@ -225,6 +225,7 @@ mod tests {
     /// An open record for `sid` on `terminal_id` under `config_dir`.
     fn rec(sid: &str, terminal_id: &str, config_dir: Option<&str>) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: sid.to_string(),
             config_dir: config_dir.map(str::to_string),
             working_dir: Some("/repo".to_string()),
