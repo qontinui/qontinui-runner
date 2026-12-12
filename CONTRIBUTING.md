@@ -2,6 +2,8 @@
 
 ## License & contributions
 
+**Outside pull requests are not accepted at present.** Every change to this repository comes from a branch of this repository, pushed by the maintainer or the maintainer's automation, and a pull request from a fork will not be merged. The terms and steps below are the ones that apply if outside contributions open.
+
 This project is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for the full text. Contributors should be aware:
 
 - AGPL is a strong copyleft license. Anyone who runs a modified version of this project as a network service must offer its users the Corresponding Source under AGPL too.
@@ -29,7 +31,7 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
 ### Reporting Bugs
 
-1. Check if the bug has already been reported in [Issues](https://github.com/yourusername/qontinui-runner/issues)
+1. Check if the bug has already been reported in [Issues](https://github.com/qontinui/qontinui-runner/issues)
 2. If not, create a new issue with:
    - Clear title describing the problem
    - Steps to reproduce
@@ -40,7 +42,7 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
 ### Suggesting Features
 
-1. Check existing [Issues](https://github.com/yourusername/qontinui-runner/issues)
+1. Check existing [Issues](https://github.com/qontinui/qontinui-runner/issues)
 2. Create a new issue describing:
    - The problem you're trying to solve
    - Your proposed solution
@@ -675,7 +677,7 @@ The Python bridge is minimal - it delegates all automation logic to the qontinui
 
 ## Dependencies
 
-- **[Qontinui](https://github.com/yourusername/qontinui)** - Core automation library
+- **[Qontinui](https://github.com/qontinui/qontinui)** - Core automation library
 - **[MultiState](https://github.com/jspinak/multistate)** - State management
 - **Tauri** - Desktop app framework
 - **React** - UI framework
@@ -688,6 +690,6 @@ The Python bridge is minimal - it delegates all automation logic to the qontinui
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the MIT License.
+By contributing, you agree that your contributions will be licensed under the same `AGPL-3.0-or-later` as the project, as "License & contributions" at the top of this document sets out.
 
 Thank you for contributing! 🎉
