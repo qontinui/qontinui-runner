@@ -253,6 +253,11 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
         false
     }
 
+    /// Two same-instant reads that both find the composer `Clear`.
+    fn composer_reads_clear_twice(&self, t: &str) -> bool {
+        (0..2).all(|_| self.doors.read_pane(t).reading.state == State::Clear)
+    }
+
     fn read_backs(&self, t: &str, op_id: &str) -> Outcome {
         let mut gone = false;
         for i in 0..GONE_POLLS {
@@ -268,13 +273,17 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
             }
         }
         if !gone {
+            // A surviving claude does NOT prove the CR took: `/exit` may still
+            // sit in the composer. Only two agreeing `Clear` reads clear the
+            // debt; anything else stays owed for `residue` to resolve.
+            let residue_possible = !self.composer_reads_clear_twice(t);
             return self.fail(
                 op_id,
                 t,
                 5,
                 "the pane's claude is still running or unreadable after the CR".into(),
                 true,
-                false,
+                residue_possible,
             );
         }
         let _ = self.log("exit.claude_gone", op_id, t, json!({}));
@@ -673,6 +682,77 @@ mod tests {
             0,
             "a live claude's pane is never deleted"
         );
+    }
+
+    fn failed_detail_residue_possible(j: &Journal) -> Option<bool> {
+        j.read()
+            .expect("read")
+            .entries
+            .into_iter()
+            .find(|e| e.kind == "exit.failed")
+            .and_then(|e| e.detail.get("residue_possible").and_then(|v| v.as_bool()))
+    }
+
+    #[test]
+    fn a_cr_that_did_not_take_leaves_the_residue_owed() {
+        // the CR is written but claude ignores it: `/exit` still sits in the
+        // composer and claude is still running
+        let p = Pane::new(Composer::Clear);
+        *p.cr_exits.borrow_mut() = false;
+        let j = journal("crnottaken");
+        let out = ExitRun {
+            doors: &p,
+            lease: &Granting,
+            journal: &j,
+        }
+        .typed_exit(admit(&p), "op");
+        assert!(
+            matches!(
+                out,
+                Outcome::Failed {
+                    step: 5,
+                    cr_possibly_sent: true,
+                    residue_possible: true,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert_eq!(*p.composer.borrow(), Composer::Text("/exit".into()));
+        assert_eq!(
+            failed_detail_residue_possible(&j),
+            Some(true),
+            "the journal must not under-report the residue"
+        );
+    }
+
+    #[test]
+    fn a_cr_that_took_while_claude_survived_owes_no_residue() {
+        // the CR empties the composer but claude stays: nothing to clear
+        let p = Pane::new(Composer::Clear);
+        *p.cr_exits.borrow_mut() = false;
+        let admitted = admit(&p);
+        // reads before the CR: 2 re-reads + the step-3 echo + the step-4 echo
+        *p.change_after_reads.borrow_mut() = Some((*p.reads.borrow() + 4, Composer::Clear));
+        let j = journal("crtook");
+        let out = ExitRun {
+            doors: &p,
+            lease: &Granting,
+            journal: &j,
+        }
+        .typed_exit(admitted, "op");
+        assert!(
+            matches!(
+                out,
+                Outcome::Failed {
+                    step: 5,
+                    residue_possible: false,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert_eq!(failed_detail_residue_possible(&j), Some(false));
     }
 
     #[test]
