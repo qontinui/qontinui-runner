@@ -39,10 +39,12 @@ serde_jcs = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [features]
-# Plan 06 Step 7: the integration smoke test is gated behind this feature so
-# day-to-day `cargo test` skips it. No CI job passes `--features integration`:
-# the required test job builds this crate's default-feature tests only, so the
-# gated smoke tests run only by hand, and they are also `#[ignore]`d:
+# Plan 06 Step 7: observability_smoke.rs's assertions 2-5 are gated behind
+# this feature so day-to-day `cargo test` skips them (tests/integration.rs and
+# smoke assertion 1 are not gated, and run in the required test job). No CI job
+# passes `--features integration`: the required test job builds this crate's
+# default-feature tests only, so the gated assertions run only by hand, and
+# they are also `#[ignore]`d:
 # `cargo test -p qontinui-spec-check --features integration -- --ignored`.
 integration = []
 

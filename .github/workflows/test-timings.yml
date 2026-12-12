@@ -334,10 +334,11 @@ jobs:
             cargo build -p qontinui-pty-holder
           fi
           # One cargo invocation that builds every test binary of the same
-          # three packages the `test` job builds, and records them for the run
+          # four packages the `test` job builds, and records them for the run
           # step. stdout is the JSON; cargo's progress goes to stderr (the log).
           cargo nextest list \
             -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli \
+            -p qontinui-spec-check \
             --list-type binaries-only --message-format json \
             > "$RUNNER_TEMP/binaries-metadata.json"
           cargo metadata --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
