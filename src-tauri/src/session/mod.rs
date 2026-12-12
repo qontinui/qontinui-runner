@@ -734,6 +734,44 @@ fn ambient_claude_code_session_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The harness session id a pane hands [`SessionRegistry::resume_external`],
+/// and what the caller KNOWS about it.
+///
+/// The identity seam pins a fresh id into EVERY pane at spawn, but nothing runs
+/// under it until a `claude` that makes no session choice of its own starts in
+/// that pane. A restore types `claude --resume <id>` into a plain shell, and
+/// the resumed harness keeps `<id>`: the pin is then a phantom the lifecycle
+/// store evicts the moment the real id binds the terminal. So an unconfirmed
+/// pin may key a FRESH row (the 404 fallback, exactly as a fresh register
+/// does), but it never re-keys a RESUMED one — the hook, the provider registry
+/// (`sessions/<pid>.json`) or rung 2 re-key that row once the harness runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumePin {
+    /// Pinned at spawn; no harness evidence that the pane runs it.
+    Unconfirmed(String),
+    /// Harness evidence (a SessionStart hook, a start-anchored bind) confirmed
+    /// the pane runs this id — the resumed row is re-keyed to it
+    /// (`source=r2_resume`).
+    Confirmed(String),
+}
+
+impl ResumePin {
+    /// The id, confirmed or not — what a FRESH row is keyed by.
+    pub fn into_id(self) -> String {
+        match self {
+            ResumePin::Unconfirmed(id) | ResumePin::Confirmed(id) => id,
+        }
+    }
+
+    /// The id a RESUMED row may be re-keyed to: only a confirmed one.
+    pub fn confirmed(&self) -> Option<&str> {
+        match self {
+            ResumePin::Confirmed(id) => Some(id),
+            ResumePin::Unconfirmed(_) => None,
+        }
+    }
+}
+
 /// Phase 8b (plan `2026-07-02-session-scoped-multi-tenant-device-binding`
 /// §D4/§D7) — record the session's tenant AT CREATION: the spawn input
 /// (`intent.tenant_id`) wins; otherwise the device's default binding
@@ -1991,16 +2029,21 @@ impl SessionRegistry {
     /// `2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row`)
     ///
     /// `pinned` is the harness id the identity seam pinned THIS spawn's PTY
-    /// child to — the same value the fresh-register arm keys a new row by.
-    /// Without it a resumed row kept the first-ever pin it was registered
-    /// under, through every restart, while nothing ran under it. After
-    /// `Found`, `Unreachable` or `Refused` the row is re-keyed to `pinned`
-    /// through [`coord_identity::confirm_for_session`] (`source=r2_resume`),
-    /// which queues its OWN `state_change` behind the re-activation row, so a
-    /// coord `harness_session_already_bound` refusal cannot cost the
-    /// re-activation. `insert_resumed_record` deliberately does NOT pre-stamp
-    /// the pin: the confirm would then compare it with itself and queue
-    /// nothing. `NotFound` registers fresh WITH the pin, so its `Started` row
+    /// child to — the same value the fresh-register arm keys a new row by —
+    /// tagged with whether harness evidence confirmed it ([`ResumePin`]).
+    /// After `Found`, `Unreachable` or `Refused` the row is re-keyed to a
+    /// CONFIRMED pin through [`coord_identity::confirm_for_session`]
+    /// (`source=r2_resume`), which queues its OWN `state_change` behind the
+    /// re-activation row, so a coord `harness_session_already_bound` refusal
+    /// cannot cost the re-activation. An UNCONFIRMED pin re-keys nothing: a
+    /// restore types `claude --resume <id>` into the pane, and the harness
+    /// then runs `<id>`, never the pin — re-keying the row to the pin bound it
+    /// to a phantom no harness would ever use (2026-12-12, terminals
+    /// `5c76baf4` / `ab3dddf7`). The hook, the provider registry or rung 2
+    /// re-key it once the harness runs. `insert_resumed_record` deliberately
+    /// does NOT pre-stamp the pin: the confirm would then compare it with
+    /// itself and queue nothing. `NotFound` registers fresh WITH the pin
+    /// (confirmed or not, as a fresh register does), so its `Started` row
     /// already carries it.
     ///
     /// The session's tenant is UNDECIDED here (the machine pin fills a missing
@@ -2010,7 +2053,7 @@ impl SessionRegistry {
         self: &Arc<Self>,
         persisted_id: Uuid,
         intent: Intent,
-        pinned: Option<String>,
+        pinned: Option<ResumePin>,
     ) -> Result<Uuid, SessionError> {
         self.resume_external_decided(persisted_id, intent, pinned, None)
             .await
@@ -2034,8 +2077,8 @@ impl SessionRegistry {
     /// - `Some(Undetermined)` — the tenant could not be established NOW: the
     ///   persisted row is resumed optimistically WITHOUT the probe, the arm an
     ///   unreachable coord takes (persisted id kept, record re-inserted with no
-    ///   tenant stamped, re-keyed to `pinned`), so a transient never mints a
-    ///   duplicate row.
+    ///   tenant stamped, re-keyed to a confirmed `pinned`), so a transient
+    ///   never mints a duplicate row.
     /// - `Some(Stated(t))` and the probe answers `Found(Some(r))` with
     ///   `r != t` — the row is RE-HOMED: a fresh row under `t` replaces it, and
     ///   its id is returned for the pane store to persist. The probe has just
@@ -2047,7 +2090,7 @@ impl SessionRegistry {
         self: &Arc<Self>,
         persisted_id: Uuid,
         intent: Intent,
-        pinned: Option<String>,
+        pinned: Option<ResumePin>,
         decided_tenant: Option<NewSessionTenant>,
     ) -> Result<Uuid, SessionError> {
         intent.validate()?;
@@ -2073,7 +2116,7 @@ impl SessionRegistry {
                 return self.register_external_with_lineage_decided(
                     intent,
                     None,
-                    pinned,
+                    pinned.map(ResumePin::into_id),
                     decided_tenant,
                 );
             }
@@ -2084,7 +2127,7 @@ impl SessionRegistry {
                     decided_tenant = ?decided_tenant,
                     "session: resuming the persisted coord row without the probe ({reason})"
                 );
-                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_ref());
                 return Ok(persisted_id);
             }
             ResumeDisposition::Resume => {}
@@ -2116,7 +2159,7 @@ impl SessionRegistry {
                     return self.register_external_with_lineage_decided(
                         intent,
                         None,
-                        pinned,
+                        pinned.map(ResumePin::into_id),
                         decided_tenant,
                     );
                 }
@@ -2143,7 +2186,7 @@ impl SessionRegistry {
                     row_tenant_observed = row_tenant.is_some(),
                     "session: resumed existing coord session (PATCH 2xx)"
                 );
-                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_ref());
                 Ok(persisted_id)
             }
             ResumeProbe::NotFound => {
@@ -2151,7 +2194,12 @@ impl SessionRegistry {
                     session = %persisted_id,
                     "session: persisted coord session gone (404) — registering fresh"
                 );
-                self.register_external_with_lineage_decided(intent, None, pinned, decided_tenant)
+                self.register_external_with_lineage_decided(
+                    intent,
+                    None,
+                    pinned.map(ResumePin::into_id),
+                    decided_tenant,
+                )
             }
             ResumeProbe::Unreachable => {
                 // Optimistic resume — coord is down, not the row. Re-use the
@@ -2161,7 +2209,7 @@ impl SessionRegistry {
                     session = %persisted_id,
                     "session: coord unreachable during resume — resuming optimistically, drain loop will retry"
                 );
-                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_ref());
                 Ok(persisted_id)
             }
             ResumeProbe::Refused(status) => {
@@ -2177,23 +2225,35 @@ impl SessionRegistry {
                     "session: coord REFUSED the resume probe's credential — resuming optimistically; \
                      the row's existence and tenant are unconfirmed"
                 );
-                self.rekey_resumed_to_pin(persisted_id, pinned.as_deref());
+                self.rekey_resumed_to_pin(persisted_id, pinned.as_ref());
                 Ok(persisted_id)
             }
         }
     }
 
-    /// Re-key a just-resumed row to the pane's current pin through the seam
+    /// Re-key a just-resumed row to the pane's CONFIRMED pin through the seam
     /// (`source=r2_resume`). `None` (the terminal vanished before its pin was
-    /// read) re-keys nothing.
-    fn rekey_resumed_to_pin(&self, persisted_id: Uuid, pinned: Option<&str>) {
-        if let Some(pin) = pinned {
-            coord_identity::confirm_for_session(
-                self,
-                persisted_id,
-                pin,
-                coord_identity::RekeySource::R2Resume,
-            );
+    /// read) and an UNCONFIRMED pin re-key nothing — see [`ResumePin`].
+    fn rekey_resumed_to_pin(&self, persisted_id: Uuid, pinned: Option<&ResumePin>) {
+        let Some(pin) = pinned else {
+            return;
+        };
+        match pin.confirmed() {
+            Some(confirmed) => {
+                coord_identity::confirm_for_session(
+                    self,
+                    persisted_id,
+                    confirmed,
+                    coord_identity::RekeySource::R2Resume,
+                );
+            }
+            None => tracing::debug!(
+                session = %persisted_id,
+                pinned = ?pin,
+                "session: resumed row NOT re-keyed to the spawn pin — no harness evidence \
+                 confirms the pane runs it (a typed `claude --resume` keeps its own id); \
+                 the hook / provider registry / rung 2 re-key it once the harness runs"
+            ),
         }
     }
 
