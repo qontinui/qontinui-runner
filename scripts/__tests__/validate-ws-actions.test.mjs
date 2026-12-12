@@ -13,6 +13,7 @@
 //   (b) handlers declared `pub(crate) async fn` / `pub async fn`
 //   (c) a `/// METHOD /path` line followed by further `///` lines
 //   (d) the CLI's missing-handler check seeing the (a) sites
+//   (e) a handler with several dispatch arms (one row per distinct action)
 // The fixtures carry a `.txt` suffix so no repo hook treats them as Rust or TS.
 
 import test from "node:test";
@@ -114,6 +115,53 @@ test("a handler with no dispatch site does not borrow the next handler's", () =>
   // dispatch site; the body scan must stop at that signature.
   assert.equal(routeFor("handle_ipc_only"), undefined);
   assert.ok(!extractRouteTable(SDK_SRC).some((r) => r.action === "undocumentedAction"));
+});
+
+test("(e) a handler with several dispatch arms yields one row per distinct action", () => {
+  // Shape of handle_element_state since runner 734ee33a1: the projection arm
+  // dispatches first, the default arm second, and an arm may repeat an action.
+  // Pairing only the FIRST dispatch site dropped the default arm's action.
+  const src = `
+/// GET /ui-bridge/sdk/two-arm/:id — (e) projection arm then default arm
+async fn handle_two_arm(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
+    if projection.is_some() {
+        dispatch_app_request_typed(
+            &state,
+            "secondArmAction",
+            json!({}),
+            Method::GET,
+            "/two-arm",
+            None,
+        )
+        .await
+    } else if fallback {
+        dispatch_app_request(&state, "secondArmAction", json!({}), Method::GET, "/two-arm", None).await
+    } else {
+        dispatch_app_request_typed(
+            &state,
+            "firstArmAction",
+            json!({}),
+            Method::GET,
+            "/two-arm",
+            None,
+        )
+        .await
+    }
+}
+
+async fn handle_after(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
+    dispatch_app_request(&state, "afterAction", json!({}), Method::GET, "/after", None).await
+}
+`;
+  const rows = extractRouteTable(src);
+  assert.deepEqual(
+    rows.map((r) => [r.action, r.handler, `${r.method} ${r.path}`]),
+    [
+      ["firstArmAction", "handle_two_arm", "GET /ui-bridge/sdk/two-arm/:id"],
+      ["secondArmAction", "handle_two_arm", "GET /ui-bridge/sdk/two-arm/:id"],
+    ],
+  );
+  assert.ok(rows.every((r) => r.desc === "(e) projection arm then default arm"));
 });
 
 test("doc header names the workspace-relative regenerate path", () => {
