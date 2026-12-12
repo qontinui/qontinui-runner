@@ -6,8 +6,9 @@ and ``QontinuiExecutor.start_execution`` used to append debug lines under
 ``tempfile.gettempdir()`` / ``$TEMP`` on every call; ``emit_tree_event`` did so with
 no try/except, so a read-only temp dir raised out of the event path.
 
-These tests run in the python-executor-command-table CI job, whose venv holds only
-pytest, numpy and Pillow, so they import nothing heavy:
+These tests run in the python-executor-command-table CI job. They import nothing
+heavy, so they need neither the qontinui library nor a display, even though that
+job's venv now holds both for tests/test_event_translator_paths.py:
 
 - ``event_manager`` is stdlib-only and is loaded by path as is (no ``sys.path``
   change);
