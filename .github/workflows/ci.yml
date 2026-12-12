@@ -547,6 +547,31 @@ jobs:
         run: python3 -I src-tauri/src/plan_workunit_adapter/census/extract_repos_census.py --self-test
         shell: bash
 
+      # The CI-integrity guard decides whether a gating-workflow change is
+      # honest, so a bug in it either reinstates the operator bottleneck it
+      # replaced or -- much worse -- lets a gate be removed silently. It needs
+      # no runner and no network: the run-block is extracted from the live
+      # workflow and driven against a stubbed `gh`. ubuntu only (the guard runs
+      # on ubuntu-latest); ~2s. It needs only bash, git, python3 and PyYAML, so
+      # it sits right after checkout, beside the step above, and a red here
+      # reports in seconds instead of after the Rust build and the Tauri build
+      # it used to follow (plan
+      # 2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer,
+      # D2(a)). That puts it AHEAD of the self-hosted package check, which is
+      # what names a pool host missing python3-yaml; the probe line below
+      # names that host fault here, instead of letting it surface as a bare
+      # ModuleNotFoundError inside the guard's own scenarios.
+      - name: CI-integrity guard policy
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || {
+            echo "::error title=self-hosted host not provisioned::python3 cannot import yaml (install python3-yaml on this host). The HOST is at fault, not this change."
+            exit 1
+          }
+          bash scripts/tests/ci-integrity/run-scenarios.sh
+          python3 scripts/tests/ci-integrity/test-surface.py
+        shell: bash
+
       # SELF-HOSTED ONLY (the `route` job above put the ubuntu leg on the
       # pool). Two things a hosted VM gets for free and a persistent host does
       # not:
@@ -2302,19 +2327,6 @@ jobs:
       - name: Contract-smoke summary invariants (PS 5.1)
         if: matrix.platform == 'windows-latest'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-smoke-summary.ps1
-        shell: bash
-
-      # The CI-integrity guard decides whether a gating-workflow change is
-      # honest, so a bug in it either reinstates the operator bottleneck it
-      # replaced or -- much worse -- lets a gate be removed silently. It needs
-      # no runner and no network: the run-block is extracted from the live
-      # workflow and driven against a stubbed `gh`. ubuntu only (the guard runs
-      # on ubuntu-latest); ~2s.
-      - name: CI-integrity guard policy
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          bash scripts/tests/ci-integrity/run-scenarios.sh
-          python3 scripts/tests/ci-integrity/test-surface.py
         shell: bash
 
       - name: SDK↔runner contract smoke (direct-exe)
