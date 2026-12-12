@@ -418,11 +418,12 @@ fn pick_from_highest_expected<'a>(
 /// [`BURST_CAP`] handoffs inside [`BURST_WINDOW`], or, once every usable
 /// target is at the cap, the least-loaded ones — so a burst round-robins
 /// rather than strands. Traffic under the cap is unaffected.
+///
+/// `exclude_dir` (the session's own account) is excluded as a PATH
+/// ([`migration_candidates`]), not as a string, so a source spelled
+/// differently from its roster entry is never picked as its own target.
 pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
-    let all_dirs: Vec<String> = settings::get_claude_config_dirs()
-        .into_iter()
-        .filter(|d| d != exclude_dir)
-        .collect();
+    let all_dirs = migration_candidates(settings::get_claude_config_dirs(), exclude_dir);
 
     let mut ledger = HANDOFFS.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -469,6 +470,21 @@ pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
         ledger.push_back((now, dir.clone()));
     }
     chosen
+}
+
+/// Pure: the roster minus every entry naming the same account as
+/// `exclude_dir`, compared as paths
+/// ([`crate::terminal::migration_identity::same_config_dir`] — the comparison
+/// `account_migration::target_is_current_account` refuses with). A string
+/// compare let an auto-pick name the source account under another spelling
+/// (a trailing slash, `\` vs `/`, letter case on Windows), which both
+/// migration doors then refused instead of picking another account (round-20
+/// review A6).
+fn migration_candidates(roster: Vec<String>, exclude_dir: &str) -> Vec<String> {
+    roster
+        .into_iter()
+        .filter(|d| !crate::terminal::migration_identity::same_config_dir(d, exclude_dir))
+        .collect()
 }
 
 /// The strategy half of [`pick_migration_target`], free of globals: `under`
@@ -866,6 +882,36 @@ mod tests {
     use super::super::config::{record_account_usage, usage_rank, PaceRank};
     use super::*;
     use std::time::Duration;
+
+    /// Round-20 A6: the migration target pick excludes the source ACCOUNT, not
+    /// the source string — another spelling of the same dir (a trailing
+    /// slash, a `.` segment) is excluded too, so neither migration door ever
+    /// receives a same-account pick to refuse. Other accounts stay.
+    ///
+    /// Mutation check: restoring the string compare (`d != exclude_dir`)
+    /// keeps `.claude-a` and fails the first assertion.
+    #[test]
+    fn the_migration_pick_excludes_the_source_under_any_spelling() {
+        let roster = || {
+            vec![
+                "C:/claude/.claude-a".to_string(),
+                "C:/claude/.claude-b".to_string(),
+            ]
+        };
+        assert_eq!(
+            migration_candidates(roster(), "C:/claude/./.claude-a/"),
+            vec!["C:/claude/.claude-b".to_string()]
+        );
+        assert_eq!(
+            migration_candidates(roster(), "C:/claude/.claude-a"),
+            vec!["C:/claude/.claude-b".to_string()]
+        );
+        assert_eq!(
+            migration_candidates(roster(), "C:/claude/.claude-c"),
+            roster(),
+            "an unrelated source excludes nothing"
+        );
+    }
 
     fn ranked_under_pace(rows: &[(&str, f64, f64)]) -> Vec<UnderPace> {
         let mut v: Vec<UnderPace> = rows

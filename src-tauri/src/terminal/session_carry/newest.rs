@@ -515,6 +515,9 @@ pub(super) fn keep_destination(
         main: MainCarry::Present,
         src_session_dir: session_dir_path.clone(),
         dst_session_dir: session_dir_path,
+        // Nothing was copied, so which source lines are new is UNKNOWN and
+        // the tail rescue rescues nothing (as for `MainCarry::Present`).
+        transcript_offset: None,
         session_dir,
         files,
         subagents,

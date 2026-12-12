@@ -238,14 +238,14 @@ async fn a_carried_stop_is_left_to_a_recent_migration_and_continued_after() {
     assert_eq!(
         env.calls().parks,
         vec![(
-            NOW - 60_000 + 300_000 + 120_000,
+            NOW - 60_000 + crate::terminal::limit_reset::MIGRATION_NUDGE_WINDOW_MS + 120_000,
             ParkReason::MigrationNudgeWait
         )]
     );
 
     // Past the nudge window the transcript says the nudge never landed.
     let mut late = Fake::new(LimitStopRead::Stopped(stop(Some(NOW + 86_400_000))));
-    late.migrated_at = Some(NOW - 300_001);
+    late.migrated_at = Some(NOW - crate::terminal::limit_reset::MIGRATION_NUDGE_WINDOW_MS - 1);
     run_hint(&late, SRC).await;
     assert_eq!(late.calls().continued.len(), 1);
 }

@@ -215,6 +215,42 @@ pub fn adoption_pending(terminal_id: &str) -> bool {
         .contains(terminal_id)
 }
 
+/// Every terminal id a PTY holder may still be live on without the terminal
+/// manager listing it yet: the census's HELD panes (and those kept held until
+/// the settle) plus every id whose adoption is pending, in the sweep or the
+/// background retry. `None` while the sweep is running and its census is not
+/// in — then any record's terminal may be a holder pane about to be adopted,
+/// so no terminal can be called gone.
+///
+/// Read the sweep state FIRST, then the pending set: a pane leaves `held`
+/// only after its adoption ends, by which point it is either in the manager
+/// (adopted — the caller reads the manager after this) or still pending (the
+/// retry took it over), so a reader in that order never misses one. Part of
+/// [`super::manager::TerminalManager::rebind_live_terminal_ids`].
+pub fn live_holder_terminal_ids() -> Option<Vec<String>> {
+    let mut ids: Vec<String> = {
+        let s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        match s.phase {
+            Phase::Running => {
+                let held = s.held.as_ref()?;
+                held.iter()
+                    .chain(s.held_until_settle.iter())
+                    .cloned()
+                    .collect()
+            }
+            Phase::NotStarted | Phase::Settled => Vec::new(),
+        }
+    };
+    ids.extend(
+        ADOPTION_PENDING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned(),
+    );
+    Some(ids)
+}
+
 fn set_adoption_pending(terminal_id: &str, pending: bool) {
     let mut set = ADOPTION_PENDING.lock().unwrap_or_else(|p| p.into_inner());
     if pending {
@@ -1333,6 +1369,53 @@ mod tests {
             None,
             "a record still pointing at a dead terminal is not another host"
         );
+    }
+
+    /// Review r2 A1 (#3519): the session binder's live set — the one builder
+    /// both owners of a dead-pane eviction read — names a holder pane the
+    /// boot sweep holds or is still adopting, and a pane being built, though
+    /// the manager lists neither; before the census it is UNKNOWN (`None`), so
+    /// no terminal can be called gone. A record on any of them is therefore
+    /// never evicted as "on a gone pane".
+    ///
+    /// Mutation checks: dropping the pending-set read from
+    /// `live_holder_terminal_ids` loses `t-r2-pending`; returning `Some` before
+    /// the census fails the first assertion; dropping `in_flight_ids` from
+    /// `rebind_live_terminal_ids` loses `t-r2-building`.
+    #[test]
+    fn the_rebind_live_set_names_held_adopting_and_in_flight_panes() {
+        let _serial = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let manager = TerminalManager::new();
+        manager.mark_in_flight_for_test("t-r2-building");
+
+        set_phase(Phase::Running);
+        assert_eq!(live_holder_terminal_ids(), None, "census not in: unknown");
+        assert_eq!(manager.rebind_live_terminal_ids(), None);
+
+        publish_held(["t-r2-held".to_string()]);
+        set_adoption_pending("t-r2-pending", true);
+        let live = manager.rebind_live_terminal_ids().expect("census in");
+        for id in ["t-r2-held", "t-r2-pending", "t-r2-building"] {
+            assert!(live.contains(id), "{id} missing from {live:?}");
+        }
+        assert!(
+            crate::session::reconcile::identity_repair::is_gone_terminal(Some(&live), "t-r2-gone"),
+            "an id none of them names is gone"
+        );
+        for id in ["t-r2-held", "t-r2-pending", "t-r2-building"] {
+            assert!(
+                !crate::session::reconcile::identity_repair::is_gone_terminal(Some(&live), id),
+                "{id}"
+            );
+        }
+
+        // Settled: a background retry's pending pane is still named.
+        set_phase(Phase::Settled);
+        let live = manager.rebind_live_terminal_ids().expect("settled");
+        assert!(live.contains("t-r2-pending"));
+        assert!(!live.contains("t-r2-held"), "a settled sweep holds nothing");
+        set_adoption_pending("t-r2-pending", false);
+        set_phase(Phase::NotStarted);
     }
 
     /// Review round 4, M1: the census publishes the held panes; the restore
