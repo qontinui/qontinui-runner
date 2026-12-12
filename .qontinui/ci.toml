@@ -5,8 +5,8 @@
 # .github/workflows/ci.yml's `test` job. When ci.yml's gates change, update
 # this file in the same PR. Step order matches ci.yml: the frontend build
 # must precede every COMPILING cargo step (tauri::generate_context! reads
-# ../dist at compile time), and lint/typecheck fail fast before paying for
-# the build. What this lane runs differently from `test (windows-latest)`,
+# ../dist at compile time), and lint fails fast before paying for the build
+# (the typecheck is `pnpm run build`'s own `tsc`). What this lane runs differently from `test (windows-latest)`,
 # and why, is enumerated in the STEP PARITY block above [[steps]] — a gap
 # not listed there is drift, not a decision.
 #
@@ -319,20 +319,17 @@ name = "frontend-lint"
 command = ["pnpm", "run", "lint"]
 
 [[steps]]
-# ci.yml "Verify component-action effect fixture" — node-only, sub-second,
-# placed before typecheck exactly as ci.yml places it.
+# ci.yml "Verify component-action effect fixture" — node-only, sub-second.
 name = "effect-fixture-check"
 command = ["pnpm", "run", "effect:fixture:check"]
-
-[[steps]]
-name = "frontend-typecheck"
-command = ["pnpm", "run", "typecheck"]
 
 [[steps]]
 name = "frontend-test"
 command = ["pnpm", "test"]
 
 [[steps]]
+# `pnpm run build` is `tsc && vite build`, so it is this lane's typecheck too,
+# as on ci.yml's windows leg (whose separate typecheck step was removed).
 name = "frontend-build"
 command = ["pnpm", "run", "build"]
 
