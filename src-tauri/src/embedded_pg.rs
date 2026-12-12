@@ -1138,6 +1138,11 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
 /// is read from the file rather than written down here, where it went stale.
 const CANONICAL_SCHEMA: &str = include_str!("../schema.pg.sql.generated");
 
+/// The bundled canonical schema dump, exported for
+/// `database::pg::atlas_managed_provision`, which reads only its
+/// `atlas_managed` objects to create a table an older cluster lacks.
+pub static CANONICAL_SCHEMA_SQL: &str = CANONICAL_SCHEMA;
+
 /// How [`canonical_schema_sql`] renders the dump's `public.vector(N)` columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VectorColumns {
@@ -1234,7 +1239,7 @@ fn is_trigram_index(line: &str) -> bool {
 ///
 /// Applied whenever [`schema_applied`] reports the schema missing (fresh
 /// database, or a prior apply that crashed/rolled back).
-async fn apply_canonical_schema(url: &str) -> Result<(), String> {
+pub(crate) async fn apply_canonical_schema(url: &str) -> Result<(), String> {
     apply_schema_sql(
         url,
         &canonical_schema_sql(VectorColumns::Bytea),
