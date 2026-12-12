@@ -1865,6 +1865,23 @@ pub async fn run_unified_workflow(
                 result.successful_steps, result.total_steps
             );
 
+            // D1: an automation run's `spec_check` steps write the
+            // `workflow_verification_phase_results` row coord's spec-drift
+            // watcher and the runner's recap/specs readers read.
+            if let Err(e) =
+                crate::step_executor::spec_check_phase_result::record_spec_check_phase_result(
+                    &*app_state.pg_db,
+                    &execution_id,
+                    &result.steps,
+                )
+                .await
+            {
+                warn!(
+                    "Failed to write spec_check phase result for {}: {}",
+                    execution_id, e
+                );
+            }
+
             if result.success {
                 let complete_err = app_state.pg_db.complete_task_run(&execution_id).await.err();
                 if let Some(e) = complete_err {
@@ -2415,6 +2432,21 @@ pub async fn execute_inline_workflow(
         "Inline workflow '{}' completed: {} of {} steps succeeded",
         workflow.name, result.successful_steps, result.total_steps
     );
+
+    // D1: see `run_unified_workflow` — the inline automation run writes its
+    // `spec_check` phase-result row the same way.
+    if let Err(e) = crate::step_executor::spec_check_phase_result::record_spec_check_phase_result(
+        &*state.app_state.pg_db,
+        &execution_id,
+        &result.steps,
+    )
+    .await
+    {
+        warn!(
+            "Failed to write spec_check phase result for {}: {}",
+            execution_id, e
+        );
+    }
 
     // Update task_run status
     if result.success {
