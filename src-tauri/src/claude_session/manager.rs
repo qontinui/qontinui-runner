@@ -57,6 +57,25 @@ impl SessionManager {
             .and_then(|guard| guard.get(task_run_id).cloned())
     }
 
+    /// Whether a live session is registered under `task_run_id`: one that is
+    /// neither closing nor closed.
+    ///
+    /// The run ledger keys a session's run by this id, so a live holder is the
+    /// session whose own exit ends that run, and nothing else may end it. Two
+    /// callers ask before they end something on the holder's behalf: a
+    /// process-exit waiter, before it ends the run (a rate-limit restart's
+    /// successor holds the id, and so does the session a refused duplicate
+    /// resume lost it to), and a failed resume, before it ends the coord
+    /// registration.
+    ///
+    /// A point-in-time read. An unreadable table (a poisoned lock) reads as no
+    /// holder, which answers "end": that can under-count a live session, and
+    /// can never leave a run open that nothing would close.
+    pub fn holds_live_session(&self, task_run_id: &str) -> bool {
+        self.get(task_run_id)
+            .is_some_and(|session| session.state().is_active())
+    }
+
     /// Remove and return a session.
     pub fn remove(&self, task_run_id: &str) -> Option<Arc<ClaudeSession>> {
         let removed = self
@@ -514,6 +533,36 @@ impl std::fmt::Debug for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No session under the id: nothing holds it, so a failed resume or an
+    /// exiting process may end the run.
+    ///
+    /// Not covered: the arm that answers `true` (a live session registered
+    /// under the id) and the one that answers `false` for a closed one. A
+    /// `ClaudeSession` needs a live CLI to construct, and no test builds one
+    /// without it; the liveness rule itself is `SessionState::is_active`.
+    #[test]
+    fn an_empty_table_holds_no_live_session() {
+        assert!(!SessionManager::new().holds_live_session("absent-task-run"));
+    }
+
+    /// A panicking lock holder poisons the table. The lookup runs on
+    /// process-exit waiter threads and in the resume loop, so it must read
+    /// that as no holder and not panic.
+    #[test]
+    fn a_poisoned_table_holds_no_live_session() {
+        let manager = Arc::new(SessionManager::new());
+        let poisoner = Arc::clone(&manager);
+        let panicked = std::thread::spawn(move || {
+            let _guard = poisoner.sessions.lock().expect("lock the table");
+            panic!("poison the session table");
+        })
+        .join();
+        assert!(panicked.is_err(), "the poisoning thread panicked");
+        assert!(manager.sessions.lock().is_err(), "the table is poisoned");
+
+        assert!(!manager.holds_live_session("any-task-run"));
+    }
 
     fn candidate(task_run_id: &str, path: &str, parked: bool) -> WorkdirCandidate {
         WorkdirCandidate {
