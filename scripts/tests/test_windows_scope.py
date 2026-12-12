@@ -441,6 +441,98 @@ class Replay(Base):
         self.assertNotEqual(a, ws.rules_version(SCRIPT, other))
 
 
+class ReviewRegressions(Base):
+    """Cases from the pre-PR review of R19 (each was a wrong `defer`)."""
+
+    def test_rustfmt_wrapped_cfg_is_r1(self):
+        h = self.candidate({"src-tauri/src/plain.rs":
+                            "#[cfg(any(\n    target_os = \"macos\",\n    target_os = \"windows\"\n))]\npub fn a() {}\n"})
+        rec, d = self.run_gather(self.healthy(h))
+        self.assertEqual(d["decision"], "run")
+        self.assertIn("R1", rec["diff"]["paths"][0]["rules"])
+
+    def test_windows_crate_path_is_r1(self):
+        h = self.candidate({"src-tauri/src/plain.rs": "use windows::Win32::Foundation::HWND;\n"})
+        rec, d = self.run_gather(self.healthy(h))
+        self.assertEqual(d["decision"], "run")
+        self.assertIn("R1", rec["diff"]["paths"][0]["rules"])
+
+    def test_nested_cargo_config_is_r3(self):
+        h = self.candidate({"src-tauri/.cargo/config.toml": "[build]\n"})
+        rec, d = self.run_gather(self.healthy(h))
+        self.assertEqual(d["decision"], "run")
+        self.assertTrue(any(r.startswith("R3") for r in rec["diff"]["paths"][0]["rules"]))
+
+    def test_file_inside_an_auth_directory_is_r4(self):
+        h = self.candidate({"src/auth/session.ts": "export {};\n"})
+        rec, d = self.run_gather(self.healthy(h))
+        self.assertEqual(d["decision"], "run")
+        self.assertTrue(any(r.startswith("R4") for r in rec["diff"]["paths"][0]["rules"]))
+
+    def test_an_earlier_red_run_of_a_repushed_sha_suspends(self):
+        h = self.candidate({"docs/readme.md": "changed\n"})
+        r = routes({self.m["m1"]: OK, self.m["m0"]: OK}, h)
+        runs = r[f"/repos/{REPO}/actions/workflows/ci.yml/runs"]["workflow_runs"]
+        runs.append({"id": 999, "head_sha": self.m["m1"]})  # older run, same sha
+        r[f"/repos/{REPO}/actions/runs/999/jobs"] = {
+            "jobs": [{"name": LEG, "status": "completed", "conclusion": "failure"}]}
+        _, d = self.run_gather(FakeApi(r))
+        self.assertEqual(d["decision"], "run")
+        self.assertIn("backstop suspended", d["reasons"][0])
+
+    def test_truncated_job_list_runs(self):
+        h = self.candidate({"docs/readme.md": "changed\n"})
+        r = routes({self.m["m1"]: OK, self.m["m0"]: OK}, h)
+        for k, v in r.items():
+            if k.endswith("/jobs"):
+                v["total_count"] = 1000
+        _, d = self.run_gather(FakeApi(r))
+        self.assertEqual(d["decision"], "run")
+        self.assertIn("truncated", d["reasons"][0])
+
+    def test_manifest_notice_escaping_round_trips(self):
+        h = self.candidate({"docs/readme.md": "changed\n"})
+        rec, d = self.run_gather(self.healthy(h))
+        rec["note"] = "50% done\r\n::error::injected"
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ws.emit(ws.manifest(rec, d), {})
+        out = buf.getvalue().splitlines()
+        self.assertEqual(len(out), 1, out)
+        body = out[0].split("::", 2)[2]
+        decoded = body.replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+        self.assertEqual(json.loads(decoded)["record"]["note"], rec["note"])
+
+
+class ModuleGate(unittest.TestCase):
+    def test_wrapped_attribute_gates(self):
+        text = ("#[cfg(all(\n    target_os = \"windows\",\n    not(feature = \"x\")\n))]\nmod imp;\n")
+        self.assertTrue(ws._module_decl_gated(text, "imp"))
+
+    def test_wrapped_attribute_last_item_without_comma_gates(self):
+        text = ("use a::b;\n#[cfg(any(\n    target_os = \"macos\",\n    target_os = \"windows\"\n))]\n"
+                "/// docs\npub mod imp;\n")
+        self.assertTrue(ws._module_decl_gated(text, "imp"))
+
+    def test_cfg_if_block_gates(self):
+        text = "cfg_if::cfg_if! {\n    if #[cfg(windows)] {\n        mod imp;\n    }\n}\n"
+        self.assertTrue(ws._module_decl_gated(text, "imp"))
+
+    def test_plain_module_after_gated_item_is_ungated(self):
+        text = "#[cfg(windows)]\nmod w;\n#[derive(Debug)]\npub mod plain;\n"
+        self.assertFalse(ws._module_decl_gated(text, "plain"))
+        self.assertTrue(ws._module_decl_gated(text, "w"))
+
+    def test_module_after_closed_cfg_if_is_ungated(self):
+        text = "cfg_if::cfg_if! {\n    if #[cfg(windows)] {\n        mod imp;\n    }\n}\nmod plain;\n"
+        self.assertFalse(ws._module_decl_gated(text, "plain"))
+
+    def test_undeclared_module_is_none(self):
+        self.assertIsNone(ws._module_decl_gated("mod other;\n", "imp"))
+
+
 class Globs(unittest.TestCase):
     def test_glob_semantics(self):
         rx = ws.glob_rx

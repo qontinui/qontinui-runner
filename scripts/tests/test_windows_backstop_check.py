@@ -124,6 +124,16 @@ class BackstopCheck(unittest.TestCase):
         self.assertEqual(w["g"], self.m["m1"])
         self.assertEqual(w["lands"], [self.l2, self.l1])
 
+    def test_consecutive_windows_only_reds_without_deferral_are_ordinary(self):
+        # l1's own main push was already a Windows-only red; G is m1 behind it.
+        r = t.routes({self.l1: [("completed", "failure")], self.m["m1"]: OK, self.m["m0"]: OK},
+                     self.l2)
+        r.update(manifest_routes(self.l1, "run", 1))
+        r.update(no_manifest(self.l2))
+        code, level, msg = self.check(r)
+        self.assertEqual((code, level), (0, "notice"), msg)
+        self.assertIn("ordinary red main", msg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

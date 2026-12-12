@@ -2475,6 +2475,21 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
             }
         }
     }
+    let scope_run: String = job_steps(&doc, "windows-scope")
+        .iter()
+        .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))
+        .collect();
+    for needle in [
+        "git show refs/remotes/origin/main:scripts/ci/windows_scope.py",
+        "git show refs/remotes/origin/main:scripts/ci/windows-relevance.toml",
+        "DEFERRAL_MODE=shadow python3 -I scripts/ci/windows_scope.py",
+    ] {
+        assert!(
+            scope_run.contains(needle),
+            "`windows-scope` must judge a candidate with MAIN's selector (or its own in shadow \
+             only): missing `{needle}`"
+        );
+    }
     let selftest: Vec<String> = job_steps(&doc, "windows-deferral-selftest")
         .iter()
         .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))

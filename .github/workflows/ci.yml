@@ -2832,7 +2832,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           DEFERRAL_MODE: ${{ vars.RUNNER_CI_WINDOWS_CANDIDATE_DEFERRAL }}
-        run: python3 -I scripts/ci/windows_scope.py
+        # The selector that judges a candidate is MAIN's copy, never the
+        # candidate's: a candidate that edits the selector or its rules is
+        # judged by the rules it is changing only if it runs its own copy.
+        # Until the selector is on main, the candidate's copy runs with the
+        # mode forced to shadow, so its decision is always `run`.
+        run: |
+          d="$RUNNER_TEMP/windows-scope-main"
+          mkdir -p "$d"
+          if git show refs/remotes/origin/main:scripts/ci/windows_scope.py >"$d/windows_scope.py" 2>/dev/null \
+            && git show refs/remotes/origin/main:scripts/ci/windows-relevance.toml >"$d/windows-relevance.toml" 2>/dev/null; then
+            python3 -I "$d/windows_scope.py" --rules "$d/windows-relevance.toml"
+          else
+            echo "::notice title=windows-scope::the selector is not on main yet; running this candidate's copy in shadow"
+            DEFERRAL_MODE=shadow python3 -I scripts/ci/windows_scope.py
+          fi
 
   # Hermetic self-tests of the deferral selector and the main backstop check
   # (R19, Phases 1-2). Their own job on the light lane because they need
