@@ -36,6 +36,12 @@
 //! 3. An unstamped file in a skill takes its `SKILL.md`'s stamp: `canonical`
 //!    → its blob must equal qontinui-claude-config at `canonical_sha`;
 //!    `builtin` → the runner checkout at the build's sha. A mismatch is `U`.
+//!    Runner-only, before that: a `builtin` helper byte-equal to the file this
+//!    binary embeds at that skill path ([`crate::fleet_skills::embedded_skills`],
+//!    exactly what the provisioner writes there) is residue with no checkout
+//!    at all — the bytes exist outside this tree, in the binary. Anything else
+//!    (different bytes, a path the binary does not provision) falls through to
+//!    the checkout rule, so a session-added or edited helper is never residue.
 //! 4. An unstamped agent def equal to qontinui-claude-config `origin/main`, its
 //!    checkout's copy, or a version `origin/main` held there and replaced, is
 //!    residue; otherwise `K` (both references move).
@@ -119,15 +125,31 @@ pub(crate) struct ServedRefs {
     pub ccfg: Option<PathBuf>,
     /// The qontinui-runner checkout (where a builtin stamp's build sha is read).
     pub runner: Option<PathBuf>,
+    /// The builtin skills this binary embeds, as the provisioner writes them
+    /// for a `source=builtin` skill. Lets a builtin helper be judged with no
+    /// reference checkout (every end-user box); empty means "judge against the
+    /// checkouts only".
+    pub builtin: Vec<crate::agent_skills::ResolvedSkill>,
 }
 
 impl ServedRefs {
-    /// The two checkouts under a workspace root, as the fleet lays them out.
+    /// The two checkouts under a workspace root, as the fleet lays them out,
+    /// plus this binary's own embedded builtin skills.
     pub(crate) fn under(workspace_root: Option<&Path>) -> Self {
         Self {
             ccfg: workspace_root.map(|w| w.join("qontinui-claude-config")),
             runner: workspace_root.map(|w| w.join("qontinui-runner")),
+            builtin: crate::fleet_skills::embedded_skills(),
         }
+    }
+
+    /// The bytes this binary provisions at `<rest>` of builtin skill `name`.
+    fn builtin_file(&self, name: &str, rest: &str) -> Option<&[u8]> {
+        self.builtin
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.files.get(rest))
+            .map(|text| text.as_bytes())
     }
 }
 
@@ -932,6 +954,17 @@ impl<'a> Classifier<'a> {
                                 ),
                             );
                         } else if source == "builtin" {
+                            // The exact bytes this binary writes at this
+                            // path: residue with no checkout needed. Not a
+                            // path rule — different bytes, or a path the
+                            // binary does not provision, fall through.
+                            let refs = self.refs;
+                            if let Some(ours) = refs.builtin_file(name, rest) {
+                                if self.whole(rel).is_some_and(|have| have == ours) {
+                                    verdict.insert(rel.clone(), Verdict::Residue);
+                                    continue;
+                                }
+                            }
                             match BUILD.captures(&fields["runner_build"]) {
                                 Some(c) => {
                                     let sha = c
