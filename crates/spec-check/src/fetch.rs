@@ -75,8 +75,10 @@ pub fn wrap_snapshot(
 }
 
 /// [`wrap_snapshot`] with the canonical hasher injected — the seam that lets
-/// a test exercise a hasher refusal, which no `serde_json::Value` can provoke
-/// from today's `canonical_hash`.
+/// a test force a hasher refusal deterministically. The production hasher
+/// does refuse real input (an integer beyond ±2^53-1 is `UnsafeInteger`; see
+/// `wrap_snapshot_hash_is_absent_past_the_safe_integer_bound`), so the seam is
+/// for determinism, not because a refusal is unreachable.
 pub(crate) fn wrap_snapshot_with_hasher<H>(
     raw: serde_json::Value,
     app_id: String,
@@ -122,9 +124,10 @@ where
 /// passing `qontinui_types::canonical_hash::canonical_hash` in production.
 /// `snapshot_id` is carried on the refusal's warn! line for correlation.
 ///
-/// The hasher is a parameter, and the function public, so callers can inject
-/// a refusal in their own tests: today's `canonical_hash` cannot refuse any
-/// `serde_json::Value`.
+/// The hasher is a parameter, and the function public, so callers can force a
+/// refusal in their own tests without constructing one. The production
+/// `canonical_hash` refuses a `serde_json::Value` holding an integer beyond
+/// ±2^53-1 (`UnsafeInteger`), and NaN/infinity where a type can carry them.
 pub fn snapshot_telemetry_hash_with<H>(
     value: &serde_json::Value,
     snapshot_id: &str,
@@ -371,8 +374,9 @@ mod tests {
 
     #[test]
     fn hasher_refusal_still_wraps_with_snapshot_hash_absent() {
-        // Today's canonical_hash never refuses a serde_json::Value (it holds
-        // no NaN/inf), so the refusal is injected through the hasher seam.
+        // The refusal is injected through the hasher seam for determinism;
+        // a real one (an unsafe integer) is exercised through the production
+        // entry in `wrap_snapshot_hash_is_absent_past_the_safe_integer_bound`.
         // The fetch must still succeed — the telemetry hash is non-fatal.
         let raw = well_formed_raw(1_700_000_000_000);
         let (_snap, fp, snapshot_id, hash) =
@@ -381,6 +385,25 @@ mod tests {
         assert_eq!(hash, None);
         assert!(snapshot_id.starts_with("scs_"));
         assert_eq!(fp.snapshot_timestamp, "2023-11-14T22:13:20.000Z");
+    }
+
+    #[test]
+    fn wrap_snapshot_hash_is_absent_past_the_safe_integer_bound() {
+        // Through the PRODUCTION entry and hasher: an extra top-level key is
+        // accepted by UIBridgeSnapshot's serde, and the canonical hasher
+        // refuses an integer beyond 2^53-1. Both sides of the boundary are
+        // pinned, so the test fails if the canonicaliser's bound moves.
+        let mut past = well_formed_raw(0);
+        past["unsafeInt"] = json!(9_007_199_254_740_992_u64);
+        let (_snap, _fp, _id, hash) = wrap_snapshot(past, "app".to_string(), None, None, None)
+            .expect("a refused telemetry hash must not fail the fetch");
+        assert_eq!(hash, None, "2^53 must be refused by the canonical hasher");
+
+        let mut at = well_formed_raw(0);
+        at["unsafeInt"] = json!(9_007_199_254_740_991_u64);
+        let (_snap, _fp, _id, hash) =
+            wrap_snapshot(at, "app".to_string(), None, None, None).expect("wrap at the bound");
+        assert!(hash.is_some(), "2^53-1 must still hash");
     }
 
     #[test]
