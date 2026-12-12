@@ -205,8 +205,8 @@ function sameRow(a: UnifiedSession, b: UnifiedSession): boolean {
  *
  * Every row is rebuilt from scratch whenever any input of the row memo
  * changes — and `tabs` changes every time a terminal reports a new window
- * title (OSC 0/2 → `renameTab`), which a working Claude session does
- * continuously. Without this, one session's title tick handed EVERY card a new
+ * title (OSC 0/2 → `updateTab({ activityTitle })`, a new tab object each
+ * time), which a working Claude session does continuously. Without this, one session's title tick handed EVERY card a new
  * `session` prop, so with ~27 live sessions the panel re-rendered every card
  * back to back and starved the runner window's main thread (input echo ~30 s;
  * coord finding 8719a700). Every field is a primitive except `_transcript`,
