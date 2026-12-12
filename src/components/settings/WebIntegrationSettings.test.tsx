@@ -54,6 +54,31 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(() => Promise.resolve(() => {})),
 }));
 
+/**
+ * The page embeds `EgressPrivacyPanel`, whose load calls `tracedFetch` →
+ * the global `fetch` for the runner's `/health`. Unmocked, that request
+ * leaves the process, settles after the jsdom environment is torn down, and
+ * surfaces as unhandled "window is not defined" rejections that redden the
+ * whole vitest run (plan
+ * 2026-12-12-runner-light-lane-vitest-job-times-out-and-reddens-whole-candidates,
+ * D3). Answer it inside the test instead.
+ */
+const tracedFetchMock = vi.hoisted(() =>
+  vi.fn(
+    (_url: string, _init?: RequestInit): Promise<Response> =>
+      Promise.resolve(
+        new Response(JSON.stringify({ data: { egress: {} } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+  ),
+);
+vi.mock("@/lib/runner-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/runner-api")>()),
+  tracedFetch: tracedFetchMock,
+}));
+
 import { WebIntegrationSettings } from "./WebIntegrationSettings";
 import type { LogFunction } from "./types";
 
@@ -68,7 +93,19 @@ describe("WebIntegrationSettings status load", () => {
   let root: Root;
   let onLog: Mock<LogFunction>;
 
+  /**
+   * The request guard: any request that reaches the real network layer
+   * fails the test that made it, rather than settling after teardown as an
+   * unhandled rejection attributed to no test.
+   */
+  let fetchGuard: Mock<typeof fetch>;
+
   beforeEach(() => {
+    fetchGuard = vi.fn<typeof fetch>(() =>
+      Promise.reject(new Error("request guard: a request left the test process")),
+    );
+    vi.stubGlobal("fetch", fetchGuard);
+    tracedFetchMock.mockClear();
     vi.useFakeTimers();
     invokeMock.mockClear();
     nextStatusReply = null;
@@ -102,6 +139,9 @@ describe("WebIntegrationSettings status load", () => {
     container.remove();
     vi.clearAllTimers();
     vi.useRealTimers();
+    const escaped = fetchGuard.mock.calls.map(([input]) => String(input));
+    vi.unstubAllGlobals();
+    expect(escaped, "requests that left the test process").toEqual([]);
   });
 
   it("is still loading just before the 10 s bound", async () => {
