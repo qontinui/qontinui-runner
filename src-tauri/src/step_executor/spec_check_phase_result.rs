@@ -27,7 +27,7 @@
 
 use async_trait::async_trait;
 
-use super::executor_types::{StepExecutionResult, VerificationPhaseResult};
+use super::executor_types::{ExecutionResult, StepExecutionResult, VerificationPhaseResult};
 
 /// The `step_type` the `spec_check` handler registers under.
 pub(crate) const SPEC_CHECK_STEP_TYPE: &str = "spec_check";
@@ -135,6 +135,75 @@ pub(crate) async fn record_spec_check_phase_result(
         "spec_check steps wrote workflow_verification_phase_results row {id}"
     );
     Ok(Some(id))
+}
+
+/// The task-run side of an automation run's exit. Production is
+/// [`crate::database::pg::PgDb`]; the seam lets [`finish_automation_run`]
+/// be tested without a database.
+#[async_trait]
+pub(crate) trait AutomationRunExitStore: PhaseResultStore {
+    /// Mark the task run completed.
+    async fn complete_task_run(&self, task_run_id: &str) -> Result<(), String>;
+    /// Mark the task run failed with `error_message`.
+    async fn fail_task_run(&self, task_run_id: &str, error_message: &str) -> Result<(), String>;
+}
+
+#[async_trait]
+impl AutomationRunExitStore for crate::database::pg::PgDb {
+    async fn complete_task_run(&self, task_run_id: &str) -> Result<(), String> {
+        crate::database::pg::PgDb::complete_task_run(self, task_run_id).await
+    }
+
+    async fn fail_task_run(&self, task_run_id: &str, error_message: &str) -> Result<(), String> {
+        crate::database::pg::PgDb::fail_task_run(self, task_run_id, error_message).await
+    }
+}
+
+/// The bookkeeping an automation run does once its steps have finished,
+/// shared by both automation exits in `mcp/unified_workflows.rs`
+/// (`run_unified_workflow` and `execute_inline_workflow`):
+///
+/// 1. write the run's `spec_check` phase-result row (D1), then
+/// 2. mark the task run completed, or failed with the first failing step's
+///    error.
+///
+/// Every failure is logged, never propagated: neither write changes the
+/// run's own verdict. Those entry points own an `ApiState` (and with it a
+/// `tauri::AppHandle`) no test can build, so the behavior is pinned here and
+/// the entry points' use of it by a source-wiring test in
+/// `mcp::unified_workflows`.
+pub(crate) async fn finish_automation_run<S: AutomationRunExitStore>(
+    store: &S,
+    task_run_id: &str,
+    result: &ExecutionResult,
+) {
+    if let Err(e) = record_spec_check_phase_result(store, task_run_id, &result.steps).await {
+        tracing::warn!(
+            "Failed to write spec_check phase result for {}: {}",
+            task_run_id,
+            e
+        );
+    }
+
+    if result.success {
+        if let Err(e) = store.complete_task_run(task_run_id).await {
+            tracing::warn!(
+                "Failed to mark task_run {} as completed: {}",
+                task_run_id,
+                e
+            );
+        }
+    } else {
+        let error_msg = result
+            .steps
+            .iter()
+            .find(|s| !s.success)
+            .and_then(|s| s.error.as_deref())
+            .unwrap_or("Unknown error");
+        if let Err(e) = store.fail_task_run(task_run_id, error_msg).await {
+            tracing::warn!("Failed to mark task_run {} as failed: {}", task_run_id, e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -359,6 +428,156 @@ mod tests {
             .expect("no write is not an error");
         assert_eq!(written, None);
         assert!(store.writes.lock().expect("writes lock").is_empty());
+    }
+
+    /// Records the automation exit's writes, in order.
+    #[derive(Default)]
+    struct ExitRecordingStore {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl ExitRecordingStore {
+        fn events(&self) -> Vec<String> {
+            self.events.lock().expect("events lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl PhaseResultStore for ExitRecordingStore {
+        async fn store_phase_result(
+            &self,
+            task_run_id: &str,
+            iteration: u32,
+            result_json: &Value,
+        ) -> Result<String, String> {
+            let pages: Vec<String> = result_json["step_results"]
+                .as_array()
+                .expect("step_results")
+                .iter()
+                .map(|s| {
+                    s["output_data"]["page_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect();
+            self.events.lock().expect("events lock").push(format!(
+                "phase_result {task_run_id} iteration={iteration} pages={pages:?}"
+            ));
+            Ok("row-id".to_string())
+        }
+    }
+
+    #[async_trait]
+    impl AutomationRunExitStore for ExitRecordingStore {
+        async fn complete_task_run(&self, task_run_id: &str) -> Result<(), String> {
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(format!("complete {task_run_id}"));
+            Ok(())
+        }
+
+        async fn fail_task_run(
+            &self,
+            task_run_id: &str,
+            error_message: &str,
+        ) -> Result<(), String> {
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(format!("fail {task_run_id}: {error_message}"));
+            Ok(())
+        }
+    }
+
+    fn execution_result(success: bool, steps: Vec<StepExecutionResult>) -> ExecutionResult {
+        let successful_steps = steps.iter().filter(|s| s.success).count();
+        ExecutionResult {
+            success,
+            total_steps: steps.len(),
+            successful_steps,
+            failed_steps: steps.len() - successful_steps,
+            total_duration_ms: 0,
+            steps,
+            captured_logs: None,
+            captured_runner_logs: None,
+            verification_passed: None,
+            loop_result: None,
+            task_summary: None,
+        }
+    }
+
+    /// Plan `2026-11-19-delete-the-runner-ai-workflow-loop-engine`, Phase 2
+    /// Arming, through the automation exit itself: `finish_automation_run` is
+    /// what `run_unified_workflow` and `execute_inline_workflow` call once
+    /// their steps finish (pinned by
+    /// `mcp::unified_workflows::tests::both_automation_exits_finish_through_finish_automation_run`).
+    /// Deleting the `record_spec_check_phase_result` call from it drops the
+    /// `phase_result` event and fails this test.
+    #[tokio::test]
+    async fn automation_exit_writes_spec_check_phase_result_then_completes_the_run() {
+        let full = spec_result("settings-general", MatchOutcome::FullMatch, 1.0);
+        let result = execution_result(
+            true,
+            vec![
+                step_result(0, "shell_command", true, Some(json!({"stdout": "ok"}))),
+                step_result(
+                    1,
+                    SPEC_CHECK_STEP_TYPE,
+                    true,
+                    Some(matched_output_data("settings-general", &full, None)),
+                ),
+            ],
+        );
+
+        let store = ExitRecordingStore::default();
+        finish_automation_run(&store, "task-run-exit-1", &result).await;
+
+        assert_eq!(
+            store.events(),
+            vec![
+                "phase_result task-run-exit-1 iteration=0 pages=[\"settings-general\"]".to_string(),
+                "complete task-run-exit-1".to_string(),
+            ],
+            "the phase-result row is written once, before the run is completed"
+        );
+    }
+
+    /// A failed run still writes its `spec_check` row (the drift watcher
+    /// wants the partial match precisely when the run failed), then fails the
+    /// task run with the first failing step's error.
+    #[tokio::test]
+    async fn failed_automation_exit_still_writes_the_phase_result_then_fails_the_run() {
+        let partial = spec_result("active-runs", MatchOutcome::PartialMatch, 0.5);
+        let result = execution_result(
+            false,
+            vec![step_result(
+                0,
+                SPEC_CHECK_STEP_TYPE,
+                false,
+                Some(matched_output_data("active-runs", &partial, None)),
+            )],
+        );
+
+        let store = ExitRecordingStore::default();
+        finish_automation_run(&store, "task-run-exit-2", &result).await;
+
+        assert_eq!(
+            store.events(),
+            vec![
+                "phase_result task-run-exit-2 iteration=0 pages=[\"active-runs\"]".to_string(),
+                "fail task-run-exit-2: failed".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_exit_without_spec_check_steps_only_completes_the_run() {
+        let result = execution_result(true, vec![step_result(0, "shell_command", true, None)]);
+        let store = ExitRecordingStore::default();
+        finish_automation_run(&store, "task-run-exit-3", &result).await;
+        assert_eq!(store.events(), vec!["complete task-run-exit-3".to_string()]);
     }
 
     #[test]
