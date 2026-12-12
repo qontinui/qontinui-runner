@@ -120,6 +120,7 @@ pub mod transcript_facts; // What a transcript says happened after a finish (pro
 pub mod transcript_last_turn; // When a transcript last had a TURN, cached per (len, mtime) — orders a migrated session's copies and stamps last_acted_at (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod transcript_trees; // The directories a session's transcript names (record cwds, write-tool targets, main + subagent sidechains) and the no-write proof — the finished_close custody gather's transcript source (plan 2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd, D6)
 pub mod transport;
+pub mod usage_totals; // Per-session, per-model token usage off live Claude Code transcripts -> `usage_totals` outbox rows (plan 2026-10-09-kpi-telemetry-and-dashboards, Phase 1)
 pub mod wind_down_executor; // The wind-down TICK — the only place that closes a session for wind-down, drained (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4) or finished (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
 pub mod wind_down_observer; // Wind-down eligibility observation — the one entry point readiness and the drain wind-down tick share (plan 2026-09-13-drained-runner-never-reaches-idle)
 pub mod workspace_tenant; // The workspace's own tenant declaration — tiers 1-3 of coord_mcp's authority order (plan 2026-09-20-per-tenant-coord-credentials-and-a-workspace-tenant-pin, D1/Phase 1)
@@ -506,6 +507,27 @@ pub enum SessionEventKind {
     /// fails if it is missed.
     #[serde(rename = "operator_input")]
     OperatorInput,
+    /// CUMULATIVE token usage of one Claude Code session, per model (plan
+    /// `2026-10-09-kpi-telemetry-and-dashboards`, Phase 1). Producer:
+    /// [`session_transcript_tailer::SessionTranscriptTailer`], from the totals
+    /// [`usage_totals::UsageLedger`] keeps off the live transcript.
+    ///
+    /// Drained to `POST /coord/sessions/{claude_code_session_id}/usage` with
+    /// body `{models:[…]}` — an idempotent upsert of cumulative totals per
+    /// `(session, model)`. The PATH key is the Claude Code session id the
+    /// payload carries, NOT the outbox lane (the coord `sessions.id`).
+    ///
+    /// Its own delivery posture in `coord_sync`: an older row of a session is
+    /// SUPERSEDED (ACKed unsent) by a newer pending one, since the newer
+    /// carries everything the older did; a transient failure (a 503 while
+    /// coord's table is not migrated, a 5xx, a timeout, a 429) neither blocks
+    /// the session's chain nor drops the row — it is retried on its own
+    /// backoff; a 4xx is ACK-dropped, because the next row re-sends the
+    /// totals anyway.
+    ///
+    /// ⚠️ Like [`Self::OperatorTouch`], this kind HAS a `push_record` arm;
+    /// never remove one without the other.
+    UsageTotals,
 }
 
 impl SessionEventKind {
@@ -534,6 +556,7 @@ impl SessionEventKind {
             SessionEventKind::LaunchConsumedAck => "launch_consumed_ack",
             SessionEventKind::GateContinuationOutcome => "gate_continuation_outcome",
             SessionEventKind::OperatorInput => "operator_input",
+            SessionEventKind::UsageTotals => "usage_totals",
         }
     }
 }
