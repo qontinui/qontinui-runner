@@ -142,7 +142,8 @@ use uuid::Uuid;
 
 use crate::session::pane_store::{PaneKey, PaneSessionStore, TerminalCoordBinding};
 use crate::session::{
-    Intent, NewSessionTenant, NewSessionTenantAnswer, SessionError, SessionKind, SessionRegistry,
+    Intent, NewSessionTenant, NewSessionTenantAnswer, ResumePin, SessionError, SessionKind,
+    SessionRegistry,
 };
 use crate::terminal::TerminalManager;
 
@@ -629,10 +630,16 @@ pub(crate) async fn wire_coord_session_decided(
             };
             match persisted {
                 // R2 — RESUME the pane's prior coord row: PATCH the EXISTING
-                // row (state=active + heartbeat, re-keyed to the current pin)
-                // so a runner restart no longer orphans it and mints a
-                // duplicate. A persisted-but-GC'd row falls back to a fresh
-                // register inside `resume_external`.
+                // row (state=active + heartbeat) so a runner restart no longer
+                // orphans it and mints a duplicate. A persisted-but-GC'd row
+                // falls back to a fresh register inside `resume_external`.
+                //
+                // The pin is UNCONFIRMED: this pane was spawned a moment ago
+                // and no harness runs in it yet. A restore types `claude
+                // --resume <id>` into it, and that harness keeps `<id>` — so
+                // the resumed row is NOT re-keyed to the pin (it would bind a
+                // phantom); the hook / provider registry / rung 2 re-key it
+                // to the id the harness actually runs.
                 Some(prior_id) => {
                     use tracing::Instrument;
                     resume_of = Some(prior_id);
@@ -640,7 +647,7 @@ pub(crate) async fn wire_coord_session_decided(
                         .resume_external_decided(
                             prior_id,
                             intent,
-                            pinned_session_id,
+                            pinned_session_id.map(ResumePin::Unconfirmed),
                             decided_tenant,
                         )
                         .instrument(tracing::debug_span!(
