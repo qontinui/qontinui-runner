@@ -84,6 +84,15 @@ pub struct History {
     pub torn_tail: bool,
 }
 
+/// How [`Journal::open`] opens the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Read-only: no directory or file is created, no write access asked.
+    Read,
+    /// Read+write, creating the directory and the file as needed.
+    Append,
+}
+
 #[derive(Debug, Clone)]
 pub struct Journal {
     path: PathBuf,
@@ -131,7 +140,7 @@ impl Journal {
         session_id: Option<&str>,
         detail: Value,
     ) -> Result<Entry, JournalError> {
-        let mut f = self.open(true)?;
+        let mut f = self.open(Access::Append)?;
         lock_exclusive(&f)?;
         let result = (|| {
             let mut raw = Vec::new();
@@ -189,7 +198,7 @@ impl Journal {
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
-        let mut f = self.open(false)?;
+        let mut f = self.open(Access::Read)?;
         f.lock_shared()?;
         let mut raw = Vec::new();
         let r = f.read_to_end(&mut raw);
@@ -198,9 +207,12 @@ impl Journal {
         parse(&raw)
     }
 
-    fn open(&self, create: bool) -> Result<File, JournalError> {
-        if let Some(dir) = self.path.parent() {
-            create_private_dir(dir)?;
+    fn open(&self, access: Access) -> Result<File, JournalError> {
+        let append = access == Access::Append;
+        if append {
+            if let Some(dir) = self.path.parent() {
+                create_private_dir(dir)?;
+            }
         }
         if let Ok(m) = fs::symlink_metadata(&self.path) {
             if !m.file_type().is_file() {
@@ -213,8 +225,9 @@ impl Journal {
         // read+write, NOT append: on Windows an append-mode handle lacks
         // FILE_WRITE_DATA, so the torn-tail repair's `set_len` fails with
         // "Access is denied" (os error 5). Every write seeks to the end under
-        // the exclusive lock instead.
-        o.read(true).write(true).create(create);
+        // the exclusive lock instead. A read opens read-only: it never
+        // creates the file and needs no write access to it.
+        o.read(true).write(append).create(append);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -369,6 +382,24 @@ pub(crate) mod tests {
     fn an_absent_journal_is_an_empty_history_not_an_error() {
         let r = j("absent").read().expect("read");
         assert!(r.entries.is_empty() && !r.torn_tail);
+    }
+
+    #[test]
+    fn a_read_opens_read_only_and_works_on_a_read_only_journal() {
+        let j = j("ro");
+        j.append(1, "a", "o", None, None, json!({})).expect("a");
+        let before = fs::read(j.path()).expect("bytes");
+        let mut perms = fs::metadata(j.path()).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(j.path(), perms).expect("chmod");
+        // a read asks for no write access, so a read-only journal still reads
+        let r = j.read().expect("a read-only journal is readable");
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(
+            fs::read(j.path()).expect("bytes"),
+            before,
+            "the read mutated nothing"
+        );
     }
 
     #[test]

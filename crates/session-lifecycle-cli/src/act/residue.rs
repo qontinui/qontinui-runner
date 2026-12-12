@@ -53,8 +53,9 @@ pub fn open_typings(entries: &[Entry], terminal_id: &str) -> Vec<OpenTyping> {
         if TERMINAL_KINDS.contains(&e.kind.as_str()) {
             o.2 = true;
         }
-        // A failure that proves the composer cannot hold residue (the CR was
-        // delivered, the exit failed later) leaves nothing to clear.
+        // A failure that proves the composer cannot hold residue (claude is
+        // gone, or the composer read back empty after the CR) leaves nothing
+        // to clear.
         if e.kind == "exit.failed"
             && e.detail.get("residue_possible").and_then(|v| v.as_bool()) == Some(false)
         {
@@ -93,7 +94,8 @@ pub enum Recovery {
     LeftInPlace { reason: String },
     /// Refused before any byte (journal or lease).
     Refused { by: String, reason: String },
-    /// A write or read-back failed.
+    /// A write or read-back failed, or the clear landed and read back empty
+    /// but journaling it did not (`reason` says which).
     Failed { reason: String },
 }
 
@@ -267,9 +269,14 @@ impl<D: PaneDoors, L: Lease> ResidueRun<'_, D, L> {
         }
         for op in ops {
             if let Err(e) = self.log("exit.residue_cleared", op, t, json!({"by": recovery_op})) {
-                return Recovery::Refused {
-                    by: "journal".into(),
-                    reason: e.to_string(),
+                // NOT `Refused`: the DELs were written and the composer read
+                // back empty. Only the record is missing, so the debt stays
+                // owed and the next recovery resolves it as `Absent`.
+                return Recovery::Failed {
+                    reason: format!(
+                        "the residue was cleared and read back empty, but journaling \
+                         `exit.residue_cleared` for {op} failed: {e}"
+                    ),
                 };
             }
         }
@@ -439,7 +446,10 @@ mod tests {
             evidence: None,
         };
         let a = admit_exit(T, &i1, &p.read_pane(T).reading).expect("admit");
-        *p.cr_exits.borrow_mut() = false; // the CR lands, claude stays: step 5 fails
+        // the CR lands and empties the composer, but claude stays: step 5
+        // fails with the composer read back Clear
+        *p.cr_exits.borrow_mut() = false;
+        *p.change_after_reads.borrow_mut() = Some((*p.reads.borrow() + 4, Composer::Clear));
         let out = ExitRun {
             doors: &p,
             lease: &Granting,
@@ -461,6 +471,85 @@ mod tests {
         // the user later types `/exit` themselves: not ours to delete
         *p.composer.borrow_mut() = Composer::Text("/exit".into());
         assert_eq!(run(&p, &j).recover(T, "r"), Recovery::NothingOwed);
+    }
+
+    #[test]
+    fn a_cr_that_did_not_take_leaves_the_residue_owed_and_recover_clears_it() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43n");
+        let i1 = Admission {
+            admitted: true,
+            reason: "r".into(),
+            evidence: None,
+        };
+        let a = admit_exit(T, &i1, &p.read_pane(T).reading).expect("admit");
+        // the CR is written but does not take: `/exit` stays, claude stays
+        *p.cr_exits.borrow_mut() = false;
+        let out = ExitRun {
+            doors: &p,
+            lease: &Granting,
+            journal: &j,
+        }
+        .typed_exit(a, "op");
+        assert!(matches!(out, Outcome::Failed { step: 5, .. }), "{out:?}");
+        assert_eq!(open_typings(&j.read().expect("read").entries, T).len(), 1);
+        assert_eq!(
+            run(&p, &j).recover(T, "r"),
+            Recovery::Cleared {
+                ops: vec!["op".into()]
+            }
+        );
+        assert_eq!(*p.composer.borrow(), Composer::Clear);
+    }
+
+    #[test]
+    fn a_journal_failure_after_the_clear_reports_the_clear_never_a_refusal() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43o");
+        killed_between_exit_and_cr(&j, &p);
+        // the DELs land, then the journal becomes unwritable (a corrupt line)
+        struct BreaksJournal<'a>(&'a Pane, &'a Journal);
+        impl PaneDoors for BreaksJournal<'_> {
+            fn read_pane(&self, t: &str) -> crate::witness::PaneReading {
+                self.0.read_pane(t)
+            }
+            fn write(&self, t: &str, b: &[u8]) -> Result<(), crate::runner::DoorError> {
+                let r = self.0.write(t, b);
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(self.1.path())
+                    .expect("open");
+                std::io::Write::write_all(&mut f, b"not json\n").expect("corrupt");
+                r
+            }
+            fn delete(&self, t: &str) -> Result<(), crate::runner::DoorError> {
+                self.0.delete(t)
+            }
+            fn listed(&self, t: &str) -> Result<bool, crate::runner::DoorError> {
+                self.0.listed(t)
+            }
+            fn claude(&self, t: &str) -> crate::act::doors::Claude {
+                self.0.claude(t)
+            }
+            fn sleep_ms(&self, _: u64) {}
+            fn now_unix(&self) -> i64 {
+                1
+            }
+        }
+        let d = BreaksJournal(&p, &j);
+        let r = ResidueRun {
+            doors: &d,
+            lease: &Granting,
+            journal: &j,
+        }
+        .recover(T, "r");
+        match &r {
+            Recovery::Failed { reason } => {
+                assert!(reason.contains("cleared and read back empty"), "{reason}")
+            }
+            o => panic!("the clear happened; {o:?} claims it did not"),
+        }
+        assert_eq!(*p.composer.borrow(), Composer::Clear, "the DELs landed");
     }
 
     #[test]
