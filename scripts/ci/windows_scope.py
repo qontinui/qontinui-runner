@@ -181,16 +181,35 @@ def read_blob(cwd: str, rev: str, path: str) -> str | None:
 # --------------------------------------------------------------------------
 
 _ATTR_LINE = re.compile(r"^\s*#\s*!?\s*\[")
-_PLATFORM_IN_ATTR = re.compile(
-    r"\bcfg(_attr)?\s*\([^\n]*\b(windows|unix|target_os|target_family|target_env)\b"
-)
+
+
+_CFG_OPEN = re.compile(r"\bcfg(_attr)?\s*!?\s*\(")
+_PLATFORM_WORD = re.compile(r"\b(windows|unix|target_os|target_family|target_env)\b")
+
+
+def platform_cfg(text: str) -> bool:
+    """Does any cfg(...) / cfg_attr(...) / cfg!(...) name a platform?
+
+    Reads each predicate to its BALANCED closing paren, so a predicate that
+    rustfmt wrapped over several lines counts, and a word after the
+    predicate (a comment) does not.
+    """
+    for m in _CFG_OPEN.finditer(text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            c = text[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        if _PLATFORM_WORD.search(text[m.end():i]):
+            return True
+    return False
 
 
 def r1_hits(text: str, rules: dict) -> bool:
-    # rustfmt wraps a long `#[cfg(any(\n target_os = ...))]`; match the text
-    # with whitespace collapsed too, so a wrapped predicate still counts.
-    flat = re.sub(r"\s+", " ", text)
-    return any(p.search(text) or p.search(flat) for p in rules["r1"])
+    return platform_cfg(text) or any(p.search(text) for p in rules["r1"])
 
 
 def _module_decl_gated(decl_text: str, name: str) -> bool | None:
@@ -212,13 +231,15 @@ def _module_decl_gated(decl_text: str, name: str) -> bool | None:
         block = []
         while j >= 0:
             s = lines[j].strip()
-            if s.endswith((";", "}", "{")) and not s.startswith("//"):
+            if s.startswith("//"):
+                j -= 1
+                continue
+            code = s.split("//", 1)[0].rstrip()  # drop a trailing comment
+            if code.endswith((";", "}", "{")) and not _ATTR_LINE.match(code):
                 break
-            if not s.startswith("//"):
-                block.append(s)
+            block.append(code)
             j -= 1
-        joined = re.sub(r"\s+", " ", " ".join(reversed(block)))
-        if _PLATFORM_IN_ATTR.search(joined):
+        if platform_cfg(" ".join(reversed(block))):
             return True
         # A declaration inside an open `cfg_if!` block is platform-gated.
         before = "\n".join(lines[:i])
@@ -403,8 +424,8 @@ def backstop_walk(
     """Clause item 3 health walk over `start`'s first-parent ancestors.
 
     Returns {"g": sha|None, "walked": [...], "suspended": reason|None}. A
-    sha is G when every deferred leg concluded `success` on its newest main
-    push run. Any completed non-success verdict suspends. A sha with no
+    sha is G when every deferred leg concluded `success` on every attempt of
+    every main push run of that sha (one page of the newest 100 runs). Any completed non-success verdict suspends. A sha with no
     verdict older than T_max suspends (when apply_t_max). With skip_red
     (the backstop check's window), a red sha is walked past instead: the
     answer is then the newest sha whose deferred legs all passed. Raises
