@@ -2211,3 +2211,130 @@ fn holder_changes_runs_on_the_light_lane_and_its_two_hosted_neighbours_stay_host
          light host: {holder}"
     );
 }
+
+/// The Linux frontend checks are owned by `frontend-tests` (plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 2). The ubuntu `test` leg ran lint, the effect fixture, `tsc` and
+/// vitest a second time on Linux, ~4 min behind the cargo critical path. That
+/// de-dup is certified only while all of this holds together:
+///
+/// 1. `frontend-tests` runs lint, the effect fixture, `pnpm run build` (its
+///    typecheck) and vitest, and carries no `needs`, `if` or `continue-on-error`
+///    (no `needs`/`if` is what makes it run on every event the ubuntu leg runs
+///    on; ci.yml has no `paths` filter at workflow level, also pinned here);
+/// 2. the shared test steps gate lint, the effect fixture and vitest to the
+///    windows leg, and `Build frontend` runs `pnpm run build` there and
+///    `pnpm exec vite build` (no `tsc`) on ubuntu;
+/// 3. no separate `Typecheck frontend code` step comes back: `pnpm run build`
+///    already runs `tsc` in the same job.
+#[test]
+fn frontend_checks_are_owned_by_frontend_tests() {
+    const WINDOWS_ONLY: &str = "matrix.platform == 'windows-latest'";
+    const BUILD_FRONTEND: &str = "Build frontend";
+    // Step name -> the command it must run in `frontend-tests`.
+    const OWNED: [(&str, &str); 4] = [
+        ("Lint frontend code", "pnpm run lint"),
+        (
+            "Verify component-action effect fixture",
+            "pnpm run effect:fixture:check",
+        ),
+        (BUILD_FRONTEND, "pnpm run build"),
+        ("Run frontend unit tests", "pnpm test"),
+    ];
+
+    let doc = ci_workflow();
+
+    // 1. `frontend-tests` owns all four, in that order, unconditionally.
+    let job = doc
+        .get("jobs")
+        .and_then(|j| j.get("frontend-tests"))
+        .expect("ci.yml has a `frontend-tests` job");
+    assert_eq!(
+        job.get("name").and_then(|v| v.as_str()),
+        Some("Frontend unit tests (vitest)"),
+        "`frontend-tests` is a required context under this name; renaming it breaks the ruleset"
+    );
+    for key in ["needs", "if", "continue-on-error"] {
+        assert!(
+            job.get(key).is_none(),
+            "`frontend-tests` must carry no `{key}`: the ubuntu `test` leg dropped \
+             its frontend checks only because this job runs, and fails, on every \
+             event that leg runs on"
+        );
+    }
+    // `on` may parse as YAML 1.1's boolean `true`; look it up under both, and
+    // require it, so a missing or misread block cannot pass this vacuously.
+    let on = doc
+        .get("on")
+        .or_else(|| {
+            doc.as_mapping()
+                .and_then(|m| m.get(serde_yaml::Value::Bool(true)))
+        })
+        .expect("ci.yml has an `on:` block");
+    assert!(
+        on.get("push").is_some() && on.get("pull_request").is_some(),
+        "ci.yml `on:` must name `push` and `pull_request` as mappings; got {on:?}"
+    );
+    for event in ["push", "pull_request", "merge_group"] {
+        if let Some(trigger) = on.get(event) {
+            assert!(
+                trigger.get("paths").is_none() && trigger.get("paths-ignore").is_none(),
+                "ci.yml `on.{event}` must not filter on paths: `frontend-tests` and \
+                 the `test` leg would then stop running on the same event set"
+            );
+        }
+    }
+    let fe_steps = job_steps(&doc, "frontend-tests");
+    let mut last: Option<usize> = None;
+    for (name, command) in OWNED {
+        let step = find_step(&fe_steps, name);
+        assert!(
+            step.get("if").is_none() && step.get("continue-on-error").is_none(),
+            "`frontend-tests` step `{name}` must run unconditionally and gate"
+        );
+        assert_eq!(
+            command_lines(step, name).trim(),
+            command,
+            "`frontend-tests` step `{name}` must run `{command}`"
+        );
+        let at = position(&fe_steps, name);
+        assert!(
+            last.map_or(true, |l| at > l),
+            "`frontend-tests` must run lint, effect fixture, build, vitest in that order"
+        );
+        last = Some(at);
+    }
+
+    // 2. The shared heavy-leg steps: windows-only checks, per-leg build.
+    let steps = job_steps(&doc, "test");
+    for (name, command) in OWNED.iter().filter(|(n, _)| *n != BUILD_FRONTEND) {
+        let step = find_step(&steps, name);
+        assert_eq!(
+            step.get("if").and_then(|v| v.as_str()),
+            Some(WINDOWS_ONLY),
+            "`{name}` in the shared test steps must run on the windows leg only: \
+             `frontend-tests` owns it on Linux, and the windows leg keeps it (D3)"
+        );
+        assert_eq!(command_lines(step, name).trim(), *command);
+    }
+    let build = find_step(&steps, BUILD_FRONTEND);
+    assert!(
+        build.get("if").is_none(),
+        "`{BUILD_FRONTEND}` must run on both legs: the Tauri build embeds its `dist/`"
+    );
+    assert_eq!(
+        run_body(build, BUILD_FRONTEND).trim(),
+        "${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}",
+        "`{BUILD_FRONTEND}` must run `pnpm run build` (tsc + vite) on windows and \
+         `pnpm exec vite build` alone on ubuntu, where `frontend-tests` runs the tsc"
+    );
+
+    // 3. No second tsc in the heavy legs.
+    assert!(
+        steps
+            .iter()
+            .all(|s| step_name(s) != Some("Typecheck frontend code")),
+        "`Typecheck frontend code` ran the `tsc` that `pnpm run build` already runs in \
+         the same job; it must not come back"
+    );
+}

@@ -43,10 +43,10 @@
 # with @tailwindcss/oxide's Scanner on a 2026-11-15 working tree at 5230 files, .pre-commit-hooks/**,
 # .gitleaks.toml and docs/ included). Any tracked file can therefore change
 # the emitted CSS, hence ../dist, hence what `tauri::generate_context!`
-# embeds. Every job that runs `pnpm run build` (or `tauri build`, whose
-# beforeBuildCommand runs it) observes `**`: `test`, `test-windows`, `clippy-windows`,
-# `clippy-tiers:clippy-diff`, `stacked-pr-fastlane` and
-# `published-parity:negative-control`. Narrowing them needs a CI-side change
+# embeds. Every job that runs `pnpm run build` or `vite build` (or `tauri build`,
+# whose beforeBuildCommand runs it) observes `**`: `test`, `test-windows`,
+# `clippy-windows`, `frontend-tests`, `clippy-tiers:clippy-diff`,
+# `stacked-pr-fastlane` and `published-parity:negative-control`. Narrowing them needs a CI-side change
 # (an explicit Tailwind `source()`), not an edit here.
 #
 # Jobs that compile src-tauri WITHOUT a vite build (onboarding-doc-fresh's
@@ -110,7 +110,9 @@ global = [
 [[targets]]
 # test (ubuntu-22.04) (and, with the same steps, `test-windows` below):
 # CI-tooling node tests, purge
-# script, pnpm install/lint/effect-fixture/typecheck/vitest/BUILD, cargo fmt,
+# script, pnpm install, lint/effect-fixture/vitest (windows leg only; on Linux
+# `frontend-tests` owns them), BUILD (`tsc && vite build` on windows, `vite
+# build` on ubuntu), cargo fmt,
 # clippy (ubuntu), cargo test -p qontinui-runner -p session-lifecycle (dist
 # embedded), the Windows PS 5.1 contract smokes and the CI-integrity guard.
 # Whole tree: the vite build's Tailwind scan (header). Known reads beyond
@@ -158,28 +160,26 @@ observes = [
 ]
 
 [[targets]]
-# Frontend unit tests (vitest; vitest.config.ts has no Tailwind plugin, so no
-# whole-tree scan): src/** plus the files its tests import or read.
+# Frontend unit tests (vitest): since plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 2 it
+# also runs lint, the effect fixture and `pnpm run build` (`tsc && vite
+# build`), the Linux owner of those checks. The vite build makes it a
+# whole-tree observer (the Tailwind scan, header). Known reads beyond the scan,
+# for when that is bounded: src/**, index.html, *.html, vitest.config.ts,
+# vite.config.ts, tsconfig.json, tsconfig.node.json, eslint.config.js,
+# scripts/frontend-provenance.mjs (imported by vite.config.ts),
+# scripts/capture-component-effect-fixture.cjs and
+# src-tauri/tests/fixtures/control-components-effect.json (the effect
+# fixture), scripts/tui-repaint-generator.{mjs,d.mts}
+# (src/components/terminal/transportCorpus.ts), specs/pages/**
+# (src/specs/specs.compile.test.ts), and the literal-path reads by *.test.ts:
+# src-tauri/src/mcp/ui_bridge/set_tab_readback.js,
+# src-tauri/src/resource_guard.rs, src-tauri/src/ci_node/settings_directive.rs,
+# src-tauri/src/session/session_lifecycle_store.rs,
+# src-tauri/src/commands/web_integration.rs.
 name = "frontend-tests"
 observes = [
-  "src/**",
-  "index.html",
-  "*.html",
-  "vitest.config.ts",
-  "vite.config.ts",
-  "tsconfig.json",
-  "tsconfig.node.json",
-  # imported by src/components/terminal/transportCorpus.ts
-  "scripts/tui-repaint-generator.mjs",
-  "scripts/tui-repaint-generator.d.mts",
-  # read by src/specs/specs.compile.test.ts
-  "specs/pages/**",
-  # literal-path reads by *.test.ts
-  "src-tauri/src/mcp/ui_bridge/set_tab_readback.js",
-  "src-tauri/src/resource_guard.rs",
-  "src-tauri/src/ci_node/settings_directive.rs",
-  "src-tauri/src/session/session_lifecycle_store.rs",
-  "src-tauri/src/commands/web_integration.rs",
+  "**",
 ]
 
 [[targets]]
