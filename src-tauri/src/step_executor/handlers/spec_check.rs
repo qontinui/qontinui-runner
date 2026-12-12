@@ -170,12 +170,7 @@ impl StepHandler for SpecCheckHandler {
         // 7. Build persistence payload. The verification-phase pipeline
         //    writes `output_data` under `details.spec_check`; both blobs
         //    are JSONB-indexable per §5.16 (after CR-5 text→jsonb).
-        let payload = json!({
-            "spec_check_status": "ok",
-            "page_id": page_id,
-            "spec_check_result": result,
-            "policy_evaluation": policy_eval,
-        });
+        let payload = matched_output_data(&page_id, &result, policy_eval.as_ref());
 
         info!(
             "spec_check step id={:?} page_id={} pass={} match_outcome={:?}",
@@ -191,6 +186,38 @@ impl StepHandler for SpecCheckHandler {
             )
         }
     }
+}
+
+/// The step's `output_data` when the matcher ran (`spec_check_status: "ok"`).
+///
+/// This is the shape `project.workflow_verification_phase_results` readers
+/// parse out of `result_json.step_results[].output_data` — coord's
+/// `spec_matcher_drift_watcher` reads `page_id`, `spec_check_status` and
+/// `spec_check_result.summary.match_outcome` — so it is built in one place
+/// and exercised by `spec_check_phase_result`'s tests.
+pub(crate) fn matched_output_data(
+    page_id: &str,
+    result: &qontinui_types::spec_check::SpecCheckResult,
+    policy_eval: Option<&qontinui_types::spec_check::PolicyEvaluation>,
+) -> serde_json::Value {
+    // `SpecCheckResult` serializes camelCase (`summary.matchOutcome`), but
+    // coord's drift watcher reads `summary.match_outcome`. Keep the camelCase
+    // body for existing consumers and add the snake_case key coord reads.
+    let mut result_json = serde_json::to_value(result).unwrap_or(serde_json::Value::Null);
+    if let Some(summary) = result_json
+        .get_mut("summary")
+        .and_then(|s| s.as_object_mut())
+    {
+        if let Some(outcome) = summary.get("matchOutcome").cloned() {
+            summary.insert("match_outcome".to_string(), outcome);
+        }
+    }
+    json!({
+        "spec_check_status": "ok",
+        "page_id": page_id,
+        "spec_check_result": result_json,
+        "policy_evaluation": policy_eval,
+    })
 }
 
 /// Build the JSON body for the runner's self-call to `POST /spec-check`.

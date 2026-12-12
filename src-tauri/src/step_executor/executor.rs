@@ -949,7 +949,7 @@ impl StepExecutor {
                 None,
             );
 
-            let (success, error, screenshot_path, _output_data) =
+            let (success, error, screenshot_path, output_data) =
                 self.execute_single_step(step).await;
 
             let final_screenshot = screenshot_path;
@@ -1029,40 +1029,20 @@ impl StepExecutor {
                 }
             }
 
-            results.push(StepExecutionResult {
-                step_index: index,
-                step_type: step.step_type.clone(),
+            results.push(completed_step_result(
+                index,
+                step,
                 step_name,
-                step_id: step.id.clone(),
-                success,
-                error,
-                screenshot_path: final_screenshot,
-                started_at: Some(started_at),
-                ended_at: Some(ended_at),
-                duration_ms,
-                config: StepExecutionConfig {
-                    timeout_seconds: step.timeout_seconds,
-                    check_type: step.check_type.clone(),
-                    command: step
-                        .check_command
-                        .clone()
-                        .or_else(|| step.shell_command.clone()),
-                    test_id: step.test_id.clone(),
-                    test_type: step.test_type.clone(),
-                    working_directory: step
-                        .check_working_directory
-                        .clone()
-                        .or_else(|| step.shell_command_working_directory.clone()),
-                    ui_bridge_action: step.ui_bridge_action.clone(),
+                CompletedStep {
+                    success,
+                    error,
+                    screenshot_path: final_screenshot,
+                    output_data,
+                    started_at,
+                    ended_at,
+                    duration_ms,
                 },
-                verification_details: None,
-                output_data: None,
-                required: step.required,
-                resolved_inputs: None,
-                extracted_values: None,
-                failure_category: None,
-                interrupted: None,
-            });
+            ));
 
             // ================================================================
             // Breakpoint: pause execution after this step if annotated
@@ -1719,6 +1699,73 @@ impl StepExecutor {
                 (true, None, None, None)
             }
         }
+    }
+}
+
+/// What one finished step produced, as `execute_steps_with_log_sources`
+/// collected it.
+pub(crate) struct CompletedStep {
+    pub(crate) success: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) screenshot_path: Option<String>,
+    pub(crate) output_data: Option<serde_json::Value>,
+    pub(crate) started_at: String,
+    pub(crate) ended_at: String,
+    pub(crate) duration_ms: u64,
+}
+
+/// Build the [`StepExecutionResult`] `execute_steps_with_log_sources`
+/// records for one finished step.
+///
+/// The handler's `output_data` is kept ONLY for a `spec_check` step: the
+/// `spec_check` phase-result row
+/// (`super::spec_check_phase_result`) is built from it, while every other
+/// handler's payload (whole UI Bridge bodies, shell stdout, HTTP responses)
+/// stays out of the run's results as before.
+pub(crate) fn completed_step_result(
+    index: usize,
+    step: &ExecutionStepConfig,
+    step_name: String,
+    done: CompletedStep,
+) -> StepExecutionResult {
+    let output_data = if step.step_type == super::spec_check_phase_result::SPEC_CHECK_STEP_TYPE {
+        done.output_data
+    } else {
+        None
+    };
+    StepExecutionResult {
+        step_index: index,
+        step_type: step.step_type.clone(),
+        step_name,
+        step_id: step.id.clone(),
+        success: done.success,
+        error: done.error,
+        screenshot_path: done.screenshot_path,
+        started_at: Some(done.started_at),
+        ended_at: Some(done.ended_at),
+        duration_ms: done.duration_ms,
+        config: StepExecutionConfig {
+            timeout_seconds: step.timeout_seconds,
+            check_type: step.check_type.clone(),
+            command: step
+                .check_command
+                .clone()
+                .or_else(|| step.shell_command.clone()),
+            test_id: step.test_id.clone(),
+            test_type: step.test_type.clone(),
+            working_directory: step
+                .check_working_directory
+                .clone()
+                .or_else(|| step.shell_command_working_directory.clone()),
+            ui_bridge_action: step.ui_bridge_action.clone(),
+        },
+        verification_details: None,
+        output_data,
+        required: step.required,
+        resolved_inputs: None,
+        extracted_values: None,
+        failure_category: None,
+        interrupted: None,
     }
 }
 

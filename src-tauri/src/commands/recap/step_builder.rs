@@ -52,6 +52,48 @@ fn strip_iteration_suffix(name: &str) -> String {
     }
 }
 
+/// Which verification-phase `step_execution` events the
+/// `workflow_verification_phase_results` rows already render.
+///
+/// A loop run's rows (`iteration >= 1`) carry every verification step, so
+/// they cover the whole phase. An automation run's row (`iteration = 0`,
+/// written by `step_executor::spec_check_phase_result`) carries only its
+/// `spec_check` steps, so it covers just the steps it names — the run's other
+/// verification steps still come from their events.
+#[derive(Debug, PartialEq, Eq)]
+enum VerificationRowCoverage {
+    WholePhase,
+    Steps(HashSet<String>),
+}
+
+impl VerificationRowCoverage {
+    fn from_rows(rows: &[serde_json::Value]) -> Self {
+        let mut names = HashSet::new();
+        for row in rows {
+            // Same default as the row renderer above: a row with no
+            // `iteration` is read as iteration 1, a loop row.
+            let iteration = row.get("iteration").and_then(|v| v.as_u64()).unwrap_or(1);
+            if iteration >= 1 {
+                return Self::WholePhase;
+            }
+            let step_results = row.get("step_results").and_then(|v| v.as_array());
+            for step in step_results.into_iter().flatten() {
+                if let Some(name) = step.get("step_name").and_then(|v| v.as_str()) {
+                    names.insert(strip_iteration_suffix(name));
+                }
+            }
+        }
+        Self::Steps(names)
+    }
+
+    fn covers(&self, display_name: &str) -> bool {
+        match self {
+            Self::WholePhase => true,
+            Self::Steps(names) => names.contains(display_name),
+        }
+    }
+}
+
 /// Generate a human-readable summary for an automation workflow step.
 pub fn generate_automation_summary(
     automation: &TaskRunAutomation,
@@ -737,6 +779,7 @@ pub fn build_steps(
     // Also skip verification events if we have verification phase results (more detailed).
     let has_checkpoints = !step_checkpoints.is_empty();
     let has_verification_results = !workflow_verification_results.is_empty();
+    let row_coverage = VerificationRowCoverage::from_rows(workflow_verification_results);
 
     info!(
         "Processing {} events for steps (has_checkpoints={}, has_verification_results={})",
@@ -785,7 +828,7 @@ pub fn build_steps(
             match phase {
                 Some("setup") | Some("agentic") | Some("completion") => {}
                 Some("verification") => {
-                    if has_verification_results {
+                    if row_coverage.covers(&strip_iteration_suffix(step_name)) {
                         // Skip - already handled by more detailed verification results above
                         continue;
                     }
@@ -973,4 +1016,34 @@ pub fn build_steps(
     }
 
     steps
+}
+
+#[cfg(test)]
+mod verification_row_coverage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_loop_row_covers_the_whole_verification_phase() {
+        let rows = vec![json!({"iteration": 1, "step_results": [{"step_name": "a"}]})];
+        let coverage = VerificationRowCoverage::from_rows(&rows);
+        assert_eq!(coverage, VerificationRowCoverage::WholePhase);
+        assert!(coverage.covers("some other step"));
+    }
+
+    #[test]
+    fn an_automation_row_covers_only_the_steps_it_names() {
+        let rows = vec![json!({
+            "iteration": 0,
+            "step_results": [{"step_name": "Spec check /runs", "step_type": "spec_check"}]
+        })];
+        let coverage = VerificationRowCoverage::from_rows(&rows);
+        assert!(coverage.covers("Spec check /runs"));
+        assert!(!coverage.covers("Navigate to /runs"));
+    }
+
+    #[test]
+    fn no_rows_cover_nothing() {
+        assert!(!VerificationRowCoverage::from_rows(&[]).covers("anything"));
+    }
 }
