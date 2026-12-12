@@ -1022,3 +1022,37 @@ file = "src/validation/structured_output.rs"
 symbol = "detect_backend"
 disposition = "unreviewed"
 note = "Moved key, not a new assumption: the same row stood unreviewed under src/workflow_generation/structured_output.rs until plan 2026-11-19-delete-the-runner-ai-workflow-loop-engine Phase 1 moved the file verbatim (R100) to src/validation/. Not yet triaged; unreviewed count unchanged."
+
+# The workload class census (plan
+# 2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware
+# Phase 2; content from qontinui-runner#2362). Three new rows, each reviewed
+# here, so the unreviewed ceiling does not move.
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/fleet/workload_census.rs"
+symbol = "windows_cpu_readable"
+disposition = "fallback_correct"
+note = "An in-process OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) probe — no external tool — that tells the Windows census whether sysinfo could read a process's CPU times, so an unopenable process reports UNKNOWN CPU instead of sysinfo's default 0. Called only from the cfg(windows) HostCensus::take; the Linux and macOS collectors in the same file read /proc and libproc and mark an unreadable process UNKNOWN their own way, and any other host takes no census at all."
+reviewed = [
+    "cfg(windows)-only fn `windows_cpu_readable` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/fleet/workload_census.rs"
+symbol = "class_of_unit"
+disposition = "fallback_correct"
+note = "A classifier arm that names the dev supervisor's systemd unit so its re-parented daemons count as the `supervisor` workload class. Nothing is resolved, launched or required: on an install with no supervisor (every published one) no unit matches, the arm never fires, and the process falls through to `other` — the honest class there. The class name is coord's closed vocabulary, not a path."
+reviewed = [
+    "if unit.starts_with(\"qontinui-supervisor\") {",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/fleet/resource_sample.rs"
+symbol = "wsl_probe_within"
+disposition = "fallback_correct"
+note = "The bounded, tree-reaping `wsl.exe` fork behind `wsl_probe` (which applies the default bound) and the `wsl` lane's one `cat` (whose bound grows by the workload census's in-guest budget). Every caller is cfg(windows); off Windows `collect_wsl_lane` returns None, because a WSL guest exists only under a Windows host."
+reviewed = [
+    "cfg(windows)-only fn `wsl_probe_within` has no cfg(not(windows)) sibling in this file",
+]

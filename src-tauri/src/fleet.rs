@@ -112,6 +112,13 @@ pub(crate) mod status_report;
 /// is visible off the box (same plan, D1/D2).
 pub(crate) mod database_report;
 
+/// Workload class census — which closed class of workload the CPU and memory
+/// on each lane is spent on (plan
+/// `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`,
+/// Phase 2). Consumed by [`resource_sample`]'s host and `wsl` lanes; argv,
+/// environment and cwd are never read — see its module docs.
+pub(crate) mod workload_census;
+
 /// §3.2 declared role. Mirrors `qontinui-coord::fleet::MachineRole`.
 /// The runner publishes itself as `Agent`; the supervisor publishes
 /// as `Build`. Dev workstations collapse both onto one machine_id
