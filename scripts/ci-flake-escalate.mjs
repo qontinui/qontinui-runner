@@ -36,9 +36,9 @@
  *     The rate arm can be switched off for that trigger (`--no-rate`) so a
  *     per-push run does not repeat the nightly read. Only the GATING step's
  *     output is parsed — the log is sliced to the `cargo test --verbose`
- *     step, because the same job also runs the non-gating `Live AI extractor
- *     smoke` (`cargo test … --ignored --exact …`) whose failure never reds the
- *     job and must not be filed as a flake.
+ *     step, so test output from any other step (the non-gating `Live AI
+ *     extractor smoke` was one, until it was deleted in 2026-12) is never
+ *     filed as a flake.
  *
  * TWO ARMS, TWO KINDS OF WRITE. The nightly's body is coord's snapshot and is
  * REPLACED on every run. A push-to-main occurrence is an EVENT: on an issue
@@ -394,10 +394,11 @@ const STEP_ECHO_END_RE = /^(?:\S+ )?##\[endgroup\]/;
  * An Actions job log is every step in sequence; each step opens with a
  * `##[group]Run <script>` … `##[endgroup]` block echoing its script, then
  * its output runs until the next step's `##[group]Run`. The `test (…)` job
- * runs cargo test TWICE — the gate, and the `Live AI extractor smoke`
- * (`cargo test --bin … --ignored --exact …`, `continue-on-error`) — so a
- * parse of the whole log would attribute the smoke's `… FAILED` line to a
- * job the smoke never reds. Slice from the step whose echoed script names the
+ * used to run cargo test TWICE — the gate, and the `Live AI extractor smoke`
+ * (`cargo test --bin … --ignored --exact …`, `continue-on-error`; deleted in
+ * 2026-12) — and a parse of the whole log would attribute a non-gating
+ * step's `… FAILED` line to a job that step never reds. The slice stays for
+ * any such step. Slice from the step whose echoed script names the
  * gating invocation to the next step.
  *
  * Fail CLOSED: a log with no such step returns "" (→ `unparsed`), never the

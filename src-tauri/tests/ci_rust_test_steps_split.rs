@@ -918,8 +918,9 @@ fn no_step_after_the_build_half_invokes_cargo_again() {
     // the step text can see that. So a pass here does not prove the job has
     // no second compile. `Live AI extractor smoke` ran `cargo test` there until
     // this test was added, with no bound of its own and no compile throttle. It stayed
-    // dormant only because its secret is unset. Later steps run the binaries
-    // the build half produced, as the run half does.
+    // dormant only because its secret was unset, and was deleted in plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 3.
+    // Later steps run the binaries the build half produced, as the run half does.
     //
     // Unnamed steps are checked too. `step_name` returns `None` for them, and
     // skipping them would let an anonymous `run: cargo test` through.
@@ -2336,5 +2337,70 @@ fn frontend_checks_are_owned_by_frontend_tests() {
             .all(|s| step_name(s) != Some("Typecheck frontend code")),
         "`Typecheck frontend code` ran the `tsc` that `pnpm run build` already runs in \
          the same job; it must not come back"
+    );
+}
+
+/// Plan `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 3: the format check runs first and the zero-evidence steps are gone.
+///
+/// 1. `Format Rust code check` directly follows `Setup Rust`, ahead of apt,
+///    the caches, the frontend and the Rust build: it compiles nothing, so an
+///    unformatted file should red the leg in seconds.
+/// 2. `Live AI extractor smoke` does not come back. Its secret is unset, so it
+///    exited 0 before running anything (main run 47376960996 logs "secret not
+///    set — skipping", and run 48949460451 spent 0 s in it); it was
+///    `continue-on-error` besides.
+/// 3. `security` runs no `pnpm audit` that cannot fail: one with any `||`
+///    fallback on its line, inside an `if` or after `set +e`, or in a
+///    `continue-on-error` step, is zero evidence. A gating audit may come back
+///    (qontinui-runner#3498 adds one) once main's lockfile passes it.
+#[test]
+fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
+    const FMT: &str = "Format Rust code check";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    assert_eq!(
+        position(&steps, FMT),
+        position(&steps, "Setup Rust") + 1,
+        "`{FMT}` must directly follow `Setup Rust`"
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|s| step_name(s) != Some("Live AI extractor smoke")),
+        "`Live AI extractor smoke` exited before running anything (its secret is unset); it must not come back"
+    );
+    // An audit that cannot fail: any `||` fallback on the line that runs it,
+    // an `if` around it, `set +e` in its step, or a `continue-on-error` step.
+    let non_failing_audits: Vec<String> = job_steps(&doc, "security")
+        .iter()
+        .filter(|s| s.get("run").is_some())
+        .filter_map(|s| {
+            let label = step_name(s).unwrap_or("<unnamed>").to_string();
+            let command = command_lines(s, &label);
+            // Join `\`-continued lines, so a fallback on a continuation line
+            // is read with the `pnpm audit` it belongs to.
+            let joined = command.replace("\\\n", " ");
+            let audit_lines: Vec<&str> = joined
+                .lines()
+                .filter(|l| l.contains("pnpm audit"))
+                .collect();
+            if audit_lines.is_empty() {
+                return None;
+            }
+            let swallowed = audit_lines
+                .iter()
+                .any(|l| l.contains("||") || l.trim_start().starts_with("if "))
+                || command.contains("set +e")
+                || s.get("continue-on-error")
+                    .is_some_and(|v| v.as_bool() != Some(false));
+            swallowed.then_some(label)
+        })
+        .collect();
+    assert!(
+        non_failing_audits.is_empty(),
+        "`security` must run no `pnpm audit` that cannot fail (a `||` fallback, an `if` \
+         or `set +e` wrapper, or `continue-on-error`): it is zero evidence. Gate it with a \
+         bare `pnpm audit` line, or delete it: {non_failing_audits:?}"
     );
 }

@@ -121,8 +121,7 @@ export interface RunRegressionSuiteOptions {
   runId: string;
   /**
    * Recent commits since `suite.generatedAt`, file-overlap filtered (see
-   * Decision #4 of Section 11). The caller does the filtering — typically
-   * via `filterCommitsByIrOverlap`.
+   * Decision #4 of Section 11). The caller does the filtering.
    */
   recentCommits: GitCommitRef[];
   /** Active recording session — required by `DriftContext`. */
