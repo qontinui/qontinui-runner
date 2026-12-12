@@ -650,6 +650,169 @@ CREATE TYPE public.visualcomparisonstatus AS ENUM (
 
 
 --
+-- Name: log_work_unit_write(); Type: FUNCTION; Schema: coord; Owner: -
+--
+
+CREATE FUNCTION coord.log_work_unit_write() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    -- Columns whose change alone is NOT a write worth logging: pure tick stamps
+    -- and immutable keys. EVERY other column of coord.work_units is watched,
+    -- including columns added after this revision (the diff is over to_jsonb(row)).
+    excluded_cols  CONSTANT TEXT[] := ARRAY['id','created_at','updated_at','derive_checked_at','vet_checked_at'];
+    -- metadata keys rewritten with a fresh timestamp on every worker tick
+    -- (shepherd_reconcile stamp_checked; work_unit_citation_refresh). A write that
+    -- changes ONLY these keys is not logged.
+    volatile_keys  CONSTANT TEXT[] := ARRAY['reconcile_checked_at','citations_refreshed_at'];
+    o JSONB; n JSONB; r JSONB;
+    changed TEXT[] := ARRAY[]::TEXT[];
+    k TEXT;
+    om JSONB; nm JSONB;
+    -- object-only views of om/nm for the key diff: metadata is NOT NULL JSONB
+    -- with no jsonb_typeof CHECK, so a scalar/array/JSON-null value must never
+    -- reach an object-only operator and abort the caller's write.
+    omo JSONB; nmo JSONB;
+    ov JSONB := '{}'::jsonb; nv JSONB := '{}'::jsonb;
+    meta_changed BOOLEAN := false;
+    meta_moved BOOLEAN;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        n := to_jsonb(NEW); r := n;
+    ELSIF TG_OP = 'UPDATE' THEN
+        o := to_jsonb(OLD); n := to_jsonb(NEW); r := n;
+    ELSE
+        o := to_jsonb(OLD); r := o;
+    END IF;
+
+    FOR k IN SELECT jsonb_object_keys(r) LOOP
+        CONTINUE WHEN k = ANY (excluded_cols);
+        IF TG_OP = 'UPDATE' THEN
+            IF k = 'metadata' THEN
+                -- (a CASE cannot sit in the IF: PL/pgSQL ends the condition at
+                -- the first THEN, so the verdict is computed first.)
+                meta_moved := CASE
+                    WHEN jsonb_typeof(o->'metadata') = 'object'
+                         AND jsonb_typeof(n->'metadata') = 'object'
+                    THEN ((o->'metadata') - volatile_keys)
+                         IS DISTINCT FROM ((n->'metadata') - volatile_keys)
+                    ELSE (o->'metadata') IS DISTINCT FROM (n->'metadata')
+                END;
+                IF meta_moved THEN
+                    changed := changed || k; meta_changed := true;
+                END IF;
+            ELSIF (o->k) IS DISTINCT FROM (n->k) THEN
+                changed := changed || k;
+            END IF;
+        ELSE
+            changed := changed || k;
+            IF k = 'metadata' THEN meta_changed := true; END IF;
+        END IF;
+    END LOOP;
+
+    IF TG_OP = 'UPDATE' AND cardinality(changed) = 0 THEN
+        RETURN NULL;  -- only excluded columns / volatile metadata keys moved: no log row
+    END IF;
+
+    FOREACH k IN ARRAY changed LOOP
+        CONTINUE WHEN k IN ('status','title','metadata');
+        IF o IS NOT NULL THEN ov := ov || jsonb_build_object(k, o->k); END IF;
+        IF n IS NOT NULL THEN nv := nv || jsonb_build_object(k, n->k); END IF;
+    END LOOP;
+
+    IF meta_changed THEN
+        om := o->'metadata'; nm := n->'metadata';
+        omo := CASE WHEN jsonb_typeof(om) = 'object' THEN om ELSE '{}'::jsonb END;
+        nmo := CASE WHEN jsonb_typeof(nm) = 'object' THEN nm ELSE '{}'::jsonb END;
+    END IF;
+
+    INSERT INTO coord.work_unit_write_log (
+        work_unit_id, slug, tenant_id, op, changed_fields,
+        old_status, new_status, old_title, new_title,
+        old_metadata, new_metadata, metadata_keys_removed, metadata_keys_added,
+        old_values, new_values, actor, write_path
+    ) VALUES (
+        (r->>'id')::uuid, r->>'slug', (r->>'tenant_id')::uuid, lower(TG_OP), changed,
+        CASE WHEN 'status' = ANY (changed) THEN o->>'status' END,
+        CASE WHEN 'status' = ANY (changed) THEN n->>'status' END,
+        CASE WHEN 'title'  = ANY (changed) THEN o->>'title'  END,
+        CASE WHEN 'title'  = ANY (changed) THEN n->>'title'  END,
+        om, nm,
+        CASE WHEN meta_changed THEN ARRAY(
+            SELECT jsonb_object_keys(omo)
+            EXCEPT SELECT jsonb_object_keys(nmo) ORDER BY 1) END,
+        CASE WHEN meta_changed THEN ARRAY(
+            SELECT jsonb_object_keys(nmo)
+            EXCEPT SELECT jsonb_object_keys(omo) ORDER BY 1) END,
+        CASE WHEN o IS NOT NULL AND ov <> '{}'::jsonb THEN ov END,
+        CASE WHEN n IS NOT NULL AND nv <> '{}'::jsonb THEN nv END,
+        NULLIF(current_setting('coord.write_actor', true), ''),
+        NULLIF(current_setting('coord.write_path',  true), '')
+    );
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: merge_proposal_repos_set_proposal_live(); Type: FUNCTION; Schema: coord; Owner: -
+--
+
+CREATE FUNCTION coord.merge_proposal_repos_set_proposal_live() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'coord'
+    AS $$
+DECLARE
+    parent_status text;
+BEGIN
+    IF TG_OP = 'INSERT' OR NEW.proposal_id IS DISTINCT FROM OLD.proposal_id THEN
+        -- A new child: wait out any in-flight status change on the parent,
+        -- so a concurrent cancel cannot leave this row a stale `true`.
+        SELECT p.status INTO parent_status
+          FROM coord.merge_proposals p
+         WHERE p.proposal_id = NEW.proposal_id
+           FOR SHARE;
+    ELSE
+        SELECT p.status INTO parent_status
+          FROM coord.merge_proposals p
+         WHERE p.proposal_id = NEW.proposal_id;
+    END IF;
+    NEW.proposal_live := coord.merge_proposal_status_is_live(parent_status);
+    RETURN NEW;
+END
+$$;
+
+
+--
+-- Name: merge_proposal_status_is_live(text); Type: FUNCTION; Schema: coord; Owner: -
+--
+
+CREATE FUNCTION coord.merge_proposal_status_is_live(status text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE
+    AS $_$
+    SELECT $1 IS NOT NULL
+       AND $1 <> ALL (ARRAY['merged', 'conflict', 'cancelled', 'shadow-landed']::text[])
+$_$;
+
+
+--
+-- Name: merge_proposals_propagate_proposal_live(); Type: FUNCTION; Schema: coord; Owner: -
+--
+
+CREATE FUNCTION coord.merge_proposals_propagate_proposal_live() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'coord'
+    AS $$
+BEGIN
+    UPDATE coord.merge_proposal_repos r
+       SET proposal_live = coord.merge_proposal_status_is_live(NEW.status)
+     WHERE r.proposal_id = NEW.proposal_id;
+    RETURN NULL;
+END
+$$;
+
+
+--
 -- Name: policy_outcome_counts_apply(); Type: FUNCTION; Schema: coord; Owner: -
 --
 
@@ -2200,8 +2363,17 @@ CREATE TABLE coord.agent_sessions (
     work_unit_context_slug text,
     work_unit_context_tenant_id uuid,
     work_unit_context_at timestamp with time zone,
-    CONSTRAINT agent_sessions_effort_chk CHECK ((effort = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text, 'xhigh'::text, 'max'::text])))
+    closed_reason text,
+    CONSTRAINT agent_sessions_effort_chk CHECK ((effort = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text, 'xhigh'::text, 'max'::text]))),
+    CONSTRAINT ck_agent_sessions_closed_reason CHECK (((closed_reason IS NULL) OR (closed_reason = ANY (ARRAY['handle_autoclose'::text, 'superseded_reap'::text, 'rebind_reap'::text, 'stamp_ended_insert'::text, 'stamp_reported_ended'::text, 'unrecorded'::text]))))
 );
+
+
+--
+-- Name: COLUMN agent_sessions.last_seen; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_sessions.last_seen IS 'Latest positive evidence that this session is alive. Coord sets it to now() when it registers or binds this session id (upsert_agent_session, bind_session_if_unclaimed) and, when the session-identity stamp first inserts the row, to the last activity that stamp observed; from Phase 1 of plan 2026-11-12-coord-closes-a-live-sessions-row-because-last-seen-is-not-a-heartbeat on, every live stamp of the session sets it to now() too. Other writes that carry the id leave it alone (the per-turn context report moves last_turn_at). It is evidence of life, not a heartbeat: a quiet live session is observed only as often as one of those happens, so a stale value alone does not prove the session ended (design decision D2 of that plan). Coord adopts that reading by plan phase: from Phase 3 the handle sweep and the rebind reap no longer close a row on a stale value alone, from Phase 6 the session card reports one liveness verdict over every plane, and from Phase 7 the destructive consumers act only on an ended verdict.';
 
 
 --
@@ -2286,6 +2458,13 @@ COMMENT ON COLUMN coord.agent_sessions.work_unit_context_tenant_id IS 'The tenan
 --
 
 COMMENT ON COLUMN coord.agent_sessions.work_unit_context_at IS 'When work_unit_context_slug was last declared. Written by coord agent_sessions::record_work_unit_context; read by coord agent_sessions::work_unit_context, which honours the stamp only while it is younger than the agent_status TTL (plan 2026-11-04-a-parked-message-is-bound-to-a-peers-work-unit-when-that-peer-holds-the-devices-only-dated-intent). NULL = no declared plan; read as NO context.';
+
+
+--
+-- Name: COLUMN agent_sessions.closed_reason; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.agent_sessions.closed_reason IS 'Which writer closed this session row: handle_autoclose (the session-handle sweep closed it once its handle closed), superseded_reap (the sweep reaped a session its handle no longer points at), rebind_reap (a handle rebind reaped the session it superseded), stamp_ended_insert (the session-identity stamp first saw the session already ended), stamp_reported_ended (the stamp reported it ended while its last_seen and heartbeat planes were both stale) or unrecorded (closed before any writer named itself, the backfilled value). Meaningful only while closed_at is set. NULL = no writer recorded a reason. Written from Phase 5 of plan 2026-11-12-coord-closes-a-live-sessions-row-because-last-seen-is-not-a-heartbeat on, by the coord write that sets closed_at (session_handles.rs, agent_sessions.rs, session_identity_stamp.rs). A row closed before then reads unrecorded where the backfill that added this column found it closed, and NULL otherwise.';
 
 
 --
@@ -2820,8 +2999,12 @@ CREATE TABLE coord.ci_host_agents (
     last_seen_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    identity_hash text,
+    identity_pinned_at timestamp with time zone,
     CONSTRAINT ck_ci_host_agents_credential_hash_sha256_hex CHECK ((credential_hash ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_ci_host_agents_host_lower CHECK ((host ~ '^[a-z0-9][a-z0-9._-]{0,62}$'::text)),
+    CONSTRAINT ck_ci_host_agents_identity_hash CHECK (((identity_hash IS NULL) OR (identity_hash ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_ci_host_agents_identity_paired CHECK (((identity_hash IS NULL) = (identity_pinned_at IS NULL))),
     CONSTRAINT ck_ci_host_agents_isolation CHECK ((isolation = 'shared'::text)),
     CONSTRAINT ck_ci_host_agents_os CHECK ((os = ANY (ARRAY['linux'::text, 'windows'::text, 'macos'::text])))
 );
@@ -2832,6 +3015,20 @@ CREATE TABLE coord.ci_host_agents (
 --
 
 COMMENT ON TABLE coord.ci_host_agents IS 'Enrolled CI host agents (plan 2026-10-04 D1/D3). credential_hash is the sha256 hex of the agent secret and the ONLY copy coord keeps; the secret is returned once at enrolment. may_hold_secrets gates trusted (secrets-holding) pools; isolation is the future isolation-tier seam.';
+
+
+--
+-- Name: COLUMN ci_host_agents.identity_hash; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_host_agents.identity_hash IS 'The computer identity this CI host agent is pinned to: the lowercase hex HMAC-SHA256 that coord.computers.identity_hash stores for a machine, under the same pattern as ck_computers_identity_hash. Per plan 2026-12-08-a-ci-agent-can-claim-another-hosts-identity-and-runners-and-no-door-retires-a-computer D1 it is written at enrolment, from the identity the enrolling host agent presents, and every computer report from this agent must carry it. NULL = the agent is not pinned (enrolled without an identity); per D1, once plan Phase 2 is deployed, such an agent may report no computer. NULL is never a wildcard for any identity.';
+
+
+--
+-- Name: COLUMN ci_host_agents.identity_pinned_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_host_agents.identity_pinned_at IS 'When identity_hash was pinned. NULL exactly when identity_hash is NULL (ck_ci_host_agents_identity_paired).';
 
 
 --
@@ -3703,7 +3900,8 @@ CREATE TABLE coord.claims_audit (
     occurred_at timestamp with time zone DEFAULT now() NOT NULL,
     stolen_by_machine_id uuid,
     steal_reason text,
-    agent_session_id uuid
+    agent_session_id uuid,
+    repo text
 );
 
 
@@ -3726,6 +3924,13 @@ COMMENT ON COLUMN coord.claims_audit.stolen_by_machine_id IS 'machine_id of the 
 --
 
 COMMENT ON COLUMN coord.claims_audit.steal_reason IS 'Free-text rationale supplied to POST /coord/claims/steal; NULL on all other event paths';
+
+
+--
+-- Name: COLUMN claims_audit.repo; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.claims_audit.repo IS 'The repo (owner/name) the claim event was made in, as sent in the claim request. NULL = UNKNOWN: the writer sent no repo, or the row predates the column. The reap coverage check counts a branch_name claim as coverage only when this matches the PR repo case-insensitively, so NULL is never coverage. Plan 2026-10-30-reap-worker-followups-carried-from-the-2026-09-27-and-2026-10-03-plans item 3.';
 
 
 --
@@ -4064,7 +4269,12 @@ CREATE TABLE coord.computer_services (
     observed_at timestamp with time zone NOT NULL,
     runner_name text,
     repo text,
-    CONSTRAINT ck_computer_services_kind CHECK ((kind = ANY (ARRAY['gh_actions_runner'::text, 'qontinui_runner'::text, 'other_watched'::text])))
+    refused_runner_name text,
+    runner_claim_refusal text,
+    CONSTRAINT ck_computer_services_kind CHECK ((kind = ANY (ARRAY['gh_actions_runner'::text, 'qontinui_runner'::text, 'other_watched'::text]))),
+    CONSTRAINT ck_computer_services_refusal_paired CHECK (((refused_runner_name IS NULL) = (runner_claim_refusal IS NULL))),
+    CONSTRAINT ck_computer_services_runner_claim_refusal CHECK ((runner_claim_refusal = ANY (ARRAY['no_registration_known'::text, 'declares_no_host'::text, 'declares_another_host'::text, 'leased_to_another_host'::text]))),
+    CONSTRAINT ck_computer_services_runner_name_excludes_refused CHECK (((runner_name IS NULL) OR (refused_runner_name IS NULL)))
 );
 
 
@@ -4080,6 +4290,20 @@ COMMENT ON TABLE coord.computer_services IS 'Latest snapshot of each watched ser
 --
 
 COMMENT ON COLUMN coord.computer_services.reported_state_changed_at IS 'The state_changed_at exactly as the reporter sent it, before coord clamped a future value to now(). A same-state report carrying the same raw value is the same transition, so the stored state_changed_at (coord''s now() if it was clamped on first sight, else the reported value) is kept and dwell keeps growing on a fast-clock box.';
+
+
+--
+-- Name: COLUMN computer_services.refused_runner_name; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.computer_services.refused_runner_name IS 'A runner name a CI-agent computer report claimed for this unit and coord refused, per plan 2026-12-08-a-ci-agent-can-claim-another-hosts-identity-and-runners-and-no-door-retires-a-computer D2: the effective name of the claim (its runner_name, else the name parsed out of its unit). Kept aside so runner_name stays NULL and no reader keyed on runner_name attributes the runner to this computer. NULL = no refused claim on this row. Never set together with a non-NULL runner_name (ck_computer_services_runner_name_excludes_refused): every statement that writes a non-NULL runner_name must write NULL here and in runner_claim_refusal, as both upsert literals of plan Phase 3 step 2 are to. Plan Phase 3 step 0 deploys that duty before anything stores a refusal, so an automatic coord rollback lands on a build that keeps it; a rollback by hand past that first deploy must clear the stored refusals first.';
+
+
+--
+-- Name: COLUMN computer_services.runner_claim_refusal; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.computer_services.runner_claim_refusal IS 'Why refused_runner_name was refused: no_registration_known, declares_no_host, declares_another_host or leased_to_another_host (ck_computer_services_runner_claim_refusal). NULL exactly when refused_runner_name is NULL (ck_computer_services_refusal_paired).';
 
 
 --
@@ -4811,6 +5035,7 @@ CREATE TABLE coord.dev_action_stats (
     signature text NOT NULL,
     occurrences bigint DEFAULT 0 NOT NULL,
     last_seen timestamp with time zone DEFAULT now() NOT NULL,
+    tenant_id uuid DEFAULT '00000000-0000-0000-0000-000000000000'::uuid NOT NULL,
     CONSTRAINT dev_action_stats_grain_chk CHECK ((grain = ANY (ARRAY['exact'::text, 'marginal'::text, 'global'::text])))
 );
 
@@ -8568,7 +8793,8 @@ CREATE TABLE coord.merge_proposal_repos (
     conflict_diff text,
     ci_run_url text,
     overlap_paths text[],
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    proposal_live boolean DEFAULT false NOT NULL
 );
 
 
@@ -10934,6 +11160,50 @@ CREATE TABLE coord.revoked_tokens (
 
 
 --
+-- Name: rls_canary_runs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.rls_canary_runs (
+    id bigint NOT NULL,
+    ran_at timestamp with time zone DEFAULT now() NOT NULL,
+    fleet_min_level text NOT NULL,
+    tables_expected integer NOT NULL,
+    tables_nonempty integer NOT NULL,
+    tables_conclusive integer NOT NULL,
+    leaks integer NOT NULL,
+    positive_control_failures integer NOT NULL,
+    inconclusive integer NOT NULL,
+    detail jsonb DEFAULT '{}'::jsonb NOT NULL
+);
+
+
+--
+-- Name: TABLE rls_canary_runs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.rls_canary_runs IS 'One row per run of coord''s row-level-security canary (plan 2026-10-15-coord-tenant-isolation-has-no-database-enforcement, D6): the effective fleet rung and the run''s counts. detail holds table names and counts only, never row values. system_only: the tenant roles hold no privilege on it.';
+
+
+--
+-- Name: rls_canary_runs_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+CREATE SEQUENCE coord.rls_canary_runs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: rls_canary_runs_id_seq; Type: SEQUENCE OWNED BY; Schema: coord; Owner: -
+--
+
+ALTER SEQUENCE coord.rls_canary_runs_id_seq OWNED BY coord.rls_canary_runs.id;
+
+
+--
 -- Name: route_serving_host_passes; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -11738,10 +12008,12 @@ CREATE TABLE coord.session_handles (
     current_agent_session_id uuid,
     current_terminal_id text,
     machine_id uuid,
-    status text,
+    status text DEFAULT 'live'::text NOT NULL,
     first_bound_at timestamp with time zone,
     last_heartbeat_at timestamp with time zone,
-    closed_at timestamp with time zone
+    closed_at timestamp with time zone,
+    CONSTRAINT ck_session_handles_status CHECK ((status = ANY (ARRAY['live'::text, 'stale'::text, 'closed'::text]))),
+    CONSTRAINT ck_session_handles_status_closed_at CHECK (((status = 'closed'::text) = (closed_at IS NOT NULL)))
 );
 
 
@@ -12313,8 +12585,16 @@ CREATE TABLE coord.speculative_chains (
     invalidated boolean DEFAULT false NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    invalidated_reason text,
     CONSTRAINT speculative_chains_ci_status_chk CHECK ((ci_status = ANY (ARRAY['pending'::text, 'green'::text, 'red'::text, 'invalidated'::text])))
 );
+
+
+--
+-- Name: COLUMN speculative_chains.invalidated_reason; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.speculative_chains.invalidated_reason IS 'Why the entry was invalidated: a closed vocabulary written by the coord merge scheduler (predecessor_landed_other_sha, predecessor_red, predecessor_evicted, base_mismatch, crash_recovery, swept_pending). NULL = unclassified: written before the column existed, or by a discard site that does not set it.';
 
 
 --
@@ -12863,8 +13143,33 @@ CREATE TABLE coord.test_coverage_map (
     coverage_kind text,
     provenance text NOT NULL,
     observed_at timestamp with time zone DEFAULT now() NOT NULL,
-    tenant_id uuid
+    tenant_id uuid,
+    recording_valid boolean,
+    producer_outcome text,
+    map_id bigint,
+    CONSTRAINT ck_test_coverage_map_producer_outcome CHECK ((producer_outcome = ANY (ARRAY['pass'::text, 'flaky_pass'::text, 'timeout'::text, 'fail'::text, 'skip'::text, 'env_skip_path'::text, 'not_run'::text, 'unknown'::text])))
 );
+
+
+--
+-- Name: COLUMN test_coverage_map.recording_valid; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_map.recording_valid IS 'Whether this row''s coverage recording is complete and trustworthy; NULL is UNKNOWN (every row recorded before validity was tracked), never valid.';
+
+
+--
+-- Name: COLUMN test_coverage_map.producer_outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_map.producer_outcome IS 'Outcome of the test while its coverage was recorded (pass, flaky_pass, timeout, fail, skip, env_skip_path, not_run, unknown); NULL when not reported.';
+
+
+--
+-- Name: COLUMN test_coverage_map.map_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_map.map_id IS 'The coord.test_coverage_maps header this row belongs to (same repo and head_sha, enforced by fk_test_coverage_map_map_id); NULL for a legacy row. A map''s rows are removed by deleting the map (ON DELETE CASCADE), never row-wise: a row-wise age delete would silently break a sealed map''s persisted_rows.';
 
 
 --
@@ -12873,6 +13178,159 @@ CREATE TABLE coord.test_coverage_map (
 
 ALTER TABLE coord.test_coverage_map ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
     SEQUENCE NAME coord.test_coverage_map_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: test_coverage_maps; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.test_coverage_maps (
+    id bigint NOT NULL,
+    repo text NOT NULL,
+    head_sha text NOT NULL,
+    env_class text NOT NULL,
+    resolution text NOT NULL,
+    producer_run text NOT NULL,
+    expected_rows integer NOT NULL,
+    producer_digest text NOT NULL,
+    persisted_rows integer,
+    sealed_at timestamp with time zone,
+    seal_failure text,
+    file_universe text[] DEFAULT '{}'::text[] NOT NULL,
+    tenant_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_test_coverage_maps_env_class CHECK ((env_class ~ '^os:[a-z0-9_]+;services=([a-z0-9_]+(,[a-z0-9_]+)*)?$'::text)),
+    CONSTRAINT ck_test_coverage_maps_producer_digest CHECK ((producer_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_test_coverage_maps_resolution CHECK ((resolution = ANY (ARRAY['test:module_group/code:file'::text, 'test:test/code:file'::text, 'test:test/code:function'::text]))),
+    CONSTRAINT ck_test_coverage_maps_row_counts CHECK (((expected_rows >= 0) AND ((persisted_rows IS NULL) OR (persisted_rows >= 0))))
+);
+
+
+--
+-- Name: TABLE test_coverage_maps; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.test_coverage_maps IS 'One coverage map per producer run (plan D): the header coord.test_coverage_map rows attach to via map_id, sealed only when proven whole. Deleting a map deletes its rows.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.id IS 'Map id; coord.test_coverage_map.map_id references it.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.repo; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.repo IS 'Repository the map was recorded for, owner/name.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.head_sha; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.head_sha IS 'Commit the producer ran the suite under coverage at.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.env_class; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.env_class IS 'Environment class the map was recorded under, os:<os>;services=<comma list>; the writer sorts the services list (the CHECK enforces the shape only).';
+
+
+--
+-- Name: COLUMN test_coverage_maps.resolution; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.resolution IS 'Granularity of the map: which test unit maps to which code unit.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.producer_run; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.producer_run IS 'Identity of the producer run (for example a CI run id and attempt); a re-record is a new run, so a new map.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.expected_rows; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.expected_rows IS 'Row count the producer declared it sent; the seal requires persisted_rows to equal it.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.producer_digest; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.producer_digest IS 'sha256 (lowercase 64-hex) the producer computed over its rows; the seal recomputes it over the stored rows.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.persisted_rows; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.persisted_rows IS 'Rows coord actually stored under this map; NULL until counted.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.sealed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.sealed_at IS 'When the map was proven whole (counts and digest agree); NULL means unsealed, which reads as missing.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.seal_failure; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.seal_failure IS 'Which seal check failed; NULL while unsealed-and-unchecked or once sealed.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.file_universe; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.file_universe IS 'Distinct files over the map''s rows, written on seal; empty until then.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.tenant_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.tenant_id IS 'The repo''s proven owner tenant (not enforced by a foreign key).';
+
+
+--
+-- Name: COLUMN test_coverage_maps.created_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.created_at IS 'When coord wrote the header row.';
+
+
+--
+-- Name: COLUMN test_coverage_maps.updated_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_coverage_maps.updated_at IS 'When coord last changed the header row (count, seal or failure).';
+
+
+--
+-- Name: test_coverage_maps_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.test_coverage_maps ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME coord.test_coverage_maps_id_seq
     START WITH 1
     INCREMENT BY 1
     NO MINVALUE
@@ -13463,7 +13921,8 @@ CREATE TABLE coord.test_results (
     tenant_id uuid,
     CONSTRAINT ck_test_results_outcome CHECK ((outcome = ANY (ARRAY['pass'::text, 'fail'::text, 'skip'::text, 'error'::text, 'unknown'::text]))),
     CONSTRAINT ck_test_results_source CHECK ((source = ANY (ARRAY['ci'::text, 'local'::text, 'sandboxed'::text, 'agent'::text])))
-);
+)
+WITH (autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='10000');
 
 
 --
@@ -13513,6 +13972,72 @@ ALTER TABLE coord.test_run_signatures ALTER COLUMN id ADD GENERATED BY DEFAULT A
     NO MAXVALUE
     CACHE 1
 );
+
+
+--
+-- Name: test_selection_core_sets; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.test_selection_core_sets (
+    tenant_id uuid NOT NULL,
+    pinned_digest text NOT NULL,
+    scanner_version text NOT NULL,
+    tree_sha text NOT NULL,
+    members jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_test_selection_core_sets_members_object CHECK ((jsonb_typeof(members) = 'object'::text)),
+    CONSTRAINT ck_test_selection_core_sets_pinned_digest CHECK ((pinned_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_test_selection_core_sets_tree_sha CHECK ((tree_sha ~ '^[0-9a-f]{40}$'::text))
+);
+
+
+--
+-- Name: TABLE test_selection_core_sets; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.test_selection_core_sets IS 'Content-addressed pinned (always-run) core sets of the shadow selector (plan D), keyed on (tenant_id, pinned_digest).';
+
+
+--
+-- Name: COLUMN test_selection_core_sets.tenant_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_core_sets.tenant_id IS 'Tenant that owns the core set; half of the primary key.';
+
+
+--
+-- Name: COLUMN test_selection_core_sets.pinned_digest; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_core_sets.pinned_digest IS 'sha256 (lowercase 64-hex) of the core set, the pinned_digest a decision row carries; the content address.';
+
+
+--
+-- Name: COLUMN test_selection_core_sets.scanner_version; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_core_sets.scanner_version IS 'Version of the scanner that derived the core set.';
+
+
+--
+-- Name: COLUMN test_selection_core_sets.tree_sha; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_core_sets.tree_sha IS '40-hex tree the core set was derived from.';
+
+
+--
+-- Name: COLUMN test_selection_core_sets.members; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_core_sets.members IS 'JSON object mapping each core test id to its class.';
+
+
+--
+-- Name: COLUMN test_selection_core_sets.created_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_core_sets.created_at IS 'When coord first wrote this content address.';
 
 
 --
@@ -13894,6 +14419,119 @@ ALTER TABLE coord.test_selection_decisions ALTER COLUMN id ADD GENERATED ALWAYS 
 
 
 --
+-- Name: test_selection_inputs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.test_selection_inputs (
+    decision_id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    head_branch text,
+    df_paths jsonb DEFAULT '[]'::jsonb NOT NULL,
+    trigger_hits text[] DEFAULT '{}'::text[] NOT NULL,
+    env_class_job text,
+    env_class_map text,
+    deferred_groups text[] DEFAULT '{}'::text[] NOT NULL,
+    rungs jsonb DEFAULT '[]'::jsonb NOT NULL,
+    scanner_version text,
+    decided_before_outcome boolean NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_test_selection_inputs_df_paths_array CHECK ((jsonb_typeof(df_paths) = 'array'::text)),
+    CONSTRAINT ck_test_selection_inputs_rungs_array CHECK ((jsonb_typeof(rungs) = 'array'::text))
+);
+
+
+--
+-- Name: TABLE test_selection_inputs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.test_selection_inputs IS 'The inputs of one coord_selector shadow decision (plan D), keyed on its coord.test_selection_decisions row. Never a verdict; read by the shadow selector''s assessment.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.decision_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.decision_id IS 'The coord_selector decision row these inputs explain; deleted with it (ON DELETE CASCADE).';
+
+
+--
+-- Name: COLUMN test_selection_inputs.tenant_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.tenant_id IS 'The repo''s proven owner tenant; the writer sets it to the decision row''s tenant_id (not enforced by a constraint).';
+
+
+--
+-- Name: COLUMN test_selection_inputs.head_branch; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.head_branch IS 'Head branch the selector decided for; NULL for a merge-train candidate, whose ref is synthetic.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.df_paths; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.df_paths IS 'JSON array of the diff paths the selector read, each {"path","status","dir_slot"}; an empty array is no paths.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.trigger_hits; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.trigger_hits IS 'Trigger rules the diff matched, verbatim; empty when none fired.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.env_class_job; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.env_class_job IS 'Environment class of the job being decided; NULL when underivable.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.env_class_map; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.env_class_map IS 'Environment class the coverage map was recorded under; NULL when underivable.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.deferred_groups; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.deferred_groups IS 'Test groups the selector would have deferred (J minus R, by group); empty when none.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.rungs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.rungs IS 'JSON array, one object per escalation rung: its mode, run-set size and duration share.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.scanner_version; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.scanner_version IS 'Version of the diff/trigger scanner that produced these inputs; NULL when not reported.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.decided_before_outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.decided_before_outcome IS 'True when the decision was written before the job''s outcome was known; only a blind decision is admissible assessment evidence.';
+
+
+--
+-- Name: COLUMN test_selection_inputs.created_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.test_selection_inputs.created_at IS 'When coord wrote the row.';
+
+
+--
 -- Name: test_targets; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -14143,6 +14781,50 @@ COMMENT ON COLUMN coord.verification_judge_cases.verification_id IS 'The coord.w
 --
 
 COMMENT ON COLUMN coord.verification_judge_cases.labelled_by IS 'Operator principal id or agent/device session id, derived by coord from the authenticated identity; coord::consequence for rows the in-process consequence sweep writes. Never a request body field.';
+
+
+--
+-- Name: verified_advances; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.verified_advances (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    repo text NOT NULL,
+    sha text NOT NULL,
+    prev_sha text,
+    tree_sha text,
+    basis text NOT NULL,
+    evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
+    advanced_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_verified_advances_basis CHECK ((basis = ANY (ARRAY['candidate'::text, 'pr_head'::text, 'main_push'::text, 'rerun'::text, 'path_inherited'::text])))
+);
+
+
+--
+-- Name: TABLE verified_advances; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.verified_advances IS 'Ledger behind the per-repo refs/heads/verified branch: one row per advance of that branch, written only by coord (verified_ref evaluator). The newest row per repo is the current verified sha; prev_sha chains each advance to the one before (NULL on bootstrap); basis names the evidence (candidate | pr_head | main_push | rerun | path_inherited) and evidence carries it. A repo with no row is in bootstrap and consumers fall back to main. Plan 2026-10-01-main-is-three-things-split-landed-from-verified, Phase 1.';
+
+
+--
+-- Name: verified_advances_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+CREATE SEQUENCE coord.verified_advances_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: verified_advances_id_seq; Type: SEQUENCE OWNED BY; Schema: coord; Owner: -
+--
+
+ALTER SEQUENCE coord.verified_advances_id_seq OWNED BY coord.verified_advances.id;
 
 
 --
@@ -14719,6 +15401,49 @@ COMMENT ON COLUMN coord.work_unit_vet_observations.anchored_units IS 'work units
 --
 
 COMMENT ON COLUMN coord.work_unit_vet_observations.distinct_anchors IS 'distinct anchors CITED by this tenant''s live manifests — a citation count, not a fetch count: anchors are resolved once fleet-wide and the result fanned back per tenant';
+
+
+--
+-- Name: work_unit_write_log; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.work_unit_write_log (
+    write_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    work_unit_id uuid NOT NULL,
+    slug text,
+    tenant_id uuid,
+    written_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    op text NOT NULL,
+    changed_fields text[] NOT NULL,
+    old_status text,
+    new_status text,
+    old_title text,
+    new_title text,
+    old_metadata jsonb,
+    new_metadata jsonb,
+    metadata_keys_removed text[],
+    metadata_keys_added text[],
+    old_values jsonb,
+    new_values jsonb,
+    actor text,
+    write_path text,
+    txid bigint DEFAULT txid_current() NOT NULL,
+    CONSTRAINT work_unit_write_log_op_check CHECK ((op = ANY (ARRAY['insert'::text, 'update'::text, 'delete'::text])))
+);
+
+
+--
+-- Name: TABLE work_unit_write_log; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.work_unit_write_log IS 'One row per write to coord.work_units that changed a watched column (every column except id, created_at, updated_at, derive_checked_at, vet_checked_at; metadata compared without the volatile keys reconcile_checked_at and citations_refreshed_at). Written by the wu_write_log trigger for every writer. No FK to work_units: a deleted unit keeps its history. Retention not yet decided (measure first).';
+
+
+--
+-- Name: COLUMN work_unit_write_log.actor; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.work_unit_write_log.actor IS 'Who made the write, from the transaction-local setting coord.write_actor (set_config(..., true)). NULL = UNATTRIBUTED: the writer set no actor. Never a guessed default.';
 
 
 --
@@ -24436,6 +25161,13 @@ ALTER TABLE ONLY coord.release_observations ALTER COLUMN id SET DEFAULT nextval(
 
 
 --
+-- Name: rls_canary_runs id; Type: DEFAULT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.rls_canary_runs ALTER COLUMN id SET DEFAULT nextval('coord.rls_canary_runs_id_seq'::regclass);
+
+
+--
 -- Name: route_serving_host_passes id; Type: DEFAULT; Schema: coord; Owner: -
 --
 
@@ -24475,6 +25207,13 @@ ALTER TABLE ONLY coord.session_events ALTER COLUMN id SET DEFAULT nextval('coord
 --
 
 ALTER TABLE ONLY coord.twin_fidelity_observations ALTER COLUMN id SET DEFAULT nextval('coord.twin_fidelity_observations_id_seq'::regclass);
+
+
+--
+-- Name: verified_advances id; Type: DEFAULT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.verified_advances ALTER COLUMN id SET DEFAULT nextval('coord.verified_advances_id_seq'::regclass);
 
 
 --
@@ -26906,6 +27645,14 @@ ALTER TABLE ONLY coord.tenant_repo_unenrollments
 
 
 --
+-- Name: test_selection_core_sets pk_test_selection_core_sets; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_selection_core_sets
+    ADD CONSTRAINT pk_test_selection_core_sets PRIMARY KEY (tenant_id, pinned_digest);
+
+
+--
 -- Name: policy_clauses policy_clauses_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -27297,6 +28044,14 @@ ALTER TABLE ONLY coord.reviews
 
 ALTER TABLE ONLY coord.revoked_tokens
     ADD CONSTRAINT revoked_tokens_pk PRIMARY KEY (jti);
+
+
+--
+-- Name: rls_canary_runs rls_canary_runs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.rls_canary_runs
+    ADD CONSTRAINT rls_canary_runs_pkey PRIMARY KEY (id);
 
 
 --
@@ -27796,6 +28551,14 @@ ALTER TABLE ONLY coord.test_coverage_map
 
 
 --
+-- Name: test_coverage_maps test_coverage_maps_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_coverage_maps
+    ADD CONSTRAINT test_coverage_maps_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: test_credibility_priors test_credibility_priors_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -27881,6 +28644,14 @@ ALTER TABLE ONLY coord.test_run_signatures
 
 ALTER TABLE ONLY coord.test_selection_decisions
     ADD CONSTRAINT test_selection_decisions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: test_selection_inputs test_selection_inputs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_selection_inputs
+    ADD CONSTRAINT test_selection_inputs_pkey PRIMARY KEY (decision_id);
 
 
 --
@@ -28230,6 +29001,22 @@ ALTER TABLE ONLY coord.test_coverage_map
 
 
 --
+-- Name: test_coverage_maps uq_test_coverage_maps_id_repo_head; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_coverage_maps
+    ADD CONSTRAINT uq_test_coverage_maps_id_repo_head UNIQUE (id, repo, head_sha);
+
+
+--
+-- Name: test_coverage_maps uq_test_coverage_maps_repo_head_env_run; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_coverage_maps
+    ADD CONSTRAINT uq_test_coverage_maps_repo_head_env_run UNIQUE (repo, head_sha, env_class, producer_run);
+
+
+--
 -- Name: test_credibility_priors uq_test_credibility_priors_repo_test; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28270,6 +29057,14 @@ ALTER TABLE ONLY coord.topics
 
 
 --
+-- Name: verified_advances uq_verified_advances_repo_sha; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.verified_advances
+    ADD CONSTRAINT uq_verified_advances_repo_sha UNIQUE (repo, sha);
+
+
+--
 -- Name: work_items uq_work_items_tenant_kind_subject; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28291,6 +29086,14 @@ ALTER TABLE ONLY coord.user_overrides
 
 ALTER TABLE ONLY coord.verification_judge_cases
     ADD CONSTRAINT verification_judge_cases_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: verified_advances verified_advances_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.verified_advances
+    ADD CONSTRAINT verified_advances_pkey PRIMARY KEY (id);
 
 
 --
@@ -28429,6 +29232,14 @@ ALTER TABLE ONLY coord.work_unit_vet_evidence
 
 ALTER TABLE ONLY coord.work_unit_vet_observations
     ADD CONSTRAINT work_unit_vet_observations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: work_unit_write_log work_unit_write_log_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.work_unit_write_log
+    ADD CONSTRAINT work_unit_write_log_pkey PRIMARY KEY (write_id);
 
 
 --
@@ -32344,10 +33155,31 @@ CREATE INDEX dev_action_snapshots_state_ids_gin ON coord.dev_action_snapshots US
 
 
 --
+-- Name: dev_action_snapshots_tenant_started_idx; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX dev_action_snapshots_tenant_started_idx ON coord.dev_action_snapshots USING btree (tenant_id, started_at DESC);
+
+
+--
 -- Name: dev_action_stats_lookup_idx; Type: INDEX; Schema: coord; Owner: -
 --
 
 CREATE INDEX dev_action_stats_lookup_idx ON coord.dev_action_stats USING btree (action_kind, grain, state_key);
+
+
+--
+-- Name: dev_action_stats_tenant_key_uq; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX dev_action_stats_tenant_key_uq ON coord.dev_action_stats USING btree (tenant_id, action_kind, state_key, grain, signature);
+
+
+--
+-- Name: dev_action_stats_tenant_lookup_idx; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX dev_action_stats_tenant_lookup_idx ON coord.dev_action_stats USING btree (tenant_id, action_kind, grain, state_key);
 
 
 --
@@ -35142,6 +35974,13 @@ CREATE INDEX idx_test_coverage_map_repo_test_observed ON coord.test_coverage_map
 
 
 --
+-- Name: idx_test_coverage_maps_repo_sealed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_test_coverage_maps_repo_sealed ON coord.test_coverage_maps USING btree (repo, sealed_at DESC);
+
+
+--
 -- Name: idx_test_credibility_priors_updated_at; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -35265,6 +36104,13 @@ CREATE INDEX idx_test_selection_decisions_repo_head ON coord.test_selection_deci
 --
 
 CREATE INDEX idx_test_selection_decisions_tenant_decided ON coord.test_selection_decisions USING btree (tenant_id, decided_at DESC);
+
+
+--
+-- Name: idx_test_selection_inputs_tenant_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_test_selection_inputs_tenant_created ON coord.test_selection_inputs USING btree (tenant_id, created_at DESC);
 
 
 --
@@ -35723,6 +36569,13 @@ CREATE INDEX ix_ci_host_agents_tenant ON coord.ci_host_agents USING btree (tenan
 
 
 --
+-- Name: ix_ci_host_agents_tenant_identity; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_ci_host_agents_tenant_identity ON coord.ci_host_agents USING btree (tenant_id, identity_hash) WHERE ((identity_hash IS NOT NULL) AND (revoked_at IS NULL));
+
+
+--
 -- Name: ix_ci_job_obs_completed; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -35916,6 +36769,20 @@ CREATE INDEX ix_continuation_dispatches_active ON coord.continuation_dispatches 
 --
 
 CREATE INDEX ix_coord_sessions_task_run_id ON coord.sessions USING btree (task_run_id) WHERE (task_run_id IS NOT NULL);
+
+
+--
+-- Name: ix_coord_work_unit_write_log_unit_keyset; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_coord_work_unit_write_log_unit_keyset ON coord.work_unit_write_log USING btree (work_unit_id, written_at DESC, write_id DESC);
+
+
+--
+-- Name: ix_coord_work_unit_write_log_written_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_coord_work_unit_write_log_written_at ON coord.work_unit_write_log USING btree (written_at);
 
 
 --
@@ -36941,6 +37808,13 @@ CREATE INDEX replica_presence_heartbeat_at_idx ON coord.replica_presence USING b
 
 
 --
+-- Name: rls_canary_runs_ran_at_idx; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX rls_canary_runs_ran_at_idx ON coord.rls_canary_runs USING btree (ran_at DESC);
+
+
+--
 -- Name: uq_agent_action_exceptions_live_key; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -37106,6 +37980,13 @@ CREATE UNIQUE INDEX uq_memory_records_seq ON coord.memory_records USING btree (s
 --
 
 CREATE UNIQUE INDEX uq_memory_records_tenant_content_hash_live ON coord.memory_records USING btree (tenant_id, content_hash) WHERE ((is_tombstone = false) AND (superseded_by IS NULL) AND (valid_until IS NULL));
+
+
+--
+-- Name: uq_merge_proposal_repos_live_head; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_merge_proposal_repos_live_head ON coord.merge_proposal_repos USING btree (repo, branch, head_sha) WHERE proposal_live;
 
 
 --
@@ -37291,10 +38172,24 @@ CREATE UNIQUE INDEX uq_tenants_is_system ON coord.tenants USING btree (is_system
 
 
 --
+-- Name: uq_test_coverage_map_map_test; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_test_coverage_map_map_test ON coord.test_coverage_map USING btree (map_id, test_id) WHERE (map_id IS NOT NULL);
+
+
+--
 -- Name: uq_test_selection_decisions_repo_check_run; Type: INDEX; Schema: coord; Owner: -
 --
 
 CREATE UNIQUE INDEX uq_test_selection_decisions_repo_check_run ON coord.test_selection_decisions USING btree (repo, check_run_id) WHERE (check_run_id IS NOT NULL);
+
+
+--
+-- Name: uq_test_selection_decisions_shadow; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_test_selection_decisions_shadow ON coord.test_selection_decisions USING btree (repo, job, ref_class, head_sha, proposal_id, selector_version) NULLS NOT DISTINCT WHERE (source = 'coord_selector'::text);
 
 
 --
@@ -37414,6 +38309,13 @@ CREATE UNIQUE INDEX ux_test_quarantine_applications_run ON coord.test_quarantine
 --
 
 CREATE UNIQUE INDEX ux_test_quarantines_active ON coord.test_quarantines USING btree (tenant_id, repo, target, test_id) WHERE (lifted_at IS NULL);
+
+
+--
+-- Name: verified_advances_repo_advanced_at_idx; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX verified_advances_repo_advanced_at_idx ON coord.verified_advances USING btree (repo, advanced_at DESC);
 
 
 --
@@ -43885,6 +44787,20 @@ CREATE INDEX wrapper_ratings_wrapper_idx ON project.wrapper_ratings USING btree 
 
 
 --
+-- Name: merge_proposal_repos trg_merge_proposal_repos_proposal_live; Type: TRIGGER; Schema: coord; Owner: -
+--
+
+CREATE TRIGGER trg_merge_proposal_repos_proposal_live BEFORE INSERT OR UPDATE OF proposal_id, proposal_live ON coord.merge_proposal_repos FOR EACH ROW EXECUTE FUNCTION coord.merge_proposal_repos_set_proposal_live();
+
+
+--
+-- Name: merge_proposals trg_merge_proposals_propagate_live; Type: TRIGGER; Schema: coord; Owner: -
+--
+
+CREATE TRIGGER trg_merge_proposals_propagate_live AFTER UPDATE OF status ON coord.merge_proposals FOR EACH ROW WHEN ((coord.merge_proposal_status_is_live(old.status) IS DISTINCT FROM coord.merge_proposal_status_is_live(new.status))) EXECUTE FUNCTION coord.merge_proposals_propagate_proposal_live();
+
+
+--
 -- Name: policy_rule_resolutions trg_policy_outcome_counts_del; Type: TRIGGER; Schema: coord; Owner: -
 --
 
@@ -43910,6 +44826,13 @@ CREATE TRIGGER trg_policy_outcome_counts_trunc AFTER TRUNCATE ON coord.policy_ru
 --
 
 CREATE TRIGGER trg_policy_outcome_counts_upd AFTER UPDATE ON coord.policy_rule_resolutions REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION coord.policy_outcome_counts_apply();
+
+
+--
+-- Name: work_units wu_write_log; Type: TRIGGER; Schema: coord; Owner: -
+--
+
+CREATE TRIGGER wu_write_log AFTER INSERT OR DELETE OR UPDATE ON coord.work_units FOR EACH ROW EXECUTE FUNCTION coord.log_work_unit_write();
 
 
 --
@@ -44614,6 +45537,14 @@ ALTER TABLE ONLY coord.tenant_devices
 
 ALTER TABLE ONLY coord.tenant_repo_unenrollments
     ADD CONSTRAINT fk_tenant_repo_unenrollments_tenant FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: test_coverage_map fk_test_coverage_map_map_id; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_coverage_map
+    ADD CONSTRAINT fk_test_coverage_map_map_id FOREIGN KEY (map_id, repo, head_sha) REFERENCES coord.test_coverage_maps(id, repo, head_sha) ON DELETE CASCADE;
 
 
 --
@@ -45334,6 +46265,14 @@ ALTER TABLE ONLY coord.tenant_slug_history
 
 ALTER TABLE ONLY coord.tenant_warm_bytes
     ADD CONSTRAINT tenant_warm_bytes_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: test_selection_inputs test_selection_inputs_decision_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.test_selection_inputs
+    ADD CONSTRAINT test_selection_inputs_decision_id_fkey FOREIGN KEY (decision_id) REFERENCES coord.test_selection_decisions(id) ON DELETE CASCADE;
 
 
 --
@@ -47983,6 +48922,375 @@ ALTER TABLE ONLY project.wrapper_ratings
 ALTER TABLE ONLY project.wrapper_ratings
     ADD CONSTRAINT wrapper_ratings_wrapper_id_fkey FOREIGN KEY (wrapper_id) REFERENCES project.wrapper_entries(id) ON DELETE CASCADE;
 
+
+--
+-- Name: findings coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.findings FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memories coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.memories FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_anchor_observations coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.memory_anchor_observations FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_jobs coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.memory_jobs FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_links coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.memory_links FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_observations coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.memory_observations FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_records coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.memory_records FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: sessions coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.sessions FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: work_units coord_tenant_delete; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_delete ON coord.work_units FOR DELETE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: findings coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.findings FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memories coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.memories FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_anchor_observations coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.memory_anchor_observations FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_jobs coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.memory_jobs FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_links coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.memory_links FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_observations coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.memory_observations FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_records coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.memory_records FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: sessions coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.sessions FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: work_units coord_tenant_insert; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_insert ON coord.work_units FOR INSERT TO coord_tenant_preflight WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: findings coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.findings FOR SELECT TO coord_tenant_preflight USING (((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid) OR (scope = 'fleet-infra'::text)));
+
+
+--
+-- Name: memories coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.memories FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_anchor_observations coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.memory_anchor_observations FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_jobs coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.memory_jobs FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_links coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.memory_links FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_observations coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.memory_observations FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_records coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.memory_records FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: sessions coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.sessions FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: work_units coord_tenant_select; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_select ON coord.work_units FOR SELECT TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: findings coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.findings TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: memories coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.memories TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: memory_anchor_observations coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.memory_anchor_observations TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: memory_jobs coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.memory_jobs TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: memory_links coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.memory_links TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: memory_observations coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.memory_observations TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: memory_records coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.memory_records TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: sessions coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.sessions TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: work_units coord_tenant_stage; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_stage ON coord.work_units TO coord_tenant USING (true) WITH CHECK (true);
+
+
+--
+-- Name: findings coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.findings FOR UPDATE TO coord_tenant_preflight USING (((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid) OR (scope = 'fleet-infra'::text))) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memories coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.memories FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_anchor_observations coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.memory_anchor_observations FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_jobs coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.memory_jobs FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_links coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.memory_links FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_observations coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.memory_observations FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: memory_records coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.memory_records FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: sessions coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.sessions FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: work_units coord_tenant_update; Type: POLICY; Schema: coord; Owner: -
+--
+
+CREATE POLICY coord_tenant_update ON coord.work_units FOR UPDATE TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid)) WITH CHECK ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, true), ''::text))::uuid));
+
+
+--
+-- Name: findings; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.findings ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: memories; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.memories ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: memory_anchor_observations; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.memory_anchor_observations ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: memory_jobs; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.memory_jobs ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: memory_links; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.memory_links ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: memory_observations; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.memory_observations ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: memory_records; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.memory_records ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: sessions; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.sessions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: work_units; Type: ROW SECURITY; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.work_units ENABLE ROW LEVEL SECURITY;
 
 --
 -- PostgreSQL database dump complete
