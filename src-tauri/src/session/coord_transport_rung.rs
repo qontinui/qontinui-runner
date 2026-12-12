@@ -412,6 +412,8 @@ const READ_TOOLS: &[&str] = &[
     "coord_resolve_pr_author_session",
     "coord_resolve_session",
     "coord_secret_presence",
+    // The sender's sent-message read-back; no read prefix covers it.
+    "coord_sent_messages",
     "coord_session_obligations",
     "coord_session_worktrees",
     "coord_sessions_unfinished",
@@ -995,6 +997,10 @@ mod tests {
         // exact `READ_TOOLS` entry keeps it from defaulting to a write.
         assert_eq!(
             operation_for_call("tools/call", Some("coord_message_status")),
+            OPERATION_READ
+        );
+        assert_eq!(
+            operation_for_call("tools/call", Some("coord_sent_messages")),
             OPERATION_READ
         );
         // The by-id memory read-back is an exact read, while its write

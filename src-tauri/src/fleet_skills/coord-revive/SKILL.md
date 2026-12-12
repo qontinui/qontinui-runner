@@ -244,12 +244,111 @@ bash <path-to-this-skill-dir>/coord-revive.sh tools
 bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_text":"DOSSIER coord-merge-throughput","kinds":["mental_model"]}'
 ```
 
-- **The door is the caller's OWN nonce.** The verbs read the nearest
-  proxy-shaped `.mcp.json` walking **up** from `$PWD` (a linked worktree's
-  config sits one or two levels above it), accept both header shapes
+- **The door is the NEAREST `.mcp.json` above `$PWD` — checked against the
+  session's own tenant, not assumed to be the session's own.** The verbs read
+  the nearest coord-mcp `.mcp.json` walking **up** from `$PWD` (a linked
+  worktree's config sits one or two levels above it), accept both header shapes
   (`Authorization: Bearer <nonce>` and the legacy `X-Coord-Mcp-Proxy-Key`), and
   replay it verbatim. The nonce is staged into a private header file, never
-  argv, never stdout.
+  argv, never stdout. Run from ANOTHER session's worktree, that is another
+  session's nonce — and on a device bound to several tenants, another
+  session's tenant (coord finding `2791c71f`). The tenant guard below is what
+  bounds that.
+- **The tenant guard: every `call` / `tools` names the tenant it acts in, and a
+  cross-tenant or unknown-tenant WRITE is refused unsent (exit `8`).** Plan
+  `2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant`; the code is
+  `scripts/lib/coord-revive-call-tenant.sh` (rendered under `_scripts/lib/`).
+  - **Acting tenant.** Before each POST attempt the verb sends ONE
+    `coord_query_identity` over the SAME door and header file (a copy marked
+    `x-qontinui-reporter-step: probe`), and prints `coord-revive: TENANT:
+    acting <slug> (<uuid>) …; expected …; tool <name> classed read|write`. The
+    stdio-to-proxy retry re-reads its own acting tenant before it sends. A
+    `call coord_query_identity` has no pre-flight: its own answer names the
+    tenant.
+  - **Expected tenant**, first that answers: `$QONTINUI_TENANT_ID` (NAMED); the
+    runner's session census row for `$QONTINUI_TERMINAL_ID` —
+    `tenancy.row.tenantId`, `tenancy.repoExpected.callerNamedTenantId`,
+    `tenancy.repoExpected.tenantId` when its status is `resolved`,
+    `tenancy.row.spawnDeviceDefaultTenantId` when recorded (FROZEN at spawn);
+    else UNKNOWN. Deliberately NOT `tenancy.credential.tenantId`: that is
+    computed by the same per-request decision being checked, so it drifts with
+    the acting tenant and could never disagree.
+  - **Read or write.** A tool is a READ only when it is listed in
+    `scripts/lib/coord-read-only-tools.txt`; every other tool — including one
+    shipped tomorrow — is a write. `tools` is a read.
+  - **Verdicts.** Named tenant ≠ acting: refused, reads too
+    (`TENANT_MISMATCH`). A named tenant whose acting tenant is UNREAD refuses
+    reads too, by whichever of the four arms below applies, exactly as a write
+    is refused: `TENANT_UNKNOWN` when the door answered without a tenant; the
+    door's own verdict when it did not carry the read;
+    `NOT_STARTED_LOCAL_RESOURCE` (`7`) for a local fault;
+    `CALL_BUDGET_EXHAUSTED` (`1`) for a spent budget. A `$QONTINUI_TENANT_ID`
+    that is set but is not a uuid (a slug, say) is `TENANT_INVALID`, exit `8`,
+    before any `.mcp.json` or credential is read and before any request,
+    `call coord_query_identity` included: it names a tenant nobody can honour,
+    and reading it as "nothing named" would let a read run unguarded (the
+    PowerShell twin refuses it at the same point, exit `2`). Both twins read
+    the named value through one rule: surrounding ASCII whitespace (space,
+    tab, LF, CR, VT, FF) trimmed, so a uuid read from a CRLF file is that
+    uuid, and case folded. A no-break or other Unicode space is NOT trimmed,
+    in any locale, so a uuid padded with one is `TENANT_INVALID` in both.
+    The acknowledgement (`--tenant-ok` / `-TenantOk`) is read through the same
+    trim: one that is not a uuid after it is refused with exit `4` in both,
+    nothing sent (bash names it `BAD_ARGUMENTS`; PowerShell prints a usage
+    error).
+    Census-derived ≠ acting: a read runs and prints
+    `TENANT DIFFERS from expected …`; a write is refused (`TENANT_MISMATCH`).
+    Expected UNKNOWN: runs when coord lists the device as bound to exactly the
+    acting tenant; otherwise a read runs and a write is refused
+    (`TENANT_UNKNOWN`). The door ANSWERED the identity read but named no
+    tenant (a JSON-RPC error, no `tenant_id`): an unnamed read runs (`acting
+    UNKNOWN (<reason>)`), a write is refused (`TENANT_UNKNOWN`, with no `--tenant-ok`
+    remedy - there is no read tenant to acknowledge). The door did NOT carry
+    the identity read (a curl failure or timeout, a stale nonce's `401`, a
+    `5xx`, a `200` that is not JSON-RPC): an unnamed read runs and meets that
+    door itself; a WRITE, or any call under a named tenant, is not sent and
+    the verb prints the DOOR's own verdict and recovery (`COORD_MCP_PROXY_UNAUTHORIZED`, `UNREACHABLE`, `TIMEOUT`,
+    ...) with its exit - `1`, or `7` when this box lost the answer - never
+    `8`, because no tenant remedy could clear a dead door. A stdio door whose
+    identity read is not carried first moves to the proxy entry above it, as
+    for a not-carried call. Every `TENANT_MISMATCH` names both tenants; every
+    refusal names the tool and its class, the `.mcp.json` (and credential
+    file) and the remedy. A pre-flight that could not run or be read for a
+    LOCAL reason (its header file could not be staged, no python to read the
+    answer) refuses a write, or any call under a named tenant, as
+    `NOT_STARTED_LOCAL_RESOURCE`, exit `7`.
+    `COORD_REVIVE_CALL_TIMEOUT` is ONE deadline for the session census, the
+    identity read(s) and the call together: each spends what is left of it
+    (the census and identity read also stay under
+    `COORD_REVIVE_PROBE_TIMEOUT`), and the call POST gets the remainder. When
+    nothing is left before a request, that request is not sent:
+    `CALL_BUDGET_EXHAUSTED`, exit `1`, NOTHING sent. The census is read
+    BEFORE the identity read (as in the PowerShell twin), so a slow identity
+    read cannot starve the census into a `TENANT_UNKNOWN` (exit `8`); a census
+    that spends the whole budget leaves the identity read nothing, and the
+    verdict is `CALL_BUDGET_EXHAUSTED`. So a caller's call cap bounds the verb's
+    requests, not just the last one (door resolution before them is outside
+    it, as before).
+  - **Override:** `--tenant-ok <uuid>` before the verb, or
+    `COORD_REVIVE_CALL_TENANT_OK=<uuid>`. It must EQUAL the acting tenant read
+    on this call — it acknowledges one tenant, it is not an off-switch: a
+    different uuid is refused (`8`), a non-uuid is `BAD_ARGUMENTS` (`4`). The
+    other remedies are statements too: run from this session's own working
+    directory, or name the tenant with `$QONTINUI_TENANT_ID`.
+  - **Residual race, stated.** The identity read and the call are two
+    requests; an unpinned nonce can re-resolve between them. When coord stamps
+    the answer (`_meta["io.qontinui/answered_by"]`, qontinui-coord#2582) the
+    verb compares it and prints `TENANT CHANGED DURING CALL` on a difference;
+    absent, it prints `TENANT: answer unstamped`. The runner proxy's own
+    `io.qontinui/tenant_notice` is echoed (`TENANT: runner notice: …`), never
+    used as the expectation — it compares against the nonce OWNER's repo, so
+    another session's nonce reads as agreeing.
+  - **The OK line's `source=`** says whose `.mcp.json` it was:
+    `own-mcp-json` / `own-mcp-json-stdio-shim` ONLY when the walk from the
+    session's own census `placement.workingDir` finds the same file;
+    otherwise `nearest-mcp-json-above-pwd (NOT this session's: its workdir
+    <dir> resolves <path>)`, or `(ownership UNKNOWN: <reason>)` when the census
+    does not answer — never `own`.
 - **A STDIO `.mcp.json` rides too** — the shape the runner now provisions,
   `{"command": <python>, "args": [<…>/coord-mcp-shim.py, "--credential", <file>]}`.
   The verbs ask the shim itself (`coord-mcp-shim.py --credential <file>
@@ -304,7 +403,8 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
   The call **may have been applied**: read the state it would have written
   before re-issuing, never blindly re-send a non-idempotent write. `7` nothing
   left this box because of a LOCAL fault — `NOT_STARTED_LOCAL_RESOURCE` (the
-  verb could not stage its own request, status, error or shim-output file),
+  verb could not stage its own request, status, error or shim-output file, or
+  a write's tenant pre-flight failed on this box),
   `AUTH_HEADER_STAGING_FAILED` on the proxy path (its header file; on the stdio
   path that verdict is the shim's own exit 4 above and falls back to a proxy
   entry when one exists, else exits `1`), or `CONFIG_UNREADABLE` (the
@@ -316,7 +416,17 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
   text never shapes the line), and `status` lets a caller require the runner's
   own `403`. Plan
   `2026-11-08-coord-revive-call-misreports-carried-requests-and-copies-body-text-into-its-verdict`;
-  suite `call-verdict-honesty-test.sh`.
+  suite `call-verdict-honesty-test.sh`. `8` nothing was sent **by decision** —
+  the tenant guard's `TENANT_MISMATCH` / `TENANT_UNKNOWN` / `TENANT_INVALID`
+  (above). For `TENANT_MISMATCH` and `TENANT_UNKNOWN` the door ANSWERED the
+  identity read (so it is live), and the tenant it named differs from the
+  expected one, or no tenant could be settled for a write or for a call under
+  a named tenant. `TENANT_INVALID` is the one exception: the named
+  `$QONTINUI_TENANT_ID` is not a uuid, refused before any door was resolved,
+  so it says nothing about any door. Never a local fault (`7`) and
+  never a dead door: a door that did not carry the identity read gets its own
+  verdict and exit (`1`, or `7`), with the call unsent. Suite
+  `call-tenant-guard-test.sh`.
 - **An interrupted verb still answers — `INTERRUPTED`, exits `143` / `130` /
   `129`.** A TERM, INT or HUP that lands before the verdict (a caller's
   `timeout`, a Ctrl-C, a closed terminal) prints ONE line on stderr instead of
@@ -347,7 +457,13 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
   never `DEAD`; interrupted after one (`verdict`, or `drain` while the closeout
   spool is replayed — those rows' delivery is UNKNOWN, re-run
   `scripts/drain-closeout-spool.sh`) it prints the stderr line alone, saying the
-  VERDICT above stands, so stdout never carries two verdicts. A kill no handler
+  VERDICT above stands, so stdout never carries two verdicts. Between deciding
+  a verdict and printing it the phase is `verdict_pending`: the stderr line
+  alone again, saying a VERDICT may or may not be above, that one, if
+  printed, stands, and that no second verdict follows. An unrecognised first argument
+  runs as mode `usage` (`coord-revive: usage -> INTERRUPTED (...,
+  phase=startup; nothing was sent)`), so even a mistyped verb answers when it
+  is interrupted. A kill no handler
   can see (SIGKILL, Windows `TerminateProcess`, a harness background limit)
   still prints nothing: name `$COORD_REVIVE_TIMING_FILE` and read its last
   `phase <name> <epoch ms>` line for a post-mortem (its lines are token-keyed —

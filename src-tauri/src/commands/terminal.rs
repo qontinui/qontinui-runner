@@ -655,12 +655,19 @@ pub async fn terminal_create(
 
 /// Write data (keystrokes) to a terminal's PTY stdin.
 ///
-/// Data is a base64-encoded byte array from the frontend.
+/// Data is a base64-encoded byte array from the frontend. `source` is the
+/// caller's declaration of WHO is writing (`keyboard`, `operator_action`,
+/// `auto_approve`, `launch`, `ui_bridge_action`), built by the frontend's
+/// `terminalWriteArgs`; it picks the write's caller tag, which the
+/// operator-input emitter classifies. Absent or unknown, the write is
+/// `unspecified`, and an unspecified write never counts as a person
+/// ([`crate::terminal::write_source`]).
 #[tauri::command]
 pub fn terminal_write(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     terminal_id: String,
     data: String,
+    source: Option<String>,
 ) -> Result<CommandResponse, String> {
     let session = terminal_manager
         .get(&terminal_id)
@@ -683,7 +690,7 @@ pub fn terminal_write(
     // pane has not yet seen its own `terminal-exit` event.
     session.write(
         &bytes,
-        crate::terminal::session::PtyWriteCaller::TauriTerminalWrite,
+        crate::terminal::write_source::TerminalWriteSource::from_wire(source.as_deref()).caller(),
     )?;
 
     Ok(CommandResponse {

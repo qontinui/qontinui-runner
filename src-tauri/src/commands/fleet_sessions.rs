@@ -203,7 +203,7 @@ pub(crate) fn fleet_scope(arg: Option<&str>) -> Result<TenantScope, String> {
 pub(crate) fn scope_tenant(scope: TenantScope) -> Option<String> {
     match scope {
         TenantScope::Owned(t) => Some(t.to_string()),
-        TenantScope::Device | TenantScope::Unresolved => None,
+        TenantScope::Device | TenantScope::Unresolved | TenantScope::Unbacked(_) => None,
     }
 }
 

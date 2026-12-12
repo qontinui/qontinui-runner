@@ -58,9 +58,9 @@ gate; just list it.
   `pr_ci_red`, `pr_conflicting`,
   `release_in_sync`, `branch_reapable`,
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
-  `migration_at_head`, `infra_drift_clear`, `file_exists`, `sql_count`,
+  `migration_at_head`, `infra_drift_clear`, `file_exists`, `content_matches`, `sql_count`,
   `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
-  `schema_object_exists`, `alert_open`; plus — **exception cases only,
+  `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt`). **HTTP fallback** when MCP is unavailable — for a
   plan-anchored gate it is now TWO device-authed calls on coord's `require_jwt`
@@ -280,10 +280,15 @@ gate; just list it.
   `{gate_id, reason}`, or its HTTP twin `POST .../coord/gates/:gate_id/withdraw`
   `{reason}` (registrant-only; it also cancels a still-pending continuation, so
   it alone suffices when you registered the prior gate). A cancel leaves the
-  verdict `open`, so a superseded gate that is only cancelled sits in the open
-  set forever; mute is for noise, not retirement. On a not-the-registrant
-  refusal (MCP error / HTTP 403), cancel + mute and name the gate id in your
-  closeout. (canonical spec:
+  verdict `open`, so a superseded gate that is only cancelled stays in the open
+  set until its own predicate clears — forever, if it never can; mute is for
+  noise, not retirement. On a not-the-registrant
+  refusal (MCP error / HTTP 403), cancel its continuation and never mute it
+  (`coordination` `gate-lifecycle-end`): a gate that can still clear on its own
+  predicate then clears inert, and one that never can is retired with
+  `coord_retire_gate` where coord serves it, or else left for coord's
+  terminal-anchor retirement and recorded in a finding naming the gate id and
+  the evidence. Name the gate id in your closeout. (canonical spec:
   `_gate-registration` → "Continuation cancel + refresh", and → "How long you
   actually have" for the window.)
 
@@ -302,8 +307,8 @@ until a human clicks it.
   the device loopback forwarder `POST http://127.0.0.1:{runner_port}/coord-mcp/gates/{gate_id}/attest`
   (header `X-Coord-Mcp-Proxy-Key`, or `Authorization: Bearer <nonce>` on configs
   written after the Phase 2 header move, a `${QONTINUI_COORD_MCP_NONCE_<K>:-<nonce>}`
-  value expanded from your own environment first, with `${VAR:-default}` shell
-  semantics and never sent literally — no body bearer; maskless fallback), then the
+  value expanded from your own environment first — `mcp_expand_env_ref_for_url <var> <door url> <value>` from
+  `<session-workdir>/.claude/skills/coord-revive/_scripts/lib/mcp-env-ref.sh`, handed the SAME url you send to: it reads the environment only for `127.0.0.1:$QONTINUI_RUNNER_API_PORT` and gives every other door the file's own default (never the plain `mcp_expand_env_ref`, which reads it for any destination), never sent literally — no body bearer; maskless fallback), then the
   direct device-authed `POST $COORD_HTTP_URL/coord/gates/:gate_id/attest`. Tenant
   derives server-side — never pass it. Legal only on an OPEN `operator_approval`
   gate with `clearance_audience = 'agent'` in the caller's own tenant; coord flips

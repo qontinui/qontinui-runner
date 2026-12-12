@@ -1,0 +1,133 @@
+# coord-read-only-tools.txt -- the coord MCP tools `coord-revive.sh call` (and,
+# from Phase 2, `coord-read.ps1 call`) treat as READS. One tool name per line;
+# `#` starts a comment. EVERY tool not listed here is a WRITE.
+#
+# Plan 2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant, D2. An
+# ALLOWLIST of reads, not a list of writes: a write list would class a write
+# tool shipped tomorrow as a read the day it ships, which is the failure the
+# tenant guard exists to stop. A read tool missing from here fails the other
+# way -- it is refused only on a tenant mismatch, and the refusal names the tool
+# and its class -- so add it here when that happens.
+#
+# Enumerated BY NAME on 2026-11-23 from a live `tools/list` (133 tools) over the
+# loopback coord-mcp proxy of runner build 32952dc57 (this repo at
+# 0e1bf31ce): every tool named coord_query_* / coord_list_* / coord_get_* /
+# coord_explain_*, plus the named reads coord_recent_findings,
+# coord_memory_search, coord_memory_get, coord_memory_overview, coord_orient.
+# The prefixes chose the initial contents; they are NEVER evaluated at run time.
+# coord_inbox is deliberately ABSENT: it stamps a delivery receipt, so it writes.
+#
+# ADDED 2026-11-23 (Phase 2 follow-up), each confirmed a pure read from its live
+# tools/list description AND its handler at qontinui-coord origin/main
+# 16504a7d5 (crates/coord/src/mcp/tools.rs and the core each one calls; no
+# INSERT / UPDATE / DELETE on the request path): coord_gate_inspect,
+# coord_gate_list, coord_pending_agent_questions, coord_pr_status,
+# coord_session_obligations, coord_subproject_get ("Read-only"),
+# coord_tenants_for_repo ("Read-only"; the coord Agent Skill tells a multi-bound
+# session with no tenant named to call it to learn which tenant to name, so
+# classing it a write refused the very read that settles TENANT_UNKNOWN),
+# coord_watch_verdict ("Read-only"), coord_work_unit_list, and three called
+# through a wrapper (`call "$tool"`): coord_check_gate_predicate ("Commits
+# nothing", gates::check_gate_predicate_core), coord_overlord_interventions
+# (overlord_interventions::list_core, SELECT only), coord_session_worktrees
+# ("Read-only -- nothing is reaped, stamped, or mutated"). Every one is called
+# through `coord-revive.sh call` by a script or skill in this repo.
+#
+# ADDED 2026-11-27: coord_alert_queue -- the agent work queue the stewards pull
+# every iteration (cleanup-steward, dev-ops-steward, merge-train-steward,
+# fix-red-main). Its handler (alert_queue_handler, crates/coord/src/mcp/tools.rs
+# at qontinui-coord origin/main 79310cdda) parses its filters and calls
+# alert_queue::read_queue, two SELECTs over coord.alerts (rows and a page-1
+# COUNT); claiming is coord_alert_claim's, a separate tool. Unlisted, it read as
+# a write and its floor-claim-test case (i2) was refused unsent (exit 8).
+#
+# Checked and deliberately ABSENT although they read like reads:
+#   coord_agent_registry_effective -- its description says "records nothing",
+#     but the handler first runs agent_registry::ensure_spawn_kind_seeds, a
+#     multi-row INSERT of the tenant's registry seeds. Into the wrong tenant
+#     that is a write, so it stays one.
+#   coord_verification_queue -- resolve_rate mints the tenant's verification
+#     salt on first read (work_unit_verification::ensure_salt, an INSERT into
+#     coord.tenant_merge_settings).
+#   coord_work_unit_list_citations -- its handler runs
+#     delivery_view::retire_superseded_landed, which STAMPS a closed-unmerged
+#     predecessor whose successor landed, before it answers.
+#   coord_child_slot, coord_ci_run_jobs -- called by scripts here but not in
+#     the 2026-11-23 tools/list, so neither could be read; unlisted = write.
+#   coord_get_prompt_document, coord_list_prompt_documents -- REMOVED
+#     2026-11-27 (they came in with the coord_get_* / coord_list_* prefix
+#     enumeration). Both handlers first run
+#     prompt_documents::ensure_prompt_document_seeds (INSERT ... ON CONFLICT DO
+#     NOTHING of the tenant's seed documents) and then record_policy_read (an
+#     INSERT into coord.session_policy_reads), at qontinui-coord origin/main
+#     79310cdda. Over a door acting in another tenant that seeds THAT tenant and
+#     writes a policy read there -- false evidence that a session read a policy,
+#     the same seed-INSERT shape as coord_agent_registry_effective above.
+#   coord_get_answer -- REMOVED 2026-11-27 (same prefix enumeration). An
+#     answered poll runs agent_questions::resume_asker_after_answer, which
+#     flips the asking session waiting_human -> working
+#     (sessions::resume_working_after_answer, an UPDATE of coord.sessions).
+# Found by walking every listed handler's call graph at 79310cdda for INSERT /
+# UPDATE / DELETE / ON CONFLICT, including SQL held in consts; the other hits
+# were checked by hand and are not writes into the caller's tenant:
+# coord_explain_worktree evaluates with apply_stamps=false; coord_pr_status's
+# hold-read alert is coord's own per-read-site health alert (device_id none);
+# coord_query_identity provisions only on its admin-gated token-introspection
+# path, and is the pre-flight itself, never pre-flighted.
+#
+# NOT the authority, and checked: qontinui-coord's READ_ONLY_TOOLS
+# (crates/coord/src/mcp/agent_tool_access.rs) is a ROLE template, not a read
+# classification -- it contains coord_report_status, a write -- and coord
+# serves no MCP readOnlyHint annotation. When coord does annotate its tools,
+# that annotation becomes the single source and this file goes away.
+coord_alert_queue
+coord_check_gate_predicate
+coord_explain_isolation_decision
+coord_explain_worktree
+coord_gate_inspect
+coord_gate_list
+coord_list_dossiers
+coord_list_worktrees
+coord_memory_get
+coord_memory_overview
+coord_memory_search
+coord_orient
+coord_overlord_interventions
+coord_pending_agent_questions
+coord_pr_status
+coord_query_action_expectations
+coord_query_capability_holders
+coord_query_ci_state
+coord_query_client_telemetry_drift
+coord_query_computers
+coord_query_dependency_state
+coord_query_fleet_placement
+coord_query_forecast_scores
+coord_query_git_drift
+coord_query_graduation_readiness
+coord_query_health
+coord_query_identity
+coord_query_launch_budget
+coord_query_merge_economics
+coord_query_metric
+coord_query_migration_state
+coord_query_outbound_budget
+coord_query_overlord_flow
+coord_query_overlord_passes
+coord_query_release_state
+coord_query_restack_gate
+coord_query_scheduler_trace
+coord_query_schema_object
+coord_query_train_activity
+coord_query_train_health
+coord_query_twin_fidelity
+coord_query_verification_metrics
+coord_query_webhook_pulse
+coord_query_workers
+coord_recent_findings
+coord_session_obligations
+coord_session_worktrees
+coord_subproject_get
+coord_tenants_for_repo
+coord_watch_verdict
+coord_work_unit_list
