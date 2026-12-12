@@ -521,7 +521,14 @@ jobs:
     # genuine hang at 3 h 20 min. Everything above that says "20 (run)",
     # "110" or "3 h 10 min" is the derivation as it stood before that re-size,
     # kept so the arithmetic stays checkable.
-    timeout-minutes: 200
+    #
+    # 215 since 2026-12-12, when `Run Rust tests` was re-sized from 30 to 45
+    # (its own comment carries the measurements): 90 (build) + 45 (run) + 10
+    # (classifier allowance) + 49 (measured overhead) + 18 (the four later
+    # bounded steps) = 212, rounded up to 215, which bounds a genuine hang at
+    # 3 h 35 min. The "200" / "30 (run)" paragraph above is the derivation as
+    # it stood before that re-size.
+    timeout-minutes: 215
 
     steps: &test-steps
       # Full history, blobless: workspace_assumptions_are_enumerated.rs takes its
@@ -1677,6 +1684,28 @@ jobs:
       # or isolating it is cheaper than another bound increase (coord finding
       # 642e2c17-c91a-4105-90e2-d821fb570da0, topic runner-ci).
       #
+      # RE-SIZED TO 45 on 2026-12-12, because 30 stopped being a hang bound in
+      # turn. Measured the same way on main's windows-latest push runs:
+      #   - 48985882933 (be358b423, green): run phase 25m26s; the bin (17,892
+      #     tests) "finished in 1235.32s"; large-tree case ~448 s, the
+      #     transcript-tailer case ~182 s.
+      #   - 48985239915 / 48971752506 / 48958531453 (green): 17m51s, 20m29s,
+      #     23m13s.
+      #   - 49003557197 (8ea09e7a3, a canonical-hash change touching neither
+      #     tail test): EXPIRED at 30m07s. Every reported binary was `ok`,
+      #     the bin (17,899 tests, 0 failed) "finished in 1485.24s", and the
+      #     two tail tests alone grew to ~692 s and ~386 s: a slower runner,
+      #     not a hang. That is main red with no code at fault, the same shape
+      #     as 773bdc3fc above.
+      # 45 minutes is ~1.75x the slowest complete run above (25m26s), the
+      # method used for 30, and still strictly below the 90-minute build bound.
+      # Against the expired run, whose true run phase is unknown and over 30m,
+      # the margin is only ~1.5x, so this bound is tighter than it looks.
+      # The large-tree case already renders once per back end
+      # (`large_tree_timing_runs`, default 1), so what remains of its cost is
+      # the 20k-file tree itself on Windows; shrinking that changes what the
+      # case measures and is a separate decision from this bound.
+      #
       # What the bound still covers: per-test heartbeat stalls (the swap-thrash
       # class from PR #84) and the macOS keychain hang, which
       # QONTINUI_DISABLE_KEYCHAIN neutralises and which is a RUNTIME hang — so
@@ -1703,7 +1732,7 @@ jobs:
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
-        timeout-minutes: 30
+        timeout-minutes: 45
         # ⚠️ `shell: bash` is NOT optional and is not inherited. This job's
         # matrix includes windows-latest, where GitHub's default shell is
         # PowerShell, and this workflow declares no `defaults:` block — so a
@@ -2482,7 +2511,7 @@ jobs:
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # The same cap as `test`, derived there (pinned equal).
-    timeout-minutes: 200
+    timeout-minutes: 215
     steps: *test-steps
 
   # Windows clippy, split OUT of what was then the matrix `test` job (its
