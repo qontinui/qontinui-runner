@@ -197,8 +197,8 @@ pub(crate) enum CommandTaskRefusal {
     PolicyDenied(String),
 }
 
-/// The policy-free half of [`validate_command_task`]: a blank `program` or an
-/// out-of-range `Tail`. `None` for a well-formed `Command` or any other type.
+/// The policy-free half of [`validate_command_task`]: a blank or padded
+/// `program`, or an out-of-range `Tail`. `None` for a well-formed `Command` or any other type.
 pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTaskRefusal> {
     let ScheduledTaskType::Command {
         program, output, ..
@@ -210,6 +210,13 @@ pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTas
         return Some(CommandTaskRefusal::Invalid(
             "a Command task needs a non-empty program".to_string(),
         ));
+    }
+    // The form trims the program; an API caller may not. A padded name is
+    // exec'd verbatim and fails at every fire, so refuse it at write time.
+    if program.trim() != program {
+        return Some(CommandTaskRefusal::Invalid(format!(
+            "a Command task's program must not have leading or trailing whitespace (got {program:?})"
+        )));
     }
     if let CommandOutput::Tail { bytes } = output {
         if *bytes == 0 || *bytes > CommandOutput::MAX_TAIL_BYTES {
@@ -223,8 +230,8 @@ pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTas
     None
 }
 
-/// Create/update validation of a `Command` task: a non-blank `program`, a
-/// `Tail` of 1..=4096 bytes, and a command line the current policy allows.
+/// Create/update validation of a `Command` task: a non-blank, unpadded
+/// `program`, a `Tail` of 1..=4096 bytes, and a command line the current policy allows.
 /// Any other task type passes untouched.
 ///
 /// A `detach: true` task is NOT refused for carrying `output` or
@@ -445,12 +452,27 @@ pub(crate) fn classify_command_end(
 
 /// The execution record's message for a detached run: `success` means the
 /// spawn succeeded, and this says the exit was never observed, so a detached
-/// run is never mistaken for an awaited exit 0 in history.
+/// run is never mistaken for an awaited exit 0 in history. The record carries
+/// it as a PREFIX, followed by `; pid=<n>` when the OS reported one, so the
+/// operator can find the process from history.
+///
+/// **Overlap:** nothing awaits a detached child, so the task leaves
+/// `running_tasks` at once and a schedule that fires faster than the child
+/// lives starts a new instance every fire. The pid in each row is how such
+/// instances are found.
 pub(crate) const DETACHED_LAUNCH_MESSAGE: &str = "launched (detached; exit not observed)";
+
+/// [`DETACHED_LAUNCH_MESSAGE`] with the child's pid appended when known.
+pub(crate) fn detached_launch_message(pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!("{DETACHED_LAUNCH_MESSAGE}; pid={pid}"),
+        None => DETACHED_LAUNCH_MESSAGE.to_string(),
+    }
+}
 
 /// Spawn the child outside the runner's process-lifetime grouping and record
 /// the run as LAUNCHED: the completion resolves at once with `success` and the
-/// message [`DETACHED_LAUNCH_MESSAGE`] (so history never shows it as an
+/// message [`detached_launch_message`] (so history never shows it as an
 /// observed exit 0), and the task leaves `running_tasks` as soon as its row is
 /// written. Nothing awaits the child and nothing reads its output (all three
 /// streams are null), so the task's `output` and `timeout_seconds` are ignored.
@@ -496,10 +518,10 @@ fn launch_detached(
         session_id: String::new(),
         workdir: workdir.to_string_lossy().to_string(),
         log_path: None,
-        completion: Box::pin(async {
+        completion: Box::pin(async move {
             RemoteAgentOutcome {
                 success: true,
-                error: Some(DETACHED_LAUNCH_MESSAGE.to_string()),
+                error: Some(detached_launch_message(pid)),
                 exit_code: None,
                 timed_out: false,
                 rate_limited: None,
@@ -568,6 +590,15 @@ pub(crate) fn spawn_detached(
 mod tests {
     use super::*;
     use crate::security::policy::ActionPolicy;
+
+    #[test]
+    fn detached_launch_message_appends_the_pid_only_when_known() {
+        assert_eq!(detached_launch_message(None), DETACHED_LAUNCH_MESSAGE);
+        assert_eq!(
+            detached_launch_message(Some(7)),
+            format!("{DETACHED_LAUNCH_MESSAGE}; pid=7")
+        );
+    }
 
     fn permissive() -> SecurityPolicy {
         SecurityPolicy::permissive()
@@ -657,7 +688,7 @@ mod tests {
         assert!(
             validate_command_task(&task("rm", CommandOutput::default()), &p, "permissive").is_ok()
         );
-        for blank in ["", "   "] {
+        for blank in ["", "   ", " rm", "rm\n"] {
             assert!(matches!(
                 validate_command_task(&task(blank, CommandOutput::default()), &p, "permissive"),
                 Err(CommandTaskRefusal::Invalid(_))
@@ -981,10 +1012,10 @@ mod tests {
         let out = launched.completion.await;
         assert!(out.success, "{out:?}");
         assert_eq!(out.exit_code, None, "a detach observes no exit");
-        assert_eq!(
-            out.error.as_deref(),
-            Some(DETACHED_LAUNCH_MESSAGE),
-            "a detached run must not read as an awaited exit 0"
+        let msg = out.error.as_deref().unwrap_or_default();
+        assert!(
+            msg.starts_with(DETACHED_LAUNCH_MESSAGE) && msg.contains("; pid="),
+            "a detached run must not read as an awaited exit 0, and names its pid: {msg:?}"
         );
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -999,6 +1030,10 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        assert!(
+            msg.ends_with(&format!("; pid={pid}")),
+            "the history message names the detached child's own pid: {msg:?} vs {pid}"
+        );
         let alive_now = alive(pid);
         // SAFETY: getsid/getpgid only read the target's ids.
         let (sid, pgid, our_pgid) =

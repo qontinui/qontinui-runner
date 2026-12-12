@@ -318,8 +318,8 @@ pub(crate) fn refuse_untrusted_script(
 }
 
 /// Create/update validation of a `Command` task (plan
-/// `2026-09-13-move-fleet-scheduling-into-qontinui` D2): a blank `program` or
-/// an out-of-range `Tail` is `400`; a command line the current security
+/// `2026-09-13-move-fleet-scheduling-into-qontinui` D2): a blank or padded
+/// `program`, or an out-of-range `Tail`, is `400`; a command line the current security
 /// policy denies is `403`, naming the denial and the `security.default_profile`
 /// setting — the LOUD path a human sees at registration. The executor checks
 /// the policy again at every fire (`scheduler_command::launch`). Any other
@@ -1369,6 +1369,11 @@ mod tests {
         // A blank program through the real validator is a 400.
         assert_eq!(
             refuse_invalid_command(&command("  ")).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        // So is a padded one: it would be exec'd verbatim and fail every fire.
+        assert_eq!(
+            refuse_invalid_command(&command(" rm")).unwrap_err().0,
             StatusCode::BAD_REQUEST
         );
         // Non-Command tasks are not this gate's business.
