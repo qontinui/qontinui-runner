@@ -242,16 +242,16 @@ const MODIFIER_FIELD_ROSTER: Record<string, string> = {
   "components/terminal/FilePathLinkProvider.ts":
     "xterm link provider: Ctrl/Cmd must be held for a path to be clickable. Not a " +
     "chord — a hover/click modifier, with no key field read at all.",
+  "components/terminal/PageTab.tsx":
+    "Alt+←/→ reorders the FOCUSED page tab — the non-drag alternative WCAG 2.5.7 " +
+    "requires for drag-to-reorder. An ELEMENT-scoped `onKeyDown` on the tab button, " +
+    "inventoried in KNOWN_KEY_CLAIMS.",
   "components/terminal/TerminalFindBar.tsx":
     "F3 / Shift+F3 pick the find direction. Shift-only, and `matchesChord` cannot " +
     "express a shift-only chord — see keyClaimScan.ts::CONTROL_TAGS.",
   "components/terminal/TerminalInstance.tsx":
     "xterm `attachCustomKeyEventHandler` — clipboard + find, PTY-scoped (the paste " +
     "chord's test is delegated to pasteChord.ts). Inventoried in KNOWN_KEY_CLAIMS.",
-  "components/terminal/TerminalPageTabBar.tsx":
-    "Alt+←/→ reorders the FOCUSED page tab — the non-drag alternative WCAG 2.5.7 " +
-    "requires for drag-to-reorder. An ELEMENT-scoped `onKeyDown` on the tab button, " +
-    "inventoried in KNOWN_KEY_CLAIMS.",
   "components/terminal/WorkerSessionCell.tsx":
     "steering textarea: Enter sends, Shift+Enter newlines. The file landed on main " +
     "after this branch opened (`15cf2c860`, 2026-09-16); ELEMENT-scoped `onKeyDown` " +
@@ -519,10 +519,14 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "contexts/SessionContext.tsx",
   "contexts/WorkflowExecutionContext.tsx",
   "hooks/dashboard/useDashboardLayout.ts",
+  "hooks/ui-bridge-events/readValueRequest.ts",
   "hooks/ui-bridge-events/recoveryScope.test.ts",
   "hooks/ui-bridge-events/recoveryScope.ts",
+  "hooks/ui-bridge-events/textActionRequests.ts",
   "hooks/ui-bridge-events/useAISearchEvents.ts",
   "hooks/ui-bridge-events/useControlEvents.ts",
+  "hooks/ui-bridge-events/useDesignEvents.test.ts",
+  "hooks/ui-bridge-events/useDesignEvents.ts",
   "hooks/ui-bridge-events/utils.ts",
   "hooks/useArchitecture.ts",
   "hooks/useTutorialKeyboard.ts",
@@ -566,6 +570,11 @@ const KEY_FIELD_ROSTER: readonly string[] = [
  * BINDING rather than a label is a one-line diff a reviewer cannot miss.
  */
 const NON_DOM_CHORD_ROSTER: Record<string, string> = {
+  "components/ui-bridge/ActionExecutorView.test.ts":
+    'unit test for the inspector\'s sendKeys field — `"ctrl+a"` is a key list the ' +
+    "inspector SENDS to a remote element through the UI Bridge SDK: parseKeys() splits the " +
+    "field into that list and the SDK's normalizeKeyDescriptors parses each combo. " +
+    "No listener in this app binds it.",
   "components/terminal/CommandPalette.tsx":
     'the palette\'s own rows carry a `shortcut: "Ctrl+Shift+P"` LABEL for display. ' +
     "The binding itself lives in useKeyboardShortcuts.ts and goes through the table.",
@@ -708,7 +717,7 @@ const KNOWN_KEY_CLAIMS: Record<string, string[]> = {
   "components/terminal/pasteChord.ts": ["ctrl+v"],
   // Alt+←/→ reorders the focused page tab (WCAG 2.5.7 non-drag alternative).
   // Element-scoped: fires only while that tab button has focus.
-  "components/terminal/TerminalPageTabBar.tsx": ["alt+arrowleft", "alt+arrowright"],
+  "components/terminal/PageTab.tsx": ["alt+arrowleft", "alt+arrowright"],
   // VS Code-parity scrollback navigation, consumed by `TerminalInstance`'s
   // xterm handler. THE EIGHT CLAIMS THE OLD SCANNER COULD NOT SEE: the file
   // holds no listener of its own, so no selection rule reached it, and its

@@ -1,59 +1,17 @@
-//! `#[ignore]`d round-trips of the reflection-fix lifecycle against a
-//! DISPOSABLE Postgres carrying the project schema, addressed by
-//! `DATABASE_URL` (the `database/pg/*` convention, `token_usage.rs`; plan
+//! Round-trips of the reflection-fix lifecycle against a fresh database on
+//! the bundled-Postgres test harness (`PgDb::new_for_test`; plan
 //! 2026-11-06-a-product-workflow-verification-with-nothing-to-check-never-reports-passed,
-//! Phase 4). Every arm WRITES, so the database is never guessed:
-//! [`disposable_pg`] refuses an unset `DATABASE_URL`, and one naming
-//! `qontinui_db` (the canonical-dev fallback's database, and production's).
-//! Each arm's fixtures live under a workflow name unique to the run, so the
-//! evaluator's workflow-scoped re-queue touches only rows the arm created,
-//! and each arm deletes its runs (cascading to findings, fixes and fix
-//! applications) when it passes.
-//!
-//! Recipe: start a throwaway cluster
-//! (`qontinui-claude-config/scripts/ephemeral-db.sh start pgvector` prints
-//! a DSN), load `src-tauri/schema.pg.sql.generated` into a database other
-//! than `qontinui_db` the way `embedded_pg::apply_canonical_schema` does
-//! (`CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public` first,
-//! every `CREATE SCHEMA` made `IF NOT EXISTS`, and on a cluster without
-//! pgvector the vector columns as `bytea` with their ivfflat/hnsw indexes
-//! dropped), export that DSN as `DATABASE_URL`, then from the runner
-//! checkout run `cargo-guard.sh test -- --ignored database::pg::reflection`
-//! (`database` is a BIN module, so `--lib` would match nothing).
+//! Phase 4). Each arm's fixtures live under a workflow name unique to the
+//! run, so the evaluator's workflow-scoped re-queue touches only rows the arm
+//! created, and each arm deletes its runs (cascading to findings, fixes and
+//! fix applications) when it passes.
 use super::*;
 use std::collections::HashMap;
 
-/// A connection to the disposable database. `PgDb::new` runs the boot
-/// self-provisioning DDL, which two arms racing on a fresh database can
-/// collide on (`CREATE … IF NOT EXISTS` is not race-free), so connections
-/// open one at a time.
-pub(super) async fn disposable_pg() -> PgDb {
-    static PROVISION: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        panic!(
-            "refusing to run: DATABASE_URL is unset. These round-trips WRITE, so they run \
-             only against a disposable database carrying the project schema"
-        )
-    });
-    let config: tokio_postgres::Config = url
-        .parse()
-        .expect("DATABASE_URL parses as a Postgres connection string");
-    let database = config
-        .get_dbname()
-        .or(config.get_user())
-        .unwrap_or_default();
-    assert_ne!(
-        database, "qontinui_db",
-        "refusing to run against qontinui_db, the canonical dev database and production's: \
-         point DATABASE_URL at a disposable database"
-    );
-    let _one_at_a_time = PROVISION
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-    PgDb::new(&url)
-        .await
-        .expect("PgDb::new against the disposable database")
+/// A fresh test database (the harness provisions the schema and the
+/// `PgDb::new` self-provisioning DDL once, then clones it per test).
+pub(super) async fn disposable_pg() -> std::sync::Arc<PgDb> {
+    PgDb::new_for_test().await
 }
 
 /// A workflow name no other run of these arms shares.
@@ -170,108 +128,12 @@ pub(super) async fn cleanup(pg: &PgDb, workflow: &str) {
     .expect("delete the fixture runs");
 }
 
-/// The count the evaluator before Phase 4 ran for each fix, VERBATIM. It
-/// bound the workflow name, the fix's `created_at` as the `String` that
-/// `SELECT_ALL_COLUMNS` reads it as (`created_at::TEXT`), and the fix's
-/// `source_finding_id`.
-const PRE_PHASE_4_COUNT_QUERY: &str = r#"SELECT COUNT(*)
-                   FROM task_run_findings trf
-                   INNER JOIN task_runs tr ON tr.id = trf.task_run_id
-                   WHERE tr.workflow_name = $1
-                     AND tr.completed_at > $2
-                     AND trf.signature_hash = (
-                         SELECT trf2.signature_hash
-                         FROM task_run_findings trf2
-                         WHERE trf2.id = $3
-                     )"#;
-
-/// Phase 4's re-measure, recorded: today's (pre-Phase-4) evaluator, run as
-/// written. Its pending-fix read is rejected by the server
-/// (`column reference "id" is ambiguous`), so its count was never reached;
-/// and the count itself, bound as written, is refused by the driver on its
-/// parameter TYPE (a `String` bound to `timestamptz`). So no `effective`
-/// stamp was ever earned, and the re-queue withdraws every `effective` stamp
-/// that carries no evidence.
-#[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
-async fn pg_todays_count_query_as_written_errors_on_its_parameter_type() {
-    let pg = disposable_pg().await;
-    let wf = unique_workflow("todays-query");
-    let id = |name: &str| format!("{wf}-{name}");
-    let reflection = insert_reflection_run(&pg, &wf).await;
-    insert_run(&pg, &id("r0"), &wf, Some("2026-01-01T00:00:00Z")).await;
-    insert_run(&pg, &id("r1"), &wf, Some("2026-01-11T00:00:00Z")).await;
-    insert_finding(&pg, &id("f"), &id("r0"), Some(&id("sig"))).await;
-    insert_fix(
-        &pg,
-        FixRow {
-            id: &id("fix"),
-            source_run: &id("r0"),
-            reflection_run: &reflection,
-            finding: Some(&id("f")),
-            applied_at: "2026-01-10T00:00:00Z",
-            effectiveness: None,
-            evidence: None,
-        },
-    )
-    .await;
-    let conn = pg.pool.get().await.expect("PG pool");
-
-    // (1) Its pending-fix read, as written: the bare column list through a
-    // join to task_runs.
-    let pending_read = format!(
-        "SELECT {} FROM reflection_fixes rf \
-         INNER JOIN task_runs tr ON tr.id = rf.source_task_run_id \
-         WHERE tr.workflow_name = $1 \
-           AND rf.status = 'applied' \
-           AND rf.effectiveness IS NULL \
-         ORDER BY rf.created_at DESC \
-         LIMIT 100",
-        SELECT_ALL_COLUMNS
-    );
-    let read_err = conn
-        .query(&pending_read, &[&wf])
-        .await
-        .expect_err("the pre-Phase-4 pending-fix read cannot run");
-    eprintln!("re-measure (1), the pre-Phase-4 pending-fix read: {read_err}");
-    assert_eq!(
-        read_err.as_db_error().map(|db| db.code()),
-        Some(&tokio_postgres::error::SqlState::AMBIGUOUS_COLUMN),
-        "{read_err}"
-    );
-
-    // (2) Its count, with the fix read the way that code read it.
-    let fix = stored(&pg, &id("fix")).await;
-    let count_err = conn
-        .query_one(
-            PRE_PHASE_4_COUNT_QUERY,
-            &[&wf, &fix.created_at, &fix.source_finding_id],
-        )
-        .await
-        .expect_err("the pre-Phase-4 count cannot run");
-    eprintln!("re-measure (2), the pre-Phase-4 count bound as written: {count_err}");
-    let wrong_type = std::error::Error::source(&count_err)
-        .and_then(|cause| cause.downcast_ref::<tokio_postgres::types::WrongType>());
-    assert!(
-        wrong_type.is_some(),
-        "the count must fail on its parameter TYPE, a String bound to timestamptz: {count_err}"
-    );
-    assert!(
-        count_err
-            .to_string()
-            .contains("error serializing parameter 1"),
-        "{count_err}"
-    );
-    cleanup(&pg, &wf).await;
-}
-
 /// The arming arm: `POST /reflection/evaluate`'s handler routes to
 /// `evaluate_pending_fixes`, and counts the rows it returns. One workflow,
 /// six pending fixes, one call: only the five exposed fixes are written, each
 /// returned with the verdict written; the unexposed one is neither written
 /// nor returned.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_evaluate_judges_only_exposed_fixes_and_returns_only_the_rows_it_wrote() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("evaluate");
@@ -403,7 +265,6 @@ async fn pg_evaluate_judges_only_exposed_fixes_and_returns_only_the_rows_it_wrot
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_fewer_than_three_later_runs_leaves_the_fix_unevaluated() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("unexposed");
@@ -450,7 +311,6 @@ async fn pg_fewer_than_three_later_runs_leaves_the_fix_unevaluated() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_a_recurring_finding_reads_ineffective() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("recurs");
@@ -489,7 +349,6 @@ async fn pg_a_recurring_finding_reads_ineffective() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_a_new_signature_in_two_later_runs_reads_caused_regression() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("regression");
@@ -532,7 +391,6 @@ async fn pg_a_new_signature_in_two_later_runs_reads_caused_regression() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_an_exposed_fix_without_recurrence_reads_effective_with_its_counts() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("effective");
@@ -577,7 +435,6 @@ async fn pg_an_exposed_fix_without_recurrence_reads_effective_with_its_counts() 
 
 /// Both re-queue scopes, and what the re-queue never touches.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_requeue_withdraws_unjudged_and_unexposed_effective_stamps_of_this_workflow_only() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("requeue");
@@ -728,7 +585,6 @@ async fn pg_requeue_withdraws_unjudged_and_unexposed_effective_stamps_of_this_wo
 /// run completed (a manual trigger) sees that run land after `applied_at`;
 /// counted, it is a third later run and its own finding a recurrence.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_the_source_run_is_not_its_own_exposure() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("own-run");
@@ -796,7 +652,6 @@ async fn pg_the_source_run_is_not_its_own_exposure() {
 /// `applied_at`", even when that run completed after the fix was applied
 /// (a manual trigger): the source run is prior, never later.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_a_signature_its_source_run_carried_is_not_new_after_the_fix() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("source-signature");
@@ -850,7 +705,6 @@ async fn pg_a_signature_its_source_run_carried_is_not_new_after_the_fix() {
 /// tables have and read `snapshot_at` as text. One row inside a 7-day
 /// cutoff and one outside it, per read.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_the_trend_reads_apply_their_cutoff() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("trends");
@@ -956,7 +810,6 @@ async fn pg_the_trend_reads_apply_their_cutoff() {
 /// `store_convergence_snapshot`, the one writer of `convergence_snapshots`,
 /// stores a row `get_workflow_trends` reads back inside a 7-day cutoff.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_a_stored_convergence_snapshot_reads_back_in_the_trends() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("snapshot");
@@ -1012,7 +865,6 @@ async fn pg_a_stored_convergence_snapshot_reads_back_in_the_trends() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_the_hand_set_door_stamps_evaluated_at_in_sql() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("hand-set");
@@ -1064,7 +916,6 @@ async fn pg_the_hand_set_door_stamps_evaluated_at_in_sql() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_save_reflection_fix_stamps_applied_and_created_at_in_sql() {
     // `save_reflection_fix` mirrors a stored fix into tenant memory; a
     // round-trip must not send one off the box.
@@ -1126,7 +977,6 @@ async fn pg_save_reflection_fix_stamps_applied_and_created_at_in_sql() {
 }
 
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_save_fix_application_stamps_applied_at_in_sql() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("fix-application");
@@ -1181,7 +1031,6 @@ async fn pg_save_fix_application_stamps_applied_at_in_sql() {
 /// An unexposed fix now STAYS pending, so a hundred of them must not crowd
 /// an older, exposed fix out of the evaluator's 100-row read.
 #[tokio::test]
-#[ignore = "needs a disposable Postgres (DATABASE_URL, never qontinui_db) carrying the project schema"]
 async fn pg_a_hundred_unexposed_fixes_do_not_starve_an_exposed_one() {
     let pg = disposable_pg().await;
     let wf = unique_workflow("starvation");

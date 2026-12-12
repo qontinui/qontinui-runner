@@ -42,9 +42,9 @@
 //! 2. **The account pin, resolved through the shipped seam** —
 //!    [`crate::agent_runtime::resolve_spawn_account`] →
 //!    [`crate::ai_provider::resolve_requested_account`]. **NOT**
-//!    `pick_best_account`, which is a side-effect-only rotation helper
-//!    (returns `()`, no-ops unless `account_selection_mode == LeastUsage`, and
-//!    every call site discards it). 🔒 An unresolvable pin **FAILS the
+//!    `pick_best_account`, which is the runner's own rotation (what it
+//!    returns is a pick, never a pin, and it publishes nothing in `Manual`
+//!    mode). 🔒 An unresolvable pin **FAILS the
 //!    respawn**; it never degrades to rotation and never lands the session on
 //!    a different account, because a pinned account silently ignored is
 //!    indistinguishable from one honoured
@@ -1053,7 +1053,12 @@ async fn materialize(
             coord_url,
             claim,
             device_id,
-            crate::auth::TenantScope::for_session(child_intent.tenant_id),
+            // GATED, exactly as the handoff receiver is: the tenant reaches the
+            // `/claims/acquire` body, so it must be one this device can present.
+            crate::auth::TenantScope::for_bound_session(
+                child_intent.tenant_id,
+                &crate::auth::device_holds_usable_binding,
+            ),
         )
         .await
         {

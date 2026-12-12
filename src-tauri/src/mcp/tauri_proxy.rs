@@ -36,6 +36,10 @@ pub const ALLOWED_PROXIED_COMMANDS: &[&str] = &[
     "terminal_write",
     "terminal_close",
     "list_terminals",
+    // Read-only: each remote tab's identity plus its last reattach arm, so an
+    // acceptance harness can assert A5 on the SOURCE (plan
+    // `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`).
+    "terminal_remote_identities",
     "get_claude_config_dirs",
     "check_accounts_usage",
     // The remote-interactivity probe sweep (plan
@@ -217,6 +221,19 @@ impl TauriInvokeResponse {
             None => Self::err(error),
         }
     }
+    /// A proxied `remote_session_end` with `force: true`: a typed 400
+    /// `force_requires_operator`, answered before anything is sent (plan
+    /// `2026-10-28-one-session-lifecycle-authority`, Phase 16 (c) step 3).
+    fn force_requires_operator() -> Self {
+        Self {
+            success: false,
+            data: None,
+            error: Some(crate::commands::remote_end::force_requires_operator_message()),
+            code: Some(crate::commands::remote_end::FORCE_REQUIRES_OPERATOR.to_string()),
+            status: Some(StatusCode::BAD_REQUEST),
+        }
+    }
+
     /// A refused `editSiblings` input: a typed 400 `invalid_edit_sibling`,
     /// answered before any allocation (vet V9).
     fn edit_sibling_refusal(
@@ -621,6 +638,11 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
                 Ok(v) => v,
                 Err(e) => return TauriInvokeResponse::err(format!("bad args: {}", e)),
             };
+            // A forced end is the operator's own act (Phase 16 (c) step 3):
+            // refused here, typed, with nothing sent.
+            if a.force {
+                return TauriInvokeResponse::force_requires_operator();
+            }
             let tm: Arc<TerminalManager> = state
                 .app_handle
                 .state::<Arc<TerminalManager>>()
@@ -630,10 +652,14 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
             match crate::commands::remote_end::end_remote_session(
                 &tm,
                 &base,
-                &a.device_id,
-                &a.session_id,
-                a.force,
-                a.tenant,
+                crate::commands::remote_end::EndRequest {
+                    device_id: a.device_id,
+                    session_id: a.session_id,
+                    force: false,
+                    tenant: a.tenant,
+                    terminal_id: None,
+                },
+                crate::commands::remote_end::EndDoor::HttpProxy,
             )
             .await
             {
@@ -642,6 +668,20 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
                     Err(e) => TauriInvokeResponse::err(format!("serialize: {}", e)),
                 },
                 Err(e) => TauriInvokeResponse::err(e),
+            }
+        }
+
+        "terminal_remote_identities" => {
+            let tm: Arc<TerminalManager> = state
+                .app_handle
+                .state::<Arc<TerminalManager>>()
+                .inner()
+                .clone();
+            // The same map the Tauri command returns as its `data`: remote
+            // identities keyed by LOCAL terminal id.
+            match serde_json::to_value(tm.remote_identities()) {
+                Ok(map) => TauriInvokeResponse::ok(map),
+                Err(e) => TauriInvokeResponse::err(e.to_string()),
             }
         }
 
@@ -1405,5 +1445,34 @@ mod session_migration_proxy_tests {
         assert_eq!(plan.dst, b);
         assert!(plan.explicit_target);
         assert_eq!(plan.record.claude_session_id, "csid-proxy-3");
+    }
+}
+
+#[cfg(test)]
+mod operator_end_door_tests {
+    use super::*;
+
+    /// Phase 16 (c) step 3: a proxied `force` is a typed 400, nothing sent.
+    #[test]
+    fn the_proxy_refuses_force_with_a_typed_400() {
+        let r = TauriInvokeResponse::force_requires_operator();
+        assert!(!r.success);
+        assert_eq!(r.status, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(r.code.as_deref(), Some("force_requires_operator"));
+        assert!(r.data.is_none());
+        let body = serde_json::to_value(&r).unwrap();
+        assert_eq!(body["code"], "force_requires_operator");
+    }
+
+    /// The twin is on neither UI-Bridge borrow route: not proxy-safelisted,
+    /// not an invoke-allowlist entry, not observe-allowed.
+    #[test]
+    fn the_operator_twin_is_off_both_borrow_routes() {
+        let twin = "operator_remote_session_end";
+        assert!(!ALLOWED_PROXIED_COMMANDS.contains(&twin));
+        assert!(!crate::ui_bridge_invoke::is_allowlisted(twin));
+        assert!(!crate::ui_bridge_invoke::UI_BRIDGE_OBSERVE_COMMANDS
+            .iter()
+            .any(|c| c.name == twin));
     }
 }

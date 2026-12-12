@@ -145,6 +145,7 @@ pub fn export_all_schemas() -> Value {
     // inlined as anonymous defs inside ScheduledTask / ScheduledTaskType).
     add!("CatchUpPolicy", qs::CatchUpPolicy);
     add!("McpConnectionRef", qs::McpConnectionRef);
+    add!("CommandOutput", qs::CommandOutput);
     add!("SchedulerSettings", qs::SchedulerSettings);
     add!("SchedulerStatus", qs::SchedulerStatus);
     add!("NextTaskInfo", qs::NextTaskInfo);
@@ -618,9 +619,6 @@ pub fn export_all_schemas() -> Value {
     add!("LLMCostSummary", qe::LLMCostSummary);
     add!("CostTrendDataPoint", qe::CostTrendDataPoint);
     add!("CostTrendResponse", qe::CostTrendResponse);
-    add!("HistoricalActionQuery", qe::HistoricalActionQuery);
-    add!("HistoricalActionResult", qe::HistoricalActionResult);
-    add!("PlaybackFrameRequest", qe::PlaybackFrameRequest);
 
     // ── qontinui-types: state_machine (Session 4d) ──
     add!("StandardActionType", qsm::StandardActionType);
@@ -1125,8 +1123,15 @@ mod tests {
         // and no consumer; deleted from qontinui-types, plan
         // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
         // Phase 9) = 621.
-        // The codegen's "Processing N top-level types" line should read 621 here.
-        assert_eq!(obj.len(), 621, "Expected 621 schema entries");
+        // + CommandOutput (the scheduler Command task's output policy,
+        // qontinui-schemas#356) = 622.
+        // - the 3 Historical Playback execution types (HistoricalActionQuery,
+        // HistoricalActionResult, PlaybackFrameRequest — no product reader
+        // or writer; plan
+        // 2026-12-04-historical-playback-schema-deletion-successor Phase 1,
+        // first attempted in qontinui-runner#2802, unmerged) = 619.
+        // The codegen's "Processing N top-level types" line should read 619 here.
+        assert_eq!(obj.len(), 619, "Expected 619 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1137,6 +1142,9 @@ mod tests {
             "VerificationAgentContext",
             "WorkerCoordinationMessage",
             "ExtendIterationsRequest",
+            "HistoricalActionQuery",
+            "HistoricalActionResult",
+            "PlaybackFrameRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),

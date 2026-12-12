@@ -675,11 +675,24 @@ impl TerminalManager {
 
     /// Every live remote tab's identity keyed by local terminal id — what a
     /// reconnecting webview reads to re-badge tabs `terminal_list` cannot.
+    ///
+    /// `last_reattach` is read from each tab's pane NOW, not from the
+    /// identity recorded at attach: a reattach happens later, on every relay
+    /// reconnect, and only the pane knows the latest one.
     pub fn remote_identities(&self) -> HashMap<TerminalId, super::types::RemoteTabIdentity> {
-        self.remote_identities
+        let mut map = self
+            .remote_identities
             .lock()
             .map(|m| m.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(panes) = self.remote_panes.lock() {
+            for (id, identity) in map.iter_mut() {
+                if let Some(pane) = panes.get(id) {
+                    identity.last_reattach = pane.last_reattach();
+                }
+            }
+        }
+        map
     }
 
     /// Create a new terminal session, returning its info.
@@ -1170,8 +1183,10 @@ impl TerminalManager {
     /// ([`super::page_placement::pick_page_for_new_session`]) over this
     /// manager's live terminals and `store`'s rows awaiting restore. So no
     /// unpaged caller — `POST /terminals` without `pageId`, the tauri_proxy
-    /// create, the web-relay create, stewards, the SessionRegistry transports — can pile onto
-    /// `default` past the ceiling. `None` here always means "place
+    /// create, the web-relay create, the SessionRegistry transports — can pile onto
+    /// `default` past the ceiling, or onto a typed spawn page
+    /// ([`super::spawn_pages`]; stewards and the other autonomous spawns pass
+    /// their typed page explicitly). `None` here always means "place
     /// automatically": the operator-attended `terminal_create` command maps
     /// the webview's null-for-default to `"default"` first
     /// ([`super::page_placement::operator_page`]). Adoption (`insert_with_io`)
@@ -2030,6 +2045,61 @@ mod tests {
         assert_eq!(tm.coord_session_id_for_pinned(&pinned), Some(old));
     }
 
+    /// A5 Phase 3: `remote_identities` reports the pane's LATEST reattach,
+    /// not the attach-time snapshot (which never has one).
+    #[test]
+    fn remote_identities_carry_the_panes_latest_reattach() {
+        use crate::terminal::remote_pane_io::tests::RecordingSink;
+        use crate::terminal::remote_pane_io::{
+            AttachedRing, ReattachArm, RemoteFrameSink, RemotePaneIo,
+        };
+        use crate::terminal::types::RemoteTabIdentity;
+        use std::sync::Arc;
+
+        let tm = TerminalManager::new();
+        tm.set_remote_identity(
+            "tab",
+            RemoteTabIdentity {
+                device_id: "device-1".into(),
+                device_label: "spaceship".into(),
+                session_id: "session-1".into(),
+                remote_terminal_id: "remote-term".into(),
+                grant_jti: "jti-1".into(),
+                history_available: false,
+                tenant: None,
+                last_reattach: None,
+            },
+        );
+        let sink: Arc<dyn RemoteFrameSink> = Arc::new(RecordingSink::default());
+        let pane = Arc::new(RemotePaneIo::new(
+            "jti-1",
+            "remote-term",
+            "grant.jwt",
+            sink,
+            80,
+            24,
+            AttachedRing::default(),
+        ));
+        tm.set_remote_pane("tab", pane.clone());
+        assert_eq!(tm.remote_identities()["tab"].last_reattach, None);
+
+        let _ = pane.reattach_frame("reattach:jti-1");
+        let ring = AttachedRing {
+            buffer: Vec::new(),
+            start_offset: 0,
+            total_bytes_produced: 1_000_000,
+            history_start: Some(0),
+        };
+        pane.record_reattach("reattach:jti-1", &ring, 64 * 1024);
+        let got = tm.remote_identities()["tab"]
+            .last_reattach
+            .clone()
+            .expect("the pane's record");
+        assert_eq!(got.arm, ReattachArm::ReattachFromHave);
+        let v = serde_json::to_value(tm.remote_identities()).unwrap();
+        assert_eq!(v["tab"]["lastReattach"]["arm"], "reattach_from_have");
+    }
+
     /// Every close path clears BOTH remote maps. `close` and `close_all`
     /// always did; `close_after_graceful_exit` cleared only the identity, so
     /// a remote tab torn down by `graceful_exit` leaked its pane.
@@ -2055,6 +2125,7 @@ mod tests {
                     grant_jti: "jti-1".into(),
                     history_available: false,
                     tenant: None,
+                    last_reattach: None,
                 },
             );
             let sink: Arc<dyn RemoteFrameSink> = Arc::new(RecordingSink::default());

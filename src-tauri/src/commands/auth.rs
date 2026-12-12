@@ -209,7 +209,7 @@ fn no_bearer_error(reason: BearerReason) -> AppError {
 pub(crate) async fn web_backend_user_bearer_classified(
     auth_manager: &AuthManager,
 ) -> Result<String, BearerReason> {
-    let (bearer, class) = refresh_cognito_bearer(auth_manager).await;
+    let (bearer, class) = refresh_cognito_bearer(auth_manager, false).await;
     bearer_reason_code(bearer.as_deref(), class)
 }
 
@@ -1144,6 +1144,12 @@ pub struct CognitoSignInResponse {
     pub tenant_id: Option<String>,
     /// The paired device id.
     pub device_id: String,
+    /// `true` only when secure storage holds the device machine key (`dmk_`)
+    /// the pair returned, confirmed by read-back
+    /// (`pair::PairingPersisted::dmk_stored`). The same observable the
+    /// pair-code door (`redeem_pair_code`) and the CLI door
+    /// (`qontinui_profile device pair`) report.
+    pub dmk_stored: bool,
 }
 
 /// Sign in to the runner with a **Cognito** account via RFC 8252 (system
@@ -1384,18 +1390,19 @@ async fn finalize_signed_in(
     // 5. Persist the device JWT + paired-user file.
     //    Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
     let pair_resp_for_persist = pair_resp.clone();
-    spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
-        .await
-        .map_err(|e| {
-            error!("finalize_signed_in: persist_pairing task panicked: {e}");
-            AppError::Raw(format!("persist pairing task panicked: {e}"))
-        })?
-        .map_err(|e| {
-            error!(
+    let persisted =
+        spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
+            .await
+            .map_err(|e| {
+                error!("finalize_signed_in: persist_pairing task panicked: {e}");
+                AppError::Raw(format!("persist pairing task panicked: {e}"))
+            })?
+            .map_err(|e| {
+                error!(
                 "finalize_signed_in: step 5 (persist_pairing) failed AFTER a successful pair: {e}"
             );
-            AppError::Raw(format!("persist pairing: {e}"))
-        })?;
+                AppError::Raw(format!("persist pairing: {e}"))
+            })?;
     crate::commands::web_integration::notify_tenant_bindings_changed();
 
     // 5a. A NEW credential is in `tenant_id`'s slot (and in the legacy slot when
@@ -1486,8 +1493,8 @@ async fn finalize_signed_in(
 
     let resp_device_id = pair_resp.device_id.clone().unwrap_or(device_id);
     info!(
-        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}) — Tier 2 active",
-        login.sub
+        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}, dmk_stored={}) — Tier 2 active",
+        login.sub, persisted.dmk_stored
     );
 
     Ok(CognitoSignInResponse {
@@ -1495,6 +1502,7 @@ async fn finalize_signed_in(
         email: login.email,
         tenant_id: tenant_id_str,
         device_id: resp_device_id,
+        dmk_stored: persisted.dmk_stored,
     })
 }
 
@@ -1939,7 +1947,7 @@ fn miss_saw_dead_slots(cause: &crate::auth::NoCredential) -> (bool, bool) {
         N::Slot(s) => (dead(s), false),
         N::DefaultBindingFallback { own, legacy } => (dead(own), dead(legacy)),
         N::DefaultBindingClaimMismatch { own, .. } => (dead(own), false),
-        N::UnresolvedOnMultiBound { .. } => (false, false),
+        N::UnresolvedOnMultiBound { .. } | N::Unbacked { .. } => (false, false),
     }
 }
 
@@ -2229,6 +2237,22 @@ pub async fn get_coord_credential_posture() -> Option<serde_json::Value> {
     crate::mcp::device_jwt_refresher::coord_credential_posture().map(|s| s.to_json())
 }
 
+/// The "no automatic recovery is left" warning, or `null` when there is none
+/// or no refresher pass has concluded yet.
+///
+/// A runner that holds a credential but neither a Cognito session nor a device
+/// machine key works today and needs a human after the next outage longer than
+/// the device-JWT lifetime. `/health` carries that only as the answering
+/// posture's `detail`, and the credential banner renders nothing while the
+/// posture answers; this is what lets it warn BEFORE the outage (plan
+/// `2026-11-15-headless-runner-recovers-its-coord-credential-without-a-human`,
+/// E2). The PULL half: `autonomy-recovery-warning` nudges a re-read, and has
+/// no replay.
+#[tauri::command]
+pub fn get_recovery_warning() -> Option<crate::mcp::device_jwt_refresher::RecoveryWarning> {
+    crate::mcp::device_jwt_refresher::recovery_warning()
+}
+
 /// Read the OPEN binding-gap asks — one per bound tenant this device holds no
 /// credential for, recorded once per lapse by the device-JWT refresher.
 ///
@@ -2300,6 +2324,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             get_coord_device_token,
             kick_device_jwt_refresher_cmd,
             get_coord_credential_posture,
+            get_recovery_warning,
             get_binding_gap_asks,
         ])
         .build()
@@ -2337,6 +2362,22 @@ mod tests {
                 "a remote base is accepted at is_debug={is_debug}"
             );
         }
+    }
+
+    /// `finalize_signed_in`'s result reaches the FE and the UI-Bridge through
+    /// serde; `dmk_stored` must cross as `dmkStored`, like the pair-code door's.
+    #[test]
+    fn cognito_sign_in_response_serializes_dmk_stored_camel_case() {
+        let v = serde_json::to_value(CognitoSignInResponse {
+            user_id: "u".into(),
+            email: None,
+            tenant_id: None,
+            device_id: "d".into(),
+            dmk_stored: false,
+        })
+        .unwrap();
+        assert_eq!(v["dmkStored"], serde_json::json!(false));
+        assert_eq!(v["deviceId"], serde_json::json!("d"));
     }
 
     /// Every [`RefreshClass`], as an array the tests iterate.

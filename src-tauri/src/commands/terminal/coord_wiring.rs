@@ -1806,12 +1806,12 @@ mod tests {
 
         assert_eq!(session.coord_session_id(), Some(coord_id));
         assert_eq!(
-            registry.tenant_scope_of(coord_id),
+            registry.tenant_scope_of_with(coord_id, &|_| true),
             crate::auth::TenantScope::Owned(DECLARED_B),
             "the row must be filed under the tenant its workspace declares"
         );
         assert_ne!(
-            registry.tenant_scope_of(coord_id),
+            registry.tenant_scope_of_with(coord_id, &|_| true),
             crate::auth::TenantScope::Owned(MACHINE_PIN_A),
             "never the machine pin"
         );
@@ -1945,7 +1945,7 @@ mod terminal_tenant_decision_tests {
         )
         .await;
         assert_eq!(
-            fx.registry.tenant_scope_of(coord),
+            fx.registry.tenant_scope_of_with(coord, &|_| true),
             crate::auth::TenantScope::Owned(WORKSPACE_B),
             "the row must be filed under the workspace's tenant, not the machine pin"
         );
@@ -1964,7 +1964,7 @@ mod terminal_tenant_decision_tests {
         )
         .await;
         assert_eq!(
-            fx.registry.tenant_scope_of(control),
+            fx.registry.tenant_scope_of_with(control, &|_| true),
             crate::auth::TenantScope::Owned(PIN_A),
             "control: an undecided pane in this fixture is stamped with the pin"
         );
@@ -1991,7 +1991,7 @@ mod terminal_tenant_decision_tests {
             )
             .await;
             assert_eq!(
-                fx.registry.tenant_scope_of(coord),
+                fx.registry.tenant_scope_of_with(coord, &|_| true),
                 crate::auth::TenantScope::Unresolved,
                 "{decided:?} must stamp no tenant"
             );
@@ -2040,7 +2040,7 @@ mod terminal_tenant_decision_tests {
             )
             .await;
             assert_eq!(
-                fx.registry.tenant_scope_of(coord),
+                fx.registry.tenant_scope_of_with(coord, &|_| true),
                 crate::auth::TenantScope::Owned(CALLER_C)
             );
         }
@@ -2153,7 +2153,7 @@ mod terminal_tenant_decision_tests {
         .expect("registers");
         assert_eq!(session.coord_session_id(), Some(coord));
         assert_eq!(
-            fx.registry.tenant_scope_of(coord),
+            fx.registry.tenant_scope_of_with(coord, &|_| true),
             crate::auth::TenantScope::Owned(PIN_A)
         );
     }
@@ -2247,7 +2247,7 @@ mod terminal_tenant_decision_tests {
             "the pane key moves to the fresh row"
         );
         assert_eq!(
-            fx.registry.tenant_scope_of(coord),
+            fx.registry.tenant_scope_of_with(coord, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "the fresh row carries no tenant, never the pin"
         );
@@ -2282,7 +2282,7 @@ mod terminal_tenant_decision_tests {
         assert_eq!(coord, prior, "the persisted row is resumed, not duplicated");
         assert!(fx.registry.describe_by_id(prior).is_ok());
         assert_eq!(
-            fx.registry.tenant_scope_of(prior),
+            fx.registry.tenant_scope_of_with(prior, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "the resumed row carries no tenant, never the pin"
         );

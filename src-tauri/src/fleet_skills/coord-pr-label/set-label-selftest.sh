@@ -12,18 +12,20 @@
 # is indistinguishable from a guard that rejects everything:
 #   - known-BAD: over-ceiling labels are rejected AND the error names the
 #     owner-dropped short form that would fit;
-#   - known-GOOD: the short form, a full form that fits, flag labels and the
-#     same-repo `#<n>` arm all still pass;
+#   - known-GOOD: the short form, a full form that fits and the same-repo
+#     `#<n>` arm all still pass (no bare flag label is accepted any more);
 #   - the 50/51-character BOUNDARY is asserted by length, not by eyeball, so a
 #     repo rename cannot silently slide the corpus off the edge it is testing;
 #   - `--dry-run` sends NOTHING: a PATH-shadowed `gh` stub records any call, and
 #     the run is asserted to have left no such record;
 #   - and, because it sends nothing, an ACCEPTED dry run states the one thing it
 #     could not check -- whether the label exists -- rather than letting "is
-#     valid" imply it did. Three classes, because the boundary is the KEY and
+#     valid" imply it did. Two classes, because the boundary is the KEY and
 #     not the presence of a value: an open-valued key names the
-#     `gh label create` that would be needed, while a flag label and the
-#     closed-enum `merge-strategy` get the caveat without that command -- and
+#     `gh label create` that would be needed, while the closed-enum
+#     `merge-strategy` gets the caveat without that command (no bare flag label
+#     is accepted any more: blocked/experimental are retired and the three gate
+#     overrides are GitHub-applied only) -- and
 #     none of them ever asserts an absence a dry run has no evidence for;
 #   - and, in the one section that deliberately DOES reach gh: that a FAILING
 #     label-add call (`gh api … issues/<n>/labels`) is diagnosed rather than
@@ -238,13 +240,24 @@ expect_accept "coord:stacked-on=#42"                             # same-repo arm
 expect_accept "coord:stacked-on=qontinui-web#748"
 expect_reject "coord:blocked"                 "retired hold label"
 expect_reject "coord:experimental"            "retired hold label"
-expect_accept "coord:credibility-override"
-# The Tier-8b twin of credibility-override: a bare FLAG, so it must clear the
-# validator without "=value" -- and its valued spellings are still malformed.
-expect_accept "coord:blast-radius-override"
-expect_dry_absent "coord:blast-radius-override" 'parameterised labels need "=value"'
-expect_reject "coord:blast-radius-override=1" "unknown coord:* label key"
-expect_accept "coord:migrate-repair"
+# The three GATE-OVERRIDE labels are GitHub-applied only (coord's
+# GATE_OVERRIDE_LABELS honoured only from source='github'): every spelling is
+# refused with the error naming the working gh route -- never the generic
+# fallthroughs.
+for _go in credibility-override blast-radius-override migrate-repair; do
+  for _sp in "coord:$_go" "coord:$_go=1" "coord:$_go="; do
+    expect_reject "$_sp" "coord:$_go must be set on the PR itself"
+    expect_reject "$_sp" "gh pr edit <n> --add-label coord:$_go"
+    expect_reject "$_sp" "labels[]=coord:$_go"
+    expect_reject "$_sp" "source='github'"
+    expect_absent "$_sp" "unknown coord:* label key"
+    expect_absent "$_sp" 'parameterised labels need "=value"'
+  done
+done
+# The arm is exact: a near-miss key is NOT this refusal.
+expect_reject "coord:credibility-overridex" 'parameterised labels need "=value"'
+expect_reject "coord:migrate-repairs" 'parameterised labels need "=value"'
+expect_reject "coord:blast-radius-override-x=1" "unknown coord:* label key"
 expect_accept "coord:merge-strategy=squash"
 expect_accept "coord:requires-tag=ts-v*"
 # `clears-red` is GitHub-applied only (coord's provenance gate, like priority):
@@ -275,10 +288,10 @@ expect_reject "coord:destructive-attestedx=0123456789ab" "unknown coord:* label 
 # close cause 1 -- that needs a send -- and a bare "is valid" invites the caller
 # to assume it did, which is the reassurance the real run then contradicts.
 #
-# Three classes, because an arm proven only where it fires is indistinguishable
+# Two classes, because an arm proven only where it fires is indistinguishable
 # from one that fires everywhere, and because the boundary is NOT "carries a
-# value": an OPEN-valued key gets the `gh label create` line, while a FLAG label
-# and a CLOSED-enum one get the caveat without it (pointing at a repo-wide
+# value": an OPEN-valued key gets the `gh label create` line, while a CLOSED-enum
+# one gets the caveat without it (pointing at a repo-wide
 # mutation for a label somebody creates once is advice nobody needs -- the same
 # over-broad-signposting the post-gh arm narrows its match to avoid).
 DYN_LABEL="coord:downstream-of=example-plans-repo#167"
@@ -289,17 +302,12 @@ expect_dry_contains "$DYN_LABEL" "gh label create \"$DYN_LABEL\" --repo $REPO"
 # the label may well have been created already. (The needle is spaced; $REPO's
 # own `does-not-exist-selftest` is hyphenated and cannot match it by accident.)
 expect_dry_absent "$DYN_LABEL" "does not exist"
-# A flag label: caveat yes, create-the-label command no.
-expect_dry_contains "coord:credibility-override" "NOT checked"
-expect_dry_absent   "coord:credibility-override" "gh label create"
-expect_dry_contains "coord:blast-radius-override" "NOT checked"
-expect_dry_absent   "coord:blast-radius-override" "gh label create"
 # `merge-strategy` is the case that makes the arm KEYED rather than a `*=*`
 # test, and it is the only one that can catch that regression: it CARRIES A
 # VALUE, so the loose form sweeps it in with the dep labels -- and then justifies
 # the advice with "unique to the PR pair", a claim about a key this label is not.
 # Its value is one of exactly three strings, so it is a repo-wide label somebody
-# creates once, exactly the class `coord:credibility-override` is excluded for.
+# creates once, so it gets the caveat and not the create command.
 expect_dry_contains "coord:merge-strategy=squash" "NOT checked"
 expect_dry_absent   "coord:merge-strategy=squash" "gh label create"
 # ...and `requires-tag` IS open-valued, so it keeps the command. Without this the
@@ -307,7 +315,7 @@ expect_dry_absent   "coord:merge-strategy=squash" "gh label create"
 expect_dry_contains "coord:requires-tag=ts-v*" "gh label create"
 # The pre-existing success line must survive beside the note -- it is what a
 # caller greps for, and burying it would trade one silent surprise for another.
-expect_dry_contains "coord:credibility-override" "is valid"
+expect_dry_contains "coord:merge-strategy=squash" "is valid"
 
 # ----- grammar rejections must be unchanged by the length guard ---------------
 # Needles are exact: a loose "missing" would also match the length guard's own
@@ -404,7 +412,7 @@ fi
 # the ordering this change moved: the agent-id check must stay BELOW the
 # dry-run exit. Asserted explicitly, with the variable unset for this call only.
 OUT="$(env -u QONTINUI_AGENT_ID bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" \
-        --label coord:credibility-override --dry-run 2>&1)"; RC=$?
+        --label coord:merge-strategy=squash --dry-run 2>&1)"; RC=$?
 if [[ $RC -ne 0 ]]; then
   fail "--dry-run must not require QONTINUI_AGENT_ID; got rc=$RC :: $OUT"
 else
@@ -439,7 +447,7 @@ fi
 # line to STDOUT -- which is what pins the `2>&1 1>&3` ordering as tested
 # behaviour rather than as a claim in a comment.
 #
-# `--label coord:credibility-override` throughout: it clears validation and the ceiling, so
+# `--label coord:merge-strategy=squash` throughout: it clears validation and the ceiling, so
 # the only thing between the corpus and gh is the code under test.
 STUBDIR2="$(mktemp -d)" || { echo "FAIL: mktemp -d failed for the gh stub" >&2; exit 1; }
 SENTINEL2="$STUBDIR2/gh-was-called"
@@ -528,7 +536,7 @@ run_gh() {
   printf '%s\n' "$2" > "$GH_STUB_MSG_FILE"
   printf '%s\n' "$1" > "$GH_STUB_RC_FILE"
   : > "$SENTINEL2"
-  OUT="$(bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" --label coord:credibility-override 2>&1)"; RC=$?
+  OUT="$(bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" --label coord:merge-strategy=squash 2>&1)"; RC=$?
 }
 
 # Every case asserts this. Without it a regression that exits BEFORE gh leaves
@@ -559,7 +567,7 @@ printf '%s
 ' 0 > "$GH_STUB_RC_FILE"
 : > "$SENTINEL2"
 SPLIT_OUT="$STUBDIR2/stdout"; SPLIT_ERR="$STUBDIR2/stderr"
-bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" --label coord:credibility-override   > "$SPLIT_OUT" 2> "$SPLIT_ERR"; RC=$?
+bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" --label coord:merge-strategy=squash   > "$SPLIT_OUT" 2> "$SPLIT_ERR"; RC=$?
 OUT="$(cat "$SPLIT_OUT" "$SPLIT_ERR")"
 expect_gh_reached "success case"
 # gh's STDOUT reached the script's stdout, not the capture.
@@ -617,7 +625,7 @@ echo 0 > "$CALL_COUNT"
   # The GitHub reads (the pre-add events mark, the label READ-BACK after the
   # retried add) are answered before the call count: GitHub carries the label.
   # The label is on the PR only once the retried POST (call 3) has run.
-  echo 'case "$*" in *"-X POST"*|"label create"*) ;; *"/events"*) exit 0 ;; *"/labels"*) [ "$(cat "$DIR/call-count")" -ge 3 ] && echo coord:credibility-override; exit 0 ;; esac'
+  echo 'case "$*" in *"-X POST"*|"label create"*) ;; *"/events"*) exit 0 ;; *"/labels"*) [ "$(cat "$DIR/call-count")" -ge 3 ] && echo coord:merge-strategy=squash; exit 0 ;; esac'
   echo 'N=$(($(cat "$DIR/call-count") + 1)); echo "$N" > "$DIR/call-count"'
   echo 'echo "gh $*" >> "$DIR/gh-was-called"'
   echo 'if [[ "$N" == "1" ]]; then echo "Label does not exist" >&2; exit 1; fi'
@@ -634,7 +642,7 @@ if [[ "$(command -v gh)" != "$STUBDIR3/gh" ]]; then
   exit 1
 fi
 ok
-OUT="$(bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" --label coord:credibility-override 2>&1)"; RC=$?
+OUT="$(bash "$SCRIPT" --repo "$REPO" --pr "$PRNUM" --label coord:merge-strategy=squash 2>&1)"; RC=$?
 if [[ ! -s "$CALL_LOG" ]]; then
   fail "gh stub (auto-create) was never invoked; the assertions for this case are vacuous"
 else
@@ -645,12 +653,12 @@ if [[ "$OUT" != *"Label does not exist"* ]]; then
 else
   ok
 fi
-if [[ "$OUT" != *"\"coord:credibility-override\" does not exist in $REPO yet -- creating it"* ]]; then
+if [[ "$OUT" != *"\"coord:merge-strategy=squash\" does not exist in $REPO yet -- creating it"* ]]; then
   fail "label-not-found did not report the auto-create attempt :: $OUT"
 else
   ok
 fi
-if [[ "$(cat "$CALL_LOG")" != *"gh label create coord:credibility-override --repo $REPO"* ]]; then
+if [[ "$(cat "$CALL_LOG")" != *"gh label create coord:merge-strategy=squash --repo $REPO"* ]]; then
   fail "label-not-found did not invoke gh label create with the right label/repo :: $(cat "$CALL_LOG")"
 else
   ok
@@ -660,7 +668,7 @@ if [[ $RC -ne 4 ]]; then
 else
   ok
 fi
-if [[ "$OUT" != *"ok: gh added label \"coord:credibility-override\" to $REPO#$PRNUM"* ]]; then
+if [[ "$OUT" != *"ok: gh added label \"coord:merge-strategy=squash\" to $REPO#$PRNUM"* ]]; then
   fail "label-not-found: the retried add did not report success :: $OUT"
 else
   ok
@@ -1080,6 +1088,7 @@ else fail "T16: lib/coord-tenant-credential.sh differs from scripts/lib/coord-te
 # load line is a `&&` chain under `set -e`; it survives a failing `declare -F`
 # only because that is not the chain's LAST command, so this pins that too.
 _t17="$(mktemp -d)"; mkdir -p "$_t17/lib"
+trap 'cleanup; cleanup2; cleanup3; rm -rf "$_t17"' EXIT
 cp "$SCRIPT" "$_t17/set-label.sh"
 printf '%s\n' '# a library copy that predates ctc_prove_tenant' 'ctc_is_uuid() { return 0; }' > "$_t17/lib/coord-tenant-credential.sh"
 stub probe 200 "{\"tenant_id\":\"$T_OWN\",\"written\":0,\"deleted\":0,\"rejected\":[]}"

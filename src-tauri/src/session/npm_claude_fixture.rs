@@ -29,6 +29,19 @@
 //!   SAME process-table read reports it (`creation_times`, epoch seconds), so
 //!   the `startedAt` identity check reads the same process.
 //!
+//! - **The sandbox.** The fixture OWNS a [`crate::test_env::IsolatedAmbient`],
+//!   taken before anything else, with `XDG_CONFIG_HOME` pinned inside it too.
+//!   The registry read behind `take_fresh` also sweeps every Claude config
+//!   home the process itself can discover (`find_claude_config_dirs`,
+//!   `claude_default_config_home`), so without the sandbox a verdict would
+//!   depend on the HOST's homes: an unlistable real `sessions/` dir or a slow
+//!   sweep of many accounts flips it (plan
+//!   `2026-12-03-runner-npm-claude-fixture-tests-host-independent-and-evaluate-min-parent-test`).
+//!   The spawn asserts that discovery is confined to the sandbox. The
+//!   ambient's env lock also serialises every fixture test: the child sits in
+//!   the test process's subtree, so a concurrent census rooted there would
+//!   count another test's child.
+//!
 //! Linux only: both the `/proc` table and the environ read are Linux's; on any
 //! other OS the witness cannot see the child's config dir at all.
 
@@ -38,14 +51,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use crate::process_capture::process_tree::ProcessSnapshot;
-
-/// Serialises every test that spawns a fixture. The child sits in the test
-/// process's subtree, so any concurrent census rooted there counts it; tests
-/// assert by the child's pid, and this lock keeps two fixture tests from
-/// reading each other's children (or each other's unlistable dirs) at all.
-/// A tokio mutex: it is held across `.await`, and it is not poisoned when a
-/// test panics.
-pub(crate) static FIXTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use crate::test_env::{EnvVarRestore, IsolatedAmbient};
 
 /// How long the spawn waits for the process table to show the child as
 /// `node` before failing loudly.
@@ -73,11 +79,48 @@ pub(crate) struct NpmClaudeFixture {
     /// (epoch seconds).
     started_s: i64,
     host: Host,
+    /// `XDG_CONFIG_HOME`, pinned inside the ambient's dir: `IsolatedAmbient`
+    /// neither sets nor removes it, and on Linux the Claude account roster
+    /// (`claude_accounts::claude_accounts_file_path`, through
+    /// `dirs::config_dir()`) reads it before `$HOME/.config`. Declared just
+    /// before `_ambient` so it is restored while the env lock is still held.
+    _xdg: EnvVarRestore,
+    /// The sandbox every ambient read lands in, and the env lock that
+    /// serialises fixture tests. Declared LAST, so it drops last: AFTER
+    /// `Drop::drop` has reaped the host and after `_xdg` is restored. It must
+    /// outlive every `take_fresh` a caller makes while holding the fixture.
+    _ambient: IsolatedAmbient,
+}
+
+/// Take the sandbox: the [`IsolatedAmbient`], then `XDG_CONFIG_HOME` pinned
+/// to `<ambient dir>/xdg-config` before anything resolves a path.
+fn sandbox() -> (IsolatedAmbient, EnvVarRestore) {
+    let ambient = crate::test_env::isolated_ambient();
+    let xdg = EnvVarRestore::capture(&["XDG_CONFIG_HOME"]);
+    std::env::set_var("XDG_CONFIG_HOME", ambient.dir().join("xdg-config"));
+    (ambient, xdg)
+}
+
+/// Panic unless `path` lies under `root`, both resolved through symlinks.
+fn assert_inside(path: &Path, root: &Path, what: &str) {
+    let root = std::fs::canonicalize(root).expect("npm-claude fixture: canonicalize the sandbox");
+    let resolved = crate::util::existing_ancestor::resolve_through_existing_path(path)
+        .expect("npm-claude fixture: resolve a discovered path");
+    assert!(
+        resolved.starts_with(&root),
+        "npm-claude fixture: {what} {} (resolved {}) escapes the sandbox {}",
+        path.display(),
+        resolved.display(),
+        root.display()
+    );
 }
 
 impl NpmClaudeFixture {
     /// A `node` child of the test process, its record written.
     pub(crate) async fn spawn() -> Self {
+        // FIRST: every later read, and the child's inherited env, sees the
+        // sandbox.
+        let (ambient, xdg) = sandbox();
         let dir = tempfile::tempdir().expect("npm-claude fixture: create a tempdir");
         let node = node_link(dir.path());
         // console-ok: a Linux-only test fixture (module is cfg(all(test, target_os = "linux"))), never in a release build
@@ -91,13 +134,15 @@ impl NpmClaudeFixture {
             .spawn()
             .unwrap_or_else(|e| panic!("npm-claude fixture: spawn {}: {e}", node.display()));
         let node_pid = child.id();
-        Self::finish(dir, Host::Direct(child), |_| Some(node_pid)).await
+        Self::finish(ambient, xdg, dir, Host::Direct(child), |_| Some(node_pid)).await
     }
 
     /// An `sh` child of the test process running the `node` child — the
     /// terminal-pane shape the lifecycle poll judges. [`Self::shell_pid`] is
     /// the pane root.
     pub(crate) async fn spawn_under_shell() -> Self {
+        // FIRST: see [`Self::spawn`].
+        let (ambient, xdg) = sandbox();
         let dir = tempfile::tempdir().expect("npm-claude fixture: create a tempdir");
         let node = node_link(dir.path());
         // console-ok: a Linux-only test fixture (module is cfg(all(test, target_os = "linux"))), never in a release build
@@ -115,13 +160,19 @@ impl NpmClaudeFixture {
         let sh_pid = sh.id();
         // The `node` pid is read from the table: the one `node`-named child of
         // the shell.
-        Self::finish(dir, Host::Shell(sh), move |snap: &ProcessSnapshot| {
-            snap.parent_map
-                .get(&sh_pid)?
-                .iter()
-                .copied()
-                .find(|kid| snap.names.get(kid).map(String::as_str) == Some("node"))
-        })
+        Self::finish(
+            ambient,
+            xdg,
+            dir,
+            Host::Shell(sh),
+            move |snap: &ProcessSnapshot| {
+                snap.parent_map
+                    .get(&sh_pid)?
+                    .iter()
+                    .copied()
+                    .find(|kid| snap.names.get(kid).map(String::as_str) == Some("node"))
+            },
+        )
         .await
     }
 
@@ -129,6 +180,8 @@ impl NpmClaudeFixture {
     /// `find_node`) with a start time, check every precondition the witness
     /// depends on, and write the record.
     async fn finish(
+        ambient: IsolatedAmbient,
+        xdg: EnvVarRestore,
         dir: tempfile::TempDir,
         mut host: Host,
         find_node: impl Fn(&ProcessSnapshot) -> Option<u32>,
@@ -175,6 +228,8 @@ impl NpmClaudeFixture {
             node_pid,
             started_s,
             host,
+            _xdg: xdg,
+            _ambient: ambient,
         };
         // The Phase 1 exit criterion, asserted rather than assumed: the
         // registry witness can see THIS child's config dir through its own
@@ -186,8 +241,49 @@ impl NpmClaudeFixture {
             "npm-claude fixture: /proc/{node_pid}/environ must carry the child's own \
              CLAUDE_CONFIG_DIR — the registry witness reads it there"
         );
+        fixture.assert_discovery_confined();
         fixture.write_record();
         fixture
+    }
+
+    /// The sandbox is the instrument, so it is asserted rather than assumed:
+    /// every Claude config home this process can discover by itself, the
+    /// account roster's path and the default home all resolve inside the
+    /// ambient's dir. Fails loudly if a later change routes discovery around
+    /// `HOME` — the host's homes would then decide the fixture tests again.
+    ///
+    /// What this covers, and what it does not: the registry read sweeps two
+    /// sources (`graceful_exit::with_pid_config_dirs`). This assertion covers
+    /// the first, PROCESS-level discovery. The second is each JS-runtime pid
+    /// in the looked-at subtree's own `CLAUDE_CONFIG_DIR`, read from
+    /// `/proc/<pid>/environ`. For the fixture's own `node` that is its `cfg/`
+    /// dir, by design. For any other `node` a bin test spawns under the test
+    /// process, it is whatever that child inherited. The rule that covers it:
+    /// EVERY bin test that spawns a JS runtime (anything
+    /// `process_tree::may_be_js_runtime_claude` matches: `node`, `bun`, an
+    /// npm-installed `claude`, …) holds an `IsolatedAmbient` for its child's
+    /// whole life, so the child inherits no `CLAUDE_CONFIG_DIR` and the
+    /// shared env lock keeps it from running while a fixture test is. The
+    /// sites today: `wrappers::manager` tests (`node_sandbox`),
+    /// `mcp::code_semantics` `live_symbol_lookup_when_node_present`,
+    /// `mcp::code_semantics::tsc_check`
+    /// `live_tsc_observes_a_deliberate_type_error`, and `fleet`
+    /// `claude_code_probe_smoke`. A NEW bin test that runs a JS
+    /// runtime without the sandbox reopens this path, and nothing here can
+    /// see it.
+    fn assert_discovery_confined(&self) {
+        let root = self._ambient.dir();
+        for home in crate::terminal::transcript::find_claude_config_dirs() {
+            assert_inside(&home, root, "discovered Claude config home");
+        }
+        let roster = crate::claude_accounts::claude_accounts_file_path()
+            .expect("npm-claude fixture: the account roster path resolves");
+        assert_inside(&roster, root, "account roster");
+        assert_eq!(
+            crate::commands::terminal::claude_default_config_home(),
+            None,
+            "npm-claude fixture: the sandbox has no default Claude home"
+        );
     }
 
     /// The `node` process's pid.
@@ -335,7 +431,6 @@ mod tests {
     /// with the record dropped, and UNDECIDED with `sessions/` unlistable.
     #[tokio::test]
     async fn the_npm_claude_fixture_reads_live_then_absent_then_undecided() {
-        let _serial = FIXTURE_LOCK.lock().await;
         let fixture = NpmClaudeFixture::spawn().await;
         let pid = fixture.pid();
         let undecided = |r: &SubtreeClaudes| r.undecided.iter().any(|(p, _)| *p == pid);
@@ -351,8 +446,7 @@ mod tests {
         let dropped = reading().await;
         assert!(
             !dropped.live.contains(&pid) && !undecided(&dropped),
-            "a `node` no record names is not a claude (any other unlistable sessions dir on \
-             this box would make it undecided instead): {dropped:?}"
+            "a `node` no record names is not a claude: {dropped:?}"
         );
 
         fixture.make_sessions_unlistable();

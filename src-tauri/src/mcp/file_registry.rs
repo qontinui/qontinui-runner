@@ -117,10 +117,14 @@ pub struct RecentEditor {
 /// score so the frontend can bracket warnings (1.0 / 0.7 / 0.4):
 ///   - `1.0` — an extracted candidate (or a `hinted_files` entry) matches
 ///     the conflict path literally.
-///   - `0.7` — a candidate matches the conflict's basename, or a candidate
-///     path is a substring of the conflict path (or vice versa).
-///   - `0.4` — only directory-level overlap (a candidate's parent dir is a
-///     prefix of the conflict path, but the basenames don't match).
+///   - `0.7` — a candidate matches the conflict's basename, is a trailing
+///     run of the conflict's path components, or is a directory containing
+///     the conflict.
+///   - `0.4` — only directory-level overlap (the conflict lies under a
+///     candidate's parent dir, compared by whole path components).
+///
+///   A directory that is the probe's `cwd` (the repo root), an ancestor of
+///   it, or a filesystem root never scores: it would make every holding a collision.
 #[derive(Debug, Serialize)]
 pub struct PredictedCollision {
     /// Flatten so the JSON shape is `FileConflict`'s fields plus
@@ -189,13 +193,21 @@ pub struct ConflictReport {
 /// (already normalized) and `hinted_set` (already normalized). Hits in
 /// `hinted_set` are always treated as 1.0 matches when the path matches
 /// literally; otherwise the same scoring rubric as extracted candidates
-/// applies (basename / substring / parent-dir overlap).
+/// applies (basename / path-suffix or containing directory / parent-dir
+/// overlap).
+///
+/// Every path comparison is by whole components (`Path::starts_with` /
+/// `Path::ends_with`), never by raw string prefix, so `/repo/src` does not
+/// match `/repo/src-tauri/...`. A directory that is the probe's `repo_root`
+/// (its `cwd`) or any ancestor of it, a filesystem root, or empty is too broad to say anything: it
+/// would make every holding in the repo a collision, so it scores nothing.
 ///
 /// Returns the highest confidence found across all candidates.
 fn confidence_for_conflict(
     conflict_path: &str,
     candidates: &[String],
     hinted_set: &std::collections::HashSet<String>,
+    repo_root: Option<&str>,
 ) -> f32 {
     use std::path::Path;
 
@@ -204,18 +216,29 @@ fn confidence_for_conflict(
         return 1.0;
     }
 
+    let repo_root = repo_root
+        .map(|r| r.trim_end_matches('/'))
+        .filter(|r| !r.is_empty())
+        .map(Path::new);
+    // A directory that covers the whole repo (or more) narrows nothing.
+    // That is the repo root itself and every directory above it.
+    let too_broad = |dir: &Path| {
+        dir.as_os_str().is_empty()
+            || dir.parent().is_none()
+            || repo_root.is_some_and(|root| root.starts_with(dir))
+    };
+
     let conflict_p = Path::new(conflict_path);
     let conflict_basename = conflict_p
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let conflict_parent = conflict_p.parent().and_then(|p| p.to_str()).unwrap_or("");
 
     let mut best: f32 = 0.0;
 
     for candidate in candidates {
         // Already covered the literal-match case above; here we look for
-        // basename / substring / directory-overlap matches.
+        // basename / suffix / directory-overlap matches.
         let candidate_p = Path::new(candidate);
         let candidate_basename = candidate_p
             .file_name()
@@ -229,27 +252,117 @@ fn confidence_for_conflict(
             continue;
         }
 
-        // 0.7 — substring match either direction (e.g. candidate
-        // "src/foo.rs", conflict "/repo/src/foo.rs").
+        // 0.7 — the candidate is a trailing run of the conflict's components
+        // (candidate "src/foo", conflict "/repo/src/foo"), or a directory that
+        // contains the conflict and is narrower than the repo.
         if !candidate.is_empty()
-            && (conflict_path.contains(candidate.as_str()) || candidate.contains(conflict_path))
+            && (conflict_p.ends_with(candidate_p)
+                || (conflict_p.starts_with(candidate_p) && !too_broad(candidate_p)))
         {
             best = best.max(0.7);
             continue;
         }
 
-        // 0.4 — directory-level overlap (candidate's parent dir is a
-        // prefix of the conflict path) but basenames did not match.
-        let candidate_parent = candidate_p.parent().and_then(|p| p.to_str()).unwrap_or("");
-        if !candidate_parent.is_empty()
-            && (conflict_path.starts_with(candidate_parent)
-                || conflict_parent.starts_with(candidate_parent))
-        {
-            best = best.max(0.4);
+        // 0.4 — directory-level overlap: the conflict lies under the
+        // candidate's parent directory, compared by whole components, and
+        // that directory is narrower than the repo.
+        if let Some(candidate_parent) = candidate_p.parent() {
+            if !too_broad(candidate_parent) && conflict_p.starts_with(candidate_parent) {
+                best = best.max(0.4);
+            }
         }
     }
 
     best
+}
+
+/// Union the extracted candidates with the caller's `hinted_files`.
+///
+/// Hints are normalized the way the registry normalizes its keys, so they
+/// compare symmetrically against them. The union keeps the extracted order and
+/// appends each hint not already present. The returned set holds the
+/// normalized hints alone, for [`confidence_for_conflict`]'s literal-hint fast
+/// path.
+fn union_hinted(
+    extracted: Vec<String>,
+    hinted_files: Option<&[String]>,
+) -> (Vec<String>, std::collections::HashSet<String>) {
+    let hinted_normalized: Vec<String> = hinted_files
+        .unwrap_or(&[])
+        .iter()
+        .map(|p| crate::executor::file_registry::normalize_path(p))
+        .collect();
+    let hinted_set: std::collections::HashSet<String> = hinted_normalized.iter().cloned().collect();
+
+    let mut candidates = extracted;
+    let mut seen: std::collections::HashSet<String> = candidates.iter().cloned().collect();
+    for h in hinted_normalized {
+        if seen.insert(h.clone()) {
+            candidates.push(h);
+        }
+    }
+    (candidates, hinted_set)
+}
+
+/// Predict which live holdings the probed `candidates` would collide with.
+///
+/// A holding collides when it is held at exactly a candidate path (confidence
+/// 1.0), OR when [`confidence_for_conflict`] scores it above zero against the
+/// candidate set: a basename, path-suffix or containing-directory match (0.7)
+/// or a shared parent directory (0.4). Exact-path detection alone never reached those two arms,
+/// because the registry is keyed by full path, so the rubric scored only
+/// conflicts that were already literal matches.
+async fn predict_collisions(
+    registry: &crate::executor::file_registry::FileRegistryManager,
+    candidates: &[String],
+    hinted_set: &std::collections::HashSet<String>,
+    repo_root: Option<&str>,
+) -> Vec<PredictedCollision> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // `<probe>` is a sentinel task_run_id — distinct from any real session
+    // UUID, so every holder of every candidate is returned (no self-exclusion).
+    let mut conflicts = registry
+        .check_conflicts_for_files(candidates, "<probe>", None)
+        .await;
+
+    let exact: std::collections::HashSet<String> =
+        conflicts.iter().map(|c| c.file_path.clone()).collect();
+    let mut fuzzy: std::collections::BTreeMap<String, Vec<_>> = std::collections::BTreeMap::new();
+    for holding in registry.info().await {
+        if holding.worktree_id.is_some() || exact.contains(&holding.file_path) {
+            continue;
+        }
+        if confidence_for_conflict(&holding.file_path, candidates, hinted_set, repo_root) > 0.0 {
+            fuzzy.entry(holding.file_path.clone()).or_default().push(
+                crate::executor::file_registry::ConflictHolder {
+                    task_run_id: holding.holder_task_run_id,
+                    holder_name: holding.holder_name,
+                    registered_at: holding.registered_at,
+                },
+            );
+        }
+    }
+    for (file_path, other_holders) in fuzzy {
+        conflicts.push(crate::executor::file_registry::FileConflict {
+            file_path,
+            worktree_id: None,
+            other_holders,
+        });
+    }
+
+    conflicts
+        .into_iter()
+        .map(|conflict| {
+            let confidence =
+                confidence_for_conflict(&conflict.file_path, candidates, hinted_set, repo_root);
+            PredictedCollision {
+                conflict,
+                confidence,
+            }
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -815,54 +928,17 @@ async fn probe_conflicts(
         0
     };
 
-    // Normalize hinted_files via the same path normalization the registry
-    // uses, so they compare symmetrically against registry keys. Build a
-    // HashSet for O(1) membership checks during confidence scoring, and a
-    // Vec preserving the union (extracted ∪ hints) for the candidate
-    // list / `extracted_candidates` field.
-    let hinted_normalized: Vec<String> = req
-        .hinted_files
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|p| crate::executor::file_registry::normalize_path(p))
-        .collect();
-    let hinted_set: std::collections::HashSet<String> = hinted_normalized.iter().cloned().collect();
+    // (regex ∪ AI) ∪ hinted_files: the candidate list / `extracted_candidates`.
+    let (candidates, hinted_set) = union_hinted(ai_union, req.hinted_files.as_deref());
 
-    // Union (regex ∪ AI) ∪ hinted_files (preserving prior order, then
-    // appending any hints not already present).
-    let mut candidates: Vec<String> = ai_union;
-    let union_set: std::collections::HashSet<String> = candidates.iter().cloned().collect();
-    for h in &hinted_normalized {
-        if !union_set.contains(h) {
-            candidates.push(h.clone());
-        }
-    }
-
-    let raw_collisions = if candidates.is_empty() {
-        Vec::new()
-    } else {
-        // `<probe>` is a sentinel task_run_id — distinct from any real
-        // session UUID, so `check_conflicts_for_files` returns every
-        // holder of every candidate (no self-exclusion).
-        state
-            .app_state
-            .file_registry_manager
-            .check_conflicts_for_files(&candidates, "<probe>", None)
-            .await
-    };
-
-    // Score each conflict against the candidate set (extracted + hints).
-    let predicted_collisions: Vec<PredictedCollision> = raw_collisions
-        .into_iter()
-        .map(|conflict| {
-            let confidence = confidence_for_conflict(&conflict.file_path, &candidates, &hinted_set);
-            PredictedCollision {
-                conflict,
-                confidence,
-            }
-        })
-        .collect();
+    let repo_root = crate::executor::file_registry::normalize_path(&req.cwd);
+    let predicted_collisions = predict_collisions(
+        &state.app_state.file_registry_manager,
+        &candidates,
+        &hinted_set,
+        Some(&repo_root),
+    )
+    .await;
 
     let recent_editors = if candidates.is_empty() {
         Vec::new()
@@ -1146,100 +1222,36 @@ pub fn routes() -> Router<Arc<ApiState>> {
 // Tests
 // =============================================================================
 //
-// `probe_conflicts` is the composition of three independently-testable
-// pieces: `FileRegistryManager.info()`, `extract_candidate_paths`, and
-// `PgDb.get_sessions_for_files()`. The handler itself is a fan-in — its
-// `Arc<ApiState>` argument is impractical to construct in a unit test
-// (30+ fields including `tauri::AppHandle`). These integration tests
-// instead drive the same composition the handler does, against a real
-// `FileRegistryManager` and a real `PgDb`. The result is the same
-// `ConflictReport` the handler would produce; gating on
-// `#[ignore = "requires PG via DATABASE_URL"]` matches the convention
-// established in `database/pg/session_touched_files.rs::tests`.
+// `probe_conflicts` is a fan-in of independently testable pieces:
+// `FileRegistryManager.info()`, `extract_candidate_paths`, `union_hinted`,
+// `predict_collisions` and `PgDb.get_sessions_for_files()`. Its
+// `Arc<ApiState>` argument is impractical to construct in a unit test (30+
+// fields including `tauri::AppHandle`), so these tests drive the same pieces.
+// Everything but `recent_editors` is in-memory and needs no database; the one
+// `recent_editors` test runs on a fresh database from the test harness
+// (`PgDb::new_for_test`).
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::database::pg::PgDb;
-    use crate::executor::file_registry::FileRegistryManager;
+    use crate::executor::file_registry::{normalize_path, FileRegistryManager};
 
-    /// Build the same `ConflictReport` the HTTP handler would build, using
-    /// real backing collaborators. Mirrors `probe_conflicts` exactly so any
-    /// drift would surface here first.
-    async fn build_report(
+    /// The in-memory half of `probe_conflicts` (AI extraction aside, which
+    /// `run_ai_extractor`'s own tests cover): the candidate union and the
+    /// predicted collisions, built from the same functions the handler calls.
+    async fn predict(
         registry: &FileRegistryManager,
-        pg_db: &PgDb,
         prompt: Option<&str>,
         cwd: &str,
         hinted_files: Option<&[String]>,
-    ) -> ConflictReport {
-        let live_holdings = registry.info().await;
-
+    ) -> (Vec<String>, Vec<PredictedCollision>) {
         let extracted = crate::util::path_extraction::extract_candidate_paths(prompt, cwd);
-
-        let hinted_normalized: Vec<String> = hinted_files
-            .unwrap_or(&[])
-            .iter()
-            .map(|p| crate::executor::file_registry::normalize_path(p))
-            .collect();
-        let hinted_set: std::collections::HashSet<String> =
-            hinted_normalized.iter().cloned().collect();
-
-        let mut candidates: Vec<String> = extracted.clone();
-        let extracted_set: std::collections::HashSet<&String> = extracted.iter().collect();
-        for h in &hinted_normalized {
-            if !extracted_set.contains(h) {
-                candidates.push(h.clone());
-            }
-        }
-
-        let raw_collisions = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            registry
-                .check_conflicts_for_files(&candidates, "<probe>", None)
-                .await
-        };
-
-        let predicted_collisions: Vec<PredictedCollision> = raw_collisions
-            .into_iter()
-            .map(|conflict| {
-                let confidence =
-                    confidence_for_conflict(&conflict.file_path, &candidates, &hinted_set);
-                PredictedCollision {
-                    conflict,
-                    confidence,
-                }
-            })
-            .collect();
-
-        let recent_editors = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            pg_db
-                .get_sessions_for_files(&candidates)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(file_path, task_run_id)| RecentEditor {
-                    file_path,
-                    task_run_id,
-                })
-                .collect()
-        };
-
-        ConflictReport {
-            live_holdings,
-            predicted_collisions,
-            recent_editors,
-            extracted_candidates: candidates,
-            // PG-gated tests pre-date Phase 2; they don't drive the AI
-            // path at all. Mirror "no AI call attempted" by reporting Ok
-            // with a zero AI count and the regex count as the only signal.
-            ai_status: AiStatus::Ok,
-            ai_extracted_count: 0,
-            regex_extracted_count: extracted.len(),
-        }
+        let (candidates, hinted_set) = union_hinted(extracted, hinted_files);
+        let repo_root = normalize_path(cwd);
+        let predicted =
+            predict_collisions(registry, &candidates, &hinted_set, Some(&repo_root)).await;
+        (candidates, predicted)
     }
 
     fn unique_task_run_id(label: &str) -> String {
@@ -1255,38 +1267,29 @@ mod tests {
         )
     }
 
-    /// Connect to the test PG instance from inside an async test. We can't
-    /// reuse `PgDb::new_blocking_for_test()` here because it calls
-    /// `rt.block_on(...)` and `#[tokio::test]` is already inside a runtime,
-    /// which `tokio::Runtime::new().block_on(...)` rejects with
-    /// "Cannot start a runtime from within a runtime."
-    async fn pg_for_test() -> std::sync::Arc<PgDb> {
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://localhost:5432/qontinui_test".to_string());
-        std::sync::Arc::new(PgDb::new(&url).await.expect("PgDb connection for test"))
+    /// The one collision predicted for `path`, or a panic naming what was.
+    fn collision_at<'a>(predicted: &'a [PredictedCollision], path: &str) -> &'a PredictedCollision {
+        let normalized = normalize_path(path);
+        predicted
+            .iter()
+            .find(|c| c.conflict.file_path == normalized)
+            .unwrap_or_else(|| panic!("no predicted collision at {normalized}: {predicted:?}"))
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_empty_prompt_empty_registry() {
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
 
-        let report = build_report(&registry, &pg_db, None, "/repo", None).await;
+        let (candidates, predicted) = predict(&registry, None, "/repo", None).await;
 
-        assert!(report.live_holdings.is_empty());
-        assert!(report.predicted_collisions.is_empty());
-        assert!(report.recent_editors.is_empty());
-        assert!(report.extracted_candidates.is_empty());
+        assert!(registry.info().await.is_empty());
+        assert!(predicted.is_empty());
+        assert!(candidates.is_empty());
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_predicts_live_collision() {
-        use crate::executor::file_registry::normalize_path;
-
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
 
         let holder_task = unique_task_run_id("holder");
         let probed_path = "/repo/src/lib.rs";
@@ -1307,9 +1310,8 @@ mod tests {
             "first registration should be conflict-free"
         );
 
-        let report = build_report(
+        let (candidates, predicted) = predict(
             &registry,
-            &pg_db,
             Some("please edit /repo/src/lib.rs to add logging"),
             "/repo",
             None,
@@ -1317,108 +1319,84 @@ mod tests {
         .await;
 
         let normalized = normalize_path(probed_path);
-
         assert!(
-            report.extracted_candidates.contains(&normalized),
-            "extractor should have produced {:?}, got {:?}",
-            normalized,
-            report.extracted_candidates
+            candidates.contains(&normalized),
+            "extractor should have produced {normalized:?}, got {candidates:?}"
         );
         assert_eq!(
-            report.predicted_collisions.len(),
+            predicted.len(),
             1,
-            "expected one predicted collision, got {:?}",
-            report.predicted_collisions
+            "expected one predicted collision, got {predicted:?}"
         );
+        assert_eq!(predicted[0].conflict.file_path, normalized);
         assert_eq!(
-            report.predicted_collisions[0].conflict.file_path,
-            normalized
-        );
-        assert_eq!(
-            report.predicted_collisions[0].conflict.other_holders.len(),
+            predicted[0].conflict.other_holders.len(),
             1,
             "expected one other holder"
         );
         assert_eq!(
-            report.predicted_collisions[0].conflict.other_holders[0].task_run_id,
+            predicted[0].conflict.other_holders[0].task_run_id,
             holder_task
         );
-
-        // Cleanup so reruns are deterministic.
-        registry.release_all(&holder_task).await;
     }
 
+    /// The one `recent_editors` arm, and the one that needs a server: a row
+    /// recorded under the raw path comes back when the prompt names that path,
+    /// through `get_sessions_for_files`'s `file_path = ANY($1)` matching the
+    /// normalized candidate against the stored string.
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_surfaces_recent_editor_when_no_live_holder() {
-        use crate::executor::file_registry::normalize_path;
-
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
+        let pg_db = PgDb::new_for_test().await;
 
-        // Pick a path that's unique to this test run so we don't collide
-        // with leftover rows in `project.session_touched_files`.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let probed_path = format!("/repo/src/feature_{}.rs", nanos);
-        let normalized = normalize_path(&probed_path);
-
+        let probed_path = "/repo/src/feature_recent.rs";
+        let normalized = normalize_path(probed_path);
         let prior_editor = unique_task_run_id("prior-editor");
+        // A second session's row on another file: it must not be reported.
+        let unrelated = unique_task_run_id("unrelated");
 
         // Stage a row in session_touched_files but *do not* register the
         // file in the live registry. The probe should report this under
         // `recent_editors` while `predicted_collisions` stays empty.
         pg_db
-            .record_file_touched(&prior_editor, &probed_path, None)
+            .record_file_touched(&prior_editor, probed_path, None)
+            .await
+            .expect("record_file_touched");
+        pg_db
+            .record_file_touched(&unrelated, "/repo/src/elsewhere.rs", None)
             .await
             .expect("record_file_touched");
 
-        // Avoid a Some(_) check that would also match unrelated rows: ask
-        // the probe with the unique path in the prompt.
-        let prompt = format!("please touch {} again", probed_path);
-        let report = build_report(&registry, &pg_db, Some(&prompt), "", None).await;
-
+        let prompt = format!("please touch {probed_path} again");
+        let (candidates, predicted) = predict(&registry, Some(&prompt), "", None).await;
         assert!(
-            report.predicted_collisions.is_empty(),
-            "no live holder → no predicted collisions, got {:?}",
-            report.predicted_collisions
-        );
-        assert!(
-            report
-                .recent_editors
-                .iter()
-                .any(|e| e.file_path == normalized && e.task_run_id == prior_editor),
-            "expected recent_editor for {} with task_run_id {}, got {:?}",
-            normalized,
-            prior_editor,
-            report.recent_editors
+            predicted.is_empty(),
+            "no live holder → no predicted collisions, got {predicted:?}"
         );
 
-        // Cleanup so reruns are deterministic.
-        let _ = pg_db.clear_files_touched(&prior_editor).await;
+        let recent_editors = pg_db
+            .get_sessions_for_files(&candidates)
+            .await
+            .expect("get_sessions_for_files");
+        assert_eq!(
+            recent_editors,
+            vec![(normalized, prior_editor)],
+            "exactly the prior editor of the probed path"
+        );
     }
 
     // =========================================================================
-    // Phase 1 deltas: confidence scoring + hinted_files (PG-gated)
+    // Phase 1 deltas: confidence scoring + hinted_files
     // =========================================================================
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_confidence_exact_match() {
-        use crate::executor::file_registry::normalize_path;
-
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
-
-        let holder_task = unique_task_run_id("conf-exact");
         let probed_path = "/repo/src/lib.rs";
-
         registry
             .register(
                 &[probed_path.to_string()],
-                &holder_task,
+                &unique_task_run_id("conf-exact"),
                 "Holder Workflow",
                 None,
             )
@@ -1426,45 +1404,30 @@ mod tests {
 
         // Prompt mentions the path literally — extractor should produce
         // the same normalized path the registry stores, giving 1.0.
-        let report = build_report(
+        let (_, predicted) = predict(
             &registry,
-            &pg_db,
             Some("please edit /repo/src/lib.rs"),
             "/repo",
             None,
         )
         .await;
 
-        let normalized = normalize_path(probed_path);
-        let row = report
-            .predicted_collisions
-            .iter()
-            .find(|c| c.conflict.file_path == normalized)
-            .expect("expected a predicted collision for the literal path");
+        let row = collision_at(&predicted, probed_path);
         assert!(
             (row.confidence - 1.0).abs() < f32::EPSILON,
             "literal-match confidence should be 1.0, got {}",
             row.confidence
         );
-
-        registry.release_all(&holder_task).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_confidence_basename_match() {
-        use crate::executor::file_registry::normalize_path;
-
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
-
-        let holder_task = unique_task_run_id("conf-base");
         let probed_path = "/repo/src/lib.rs";
-
         registry
             .register(
                 &[probed_path.to_string()],
-                &holder_task,
+                &unique_task_run_id("conf-base"),
                 "Holder Workflow",
                 None,
             )
@@ -1475,46 +1438,25 @@ mod tests {
         // basename match through hinted_files instead, which goes through
         // the normalize_path pipeline but bypasses the extractor heuristic.
         let hinted = vec!["lib.rs".to_string()];
-        let report = build_report(
-            &registry,
-            &pg_db,
-            Some("touch the file"),
-            "/repo",
-            Some(&hinted),
-        )
-        .await;
+        let (_, predicted) =
+            predict(&registry, Some("touch the file"), "/repo", Some(&hinted)).await;
 
-        let normalized = normalize_path(probed_path);
-        let row = report
-            .predicted_collisions
-            .iter()
-            .find(|c| c.conflict.file_path == normalized)
-            .expect("expected a predicted collision for the basename match");
+        let row = collision_at(&predicted, probed_path);
         assert!(
             (row.confidence - 0.7).abs() < f32::EPSILON,
-            "basename-match confidence should be 0.7, got {} (collision path {:?})",
-            row.confidence,
-            row.conflict.file_path
+            "basename-match confidence should be 0.7, got {}",
+            row.confidence
         );
-
-        registry.release_all(&holder_task).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_confidence_directory_overlap() {
-        use crate::executor::file_registry::normalize_path;
-
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
-
-        let holder_task = unique_task_run_id("conf-dir");
         let probed_path = "/repo/src/lib.rs";
-
         registry
             .register(
                 &[probed_path.to_string()],
-                &holder_task,
+                &unique_task_run_id("conf-dir"),
                 "Holder Workflow",
                 None,
             )
@@ -1524,48 +1466,128 @@ mod tests {
         // doesn't match (other.rs vs lib.rs) and neither path is a
         // substring of the other, but they share parent /repo/src.
         let hinted = vec!["/repo/src/other.rs".to_string()];
-        let report = build_report(
-            &registry,
-            &pg_db,
-            Some("touch the sibling"),
-            "/repo",
-            Some(&hinted),
-        )
-        .await;
+        let (_, predicted) =
+            predict(&registry, Some("touch the sibling"), "/repo", Some(&hinted)).await;
 
-        let normalized = normalize_path(probed_path);
-        let row = report
-            .predicted_collisions
-            .iter()
-            .find(|c| c.conflict.file_path == normalized)
-            .expect("expected a predicted collision for the directory overlap");
+        let row = collision_at(&predicted, probed_path);
         assert!(
             (row.confidence - 0.4).abs() < f32::EPSILON,
-            "directory-overlap confidence should be 0.4, got {} (collision path {:?})",
-            row.confidence,
-            row.conflict.file_path
+            "directory-overlap confidence should be 0.4, got {}",
+            row.confidence
         );
+    }
 
-        registry.release_all(&holder_task).await;
+    /// The directory arm compares whole path components: a candidate under
+    /// `/repo/src` does not collide with a holding under `/repo/src-tauri`,
+    /// which a raw string prefix would call a 0.4 overlap.
+    #[tokio::test]
+    async fn probe_conflicts_directory_overlap_is_by_whole_components() {
+        let registry = FileRegistryManager::new();
+        let lookalike = "/repo/src-tauri/lib.rs";
+        let sibling = "/repo/src/lib.rs";
+        for path in [lookalike, sibling] {
+            registry
+                .register(
+                    &[path.to_string()],
+                    &unique_task_run_id("components"),
+                    "Holder Workflow",
+                    None,
+                )
+                .await;
+        }
+
+        let hinted = vec!["/repo/src/other.rs".to_string()];
+        let (_, predicted) =
+            predict(&registry, Some("touch the sibling"), "/repo", Some(&hinted)).await;
+
+        let paths: Vec<&str> = predicted
+            .iter()
+            .map(|c| c.conflict.file_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![normalize_path(sibling).as_str()],
+            "only the true sibling overlaps; /repo/src-tauri is not under /repo/src"
+        );
+        assert!((predicted[0].confidence - 0.4).abs() < f32::EPSILON);
+    }
+
+    /// A candidate whose directory is the repo root (the probe's `cwd`) or a
+    /// filesystem root says nothing about WHICH file it means. Scoring it
+    /// would make every holding in the repo a collision, and the launch menu
+    /// dims launch at three or more collisions whatever their confidence.
+    #[tokio::test]
+    async fn probe_conflicts_a_repo_root_candidate_predicts_no_collision() {
+        let registry = FileRegistryManager::new();
+        let held = ["/repo/src/lib.rs", "/repo/src/main.rs", "/repo/docs/x.md"];
+        for path in held {
+            registry
+                .register(
+                    &[path.to_string()],
+                    &unique_task_run_id("root"),
+                    "Holder Workflow",
+                    None,
+                )
+                .await;
+        }
+
+        for hint in ["/repo/README.md", "/repo", "/Cargo.toml"] {
+            let hinted = vec![hint.to_string()];
+            let (_, predicted) =
+                predict(&registry, Some("touch the repo"), "/repo", Some(&hinted)).await;
+            assert!(
+                predicted.is_empty(),
+                "{hint}: a repo-wide candidate must not collide with every holding: {predicted:?}"
+            );
+        }
+
+        // Nor does a directory ABOVE the cwd: probing from /repo/sub, a
+        // hint at /repo/README.md says nothing about /repo/sub/x.rs.
+        let nested = FileRegistryManager::new();
+        nested
+            .register(
+                &["/repo/sub/x.rs".to_string()],
+                &unique_task_run_id("ancestor"),
+                "Holder Workflow",
+                None,
+            )
+            .await;
+        for hint in ["/repo/README.md", "/repo"] {
+            let hinted = vec![hint.to_string()];
+            let (_, predicted) = predict(
+                &nested,
+                Some("touch the parent"),
+                "/repo/sub",
+                Some(&hinted),
+            )
+            .await;
+            assert!(
+                predicted.is_empty(),
+                "{hint}: an ancestor of the cwd must not collide: {predicted:?}"
+            );
+        }
+
+        // The control: a candidate one level down still overlaps its own
+        // directory, and only that directory.
+        let hinted = vec!["/repo/src/new.rs".to_string()];
+        let (_, predicted) = predict(&registry, Some("touch src"), "/repo", Some(&hinted)).await;
+        let mut paths: Vec<&str> = predicted
+            .iter()
+            .map(|c| c.conflict.file_path.as_str())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["/repo/src/lib.rs", "/repo/src/main.rs"]);
     }
 
     #[tokio::test]
-    #[ignore = "requires PG via DATABASE_URL"]
     async fn probe_conflicts_hinted_files_unioned() {
-        use crate::executor::file_registry::normalize_path;
-
         let registry = FileRegistryManager::new();
-        let pg_db = pg_for_test().await;
-
-        let holder_extracted = unique_task_run_id("hint-extracted");
-        let holder_hinted = unique_task_run_id("hint-hinted");
         let extracted_path = "/repo/src/extracted.rs";
         let hinted_path = "/repo/src/hinted.rs";
-
         registry
             .register(
                 &[extracted_path.to_string()],
-                &holder_extracted,
+                &unique_task_run_id("hint-extracted"),
                 "Extracted Holder",
                 None,
             )
@@ -1573,63 +1595,50 @@ mod tests {
         registry
             .register(
                 &[hinted_path.to_string()],
-                &holder_hinted,
+                &unique_task_run_id("hint-hinted"),
                 "Hinted Holder",
                 None,
             )
             .await;
 
         // Prompt mentions only the extracted path; hint covers the other.
-        let prompt = format!("edit {}", extracted_path);
+        let prompt = format!("edit {extracted_path}");
         let hinted = vec![hinted_path.to_string()];
-        let report = build_report(&registry, &pg_db, Some(&prompt), "/repo", Some(&hinted)).await;
+        let (candidates, predicted) =
+            predict(&registry, Some(&prompt), "/repo", Some(&hinted)).await;
 
-        let normalized_extracted = normalize_path(extracted_path);
-        let normalized_hinted = normalize_path(hinted_path);
-
-        // extracted_candidates should now contain both.
-        assert!(
-            report
-                .extracted_candidates
-                .iter()
-                .any(|c| c == &normalized_extracted),
-            "expected extracted path in extracted_candidates, got {:?}",
-            report.extracted_candidates
-        );
-        assert!(
-            report
-                .extracted_candidates
-                .iter()
-                .any(|c| c == &normalized_hinted),
-            "expected hinted path in extracted_candidates, got {:?}",
-            report.extracted_candidates
+        // The candidate list carries both, the extracted one first.
+        assert_eq!(
+            candidates,
+            vec![normalize_path(extracted_path), normalize_path(hinted_path)],
+            "the union keeps the extracted order and appends the hint"
         );
 
-        // predicted_collisions should cover both holders, both at 1.0.
-        let extracted_row = report
-            .predicted_collisions
-            .iter()
-            .find(|c| c.conflict.file_path == normalized_extracted)
-            .expect("expected predicted collision for extracted path");
-        assert!(
-            (extracted_row.confidence - 1.0).abs() < f32::EPSILON,
-            "extracted-path confidence should be 1.0, got {}",
-            extracted_row.confidence
-        );
+        // predicted_collisions covers both holders, both at 1.0.
+        for path in [extracted_path, hinted_path] {
+            let row = collision_at(&predicted, path);
+            assert!(
+                (row.confidence - 1.0).abs() < f32::EPSILON,
+                "{path}: confidence should be 1.0, got {}",
+                row.confidence
+            );
+        }
+    }
 
-        let hinted_row = report
-            .predicted_collisions
-            .iter()
-            .find(|c| c.conflict.file_path == normalized_hinted)
-            .expect("expected predicted collision for hinted path");
-        assert!(
-            (hinted_row.confidence - 1.0).abs() < f32::EPSILON,
-            "hinted-path confidence should be 1.0, got {}",
-            hinted_row.confidence
+    /// A hint already among the extracted candidates is not listed twice.
+    #[test]
+    fn union_hinted_does_not_repeat_an_extracted_path() {
+        let extracted = vec![normalize_path("/repo/src/a.rs")];
+        let hinted = vec!["/repo/src/a.rs".to_string(), "/repo/src/b.rs".to_string()];
+        let (candidates, hinted_set) = union_hinted(extracted, Some(&hinted));
+        assert_eq!(
+            candidates,
+            vec![
+                normalize_path("/repo/src/a.rs"),
+                normalize_path("/repo/src/b.rs")
+            ]
         );
-
-        registry.release_all(&holder_extracted).await;
-        registry.release_all(&holder_hinted).await;
+        assert_eq!(hinted_set.len(), 2);
     }
 
     // =========================================================================
@@ -1640,8 +1649,7 @@ mod tests {
     // — a small async helper factored out of `probe_conflicts` so the
     // disabled-setting path doesn't require a live AI provider OR a way to
     // override the global settings singleton. Tests drive the helper
-    // directly. The handler-level integration is covered by the existing
-    // PG-gated tests, which now also assert the new fields are populated.
+    // directly.
     // =========================================================================
 
     #[test]
@@ -1767,7 +1775,7 @@ mod tests {
     // against this shape).
     // =========================================================================
 
-    use crate::executor::file_registry::{normalize_path, FileLockManager};
+    use crate::executor::file_registry::FileLockManager;
     use tokio::sync::broadcast;
 
     /// Mirror of `yield_lock`'s core logic without the `Arc<ApiState>`

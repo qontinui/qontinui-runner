@@ -406,6 +406,9 @@ impl From<crate::auth::TenantScope> for SessionScope {
             crate::auth::TenantScope::Owned(t) => SessionScope::Tenant(t),
             crate::auth::TenantScope::Device => SessionScope::DeviceDefault,
             crate::auth::TenantScope::Unresolved => SessionScope::Unresolved,
+            // The owner is KNOWN (this device just cannot present it); egress
+            // judges whose content this is, so the owner's verdict applies.
+            crate::auth::TenantScope::Unbacked(t) => SessionScope::Tenant(t),
         }
     }
 }

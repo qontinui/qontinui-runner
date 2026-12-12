@@ -1,7 +1,8 @@
 //! The interim host's actuators: everything here writes to a pane, a session
-//! or coord. PR 1 of Phase 40 carries only the dated backstop; the typed exit,
-//! the paste and the remedies arrive in later PRs, and every one of them lives
-//! under this module so the backstop covers them.
+//! or coord. PR 1 of Phase 40 carried only the dated backstop; PR 2 adds the
+//! registry-gated paste ([`paste`]); the typed exit and the remedies arrive in
+//! later PRs, and every one of them lives under this module so the backstop
+//! covers them.
 //!
 //! **Architecture §9.5's dated backstop.** The interim actuators exist only
 //! until build X's own close path ships. [`backstop::verdict`] fails from
@@ -11,3 +12,4 @@
 //! date.
 
 pub mod backstop;
+pub mod paste;

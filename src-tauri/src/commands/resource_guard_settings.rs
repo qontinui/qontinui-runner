@@ -430,7 +430,7 @@ pub(crate) fn save_ci_node_settings_impl(
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
         .collect();
-    // Under `CI_NODE_SETTINGS_WRITE_LOCK`, in ONE closure over the on-disk
+    // Under the process-wide `SETTINGS_WRITE_LOCK`, in ONE closure over the on-disk
     // document (plan `2026-11-22-ci-node-directive-replays-on-connect`, D2):
     // the coord directive's compare-and-write and this stamp cannot interleave
     // in the backend's read-to-write window.
@@ -725,6 +725,46 @@ mod tests {
             let err = save_ci_node_settings_impl(true, Some(n), Vec::new(), 20, None)
                 .expect_err("out-of-range concurrency must not persist");
             assert!(String::from(err).contains("concurrent"), "n={n}");
+        }
+    }
+
+    /// The local form owns four fields and nothing else: a save writes them
+    /// and leaves the persisted convergence grant exactly as it found it on
+    /// disk, whichever way it was set — so an unrelated local save can neither
+    /// revoke a grant nor write back one a directive just revoked.
+    #[test]
+    fn a_local_save_leaves_the_persisted_convergence_grant_alone() {
+        let _amb = crate::test_env::isolated_ambient();
+        for granted in [true, false] {
+            // Seeded through the whole-document writer, NOT the `ci_node`
+            // writer under test.
+            let mut doc = settings::Settings::default();
+            doc.ci_node.canonical_converge = granted;
+            settings::save_settings(&doc).expect("seed the device's grant");
+            assert_eq!(settings::get_ci_node_settings().canonical_converge, granted);
+
+            save_ci_node_settings_impl(
+                true,
+                Some(3),
+                vec![" qontinui/qontinui-runner ".to_string(), "".to_string()],
+                25,
+                None,
+            )
+            .expect("a valid local save persists");
+
+            let after = settings::get_ci_node_settings();
+            assert!(after.enabled, "granted={granted}");
+            assert_eq!(after.max_concurrent_builds, Some(3), "granted={granted}");
+            assert_eq!(
+                after.repo_allowlist,
+                vec!["qontinui/qontinui-runner"],
+                "granted={granted}"
+            );
+            assert_eq!(after.min_free_disk_gb, 25, "granted={granted}");
+            assert_eq!(
+                after.canonical_converge, granted,
+                "a local save must not change the convergence grant"
+            );
         }
     }
 

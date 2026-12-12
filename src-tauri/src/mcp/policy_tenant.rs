@@ -461,6 +461,9 @@ async fn registry_leg(why: &'static str, registry_session: Option<Uuid>) -> Poli
     let joined = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         match crate::session::session_tenant_scope(registry_session) {
             TenantScope::Owned(t) => Some((t, crate::auth::device_holds_usable_binding(&t))),
+            // `session_tenant_scope` is gated: an owner this device cannot
+            // present arrives as `Unbacked`. Still name it, with no credential.
+            TenantScope::Unbacked(t) => Some((t, false)),
             TenantScope::Device | TenantScope::Unresolved => None,
         }
     })

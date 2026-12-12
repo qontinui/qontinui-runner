@@ -128,20 +128,23 @@ pub enum InputWriter {
     /// (`HttpCreateInitialCommand`, NC7-3) and the steward launch. Counts as
     /// the creator's write. `LaunchInitialCommand` maps here too, but has no
     /// producer today: the dashboard's "create with command" types its line
-    /// through `terminal_write`, so it reads [`Self::PaneKeystroke`] — the
-    /// conservative direction (such a pane never reads creator-only).
+    /// through `terminal_write` declared `launch`, so it reads [`Self::Runner`]
+    /// — the conservative direction (such a pane never reads creator-only).
     Creator,
     /// Not input at all: the emulator answering a terminal query (NC7-3).
     NoOne,
     /// Input relayed from a remote end; its provenance rides the caller.
     Relayed,
     /// A runner producer delivering into the pane: a nudge, a coord message,
-    /// an auto-response, an account migration, the wind-down `/exit`, a
+    /// an auto-response, the frontend's auto-approve rule and the launch and
+    /// resume lines it types, an account migration, the wind-down `/exit`, a
     /// worker or transport sender. The wind-down's `/exit` is deliberately
     /// not the creator's: a pane the runner ended is not one its creator
     /// closed.
     Runner,
-    /// The pane's own webview keystrokes (the Tauri `terminal_write` command).
+    /// The pane's own webview input through the Tauri `terminal_write`
+    /// command: its keystrokes, the operator's UI controls, and a write that
+    /// declared no source.
     PaneKeystroke,
     /// A write through an HTTP, proxy or socket door whose writing session
     /// this build does not resolve (Phase 83 resolves it from the peer pid).
@@ -166,10 +169,15 @@ impl InputWriter {
             | PtyWriteCaller::WorkerSession
             | PtyWriteCaller::PtyTransport
             | PtyWriteCaller::ClaudeCliTransport
-            | PtyWriteCaller::GracefulExit => Self::Runner,
-            PtyWriteCaller::TauriTerminalWrite => Self::PaneKeystroke,
+            | PtyWriteCaller::GracefulExit
+            | PtyWriteCaller::TauriAutoApprove
+            | PtyWriteCaller::TauriLaunch => Self::Runner,
+            PtyWriteCaller::TauriTerminalWrite
+            | PtyWriteCaller::TauriOperatorAction
+            | PtyWriteCaller::TauriTerminalWriteUnspecified => Self::PaneKeystroke,
             PtyWriteCaller::HttpSubmitPrompt
             | PtyWriteCaller::ReviewNotes
+            | PtyWriteCaller::TauriUiBridgeAction
             | PtyWriteCaller::TauriInvokeProxy
             | PtyWriteCaller::HttpWrite
             | PtyWriteCaller::WebSocketInput => Self::Unresolved,
@@ -926,6 +934,14 @@ mod tests {
     fn any_other_writer_breaks_creator_only() {
         let others = [
             (PtyWriteCaller::TauriTerminalWrite, InputKind::Write),
+            (PtyWriteCaller::TauriOperatorAction, InputKind::Write),
+            (PtyWriteCaller::TauriAutoApprove, InputKind::Write),
+            (PtyWriteCaller::TauriLaunch, InputKind::Write),
+            (PtyWriteCaller::TauriUiBridgeAction, InputKind::Write),
+            (
+                PtyWriteCaller::TauriTerminalWriteUnspecified,
+                InputKind::Write,
+            ),
             (
                 PtyWriteCaller::RemoteTerminalInput(RelayInputProvenance::default()),
                 InputKind::Write,

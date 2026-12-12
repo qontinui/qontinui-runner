@@ -218,7 +218,7 @@ fn mint_gate() -> Result<Uuid, String> {
     mint_tenant(
         crate::session::tenant_pin::resolve_tenant_pin(),
         crate::auth::device_binding_count(),
-        crate::auth::default_binding_tenant(),
+        crate::auth::default_binding_tenant_for_stamping(),
     )
     .ok_or_else(|| {
         "tenant not resolved (unpinned multi-tenant device, or no binding): not minting".to_string()
