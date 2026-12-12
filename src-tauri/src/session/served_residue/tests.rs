@@ -528,3 +528,112 @@ fn oversized_stamped_file_is_not_residue() {
         "{j:?}"
     );
 }
+
+/// The `demo` skill as a runner build embeds it: what the provisioner writes
+/// for a `source=builtin` skill (`fleet_skills::embedded_skills`' shape).
+fn embedded_demo() -> crate::agent_skills::ResolvedSkill {
+    let mut files = qontinui_types::agent_text_units::AgentTextUnitFiles::new();
+    files.insert("SKILL.md".into(), SKILL_BODY.into());
+    files.insert("helper.sh".into(), HELPER.into());
+    files.insert("lib/mod_a.py".into(), PY_HELPER.into());
+    crate::agent_skills::ResolvedSkill {
+        name: "demo".into(),
+        files,
+        source: crate::agent_skills::AgentSkillSource::Builtin,
+    }
+}
+
+/// An end-user box: no workspace root, so no reference checkout of either
+/// provisioner source, but the binary's own embedded skills.
+fn no_checkout_refs() -> ServedRefs {
+    ServedRefs {
+        builtin: vec![embedded_demo()],
+        ..ServedRefs::default()
+    }
+}
+
+/// What the builtin rung writes: a `source=builtin` SKILL.md and the
+/// unstamped helpers byte-for-byte. Nothing else, so only the skill is judged.
+fn provision_builtin(tree: &Path) {
+    write(
+        &tree.join(".claude/skills/demo/SKILL.md"),
+        with_provenance(&skill_canonical("demo"), SKILL_BODY, "builtin", None).as_bytes(),
+    );
+    write(
+        &tree.join(".claude/skills/demo/helper.sh"),
+        HELPER.as_bytes(),
+    );
+    write(
+        &tree.join(".claude/skills/demo/lib/mod_a.py"),
+        PY_HELPER.as_bytes(),
+    );
+}
+
+fn judge_with(tree: &Path, refs: &ServedRefs) -> ChangesJudgement {
+    let status = git(tree, &["status", "--porcelain", "--untracked-files=normal"]);
+    judge_changes(
+        tree,
+        &status,
+        None,
+        refs,
+        &Git::new(Duration::from_secs(30)),
+    )
+}
+
+/// A builtin skill's unstamped helpers, byte-equal to what this binary
+/// provisions, close a no-op tree with NO reference checkout. Without the
+/// embedded comparison each helper inherits `source=builtin`, finds no
+/// qontinui-runner checkout to read the build sha in, and is UNKNOWN — so
+/// every no-op closeout on a box with no checkout was refused.
+#[test]
+fn builtin_helpers_close_with_no_reference_checkout() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    let j = judge_with(&fx.tree, &no_checkout_refs());
+    assert!(j.is_clean(), "{j:?}");
+    assert_eq!(
+        j.residue, 3,
+        "SKILL.md by its stamp, both helpers by bytes: {j:?}"
+    );
+}
+
+/// An edited builtin helper is never residue, even though the binary
+/// provisions that path: the property is the bytes, not the path. Its
+/// untouched sibling still reads residue — that count fails without the
+/// embedded comparison (it would be 1, the stamped SKILL.md alone), and the
+/// cleanliness assert fails under a path-only rule.
+#[test]
+fn edited_builtin_helper_is_not_residue() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    std::fs::write(
+        fx.tree.join(".claude/skills/demo/helper.sh"),
+        "#!/bin/sh\necho changed\n",
+    )
+    .unwrap();
+    let j = judge_with(&fx.tree, &no_checkout_refs());
+    assert!(!j.is_clean(), "{j:?}");
+    let why = j.uncommitted.or(j.unknown).expect("not clean");
+    assert!(why.contains(".claude/skills/demo/helper.sh"), "{why}");
+    assert_eq!(j.residue, 2, "{why}");
+}
+
+/// A file the session added inside a builtin skill, at a path this binary
+/// does not provision, is never residue — the false-clean vector a "the skill
+/// is the runner's, so is everything in it" rule would open. The provisioned
+/// helpers beside it still read residue (2 + SKILL.md), which fails without
+/// the embedded comparison.
+#[test]
+fn session_added_file_in_a_builtin_skill_is_not_residue() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    write(
+        &fx.tree.join(".claude/skills/demo/new.sh"),
+        b"#!/bin/sh\necho mine\n",
+    );
+    let j = judge_with(&fx.tree, &no_checkout_refs());
+    assert!(!j.is_clean(), "{j:?}");
+    let why = j.uncommitted.or(j.unknown).expect("not clean");
+    assert!(why.contains(".claude/skills/demo/new.sh"), "{why}");
+    assert_eq!(j.residue, 3, "{why}");
+}
