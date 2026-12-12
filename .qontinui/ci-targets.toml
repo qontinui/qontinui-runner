@@ -117,7 +117,7 @@ global = [
 # embedded), the Windows PS 5.1 contract smokes and the CI-integrity guard.
 # Whole tree: the vite build's Tailwind scan (header). Known reads beyond
 # the scan, for when that is bounded: src/**, src-tauri/**, crates/**,
-# vendor/**, icons/**, specs/**, examples/**, atlas/**, scripts/**, tests/**,
+# vendor/**, icons/**, specs/**, examples/**, atlas/**, scripts/**,
 # python-bridge/**, python/**, .github/workflows/** (workflow_paths_
 # self_inclusion.rs), docs/runner-config-layers.md, docs/workspace-
 # assumptions.{json,md} and docs/workspace-assumptions.dispositions.toml
@@ -192,9 +192,9 @@ observes = [
 ]
 
 [[targets]]
-# security: cargo audit over Cargo.lock, pnpm audit (non-gating) — both global.
+# security: cargo audit over Cargo.lock — global.
 name = "security"
-observes = ["Cargo.lock", "pnpm-lock.yaml"]
+observes = ["Cargo.lock"]
 
 [[targets]]
 # route: runner-pool routing for the test job.
