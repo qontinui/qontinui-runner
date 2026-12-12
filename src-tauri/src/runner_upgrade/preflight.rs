@@ -1942,7 +1942,7 @@ pub(crate) mod tests {
             undecided: Vec::new(),
         };
         let records = vec![rec(held_session, "pane-1"), rec(loose_session, "t-2")];
-        let t = terminal_plane_from(&report, &records, 1000);
+        let t = terminal_plane_from(&report, &records, &std::collections::HashMap::new(), 1000);
         let h = headless_plane_from(&report);
         let hp = holder_plane_from(&report);
         let a = AiPlane {
@@ -1956,6 +1956,8 @@ pub(crate) mod tests {
                 state: "running".into(),
                 terminal_id: None,
                 title: None,
+                conversation_label: None,
+                activity_title: None,
             }],
             processes: vec![],
         };
