@@ -258,6 +258,7 @@ _No hits._
 | `src/accessibility/mod.rs` | `window_class_for_target` | `cfg(windows)-only fn 'window_class_for_target' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/agent_skills/self_path.rs` | `const INTERPRETERS` | `const INTERPRETERS: &str = "bash\|sh\|pwsh\|powershell\|python3\|python\|node";` | 1 | unreviewed |
 | `src/agent_skills/self_path.rs` | `const SCRIPT_SUFFIXES` | `const SCRIPT_SUFFIXES: &[&str] = &[".sh", ".ps1", ".py", ".mjs", ".cjs", ".js"];` | 1 | unreviewed |
+| `src/ai_provider/claude_cli.rs` | `cmd_s_c_line` | `refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \` | 1 | fallback_correct — Builds the 'cmd.exe /d /s /c' line for the one-shot 'claude --print' (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there. |
 | `src/ai_provider/claude_cli.rs` | `run_claude_cli_with_file` | `crate::process_helpers::no_window("powershell.exe").args([` | 1 | unreviewed |
 | `src/ai_provider/pi_cli.rs` | `run_pi_cli_in_dir` | `pi prompt is {} chars — too long for the cmd.exe argv limit — and \` | 1 | unreviewed |
 | `src/capability_manifest.rs` | `render_manifest_doc` | `--capability-manifest-doc > docs/runner-capabilities.md'. NOT from PowerShell, \` | 1 | unreviewed |
