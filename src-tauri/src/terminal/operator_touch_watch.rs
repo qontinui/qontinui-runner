@@ -184,11 +184,26 @@ pub fn scan_idle_touches_once() {
     // for an orphan of a terminal the snapshot predates.
     let open_touch_terminals = registry.coord_sync().open_touches().terminal_ids();
 
+    // A holder-adopted pane keeps its terminal id across a restart, and the
+    // boot sweep adopts it on a thread of its own, possibly after this tick.
+    // What the sweep may still adopt is read BEFORE the live snapshot, the same
+    // discipline as the candidates above: a pane the sweep has finished with by
+    // the time of this read is already in the snapshot (the adoption inserts
+    // the terminal before it releases its hold).
+    let sweep = crate::terminal::holder_boot_sweep::sweep_status(std::time::Duration::ZERO);
+    let adoption_pending: std::collections::HashSet<String> = open_touch_terminals
+        .iter()
+        .filter(|t| crate::terminal::holder_boot_sweep::adoption_pending(t.as_str()))
+        .cloned()
+        .collect();
+
     let sessions = tm.sessions_snapshot();
 
     // A remembered open whose terminal is gone (removed, exited, or minted by
-    // a previous process — terminal ids are fresh per process, so this is
-    // also the startup recovery) is closed `abandoned`.
+    // a previous process — a created terminal's id is fresh per process, so
+    // this is also the startup recovery) is closed `abandoned`. A pane the
+    // boot sweep may still adopt is live, not an orphan: the lifecycle poll
+    // holds such a pane the same way (`held || adoption_pending`).
     {
         let alive: std::collections::HashSet<&str> = sessions
             .iter()
@@ -198,7 +213,7 @@ pub fn scan_idle_touches_once() {
         crate::session::operator_touch_close::close_orphaned(
             &registry,
             &open_touch_terminals,
-            |tid| alive.contains(tid),
+            |tid| alive.contains(tid) || adoption_may_be_pending(tid, &sweep, &adoption_pending),
         );
     }
 
@@ -245,12 +260,18 @@ pub fn scan_idle_touches_once() {
         // the idle episode this latch fired for. An input that answered it
         // already took its open; whatever is left closes `self_resolved`, and
         // the latch is released.
+        // Read before the latch map is locked: the two locks are never nested.
+        let holds_reloaded_idle_open = registry
+            .coord_sync()
+            .open_touches()
+            .holds_reloaded_idle_open(&tid);
         let episode_ended = {
             let mut guard = LAST_SETTLED_SINCE_MS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let map = guard.get_or_insert_with(HashMap::new);
             let mut latch = map.get(&tid).copied();
+            seed_latch_for_reloaded_open(&mut latch, holds_reloaded_idle_open, &state);
             let ended = idle_episode_step(&mut latch, &state);
             match latch {
                 Some(l) => map.insert(tid.clone(), l),
@@ -436,6 +457,57 @@ fn idle_episode_step(
             false
         }
     }
+}
+
+/// May the PTY-holder boot sweep still adopt a pane under `tid`? True while
+/// the sweep is running and its census is not in (any pane may be a holder
+/// pane then), while the census lists `tid` as held, and while `tid`'s
+/// adoption is pending or retrying (`pending`, read from
+/// `holder_boot_sweep::adoption_pending`). A pane in that state is live to the
+/// orphan close even though the terminal snapshot does not hold it yet. Pure.
+fn adoption_may_be_pending(
+    tid: &str,
+    sweep: &crate::terminal::holder_boot_sweep::SweepStatus,
+    pending: &std::collections::HashSet<String>,
+) -> bool {
+    let census_not_in = !sweep.settled && sweep.held.is_none();
+    census_not_in
+        || sweep
+            .held
+            .as_ref()
+            .is_some_and(|held| held.iter().any(|id| id == tid))
+        || pending.contains(tid)
+}
+
+/// Give a terminal that holds a RELOADED idle open (loaded from disk by a
+/// later process) the fired-episode latch that open would have had. The latch
+/// map is per process, so after a restart a pane that is still live — a
+/// holder-adopted pane keeps its terminal id — has an open and no latch, and
+/// [`idle_episode_step`] returns `false` forever without one: the open would
+/// never see its wait end, would suppress every new idle touch for the pane
+/// ([`should_fire_idle_touch`]), and would finally be closed `answered`/`human`
+/// by whatever keystroke arrives next, hours after the agent resumed on its
+/// own. The seeded latch carries the episode's `since_ms` while the pane still
+/// reads `Idle`, and a value no episode can equal otherwise, so the ordinary
+/// two-Busy-tick end applies and the open closes `self_resolved`. No-op when a
+/// latch already exists. Pure.
+fn seed_latch_for_reloaded_open(
+    latch: &mut Option<FiredLatch>,
+    holds_reloaded_idle_open: bool,
+    state: &qontinui_runner_lib::wind_down::GridIdle,
+) {
+    use qontinui_runner_lib::wind_down::GridIdle;
+    if latch.is_some() || !holds_reloaded_idle_open {
+        return;
+    }
+    let since_ms = match state {
+        GridIdle::Idle { since_ms } => *since_ms,
+        GridIdle::Busy | GridIdle::Unknown => i64::MIN,
+    };
+    *latch = Some(FiredLatch {
+        since_ms,
+        busy_ticks: 0,
+    });
 }
 
 /// Should this tick emit a new `idle_at_prompt` touch for an idle episode
@@ -734,6 +806,176 @@ mod tests {
         );
     }
 
+    fn reloaded_idle_open(sid: uuid::Uuid) -> crate::session::operator_touch_close::OpenTouch {
+        let mut open = idle_open(sid);
+        open.reloaded = true;
+        open
+    }
+
+    /// A holder-adopted pane keeps its terminal id across a restart, so its
+    /// reloaded open meets a live pane with no latch. Without the seed
+    /// `idle_episode_step` never ends it (review finding, 2026-12-13): it
+    /// would suppress every new idle touch and finally close `answered` on the
+    /// next keystroke, however long ago the agent resumed on its own.
+    #[test]
+    fn a_reloaded_idle_open_on_a_live_pane_ends_after_two_busy_ticks_as_self_resolved() {
+        use crate::session::operator_touch_close::{
+            idle_episode_end_closes, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        use qontinui_runner_lib::wind_down::GridIdle;
+        let store = OpenTouchStore::in_memory();
+        store
+            .remember(reloaded_idle_open(uuid::Uuid::new_v4()))
+            .unwrap();
+        let holds = store.holds_reloaded_idle_open("t1");
+        assert!(holds);
+
+        let mut latch = None;
+        // The pane resumed work while the runner was down: Busy on the first
+        // tick of the new process.
+        seed_latch_for_reloaded_open(&mut latch, holds, &GridIdle::Busy);
+        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        // The seed is once per episode: the next tick finds the latch in place.
+        seed_latch_for_reloaded_open(&mut latch, holds, &GridIdle::Busy);
+        assert!(
+            idle_episode_step(&mut latch, &GridIdle::Busy),
+            "two consecutive Busy ticks end the reloaded episode like any other"
+        );
+        let closes = idle_episode_end_closes(&store, "t1");
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].resolution, Resolution::SelfResolved);
+        assert_eq!(closes[0].actor_class, Some(CloseActorClass::None));
+    }
+
+    /// The same pane still waiting: no early close, and the repaint-proof
+    /// suppression still holds, so a restart does not turn one wait into two
+    /// touches either.
+    #[test]
+    fn a_reloaded_idle_open_on_a_pane_still_waiting_is_neither_ended_nor_refired() {
+        use crate::session::operator_touch_close::OpenTouchStore;
+        use qontinui_runner_lib::wind_down::GridIdle;
+        let store = OpenTouchStore::in_memory();
+        store
+            .remember(reloaded_idle_open(uuid::Uuid::new_v4()))
+            .unwrap();
+        let holds = store.holds_reloaded_idle_open("t1");
+        let idle = GridIdle::Idle { since_ms: 5_000 };
+
+        let mut latch = None;
+        seed_latch_for_reloaded_open(&mut latch, holds, &idle);
+        assert_eq!(latch, fired(5_000));
+        assert!(!idle_episode_step(&mut latch, &idle));
+        assert!(!should_fire_idle_touch(
+            latch,
+            70_000,
+            store.holds_live_idle_open("t1")
+        ));
+        // A single Busy frame between idle readings is a redraw, not an end.
+        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &idle));
+        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+    }
+
+    #[test]
+    fn the_seed_needs_a_reloaded_idle_open_and_never_replaces_a_latch() {
+        use crate::session::operator_touch_close::OpenTouchStore;
+        use qontinui_runner_lib::wind_down::GridIdle;
+        let idle = GridIdle::Idle { since_ms: 5_000 };
+
+        let mut none = None;
+        seed_latch_for_reloaded_open(&mut none, false, &idle);
+        assert_eq!(none, None, "no reloaded open, nothing to latch");
+
+        let mut present = fired(100);
+        seed_latch_for_reloaded_open(&mut present, true, &idle);
+        assert_eq!(present, fired(100), "an existing latch is never replaced");
+
+        // The store predicate: only a RELOADED IDLE open, on that terminal.
+        let sid = uuid::Uuid::new_v4();
+        let live = OpenTouchStore::in_memory();
+        live.remember(idle_open(sid)).unwrap();
+        assert!(
+            !live.holds_reloaded_idle_open("t1"),
+            "an open this process made has its own latch"
+        );
+        let reloaded = OpenTouchStore::in_memory();
+        reloaded.remember(reloaded_idle_open(sid)).unwrap();
+        assert!(reloaded.holds_reloaded_idle_open("t1"));
+        assert!(!reloaded.holds_reloaded_idle_open("t2"), "another terminal");
+        let permission = OpenTouchStore::in_memory();
+        let mut prompt = reloaded_idle_open(sid);
+        prompt.kind = crate::session::operator_touch::KIND_PERMISSION_PROMPT.to_string();
+        prompt.idempotency_key = crate::session::operator_touch::idempotency_key(
+            sid,
+            crate::session::operator_touch::KIND_PERMISSION_PROMPT,
+            60,
+        );
+        permission.remember(prompt).unwrap();
+        assert!(
+            !permission.holds_reloaded_idle_open("t1"),
+            "a permission prompt has no idle episode to end"
+        );
+    }
+
+    /// The orphan close must not close an open whose pane the boot sweep is
+    /// about to adopt: before the census is in (any pane may be a holder pane),
+    /// while the census lists it as held, and while its adoption is pending.
+    #[test]
+    fn a_pane_the_boot_sweep_may_still_adopt_is_not_an_orphan() {
+        use crate::terminal::holder_boot_sweep::SweepStatus;
+        use std::collections::HashSet;
+        let none: HashSet<String> = HashSet::new();
+
+        // Sweep running, census not in: everything may be adopted.
+        let census_pending = SweepStatus {
+            settled: false,
+            held: None,
+        };
+        assert!(adoption_may_be_pending("t1", &census_pending, &none));
+
+        // Census in: only the held panes.
+        let census_in = SweepStatus {
+            settled: false,
+            held: Some(vec!["t1".to_string()]),
+        };
+        assert!(adoption_may_be_pending("t1", &census_in, &none));
+        assert!(!adoption_may_be_pending("t2", &census_in, &none));
+
+        // Settled (or never started): nothing is held, so a missing terminal
+        // IS an orphan — unless its adoption is still retrying.
+        let settled = SweepStatus {
+            settled: true,
+            held: Some(Vec::new()),
+        };
+        assert!(!adoption_may_be_pending("t1", &settled, &none));
+        let retrying: HashSet<String> = ["t1".to_string()].into_iter().collect();
+        assert!(adoption_may_be_pending("t1", &settled, &retrying));
+        assert!(!adoption_may_be_pending("t2", &settled, &retrying));
+    }
+
+    /// A reloaded open whose close already failed is retried by the backstop
+    /// (a new idle touch's `close_idle_episode`), not by the seeded latch: its
+    /// wait has ended, so seeding it would stamp a genuinely new wait's
+    /// `since_ms` and suppress the touch that carries the retry.
+    #[test]
+    fn a_reloaded_open_with_a_failed_close_is_not_seeded() {
+        use crate::session::operator_touch_close::{
+            CloseActorClass, FailedClose, OpenTouchStore, Resolution,
+        };
+        let store = OpenTouchStore::in_memory();
+        let mut open = reloaded_idle_open(uuid::Uuid::new_v4());
+        open.failed_close = Some(FailedClose {
+            resolution: Resolution::Answered,
+            actor_class: Some(CloseActorClass::Human),
+        });
+        store.remember(open).unwrap();
+        assert!(!store.holds_reloaded_idle_open("t1"));
+        assert!(
+            !store.holds_live_idle_open("t1"),
+            "and it does not suppress the new touch whose backstop retries it"
+        );
+    }
+
     /// SOURCE GUARD: the tick is the only production caller of the orphan
     /// close, the episode-end close and its backstop, and it needs a Tauri
     /// app to run — so deleting a call would otherwise pass every test.
@@ -751,6 +993,34 @@ mod tests {
         assert!(tick.contains("operator_touch_close::close_orphaned("));
         assert!(tick.contains("idle_episode_step(&mut latch, &state)"));
         assert!(tick.contains("should_fire_idle_touch(latch, since_ms, holds_live_open)"));
+        // A holder-adopted pane keeps its terminal id across a restart: its
+        // pending adoption is live to the orphan close, and its reloaded open
+        // gets the latch that lets its wait end.
+        assert!(
+            tick.contains("|tid| alive.contains(tid) || adoption_may_be_pending(tid, &sweep, &adoption_pending)"),
+            "a pane the boot sweep may still adopt must not be closed `abandoned`"
+        );
+        assert!(
+            tick.contains("holder_boot_sweep::adoption_pending(t.as_str())"),
+            "the pending set comes from the sweep's own predicate"
+        );
+        assert!(
+            tick.find("holder_boot_sweep::sweep_status(").unwrap()
+                < tick.find("tm.sessions_snapshot()").unwrap()
+                && tick.find("holder_boot_sweep::adoption_pending(").unwrap()
+                    < tick.find("tm.sessions_snapshot()").unwrap(),
+            "what the sweep may still adopt is read BEFORE the live snapshot"
+        );
+        assert!(
+            tick.contains(".holds_reloaded_idle_open(&tid)"),
+            "the seed's input is the store's own predicate"
+        );
+        assert!(
+            tick.find("seed_latch_for_reloaded_open(&mut latch, holds_reloaded_idle_open, &state)")
+                .unwrap()
+                < tick.find("idle_episode_step(&mut latch, &state)").unwrap(),
+            "the seed runs before the episode step reads the latch"
+        );
         assert!(
             tick.find("should_fire_idle_touch(").unwrap()
                 < tick

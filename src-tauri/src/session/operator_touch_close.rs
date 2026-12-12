@@ -26,7 +26,7 @@
 //!
 //! A crash BETWEEN that persist and the append leaves an open on disk that
 //! was never appended. The restart closes it `abandoned` like any reloaded
-//! open, and because the close carries its open (D1) coord inserts the open
+//! open whose terminal did not survive, and because the close carries its open (D1) coord inserts the open
 //! with it. Acceptable: the touch was really observed — only its own open row
 //! was lost — and the record is honest about how it ended. A touch a
 //! close signal has taken stays in the persisted file until its close is
@@ -48,7 +48,7 @@
 //! | …from an `unknown` door | `answered` | `unknown` |
 //! | …from an automated door | `self_resolved` | `none` |
 //! | the idle episode ends with no input (the agent resumed by itself — a task completion, a monitor, a wakeup) | `self_resolved` | `none` |
-//! | the terminal dies (or is gone after a restart) | `abandoned` | — |
+//! | the terminal dies (or did not survive a restart) | `abandoned` | — |
 //!
 //! The episode-end row applies to `idle_at_prompt` only and is observed by the
 //! idle watcher (`operator_touch_watch`): its per-terminal latch sees the pane
@@ -129,9 +129,15 @@
 //! provisional stamp.
 //!
 //! An open RELOADED from disk after a restart has no observable end: the
-//! process that could have seen it end is gone, and its terminal with it.
-//! Such a touch is closed `abandoned` WITHOUT `observed_wait_ms` — a duration
-//! that silently included the runner's downtime would be a fabricated wait.
+//! process that could have seen it end is gone. Whatever closes it — however
+//! it ends — carries NO `observed_wait_ms`: a duration that silently included
+//! the runner's downtime would be a fabricated wait. Usually its terminal went
+//! with that process and it is closed `abandoned`. A holder-adopted pane is the
+//! exception — it keeps its terminal id — so a reloaded idle open on a pane
+//! that is still live ends like any other idle open (an input closes it
+//! `answered`, two Busy ticks `self_resolved`); a reloaded `permission_prompt`
+//! open on such a pane has no episode to end and waits for an input or the
+//! pane's death.
 //!
 //! ## Kill switch
 //!
@@ -330,8 +336,9 @@ const STORE_FILE_VERSION: u32 = 1;
 /// A touch a close signal has TAKEN moves to `in_flight` until its close is
 /// durably appended ([`Self::settle`]) or fails ([`Self::put_back`]). The file
 /// is written from `open ∪ in_flight`, so a crash between the take and the
-/// append loses neither the open nor its close — the restart closes it
-/// `abandoned` instead.
+/// append loses neither the open nor its close — the restart reloads it and
+/// closes it by whatever signal reaches it first (`abandoned` when its terminal
+/// did not survive the restart).
 #[derive(Debug)]
 pub struct OpenTouchStore {
     /// `None` = in-memory only (no outbox path to sit beside).
@@ -610,6 +617,26 @@ impl OpenTouchStore {
         self.lock().open.values().any(|t| {
             t.terminal_id == terminal_id
                 && t.kind == KIND_IDLE_AT_PROMPT
+                && t.failed_close.is_none()
+        })
+    }
+
+    /// Does `terminal_id` hold an `idle_at_prompt` open that a LATER process
+    /// loaded from disk ([`OpenTouch::reloaded`]) and whose wait is still
+    /// live? The per-process fired-episode latch did not survive that restart,
+    /// so on a pane that is still live (a holder-adopted pane keeps its
+    /// terminal id across a restart) nothing would ever observe the end of the
+    /// wait; the idle watcher seeds the latch from this so the ordinary
+    /// two-Busy-tick episode end applies. An open carrying a failed close's
+    /// words is excluded, exactly as in [`Self::holds_live_idle_open`]: its
+    /// wait has already ended, and the next new idle touch's backstop retries
+    /// it — seeding it would stamp a genuinely new wait's `since_ms` and
+    /// suppress that touch.
+    pub fn holds_reloaded_idle_open(&self, terminal_id: &str) -> bool {
+        self.lock().open.values().any(|t| {
+            t.terminal_id == terminal_id
+                && t.kind == KIND_IDLE_AT_PROMPT
+                && t.reloaded
                 && t.failed_close.is_none()
         })
     }
@@ -1106,11 +1133,16 @@ pub fn orphan_closes(
 /// failed-close words override, see [`orphan_closes`]). Runs on the
 /// grid-scan tick (`operator_touch_watch::scan_idle_touches_once`), so it is
 /// both the runtime death path (a pane that exited, or was removed) and the
-/// startup recovery: terminal ids are minted fresh per process
-/// (`TerminalManager::create`), so on the first tick after a restart no
-/// remembered open has a live terminal, and each is closed `abandoned`
-/// without a wait (see the module docs). Synchronous — the tick already runs
-/// on a blocking thread.
+/// startup recovery: a terminal minted by `TerminalManager::create` gets a
+/// fresh id per process, so on the first tick after a restart its remembered
+/// open has no live terminal and is closed `abandoned` without a wait (see the
+/// module docs). A holder-adopted pane is the exception — it keeps its
+/// terminal id across the restart (`TerminalManager::adopt_holder_pane`), and
+/// the adoption can land after the first tick — so the tick counts a pane
+/// whose adoption is still pending as live (`is_live`), and its reloaded open
+/// is ended by the idle watcher's episode latch instead
+/// ([`OpenTouchStore::holds_reloaded_idle_open`]). Synchronous — the tick
+/// already runs on a blocking thread.
 pub fn close_orphaned(
     registry: &SessionRegistry,
     candidates: &[String],
