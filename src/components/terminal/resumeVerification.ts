@@ -397,7 +397,10 @@ export interface TypeAndVerifyOptions extends HandshakeWaitOptions {
   /** Delay between typing and the first probe, and before a retry retype. */
   settleMs?: number;
   /**
-   * Injectable writer (tests); defaults to {@link writeWhenReady}.
+   * Injectable writer (tests); defaults to {@link writeWhenReady} declaring
+   * the `launch` source: every line this loop types — the resume command, a
+   * picker answer, a line clear — is the runner restoring a pane, never a
+   * person at the keyboard.
    *
    * Resolving a {@link TerminalWriteResult} is what lets this loop tell a
    * write that reached the PTY from one refused with `TERMINAL_EXITED` /
@@ -475,7 +478,8 @@ export async function typeResumeAndVerify(
   const {
     attempts = 2,
     settleMs = 500,
-    write = writeWhenReady,
+    write = (refs: TerminalRefsMap, tab: string, text: string) =>
+      writeWhenReady(refs, tab, text, "launch"),
     pickerAnswer,
     onProbe,
     onWriteFailure,

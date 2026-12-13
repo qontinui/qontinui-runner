@@ -222,23 +222,48 @@ impl PgDb {
                 _ => 1.0,
             };
 
-            scored.push(ScoredKnowledge {
-                knowledge_id: id,
+            scored.push(scored_knowledge(
+                id,
                 content,
                 category,
-                relevance_score: effectiveness_weight * recency_weight * velocity_factor,
                 effectiveness_weight,
                 recency_weight,
                 velocity_factor,
-            });
+            ));
         }
 
-        scored.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        scored.truncate(limit as usize);
-        Ok(scored)
+        Ok(rank_scored(scored, limit))
     }
+}
+
+/// One ranked entry: its relevance is the product of its three weights.
+pub(super) fn scored_knowledge(
+    knowledge_id: String,
+    content: String,
+    category: String,
+    effectiveness_weight: f64,
+    recency_weight: f64,
+    velocity_factor: f64,
+) -> ScoredKnowledge {
+    ScoredKnowledge {
+        knowledge_id,
+        content,
+        category,
+        relevance_score: effectiveness_weight * recency_weight * velocity_factor,
+        effectiveness_weight,
+        recency_weight,
+        velocity_factor,
+    }
+}
+
+/// Most relevant first, then the first `limit`: the limit is applied AFTER
+/// the ranking, never to the rows in the order the query returned them.
+pub(super) fn rank_scored(mut scored: Vec<ScoredKnowledge>, limit: u32) -> Vec<ScoredKnowledge> {
+    scored.sort_by(|a, b| {
+        b.relevance_score
+            .partial_cmp(&a.relevance_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored.truncate(limit as usize);
+    scored
 }

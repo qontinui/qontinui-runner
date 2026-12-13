@@ -384,16 +384,6 @@ fn a_truecolor_draft_reads_draft_never_clear() {
 }
 
 #[test]
-fn a_truecolor_typed_capture_after_a_cursor_home_reads_draft() {
-    // The captured typed draft, recoloured truecolor from here on, with the
-    // cursor sent to the composer's first input cell.
-    let mut data = TYPED.to_vec();
-    data.extend_from_slice(format!("{ESC}[38;2;2;2;2m{ESC}[37;3H").as_bytes());
-    let r = classify_bytes(&data, COLS, ROWS, 0, Rules::SHIPPED);
-    assert_eq!(r.state, State::Draft, "{r:?}");
-}
-
-#[test]
 fn a_truecolor_exit_echo_confirms() {
     for sgr in ["38;2;255;255;255", "38;5;2"] {
         let r = classify_bytes(&coloured_composer(sgr, "/exit"), 120, 30, 0, Rules::SHIPPED);

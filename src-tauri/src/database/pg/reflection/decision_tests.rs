@@ -1,6 +1,6 @@
 //! A2-D3's decision, one literal fixture per arm, DB-free (plan
 //! 2026-11-06-a-product-workflow-verification-with-nothing-to-check-never-reports-passed,
-//! Phase 4). The `#[ignore]`d round-trips in `tests` drive the same arms
+//! Phase 4). The round-trips in `tests` drive the same arms
 //! through `evaluate_pending_fixes` against real `timestamptz` rows.
 use super::*;
 

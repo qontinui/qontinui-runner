@@ -13,6 +13,10 @@
 #       /control/component/:id -- mounts its own `settings-panel` fixture via
 #       activate-tab and FAILS (never SKIPs) when the annotation is absent
 #   3.  /control/element/:id/expect returns 422 on timeout
+#   5.  /control/batch-execute runs a `componentAction` step instead of
+#       answering "Unknown step type", and refuses one that carries a `tabId`
+#       of its own (read from the step's own answer: the route answers 200 for
+#       a batch that ran, so its status cannot say)
 #
 # Two launch modes:
 #
@@ -289,6 +293,11 @@ $SKIP_ROUTES = @{
 # longer declares -- is refused before any probe, -DryRun included.
 # ---------------------------------------------------------------------------
 $SDK_AHEAD_ROUTES = @{
+    # ui-bridge 0.57.0 declares element/component capture; the runner has not
+    # wired either handler. Mirrors sdk_only_baseline in
+    # src-tauri/src/mcp/ui_bridge/mod.rs. Delete both when the handlers land.
+    "GET /control/element/:id/capture"       = "SDK declares it (0.57.0); the runner has not wired the handler"
+    "GET /control/component/:id/capture"     = "SDK declares it (0.57.0); the runner has not wired the handler"
 }
 
 # ---------------------------------------------------------------------------
@@ -388,9 +397,14 @@ $BODY_FIXTURES = @{
     "POST /control/error-baselines/capture"   = '{"name":"smoke"}'
     "POST /control/error-baselines/compare"   = '{"name":"smoke"}'
     "POST /design/element/:id/state-styles"   = '{"states":[]}'
-    "POST /design/responsive"                 = '{"viewports":[]}'
+    # `{}` takes the default viewports. An empty `viewports` list is refused by
+    # ui-bridge's shared design runtime with INVALID_REQUEST (HTTP 400), so it
+    # would probe only the refusal.
+    "POST /design/responsive"                 = '{}'
     "POST /control/viewport-constraints"      = '{"width":1024,"height":768}'
     "POST /design/style-guide/load"           = '{"guide":{}}'
+    "POST /design/style-guide/infer"          = '{}'
+    "POST /design/tokens/drift"               = '{"customProperties":{"--smoke":"1px"}}'
     "POST /control/fill"                      = '{"fields":{}}'
     "POST /control/forms/diff"                = '{}'
     "POST /control/clipboard"                 = '{"text":"smoke"}'
@@ -410,7 +424,14 @@ $BODY_FIXTURES = @{
     # into something this probe can see at all. The step itself fails --
     # `dummy-id` is not registered -- and the handler still answers 200, which
     # is the pass condition here.
-    "POST /control/batch-execute"             = '{"actions":[{"type":"action","elementId":"dummy-id","action":"click"}]}'
+    #
+    # A `componentAction` step rides in the same body, after the element step,
+    # which is why `stop_on_error` is false: the dummy element's failure must not
+    # end the loop before the second step runs. The twin answered that step
+    # `Unknown step type: componentAction` INSIDE a 200, so this status-only walk
+    # could not tell a recognised step from an unrecognised one; Probe 5 below
+    # reads the step's own answer.
+    "POST /control/batch-execute"             = '{"actions":[{"type":"action","elementId":"dummy-id","action":"click"},{"type":"componentAction","componentId":"dummy-component","actionId":"dummy-action"}],"stop_on_error":false}'
     "POST /control/page/click-by-text"        = '{"text":"smoke"}'
     "POST /control/page/click-by-selector"    = '{"selector":"#smoke"}'
     "POST /control/page/type-into"            = '{"selector":"#smoke","text":"x"}'
@@ -1508,6 +1529,85 @@ try {
         }
     } catch {
         Record "FAIL" "POST" "/vision/capture (shape)" "exception: $($_.Exception.Message)"
+        $exitCode = 1
+    }
+
+    # Probe 5: /control/batch-execute understands a `componentAction` step.
+    # The route answers 200 for a batch that RAN, whatever its steps said, so the
+    # route walk above is green whether or not the step is understood: the twin's
+    # `unknown =>` arm used to answer it `Unknown step type: componentAction`
+    # inside that same 200, which contradicts ui-bridge core's `controlBatch`
+    # (one body has to work on either surface). This probe reads each STEP's own
+    # answer out of the body. Three steps, `stop_on_error` false so all run:
+    #   [0] names a component that is not registered. It must FAIL, because there
+    #       is nothing to run, but with a dispatch or component refusal, never
+    #       with the grammar's "Unknown step type", and its result is the arm's
+    #       own: `type: componentAction` (the `unknown =>` arm sets no `type`).
+    #   [1] names no component. The twin refuses it before dispatching anything,
+    #       as that step, with ui-bridge core's code `UB-VALIDATION-ERROR` and
+    #       `failureDetails.errorCode` INVALID_REQUEST -- an answer that exists
+    #       only if the arm itself ran.
+    #   [2] carries a `tabId` of its own. A step runs in the tab its batch was
+    #       sent to, so the twin refuses it the same way -- as that step, never
+    #       run -- and names the key. Dropping the key instead would run the
+    #       action in the batch's own tab and report success.
+    $stepProbeName = "/control/batch-execute (componentAction step)"
+    try {
+        $body = '{"actions":[{"type":"componentAction","componentId":"smoke-no-such-component","actionId":"smoke-no-such-action"},{"type":"componentAction","actionId":"smoke-no-such-action"},{"type":"componentAction","componentId":"smoke-no-such-component","actionId":"smoke-no-such-action","tabId":"smoke-tab"}],"stop_on_error":false}'
+        # 30s: the unregistered component is dispatched to the webview, and an
+        # unanswered dispatch waits out the UI Bridge IPC timeout (10s by default).
+        $batchRes = Invoke-Probe -Method "POST" -Url "$runnerBase/control/batch-execute" -Body $body -TimeoutSec 30
+        if ($batchRes[0] -eq 404) {
+            Record "FAIL" "POST" $stepProbeName "404 -- route not registered"
+            $exitCode = 1
+        } elseif ($batchRes[0] -ne 200) {
+            Record "FAIL" "POST" $stepProbeName "$($batchRes[0]) -- expected 200 (a batch that ran)"
+            $exitCode = 1
+        } else {
+            $obj = $batchRes[1] | ConvertFrom-Json
+            $stepResults = @($obj.data.results)
+            $errs = @()
+            if ($stepResults.Count -ne 3) {
+                $errs += "expected 3 step results, got $($stepResults.Count)"
+            } else {
+                foreach ($i in 0..2) {
+                    if ("$($stepResults[$i].error)" -match 'Unknown step type') {
+                        $errs += "step $i answered '$($stepResults[$i].error)' -- the twin does not know the step"
+                    }
+                }
+                if ("$($stepResults[0].type)" -ne 'componentAction') {
+                    $errs += "step 0 carried type '$($stepResults[0].type)', expected componentAction (the arm's own result)"
+                }
+                $nameless = $stepResults[1]
+                if ($nameless.success -ne $false) {
+                    $errs += "step 1 (no componentId) reported success=$($nameless.success), expected false"
+                } elseif ("$($nameless.code)" -ne 'UB-VALIDATION-ERROR') {
+                    $errs += "step 1 (no componentId) was not refused with code UB-VALIDATION-ERROR: code='$($nameless.code)' error='$($nameless.error)'"
+                } elseif ("$($nameless.data.failureDetails.errorCode)" -ne 'INVALID_REQUEST') {
+                    $errs += "step 1 (no componentId) answered failureDetails.errorCode '$($nameless.data.failureDetails.errorCode)', expected INVALID_REQUEST"
+                } elseif ("$($nameless.error)" -notmatch '"componentId" is missing') {
+                    $errs += "step 1 (no componentId) did not say which id is missing: '$($nameless.error)'"
+                }
+                $tabbed = $stepResults[2]
+                if ($tabbed.success -ne $false) {
+                    $errs += "step 2 (a tabId of its own) reported success=$($tabbed.success), expected false"
+                } elseif ("$($tabbed.code)" -ne 'UB-VALIDATION-ERROR') {
+                    $errs += "step 2 (a tabId of its own) was not refused with code UB-VALIDATION-ERROR: code='$($tabbed.code)' error='$($tabbed.error)'"
+                } elseif ("$($tabbed.data.failureDetails.errorCode)" -ne 'INVALID_REQUEST') {
+                    $errs += "step 2 (a tabId of its own) answered failureDetails.errorCode '$($tabbed.data.failureDetails.errorCode)', expected INVALID_REQUEST"
+                } elseif ("$($tabbed.error)" -notmatch '"tabId" is not accepted on a componentAction step: a step runs in the tab its batch was sent to') {
+                    $errs += "step 2 (a tabId of its own) did not name the key it refuses: '$($tabbed.error)'"
+                }
+            }
+            if ($errs.Count -gt 0) {
+                Record "FAIL" "POST" $stepProbeName ($errs -join "; ")
+                $exitCode = 1
+            } else {
+                Record "PASS" "POST" $stepProbeName "step recognised: unregistered component -> '$($stepResults[0].error)'; nameless step and tabId step refused (UB-VALIDATION-ERROR)"
+            }
+        }
+    } catch {
+        Record "FAIL" "POST" $stepProbeName "exception: $($_.Exception.Message)"
         $exitCode = 1
     }
 } catch {

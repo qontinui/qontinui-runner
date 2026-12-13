@@ -3997,9 +3997,9 @@ mod tests {
 ///
 /// # `app_handle.exit(0)` is NOT the terminator here
 ///
-/// `AppHandle::exit` (`tauri-2.11.1/src/app.rs:573-580`) calls
+/// `AppHandle::exit` (`tauri-2.12.5/src/app.rs:581-587`) calls
 /// `runtime_handle.request_exit`, whose wry implementation
-/// (`tauri-runtime-wry-2.11.2/src/lib.rs:2751-2757`) is *structurally
+/// (`tauri-runtime-wry-2.12.3/src/lib.rs:2597-2603`) is *structurally
 /// identical to `close`*: a bare `proxy.send_event(Message::RequestExit(code))`
 /// that deliberately bypasses `send_user_message`, carrying upstream's own NOTE
 /// saying so. Its internal `std::process::exit` escape hatch fires only when
@@ -4011,13 +4011,21 @@ mod tests {
 ///
 /// # Consent — design decision 3
 ///
-/// Force-exit is permitted **only** downstream of an explicit user/operator
-/// close action. [`request_force_close`] is called from exactly one place:
-/// `POST /ui-bridge/control/page/force-close`. No detector calls it, and the
-/// native-hang rung in `health_monitor` deliberately detects and surfaces
-/// without ever exiting — a user who clicked X consented to losing the window,
-/// nobody consented to losing 102 live agent sessions because a background
-/// probe timed out.
+/// Force-exit is permitted **only** downstream of a decision, already made
+/// elsewhere, that this process ends — never on a detector's say-so.
+/// [`request_force_close`] is called from three doors, each carrying such a
+/// decision: `POST /ui-bridge/control/page/force-close` (an operator's
+/// explicit close); the runner upgrade's handoff exit (`runner_upgrade::routes`,
+/// when its window close fails or does not end the process — the upgrade, which
+/// may run unattended, has already committed to replacing this process); and a
+/// SIGTERM / SIGHUP delivered to the process (`crate::shutdown_signals` — a
+/// service stop, the upgrade guard's rollback, or an operator's `kill`: the
+/// sender chose to end the process, and this only makes the end clean). The
+/// upgrade and signal doors quit in handoff mode, so neither ends a
+/// holder-backed session. No detector calls it, and the native-hang rung in
+/// `health_monitor` deliberately detects and surfaces without ever exiting — a
+/// user who clicked X consented to losing the window, nobody consented to
+/// losing 102 live agent sessions because a background probe timed out.
 ///
 /// # Relationship to `main.rs`'s Phase 2 shutdown worker
 ///

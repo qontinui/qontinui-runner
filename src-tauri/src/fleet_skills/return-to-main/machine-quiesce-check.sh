@@ -13,7 +13,13 @@
 #
 # WHAT IT READS (each one becomes an entry in `probes[]`):
 #   census               scripts/session-census.sh --json -- agent, runner and
-#                        cargo/rustc processes, self excluded by ANCESTRY
+#                        cargo/rustc processes, self excluded by ANCESTRY. A
+#                        census claude row carrying `wrapper_of` (a Windows
+#                        identity-shim wrapper whose one child claude is the
+#                        real session; the child carries `via_wrapper`) is
+#                        SKIPPED per-resource: the child is judged by its own
+#                        activity and ledger, so the pair is one session and
+#                        the wrapper adds no ALL-repos target.
 #   runner_instances     supervisor GET 127.0.0.1:9875/runners; a REFUSED
 #                        connect means no supervisor on this box ->
 #                        not_applicable, and 127.0.0.1:9876 alone is probed
@@ -202,16 +208,20 @@
 #                    primary costs one read of HEAD and one git rev-parse,
 #                    plus a git status only when those leave it undecided (not
 #                    moved, not unreadable) -- each retried once, so one to
-#                    four git calls, each bounded at min(30 s, the time the
-#                    run has left); a failure or a timeout is that primary's
+#                    four git calls, each bounded at min(30 s, the stage time
+#                    the run has left); a failure or a timeout is that primary's
 #                    UNKNOWN, so it blocks. The git work of the per-primary reads is
 #                    bounded too, below the scheduler's 120 s probe ceiling
 #                    (schedule-return-to-main.sh PROBE_TIMEOUT_SECONDS): a
 #                    deadline of QMQC_RUN_DEADLINE_S seconds (default 100; a
-#                    value that is not a finite number above 0 -- nan, inf,
-#                    1e999, 0 -- is the default, with one stderr line) is fixed
-#                    at script entry on the REAL clock (never QMQC_NOW), no git
-#                    call starts with under a second of it left, and the
+#                    value that is not a plain decimal of at least 1 ms -- nan,
+#                    inf, 1e999, 0 -- is the default, with one stderr line) is
+#                    fixed at script entry on the REAL clock (never QMQC_NOW)
+#                    and covers the WHOLE run; QMQC_EMIT_RESERVE_S of it
+#                    (default min(8, deadline / 4)) is kept for the final
+#                    interpreter start and the emission, so the STAGE TIME is
+#                    the deadline less that reserve. No git call starts with
+#                    under a second of the stage time left, and the
 #                    primaries not yet read when it passes are UNKNOWN (they
 #                    block), with one stderr line and a probes[] entry
 #                    `generic_read: deadline reached after N of M primaries`
@@ -221,13 +231,119 @@
 #                    silent (a killed probe reads NOT met, the runner's
 #                    scheduler_probe.rs). The same bound covers repo_work()'s
 #                    git calls under --exit-quiet-if-any-repo. The deadline only
-#                    ever adds UNKNOWN. WHAT IT DOES NOT BOUND, stated: the run
-#                    is NOT bounded as a whole. The readiness curl (up to 60 s
-#                    per port), the coord pages and the census run before the
-#                    python starts and count against the deadline but are not
-#                    cut by it, and the transcript walk and the file-system
-#                    reads inside _repo_of() / _linked_worktree_primary() are
-#                    unbounded; a run slow there is still killed at 120 s.
+#                    ever adds UNKNOWN.
+#                    THE WHOLE RUN IS BOUNDED (plan 2026-11-21-quiesce-check-
+#                    whole-run-bound). The deadline covers the run from script
+#                    entry; no stage runs past deadline - reserve, and the
+#                    emission must finish by the deadline. Each shell stage --
+#                    the interpreter resolution (hook-json.sh's GUARD_DEADLINE,
+#                    min(20 s, the stage time)), the census (min(45 s, half of
+#                    the stage time left), and the census bounds itself too:
+#                    --deadline-s 3 s inside that, after which it emits the
+#                    rows it read with `complete: false` and a named `cut`),
+#                    the supervisor curls (10 s each, 20 s together), the
+#                    readiness curls (READINESS_TIMEOUT and half of what is
+#                    left, for ALL ports together, each port getting what the
+#                    stage has left), the coord pages and
+#                    credential (20 s a page, the stage min(30 s, half)), the
+#                    touch-ledger read (min(20 s, half)) and every qpy helper
+#                    (10 s) -- runs under run_bounded (lib/run-bounded.sh): GNU
+#                    `timeout -k 2`, else a python start_new_session + killpg,
+#                    so the stage's process GROUP dies with it. The final
+#                    python runs to the deadline itself; inside it the custody
+#                    and cargo-lock globs, the transcript walk (not run at all
+#                    under --for: the touch ledger replaced it) and the path
+#                    attribution of _repo_of() / _linked_worktree_primary()
+#                    check the stage time between items. A CUT stage reads as
+#                    that stage's own UNKNOWN arm, naming the cut: census
+#                    UNKNOWN (also for a census document whose `complete` is
+#                    not true, an absent field included -- the rows it did
+#                    read still block); a readiness port `timeout`; the ledger arm (every
+#                    session unattributed); a cargo_guard_lock, custody,
+#                    transcripts or repo_attribution probe whose detail starts
+#                    `cut by the run deadline`, which -- under --for -- makes
+#                    every repo it has not blocked UNKNOWN. A cut adds UNKNOWN
+#                    (or keeps a stated BUSY); it never opens a path to QUIET.
+#                    THE BACKSTOP EMITS: at deadline - min(2 s, reserve / 2)
+#                    the final python's alarm (a timer thread on Windows)
+#                    prints the minimal UNKNOWN document -- stages[] so far and
+#                    a run_backstop probe naming the running stage -- instead
+#                    of whatever it was doing; a final that is cut or killed
+#                    makes this shell print it; and a shell watchdog at
+#                    deadline + 2 s kills the running stage's group and prints
+#                    it when nothing else has. Every printer takes
+#                    $WORK/emit.lock first, so exactly ONE document reaches
+#                    stdout. Kills reach only process groups this run started,
+#                    never a Windows /T tree kill. THE ONE THING NOT BOUNDED: a
+#                    syscall in uninterruptible sleep (a stat on a hung mount)
+#                    ignores every signal; the watchdog, a separate process,
+#                    still prints the document, but the stuck child is left to
+#                    the runner's own 120 s tree kill (scheduler_probe.rs).
+#                    THE STAGE LEDGER (plan 2026-11-21-quiesce-check-whole-
+#                    run-bound, Phase 1) says where a run's time went. Every
+#                    output -- JSON with or without --for, the no-python
+#                    fallback included -- carries stages[], in run order, each
+#                    {name, status: completed|cut|skipped|failed, elapsed_ms,
+#                    budget_s (the seconds the stage was given, carved when it
+#                    began; null where a stage has no budget of its own),
+#                    detail}, and run{deadline_s, emit_reserve_s, elapsed_ms,
+#                    cut[]}; text mode prints one `stages:` line;
+#                    and every run that got past its arguments ends with ONE
+#                    stderr line `machine-quiesce-check: stages: <name>=
+#                    <status>/<elapsed_ms> ...` of at most 1024 bytes -- the
+#                    runner scheduler keeps no stdout and only the last 1024
+#                    bytes of stderr, so this line is all of the timing it
+#                    sees. A stage cut by the run deadline also writes
+#                    `machine-quiesce-check: stage <name> cut at <n> s by the
+#                    run deadline`. The stages, and which verdicts read each
+#                    one's output (machine-wide = the top-level verdict;
+#                    per-repo = per_repo[R].verdict under --for checkout-*;
+#                    CHECKOUT_PROBES = census, runner_instances,
+#                    restart_readiness, runner_coverage, supervisor_builds;
+#                    PER_REPO_ONLY_PROBES = touch_ledger, generic_read,
+#                    lifetime_read):
+#                      python_resolve  both: without it the whole document is
+#                                      UNKNOWN (the no-python fallback)
+#                      census          both: census probe (a CHECKOUT_PROBE)
+#                                      and its rows -- blocking/overridable
+#                                      machine-wide, attributed per repo; its
+#                                      self pids discount readiness
+#                      supervisor      both: runner_instances and
+#                                      supervisor_builds (CHECKOUT_PROBES),
+#                                      build_slot blockers (per repo: the
+#                                      runner and its path deps), and the
+#                                      port list readiness probes
+#                      readiness       both: restart_readiness:<port> and
+#                                      runner_coverage (CHECKOUT_PROBES), and
+#                                      its itemised sessions per repo
+#                      coord_fleet     machine-wide (coord_sessions is not a
+#                                      CHECKOUT_PROBE); per repo only for
+#                                      checkout-return's lifetime rule, via
+#                                      the finished flag (unread = "not
+#                                      finished", the blocking side); skipped
+#                                      under checkout-ff
+#                      ledger          per repo only (touch_ledger is
+#                                      PER_REPO_ONLY; unread = every working
+#                                      session attributed to every repo)
+#                      cargo_locks     both: cargo_guard_lock is machine-wide
+#                                      only (not a CHECKOUT_PROBE), its
+#                                      build_lock blockers are attributed
+#                                      per repo
+#                      custody         machine-wide only (the touch ledger
+#                                      replaced it per repo)
+#                      transcripts     machine-wide only (likewise; not run
+#                                      at all under --for: skipped)
+#                      repo_attribution per repo only (_repo_of() /
+#                                      _linked_worktree_primary(): census cwds,
+#                                      AI-session cwds, lockdirs, build paths)
+#                      generic_read    per repo only, checkout-ff's window
+#                                      rule (PER_REPO_ONLY)
+#                      lifetime_read   per repo only, checkout-return's
+#                                      lifetime rule (PER_REPO_ONLY)
+#                      final           both: it computes every verdict
+#                    The `final` entry in stages[] is timed by the final python
+#                    up to its emission; the stderr line carries the shell's
+#                    whole-stage time for it.
 #                    THE PROBE NEVER RUNS A CLEAN FILTER. A git status compares a
 #                    stat-dirty tracked file's content by running the clean (or
 #                    process) filter its path is attributed -- git-lfs's among
@@ -478,8 +594,21 @@
 #   QONTINUI_TOUCH_LEDGER_DIR  passed through to the reader
 #   QMQC_LIB_DIR        where hook-json.sh is (default: lib/ beside this script)
 #   QMQC_NOW            epoch seconds used as "now"
-#   QMQC_RUN_DEADLINE_S seconds the whole run may take on the real clock (default
-#                       100; a primary not read by then is UNKNOWN)
+#   QMQC_RUN_DEADLINE_S seconds the whole run may take on the real clock, from
+#                       script entry (default 100; a plain decimal, 1-9 digits
+#                       and an optional fraction, of at least 1 ms -- anything
+#                       else is the default, with one stderr line; reported as
+#                       run.deadline_s)
+#   QMQC_EMIT_RESERVE_S seconds of that deadline kept back for the final
+#                       interpreter start and the JSON emission: no stage runs
+#                       past deadline - reserve (default min(8, deadline / 4);
+#                       the same grammar, and a value not below the deadline is
+#                       refused the same way; reported as run.emit_reserve_s)
+#   QMQC_RUNNER_PORTS   a space-separated list of runner ports that REPLACES the
+#                       discovered set, 9876 included (tests: never dial the
+#                       live runner)
+#   QMQC_SUPERVISOR_BASE  the supervisor base URL (default
+#                       http://127.0.0.1:9875)
 #   QMQC_COORD_URL      coord base (default $COORD_HTTP_URL, then
 #                       https://coord.qontinui.io)
 #   SESSION_CENSUS_*    passed through to the census (see its header)
@@ -495,6 +624,86 @@ set -u
 # The run's start on the REAL clock (never QMQC_NOW, which tests pin): the python
 # reads it with QMQC_RUN_DEADLINE_S to bound the whole run.
 QMQC_RUN_START="$(date +%s)"; export QMQC_RUN_START
+
+# ---- the stage ledger (plan 2026-11-21-quiesce-check-whole-run-bound, Phase 1) --
+# _qmqc_ms sets _MS to the real clock in milliseconds: bash 5's EPOCHREALTIME
+# (no fork), else GNU date's %N, else whole seconds (stock macOS bash 3.2 with
+# BSD date) -- coarser, never wrong in sign.
+_qmqc_ms() {
+  local t="${EPOCHREALTIME:-}"
+  if [ -n "$t" ]; then t="${t/[.,]/}"; _MS=$(( 10#$t / 1000 )); return 0; fi
+  t="$(date +%s%N 2>/dev/null)"
+  case "$t" in ''|*[!0-9]*) _MS=$(( $(date +%s) * 1000 )) ;; *) _MS=$(( t / 1000000 )) ;; esac
+}
+_qmqc_ms; QMQC_RUN_START_MS="$_MS"; export QMQC_RUN_START_MS
+# ---- the whole-run budget (plan 2026-11-21-quiesce-check-whole-run-bound, Phase 2) --
+# One deadline, from script entry, carved per stage (D1). _qmqc_dec_ms reads the
+# grammar the final python's _dec_ms reads -- a plain decimal of 1-9 digits and
+# an optional fraction, at least 1 ms -- into _DMS, so both halves bound the run
+# alike; the python says a refused value on stderr, once.
+_qmqc_dec_ms() {
+  _DMS=""
+  [[ ${1:-} =~ ^([0-9]{1,9})(\.([0-9]+))?$ ]] || return 1
+  local f="${BASH_REMATCH[3]}000"
+  _DMS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${f:0:3} ))
+  [ "$_DMS" -ge 1 ]
+}
+QMQC_DEADLINE_MS=100000
+_qmqc_dec_ms "${QMQC_RUN_DEADLINE_S:-}" && QMQC_DEADLINE_MS="$_DMS"
+QMQC_RESERVE_MS=$(( QMQC_DEADLINE_MS / 4 )); [ "$QMQC_RESERVE_MS" -le 8000 ] || QMQC_RESERVE_MS=8000
+if _qmqc_dec_ms "${QMQC_EMIT_RESERVE_S:-}" && [ "$_DMS" -lt "$QMQC_DEADLINE_MS" ]; then QMQC_RESERVE_MS="$_DMS"; fi
+# _qmqc_s <ms> sets _S: the milliseconds as decimal seconds, trailing zeros
+# dropped (45000 -> 45, 1250 -> 1.25) -- a JSON number, and what timeout, curl
+# and the python fallback all read. No fork.
+_qmqc_s() {
+  local ms="$1" f
+  [ "$ms" -ge 0 ] || ms=0
+  f=$(( 1000 + ms % 1000 )); f="${f:1}"
+  while [ -n "$f" ] && [ "${f%0}" != "$f" ]; do f="${f%0}"; done
+  _S=$(( ms / 1000 ))${f:+.$f}
+}
+# _qmqc_budget <cap_s> [<divisor>] sets _BMS and _B (its seconds): what a stage
+# may run -- min(cap, what the run has left before its emit reserve / divisor).
+# A divisor of 2 keeps half of what is left for the stages after it (D7: one
+# slow stage cannot take everything, and a later stage can still turn UNKNOWN
+# into a stated BUSY). Under 100 ms the stage is cut without running.
+_qmqc_budget() {
+  _qmqc_ms
+  local b=$(( (QMQC_DEADLINE_MS - QMQC_RESERVE_MS - (_MS - QMQC_RUN_START_MS)) / ${2:-1} ))
+  [ "$b" -ge 0 ] || b=0; [ "$b" -le $(( $1 * 1000 )) ] || b=$(( $1 * 1000 ))
+  _BMS="$b"; _qmqc_s "$b"; _B="$_S"
+}
+# stage_record <name> <completed|cut|skipped|failed> <start_ms> <budget_s|-> <detail>
+# appends `name status elapsed_ms budget_s detail` (tab-separated) to
+# $STAGE_FILE ($WORK/stages.tsv); a row recorded before $WORK exists (the
+# interpreter resolution) is held in STAGES_PENDING and written once it does.
+# The final python reads the file into stages[] and appends its own rows; the
+# EXIT trap turns it into the one stderr summary line (stage_summary).
+STAGE_FILE=""; STAGES_PENDING=""
+stage_record() {
+  local d="${5:-}" row el
+  d="${d//$'\t'/ }"; d="${d//$'\r'/ }"; d="${d//$'\n'/ }"
+  _qmqc_ms; el=$(( _MS - $3 )); [ "$el" -ge 0 ] || el=0
+  row="$(printf '%s\t%s\t%s\t%s\t%s' "$1" "$2" "$el" "${4:--}" "$d")"
+  if [ -n "$STAGE_FILE" ]; then printf '%s\n' "$row" >>"$STAGE_FILE"; else STAGES_PENDING="$STAGES_PENDING$row"$'\n'; fi
+}
+# The scheduler keeps no stdout and only the last 1024 bytes of stderr
+# (qontinui-runner scheduler_probe.rs STDERR_TAIL_BYTES), so EVERY run that got
+# past its arguments ends with this one line, capped at 1023 bytes plus its
+# newline: `machine-quiesce-check: stages: <name>=<status>/<elapsed_ms> ...`.
+# (A stage cut by the run deadline also says `machine-quiesce-check: stage
+# <name> cut at <n> s by the run deadline` when it is cut.)
+stage_summary() {
+  local rows line="machine-quiesce-check: stages:" n st ms _rest
+  if [ -n "$STAGE_FILE" ] && [ -f "$STAGE_FILE" ]; then rows="$(cat "$STAGE_FILE")"; else rows="$STAGES_PENDING"; fi
+  while IFS=$'\t' read -r n st ms _rest; do
+    [ -n "$n" ] && line="$line $n=$st/$ms"
+  done <<EOF_STAGES
+$rows
+EOF_STAGES
+  [ "${#line}" -le 1023 ] || line="${line:0:1019} ..."
+  printf '%s\n' "$line" >&2
+}
 
 ROOT_ARG=""; JSON=0
 SELF_SID="${CLAUDE_CODE_SESSION_ID:-}"
@@ -532,6 +741,10 @@ case "$TOUCH_WINDOW" in
   *d) TOUCH_WINDOW_S=$(( ${TOUCH_WINDOW%d} * 86400 )) ;;
 esac 2>/dev/null
 case "${TOUCH_WINDOW_S:-}" in ''|*[!0-9]*) echo "machine-quiesce-check: --touch-window takes <n>s|<n>m|<n>h|<n>d" >&2; exit 4 ;; esac
+for _p in ${QMQC_RUNNER_PORTS:-}; do
+  case "$_p" in ''|*[!0-9]*|0*) echo "machine-quiesce-check: QMQC_RUNNER_PORTS takes space-separated port numbers" >&2; exit 4 ;; esac
+  [ "$_p" -le 65535 ] || { echo "machine-quiesce-check: QMQC_RUNNER_PORTS takes space-separated port numbers" >&2; exit 4; }
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CENSUS="${QMQC_CENSUS_BIN:-$SCRIPT_DIR/session-census.sh}"
@@ -561,12 +774,93 @@ curl_path() {
   if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
 }
 
-resolve_python || {
+# From here every exit stops the watchdog, prints the stage summary (above) and
+# removes $WORK.
+WORK=""; RB_WATCHDOG=""; QMQC_EMIT_ON_EXIT=""
+# The run's own stdout and stderr, kept on fds 7 and 6: a TERM can land while a
+# stage call's redirections are in force (`run_bounded census ... >census.json
+# 2>census.err`), and the EXIT trap then inherits them -- the fallback document
+# and the stage summary must still reach the caller. Every stage child closes
+# both (run_bounded's `6>&- 7>&-`), so an orphan cannot hold the caller's pipe.
+exec 6>&2 7>&1
+_qmqc_exit() {
+  trap '' TERM
+  # The saved fds, or the live ones where a trap fired inside a call that
+  # closed them (resolve_python runs with 6 and 7 closed).
+  local o=7 e=6
+  { true >&7; } 2>/dev/null || o=1
+  { true >&6; } 2>/dev/null || e=2
+  if [ -n "$RB_WATCHDOG" ]; then
+    # A watchdog that won emit.lock is printing THE document: let it finish.
+    if [ -n "$WORK" ] && [ -e "$WORK/emit.lock/watchdog" ]; then wait "$RB_WATCHDOG" 2>/dev/null
+    else kill "$RB_WATCHDOG" 2>/dev/null; fi
+  fi
+  # A stage still running here (an external TERM landed while run_bounded
+  # waited) is in a process group of its own, so this shell's exit does not
+  # reach it: end that group, which this run spawned and run_bounded clears the
+  # moment the stage returns, rather than leave it to its own budget.
+  local pg=""
+  [ -n "$WORK" ] && pg="$(cat "$WORK/stage.pgid" 2>/dev/null)"
+  case "$pg" in
+    ''|*[!0-9]*) ;;
+    *)
+      # Only a group that still exists (the watchdog path leaves a dead one's id).
+      if kill -0 -- "-$pg" 2>/dev/null; then
+        kill -TERM -- "-$pg" 2>/dev/null
+        sleep 1 >/dev/null 2>&1
+        # A final python holding emit.lock (no watchdog marker) is writing THE
+        # document with TERM ignored: let it finish rather than truncate it.
+        if ! { [ -d "$WORK/emit.lock" ] && [ ! -e "$WORK/emit.lock/watchdog" ]; }; then
+          kill -0 -- "-$pg" 2>/dev/null && kill -KILL -- "-$pg" 2>/dev/null
+        fi
+      fi ;;
+  esac
+  # An exit that left stdout without the one document (an external TERM that
+  # ended the stage before anything printed) prints the minimal UNKNOWN one now.
+  if [ -n "${QMQC_EMIT_ON_EXIT:-}" ]; then
+    if [ -n "$WORK" ] && declare -F rb_minimal_doc >/dev/null; then
+      if mkdir "$WORK/emit.lock" 2>/dev/null; then
+        rb_minimal_doc "$QMQC_EMIT_ON_EXIT" >&"$o"
+      fi
+    else
+      # Before $WORK and the lib exist no other printer can run, so no lock.
+      printf '{"verdict":"UNKNOWN","override_eligible":false,"blocking":[],"overridable":[],"per_repo":{},"self":{"pids":[]},"probes":[{"name":"run_backstop","status":"unknown","detail":"%s"}],"stages":[],"run":{"deadline_s":null,"emit_reserve_s":null,"elapsed_ms":0,"cut":[]}}\n' "$QMQC_EMIT_ON_EXIT" >&"$o"
+    fi
+  fi
+  stage_summary 2>&"$e"; [ -n "$WORK" ] && rm -rf "$WORK"
+}
+trap _qmqc_exit EXIT
+# An external TERM at ANY point from here still ends in the one document.
+trap 'QMQC_EMIT_ON_EXIT="the run was terminated by an external signal before a verdict was printed"; exit 3' TERM
+
+# The interpreter resolution runs before $WORK and the python exist, so it is
+# bounded by hook-json.sh's own aggregate deadline (GUARD_DEADLINE, read under
+# HOOK_GUARD_MODE=module): no probe starts once min(20 s, the run's stage time)
+# has passed, and each probe's bound is cut to what is left of it.
+_qmqc_s "$QMQC_DEADLINE_MS"; RB_DEADLINE_JSON="$_S"; _qmqc_s "$QMQC_RESERVE_MS"; RB_RESERVE_JSON="$_S"
+_qmqc_budget 20; _SB="$_B"
+_qmqc_ms; _ST="$_MS"
+HOOK_GUARD_MODE=module GUARD_DEADLINE=$(( SECONDS + _BMS / 1000 )) resolve_python 6>&- 7>&- || {
+  stage_record python_resolve failed "$_ST" "$_SB" "no working python3/python interpreter"
   # Nothing below can be read without an interpreter; say so in the contract's
   # own shape rather than as prose a consumer would have to parse.
-  printf '{"verdict":"UNKNOWN","override_eligible":false,"blocking":[],"overridable":[],"per_repo":{},"self":{"pids":[]},"probes":[{"name":"python","status":"unknown","detail":"no working python3/python interpreter"}]}\n'
+  _qmqc_ms
+  printf '{"verdict":"UNKNOWN","override_eligible":false,"blocking":[],"overridable":[],"per_repo":{},"self":{"pids":[]},"probes":[{"name":"python","status":"unknown","detail":"no working python3/python interpreter"}],"stages":[{"name":"python_resolve","status":"failed","elapsed_ms":%s,"budget_s":%s,"detail":"no working python3/python interpreter"}],"run":{"deadline_s":%s,"emit_reserve_s":%s,"elapsed_ms":%s,"cut":[]}}\n' \
+    "$(( _MS - _ST ))" "$_SB" "$RB_DEADLINE_JSON" "$RB_RESERVE_JSON" "$(( _MS - QMQC_RUN_START_MS ))"
   exit 3
 }
+stage_record python_resolve completed "$_ST" "$_SB" "$([ -n "${PYTHON:-}" ] && echo 'the interpreter $PYTHON names' || echo 'found by the shim search')"
+# run_bounded, the group kill and the emitting watchdog (D2, D5): lib/run-bounded.sh.
+if ! { [ -r "$LIB_DIR/run-bounded.sh" ] && . "$LIB_DIR/run-bounded.sh"; }; then
+  echo "machine-quiesce-check: lib/run-bounded.sh not found under $LIB_DIR" >&2
+  printf '{"verdict":"UNKNOWN","override_eligible":false,"blocking":[],"overridable":[],"per_repo":{},"self":{"pids":[]},"probes":[{"name":"run_bounded","status":"unknown","detail":"lib/run-bounded.sh not found: no stage can be bounded"}],"stages":[],"run":{"deadline_s":null,"emit_reserve_s":null,"elapsed_ms":0,"cut":[]}}\n'
+  exit 3
+fi
+# shellcheck disable=SC2034  # RB_* are lib/run-bounded.sh's inputs
+RB_PY=("${PY[@]}")
+# shellcheck disable=SC2034
+RB_START_MS="$QMQC_RUN_START_MS"
+rb_init
 
 # ---- workspace root: the same marker probe as return-to-main-sweep.sh ------
 _q_is_root() {
@@ -588,11 +882,39 @@ _q_resolve_root() {
 }
 ROOT="$(_q_resolve_root)" || { echo "machine-quiesce-check: cannot resolve the workspace root (pass --root, or set \$QONTINUI_ROOT)" >&2; exit 4; }
 
-WORK="$(mktemp -d 2>/dev/null)" || { echo "machine-quiesce-check: mktemp failed" >&2; exit 3; }
+WORK="$(mktemp -d 2>/dev/null)" || { WORK=""; echo "machine-quiesce-check: mktemp failed" >&2; QMQC_EMIT_ON_EXIT="mktemp failed: no private work directory, so no stage could run"; exit 3; }
 chmod 700 "$WORK" 2>/dev/null
-trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/http"
 umask 077
+STAGE_FILE="$WORK/stages.tsv"; printf '%s' "$STAGES_PENDING" >"$STAGE_FILE"; STAGES_PENDING=""
+# shellcheck disable=SC2034  # read by lib/run-bounded.sh
+RB_WORK="$WORK"
+# The whole-run backstop (D5): at deadline + 2 s the watchdog kills the running
+# stage's group and, if nothing has printed a verdict yet, prints the minimal
+# UNKNOWN document; its SIGTERM ends this shell with exit 3.
+rb_watchdog_start $(( QMQC_RUN_START_MS + QMQC_DEADLINE_MS + 2000 )) $$
+
+# stage_begin <name>: the current stage -- its start (_ST), name (_SN), budget
+# (_SB, from the _qmqc_budget just run) and end (_SEND_MS) -- and stage.current
+# for the backstops.
+stage_begin() {
+  _qmqc_ms; _ST="$_MS"; _SN="$1"; _SB="$_B"; _SEND_MS=$(( _MS + _BMS ))
+  printf '%s\t%s\n' "$1" "$_MS" >"$WORK/stage.current"
+}
+# stage_left <cap_s> sets _BMS and _B: min(cap, what is left of the current stage).
+stage_left() {
+  _qmqc_ms; local b=$(( _SEND_MS - _MS ))
+  [ "$b" -ge 0 ] || b=0; [ "$b" -le $(( $1 * 1000 )) ] || b=$(( $1 * 1000 ))
+  _BMS="$b"; _qmqc_s "$b"; _B="$_S"
+}
+# stage_end <status> <detail>: the current stage's one row -- `cut` when
+# run_bounded cut any part of it (and nothing, when a backstop recorded it).
+stage_end() {
+  local st="$1"
+  rb_was_cut "$_SN" && st="cut"
+  grep -q "^$_SN	" "$STAGE_FILE" 2>/dev/null && return 0
+  stage_record "$_SN" "$st" "$_ST" "$_SB" "$2"
+}
 
 # http_fetch NAME METHOD URL [HEADER_FILE] [JSON_BODY] [TIMEOUT]
 # Leaves $WORK/http/NAME.body and NAME.status = `http <code>` | `refused` |
@@ -602,6 +924,11 @@ http_fetch() {
   local name="$1" method="$2" url="$3" hdr="${4:-}" data="${5:-}" tmo="${6:-$HTTP_TIMEOUT}"
   local out="$WORK/http/$name.body" st="$WORK/http/$name.status" code rc
   : >"$out"
+  # Under 100 ms of the current stage left: cut, unsent -- read as a timeout.
+  _qmqc_dec_ms "$tmo" || _DMS=0
+  if [ "$_DMS" -lt 100 ]; then
+    echo timeout >"$st"; : >"$WORK/http/$name.cut"; rb_mark_cut "$_SN"; return 0
+  fi
   if [ -n "${QMQC_FIXTURE_DIR:-}" ]; then
     local f="$QMQC_FIXTURE_DIR/http/$name"
     printf '%s %s\n' "$method" "$url" >>"$QMQC_FIXTURE_DIR/requests.log"
@@ -623,60 +950,256 @@ http_fetch() {
   local args=(-s -S -o "$out_p" -w '%{http_code}' --connect-timeout 5 -m "$tmo" -X "$method")
   if [ -n "$hdr" ]; then hdr_p="$(curl_path "$hdr")"; args+=(-H "@$hdr_p"); fi
   [ -n "$data" ] && args+=(-H 'Content-Type: application/json' --data "$data")
-  code="$(curl "${args[@]}" "$url" 2>"$WORK/http/$name.err")"; rc=$?
+  # curl's own -m usually ends it first; run_bounded is the backstop.
+  _qmqc_s $(( _DMS + 2000 ))
+  code="$(run_bounded "$_SN" "$_S" curl "${args[@]}" "$url" 2>"$WORK/http/$name.err")"; rc=$?
   case $rc in
     0) echo "http $code" >"$st" ;;
     7) echo "refused" >"$st" ;;
     28) echo "timeout" >"$st" ;;
+    124) echo "timeout" >"$st"; : >"$WORK/http/$name.cut" ;;
     *) echo "error curl_rc=$rc $(head -c 160 "$WORK/http/$name.err" | tr '\n' ' ')" >"$st" ;;
   esac
 }
 http_code() { sed -n 's/^http \([0-9]*\)$/\1/p' "$WORK/http/$1.status" 2>/dev/null; }
 
 cat >"$WORK/qmqc.py" <<'PYEOF'
-import glob, json, math, os, re, subprocess, sys, time
+import contextlib, glob, io, json, os, re, signal, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
 NOW = float(os.environ.get("QMQC_NOW") or time.time())
+PY_T0 = time.monotonic()  # this interpreter's start, for the `final` stage's own entry
 
 
-BAD_DEADLINE = []
+BAD_DEADLINE, BAD_RESERVE = [], []
+RUN_LIMIT = []  # [deadline_ms, emit_reserve_ms] in force (run.deadline_s, run.emit_reserve_s)
+
+
+def _dec_ms(raw):
+    """Milliseconds of a plain decimal -- 1-9 digits, an optional fraction -- of
+    at least 1 ms, else None. The grammar the shell's _qmqc_dec_ms reads, so the
+    shell's stage budgets and this python's bound the same run: nan, inf,
+    1e999, 0, -5 and abc are all refused."""
+    m = re.fullmatch(r"([0-9]{1,9})(?:\.([0-9]+))?", raw or "")
+    if not m:
+        return None
+    ms = int(m.group(1)) * 1000 + int(((m.group(2) or "") + "000")[:3])
+    return ms if ms >= 1 else None
 
 
 def _run_deadline():
     """The monotonic instant the run must be done by: QMQC_RUN_DEADLINE_S (default
     100, below the scheduler's 120 s probe ceiling so the JSON is printed before
-    the runner kills the probe) after QMQC_RUN_START, the bash entry's epoch. The
-    elapsed time is read from the REAL clock -- never NOW, which QMQC_NOW pins --
-    and the deadline is held on the monotonic one, so a clock step cannot move it.
-    An unusable value -- not a number, not finite (nan, inf, 1e999) or not above
-    zero -- falls back to the default with one stderr line, never to "no
-    deadline" (an infinite limit would make `remaining < 1` never true)."""
-    limit = 100.0
+    the runner kills the probe) after the bash entry (QMQC_RUN_START_MS, else
+    QMQC_RUN_START). The elapsed time is read from the REAL clock -- never NOW,
+    which QMQC_NOW pins -- and the deadline is held on the monotonic one, so a
+    clock step cannot move it. An unusable value falls back to the default with
+    one stderr line, never to "no deadline" (an infinite limit would make
+    `remaining < 1` never true). The emit reserve, QMQC_EMIT_RESERVE_S (default
+    min(8, deadline / 4)), is the part of it no stage may use: what the final
+    interpreter start and the emission need. A value that is unusable or not
+    below the deadline is refused the same way."""
+    limit_ms = 100000
     raw = os.environ.get("QMQC_RUN_DEADLINE_S")
     if raw:
-        try:
-            v = float(raw)
-        except ValueError:
-            v = float("nan")
-        if math.isfinite(v) and v > 0:
-            limit = v
-        else:
+        v = _dec_ms(raw)
+        if v is None:
             BAD_DEADLINE.append(raw)  # said once, by cmd_final (this module runs once per python call)
+        else:
+            limit_ms = v
+    reserve_ms = min(8000, limit_ms // 4)
+    raw = os.environ.get("QMQC_EMIT_RESERVE_S")
+    if raw:
+        v = _dec_ms(raw)
+        if v is None or v >= limit_ms:
+            BAD_RESERVE.append(raw)  # said once, by cmd_final
+        else:
+            reserve_ms = v
+    RUN_LIMIT[:] = [limit_ms, reserve_ms]
     try:
-        start = float(os.environ.get("QMQC_RUN_START") or time.time())
+        start = int(os.environ.get("QMQC_RUN_START_MS") or "") / 1000.0
     except ValueError:
-        start = time.time()
-    return time.monotonic() + limit - max(0.0, time.time() - start)
+        try:
+            start = float(os.environ.get("QMQC_RUN_START") or time.time())
+        except ValueError:
+            start = time.time()
+    return time.monotonic() + limit_ms / 1000.0 - max(0.0, time.time() - start)
 
 
 DEADLINE = _run_deadline()
+RESERVE = RUN_LIMIT[1] / 1000.0
+
+
+def _secs(ms):
+    """Milliseconds as JSON seconds: an int when whole."""
+    return ms // 1000 if ms % 1000 == 0 else ms / 1000.0
 
 
 def _remaining():
-    """Seconds left of the run's deadline (negative once it has passed)."""
-    return DEADLINE - time.monotonic()
+    """Seconds a stage may still use: the run's deadline less its emit reserve
+    (negative once that has passed). Every bounded read here stops at it, so the
+    emission keeps its reserve."""
+    return DEADLINE - RESERVE - time.monotonic()
+
+
+def _cut_at(work, stage):
+    """The whole second of the run at which the shell's run_bounded cut <stage>
+    (its cut.<stage> file), or '?'."""
+    try:
+        with open(os.path.join(work, "cut." + stage)) as fh:
+            v = fh.read().strip()
+        return v if v.isdigit() else "?"
+    except OSError:
+        return "?"
+
+
+EMITTED = []  # set once this python holds emit.lock: the one document is being printed
+CUT_PREFIX = "cut by the run deadline"  # every in-python stage cut's probe detail starts so
+CURRENT = ["final"]  # the stage this python is in now: what the run backstop names
+STAGES_PY = []  # this python's own stage rows so far, in run order (cmd_final appends)
+FOR_CLASS = [""]
+
+
+def _emit(work, text):
+    """Print `text` as THE document of this run, if this python wins
+    $WORK/emit.lock (the shell's fallback and its watchdog take the same lock,
+    so exactly one document reaches stdout). False when another printer won.
+    The run backstop is disarmed first: a document being printed is never
+    interrupted into a second one."""
+    _disarm_backstop()
+    # Ignore TERM BEFORE contending: a TERM landing between winning the lock and
+    # ignoring it would kill this python holding the lock with nothing printed,
+    # and every other printer would then find the lock taken.
+    old = None
+    try:
+        old = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except (ValueError, OSError, AttributeError):
+        pass
+    try:
+        os.mkdir(os.path.join(work, "emit.lock"))
+    except OSError:
+        if old is not None:
+            try:
+                signal.signal(signal.SIGTERM, old)
+            except (ValueError, OSError, AttributeError):
+                pass
+        return False
+    EMITTED.append(1)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    return True
+
+
+class _Backstop(BaseException):
+    """Raised into cmd_final by the run backstop's alarm (BaseException, so no
+    `except Exception` arm on the way swallows it)."""
+
+
+_BACKSTOP_TIMERS = []
+
+
+def _backstop_doc(work):
+    """The minimal UNKNOWN document -- the no-python fallback's shape -- with
+    stages[] as far as the run got, the running stage cut, and a run_backstop
+    probe naming it."""
+    running = CURRENT[0]
+    rows = STAGES_PY + ([] if running == "final" or any(x["name"] == running for x in STAGES_PY) else
+                        [{"name": running, "status": "cut", "elapsed_ms": 0, "budget_s": None,
+                          "detail": "running when the run backstop fired"}])
+    probes = [{"name": "run_backstop", "status": "unknown",
+               "detail": "the run deadline was %s s away and the final python had printed no verdict (stage %s was running)"
+                         % (_secs(int(min(2.0, RESERVE / 2.0) * 1000)), running)}]
+    stages = run_stages(work, rows, FOR_CLASS[0], probes)
+    stages[-1].update({"status": "cut", "detail": "the run backstop fired before emission"})
+    doc = {"verdict": "UNKNOWN", "override_eligible": False, "blocking": [], "overridable": [], "per_repo": {},
+           "self": {"pids": []}, "probes": probes, "stages": stages}
+    doc["run"] = run_summary(stages)
+    return json.dumps(doc) + "\n"
+
+
+def _crash_doc(work, exc):
+    """The minimal UNKNOWN document for a final python that raised: the run
+    backstop's shape with a final_crash probe naming the exception in place of
+    the run_backstop one."""
+    doc = json.loads(_backstop_doc(work))
+    doc["probes"] = [{"name": "final_crash", "status": "unknown",
+                      "detail": "the final python raised %s: %s (stage %s was running)"
+                                % (type(exc).__name__, str(exc)[:300], CURRENT[0])}]
+    doc["stages"][-1].update({"status": "failed", "detail": "the final python raised %s" % type(exc).__name__})
+    doc["run"] = run_summary(doc["stages"])
+    return json.dumps(doc) + "\n"
+
+
+def _arm_backstop(work):
+    """D5's python half: at deadline - min(2 s, reserve / 2), whatever cmd_final
+    is doing, emit the minimal UNKNOWN document instead. POSIX: SIGALRM raises
+    _Backstop into it. Windows python has no SIGALRM: a timer thread prints the
+    document itself and ends the process with exit 3. False -- armed nothing --
+    when that instant has already passed: the caller emits at once."""
+    fire = DEADLINE - min(2.0, RESERVE / 2.0) - time.monotonic()
+    if fire <= 0:
+        return False
+    if hasattr(signal, "setitimer"):
+        def on_alarm(_signum, _frame):
+            if not EMITTED:
+                raise _Backstop()
+        signal.signal(signal.SIGALRM, on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, fire)
+    else:
+        def on_timer():
+            # End the process only when THIS thread printed the document: if
+            # the main thread won emit.lock first it is mid-write, and an
+            # _exit here would cut that one document short.
+            if not EMITTED and _emit(work, _backstop_doc(work)):
+                sys.stdout.flush()
+                os._exit(3)
+        t = threading.Timer(fire, on_timer)
+        t.daemon = True
+        t.start()
+        _BACKSTOP_TIMERS.append(t)
+    return True
+
+
+def _disarm_backstop():
+    if hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    for t in _BACKSTOP_TIMERS:
+        if t is not threading.current_thread():
+            t.cancel()
+
+
+# The final python's internal stages that are not one block of cmd_final but a
+# function called from several places (repo_attribution) or lazily, at most once
+# (generic_read, lifetime_read): {name: [seconds, calls, budget_s at the first
+# call]}, read into stages[] by cmd_final. A nested call is not counted twice.
+STAGE_T = {}
+_STAGE_ACTIVE = set()
+
+
+def _timed(name, fn, budget=None):
+    def run(*a, **k):
+        if name in _STAGE_ACTIVE:
+            return fn(*a, **k)
+        rec = STAGE_T.setdefault(name, [0.0, 0, None])
+        if rec[1] == 0 and budget is not None:
+            rec[2] = budget()
+        _STAGE_ACTIVE.add(name)
+        was, CURRENT[0] = CURRENT[0], name
+        t0 = time.monotonic()
+        try:
+            return fn(*a, **k)
+        finally:
+            rec[0] += time.monotonic() - t0
+            rec[1] += 1
+            _STAGE_ACTIVE.discard(name)
+            CURRENT[0] = was
+    return run
+
+
+def _deadline_budget():
+    """A deadline-bounded stage's budget: the whole seconds the run has left."""
+    return max(0, int(_remaining()))
 
 
 def load(path):
@@ -740,9 +1263,9 @@ def cmd_device_id(home):
 
 def expand_env_ref_for_url(value, url):
     """`${NAME:-default}` -> this process's NAME when set and non-empty, else the
-    default - reading the environment ONLY for a strictly-loopback `url` (any
-    other URL resolves on the default arm, so no environment value leaves this
-    box); a no-default reference raises ValueError (UNEXPANDED_ENV_REF). The one
+    default - reading the environment ONLY for a `url` on 127.0.0.1 at this terminal's
+    hosting-runner port, QONTINUI_RUNNER_API_PORT (any other URL resolves on the
+    default arm, so no environment value leaves this box or reaches another runner); a no-default reference raises ValueError (UNEXPANDED_ENV_REF). The one
     python implementation is lib/mcp_env_ref.py (plan
     2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages);
     without it a value that carries a reference is refused, never sent."""
@@ -840,13 +1363,18 @@ def cmd_next_cursor(body):
 #   process-restart  today's machine-wide rule, unchanged, for every repo.
 # UNKNOWN activity or UNKNOWN attribution is the blocking case, never quiet
 # [policy: verification-and-evidence silent-empty-is-unknown].
-PER_REPO_ONLY_PROBES = {"touch_ledger", "generic_read", "lifetime_read"}
+PER_REPO_ONLY_PROBES = {"touch_ledger", "generic_read", "lifetime_read", "repo_attribution"}
 # The machine-level probes a checkout-* verdict stands on. An unknown one makes
 # every repo it has not already blocked UNKNOWN. coord_sessions is not among
 # them (a checkout kills no session; for checkout-return an unreadable finished
 # flag is folded in as "not finished", the blocking side), nor are custody and
-# transcripts (the touch ledger replaced them).
-CHECKOUT_PROBES = ("census", "runner_instances", "restart_readiness", "runner_coverage", "supervisor_builds")
+# transcripts (the touch ledger replaced them). repo_attribution is filed only when
+# the run deadline cut the path attribution. And ANY probe whose detail starts
+# with CUT_PREFIX -- an in-python stage the run deadline cut (custody, the cargo
+# locks) -- folds in the same way: whatever a cut stage would have said is unread,
+# so it can block a repo but never clear one.
+CHECKOUT_PROBES = ("census", "runner_instances", "restart_readiness", "runner_coverage", "supervisor_builds",
+                   "repo_attribution")
 BLOCKING_CAP = 20
 ALL = None  # "every repo"
 
@@ -938,6 +1466,27 @@ def _repo_of(path, root_native, primaries):
             return by_case[parts[0]], False
     linked = _linked_worktree_primary(p, root_native, primaries)
     return (linked, True) if linked else (None, False)
+
+
+ATTR = [0, 0]  # path attributions [made, refused because the stage time had run out]
+
+
+def _bounded(fn):
+    """_repo_of() against the run's stage time: with none left a path is not
+    attributed -- (None, False), which every caller already reads as "names no
+    checkout" -- and the refusal is counted, so per_repo_verdicts() files a
+    `repo_attribution` cut probe that makes every repo it has not blocked
+    UNKNOWN (a cut never opens a path to QUIET)."""
+    def run(path, root_native, primaries):
+        if _remaining() <= 0:  # cut: attribution
+            ATTR[1] += 1
+            return None, False
+        ATTR[0] += 1
+        return fn(path, root_native, primaries)
+    return run
+
+
+_repo_of = _timed("repo_attribution", _bounded(_repo_of))
 
 
 _DEP_CACHE = {}
@@ -1895,6 +2444,8 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
             led_state = "no ledger directory on this machine (the touch-ledger hook has never recorded here)"
         elif ledger_rc == "":
             led_state = "the ledger reader (touch-ledger-read.sh) was not found"
+        elif ledger_rc == "124":
+            led_state = "the ledger read was cut by the run deadline (stage ledger)"
         elif ledger_rc != "0":
             led_state = "the ledger reader exited %s" % ledger_rc
         else:
@@ -1925,7 +2476,7 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
             """(moved, dirty, unread) -- read only when some working session's
             in-window unattributed lines are all GENERIC, and at most once per run."""
             if not generic_read:
-                generic_read.append(primary_generic_blockers(primaries, root_native, since))
+                generic_read.append(_timed("generic_read", primary_generic_blockers, _deadline_budget)(primaries, root_native, since))
                 flush_deadline_notes()
                 for repo, why in sorted(UNREAD_REASONS.items()):
                     probe("generic_read", "unknown", "%s: %s" % (repo, why))
@@ -1937,7 +2488,7 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
             """{primary: _parked_state()} -- read only when a not-finished
             session's life holds a GENERIC unattributed line, and once per run."""
             if not parked_read:
-                parked_read.append(parked_states(primaries, root_native))
+                parked_read.append(_timed("lifetime_read", parked_states, _deadline_budget)(primaries, root_native))
                 flush_deadline_notes()
             return parked_read[0]
 
@@ -2026,6 +2577,10 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
                            % (why, touch_window_s, _names(moved), _names(dirty), _names(unread)))
 
         census_pids = set()
+        # A wrapper_of row is skipped only when the child it names is itself a
+        # census row: a malformed pair must block, never drop a session.
+        census_claude_pids = {q.get("pid") for q in (census or {}).get("processes") or []
+                              if q.get("kind") == "claude"}
         for p in (census or {}).get("processes") or []:
             kind, origin = p.get("kind"), p.get("origin")
             if origin == "self":
@@ -2042,6 +2597,13 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
                                             "why": why}))
                 continue
             census_pids.add(p.get("pid"))
+            if p.get("wrapper_of") is not None and p.get("wrapper_of") in census_claude_pids:
+                # An identity-shim wrapper (session-census.sh `wrapper_of`): its
+                # one child claude is judged by its own activity and ledger, so
+                # the pair is ONE session and the wrapper adds no ALL-repos
+                # target of its own. Its pid stays in census_pids so the
+                # runner-plane loop below does not re-add it as unjudged.
+                continue
             cls = "runner_session" if origin == "runner" else "external_session"
             sid, act = p.get("session_id"), p.get("activity") or "unknown"
             cwd_r, cwd_wt = _repo_of(p.get("cwd"), root_native, primaries)
@@ -2119,9 +2681,14 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
                 if os.path.exists(os.path.join(gd, lk)):
                     targets.append(({r}, {"class": "git_lock", "source": "filesystem", "lock": "%s/.git/%s" % (r, lk),
                                           "why": "a git process is mid-write in this checkout"}))
+        if ATTR[1]:
+            DEADLINE_NOTES.append(("repo_attribution", "%s after %d of %d path attribution(s)" % (
+                CUT_PREFIX, ATTR[0], ATTR[0] + ATTR[1])))
+        flush_deadline_notes()
 
     # ---- fold into per-repo verdicts ------------------------------------------
-    unk = [p for p in probes if p["status"] == "unknown" and p["name"].split(":")[0] in CHECKOUT_PROBES]
+    unk = [p for p in probes if p["status"] == "unknown"
+           and (p["name"].split(":")[0] in CHECKOUT_PROBES or p["detail"].startswith(CUT_PREFIX))]
     counts = {"QUIET": 0, "BUSY": 0, "UNKNOWN": 0}
     for r in sorted(per_repo):
         hits = [e for repos, e in targets if repos is ALL or r in repos]
@@ -2156,22 +2723,120 @@ def per_repo_verdicts(for_class, machine_verdict, per_repo, census, blocking, pr
 
 
 # --------------------------------------------------------------------------
+def run_stages(work, stages_py, for_class, probes):
+    """stages[] in run order: the shell's rows ($WORK/stages.tsv: python_resolve,
+    census, supervisor, readiness, coord_fleet, ledger), then this python's
+    (cargo_locks, custody, transcripts, repo_attribution, generic_read,
+    lifetime_read), then `final`, timed by this python up to emission (the stderr
+    summary carries the shell's whole-stage time for it). This python's rows but
+    `final` are appended to the file too, so the shell's one stderr summary line
+    names every stage. budget_s is the stage's own timeout cap, null where any
+    part of it is unbounded."""
+    rows = []
+    try:
+        with open(os.path.join(work, "stages.tsv"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                f = line.rstrip("\r\n").split("\t")
+                if len(f) < 5 or not f[0]:
+                    continue
+                try:
+                    el = int(f[2])
+                except ValueError:
+                    el = 0
+                try:
+                    budget = None if f[3] in ("", "-") else (int(f[3]) if f[3].isdigit() else float(f[3]))
+                except ValueError:
+                    budget = None
+                rows.append({"name": f[0], "status": f[1], "elapsed_ms": el, "budget_s": budget, "detail": "\t".join(f[4:])})
+    except OSError:
+        pass
+    checkout = for_class in ("checkout-ff", "checkout-return")
+    timed = []
+    for name, cut_note, unused in (
+            ("repo_attribution", None, "no --for checkout-*"),
+            ("generic_read", "generic_read",
+             "not needed: no working session's in-window unattributed calls are all GENERIC" if for_class == "checkout-ff"
+             else "only --for checkout-ff reads it"),
+            ("lifetime_read", "lifetime_read",
+             "not needed: no not-finished session's life holds a GENERIC unattributed call" if for_class == "checkout-return"
+             else "only --for checkout-return reads it")):
+        rec = STAGE_T.get(name)
+        if name == "repo_attribution" and checkout and rec is None:
+            rec = [0.0, 0, None]  # it ran and attributed no path (nothing needed attributing)
+        if rec is None or (name == "repo_attribution" and not checkout):
+            timed.append({"name": name, "status": "skipped", "elapsed_ms": int(rec[0] * 1000) if rec else 0,
+                          "budget_s": None, "detail": unused})
+            continue
+        cut = (name == "repo_attribution" and ATTR[1] > 0) or (
+            cut_note is not None and any(p["name"] == cut_note and p["detail"].startswith("deadline reached") for p in probes))
+        timed.append({"name": name, "status": "cut" if cut else "completed", "elapsed_ms": int(rec[0] * 1000),
+                      "budget_s": rec[2], "detail": "%d call(s)" % rec[1]})
+    own = stages_py + timed
+    try:
+        run_start = float(os.environ.get("QMQC_RUN_START") or time.time())
+    except ValueError:
+        run_start = time.time()
+    for x in own:
+        if x["status"] == "cut":
+            sys.stderr.write("machine-quiesce-check: stage %s cut at %d s by the run deadline\n"
+                             % (x["name"], int(max(0.0, time.time() - run_start))))
+    try:
+        with open(os.path.join(work, "stages.tsv"), "a", encoding="utf-8") as fh:
+            for x in own:
+                fh.write("%s\t%s\t%d\t%s\t%s\n" % (x["name"], x["status"], x["elapsed_ms"],
+                                                    "-" if x["budget_s"] is None else x["budget_s"],
+                                                    re.sub(r"[\t\r\n]", " ", x["detail"])))
+    except OSError:
+        pass
+    final = {"name": "final", "status": "completed", "elapsed_ms": max(0, int((time.monotonic() - PY_T0) * 1000)),
+             "budget_s": None, "detail": "to emission, on this python's clock"}
+    return rows + own + [final]
+
+
+def run_summary(stages):
+    """run{}: the deadline and the emit reserve in force, the run's real-clock
+    time so far, and the stages cut."""
+    try:
+        start_ms = int(os.environ.get("QMQC_RUN_START_MS") or "")
+    except ValueError:
+        try:
+            start_ms = int(float(os.environ.get("QMQC_RUN_START") or time.time()) * 1000)
+        except ValueError:
+            start_ms = int(time.time() * 1000)
+    limit_ms, reserve_ms = RUN_LIMIT if RUN_LIMIT else (100000, 8000)
+    return {"deadline_s": _secs(limit_ms), "emit_reserve_s": _secs(reserve_ms),
+            "elapsed_ms": max(0, int(time.time() * 1000) - start_ms),
+            "cut": [x["name"] for x in stages if x["status"] == "cut"]}
+
+
 def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_id, script_dir, mode,
               for_class="", touch_window_s="21600", exit_quiet="0", ledger_path="", ledger_rc=""):
     if BAD_DEADLINE:
         sys.stderr.write("machine-quiesce-check: QMQC_RUN_DEADLINE_S=%r is not a finite number of seconds above 0 -- using the default 100\n" % BAD_DEADLINE[0])
+    if BAD_RESERVE:
+        sys.stderr.write("machine-quiesce-check: QMQC_EMIT_RESERVE_S=%r is not a number of seconds above 0 and below the %s s deadline -- using %s\n"
+                         % (BAD_RESERVE[0], _secs(RUN_LIMIT[0]), _secs(RUN_LIMIT[1])))
     probes, blocking, overridable, ide_ignored = [], [], [], []
     rd_items = []  # (repos-or-ALL, entry): readiness planes, itemised for --for checkout-*
 
     def probe(name, st, detail):
         probes.append({"name": name, "status": st, "detail": detail})
 
+    stages_py = STAGES_PY  # this python's own stage rows, in run order (the backstop reads them too)
+    FOR_CLASS[0] = for_class
+
+    def stage(name, st, t0, budget, detail):
+        stages_py.append({"name": name, "status": st, "elapsed_ms": max(0, int((time.monotonic() - t0) * 1000)),
+                          "budget_s": budget, "detail": detail})
+
     # ---- census -----------------------------------------------------------
     census = load(census_path)
     self_pids, self_agents, self_resolved = set(), set(), False
     census_runners = 0
     unreadable = census.get("unreadable_nodes") if isinstance(census, dict) else None
-    if census_rc not in ("0", "1", "3") or not isinstance(census, dict) or not isinstance(census.get("processes"), list):
+    if census_rc == "124":
+        probe("census", "unknown", "session-census.sh cut at %s s by the run deadline (stage census)" % _cut_at(work, "census"))
+    elif census_rc not in ("0", "1", "3") or not isinstance(census, dict) or not isinstance(census.get("processes"), list):
         probe("census", "unknown", "session-census.sh exit %s, output %s" % (
             census_rc, "unparseable" if census is None else "missing processes[]"))
     elif not isinstance(unreadable, dict) or not isinstance(unreadable.get("count"), int):
@@ -2222,7 +2887,16 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
         if isinstance(svc, dict) and isinstance(svc.get("count"), int) and svc["count"] > 0:
             detail += "; %d unreadable node(s) in Windows session 0 (services) ignored (pids %s)" % (
                 svc["count"], ",".join(str(x) for x in (svc.get("pids") or [])[:12]))
-        if unreadable["count"] > 0:
+        if census.get("complete") is not True:
+            # A census its own --deadline-s stopped (plan D4): the rows it read
+            # still blocked above -- a live session found is a fact -- but what
+            # it did not read is UNKNOWN, never quiet. An ABSENT field is the
+            # same UNKNOWN: no compatibility arm for a census predating it.
+            probe("census", "unknown", "%s; %s" % (
+                ("census cut: %s" % census.get("cut")) if census.get("complete") is False else
+                "census document carries no complete field" if "complete" not in census else
+                "census complete field is %r, not true" % (census.get("complete"),), detail))
+        elif unreadable["count"] > 0:
             # Say WHY a session-0 node was not excused, so a nightly UNKNOWN on
             # a box running a node service names what to change.
             refused = [u for u in (unreadable.get("processes") or []) if isinstance(u, dict) and u.get("not_a_service")]
@@ -2262,7 +2936,8 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
                 probe(name, "not_applicable", "nothing listening on 127.0.0.1:%d" % port)
             continue
         if not st.startswith("http 2"):
-            probe(name, "unknown", "/restart-readiness: %s" % st)
+            probe(name, "unknown", "/restart-readiness: %s%s" % (st, " (cut by the run deadline, stage readiness)"
+                                                                  if os.path.exists(os.path.join(work, "http", "readiness_%d.cut" % port)) else ""))
             continue
         doc = load(os.path.join(work, "http", "readiness_%d.body" % port))
         if not isinstance(doc, dict) or not isinstance(doc.get("safe_to_restart"), bool):
@@ -2368,15 +3043,28 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
     # leading zero, runs past 9 digits, or is not above the heartbeat is one
     # cargo-guard refuses -- read here it would count a LIVE lock as stale
     # (negative, or between two heartbeats) and discount it into quiet.
+    t_stage, CURRENT[0], b_stage = time.monotonic(), "cargo_locks", _deadline_budget()
     hb = os.environ.get("CARGO_GUARD_LOCK_HEARTBEAT_INTERVAL") or "30"
     hb = int(hb) if re.fullmatch(r"[1-9][0-9]{0,3}", hb) else 30
     stale_raw = os.environ.get("CARGO_GUARD_LOCK_STALE_AFTER") or "120"
     stale_ok = re.fullmatch(r"[1-9][0-9]{0,8}", stale_raw) is not None and int(stale_raw) > hb
     stale_after = int(stale_raw) if stale_ok else 0
-    locks = sorted(set(glob.glob(os.path.join(root_native, "*", ".build-state", "locks", "cargo.lockdir")) +
-                       glob.glob(os.path.join(root_native, "agent-worktrees", "*", "*", ".build-state", "locks", "cargo.lockdir")) +
-                       glob.glob(os.path.join(root_native, "qontinui-worktrees", "*", "*", ".build-state", "locks", "cargo.lockdir"))))
-    if not locks:
+    # Each glob, and each lockdir's stat, checks the stage time first; a cut
+    # leaves a live lock unruled-out, so it is UNKNOWN (machine-wide, and every
+    # repo it does not block, through CUT_PREFIX).
+    lock_globs = [os.path.join(root_native, "*", ".build-state", "locks", "cargo.lockdir"),
+                  os.path.join(root_native, "agent-worktrees", "*", "*", ".build-state", "locks", "cargo.lockdir"),
+                  os.path.join(root_native, "qontinui-worktrees", "*", "*", ".build-state", "locks", "cargo.lockdir")]
+    found, lock_cut = [], None
+    for gi, pat in enumerate(lock_globs):
+        if _remaining() <= 0:  # cut: lock globs
+            lock_cut = "%s after %d of %d lock globs" % (CUT_PREFIX, gi, len(lock_globs))
+            break
+        found += glob.glob(pat)
+    locks = sorted(set(found))
+    if lock_cut:
+        probe("cargo_guard_lock", "unknown", lock_cut + " -- a live cargo-guard lock cannot be ruled out")
+    elif not locks:
         probe("cargo_guard_lock", "not_applicable", "no cargo.lockdir under any checkout")
     elif not stale_ok:
         probe("cargo_guard_lock", "unknown",
@@ -2385,7 +3073,10 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
               % (stale_raw, hb))
     else:
         fresh = 0
-        for lk in locks:
+        for li, lk in enumerate(locks):
+            if _remaining() <= 0:  # cut: lockdirs
+                lock_cut = "%s after %d of %d lockdirs" % (CUT_PREFIX, li, len(locks))
+                break
             try:
                 age = int(NOW - os.stat(lk).st_mtime)
             except OSError:
@@ -2399,7 +3090,11 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
                     holder = None
                 blocking.append({"class": "build_lock", "source": "cargo-guard", "lockdir": lk.replace("\\", "/"),
                                  "age_s": age, "holder_pid": holder})
-        probe("cargo_guard_lock", "ok", "%d lockdir(s), %d fresh (heartbeat within %ds)" % (len(locks), fresh, stale_after))
+        if lock_cut:
+            probe("cargo_guard_lock", "unknown", lock_cut + " -- a live cargo-guard lock cannot be ruled out")
+        else:
+            probe("cargo_guard_lock", "ok", "%d lockdir(s), %d fresh (heartbeat within %ds)" % (len(locks), fresh, stale_after))
+    stage("cargo_locks", "cut" if lock_cut else "completed", t_stage, b_stage, lock_cut or "%d lockdir(s)" % len(locks))
 
     # ---- coord session rows ---------------------------------------------------
     finished_sids, coord_ok = set(), False
@@ -2465,10 +3160,18 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
                 ("; fell through " + "; ".join(rungs)) if rungs else ""))
 
     # ---- primaries: custody -------------------------------------------------
-    per_repo, custody_bad = {}, []
-    for d in sorted(os.listdir(root_native)):
+    # Every primary is listed; its custody records are read only while the
+    # stage time lasts, and the ones left unread are custody_status unknown.
+    t_stage, CURRENT[0], b_stage = time.monotonic(), "custody", _deadline_budget()
+    per_repo, custody_bad, custody_cut = {}, [], None
+    prim = [d for d in sorted(os.listdir(root_native)) if os.path.isdir(os.path.join(root_native, d, ".git"))]
+    for pi, d in enumerate(prim):
         gd = os.path.join(root_native, d, ".git")
-        if not os.path.isdir(gd):
+        if custody_cut is None and _remaining() <= 0:
+            custody_cut = "%s after %d of %d primaries' custody records" % (CUT_PREFIX, pi, len(prim))
+        if custody_cut:
+            per_repo[d] = {"last_custody_seen": None, "last_custody_age_s": None, "custody_status": "unknown",
+                           "newest_transcript_write": None, "newest_transcript_age_s": None}
             continue
         files = glob.glob(os.path.join(gd, "qontinui-custody.d", "*.json"))
         legacy = os.path.join(gd, "qontinui-custody.json")
@@ -2491,77 +3194,101 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
                 cstat = "ok"
         per_repo[d] = {"last_custody_seen": iso(newest), "last_custody_age_s": int(NOW - newest) if newest is not None else None,
                        "custody_status": cstat, "newest_transcript_write": None, "newest_transcript_age_s": None}
-    probe("custody", "unknown" if custody_bad else "ok",
-          ("unreadable record(s): " + ", ".join(custody_bad[:6])) if custody_bad else
+    probe("custody", "unknown" if custody_bad or custody_cut else "ok",
+          custody_cut or ("unreadable record(s): " + ", ".join(custody_bad[:6])) if custody_bad or custody_cut else
           "%d primar%s, %d with a custody record" % (len(per_repo), "y" if len(per_repo) == 1 else "ies",
                                                        sum(1 for v in per_repo.values() if v["custody_status"] == "ok")))
+    stage("custody", "cut" if custody_cut else "completed", t_stage, b_stage,
+          custody_cut or "%d primar%s" % (len(per_repo), "y" if len(per_repo) == 1 else "ies"))
 
     # ---- transcripts ----------------------------------------------------------
+    # Under --for the walk is not run at all: its per-repo results were dropped
+    # there (the touch ledger replaced them), and what it fed -- the top-level
+    # newest_transcript_write and the machine-wide transcripts probe -- bears on
+    # no per-repo verdict. Without --for the walk checks the stage time between
+    # files, and a cut walk is UNKNOWN.
     # QMQC_HOME: a native Windows python ignores $HOME, so a test needs its own
     # handle on "~" or it would read the operator's real transcripts.
-    home = os.environ.get("QMQC_HOME") or os.path.expanduser("~")
-    acct_root = os.environ.get("QONTINUI_CLAUDE_ACCOUNTS_ROOT") or ("C:/claude" if os.name == "nt" else home)
-    cands = set(glob.glob(os.path.join(acct_root, ".claude-*")))
-    # script_dir is this skill directory (<config-repo>/.claude/skills/return-to-main)
-    # or a runner-provisioned copy of it; the config repo's accounts.json is three
-    # levels up from the former and absent for the latter (the root rung covers it).
-    for aj in (os.path.join(root_native, "qontinui-claude-config", "accounts.json"),
-               os.path.join(script_dir, "..", "..", "..", "accounts.json")):
-        doc = load(aj)
-        for a in ((doc or {}).get("accounts") or []) if isinstance(doc, dict) else []:
-            if isinstance(a, dict) and a.get("id"):
-                cands.add(os.path.join(acct_root, ".claude-%s" % a["id"]))
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        cands.add(os.environ["CLAUDE_CONFIG_DIR"])
-    cands.add(os.path.join(home, ".claude"))
-    proj_dirs = sorted({os.path.normcase(os.path.abspath(os.path.join(c, "projects"))) for c in cands
-                        if os.path.isdir(os.path.join(c, "projects"))})
-    enc = lambda p: re.sub(r"[^A-Za-z0-9]", "-", p.rstrip("/\\"))
-    enc_root = enc(root_native)
-    newest_by_proj, newest_all = {}, None
-    for pd in proj_dirs:
-        for dp, dn, fn in os.walk(pd):
-            if self_sid and self_sid in dn:
-                dn.remove(self_sid)  # this job's own subagent transcripts
-            for f in fn:
-                if not f.endswith(".jsonl") or (self_sid and f == self_sid + ".jsonl"):
-                    continue
-                try:
-                    m = os.stat(os.path.join(dp, f)).st_mtime
-                except OSError:
-                    continue
-                proj = os.path.relpath(dp, pd).replace("\\", "/").split("/")[0]
-                if m > newest_by_proj.get(proj, (0, None))[0]:
-                    newest_by_proj[proj] = (m, pd)
-                if newest_all is None or m > newest_all[0]:
-                    newest_all = (m, proj)
-    for repo, v in per_repo.items():
-        if for_class:
-            # Replaced under --for by the touch ledger (per_repo[R].verdict):
-            # the project-dir prefix guess read every repo as touched 0 s ago
-            # on a box whose sessions all sit at the workspace root.
+    t_stage, CURRENT[0], b_stage = time.monotonic(), "transcripts", _deadline_budget()
+    newest_by_proj, newest_all, walk_cut = {}, None, None
+    if for_class:
+        for v in per_repo.values():
             for k in ("newest_transcript_write", "newest_transcript_age_s"):
                 v.pop(k, None)
-            continue
-        er = enc(os.path.join(root_native, repo))
-        best = None
-        for proj, (m, _pd) in newest_by_proj.items():
-            # The project-dir name is the session's cwd with every
-            # non-alphanumeric turned into '-', so it is lossy: a prefix match
-            # over-attributes (`repo-foo` counts for `repo`), which only ever
-            # ADDS recent activity. A session at the workspace root, or above
-            # it, can touch any repo, so it counts for every one.
-            if proj == er or proj.startswith(er + "-") or proj == enc_root or enc_root.startswith(proj + "-"):
-                if best is None or m > best:
-                    best = m
-        v["newest_transcript_write"] = iso(best)
-        v["newest_transcript_age_s"] = int(NOW - best) if best is not None else None
-    if not proj_dirs:
-        probe("transcripts", "unknown", "no Claude account projects/ directory found (accounts root %s)" % acct_root)
+        probe("transcripts", "not_applicable", "replaced by the touch ledger under --for")
+        stage("transcripts", "skipped", t_stage, None, "replaced by the touch ledger under --for")
     else:
-        probe("transcripts", "ok", "%d projects dir(s); newest write %s%s" % (
-            len(proj_dirs), iso(newest_all[0]) if newest_all else "none",
-            " (this job's own transcript excluded)" if self_sid else " (no --self-session-id: own transcript NOT excluded)"))
+        home = os.environ.get("QMQC_HOME") or os.path.expanduser("~")
+        acct_root = os.environ.get("QONTINUI_CLAUDE_ACCOUNTS_ROOT") or ("C:/claude" if os.name == "nt" else home)
+        cands = set(glob.glob(os.path.join(acct_root, ".claude-*")))
+        # script_dir is this skill directory (<config-repo>/.claude/skills/return-to-main)
+        # or a runner-provisioned copy of it; the config repo's accounts.json is three
+        # levels up from the former and absent for the latter (the root rung covers it).
+        for aj in (os.path.join(root_native, "qontinui-claude-config", "accounts.json"),
+                   os.path.join(script_dir, "..", "..", "..", "accounts.json")):
+            doc = load(aj)
+            for a in ((doc or {}).get("accounts") or []) if isinstance(doc, dict) else []:
+                if isinstance(a, dict) and a.get("id"):
+                    cands.add(os.path.join(acct_root, ".claude-%s" % a["id"]))
+        if os.environ.get("CLAUDE_CONFIG_DIR"):
+            cands.add(os.environ["CLAUDE_CONFIG_DIR"])
+        cands.add(os.path.join(home, ".claude"))
+        proj_dirs = sorted({os.path.normcase(os.path.abspath(os.path.join(c, "projects"))) for c in cands
+                            if os.path.isdir(os.path.join(c, "projects"))})
+        enc = lambda p: re.sub(r"[^A-Za-z0-9]", "-", p.rstrip("/\\"))
+        enc_root = enc(root_native)
+        n_files, n_dirs = 0, 0
+        for pd in proj_dirs:
+            for dp, dn, fn in os.walk(pd):
+                if self_sid and self_sid in dn:
+                    dn.remove(self_sid)  # this job's own subagent transcripts
+                for f in fn:
+                    if _remaining() <= 0:  # cut: walk
+                        walk_cut = "%s after %d of %d projects dir(s) (%d file(s) read)" % (
+                            CUT_PREFIX, n_dirs, len(proj_dirs), n_files)
+                        break
+                    if not f.endswith(".jsonl") or (self_sid and f == self_sid + ".jsonl"):
+                        continue
+                    n_files += 1
+                    try:
+                        m = os.stat(os.path.join(dp, f)).st_mtime
+                    except OSError:
+                        continue
+                    proj = os.path.relpath(dp, pd).replace("\\", "/").split("/")[0]
+                    if m > newest_by_proj.get(proj, (0, None))[0]:
+                        newest_by_proj[proj] = (m, pd)
+                    if newest_all is None or m > newest_all[0]:
+                        newest_all = (m, proj)
+                if walk_cut:
+                    break
+            if walk_cut:
+                break
+            n_dirs += 1
+        for repo, v in per_repo.items():
+            er = enc(os.path.join(root_native, repo))
+            best = None
+            for proj, (m, _pd) in newest_by_proj.items():
+                # The project-dir name is the session's cwd with every
+                # non-alphanumeric turned into '-', so it is lossy: a prefix match
+                # over-attributes (`repo-foo` counts for `repo`), which only ever
+                # ADDS recent activity. A session at the workspace root, or above
+                # it, can touch any repo, so it counts for every one.
+                if proj == er or proj.startswith(er + "-") or proj == enc_root or enc_root.startswith(proj + "-"):
+                    if best is None or m > best:
+                        best = m
+            v["newest_transcript_write"] = iso(best)
+            v["newest_transcript_age_s"] = int(NOW - best) if best is not None else None
+        if walk_cut:
+            probe("transcripts", "unknown", walk_cut)
+        elif not proj_dirs:
+            probe("transcripts", "unknown", "no Claude account projects/ directory found (accounts root %s)" % acct_root)
+        else:
+            probe("transcripts", "ok", "%d projects dir(s); newest write %s%s" % (
+                len(proj_dirs), iso(newest_all[0]) if newest_all else "none",
+                " (this job's own transcript excluded)" if self_sid else " (no --self-session-id: own transcript NOT excluded)"))
+        stage("transcripts", "cut" if walk_cut else "completed", t_stage, b_stage,
+              walk_cut or "%d projects dir(s)" % len(proj_dirs))
+    CURRENT[0] = "final"
 
     # ---- verdict --------------------------------------------------------------
     unknown = any(p["status"] == "unknown" for p in probes if p["name"] not in PER_REPO_ONLY_PROBES)
@@ -2577,6 +3304,7 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
     # ---- per-resource verdicts (--for) ------------------------------------------
     per_summary, exit_quiet_rc = None, None
     if for_class:
+        CURRENT[0] = "repo_attribution"
         per_summary, exit_quiet_rc = per_repo_verdicts(
             for_class, verdict, per_repo, census if isinstance(census, dict) else None, blocking, probes,
             rd_items, finished_sids, coord_ok, root_native, int(touch_window_s), exit_quiet == "1",
@@ -2589,7 +3317,7 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
         "ide_checks_ignored": ide_ignored,
         "per_repo": per_repo,
         "newest_transcript_write": ({"at": iso(newest_all[0]), "age_s": int(NOW - newest_all[0]), "project": newest_all[1]}
-                                    if newest_all else None),
+                                    if newest_all else None),  # dropped under --for, below
         "self": {"pids": sorted(self_pids), "agent_pids": sorted(self_agents), "resolved": self_resolved,
                  "session_id": self_sid or None},
         "probes": probes,
@@ -2599,31 +3327,41 @@ def cmd_final(work, census_path, census_rc, root, root_native, self_sid, device_
     if for_class:
         doc["for"] = for_class
         doc["per_repo_summary"] = per_summary
-    if mode == "json":
-        print(json.dumps(doc))
-    else:
-        print("MACHINE QUIESCE CHECK  %s  root=%s" % (doc["as_of"], root))
-        print("  verdict: %s%s" % (verdict, "  (overridable only -- D3's per-repo override may apply)" if doc["override_eligible"] else ""))
-        for title, arr in (("blocking", blocking), ("overridable", overridable),
-                           ("ignored rust-analyzer checks", ide_ignored)):
-            print("  %s: %d" % (title, len(arr)))
-            for e in arr:
-                print("    - " + ", ".join("%s=%s" % (k, e[k]) for k in e if e[k] not in (None, [], "")))
-        print("  probes:")
-        for p in probes:
-            print("    %-24s %-15s %s" % (p["name"], p["status"], p["detail"]))
-        if for_class:
-            print("  per repo, --for %s (%s):" % (for_class, ", ".join("%s %d" % kv for kv in sorted(per_summary["counts"].items()))))
-            for r, v in per_repo.items():
-                why = ("%d blocking, first %s: %s" % (v["blocking_count"], v["blocking"][0]["class"], v["blocking"][0].get("why", ""))
-                       if v["blocking"] else (v.get("unknown_because") or ""))
-                work = v.get("work")
-                print("    %-36s %-8s %s%s" % (r, v["verdict"], why[:180], ("  work: " + work["reason"]) if work else ""))
+        del doc["newest_transcript_write"]  # the walk that would set it is not run under --for
+    CURRENT[0] = "final"
+    stages = run_stages(work, stages_py, for_class, probes)
+    doc["stages"] = stages
+    doc["run"] = run_summary(stages)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        if mode == "json":
+            print(json.dumps(doc))
         else:
-            print("  per repo (custody age / transcript age):")
-            for r, v in per_repo.items():
-                fmt = lambda s: "-" if s is None else ("%dh%02dm" % (s // 3600, (s % 3600) // 60))
-                print("    %-36s %-9s %s" % (r, fmt(v["last_custody_age_s"]), fmt(v["newest_transcript_age_s"])))
+            print("MACHINE QUIESCE CHECK  %s  root=%s" % (doc["as_of"], root))
+            print("  verdict: %s%s" % (verdict, "  (overridable only -- D3's per-repo override may apply)" if doc["override_eligible"] else ""))
+            for title, arr in (("blocking", blocking), ("overridable", overridable),
+                               ("ignored rust-analyzer checks", ide_ignored)):
+                print("  %s: %d" % (title, len(arr)))
+                for e in arr:
+                    print("    - " + ", ".join("%s=%s" % (k, e[k]) for k in e if e[k] not in (None, [], "")))
+            print("  probes:")
+            for p in probes:
+                print("    %-24s %-15s %s" % (p["name"], p["status"], p["detail"]))
+            print("  stages: " + " ".join("%s=%s/%d" % (x["name"], x["status"], x["elapsed_ms"]) for x in stages))
+            if for_class:
+                print("  per repo, --for %s (%s):" % (for_class, ", ".join("%s %d" % kv for kv in sorted(per_summary["counts"].items()))))
+                for r, v in per_repo.items():
+                    why = ("%d blocking, first %s: %s" % (v["blocking_count"], v["blocking"][0]["class"], v["blocking"][0].get("why", ""))
+                           if v["blocking"] else (v.get("unknown_because") or ""))
+                    rwork = v.get("work")
+                    print("    %-36s %-8s %s%s" % (r, v["verdict"], why[:180], ("  work: " + rwork["reason"]) if rwork else ""))
+            else:
+                print("  per repo (custody age / transcript age):")
+                for r, v in per_repo.items():
+                    fmt = lambda s: "-" if s is None else ("%dh%02dm" % (s // 3600, (s % 3600) // 60))
+                    print("    %-36s %-9s %s" % (r, fmt(v["last_custody_age_s"]), fmt(v["newest_transcript_age_s"])))
+    if not _emit(work, buf.getvalue()):
+        return 3  # another printer (the shell's fallback or its watchdog) already printed the document
     if exit_quiet_rc is not None:
         return exit_quiet_rc
     return {"QUIET": 0, "BUSY": 1, "UNKNOWN": 3}[verdict]
@@ -2647,12 +3385,44 @@ if __name__ == "__main__":
                                and isinstance(p.get("session_id"), str) and re.match(r"^[A-Za-z0-9_-]+$", p["session_id"])
                                and p.get("origin") != "self"})) if isinstance(c, dict) else "")
     elif sub == "final":
-        sys.exit(cmd_final(*sys.argv[2:16]))
+        try:
+            if not _arm_backstop(sys.argv[2]):
+                raise _Backstop()  # this python started after its backstop instant
+            rc = cmd_final(*sys.argv[2:16])
+        except _Backstop:
+            _emit(sys.argv[2], _backstop_doc(sys.argv[2]))
+            rc = 3
+        except Exception as exc:  # noqa: BLE001 -- a crash must still emit the one document
+            # A crash would otherwise exit 1 -- the BUSY code -- with nothing on
+            # stdout. Emit the minimal UNKNOWN document naming the failure (a
+            # no-op when a document already went out) and exit 3.
+            _disarm_backstop()
+            try:
+                doc = _crash_doc(sys.argv[2], exc)
+            except BaseException:  # noqa: BLE001 -- the crash came from the state the doc is built from
+                doc = json.dumps({"verdict": "UNKNOWN", "override_eligible": False, "blocking": [], "overridable": [],
+                                  "per_repo": {}, "self": {"pids": []}, "stages": [],
+                                  "run": {"deadline_s": None, "emit_reserve_s": None, "elapsed_ms": 0, "cut": []},
+                                  "probes": [{"name": "final_crash", "status": "unknown",
+                                              "detail": "the final python raised %s and its crash document could not be built"
+                                                        % type(exc).__name__}]}) + "\n"
+            _emit(sys.argv[2], doc)
+            rc = 3
+        _disarm_backstop()
+        # Windows: a timer thread that won emit.lock may still be writing THE
+        # document; a daemon thread dies at interpreter shutdown, so wait for it.
+        for t in _BACKSTOP_TIMERS:
+            if t is not threading.current_thread() and t.is_alive():
+                t.join(5)
+        sys.exit(rc)
     else:
         sys.exit(4)
 PYEOF
 QPY="$(native "$WORK/qmqc.py")"
 qpy() { "${PY[@]}" "$QPY" "$@"; }
+# qpy_b <cap_s> <args...>: one qpy helper under run_bounded, inside the current
+# stage: min(cap, what the stage has left) (D7: 10 s each).
+qpy_b() { local cap="$1"; shift; stage_left "$cap"; run_bounded "$_SN" "$_B" "${PY[@]}" "$QPY" "$@"; }
 
 # ---- 1. census -------------------------------------------------------------
 # The census resolves its own interpreter with the unbounded loop this script
@@ -2665,25 +3435,71 @@ if [ -n "${HOOK_PY3_ARG:-}" ]; then
   printf '#!/bin/sh\nexec %s %s "$@"\n' "$(printf '%q' "$HOOK_PY3_EXE")" "$(printf '%q' "$HOOK_PY3_ARG")" > "$CENSUS_PY"
   chmod +x "$CENSUS_PY"
 fi
-PYTHON="$CENSUS_PY" bash "$CENSUS" --json >"$WORK/census.json" 2>"$WORK/census.err"; CENSUS_RC=$?
+# Each stage's budget is carved from what the run has left before its emit
+# reserve (D1, D7): the census at most 45 s and half of what is left.
+# The census also bounds ITSELF (plan D4): --deadline-s 3 s inside the stage's
+# budget, so it stops and emits the rows it has (`complete: false`, a named
+# `cut`) before run_bounded would have to kill it mid-write. A budget under 6 s
+# gives it half instead, never less than 1 ms; run_bounded stays the backstop.
+_qmqc_budget 45 2; stage_begin census
+_CDMS=$(( _BMS - 3000 )); [ "$_CDMS" -ge $(( _BMS / 2 )) ] || _CDMS=$(( _BMS / 2 )); [ "$_CDMS" -ge 1 ] || _CDMS=1
+_qmqc_s "$_CDMS"; _CDS="$_S"
+run_bounded census "$_SB" env PYTHON="$CENSUS_PY" bash "$CENSUS" --json --deadline-s "$_CDS" >"$WORK/census.json" 2>"$WORK/census.err"; CENSUS_RC=$?
+case "$CENSUS_RC" in 0|1|3) _SS=completed ;; *) _SS=failed ;; esac
+# A census that stopped at its own --deadline-s is a cut stage like any other:
+# the ledger row, run.cut and the one stderr line all say so.
+_SD="exit $CENSUS_RC"
+if [ "$_SS" = completed ] && grep -q '"complete": false' "$WORK/census.json" 2>/dev/null; then
+  rb_mark_cut census; _SD="$_SD; stopped at its own --deadline-s $_CDS s"
+fi
+stage_end "$_SS" "$_SD"
 
 # ---- 2. runner instances + readiness ----------------------------------------
-http_fetch sup_runners GET "http://127.0.0.1:9875/runners" "" "" 10
-http_fetch sup_builds GET "http://127.0.0.1:9875/builds" "" "" 10
-for port in $(qpy ports "$(native "$WORK")"); do
-  http_fetch "readiness_$port" GET "http://127.0.0.1:$port/restart-readiness" "" "" "$READINESS_TIMEOUT"
+SUP="${QMQC_SUPERVISOR_BASE:-http://127.0.0.1:9875}"; SUP="${SUP%/}"
+_qmqc_budget 20; stage_begin supervisor
+stage_left 10; http_fetch sup_runners GET "$SUP/runners" "" "" "$_B"
+stage_left 10; http_fetch sup_builds GET "$SUP/builds" "" "" "$_B"
+stage_end completed "runners $(cat "$WORK/http/sup_runners.status" 2>/dev/null); builds $(cat "$WORK/http/sup_builds.status" 2>/dev/null)"
+# One readiness stage for every port, each port's outcome and time in its
+# detail. READINESS_TIMEOUT caps the ports TOGETHER (D7): each port gets what
+# the stage has left; a port the run deadline curtailed or never reached reads
+# `timeout`, marked as cut.
+_qmqc_budget "$READINESS_TIMEOUT" 2; stage_begin readiness; _SD=""
+if [ -n "${QMQC_RUNNER_PORTS:-}" ]; then
+  PORTS="$QMQC_RUNNER_PORTS"
+else
+  PORTS="$(qpy_b 10 ports "$(native "$WORK")")"
+  [ -n "$PORTS" ] || PORTS=9876  # the port every run probes, when the list itself was cut
+fi
+for port in $PORTS; do
+  _qmqc_ms; _SP="$_MS"
+  stage_left "$READINESS_TIMEOUT"
+  http_fetch "readiness_$port" GET "http://127.0.0.1:$port/restart-readiness" "" "" "$_B"
+  _qmqc_ms
+  # A deadline cut only when the port's budget was curtailed below
+  # READINESS_TIMEOUT AND the port actually ran out that budget; an earlier
+  # `timeout` (curl's own connect timeout) is the port's, not the deadline's.
+  if [ -z "${QMQC_FIXTURE_DIR:-}" ] && [ "$_BMS" -lt $(( READINESS_TIMEOUT * 1000 )) ] && { [ "$_BMS" -le 5000 ] || ! grep -q 'Connection timed out' "$WORK/http/readiness_$port.err" 2>/dev/null; } && [ "$(cat "$WORK/http/readiness_$port.status" 2>/dev/null)" = timeout ]; then
+    : >"$WORK/http/readiness_$port.cut"; rb_mark_cut readiness
+  fi
+  _qmqc_ms; _SD="$_SD${_SD:+; }$port: $(cat "$WORK/http/readiness_$port.status" 2>/dev/null), $(( _MS - _SP )) ms"
 done
+if [ -n "$_SD" ]; then stage_end completed "$_SD"; else stage_end failed "no runner port resolved"; fi
 
 # ---- 3. coord session rows ----------------------------------------------------
-DEVICE_ID="$(qpy device-id "$(native "$HOME")")"
+# The coord_fleet stage's time includes this device-id read, which runs in every
+# mode (the final python names the device with it).
+_qmqc_budget 30 2; stage_begin coord_fleet
+DEVICE_ID="$(qpy_b 10 device-id "$(native "$HOME")")"
 MAX_PAGES=10
 fetch_fleet_pages() { # <prefix> <base> <header-file>
   local prefix="$1" base="$2" hdr="$3" page=1 cursor="" q
   while [ "$page" -le "$MAX_PAGES" ]; do
     q="device_id=$DEVICE_ID&limit=200"; [ -n "$cursor" ] && q="$q&cursor=$cursor"
-    http_fetch "${prefix}$page" GET "$base/coord/sessions/fleet?$q" "$hdr"
+    stage_left "$HTTP_TIMEOUT"
+    http_fetch "${prefix}$page" GET "$base/coord/sessions/fleet?$q" "$hdr" "" "$_B"
     case "$(http_code "${prefix}$page")" in 2*) ;; *) return 1 ;; esac
-    cursor="$(qpy next-cursor "$(native "$WORK/http/${prefix}$page.body")")"
+    cursor="$(qpy_b 10 next-cursor "$(native "$WORK/http/${prefix}$page.body")")"
     [ -n "$cursor" ] || return 0
     page=$((page + 1))
   done
@@ -2694,26 +3510,38 @@ fetch_fleet_pages() { # <prefix> <base> <header-file>
 if [ -n "$DEVICE_ID" ] && [ "$FOR" != checkout-ff ]; then
   PROXY_OK=0
   if [ -f "$ROOT/.mcp.json" ]; then
-    PROXY_BASE="$(QMQC_PY_LIB="$(native "$LIB_DIR")" qpy proxy "$(native "$ROOT/.mcp.json")" "$(native "$WORK/proxy.hdr")")"
+    stage_left 10
+    PROXY_BASE="$(run_bounded coord_fleet "$_B" env QMQC_PY_LIB="$(native "$LIB_DIR")" "${PY[@]}" "$QPY" proxy "$(native "$ROOT/.mcp.json")" "$(native "$WORK/proxy.hdr")")"
     if [ -n "$PROXY_BASE" ] && [ -s "$WORK/proxy.hdr" ]; then
       fetch_fleet_pages coord_proxy_fleet_ "$PROXY_BASE" "$WORK/proxy.hdr" && PROXY_OK=1
     fi
     rm -f "$WORK/proxy.hdr"
   fi
   if [ "$PROXY_OK" = 0 ]; then
-    http_fetch coord_credential POST "$COORD/agents/credential" "" "{\"device_id\":\"$DEVICE_ID\"}"
-    if [ "$(qpy cred "$(native "$WORK/http/coord_credential.body")" "$(native "$WORK/bearer.hdr")")" = ok ]; then
+    stage_left "$HTTP_TIMEOUT"
+    http_fetch coord_credential POST "$COORD/agents/credential" "" "{\"device_id\":\"$DEVICE_ID\"}" "$_B"
+    if [ "$(qpy_b 10 cred "$(native "$WORK/http/coord_credential.body")" "$(native "$WORK/bearer.hdr")")" = ok ]; then
       rm -f "$WORK/http/coord_credential.body"
       fetch_fleet_pages coord_fleet_ "$COORD" "$WORK/bearer.hdr"
     fi
     rm -f "$WORK/bearer.hdr" "$WORK/http/coord_credential.body"
   fi
+  if [ "$PROXY_OK" = 1 ]; then _SD="via the loopback proxy"
+  else _SD="via the bootstrap credential ($(cat "$WORK/http/coord_credential.status" 2>/dev/null))"; fi
+  stage_end completed "$_SD"
+elif [ "$FOR" = checkout-ff ]; then
+  stage_end skipped "--for checkout-ff reads no coord row"
+else
+  stage_end skipped "no device_id"
 fi
 
 # ---- 4. the touch ledger (--for checkout-*) ------------------------------------
 # One whole-history read, keyed by session, naming every census session so a
 # live session with NO ledger is reported rather than read as touching nothing.
+# A cut read is LEDGER_RC=124: the final python's unreadable-ledger arm (every
+# session unattributed), naming the cut.
 LEDGER_RC=""
+_qmqc_budget 20 2; stage_begin ledger
 if [ "$FOR" = checkout-ff ] || [ "$FOR" = checkout-return ]; then
   LEDGER_READ="${QMQC_TOUCH_LEDGER_READ:-}"
   if [ -z "$LEDGER_READ" ]; then
@@ -2723,14 +3551,57 @@ if [ "$FOR" = checkout-ff ] || [ "$FOR" = checkout-return ]; then
     done
   fi
   if [ -n "$LEDGER_READ" ]; then
-    SIDS="$(qpy census-sids "$(native "$WORK/census.json")")"
-    bash "$LEDGER_READ" --by-session --sessions "$SIDS" >"$WORK/ledger.json" 2>"$WORK/ledger.err"; LEDGER_RC=$?
+    SIDS="$(qpy_b 10 census-sids "$(native "$WORK/census.json")")"
+    if rb_was_cut ledger; then
+      LEDGER_RC=124  # the sessions to name were never read: no reader run can stand for them
+    else
+      stage_left 20
+      run_bounded ledger "$_B" bash "$LEDGER_READ" --by-session --sessions "$SIDS" >"$WORK/ledger.json" 2>"$WORK/ledger.err"; LEDGER_RC=$?
+    fi
+    case "$LEDGER_RC" in 0|3) _SS=completed ;; *) _SS=failed ;; esac
+    stage_end "$_SS" "exit $LEDGER_RC"
+  else
+    stage_end failed "touch-ledger-read.sh not found"
   fi
+else
+  stage_end skipped "no --for checkout-*"
 fi
 
 # ---- 5. aggregate --------------------------------------------------------------
+# The final python runs to the DEADLINE itself (no reserve: it is what the
+# reserve is for). It takes $WORK/emit.lock before it prints; a final that is
+# cut or killed prints nothing, so this shell prints the minimal UNKNOWN
+# document instead -- unless the watchdog already won the lock -- and exits 3.
 MODE=text; [ "$JSON" = 1 ] && MODE=json
-qpy final "$(native "$WORK")" "$(native "$WORK/census.json")" "$CENSUS_RC" "$ROOT" "$(native "$ROOT")" \
+_qmqc_ms; _ST="$_MS"; _SN=final
+printf 'final\t%s\n' "$_MS" >"$WORK/stage.current"
+_qmqc_s $(( QMQC_DEADLINE_MS - (_MS - QMQC_RUN_START_MS) )); _FB="$_S"
+run_bounded final "$_FB" "${PY[@]}" "$QPY" final "$(native "$WORK")" "$(native "$WORK/census.json")" "$CENSUS_RC" "$ROOT" "$(native "$ROOT")" \
   "$SELF_SID" "$DEVICE_ID" "$(native "$SCRIPT_DIR")" "$MODE" \
   "$FOR" "$TOUCH_WINDOW_S" "$EXIT_QUIET" "$(native "$WORK/ledger.json")" "$LEDGER_RC"
-exit $?
+FINAL_RC=$?
+# A final python that never took emit.lock printed nothing, whatever its exit
+# code (an import error or SyntaxError exits 1, the BUSY code; an interpreter
+# that will not start exits 127): the lock, not the code, says no document exists.
+_FINAL_NODOC=0; [ -d "$WORK/emit.lock" ] || _FINAL_NODOC=1
+case "$FINAL_RC" in
+  124|137|143) _FINAL_CUT=1 ;;
+  *) _FINAL_CUT=0 ;;
+esac
+if [ "$_FINAL_CUT" = 1 ] || [ "$_FINAL_NODOC" = 1 ]; then
+  # Once this shell contends for the lock it must not be cut mid-print.
+  trap '' TERM
+  if mkdir "$WORK/emit.lock" 2>/dev/null; then
+    if [ "$_FINAL_CUT" = 1 ]; then
+      rb_minimal_doc "the final python was cut by the run deadline before it printed a verdict"
+    else
+      rb_minimal_doc "the final python exited $FINAL_RC without printing a verdict"
+    fi
+  fi
+  _SS=cut; [ "$_FINAL_CUT" = 1 ] || _SS=failed
+  grep -q "^final	" "$STAGE_FILE" 2>/dev/null || stage_record final "$_SS" "$_ST" "$_FB" "exit $FINAL_RC"
+  exit 3
+fi
+case "$FINAL_RC" in 0|1|3|5) _SS=completed ;; *) _SS=failed ;; esac
+stage_record final "$_SS" "$_ST" "$_FB" "exit $FINAL_RC"
+exit "$FINAL_RC"

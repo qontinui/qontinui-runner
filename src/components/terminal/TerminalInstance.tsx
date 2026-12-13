@@ -40,6 +40,7 @@ import {
   scrollbackTail,
 } from "./terminalScrollbackParams";
 import { PASTE_TEXT_INVALID, WRITE_TEXT_INVALID, requireTextPayload } from "./terminalTextPayload";
+import { takeSourceVerdict, terminalWriteArgs, type WriteSource } from "./terminalWrite";
 import {
   buildWriteFailure,
   readClipboardForPaste,
@@ -86,8 +87,11 @@ export interface TerminalInstanceHandle {
    * NOT throw, and it does NOT silently succeed on a dead terminal. Callers
    * that don't care may ignore the promise; the ones that report to an
    * operator or an automation client must not.
+   *
+   * `source` declares who is writing (see `terminalWrite.ts`): the runner
+   * counts only `keyboard` and `operator_action` as a person at the keyboard.
    */
-  writeToTerminal: (text: string) => Promise<TerminalWriteResult>;
+  writeToTerminal: (text: string, source: WriteSource) => Promise<TerminalWriteResult>;
   /**
    * Write raw output data directly to the terminal display without sending to the PTY.
    * Used for replaying saved scrollback buffers on session restore.
@@ -150,17 +154,6 @@ interface TerminalInstanceProps {
 // `@qontinui/shared-types/tauri-events` — generated from the canonical Rust
 // structs in `qontinui-schemas/rust/src/terminal.rs`. Future serde renames
 // will break this file at compile time instead of silently dropping events.
-
-/** Encode a Uint8Array to base64 without stack overflow on large buffers. */
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const CHUNK = 8192;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
 
 const encoder = new TextEncoder();
 
@@ -431,7 +424,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * about it.
      */
     const writePty = useCallback(
-      async (text: string): Promise<TerminalWriteResult> => {
+      async (text: string, source: WriteSource): Promise<TerminalWriteResult> => {
         const exit = exitedRef.current;
         if (exit) {
           if (!refusalNoticeShownRef.current) {
@@ -447,7 +440,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
         const bytes = encoder.encode(text);
         try {
-          await invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) });
+          await invoke("terminal_write", terminalWriteArgs(terminalId, bytes, source));
           return { success: true, bytes: bytes.length };
         } catch (err) {
           return buildWriteFailure(terminalId, exitedRef.current, err);
@@ -465,7 +458,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     useImperativeHandle(ref, () => ({
       getSelection: () => backendRef.current?.getSelection() ?? "",
       hasSelection: () => backendRef.current?.hasSelection() ?? false,
-      writeToTerminal: (text: string) => writePtyRef.current(text),
+      writeToTerminal: (text: string, source: WriteSource) => writePtyRef.current(text, source),
       writeToDisplay: (data: string) => {
         backendRef.current?.write(data);
       },
@@ -1093,6 +1086,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // listener would otherwise write the same text a second time (see
           // `pasteChord.ts`).
           if (claimPasteChord(event)) {
+            // Judged now, while the chord is being handled: the clipboard
+            // read awaits, and a gesture landing during it must not decide
+            // who pasted (`terminalWrite.ts`).
+            const verdict = takeSourceVerdict("keyboard");
             readClipboard()
               .then((text) => {
                 if (text) {
@@ -1103,7 +1100,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // vim, fzf). See `preparePaste.ts`.
                   const prepared = preparePasteData(text, backend.bracketedPasteMode);
                   const bytes = encoder.encode(prepared);
-                  invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) }).catch(
+                  invoke("terminal_write", terminalWriteArgs(terminalId, bytes, verdict)).catch(
                     () => {},
                   );
                 }
@@ -1210,13 +1207,17 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             return;
           }
           // No selection → paste, mirroring the Ctrl+V path (bracketed-paste +
-          // newline normalization; see `preparePaste.ts`).
+          // newline normalization; see `preparePaste.ts`), and judged now for
+          // the same reason.
+          const verdict = takeSourceVerdict("keyboard");
           readClipboard()
             .then((text) => {
               if (!text) return;
               const prepared = preparePasteData(text, b.bracketedPasteMode);
               const bytes = encoder.encode(prepared);
-              invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) }).catch(() => {});
+              invoke("terminal_write", terminalWriteArgs(terminalId, bytes, verdict)).catch(
+                () => {},
+              );
             })
             .catch((err: unknown) => {
               // contextmenu is preventDefaulted above, so no native paste
@@ -1256,10 +1257,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
             if (!isOwnedRef.current) return; // owner-gated stdin (Phase 1)
             const bytes = encoder.encode(data);
-            invoke("terminal_write", {
-              terminalId,
-              data: uint8ToBase64(bytes),
-            }).catch(() => {});
+            invoke("terminal_write", terminalWriteArgs(terminalId, bytes, "keyboard")).catch(
+              () => {},
+            );
           }),
         );
 
@@ -1271,10 +1271,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             for (let i = 0; i < data.length; i++) {
               bytes[i] = data.charCodeAt(i);
             }
-            invoke("terminal_write", {
-              terminalId,
-              data: uint8ToBase64(bytes),
-            }).catch(() => {});
+            invoke("terminal_write", terminalWriteArgs(terminalId, bytes, "keyboard")).catch(
+              () => {},
+            );
           }),
         );
 
@@ -1715,7 +1714,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // text "Enter" / "[object Object]", reported as success. See the
                   // header of `./terminalKeySequence.ts`.
                   const { keys } = args as { keys?: unknown };
-                  return throwIfWriteFailed(await writePtyRef.current(toPtySequence(keys)));
+                  return throwIfWriteFailed(
+                    await writePtyRef.current(toPtySequence(keys), "ui_bridge_action"),
+                  );
                 },
                 { valuesCheckedBy: "handler" },
               ),
@@ -1760,7 +1761,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // valid falsy string `"0"` into the bargain.
                   const { text } = args as { text?: unknown };
                   const value = requireTextPayload(text, WRITE_TEXT_INVALID, "writeToTerminal");
-                  return throwIfWriteFailed(await writePtyRef.current(value));
+                  return throwIfWriteFailed(await writePtyRef.current(value, "ui_bridge_action"));
                 },
                 { valuesCheckedBy: "handler" },
               ),
@@ -1799,7 +1800,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   text,
                   backendRef.current?.bracketedPasteMode ?? false,
                 );
-                return throwIfWriteFailed(await writePtyRef.current(prepared));
+                return throwIfWriteFailed(await writePtyRef.current(prepared, "ui_bridge_action"));
               },
             },
             pasteText: {
@@ -1844,7 +1845,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // Same envelope as sendKeys / writeToTerminal: this is an
                   // automation surface, so a write that reached no process must
                   // not answer `success: true`.
-                  return throwIfWriteFailed(await writePtyRef.current(prepared));
+                  return throwIfWriteFailed(
+                    await writePtyRef.current(prepared, "ui_bridge_action"),
+                  );
                 },
                 { valuesCheckedBy: "handler" },
               ),

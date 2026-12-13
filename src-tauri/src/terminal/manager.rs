@@ -88,7 +88,10 @@ pub struct TerminalManager {
 }
 
 /// How [`TerminalManager::close_all`] treats the panes at shutdown — STATED by
-/// the caller (the close request that started the teardown), never inferred.
+/// the door that started the teardown, never inferred: a close request states
+/// it in its body ([`CloseMode::from_request_body`]); the runner upgrade's
+/// handoff exit and a SIGTERM / SIGHUP each state [`CloseMode::Handoff`]
+/// (`crate::runner_upgrade::routes`, `crate::shutdown_signals`).
 /// Plan `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloseMode {
@@ -96,10 +99,15 @@ pub enum CloseMode {
     /// request that did not ask for a handoff.
     #[default]
     Kill,
-    /// Restart: a holder-backed pane is DETACHED and its process left running
-    /// for the next runner's boot sweep to adopt; an in-process pane is still
-    /// killed. Only an explicit `{"handoff":"holders"}` close request asks
-    /// for it.
+    /// Restart or stop: a holder-backed pane is DETACHED and its process left
+    /// running for the next runner's boot sweep to adopt; an in-process pane
+    /// is still killed. A close request asks for it only with an explicit
+    /// `{"handoff":"holders"}`; the runner upgrade's handoff exit runs it; a
+    /// SIGTERM / SIGHUP always runs it, because a signal death never ended a
+    /// holder running in its own scope or session (one that fell back into
+    /// the unit's cgroup dies with the unit either way). A successor is NOT
+    /// implied: after a plain `systemctl --user stop` the detached panes wait
+    /// for whichever runner next boots on this instance.
     Handoff,
 }
 
@@ -675,11 +683,24 @@ impl TerminalManager {
 
     /// Every live remote tab's identity keyed by local terminal id — what a
     /// reconnecting webview reads to re-badge tabs `terminal_list` cannot.
+    ///
+    /// `last_reattach` is read from each tab's pane NOW, not from the
+    /// identity recorded at attach: a reattach happens later, on every relay
+    /// reconnect, and only the pane knows the latest one.
     pub fn remote_identities(&self) -> HashMap<TerminalId, super::types::RemoteTabIdentity> {
-        self.remote_identities
+        let mut map = self
+            .remote_identities
             .lock()
             .map(|m| m.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(panes) = self.remote_panes.lock() {
+            for (id, identity) in map.iter_mut() {
+                if let Some(pane) = panes.get(id) {
+                    identity.last_reattach = pane.last_reattach();
+                }
+            }
+        }
+        map
     }
 
     /// Create a new terminal session, returning its info.
@@ -2032,6 +2053,61 @@ mod tests {
         assert_eq!(tm.coord_session_id_for_pinned(&pinned), Some(old));
     }
 
+    /// A5 Phase 3: `remote_identities` reports the pane's LATEST reattach,
+    /// not the attach-time snapshot (which never has one).
+    #[test]
+    fn remote_identities_carry_the_panes_latest_reattach() {
+        use crate::terminal::remote_pane_io::tests::RecordingSink;
+        use crate::terminal::remote_pane_io::{
+            AttachedRing, ReattachArm, RemoteFrameSink, RemotePaneIo,
+        };
+        use crate::terminal::types::RemoteTabIdentity;
+        use std::sync::Arc;
+
+        let tm = TerminalManager::new();
+        tm.set_remote_identity(
+            "tab",
+            RemoteTabIdentity {
+                device_id: "device-1".into(),
+                device_label: "spaceship".into(),
+                session_id: "session-1".into(),
+                remote_terminal_id: "remote-term".into(),
+                grant_jti: "jti-1".into(),
+                history_available: false,
+                tenant: None,
+                last_reattach: None,
+            },
+        );
+        let sink: Arc<dyn RemoteFrameSink> = Arc::new(RecordingSink::default());
+        let pane = Arc::new(RemotePaneIo::new(
+            "jti-1",
+            "remote-term",
+            "grant.jwt",
+            sink,
+            80,
+            24,
+            AttachedRing::default(),
+        ));
+        tm.set_remote_pane("tab", pane.clone());
+        assert_eq!(tm.remote_identities()["tab"].last_reattach, None);
+
+        let _ = pane.reattach_frame("reattach:jti-1");
+        let ring = AttachedRing {
+            buffer: Vec::new(),
+            start_offset: 0,
+            total_bytes_produced: 1_000_000,
+            history_start: Some(0),
+        };
+        pane.record_reattach("reattach:jti-1", &ring, 64 * 1024);
+        let got = tm.remote_identities()["tab"]
+            .last_reattach
+            .clone()
+            .expect("the pane's record");
+        assert_eq!(got.arm, ReattachArm::ReattachFromHave);
+        let v = serde_json::to_value(tm.remote_identities()).unwrap();
+        assert_eq!(v["tab"]["lastReattach"]["arm"], "reattach_from_have");
+    }
+
     /// Every close path clears BOTH remote maps. `close` and `close_all`
     /// always did; `close_after_graceful_exit` cleared only the identity, so
     /// a remote tab torn down by `graceful_exit` leaked its pane.
@@ -2057,6 +2133,7 @@ mod tests {
                     grant_jti: "jti-1".into(),
                     history_available: false,
                     tenant: None,
+                    last_reattach: None,
                 },
             );
             let sink: Arc<dyn RemoteFrameSink> = Arc::new(RecordingSink::default());

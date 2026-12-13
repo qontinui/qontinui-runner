@@ -6,6 +6,7 @@ use super::*;
 use crate::ci_node::admission::{headroom_defer_term, headroom_defers, Headroom, HeadroomTerm};
 use crate::fleet::resource_sample::{Saturation, SaturationSource};
 use crate::resource_guard::{GateObservation, LaneMetric};
+use std::cell::Cell;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -530,6 +531,11 @@ fn no_census_yet_is_unknown_not_zero() {
 // record_into: the switch, and a failing reader
 // ---------------------------------------------------------------------------
 
+/// Instance facts for a test that is not about them.
+fn no_instance() -> serde_json::Map<String, Value> {
+    serde_json::Map::new()
+}
+
 fn a_stop() -> Stop {
     Stop {
         kind: StopKind::RefusedSpawn,
@@ -548,7 +554,7 @@ fn a_stop_s_extra_facts_land_in_box_stats() {
         extra: json!({"observed_is_projection": true, "projected_pending_spawns": 2}),
         ..a_stop()
     };
-    assert!(record_into(&sink, true, stop, known_stats));
+    assert!(record_into(&sink, true, stop, known_stats, no_instance));
     let batch = sink.lock().expect("lock").take_batch(1);
     assert_eq!(
         batch[0].box_stats,
@@ -647,10 +653,33 @@ fn clearing_drops_the_queue_the_windows_and_the_pending_loss() {
 
 #[test]
 fn the_switch_off_fills_nothing_and_never_reads_the_box() {
+    // Call flags, not panicking readers: a reader's panic is caught inside
+    // `record_into`, so it would look exactly like a reader never called.
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    let queued = record_into(&sink, false, a_stop(), || {
-        panic!("the box must not be read when reporting is off")
-    });
+    let box_read = Cell::new(false);
+    let instance_read = Cell::new(false);
+    let queued = record_into(
+        &sink,
+        false,
+        a_stop(),
+        || {
+            box_read.set(true);
+            known_stats()
+        },
+        || {
+            instance_read.set(true);
+            no_instance()
+        },
+    );
+    // The flags first: they are what this test exists to prove.
+    assert!(
+        !box_read.get(),
+        "the box is never read when reporting is off"
+    );
+    assert!(
+        !instance_read.get(),
+        "the instance is never read when reporting is off"
+    );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
 }
@@ -658,11 +687,31 @@ fn the_switch_off_fills_nothing_and_never_reads_the_box() {
 #[test]
 fn the_switch_on_queues_one_event_with_the_stats_read() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    assert!(record_into(&sink, true, a_stop(), known_stats));
-    // Inside the window: counted, not queued, and the box is not read again.
-    assert!(!record_into(&sink, true, a_stop(), || {
-        panic!("a suppressed stop must not read the box")
-    }));
+    assert!(record_into(&sink, true, a_stop(), known_stats, no_instance));
+    // Inside the window: counted, not queued, and neither the box nor the
+    // instance is read again (call flags: a caught panic would look the same
+    // as no call).
+    let box_read = Cell::new(false);
+    let instance_read = Cell::new(false);
+    let queued = record_into(
+        &sink,
+        true,
+        a_stop(),
+        || {
+            box_read.set(true);
+            known_stats()
+        },
+        || {
+            instance_read.set(true);
+            no_instance()
+        },
+    );
+    assert!(!box_read.get(), "a suppressed stop does not read the box");
+    assert!(
+        !instance_read.get(),
+        "a suppressed stop does not read the instance"
+    );
+    assert!(!queued, "a suppressed stop queues nothing");
     let mut em = sink.lock().expect("lock");
     let batch = em.take_batch(usize::MAX);
     assert_eq!(batch.len(), 1);
@@ -673,11 +722,65 @@ fn the_switch_on_queues_one_event_with_the_stats_read() {
 #[test]
 fn a_panicking_reader_queues_nothing_and_does_not_unwind_into_the_guard() {
     let sink = Mutex::new(Emitter::new(QUEUE_CAP));
-    let queued = record_into(&sink, true, a_stop(), || -> BoxStats {
-        panic!("a gauge read failed")
-    });
+    let queued = record_into(
+        &sink,
+        true,
+        a_stop(),
+        || -> BoxStats { panic!("a gauge read failed") },
+        no_instance,
+    );
     assert!(!queued);
     assert_eq!(sink.lock().expect("lock").len(), 0);
+}
+
+#[test]
+fn a_panicking_instance_reader_keeps_the_measured_event_with_a_null_instance() {
+    let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    let queued = record_into(&sink, true, a_stop(), known_stats, || {
+        panic!("instance read failed")
+    });
+    assert!(queued, "a failed instance read does not cost the event");
+    let batch = sink.lock().expect("lock").take_batch(usize::MAX);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].box_stats["instance"], Value::Null);
+    assert_eq!(batch[0].box_stats["counts_scope"], counts_scope());
+    assert_eq!(batch[0].box_stats["thread_count"], json!(300));
+}
+
+#[test]
+fn a_panicking_instance_reader_keeps_the_carried_suppressed_count() {
+    // Seed a window two minutes in the past holding 3 suppressed stops, so it
+    // has expired by the time `record_into` admits at `Instant::now()`.
+    let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    let stop = a_stop();
+    let t0 = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .expect("the monotonic clock has run for two minutes");
+    {
+        let mut em = sink.lock().expect("lock");
+        assert_eq!(
+            em.admit(&stop, t0, fixed_instant()),
+            Admit::Post { suppressed: 0 }
+        );
+        for s in [5, 10, 15] {
+            assert_eq!(
+                em.admit(&stop, t0 + Duration::from_secs(s), fixed_instant()),
+                Admit::Suppressed
+            );
+        }
+        // `admit` only decides; nothing is queued yet.
+        assert_eq!(em.len(), 0);
+    }
+
+    let queued = record_into(&sink, true, stop, known_stats, || {
+        panic!("instance read failed")
+    });
+    assert!(queued, "a failed instance read does not cost the event");
+    let batch = sink.lock().expect("lock").take_batch(usize::MAX);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].suppressed_count, 3, "the carried count survives");
+    assert_eq!(batch[0].box_stats["instance"], Value::Null);
+    assert_eq!(batch[0].box_stats["counts_scope"], counts_scope());
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,13 +1153,21 @@ fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn admit_spawn_records_its_critical_refusal_before_returning_it() {
+    // `admit_spawn` is a thin wrapper over `admit_spawn_observed`, which keeps
+    // the refusal's observation typed; the verdict, the record and the refusal
+    // text all live in the observed form.
     let src = include_str!("../resource_guard.rs");
-    let body = fn_body(src, "pub(crate) fn admit_spawn(");
+    let wrapper = fn_body(src, "pub(crate) fn admit_spawn(");
+    assert!(
+        wrapper.contains("admit_spawn_observed(what, resource_override, app)"),
+        "admit_spawn delegates to admit_spawn_observed"
+    );
+    let body = fn_body(src, "pub(crate) fn admit_spawn_observed(");
     let record = body
         .find("pressure_stop::record_observation(")
         .expect("admit_spawn records its refusal");
     let refusal = body
-        .rfind("Err(critical_refusal(what, &observation))")
+        .rfind("message: critical_refusal(what, &observation)")
         .expect("admit_spawn refuses");
     assert!(
         record < refusal,
@@ -1136,9 +1247,12 @@ fn a_flush_with_reporting_off_discards_before_it_can_post() {
     let clear = body
         .find("lock_emitter().clear();")
         .expect("the off arm clears");
-    let take = body.find("take_batch(MAX_BATCH)").expect("the batch");
-    let post = body.find("send_batch(").expect("the post");
-    assert!(refresh < off && off < clear && clear < take && take < post);
+    let deliver = body.find("flush_to(").expect("the post");
+    assert!(refresh < off && off < clear && clear < deliver);
+    let post_half = fn_body(src, "pub(crate) async fn flush_to(");
+    let take = post_half.find("take_batch(MAX_BATCH)").expect("the batch");
+    let post = post_half.find("send_batch(").expect("the post");
+    assert!(take < post);
     let set = fn_body(src, "pub(crate) fn set_enabled(");
     assert!(
         set.contains("lock_emitter().clear();"),
@@ -1146,23 +1260,527 @@ fn a_flush_with_reporting_off_discards_before_it_can_post() {
     );
 }
 
+/// `fn_body` with comment lines dropped, so prose that names a gate can
+/// neither satisfy nor trip a needle.
+fn code_of(body: &str) -> String {
+    body.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
-fn the_republisher_flushes_the_queue_beside_the_sampler() {
-    let src = include_str!("../fleet.rs");
-    let body = fn_body(src, "pub fn spawn_budget_republisher(");
-    let sample = body
-        .find("resource_sample::publish_once().await")
-        .expect("the sampler");
-    let flush = body
-        .find("crate::pressure_stop::flush().await")
-        .expect("the flush");
-    assert!(sample < flush);
-    // The switch is read as SET before the loop's first tick.
-    let refresh = body
-        .find("crate::pressure_stop::refresh_enabled_from_settings();")
+fn the_flusher_not_the_republisher_delivers_the_queue() {
+    // Gone from the gated, machine-wide republisher…
+    let fleet = include_str!("../fleet.rs");
+    let republisher = code_of(fn_body(fleet, "pub fn spawn_budget_republisher("));
+    assert!(republisher.contains("resource_sample::publish_once().await"));
+    assert!(!republisher.contains("pressure_stop::flush"));
+    assert!(!republisher.contains("pressure_stop::refresh_enabled_from_settings"));
+    // …and present in the per-instance flusher, the switch read as SET before
+    // the loop's first tick.
+    let src = include_str!("../pressure_stop.rs");
+    let flusher = code_of(fn_body(src, "pub(crate) fn spawn_flusher("));
+    let refresh = flusher
+        .find("refresh_enabled_from_settings();")
         .expect("the switch is read at start");
-    let loop_start = body.find("loop {").expect("the loop");
-    assert!(refresh < loop_start);
+    let loop_start = flusher.find("loop {").expect("the loop");
+    let flush = flusher.find("flush().await").expect("the flush");
+    assert!(refresh < loop_start && loop_start < flush);
+    assert!(flusher.contains("spawn_supervised_with_heartbeat("));
+    assert!(flusher.contains("\"pressure_stop.flusher\""));
+    assert!(flusher.contains("resource_sample::sample_interval_secs()"));
+    assert!(flusher.contains("resource_sample::jittered_sleep(sample_secs)"));
+}
+
+/// The spellings an instance gate takes in this codebase: every
+/// instance-identity predicate `instance.rs` / `instance_env.rs` serve, plus
+/// the env vars they read.
+const INSTANCE_GATES: [&str; 15] = [
+    "owns_shared_root_state",
+    "machine_state_publish_allowed",
+    "is_secondary",
+    "data_subdir",
+    "instance_name",
+    "instance_root",
+    "primary_port",
+    "runner_kind",
+    "shares_primary_settings",
+    "rooted_instance_id",
+    "get_mcp_api_port",
+    "QONTINUI_INSTANCE_NAME",
+    "QONTINUI_INSTANCE_ROOT",
+    "QONTINUI_PRIMARY_PORT",
+    "QONTINUI_PORT",
+];
+
+/// [`code_of`] with every log-macro invocation (`trace!`/`debug!`/`info!`/
+/// `warn!`/`error!`, to its matching `)`) removed: a log line may NAME the
+/// instance, and naming is not gating.
+fn gate_code_of(body: &str) -> String {
+    let code = code_of(body);
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code.as_str();
+    loop {
+        let next = ["trace!(", "debug!(", "info!(", "warn!(", "error!("]
+            .iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+            .min_by_key(|(i, _)| *i);
+        let Some((at, len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(rest.get(..at).unwrap_or(""));
+        let args = rest.get(at + len..).unwrap_or("");
+        // A macro that never closes fails the scan rather than swallowing the
+        // rest of the body (and any gate in it).
+        let end = macro_args_end(args)
+            .unwrap_or_else(|| panic!("gate scan: an unclosed log macro in:\n{args}"));
+        rest = args.get(end..).unwrap_or("");
+    }
+}
+
+/// The byte index just past the `)` closing a macro whose `(` is already
+/// consumed, or `None` when it never closes. Parens are counted OUTSIDE
+/// literals: strings (escapes honoured), raw strings (`r"…"`, `r#"…"#`, any
+/// number of hashes, `b`/`br` prefixes) and char literals (`'x'`, `'\n'`,
+/// `'\''`, `'"'`, `'('`) are opaque spans. A lifetime (`'static`) has no
+/// closing quote and is skipped as a single `'`.
+fn macro_args_end(args: &str) -> Option<usize> {
+    let cs: Vec<(usize, char)> = args.char_indices().collect();
+    let at = |k: usize| cs.get(k).map(|&(_, c)| c);
+    let ident = |k: Option<usize>| {
+        k.and_then(|k| at(k))
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    // `r` begins a raw-string prefix when it starts a token, or follows a
+    // token-starting `b`.
+    let raw_prefix = |k: usize| {
+        !ident(k.checked_sub(1)) || (at(k.wrapping_sub(1)) == Some('b') && !ident(k.checked_sub(2)))
+    };
+    let mut depth = 1usize;
+    let mut k = 0;
+    while let Some(c) = at(k) {
+        match c {
+            '"' => {
+                k += 1;
+                loop {
+                    match at(k)? {
+                        '\\' => k += 2,
+                        '"' => break,
+                        _ => k += 1,
+                    }
+                }
+                k += 1;
+            }
+            'r' if raw_prefix(k) => {
+                let mut j = k + 1;
+                while at(j) == Some('#') {
+                    j += 1;
+                }
+                let hashes = j - k - 1;
+                if at(j) != Some('"') {
+                    k += 1;
+                    continue;
+                }
+                // Find `"` followed by `hashes` `#`s.
+                j += 1;
+                loop {
+                    if at(j)? == '"' && (1..=hashes).all(|h| at(j + h) == Some('#')) {
+                        break;
+                    }
+                    j += 1;
+                }
+                k = j + 1 + hashes;
+            }
+            '\'' => {
+                if at(k + 1) == Some('\\') {
+                    // An escaped char: skip the escape, then to the closing
+                    // quote (`'\u{..}'` included).
+                    let mut j = k + 3;
+                    while at(j)? != '\'' {
+                        j += 1;
+                    }
+                    k = j + 1;
+                } else if at(k + 2) == Some('\'') {
+                    k += 3;
+                } else {
+                    // A lifetime.
+                    k += 1;
+                }
+            }
+            '(' => {
+                depth += 1;
+                k += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return cs.get(k).map(|&(i, c)| i + c.len_utf8());
+                }
+                k += 1;
+            }
+            _ => k += 1,
+        }
+    }
+    None
+}
+
+#[test]
+fn gate_code_of_drops_log_lines_and_keeps_code() {
+    let body = concat!(
+        "info!(\n    instance = ?data_subdir_quiet(),\n    \"a (b)\"\n);\n",
+        "if is_secondary() {\n    warn!(\"x\");\n}",
+    );
+    let code = gate_code_of(body);
+    assert!(!code.contains("data_subdir_quiet"));
+    assert!(!code.contains("warn!"));
+    assert!(code.contains("if is_secondary() {"));
+}
+
+#[test]
+fn gate_code_of_skips_parens_and_escaped_quotes_inside_strings() {
+    // An unbalanced `(` and an escaped quote inside the message: the gate
+    // after the log line must still be seen.
+    let body = concat!(
+        "warn!(\"unbalanced ( and a \\\" quote\");\n",
+        "if is_secondary() { return; }",
+    );
+    let code = gate_code_of(body);
+    assert!(!code.contains("unbalanced"));
+    assert!(code.contains("if is_secondary() { return; }"));
+}
+
+#[test]
+fn gate_code_of_treats_char_literals_and_raw_strings_as_opaque() {
+    // Each log line hides a quote, paren or backslash that a naive matcher
+    // would misread; the gate after it must still be found.
+    let cases: [(&str, &str); 9] = [
+        ("char", r###"info!("MARK {}", 'x');"###),
+        ("escaped char", r###"info!("MARK {}", '\n');"###),
+        ("escaped quote char", r###"info!("MARK {}", '\'');"###),
+        ("double-quote char", r###"info!("MARK {}", '"');"###),
+        ("paren char", r###"info!("MARK {}", '(');"###),
+        ("lifetime", r###"info!("MARK {}", x as &'static str);"###),
+        ("raw string", r###"info!(r"MARK ( \");"###),
+        ("raw string, one hash", r###"info!(r#"MARK " ( "#);"###),
+        ("raw string, two hashes", r###"info!(r##"MARK "# ( "##);"###),
+    ];
+    for (what, line) in cases {
+        let body = format!("{line}\nif is_secondary() {{ return; }}");
+        let code = gate_code_of(&body);
+        assert!(!code.contains("MARK"), "{what}: the log line is dropped");
+        assert!(
+            code.contains("if is_secondary() { return; }"),
+            "{what}: the gate after it is still seen, got {code:?}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "unclosed log macro")]
+fn gate_code_of_fails_on_a_log_macro_that_never_closes() {
+    gate_code_of("info!(\"never closed\"\nif is_secondary() { return; }");
+}
+
+/// The claim is LITERAL: no instance gate is spelled in the flusher's three
+/// bodies or between the fleet-heartbeat thread's start and the call that
+/// starts it (log lines aside — naming is not gating). A gate reached
+/// transitively, inside a callee, is outside a source scan's reach.
+#[test]
+fn no_literal_instance_gate_in_the_flusher_or_at_its_start_site() {
+    let src = include_str!("../pressure_stop.rs");
+    // The loop, and the delivery it runs each tick: a gate in any of the three
+    // would silence every secondary again.
+    for signature in [
+        "pub(crate) fn spawn_flusher(",
+        "pub(crate) async fn flush(",
+        "pub(crate) async fn flush_to(",
+    ] {
+        let body = gate_code_of(fn_body(src, signature));
+        for gate in INSTANCE_GATES {
+            assert!(!body.contains(gate), "`{signature}` is gated on {gate}");
+        }
+    }
+    let fleet = include_str!("../fleet.rs");
+    let republisher = code_of(fn_body(fleet, "pub fn spawn_budget_republisher("));
+    assert!(
+        republisher
+            .contains("machine_state_publish_allowed(crate::instance::owns_shared_root_state())"),
+        "the machine-wide republisher must stay primary-only"
+    );
+
+    // The start site: on the ungated `fleet-heartbeat` thread, beside the
+    // republisher, with no gate between the thread's start and the call.
+    // The window opens at the thread's whole STATEMENT, and that statement
+    // must sit directly in `run_app`'s body (4-space indent, no enclosing
+    // block), so neither a gate wrapping `std::thread::Builder::new()` nor one
+    // inside the thread closure can pass.
+    let main = include_str!("../main.rs");
+    let name = main
+        .find(".name(\"fleet-heartbeat\".to_string())")
+        .expect("the fleet-heartbeat thread");
+    let statement = "\n    std::thread::Builder::new()";
+    let thread = main
+        .get(..name)
+        .and_then(|head| head.rfind(statement))
+        .expect("the fleet-heartbeat thread's statement")
+        + 1;
+    assert!(
+        main.get(thread + statement.len() - 1..name)
+            .is_some_and(|gap| gap.trim().is_empty()),
+        "the statement directly opens the fleet-heartbeat builder"
+    );
+    let enclosing_fn = main
+        .get(..thread)
+        .and_then(|head| head.rfind("\nfn ").or_else(|| head.rfind("\npub fn ")))
+        .expect("an enclosing fn");
+    assert!(
+        main.get(enclosing_fn..thread)
+            .is_some_and(|h| h.starts_with("\nfn run_app(") && !h.contains("\n}")),
+        "the fleet-heartbeat thread is started straight from run_app"
+    );
+    let start = main
+        .find("pressure_stop::spawn_flusher();")
+        .expect("main.rs starts the flusher");
+    assert_eq!(main.matches("pressure_stop::spawn_flusher();").count(), 1);
+    let republisher_start = main
+        .find("fleet::spawn_budget_republisher(fleet::MachineRole::Agent);")
+        .expect("the republisher start");
+    assert!(thread < republisher_start && republisher_start < start);
+    let between = gate_code_of(main.get(thread..start).unwrap_or(""));
+    for gate in INSTANCE_GATES {
+        assert!(
+            !between.contains(gate),
+            "the flusher's start site sits behind {gate}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which instance refused
+// ---------------------------------------------------------------------------
+
+/// The scope every instance declares — the primary's counts are its own
+/// process's too.
+fn counts_scope() -> Value {
+    json!({
+        "instance": [
+            "session_count_terminal",
+            "session_count_live_claude",
+            "active_ci_runners",
+            "ci_jobs_queued",
+            "thread_count",
+        ],
+        "box": ["free_commit_bytes"],
+    })
+}
+
+#[test]
+fn a_primary_names_itself_and_scopes_its_counts_to_its_process() {
+    let facts = instance_box_stats(true, None);
+    assert_eq!(
+        Value::Object(facts),
+        json!({
+            "instance": {"kind": "primary", "id": null},
+            "counts_scope": counts_scope(),
+        })
+    );
+}
+
+#[test]
+fn a_secondary_names_its_subdir_and_scopes_its_counts_the_same_way() {
+    let facts = instance_box_stats(false, Some("instance-spawn-test-1".to_string()));
+    assert_eq!(
+        Value::Object(facts),
+        json!({
+            "instance": {"kind": "secondary", "id": "instance-spawn-test-1"},
+            "counts_scope": counts_scope(),
+        })
+    );
+}
+
+#[test]
+fn record_merges_this_instance_from_the_allowlisted_token() {
+    let src = include_str!("../pressure_stop.rs");
+    let body = code_of(fn_body(src, "pub(crate) fn collect_box_stats("));
+    // The instance facts are merged by `record` (last), not read here.
+    assert!(!body.contains("this_instance_box_stats"));
+    let record = code_of(fn_body(src, "pub(crate) fn record("));
+    assert!(record.contains("this_instance_box_stats,"));
+    let here = code_of(fn_body(src, "pub(crate) fn this_instance_box_stats("));
+    let flat = here.split_whitespace().collect::<Vec<_>>().join("");
+    let needle = concat!(
+        "instance_box_stats(crate::instance::owns_shared_root_state(),",
+        "crate::instance::data_subdir_quiet(),",
+    );
+    assert!(flat.contains(needle));
+    // The quiet resolver: `data_subdir()` re-logs a nameless secondary's
+    // supervisor-bug `error!` on every call.
+    assert!(!flat.contains("instance::data_subdir()"));
+    // Never the raw name or root path.
+    for body in [&body, &here, &record] {
+        assert!(!body.contains("instance_name"));
+        assert!(!body.contains("instance_root"));
+        assert!(!body.contains("QONTINUI_INSTANCE_NAME"));
+    }
+}
+
+#[test]
+fn an_extra_cannot_override_the_instance_facts_on_either_path() {
+    let forged = json!({
+        "instance": {"kind": "primary", "id": null},
+        "counts_scope": "box",
+        "observed_is_projection": true,
+    });
+    let secondary = instance_box_stats(false, Some("instance-spawn-test-3".to_string()));
+    let stop = Stop {
+        extra: forged,
+        ..a_stop()
+    };
+
+    // Measured: record_into.
+    let sink = Mutex::new(Emitter::new(QUEUE_CAP));
+    assert!(record_into(&sink, true, stop.clone(), known_stats, || {
+        secondary.clone()
+    }));
+    let measured = sink.lock().expect("lock").take_batch(1);
+
+    // Trailing: the same stop coalesced, then its window expires.
+    let mut em = Emitter::new(QUEUE_CAP);
+    let t0 = Instant::now();
+    assert_eq!(
+        em.admit(&stop, t0, fixed_instant()),
+        Admit::Post { suppressed: 0 }
+    );
+    assert_eq!(
+        em.admit(&stop, t0 + Duration::from_secs(5), fixed_instant()),
+        Admit::Suppressed
+    );
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || secondary.clone()),
+        1
+    );
+    let trailing = em.take_batch(1);
+
+    for (path, ev) in [("measured", &measured[0]), ("trailing", &trailing[0])] {
+        assert_eq!(
+            ev.box_stats["instance"],
+            json!({"kind": "secondary", "id": "instance-spawn-test-3"}),
+            "{path}: the extra's `instance` must not win"
+        );
+        assert_eq!(
+            ev.box_stats["counts_scope"],
+            counts_scope(),
+            "{path}: the extra's `counts_scope` must not win"
+        );
+        // The rest of the extra still lands.
+        assert_eq!(
+            ev.box_stats["observed_is_projection"],
+            json!(true),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_trailing_event_names_its_instance_too() {
+    let stop = a_stop();
+    let storm = |em: &mut Emitter, t0: Instant| {
+        assert_eq!(
+            em.admit(&stop, t0, fixed_instant()),
+            Admit::Post { suppressed: 0 }
+        );
+        assert_eq!(
+            em.admit(&stop, t0 + Duration::from_secs(5), fixed_instant()),
+            Admit::Suppressed
+        );
+    };
+
+    // A secondary's trailing event: its instance, and its counts marked
+    // per-instance like every measured event it sends.
+    let mut em = Emitter::new(QUEUE_CAP);
+    let t0 = Instant::now();
+    storm(&mut em, t0);
+    let secondary = instance_box_stats(false, Some("instance-spawn-test-9".to_string()));
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || secondary.clone()),
+        1
+    );
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert_eq!(ev.box_stats["trailing"], json!(true));
+    assert_eq!(
+        ev.box_stats["instance"],
+        json!({"kind": "secondary", "id": "instance-spawn-test-9"})
+    );
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
+
+    // A primary's: its instance, and the same per-process scope.
+    let mut em = Emitter::new(QUEUE_CAP);
+    storm(&mut em, t0);
+    let primary = instance_box_stats(true, None);
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || primary.clone()),
+        1
+    );
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert_eq!(
+        ev.box_stats["instance"],
+        json!({"kind": "primary", "id": null})
+    );
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
+
+    // And the process-level door carries this process's facts.
+    let mut em = Emitter::new(QUEUE_CAP);
+    storm(&mut em, t0);
+    assert_eq!(queue_trailing(&mut em, t0 + Duration::from_secs(60)), 1);
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert!(ev.box_stats["instance"]["kind"].is_string());
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
+    // A trailing event classifies thread_count / free_commit_bytes, so it
+    // carries them: null, with the reason.
+    assert_eq!(ev.box_stats["thread_count"], Value::Null);
+    assert_eq!(ev.box_stats["free_commit_bytes"], Value::Null);
+    assert!(ev.box_stats["unknown"]["thread_count"].is_string());
+    assert!(ev.box_stats["unknown"]["free_commit_bytes"].is_string());
+
+    // The reader runs only when a window trails (a call flag: a caught panic
+    // would look the same as no call)…
+    let mut em = Emitter::new(QUEUE_CAP);
+    let read = Cell::new(false);
+    assert_eq!(
+        queue_trailing_for(&mut em, t0, || {
+            read.set(true);
+            no_instance()
+        }),
+        0
+    );
+    assert!(!read.get(), "nothing trails, so the instance is not read");
+
+    // …and a panicking one costs the instance facts (null), never the
+    // trailing event or its count: three suppressed stops trail as one event
+    // carrying the other two.
+    assert_eq!(
+        em.admit(&stop, t0, fixed_instant()),
+        Admit::Post { suppressed: 0 }
+    );
+    for s in [5, 10, 15] {
+        assert_eq!(
+            em.admit(&stop, t0 + Duration::from_secs(s), fixed_instant()),
+            Admit::Suppressed
+        );
+    }
+    assert_eq!(
+        queue_trailing_for(&mut em, t0 + Duration::from_secs(60), || {
+            panic!("instance read failed")
+        }),
+        1
+    );
+    let ev = &em.take_batch(usize::MAX)[0];
+    assert_eq!(ev.box_stats["instance"], Value::Null);
+    assert_eq!(ev.box_stats["counts_scope"], counts_scope());
+    assert_eq!(ev.box_stats["trailing"], json!(true));
+    assert_eq!(ev.suppressed_count, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,6 +1803,14 @@ mod fake_coord {
         bodies: Vec<Value>,
         /// Answer 404 (route not deployed) while this is true.
         route_absent: bool,
+        /// Answer 403 `auth_required` to a request with no `Authorization`
+        /// header, as coord's `FleetPrincipal` extractor does
+        /// (qontinui-coord `fleet_principal.rs`, `no_auth_rejects_403_auth_required`).
+        require_bearer: bool,
+        /// Whether each request carried an `Authorization` header.
+        authorized: Vec<bool>,
+        /// The path each request was posted to.
+        paths: Vec<String>,
     }
 
     async fn spawn(rec: Arc<TokMutex<Recorder>>) -> String {
@@ -1195,8 +1821,20 @@ mod fake_coord {
                 "/coord/devices/{device_id}/resource-stop",
                 post(
                     |AxumState(state): AxumState<Arc<TokMutex<Recorder>>>,
+                     uri: axum::http::Uri,
+                     headers: axum::http::HeaderMap,
                      Json(body): Json<Value>| async move {
                         let mut g = state.lock().await;
+                        g.paths.push(uri.path().to_string());
+                        let has_bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
+                        g.authorized.push(has_bearer);
+                        if g.require_bearer && !has_bearer {
+                            return (
+                                AxumStatus::FORBIDDEN,
+                                Json(json!({"error": "auth_required"})),
+                            )
+                                .into_response();
+                        }
                         if g.route_absent {
                             return (AxumStatus::NOT_FOUND, "no route").into_response();
                         }
@@ -1281,5 +1919,165 @@ mod fake_coord {
                 .map(|o| o.keys().cloned().collect::<Vec<_>>()),
             Some(vec!["events".to_string()])
         );
+    }
+
+    /// A local emitter holding one stop tagged with a SECONDARY's instance
+    /// facts, merged by `record_into` exactly as `record` merges this
+    /// process's.
+    fn secondary_sink() -> std::sync::Mutex<Emitter> {
+        let sink = std::sync::Mutex::new(Emitter::new(QUEUE_CAP));
+        let secondary = instance_box_stats(false, Some("instance-spawn-test-7".to_string()));
+        assert!(record_into(&sink, true, a_stop(), unknown_stats, || {
+            secondary
+        }));
+        sink
+    }
+
+    #[tokio::test]
+    async fn flush_to_posts_a_secondary_tagged_stop_to_the_devices_route() {
+        let _amb = crate::test_env::isolated_ambient();
+        let rec = Arc::new(TokMutex::new(Recorder::default()));
+        let base = spawn(rec.clone()).await;
+        let url = stop_url(&base, "22222222-2222-2222-2222-222222222222");
+        let client = reqwest::Client::new();
+        let sink = secondary_sink();
+
+        // The same posting half `flush` (the flusher loop's tick) runs.
+        assert_eq!(flush_to(&sink, &client, &url).await, 1);
+        assert_eq!(sink.lock().expect("lock").len(), 0, "stored, so dequeued");
+
+        let bodies = rec.lock().await.bodies.clone();
+        assert_eq!(bodies.len(), 1, "coord received exactly one batch");
+        let sent = &bodies[0]["events"][0];
+        assert_eq!(sent["stop_kind"], json!("refused_spawn"));
+        assert_eq!(
+            sent["box_stats"]["instance"],
+            json!({"kind": "secondary", "id": "instance-spawn-test-7"})
+        );
+        assert_eq!(sent["box_stats"]["counts_scope"], counts_scope());
+
+        // Nothing left: the next tick posts nothing.
+        assert_eq!(flush_to(&sink, &client, &url).await, 0);
+        assert_eq!(rec.lock().await.bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn flush_to_requeues_a_secondary_tagged_stop_refused_for_no_bearer() {
+        // The fixture points secure storage at an empty dir, so no device JWT
+        // resolves — the position a runner with no bearer (a rooted subject,
+        // say) is in. The fake answers a bearer-less POST 403
+        // `auth_required`, as coord's `FleetPrincipal` extractor does.
+        let _amb = crate::test_env::isolated_ambient();
+        let rec = Arc::new(TokMutex::new(Recorder {
+            require_bearer: true,
+            ..Recorder::default()
+        }));
+        let base = spawn(rec.clone()).await;
+        let url = stop_url(&base, "33333333-3333-3333-3333-333333333333");
+        let client = reqwest::Client::new();
+        let sink = secondary_sink();
+
+        assert_eq!(flush_to(&sink, &client, &url).await, 1);
+        {
+            let g = rec.lock().await;
+            assert_eq!(
+                g.authorized,
+                vec![false],
+                "the post went out with no bearer"
+            );
+            assert!(g.bodies.is_empty(), "coord stored nothing anonymously");
+        }
+        let mut em = sink.lock().expect("lock");
+        assert_eq!(em.len(), 1, "a 403 requeues the stop, it does not drop it");
+        assert_eq!(em.pending_dropped(), 0, "and it is not counted as a loss");
+        assert!(
+            em.backing_off(Instant::now()),
+            "the auth class arms its backoff"
+        );
+        let kept = em.take_batch(MAX_BATCH);
+        assert_eq!(kept[0].box_stats["instance"]["kind"], json!("secondary"));
+        drop(em);
+
+        // Backing off: the next tick does not post again.
+        assert_eq!(flush_to(&sink, &client, &url).await, 0);
+        assert_eq!(rec.lock().await.authorized.len(), 1);
+    }
+
+    /// `flush()` itself — the call `spawn_flusher`'s loop makes each tick —
+    /// end to end: the device from `machine.json`, the coord base from
+    /// `$COORD_HTTP_URL`, the process-global emitter, and the POST.
+    ///
+    /// The global emitter is shared with every test in this binary that runs
+    /// a guard refusal, so this test never drains it and never counts a batch:
+    /// it pushes ITS event at the back, flushes until the fake has recorded
+    /// that id (FIFO, so bounded by how many batches a full queue takes), and
+    /// checks the queue no longer holds it with a non-draining read. The
+    /// fixture's env lock serialises it against every other fixture test (the
+    /// env it writes, and any other global flush).
+    #[tokio::test]
+    async fn flush_delivers_the_global_queue_to_the_devices_stop_route() {
+        let amb = crate::test_env::isolated_ambient();
+        let device_id = "44444444-4444-4444-4444-444444444444";
+        amb.write_machine_json(&format!(
+            "{{\"device_id\":\"{device_id}\",\"hostname\":\"fixture-host\"}}"
+        ));
+        let rec = Arc::new(TokMutex::new(Recorder::default()));
+        let base = spawn(rec.clone()).await;
+        // Restored by the fixture on drop (`COORD_HTTP_URL` is a captured key).
+        std::env::set_var("COORD_HTTP_URL", &base);
+        assert_eq!(
+            qontinui_runner_lib::profiles::connected_coord_base(),
+            Some(base.clone()),
+            "precondition: the fixture's coord base is the fake"
+        );
+
+        set_enabled(true);
+        let id = format!("flush-e2e-{}", uuid::Uuid::new_v4());
+        lock_emitter().push(event(&id));
+
+        let posted = |bodies: &[Value]| -> usize {
+            bodies
+                .iter()
+                .filter_map(|b| b["events"].as_array())
+                .flatten()
+                .filter(|e| e["client_event_id"] == json!(id))
+                .count()
+        };
+        // Events other tests queued ahead of ours go first; a full queue
+        // empties in QUEUE_CAP / MAX_BATCH rounds.
+        let max_rounds = QUEUE_CAP.div_ceil(MAX_BATCH) + 1;
+        let mut rounds = 0;
+        while posted(&rec.lock().await.bodies) == 0 {
+            // The direct signal: `pending_dropped` cannot tell, because the
+            // push that evicts at QUEUE_CAP zeroes it in the same call.
+            let still_queued = lock_emitter().holds(&id);
+            assert!(
+                rounds < max_rounds,
+                "flush() never posted the queued event in {max_rounds} rounds; \
+                 still queued: {still_queued} (false = evicted at QUEUE_CAP or \
+                 taken by another flush; true = queued but not delivered)"
+            );
+            flush().await;
+            rounds += 1;
+        }
+
+        let bodies = rec.lock().await.bodies.clone();
+        assert_eq!(posted(&bodies), 1, "flush() posted the queued event once");
+        let sent = bodies
+            .iter()
+            .filter_map(|b| b["events"].as_array())
+            .flatten()
+            .find(|e| e["client_event_id"] == json!(id))
+            .expect("the event");
+        assert_eq!(sent["stop_kind"], json!("refused_spawn"));
+        assert!(
+            !lock_emitter().holds(&id),
+            "a stored event leaves the queue"
+        );
+        // Every POST went to the device's own route.
+        let route = format!("/coord/devices/{device_id}/resource-stop");
+        let paths = rec.lock().await.paths.clone();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|p| *p == route), "{paths:?}");
     }
 }

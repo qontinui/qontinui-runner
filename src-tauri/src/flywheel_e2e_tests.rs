@@ -10,8 +10,8 @@
 //! `spec_authoring::merge_patch_into_ir`.
 //!
 //! Tests that require a live PG (e.g. concurrent-scan UNIQUE-constraint
-//! exercise) are gated behind `--features pg_integration_tests` to match
-//! the sibling proposals::tests::pg pattern.
+//! exercise) run on a fresh database from the test harness
+//! (`PgDb::new_for_test`), like the sibling proposals::tests::pg tests.
 //!
 //! Each test maps to one of the six required invariants in Step 11:
 //!
@@ -524,64 +524,12 @@ fn slugify_pathname(pathname: &str) -> String {
 // Test 4 — concurrent /scan calls dedupe via UNIQUE constraint
 // =============================================================================
 //
-// Plan invariant (Step 11):
-//   /scan called twice in rapid succession → only one row in spec_proposals
-//   (UNIQUE constraint kicks). PgDb::insert_proposal returns Ok(true) on
-//   first insert and Ok(false) on the duplicate.
-//
-// PG-bound — gated behind `pg_integration_tests`. Mirrors the dedup test
-// pattern in `proposals.rs::tests::pg::insert_dedupes_on_kind_and_target`.
-
-#[cfg(feature = "pg_integration_tests")]
-#[tokio::test(flavor = "multi_thread")]
-async fn flywheel_dedupes_concurrent_scans() {
-    use crate::database::pg::PgDb;
-
-    let _guard = crate::database::pg::spec_proposals::SPEC_PROPOSALS_TEST_LOCK
-        .lock()
-        .await;
-    let db = PgDb::new_for_test().await;
-    // Wipe any prior test rows so dedup behaves deterministically. Mirrors
-    // the `fresh_db` fixture used in proposals::tests::pg.
-    {
-        let conn = db.pool().get().await.expect("pg conn");
-        conn.execute("TRUNCATE TABLE atlas_managed.spec_proposals", &[])
-            .await
-            .expect("truncate spec_proposals");
-    }
-
-    let pathname = "/test/concurrent-dedupe";
-    let metadata = serde_json::json!({ "minObservations": 50, "lookbackDays": 90 });
-
-    let first = db
-        .insert_proposal(
-            "prop_flywheel_dedupe_one",
-            "fullPage",
-            Some(pathname),
-            None,
-            "queued",
-            &metadata,
-        )
-        .await
-        .expect("first insert");
-    assert!(first, "first insert should succeed");
-
-    let second = db
-        .insert_proposal(
-            "prop_flywheel_dedupe_two",
-            "fullPage",
-            Some(pathname),
-            None,
-            "queued",
-            &metadata,
-        )
-        .await
-        .expect("second insert");
-    assert!(
-        !second,
-        "second insert should be deduped by the UNIQUE constraint"
-    );
-}
+// Covered by `spec_api::proposals::tests::pg::insert_dedupes_on_kind_and_target`,
+// which makes the same two `insert_proposal` calls (same kind + pathname,
+// different ids) and asserts the same `true` then `false`. The copy that lived
+// here added no assertion, so it was deleted (plan
+// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 9,
+// delete(a)).
 
 // =============================================================================
 // Test 5 — patch preserves hand-authored states

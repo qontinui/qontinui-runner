@@ -529,7 +529,8 @@ gate), you are in dossier
 `finish-session-no-safe-rung-for-unregistered-session` — see step 1b below,
 which repairs your own row (operator-launched) or ends at its terminal state
 (runner-hosted). Reaching for rung 3 to escape it is the
-exact act this check exists to stop.
+exact act this check exists to stop. For `session_not_active` on your own id, see
+step 1b below (the states it covers are defined in Part B Step 4).
 
 > **`--force` does not lift this check.** That flag is the override for steps
 > 0.5, 0.6 and 0.7. There is no override here: the whole point is that a session which
@@ -540,7 +541,10 @@ exact act this check exists to stop.
 **When.** Rung 1 — your own `$CLAUDE_CODE_SESSION_ID`, which step 1a does not
 gate — is refused `session_not_owned_by_caller` or
 `caller_owns_no_active_session`: by `coord_orient`'s `your_session.reason`, or
-by `coord_report_status` in Part B Steps 2-3. Either string usually means coord holds no
+by `coord_report_status` in Part B Steps 2-3; or `session_not_active`, which Part B Step 4
+defines: an operator-launched session binds only when `state` is `stale` or
+`closed`, and a runner-hosted one takes the no-create arm below. Either of the
+first two usually means coord holds no
 row *bound* to that id (`NotOwned` is also where coord lands when its ownership
 probe could not run). It does **not** mean the id is foreign, and it is not a
 terminal state yet: the door that fixes it is `coord_bind_self_session`.
@@ -605,12 +609,16 @@ never with an env dump (the session environment carries plaintext passwords):
   its own row"*). A create here can fork you: the new row takes every status and
   `finished` write while your worktrees, claims and branch stay on the runner's
   row. So the refusal is the terminal state on this arm: report the session's
-  coord half **not** written — `runner-hosted, own row unbound` — quoting both
+  coord half **not** written — `runner-hosted, own row unbound`, or
+  `runner-hosted, own row not active` when the refusal is `session_not_active`
+  (after Step 4's one re-read of a `stale` row) — quoting both
   the reason string and Step 1's answer (`coord.reason`, or the status you got),
   and record it as an occurrence on dossier
   `finish-session-no-safe-rung-for-unregistered-session`. A runner-hosted row the
   runner left unbound is a runner defect to fix, not a row for the session to
-  replace.
+  replace. Under `session_not_active` the row IS bound to your id and has only
+  stopped; a create would still fork you, away from the row the runner may
+  revive or replace.
 
   This holds for `caller_owns_no_active_session` too, deliberately, even though
   that string says the device + tenant own NO active row and coord's own hint
@@ -692,7 +700,11 @@ write, and then the coord bullet of *Read back before you report*.
 
 **What this step is not.**
 
-- `create_if_absent` is for a session coord holds **no** row for. It is **not** a
+- `create_if_absent` is for a session coord holds no ACTIVE row for. It matches
+  active rows only, so a `stale` or `closed` row carrying your id stays where it
+  is and you get a new row. `unbound_sibling_rows` does not count that row,
+  because it counts only active rows with no harness id, so report the old row
+  as a possible fork, by the `state` and `closed_at` that `your_session` gave you. It is **not** a
   repair for a WRONG binding: `already_bound_to_another_harness_session` and
   `harness_session_already_bound` are refusals to report, not to route around.
 - `subject_already_registered: true` means coord found a row already carrying
@@ -765,34 +777,45 @@ set (load them via `ToolSearch` if they are deferred names):
    step 1 if its `origin` is `scheduled` or not an origin word: the update
    carries no `id`, so it lands on the subproject THIS read names. If
    `next_steps_note_at` moved, another closer wrote in between: merge its note
-   into yours once, then write without checking again;
+   into yours once;
 4. call `coord_subproject_update` with `{"next_steps_note": "<the paragraph>",
-   "if_note_at": "<the next_steps_note_at step 3 read, or "" when it was null>"}`
-   and no `id`. A `note_moved` answer (409) means another closer wrote after
-   that read: re-read, merge its note into yours, and write once more with the
-   new `if_note_at`. If coord refuses the argument itself (a build predating
-   plan `2026-11-22-subproject-next-steps-note-refuses-scheduled-buckets-and-keeps-history`
-   Phase 4: over MCP ``unknown argument `if_note_at` ``, over HTTP
-   `bad_request: unknown field`), send once without it and report the
-   precondition as UNKNOWN, never as a failure;
+   "if_note_at": "<the next_steps_note_at of the note your paragraph merged>"}`
+   and no `id`: step 3's when you merged there, else step 1's (the two are
+   equal when nothing moved). Send `""` as `if_note_at` when that read served
+   `next_steps_note_at` as null;
 5. call `coord_subproject_get` again and compare its
    `subproject.next_steps_note` with what you sent.
 
-With `if_note_at` served, coord compares it with the locked row and refuses a
-stale write (`note_moved`), so two closers can no longer silently race; every
-accepted write is also kept in coord's note ledger (`note_events` on
-`coord_subproject_get`), so an overwritten note is recoverable.
+`if_note_at` is coord's precondition (plan
+`2026-11-22-subproject-next-steps-note-refuses-scheduled-buckets-and-keeps-history`
+Phase 4). When the stored note has moved since the read it echoes, coord writes
+nothing and refuses `note_moved` (409). That closes the window between two
+closers that the re-read in step 3 only narrows. On `note_moved`, run steps 3
+and 4 ONCE more: re-read, merge the note you find into yours, and re-write with
+the new `next_steps_note_at`. A second `note_moved` is reported, not retried.
+A coord that predates the argument refuses it: over MCP with ``unknown argument
+`if_note_at` ``, over the HTTP PATCH door with axum's JSON
+rejection, ``unknown field `if_note_at` ``. Then send the same write once more WITHOUT `if_note_at` and
+report the precondition as UNKNOWN (the table below), never as a failure.
+
+Every accepted note write is ledgered with the note it replaced, so an
+overwrite is recoverable: `coord_subproject_get` serves the newest writes as
+`note_events[]` (each with `note`, `prior_note`, `prior_note_by` and
+`prior_note_at`), and its `history` carries a `note_written` event for each of those newest 20.
+`knowledge-base/qontinui-specific/subprojects.md` → "Recovering an
+overwritten note" has the recipe.
 
 **The bucket arm.** A `scheduled` subproject is a coord producer's standing
 `scheduled:<label>` bucket (`auto_pr_merged_gate`'s held about 1531 sessions on
-2026-11-22, as finding `6d031ecb-4090-4f64-b4e3-f64463b987c8` records it). Two `resolve.rs` rules put sessions there: rule 3 (a gate-continuation session coord finds no lineage for joins its producer's bucket) and rule 5 (runner loops, roles and task runs join their task's standing `scheduled:<task>` subproject). A gate-continuation session lands there when coord finds no lineage
-for it. The bucket is not one piece of work, so no member knows what its note
-should say, and a write would overwrite, unrecoverably, a note that belongs to
+2026-11-22, as finding `6d031ecb-4090-4f64-b4e3-f64463b987c8` records it). Two `resolve.rs` rules put sessions there. Rule 3: a gate-continuation session spawned for a coord internal producer (a post-merge follow-up from `auto_pr_merged_gate`, say) joins that producer's `scheduled:<label>` bucket when neither the PR's author session nor the gate's work unit has a subproject membership to inherit. Rule 5: runner loops, roles and task runs join their task's standing `scheduled:<task>` subproject. The bucket is not one piece of work, so no member knows what its note
+should say, and a write would overwrite a note that belongs to
 nothing this session did (findings `f91fe800-ca40-41be-ba9d-14fd3429c8a0`,
 `4676a062-9d2b-4004-80db-26c66fdadd6d`, `6d031ecb-4090-4f64-b4e3-f64463b987c8`). coord
-will refuse the write itself with the same code once plan
+now refuses the write itself with the same code, `subproject_is_a_scheduler_bucket`
+(422), whatever the closer's command version (plan
 `2026-11-22-subproject-next-steps-note-refuses-scheduled-buckets-and-keeps-history`
-Phase 4 deploys; this pre-check holds until then, against any coord. The
+Phase 4). The pre-check stays: it saves the round-trip, and it holds against a
+coord that predates the refusal. The
 remainder this session would have written is still owed, and the bucket has no
 owner who would read it. Put it where `/unattended` Step 2 puts owed work: the
 plan's status block when the work belongs to a plan, or a gate with a
@@ -850,9 +873,27 @@ elif [ "$OV" = unknown ]; then
 elif [ "$OV" = placeholder ]; then
   echo "PLACEHOLDER LEFT IN: paste the read's ORIGIN= line into ORIGIN, then run this block again (nothing was sent)"
 else
-IFAT="$(printf %s "$AT0" | tr -d '"')"; [ "$IFAT" = null ] && IFAT=""
-ARGS="$(python3 -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1], "if_note_at": sys.argv[2]}))' "$NOTE" "$IFAT" 2>/dev/null \
-  || python -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1], "if_note_at": sys.argv[2]}))' "$NOTE" "$IFAT" 2>/dev/null)"
+# The update's arguments: the note, plus `if_note_at` = AT0, the
+# next_steps_note_at of the read your note merged (a JSON value: a quoted
+# instant, or null, sent as ""). Never the re-read's AT1: on the REMERGED=1
+# run a third closer's write moves AT1, and sending it would pass coord's
+# check and overwrite that write unmerged.
+# The instant comes in MKARGS_AT (never a positional parameter: a command
+# body's dollar-digits are harness argument slots). "-" sends no precondition.
+mkargs() {
+  for py in python3 python; do
+    "$py" -c 'import json,sys
+d = {"next_steps_note": sys.argv[1]}
+if sys.argv[2] != "-":
+    try:
+        v = json.loads(sys.argv[2])
+    except ValueError:
+        v = sys.argv[2]
+    d["if_note_at"] = v if isinstance(v, str) else ""
+print(json.dumps(d))' "$NOTE" "$MKARGS_AT" 2>/dev/null && return 0
+  done
+  return 1
+}
 . <session-workdir>/.claude/skills/coord-revive/_scripts/lib/envelope.sh
 REVIVE=<session-workdir>/.claude/skills/coord-revive/coord-revive.sh; R=$(mktemp -d)
 bash "$REVIVE" call coord_subproject_get '{}' > "$R/p"; RX=$?; echo "re-read door exit: $RX"
@@ -866,34 +907,39 @@ esac
 if [ "$RX" != 0 ] && grep -q METHOD_NOT_ALLOWED "$R/p" 2>/dev/null; then
   echo "next_steps_note NOT written: tool not served: METHOD_NOT_ALLOWED"
 elif [ "$RX" = 3 ]; then
-  echo "next_steps_note NOT written: re-read refused (a JSON-RPC error; its code is in the re-read output)"
+  echo "next_steps_note NOT written: re-read refused: door exit 3 (a JSON-RPC error, its code printed above)"
 elif [ "$RX" != 0 ]; then
-  echo "next_steps_note NOT written: transport: door exit 1 (on the re-read; the exact exit is the line above)"
+  echo "next_steps_note NOT written: transport: re-read door exit non-zero (the exact exit is the re-read line above)"
 elif [ "$OV1" = bucket ]; then
   echo "next_steps_note NOT written: subproject_is_a_scheduler_bucket (on the re-read)"
 elif [ "$OV1" != ok ]; then
   echo "next_steps_note NOT written: origin_unknown (on the re-read)"
-elif echo "origin check: ok (read 1 and re-read)" && [ -z "$ARGS" ]; then
+elif echo "origin check: ok (read 1 and re-read)" && ! ARGS=$(MKARGS_AT="${AT0:--}" mkargs); then
   echo "next_steps_note NOT written: no python"
 elif [ -z "$NOTE" ] || [ "$NOTE" = '<the paragraph>' ] || [ "$AT0" = '<the value from the AT0= line the read printed>' ]; then
   echo "PLACEHOLDER LEFT IN: paste the paragraph into NOTE and the read's AT0= line into AT0, then run this block again (nothing was sent)"
 elif [ -n "$AT1" ] && [ "$AT1" != "$AT0" ] && [ "$REMERGED" = 0 ]; then
   echo "NOTE MOVED to $AT1: re-read it, merge it into yours, then run this block once more with AT0='$AT1' and REMERGED=1"
+elif [ -n "$AT1" ] && [ "$AT1" != "$AT0" ]; then
+  echo "next_steps_note NOT written: note_moved (on the one retry; nothing was sent)"
 else
+  [ -n "$AT0" ] || echo "if_note_at: not sent (read 1 served no next_steps_note_at)"
   bash "$REVIVE" call coord_subproject_update "$ARGS" > "$R/u"; WX=$?; echo "write door exit: $WX"
-  if grep -q 'unknown argument .if_note_at\|unknown field .if_note_at' "$R/u" 2>/dev/null; then
-    echo "if_note_at UNKNOWN: this coord predates the precondition; sending without it"
-    ARGS="$(python3 -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1]}))' "$NOTE" 2>/dev/null \
-      || python -c 'import json,sys; print(json.dumps({"next_steps_note": sys.argv[1]}))' "$NOTE" 2>/dev/null)"
-    bash "$REVIVE" call coord_subproject_update "$ARGS" > "$R/u"; WX=$?; echo "write door exit (no precondition): $WX"
-  fi
-  if grep -q note_moved "$R/u" 2>/dev/null; then
-    echo "next_steps_note NOT written: note_moved"
-  fi
   # envelope-ok: the update's answer is not the verdict; the coord_subproject_get read-back below is
   envelope_mcp_body coord_subproject_update "$R/u" > /dev/null; EX=$?; echo "write envelope exit: $EX"
-  if grep -q note_moved "$R/u" 2>/dev/null; then
-    echo "re-read, merge the newer note into yours, then run this block once more with AT0 set to the new next_steps_note_at and REMERGED=1"
+  if [ "$EX" != 0 ] && grep -qE 'unknown (argument|field) .?if_note_at' "$R/u"; then
+    echo "if_note_at: UNKNOWN (this coord refuses the argument; sending once without it)"
+    ARGS=$(MKARGS_AT=- mkargs)
+    bash "$REVIVE" call coord_subproject_update "$ARGS" > "$R/u"; WX=$?; echo "write door exit (no precondition): $WX"
+    # envelope-ok: as above, the read-back is the verdict
+    envelope_mcp_body coord_subproject_update "$R/u" > /dev/null; EX=$?; echo "write envelope exit: $EX"
+  fi
+  if [ "$EX" != 0 ] && grep -q note_moved "$R/u"; then
+    if [ "$REMERGED" = 0 ]; then
+      echo "NOTE MOVED (coord refused note_moved): run the read block again, merge the note it shows into yours, paste its AT0= line into AT0, then run this block once more with REMERGED=1"
+    else
+      echo "next_steps_note NOT written: note_moved (on the one retry)"
+    fi
   elif [ "$WX" = 0 ] && [ "$EX" = 0 ]; then
     bash "$REVIVE" call coord_subproject_get '{}' > "$R/g"; echo "read door exit: $?"
     envelope_mcp_body coord_subproject_get "$R/g" > "$R/b"
@@ -930,13 +976,16 @@ note's text, and never a question mark.
 |---|---|
 | `write door exit: 0`, `write envelope exit: 0` (no UNKNOWN line) and `READ-BACK MATCH`. Natively: the update answered without an error, and the read-back's `subproject.next_steps_note` equals what you sent | `next_steps_note written — subproject <subproject.id>, read back` |
 | `METHOD_NOT_ALLOWED (cause=…)` from the runner's proxy (its `COORD_MCP_PROXY_METHOD_NOT_ALLOWED`, a JSON-RPC `-32601`), or an `unknown tool: <name>` tool error from coord. Natively the tool is then absent from the tool set, and the `call` fallback answers the same | `next_steps_note NOT written: tool not served: METHOD_NOT_ALLOWED`, with `unknown tool` in place of the code when coord itself answered it |
-| `subproject.origin` read `scheduled` (the pre-check after read 1, or the `NOT written` line the write block prints), or the update's answer names `subproject_is_a_scheduler_bucket` (coord's own refusal once it serves one) | `next_steps_note NOT written: subproject_is_a_scheduler_bucket`. Nothing was sent; the remainder goes to the plan's status block or a gate with a continuation (the bucket arm, above) |
-| the update answers `note_moved` (`if_note_at` stale: another closer wrote after the read) | `next_steps_note NOT written: note_moved`, after the one re-read, merge and re-write the step describes. Best-effort: report it and go on |
+| `subproject.origin` read `scheduled` (the pre-check after read 1, or the `NOT written` line the write block prints), or the update's answer names `subproject_is_a_scheduler_bucket` (coord's own 422 refusal, which holds whatever the command version) | `next_steps_note NOT written: subproject_is_a_scheduler_bucket`. Nothing was sent; the remainder goes to the plan's status block or a gate with a continuation (the bucket arm, above) |
 | `subproject.origin` absent, unreadable, or not one of the six origin words | `next_steps_note NOT written: origin_unknown` (the write block's re-read arm adds `(on the re-read)`; the bucket row's line may carry it too). Nothing was sent: an unread origin is never taken for "not scheduled" |
+| on the one retry the first `NOTE MOVED` line asked for, the update's answer named `note_moved` (coord's 409: the stored note moved since the `if_note_at` you sent), or the re-read already showed the note moved again, so the block printed `note_moved (on the one retry)`, plus `; nothing was sent` when the re-read caught it | `next_steps_note NOT written: note_moved`. The retry was refused or withheld and nothing was written; a third closer is writing the same subproject, so leave the note to it and put your remainder in the plan's status block or a gate |
+| the write was refused ``unknown argument `if_note_at` `` (MCP) or axum's ``unknown field `if_note_at` `` JSON rejection (HTTP PATCH), so the block printed `if_note_at: UNKNOWN` and sent once without it | the line the resend's outcome earns, from the rows here, followed by `(if_note_at UNKNOWN: this coord predates the precondition)`. Never a failure on its own |
+| the re-read printed `re-read refused: door exit 3` (coord answered the re-read with a JSON-RPC error) | `next_steps_note NOT written: <coord's code>` (the JSON-RPC error code printed above), as the any-other-refusal row below |
+| the block printed `if_note_at: not sent` (read 1 served no `next_steps_note_at`) | the line the write's outcome earns, from the rows here, followed by `(if_note_at not sent: read 1 served no next_steps_note_at)` |
 | the answer names `schema_migration_pending` | `next_steps_note NOT written: schema_migration_pending`. coord's subproject tables are not migrated on the serving database yet |
 | the answer names `caller_session_unproven` | `next_steps_note NOT written: caller_session_unproven`. The door carried no verified caller session, and no other agent door writes the note |
 | the answer names any other refusal: this session has no subproject yet (coord may still hold its membership pending), or is not a member of the one named | `next_steps_note NOT written: <coord's code>` |
-| `write door exit: 1` with no `METHOD_NOT_ALLOWED` in what the call printed, or `"Command failed with no output"` from the native tool | `next_steps_note NOT written: transport: door exit 1`, or `transport: no output` natively. A no-output write is presumed LOST |
+| `write door exit: 1` with no `METHOD_NOT_ALLOWED` in what the call printed, or `"Command failed with no output"` from the native tool | `next_steps_note NOT written: transport: door exit 1`, or `transport: no output` natively; a re-read the door did not carry prints its own line, `transport: re-read door exit non-zero (…)`. A no-output write is presumed LOST |
 | the write answered cleanly, but `READ-BACK DIFFERS`, no `READ-BACK` line, or a non-zero read exit | `next_steps_note NOT written: unverified: DIFFERS`, or `unverified: no READ-BACK line`, or `unverified: read exit <n>` |
 | anything no row above describes (a usage or local-fault exit, the no-python line) | `next_steps_note NOT written: <the exit or code>` |
 
@@ -950,9 +999,10 @@ the re-read the write depends on) with a non-`scheduled` origin word: natively,
 both checks passed; in the bash block, it printed `origin check: ok (read 1 and
 re-read)`. Without that, send nothing here and report `topics re-tag: NOT
 written: <the note's code>`, or `origin_unchecked` when the block printed no
-origin verdict at all. The topics update carries no `id` either, so the topics
-step's own first read is a third check: stop the same way if its `origin` is
-`scheduled` or not an origin word**. A bucket's topics belong to no single piece
+origin verdict at all. The topics update carries no `id` either, so call
+`coord_subproject_get` once more immediately before it, even when step 1 below
+reuses an earlier read for the topics themselves, and stop the same way if that
+read's `origin` is `scheduled` or not an origin word: a third origin check**. A bucket's topics belong to no single piece
 of work, exactly as its note does. Topics
 group subprojects (plan
 `2026-11-16-subproject-topics-agents-and-coord-group-subprojects-into-topics-without-the-operator`,
@@ -1085,8 +1135,8 @@ has ACKed it.
 |---|---|---|
 | `404` | this runner holds no lifecycle record for that id. The session is not runner-hosted, is an SDK session spawned through `POST /sessions/spawn`, or belongs to a different runner instance. **On a build without the plan's Phase 1** a `404` also means "already in the requested state, and no reason was sent", and the body text says so | fall through to Step 2 |
 | `200`, `changed: "marker"`, `coord.queued: true` | resume set corrected AND the coord write is queued to `coord.coordSessionId`. On a restamping build this is also the answer to a reasoned re-finish: the mark was restamped and is re-sent | **queued** — not done until the read-back below and the coord read-back confirm. Report this rung and the `coordSessionId`, then (for a finish only — never after an `--undo`) do the read-back below |
-| `200`, `changed: "marker"`, `coord.queued: false` | the runner's resume set IS corrected, and coord is NOT told (`coord.reason`: `no_coord_session`, `outbox_write_failed` or `no_forwarder`) | say so in those words, quoting `coord.reason`, and **continue to Step 2** for the coord half. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create; terminal state `runner-hosted, own row unbound` |
-| `200`, `changed: "none"` or `"reason_only"`, `finishSynced: true` | already finished, and the runner says coord has ACKed that mark — which may be an earlier one, and is not yet proof coord's row moved (see below the table). A `reason_only` (an older build's answer to a reasoned re-finish; it kept the old stamp) rewrote the reason **locally** only — the runner's finished row carries no reason text, so no reason from this rung ever reaches coord | As the answer to a finish's own POST (an older build's answer to a reasoned re-finish, or any build's answer to a blank reason): the runner sent coord nothing this time, so coord's finish time has not moved. **Continue to Step 2**, whose write restamps it on a coord build that restamps a finished-to-finished report (plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2); on an older coord the time stays at the first finish (the work-status read's `statuses[<id>].since` does not move). As a read-back: the runner says coord ACKed — confirm with the coord bullet of *Read back before you report* before reporting done; on `session_status` null or not `finished`, run Step 2's write (or Step 3's, over the proxy) and re-read. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create. As a read-back its terminal state is `runner-hosted, own row unbound`; as the answer to the finish's own POST, report as step 1b directs for this answer. Do not report a new reason as having reached coord |
+| `200`, `changed: "marker"`, `coord.queued: false` | the runner's resume set IS corrected, and coord is NOT told (`coord.reason`: `no_coord_session`, `outbox_write_failed` or `no_forwarder`) | say so in those words, quoting `coord.reason`, and **continue to Step 2** for the coord half. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create; terminal state `runner-hosted, own row unbound`, or `runner-hosted, own row not active` when the refusal is `session_not_active` (after Step 4's one re-read of a `stale` row) |
+| `200`, `changed: "none"` or `"reason_only"`, `finishSynced: true` | already finished, and the runner says coord has ACKed that mark — which may be an earlier one, and is not yet proof coord's row moved (see below the table). A `reason_only` (an older build's answer to a reasoned re-finish; it kept the old stamp) rewrote the reason **locally** only — the runner's finished row carries no reason text, so no reason from this rung ever reaches coord | As the answer to a finish's own POST (an older build's answer to a reasoned re-finish, or any build's answer to a blank reason): the runner sent coord nothing this time, so coord's finish time has not moved. **Continue to Step 2**, whose write restamps it on a coord build that restamps a finished-to-finished report (plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2); on an older coord the time stays at the first finish (the work-status read's `statuses[<id>].since` does not move). As a read-back: the runner says coord ACKed — confirm with the coord bullet of *Read back before you report* before reporting done; on `session_status` null or not `finished`, run Step 2's write (or Step 3's, over the proxy) and re-read. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create. As a read-back its terminal state is `runner-hosted, own row unbound`, or `runner-hosted, own row not active` when the refusal is `session_not_active` (after Step 4's one re-read of a `stale` row); as the answer to the finish's own POST, report as step 1b directs for this answer. Do not report a new reason as having reached coord |
 | `200`, `changed: "none"` or `"reason_only"`, `finishSynced: false` or absent, `coord.queued: true` | the mark is finished but not yet ACKed, and the runner has just re-queued the owed write — this is the normal answer to the read-back below, taken before the outbox drained | wait ~15 s (the runner's outbox drains every 1–5 s; longer while coord is backing off), re-read once with the same no-reason POST. `true` then: the `finishSynced: true` row above, as a read-back. Still `false`: continue to Step 2 |
 | `200`, `changed: "none"` or `"reason_only"`, `finishSynced: false` or absent, `coord.queued: false` | the runner holds no ACK from coord for the current state and nothing was re-queued (`coord.reason` names why; after an `--undo` this is the normal no-op answer). That is not proof coord lacks it: an earlier run's Step 2 or 3, or another finisher's direct write, may have landed it, and only the coord bullet of *Read back before you report* decides | quote `coord.reason`, say the runner holds no ACK from coord, and continue to Step 2. As the answer to a finish's own POST, if Step 2 is then refused, report as step 1b directs for this answer |
 | any other status (`500` = the runner's lifecycle store lock is poisoned, so whether it knows the id is itself unknown; `503` = lifecycle store unavailable), `HTTP 000`, or an empty or non-JSON body | the runner died or could not act between the probe and the call. Nothing is established | **UNKNOWN** — say so, and continue to Step 2 |
@@ -1130,7 +1180,8 @@ the coord bullet of *Read back before you report* before reporting done, and on
 `session_status` null or not `finished` run Step 2's write (or Step 3's, over
 the proxy) and re-read (see the note under the table). If Step 2 is then
 refused, Part A step 1b's runner-hosted arm applies — no create; terminal state
-`runner-hosted, own row unbound`. `false` with
+`runner-hosted, own row unbound` (or `runner-hosted, own row not active` on
+`session_not_active`, after Step 4's one re-read of a `stale` row). `false` with
 `coord.queued: true` is the expected first answer (the runner re-queued the owed
 write): apply the table's wait-and-re-read row. `false` after that one re-read
 means not yet, or never: continue to Step 2 for the coord half rather than
@@ -1187,8 +1238,11 @@ header shapes are live** — `Authorization: Bearer <nonce>` and the legacy
 either. A nonce written as `${QONTINUI_COORD_MCP_NONCE_<K>:-<nonce>}` is an env reference
 (plan `2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages`):
 expand it from your own environment before use - the variable when set and
-non-empty, else the default - with `mcp_expand_env_ref` from
-`<session-workdir>/.claude/skills/coord-revive/_scripts/lib/mcp-env-ref.sh`, and never send the literal text as a bearer. Only the
+non-empty, else the default - with `mcp_expand_env_ref_for_url <var> <door url> <value>` from
+`<session-workdir>/.claude/skills/coord-revive/_scripts/lib/mcp-env-ref.sh`, handed the SAME url you
+send to (it reads the environment only for `127.0.0.1:$QONTINUI_RUNNER_API_PORT`; every other door
+gets the file's own default - never the plain `mcp_expand_env_ref`, which reads it for any
+destination), and never send the literal text as a bearer. Only the
 allowlisted `QONTINUI_COORD_MCP_(NONCE|CREDENTIAL)[_<K>]` names are ever read from
 the environment - any other name reads as unset - so a sibling `.mcp.json` from a
 cloned repo cannot pull a `${GH_TOKEN}` into a header it sends elsewhere.
@@ -1223,7 +1277,10 @@ Name **every** rung you probed and distinguish "not attempted" from
 "unavailable". A Step 1 that answered `changed: "marker"` with `coord.queued: false` is
 neither: say
 *"resume set corrected locally; coord NOT told"* beside the coord-half failure
-below. That is a half-finish, and it is reported as one, never as finished and
+below. On a finish, for `coord.queued: true` with `finishSynced` still `false`
+after Step 1's re-read, say
+*"resume set corrected locally; coord write queued, not acknowledged"*. That is a
+half-finish, and it is reported as one, never as finished and
 never as nothing. Do not report the session finished. If a `.coord-mcp-status`
 breadcrumb is present, quote it **with its age** — a stamp older than 30 minutes
 is UNKNOWN, not a fault and not health.
@@ -1243,8 +1300,8 @@ different remedies:
   (exit 5: sampled under this box's own load, or an unreadable load) is
   reported as UNKNOWN with its reason, never as a floor.
 - **An authorization verdict** — a door ANSWERED, and refused. Since
-  `qontinui-coord#2052` the refusal is one of two strings, and they mean
-  different things:
+  `qontinui-coord#2052` the refusal is one of two strings, and since `40177a1a9`
+  one of three, and they mean different things:
 
   - **`caller_owns_no_active_session`** — absence. Your device + tenant own no
     active `coord.sessions` row at all; coord was never told this session
@@ -1255,16 +1312,34 @@ different remedies:
     resolver. (Before `#2052` this string also covered absence and was glossed
     as "no active session row owned by this device"; on a build predating
     `#2052` it still carries no diagnostic weight.)
+  - **`session_not_active`** — coord found a row for this id on your own device +
+    tenant, and it is not `active`. The refusal and `coord_orient`
+    `your_session.state` both name the state. `stale` means no heartbeat past the
+    staleness threshold. `closed` means no heartbeat past the autoclose threshold,
+    or an explicit close. `expected` is a dispatched continuation no runner has
+    consumed yet: re-report once it is `active`, and never bind a second row for
+    it, which would orphan the dispatched one. `pending_resolution` also lands
+    here, and coord says that row will not become `active` again. This is not an
+    identity problem, and `coord_report_status` does not reactivate the row, though
+    a later heartbeat from its own device can revive a `stale` or reaper-`closed`
+    one. A live runner-hosted session can land here when no heartbeat reaches
+    coord. One measured way: a runner build predating `3d7903c98` diverts a
+    quarantined session's heartbeats to the sidecar (finding `e85fd8ca`, build
+    `7764c4cd0`; `/health` `sessionOutbox.quarantinedSessions` counts the runner's
+    quarantined sessions and does not say whether yours is one). A later build
+    still sends the heartbeats unless the session's `started` or `closed` row was
+    sidecarred. One resumed session read `closed` here (finding `97f641b5`).
 
-  Either refusal is served policy `coordination`
-  `report-status-must-name-its-own-session` working correctly — it is what stops
-  an unscoped write landing on a peer's row — so **never** "fix" it by dropping
-  the id.
+  The first two refusals are served policy `coordination`
+  `report-status-must-name-its-own-session` working correctly — they are what
+  stops an unscoped write landing on a peer's row. **Never** "fix" any of the
+  three by dropping the id.
 
-  Re-running Steps 2-3 cannot help: Step 3 carries the same tool to the same
-  server, so per `coordination`
+  Re-running Steps 2-3 right away cannot help: Step 3 carries the same tool to the
+  same server, so per `coordination`
   `briefing-mandated-door-that-answers-disabled` it "can only produce the same
-  sentence more slowly". **For a runner-hosted session, Step 1 is the door that
+  sentence more slowly". The one exception is the single re-read of a `stale` row
+  below. **For a runner-hosted session, Step 1 is the door that
   does not use this predicate.** If you have not run it, run it now. A
   `coord.queued: true` there, read back `finishSynced: true` and confirmed by the
   coord bullet of *Read back before you report* (`session_status: "finished"`)
@@ -1274,11 +1349,27 @@ different remedies:
   runner-hosted session does NOT create a row: its terminal state is
   `runner-hosted, own row unbound`, reported with the refusal's reason and Step
   1's answer quoted (step 1b's runner-hosted arm, which names the one Step 1
-  answer that reports differently). An operator-launched session
+  answer that reports differently). On `session_not_active` the
+  runner-hosted rule is the same: do not create a row. If `state` is `stale`,
+  wait about 75 s, re-read `coord_orient` once, and re-issue Step 2 if
+  `coord_session_id` is now non-null. Otherwise the terminal state is
+  `runner-hosted, own row not active`, quoting `state`, the refusal and Step 1's
+  answer. A `closed` row gets no re-read: it has already been silent past the
+  autoclose threshold (default 1800 s), so a 75 s wait is unlikely to see a
+  revive. Coord's refusal text says a `closed` row never returns to `active`,
+  though a heartbeat can still revive a reaper-closed one. Step 1 may keep answering `coord.queued: true` with
+  `finishSynced: false`, which is not delivery. Any new row is the runner's to
+  create and bind; do not wait for one. Coord's refusal for `stale` and `closed`
+  tells a runner-hosted session to *"wait for that bind and re-report"*; this
+  step overrides that, because no bound exists on when (or whether) the runner
+  binds a new row, and a finish that waits on it has no end. Report the terminal
+  state instead. An operator-launched session
   binds its own row with `coord_bind_self_session{create_if_absent: true}`,
   reads it back, and re-issues the write; only when that bind is itself
   refused, or no door carries it, record a finding naming the session id, the
-  device and the bind's refusal, and report the session **not** finished.
+  device and the bind's refusal, and report the session **not** finished. On
+  `session_not_active`, an operator-launched session binds only when `state` is
+  `stale` or `closed`. On any other state, report it and do not create a row.
 
 ---
 
@@ -1343,8 +1434,8 @@ neither line.
 
 If no rung landed, say so and say which of Part B Step 4's shapes you hit — a
 transport floor, an authorization verdict, or the runner-hosted `own row unbound`
-terminal state. Either is a complete, honest
-outcome; neither is a session you may report finished.
+or `own row not active` terminal state. Each is a complete, honest
+outcome; none is a session you may report finished.
 
 Never report a session finished on the strength of a request you issued but did
 not read back.

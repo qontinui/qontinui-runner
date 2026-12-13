@@ -267,7 +267,9 @@ fn the_reviewed_widenings_are_exactly_the_recorded_ones() {
     // sessions, E-CU1 C2's rule on the measured 38) and the seven cells Phase 38
     // changed under the same rules without recording them (E-CR1's typed tick
     // and flag gate; T11's patch equivalence in E-CU1 C9/C12), each found
-    // widening against the reconstructed 0.1.0.
+    // widening against the reconstructed 0.1.0. The CR-1 unreadable-flag
+    // fixture (E-CR1-synth-flag-unknown) adds its overdue close under the same
+    // flag-gate rule.
     let mut recorded: Vec<&str> = fixtures()
         .into_iter()
         .filter(|(_, f)| f.widening.is_some())
@@ -282,6 +284,7 @@ fn the_reviewed_widenings_are_exactly_the_recorded_ones() {
             "E-CR1-keep4",
             "E-CR1-loopi",
             "E-CR1-mix",
+            "E-CR1-synth-flag-unknown",
             "E-CR1-wake",
             "E-CU1-C12",
             "E-CU1-C2",

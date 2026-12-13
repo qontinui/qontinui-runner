@@ -44,6 +44,10 @@ import {
   selfHostingVerdict,
   tenantBadgeElementId,
   tenantBadgeExpectation,
+  tenantRowTitleFindings,
+  tenantTitleReadVerdict,
+  tenantValueSpanAttrs,
+  REDACTED_ATTR_VALUE,
   terminalBufferText,
   verifyRosterSeed,
   zoneIndexOf,
@@ -1563,5 +1567,381 @@ describe("badgeCardinality", () => {
       ],
     });
     assert.equal(r.ok, null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The Tenant row's hover title (plan
+// 2026-11-12-session-info-row-title-is-unreachable-through-the-ui-bridge)
+// ---------------------------------------------------------------------------
+
+const TA = "11111111-1111-1111-1111-111111111111";
+const TB = "22222222-2222-2222-2222-222222222222";
+const TC = "33333333-3333-3333-3333-333333333333";
+
+/** A tenancy block in the shape /control/sessions/info serves. */
+function tenancyOf({ bound, coordRow }) {
+  return {
+    display: { status: "resolved", tenantId: TA, bound },
+    coordRow,
+  };
+}
+
+const TITLE_OK = [
+  `Acting tenant: ${TA} — source credential`,
+  `Bound tenants (3): ${TA}, ${TB}, ${TC}`,
+  `Coord session row: ${TB} (as registered by this runner)`,
+].join("\n");
+
+const titleStatuses = (fs) => fs.map((f) => f.status);
+
+describe("tenantValueSpanAttrs", () => {
+  test("picks the one child carrying data-session-info-overflow=truncate", () => {
+    const r = tenantValueSpanAttrs({
+      tree: {
+        tagName: "DIV",
+        children: [
+          { tagName: "SPAN", attrs: { class: "label" } },
+          { tagName: "SPAN", attrs: { "data-session-info-overflow": "truncate", title: "t" } },
+        ],
+      },
+    });
+    assert.deepEqual(r, {
+      ok: true,
+      attrs: { "data-session-info-overflow": "truncate", title: "t" },
+    });
+  });
+  test("no such child is a reason, not a span", () => {
+    const r = tenantValueSpanAttrs({ tree: { children: [{ attrs: { class: "x" } }] } });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /no child/);
+  });
+  test("two such children are ambiguous", () => {
+    const span = { attrs: { "data-session-info-overflow": "truncate" } };
+    const r = tenantValueSpanAttrs({ tree: { children: [span, span] } });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /2 children/);
+  });
+  test("a read with no data.tree is a reason", () => {
+    assert.equal(tenantValueSpanAttrs(null).ok, false);
+    assert.equal(tenantValueSpanAttrs({}).ok, false);
+  });
+});
+
+describe("tenantRowTitleFindings", () => {
+  const measured = { status: "measured", tenantIds: [TA, TB, TC] };
+  const registered = { status: "registered", tenantId: TB, source: "registered" };
+
+  test("every bound tenant named and the registered coord row named: PASS", () => {
+    const fs = tenantRowTitleFindings({
+      title: TITLE_OK,
+      tenancy: tenancyOf({ bound: measured, coordRow: registered }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["PASS", "PASS"]);
+  });
+  test("a bound tenant missing from the line FAILs and names it", () => {
+    const title = TITLE_OK.replace(`, ${TC}`, "");
+    const fs = tenantRowTitleFindings({
+      title,
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA, TB, TC] },
+        coordRow: registered,
+      }),
+      label: "zone 0",
+    });
+    assert.equal(fs[0].status, "FAIL");
+  });
+  test("the right count but a wrong id FAILs naming the omitted id", () => {
+    const title = TITLE_OK.replace(TC, "44444444-4444-4444-4444-444444444444");
+    const fs = tenantRowTitleFindings({
+      title,
+      tenancy: tenancyOf({ bound: measured, coordRow: registered }),
+      label: "zone 0",
+    });
+    assert.equal(fs[0].status, "FAIL");
+    assert.match(fs[0].detail, new RegExp(`omits bound tenant\\(s\\) ${TC}`));
+  });
+  test("a registered coord row naming another tenant FAILs", () => {
+    const fs = tenantRowTitleFindings({
+      title: TITLE_OK,
+      tenancy: tenancyOf({ bound: measured, coordRow: { status: "registered", tenantId: TC } }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["PASS", "FAIL"]);
+  });
+  test("a coord-row tenant that only PREFIXES the named one does not pass", () => {
+    const fs = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA}xyz (as registered by this runner)`,
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA] },
+        coordRow: { status: "registered", tenantId: TA },
+      }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["PASS", "FAIL"]);
+  });
+  test("unmeasured bound requires the unknown line", () => {
+    const unmeasured = { status: "unknown", tenantIds: [], reason: "no credential" };
+    const ok = tenantRowTitleFindings({
+      title: "Bound tenants: unknown — no credential\nCoord session row: unknown — x",
+      tenancy: tenancyOf({ bound: unmeasured, coordRow: { status: "unknown", reason: "x" } }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(ok), ["PASS", "UNKNOWN"]);
+    const bad = tenantRowTitleFindings({
+      title: "Coord session row: unknown — x",
+      tenancy: tenancyOf({ bound: unmeasured, coordRow: { status: "unknown", reason: "x" } }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(bad), ["FAIL", "UNKNOWN"]);
+  });
+  test("a [REDACTED] title is UNKNOWN, never PASS or FAIL", () => {
+    assert.equal(REDACTED_ATTR_VALUE, "[REDACTED]");
+    const fs = tenantRowTitleFindings({
+      title: "[REDACTED]",
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA, TB, TC] },
+        coordRow: { status: "registered", tenantId: TB },
+      }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+    assert.match(fs[0].detail, /data-bridge-redact/);
+  });
+  test("no tenancy.display is UNKNOWN, never PASS", () => {
+    const fs = tenantRowTitleFindings({ title: null, tenancy: { display: null }, label: "zone 0" });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+  });
+  test("a display with no title FAILs", () => {
+    const fs = tenantRowTitleFindings({
+      title: undefined,
+      tenancy: tenancyOf({ bound: measured, coordRow: registered }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["FAIL"]);
+  });
+  test("a missing Coord session row line FAILs", () => {
+    const fs = tenantRowTitleFindings({
+      title: `Bound tenants (3): ${TA}, ${TB}, ${TC}`,
+      tenancy: tenancyOf({ bound: measured, coordRow: registered }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["PASS", "FAIL"]);
+  });
+});
+
+describe("tenantRowTitleFindings — the branches a mutation would otherwise survive", () => {
+  const registered = { status: "registered", tenantId: TB, source: "registered" };
+  const coordLine = `Coord session row: ${TB} (as registered by this runner)`;
+
+  test("every id named under the wrong count FAILs", () => {
+    const fs = tenantRowTitleFindings({
+      title: `Bound tenants (4): ${TA}, ${TB}, ${TC}\n${coordLine}`,
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA, TB, TC] },
+        coordRow: registered,
+      }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["FAIL", "PASS"]);
+  });
+  test("a tenant outside the bound set FAILs and is named", () => {
+    const fs = tenantRowTitleFindings({
+      title: `Bound tenants (2): ${TA}, ${TC}\n${coordLine}`,
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA, TB] },
+        coordRow: registered,
+      }),
+      label: "zone 0",
+    });
+    assert.equal(fs[0].status, "FAIL");
+    assert.ok(fs[0].detail.includes(`outside the bound set ${TC}`));
+    assert.ok(fs[0].detail.includes(`omits bound tenant(s) ${TB}`));
+  });
+  test("an empty measured bound set must read 'none'", () => {
+    const tenancy = tenancyOf({
+      bound: { status: "measured", tenantIds: [] },
+      coordRow: registered,
+    });
+    const ok = tenantRowTitleFindings({
+      title: `Bound tenants (0): none\n${coordLine}`,
+      tenancy,
+      label: "z",
+    });
+    assert.deepEqual(titleStatuses(ok), ["PASS", "PASS"]);
+    const bad = tenantRowTitleFindings({
+      title: `Bound tenants (0): \n${coordLine}`,
+      tenancy,
+      label: "z",
+    });
+    assert.deepEqual(titleStatuses(bad), ["FAIL", "PASS"]);
+  });
+  test("a display with no bound leg is UNKNOWN, not PASS", () => {
+    const fs = tenantRowTitleFindings({
+      title: coordLine,
+      tenancy: { display: { status: "resolved", tenantId: TA }, coordRow: registered },
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN", "PASS"]);
+  });
+  test("an absent coord row is UNKNOWN on the predates line, FAIL when the line names a tenant", () => {
+    const tenancy = {
+      display: {
+        status: "resolved",
+        tenantId: TA,
+        bound: { status: "measured", tenantIds: [TA] },
+      },
+    };
+    const ok = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: unknown — runner predates the leg`,
+      tenancy,
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(ok), ["PASS", "UNKNOWN"]);
+    const bad = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA} (as registered by this runner)`,
+      tenancy,
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(bad), ["PASS", "FAIL"]);
+  });
+  test("a registered row with no tenantId is UNKNOWN on '?', FAIL when the line names a tenant", () => {
+    const tenancy = tenancyOf({
+      bound: { status: "measured", tenantIds: [TA] },
+      coordRow: { status: "registered", tenantId: null },
+    });
+    const ok = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: ? (as registered by this runner)`,
+      tenancy,
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(ok), ["PASS", "UNKNOWN"]);
+    const bad = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: ${TB} (as registered by this runner)`,
+      tenancy,
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(bad), ["PASS", "FAIL"]);
+  });
+  test("not_applicable must read the exact terminal-hosted line", () => {
+    const tenancy = tenancyOf({
+      bound: { status: "measured", tenantIds: [TA] },
+      coordRow: { status: "not_applicable", tenantId: null },
+    });
+    const ok = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: terminal-hosted — its tenant is the data-plane leg above`,
+      tenancy,
+      label: "z",
+    });
+    assert.deepEqual(titleStatuses(ok), ["PASS", "PASS"]);
+    const bad = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA} (as registered by this runner)`,
+      tenancy,
+      label: "z",
+    });
+    assert.deepEqual(titleStatuses(bad), ["PASS", "FAIL"]);
+  });
+  test("an unknown coord row whose line names a tenant FAILs", () => {
+    const fs = tenantRowTitleFindings({
+      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA} (as registered by this runner)`,
+      tenancy: tenancyOf({
+        bound: { status: "measured", tenantIds: [TA] },
+        coordRow: { status: "unknown", reason: "terminal_row_resume_unconfirmed" },
+      }),
+      label: "zone 0",
+    });
+    assert.deepEqual(titleStatuses(fs), ["PASS", "FAIL"]);
+  });
+});
+
+describe("tenantTitleReadVerdict", () => {
+  const SID = "aaaaaaaa-0000-0000-0000-000000000001";
+  const tenancy = tenancyOf({
+    bound: { status: "measured", tenantIds: [TA, TB, TC] },
+    coordRow: { status: "registered", tenantId: TB },
+  });
+  const info = (t, extra = {}) => ({
+    ok: true,
+    status: "ok",
+    sessions: [{ identity: { claudeSessionId: SID }, available: true, tenancy: t, ...extra }],
+  });
+  const tree = (title) => ({
+    ok: true,
+    data: { tree: { children: [{ attrs: { "data-session-info-overflow": "truncate", title } }] } },
+  });
+  const run = (over) =>
+    tenantTitleReadVerdict({
+      before: info(tenancy),
+      after: info(tenancy),
+      tree: tree(TITLE_OK),
+      claudeSessionId: SID,
+      label: "zone 0",
+      ...over,
+    });
+
+  test("both reads agree and the title matches: the title findings PASS", () => {
+    assert.deepEqual(titleStatuses(run({})), ["PASS", "PASS"]);
+  });
+  test("both reads agree with keys in another order: still compared, not UNKNOWN", () => {
+    const reordered = { coordRow: tenancy.coordRow, display: { ...tenancy.display } };
+    assert.deepEqual(titleStatuses(run({ after: info(reordered) })), ["PASS", "PASS"]);
+  });
+  test("tenancy changed between the reads: UNKNOWN even when the title would FAIL", () => {
+    const moved = tenancyOf({
+      bound: { status: "measured", tenantIds: [TA, TB, TC] },
+      coordRow: { status: "registered", tenantId: TC },
+    });
+    const fs = run({ after: info(moved) });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+    assert.match(fs[0].detail, /tenancy changed during the read/);
+  });
+  test("an agreed tenancy the title contradicts: FAIL", () => {
+    const fs = run({ tree: tree(TITLE_OK.replace(`, ${TC}`, "")) });
+    assert.equal(fs[0].status, "FAIL");
+  });
+  test("an unusable info read on either side: UNKNOWN", () => {
+    assert.deepEqual(titleStatuses(run({ before: { ok: false, error: "boom" } })), ["UNKNOWN"]);
+    assert.deepEqual(
+      titleStatuses(run({ after: { ok: true, status: "degraded", reason: "x", sessions: [] } })),
+      ["UNKNOWN"],
+    );
+  });
+  test("the session missing or unavailable in a read: UNKNOWN", () => {
+    assert.deepEqual(titleStatuses(run({ after: { ok: true, status: "ok", sessions: [] } })), [
+      "UNKNOWN",
+    ]);
+    assert.deepEqual(titleStatuses(run({ before: info(tenancy, { available: false }) })), [
+      "UNKNOWN",
+    ]);
+  });
+  test("a failed tree read or no value span: FAIL (the Bridge gap)", () => {
+    assert.deepEqual(titleStatuses(run({ tree: { ok: false, error: "404" } })), ["FAIL"]);
+    assert.deepEqual(titleStatuses(run({ tree: { ok: true, data: { tree: { children: [] } } } })), [
+      "FAIL",
+    ]);
+  });
+  test("a row inside a redaction boundary (marker and title both [REDACTED]): UNKNOWN", () => {
+    const redacted = {
+      ok: true,
+      data: {
+        tree: {
+          children: [
+            { attrs: { "data-session-info-overflow": "[REDACTED]", title: "[REDACTED]" } },
+          ],
+        },
+      },
+    };
+    const fs = run({ tree: redacted });
+    assert.deepEqual(titleStatuses(fs), ["UNKNOWN"]);
+    assert.match(fs[0].detail, /data-bridge-redact/);
+  });
+  test("a leg the title does not render changed between the reads: still compared", () => {
+    const withPosture = { ...tenancy, credential: { posture: { status: "unknown" } } };
+    const fs = run({
+      after: info(withPosture),
+      tree: tree(TITLE_OK.replace(`, ${TC}`, "")),
+    });
+    assert.equal(fs[0].status, "FAIL");
   });
 });

@@ -207,7 +207,7 @@ def finished_hold(fs, now_ms, backstop_h):
         base = "; ".join(fs.why)
     if fs.at and (now_ms - fs.at) / 3600000 >= backstop_h:
         base += f"; finished marker stale ({cfs.fmt_age(fs.at)})"
-    return "HELD", [base]
+    return "HELD", [cfs.coded("held.runner_finished" if fs.by == "marker" else "held.coord_finished", base)]
 
 
 def nudge_hold(tx, now_ms, backstop_h, ext):
@@ -221,34 +221,35 @@ def nudge_hold(tx, now_ms, backstop_h, ext):
         unknown = list(ext.get("unknown") or [])
         if ext.get("open_gate"):
             gid, kind = ext["open_gate"]
-            return "HELD", f"awaiting gate {gid} ({kind}), recorded by the last /next-move"
+            return "HELD", cfs.coded("held.awaiting_gate", f"awaiting gate {gid} ({kind}), recorded by the last /next-move")
         cls = ext.get("stop_class")
         if cls == "E":
-            return "HELD", (f"last /next-move found nothing owed (class E, intervention "
-                            f"{ext.get('intervention_id', '?')[:8]}): close candidate, not nudged")
+            return "HELD", cfs.coded("held.class_e", f"last /next-move found nothing owed (class E, intervention "
+                                     f"{ext.get('intervention_id', '?')[:8]}): close candidate, not nudged")
         if cls == "B" and age_h < backstop_h:
-            return "HELD", (f"operator decision pending (class B, intervention "
-                            f"{ext.get('intervention_id', '?')[:8]}); backstop {backstop_h:g}h")
+            return "HELD", cfs.coded("held.class_b", f"operator decision pending (class B, intervention "
+                                     f"{ext.get('intervention_id', '?')[:8]}); backstop {backstop_h:g}h")
     note = f"; {'; '.join(unknown)}" if unknown else ""
     work = tx.get("work_tools_since_nudge") or 0
     if work:
-        return None, f"last /next-move made progress ({work} work tool call(s)){note}"
+        return None, cfs.coded("stopped.progress_since_nudge",
+                               f"last /next-move made progress ({work} work tool call(s)){note}")
     streak = max(tx.get("nudge_streak") or 0, 1)
     if streak >= STUCK_STRIKES:
-        return "STUCK", (f"{streak} /next-move nudges in a row made no progress; "
-                         f"for the operator, not nudged again{note}")
+        return "STUCK", cfs.coded("stuck.no_progress_strikes", f"{streak} /next-move nudges in a row made no progress; "
+                                  f"for the operator, not nudged again{note}")
     hold = min(BACKOFF_H[streak - 1], backstop_h)
     closed = (ext or {}).get("gate_closed")
     if closed:
-        return None, (f"gate {closed[0]} ({closed[1]}) recorded by the last /next-move went {closed[2]} "
-                      f"(strike {streak}){note}")
+        return None, cfs.coded("stopped.gate_closed", f"gate {closed[0]} ({closed[1]}) recorded by the last /next-move "
+                               f"went {closed[2]} (strike {streak}){note}")
     released = (ext or {}).get("pr_changed")
     if released:
-        return None, f"PR {released} changed since the last /next-move (strike {streak}){note}"
+        return None, cfs.coded("stopped.pr_changed", f"PR {released} changed since the last /next-move (strike {streak}){note}")
     if age_h < hold:
-        return "HELD", (f"last /next-move made no progress (strike {streak}, {cfs.fmt_age(last)} ago, "
-                        f"held {hold:g}h){note}")
-    return None, f"no-progress hold expired (strike {streak}, held {hold:g}h){note}"
+        return "HELD", cfs.coded("held.no_progress", f"last /next-move made no progress (strike {streak}, "
+                                 f"{cfs.fmt_age(last)} ago, held {hold:g}h){note}")
+    return None, cfs.coded("stopped.hold_expired", f"no-progress hold expired (strike {streak}, held {hold:g}h){note}")
 
 
 def progress_since_nudge(tx):
@@ -294,7 +295,7 @@ def status_hold(facts, tx, now_ms, backstop_h):
     usable, else the runner mark's) against the last prompt and any other
     turn-opening record; judge's docstring says which states hold."""
     if facts.get("sessionStatus") == "waiting_human":
-        return "HELD", ["coord session_status=waiting_human: a pending operator question"]
+        return "HELD", [cfs.coded("held.waiting_human", "coord session_status=waiting_human: a pending operator question")]
     fs = cfs.finish_state(facts, facts, tx, now_ms, cfs.finish_hits(facts, facts, tx, now_ms))
     if fs is not None and fs.state in HOLD_STATES:
         return finished_hold(fs, now_ms, backstop_h)
@@ -359,20 +360,22 @@ def judge(verdict, reasons, facts, tx, now_ms, cooldown_h, include_complete=Fals
         # triage's limit step is the one that answers it: Esc and the runner's
         # hand-off, or the menu's wait option chosen by its text.
         if cfs.MENU_OPEN_LINE in reasons:
-            return "LIMITED", reasons + ["left to triage's limit step, which answers the menu, whatever the reset"]
+            return "LIMITED", reasons + [cfs.coded("limited.menu_open_left_to_triage",
+                                                   "left to triage's limit step, which answers the menu, whatever the reset")]
         if tx is None:
-            return "LIMITED", reasons + ["transcript unreadable at re-check"]
+            return "LIMITED", reasons + [cfs.coded("limited.transcript_unreadable", "transcript unreadable at re-check")]
         reset = limit_reset_ms(tx["final_text"], tx["last_asst"])
         if reset is None:
-            return "LIMITED", reasons + ["reset time unreadable"]
+            return "LIMITED", reasons + [cfs.coded("limited.reset_unreadable", "reset time unreadable")]
         if now_ms < reset + RESET_GRACE_MS:
-            return "LIMITED", reasons + [f"resets in {(reset + RESET_GRACE_MS - now_ms) / 60000:.0f}m"]
-        reasons = [f"usage limit reset {cfs.fmt_age(reset)} ago"] + reasons
+            return "LIMITED", reasons + [cfs.coded("limited.not_reset",
+                                                   f"resets in {(reset + RESET_GRACE_MS - now_ms) / 60000:.0f}m")]
+        reasons = [cfs.coded("limited.reset_passed", f"usage limit reset {cfs.fmt_age(reset)} ago")] + reasons
     elif verdict not in STOPPED_FROM:
         return verdict, reasons
     if tx is not None and not tx.get("task_prompts"):
-        return "NO-TASK", ["never given a task: no prompt beyond built-in commands Claude Code answered "
-                           "itself (/model, /effort, /clear, ...)"] + reasons
+        return "NO-TASK", [cfs.coded("no_task.builtin_only", "never given a task: no prompt beyond built-in commands "
+                                     "Claude Code answered itself (/model, /effort, /clear, ...)")] + reasons
     held = status_hold(facts, tx, now_ms, backstop_h)
     if held:
         return held[0], held[1] + reasons
@@ -380,10 +383,11 @@ def judge(verdict, reasons, facts, tx, now_ms, cooldown_h, include_complete=Fals
     fs = cfs.finish_state(facts, facts, tx, now_ms, cfs.finish_hits(facts, facts, tx, now_ms))
     if fs is not None and fs.state == "contradicted":
         # Both signals are named; /next-move reconciles them (class E re-finishes, class A works on).
-        reasons = ["a finish its own record contradicts: nudged so /next-move reconciles it"] + [
-            w for w in fs.why if w not in reasons] + reasons
+        reasons = [cfs.coded("contradicted.nudged_to_reconcile",
+                             "a finish its own record contradicts: nudged so /next-move reconciles it")] + [
+            w for w in cfs.finish_coded(fs) if w not in reasons] + reasons
     elif fs is not None:  # revived: a turn after the finish already reopened it
-        reasons = [w for w in fs.why if w not in reasons] + reasons
+        reasons = [w for w in cfs.finish_coded(fs) if w not in reasons] + reasons
     last_prompt = (tx or {}).get("last_prompt") or 0
     # A /next-move answered by a usage-limit notice never ran, so it holds nothing.
     if tx and last_prompt and not limited and NEXT_MOVE_ANY.search(tx["last_prompt_text"].strip()):
@@ -394,14 +398,16 @@ def judge(verdict, reasons, facts, tx, now_ms, cooldown_h, include_complete=Fals
     if verdict in ("CLOSEOUT", "FOOTER-FINISHED"):
         # judge's include_complete arm, for a finish the close screen found in the reply's own
         # words and withheld because coord has not recorded it (finished-criteria condition 1).
-        return "STOPPED", ["finished in its final reply, not in coord: nudged so /next-move records the "
-                           "finish"] + reasons
+        return "STOPPED", [cfs.coded("stopped.finish_in_reply_not_coord",
+                                     "finished in its final reply, not in coord: nudged so /next-move records the "
+                                     "finish")] + reasons
     done = completion(verdict, tx)
     if done:
         if include_complete:
-            return "STOPPED", [f"complete but not marked finished ({done!r}); nudged to record it"] + reasons
-        return "COMPLETE", [f"final report says the work is done, nothing owed: {done!r}; "
-                            "not marked finished"] + reasons
+            return "STOPPED", [cfs.coded("stopped.complete_include",
+                                         f"complete but not marked finished ({done!r}); nudged to record it")] + reasons
+        return "COMPLETE", [cfs.coded("complete.unmarked", f"final report says the work is done, nothing owed: {done!r}; "
+                                      "not marked finished")] + reasons
     return "STOPPED", reasons
 
 
@@ -410,11 +416,15 @@ class SignalUnknown(Exception):
     """A coord or gh read that could not be made or not be read. `door_verdict`
     is coord-revive.sh's own whole `coord-revive: <verb> -> <VERDICT> ...` line
     when the door printed one (None otherwise), so a caller can tell a call the
-    door never carried from one it may have, without the 80-character cut."""
+    door never carried from one it may have, without the 80-character cut.
+    `tool_text` is the tool's own error text, uncut, when coord answered the
+    call with an error result (None otherwise), so a caller can read a
+    structured refusal the message's cut would end before."""
 
-    def __init__(self, message, door_verdict=None):
+    def __init__(self, message, door_verdict=None, tool_text=None):
         super().__init__(message)
         self.door_verdict = door_verdict
+        self.tool_text = tool_text
 
 
 def _bash():
@@ -486,8 +496,10 @@ def coord_call(tool, args):
         raise SignalUnknown(f"{tool}: door exit {p.returncode} ({tail[:80]})", verdicts[-1] if verdicts else None)
     try:
         body = unwrap_mcp_text(json.loads(p.stdout), door=tool)
-    except (ValueError, EnvelopeUnknown) as e:
+    except ValueError as e:
         raise SignalUnknown(f"{tool}: {str(e)[:100]}") from None
+    except EnvelopeUnknown as e:
+        raise SignalUnknown(f"{tool}: {str(e)[:100]}", tool_text=e.tool_text) from None
     if not isinstance(body, dict):
         raise SignalUnknown(f"{tool}: body is not an object")
     return body
@@ -1325,6 +1337,21 @@ def menu_limit_selftest():
         bad.append(f"nudge_one's final look over an open menu with a dim option label: {got}; want refused, "
                    "nothing sent")
     return bad, checks
+NUDGE_REASON_CODES = {
+    "complete.unmarked", "contradicted.nudged_to_reconcile", "held.awaiting_gate", "held.class_b", "held.class_e",
+    "held.coord_finished", "held.no_progress", "held.runner_finished", "held.waiting_human",
+    "limited.menu_open_left_to_triage", "limited.not_reset", "limited.reset_passed", "limited.reset_unreadable",
+    "limited.transcript_unreadable", "no_task.builtin_only", "stopped.complete_include",
+    "stopped.finish_in_reply_not_coord", "stopped.gate_closed", "stopped.hold_expired", "stopped.pr_changed",
+    "stopped.progress_since_nudge", "stuck.no_progress_strikes",
+}
+
+
+# Which code each reason in the hold table must carry, so a swapped code fails.
+HOLD_CODES = (("awaiting gate", "held.awaiting_gate"), ("class B", "held.class_b"), ("class E", "held.class_e"),
+              ("nudges in a row", "stuck.no_progress_strikes"), ("recorded by the last /next-move went", "stopped.gate_closed"),
+              ("changed since the last /next-move", "stopped.pr_changed"), ("hold expired", "stopped.hold_expired"),
+              ("made no progress", "held.no_progress"), ("made progress", "stopped.progress_since_nudge"))
 
 
 def selftest():
@@ -1489,6 +1516,60 @@ def selftest():
         if got != want or frag not in "; ".join(why):
             bad.append(f"hold(streak={t.get('nudge_streak')}, work={t.get('work_tools_since_nudge')}, "
                        f"ext={ext}) = {got} {why}, want {want} with {frag!r}")
+        code = next(c for f, c in HOLD_CODES if f in "; ".join(why))
+        if cfs.codes_of(why) != [code]:
+            bad.append(f"hold(ext={ext}) = {got} codes {cfs.codes_of(why)}, want [{code!r}]: {why}")
+    # Every literal verdict site names a literal code; STOPPED alone hands on the
+    # screen's. The roster is pinned for the reason cfs.CLOSE_REASON_CODES is.
+    with open(__file__, encoding="utf-8") as f:
+        own_source = f.read()
+    missing, codes, loose = cfs.verdict_site_audit(own_source, {"judge", "nudge_hold", "finished_hold", "status_hold"},
+                                                   carried=("STOPPED",))
+    if missing or loose:
+        bad.append(f"verdict site(s) with no reason code: {missing}; code(s) that are not literals: {loose}")
+    if codes != NUDGE_REASON_CODES:
+        bad.append(f"nudge judge's codes moved: added {sorted(codes - NUDGE_REASON_CODES)}, "
+                   f"removed {sorted(NUDGE_REASON_CODES - codes)}")
+    for code in codes:
+        if not re.fullmatch(r"[a-z][a-z0-9_.]*", code):
+            bad.append(f"reason code {code!r} is outside coord's grammar")
+    code_cases = [  # (verdict in, reasons in, facts, tx, ext, want verdict, want codes)
+        ("ACTIVE", [], none, fut, None, "HELD", ["held.no_progress"]),
+        ("ACTIVE", [cfs.coded("active.no_marker", "m")], none, fut, None, "HELD", ["held.no_progress", "active.no_marker"]),
+        ("ACTIVE", [cfs.coded("active.no_marker", "m")], none, prog, None, "STOPPED",
+         ["stopped.progress_since_nudge", "active.no_marker"]),
+        ("ACTIVE", [], none, fut, {"unknown": [], "open_gate": ("g", "k")}, "HELD", ["held.awaiting_gate"]),
+        ("ACTIVE", [], none, dict(fut, nudge_streak=3), None, "STUCK", ["stuck.no_progress_strikes"]),
+        ("ACTIVE", [], dict(none, sessionStatus="waiting_human"), tx, None, "HELD", ["held.waiting_human"]),
+        ("ACTIVE", [], dict(none, sessionStatus="finished"), dict(tx, final_text="done"), None, "HELD",
+         ["held.coord_finished"]),
+        ("ACTIVE", [], dict(none, finished=True, finishedAt=now), dict(tx, last_prompt=now - h), None, "HELD",
+         ["held.runner_finished"]),
+        ("LIMITED", [], none, None, None, "LIMITED", ["limited.transcript_unreadable"]),
+        ("LIMITED", [], none, dict(tx, final_text="You've hit your session limit"), None, "LIMITED",
+         ["limited.reset_unreadable"]),
+        ("BUSY", [cfs.coded("busy.idle_floor", "i")], none, tx, None, "BUSY", ["busy.idle_floor"]),
+    ]
+    for verdict, why_in, facts, t, ext, want, codes in code_cases:
+        got, why = judge(verdict, why_in, facts, t, now, 48, False, ext)
+        if got != want or cfs.codes_of(why) != codes:
+            bad.append(f"judge({verdict}, ext={ext}) = {got} codes {cfs.codes_of(why)}, want {want} {codes}")
+    # The limit's reset, either side of it: only the time decides which code.
+    limit = dict(tx, final_text="You've hit your session limit · resets 5:40pm (Europe/Berlin)", last_asst=berlin_1700)
+    for at, want, codes in [(berlin_1700, "LIMITED", ["limited.not_reset"]),
+                            (berlin_1700 + 3 * h, "STOPPED", ["limited.reset_passed"])]:
+        got, why = judge("LIMITED", [], none, dict(limit, last_prompt=at - 2 * h, last_prompt_text="fix it"), at, 48)
+        if got != want or cfs.codes_of(why)[:1] != codes:
+            bad.append(f"judge(LIMITED at {at}) = {got} {cfs.codes_of(why)}, want {want} {codes}")
+    # Both finish stamps: the row is named for coord's, which cfs.finish_state prefers. The
+    # clock is real because status_since refuses a stamp before its floor.
+    wall = int(time.time() * 1000)
+    for coord_at, marker_at, want_code in [(wall - 2 * h, wall - h, "held.coord_finished"),
+                                           (wall - h, wall - 2 * h, "held.coord_finished")]:
+        got, why = judge("ACTIVE", [], {"sessionStatus": "finished", "sessionStatusSince": coord_at, "finished": True,
+                                        "finishedAt": marker_at}, dict(tx, last_prompt=wall - 3 * h), wall, 48)
+        if got != "HELD" or cfs.codes_of(why) != [want_code]:
+            bad.append(f"judge(coord at {coord_at}, marker at {marker_at}) = {got} {cfs.codes_of(why)}, want {want_code}")
     # The segment counts behind them (close-finished-sessions.nudge_facts).
     def seg(nudge, work=0, final="ok"):
         return {"nudge": nudge, "work": work, "final": final}
@@ -2183,7 +2264,7 @@ def selftest():
     for b in bad:
         print("FAIL: " + b)
     print(f"selftest: {len(cases)} reset cases, 7 prompt cases, {len(judge_cases)} judge cases, "
-          f"{len(hold_cases)} /next-move hold cases, {len(since_cases) + 2} finish-time cases, "
+          f"{len(hold_cases)} /next-move hold cases, {len(code_cases)} reason-code cases, {len(since_cases) + 2} finish-time cases, "
           f"{len(phase6_cases)} finish-rule cases, "
           f"{len(complete_cases)} completion cases, {len(transcript_cases) + 11} transcript cases, "
           f"2 send cases, {roster_checks} verdict-roster checks, {trusted_checks} trusted-finish checks, "

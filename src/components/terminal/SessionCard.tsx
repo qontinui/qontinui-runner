@@ -880,6 +880,7 @@ function SessionCardInner({
         {onClose && (
           <button
             data-ui-bridge-id={sessionCardCloseElementId(session.sessionId)}
+            data-ui-bridge-persist="true"
             onClick={(e) => {
               e.stopPropagation();
               onClose(session);

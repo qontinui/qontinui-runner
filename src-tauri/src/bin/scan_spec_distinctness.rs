@@ -421,12 +421,9 @@ fn main() -> ExitCode {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — intentionally omitted from this bin file because including
-// `distinctness.rs` via `#[path]` also pulls in its `#[cfg(test)]` block,
-// which references `crate::spec_api::types::*` (a path only valid under
-// `main.rs`'s module tree, not under this bin crate). `cargo build --bin …`
-// is unaffected (cfg(test) is off); `cargo test --bin scan_spec_distinctness`
-// would currently fail to compile that pre-existing test block. Unit-test
-// coverage for the validator already lives in `spec_api/distinctness.rs`'s
-// own test module (compiled under `cargo test --bin qontinui-runner`).
+// Tests — none here. Including `distinctness.rs` via `#[path]` also pulls in
+// its `#[cfg(test)]` block, which would run the same 10 tests a second time
+// from identical source, so this bin sets `test = false` (src-tauri/Cargo.toml).
+// Unit-test coverage for the validator lives in `spec_api/distinctness.rs`'s
+// own test module, run by the `qontinui-runner` bin harness.
 // ---------------------------------------------------------------------------
