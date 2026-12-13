@@ -11,12 +11,13 @@ publish = false
 # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4):
 # while `src-tauri/tests/` held integration tests, `cargo test --no-run` on the
 # `qontinui-runner` package compiled and linked its NON-test bins too (cargo
-# builds a package's bins for its integration tests), which was ~13 min on the
-# ubuntu leg and ~18 on windows. Here the tests live in their own package, so
-# building them builds no runner bin. The three tests that run a runner bin
-# (`mock_claude_cli`, `qontinui-pr`, `qontinui_specs`) resolve it through
-# `tests/common/mod.rs`, which reads `QONTINUI_TEST_BIN_DIR` and FAILS when the
-# bin is missing; CI builds those three bins in one `cargo build` first.
+# builds a package's bins for its integration tests). Here the tests live in
+# their own package, so building them builds no runner bin they do not run.
+# The tests that run a runner bin (`mock_claude_cli`, `qontinui-pr`, and the
+# `#[ignore]`d `qontinui_specs`) resolve it through `tests/common/mod.rs`,
+# which reads `QONTINUI_TEST_BIN_DIR` and FAILS when the bin is missing or
+# older than the runner source; CI builds the first two in the same cargo
+# invocation as the test binaries.
 #
 # This package has no lib and no bin: every target is under `tests/`. Every
 # path a test reads is rooted at `CARGO_MANIFEST_DIR` through the helper in

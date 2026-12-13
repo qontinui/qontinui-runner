@@ -531,9 +531,12 @@ cd src-tauri && cargo test --bin qontinui-runner
 # The repo's integration tests and source-scanning guards (version lockstep,
 # workflow pins, coord_schema_authorship, ...). They live in their own package,
 # crates/runner-repo-tests, so `cargo test` from src-tauri no longer runs them.
-# Three of them execute runner bins, which must be built first; a missing bin
-# FAILS the test (set QONTINUI_TEST_BIN_DIR if they are not in target/debug).
-cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs
+# Two of them execute runner bins, which must be built first; a missing bin,
+# or one older than the runner source, FAILS the test (set QONTINUI_TEST_BIN_DIR
+# if they are not in target/debug). `--tests` keeps the bins in the test
+# build's feature resolution, so the runner lib is not compiled twice.
+# (The #[ignore]d qontinui_specs tests need `--bin qontinui_specs` and a live PG.)
+cargo build --tests -p qontinui-runner -p runner-repo-tests --bin mock_claude_cli --bin qontinui-pr
 cargo test -p runner-repo-tests
 
 # Untimed-subprocess gate (seconds; pure stdlib Python, same command CI runs)

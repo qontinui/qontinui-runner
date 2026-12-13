@@ -7,7 +7,7 @@
 //! short-lived connection — there is no in-process test seam for it.
 //!
 //! Run locally:
-//!   cargo build -p qontinui-runner --bin qontinui_specs
+//!   cargo build --tests -p qontinui-runner -p runner-repo-tests --bin qontinui_specs
 //!   DATABASE_URL=postgres://qontinui_user:PASSWORD@localhost:5433/qontinui_db \
 //!     cargo test -p runner-repo-tests --test qontinui_specs -- --ignored
 //!
@@ -21,7 +21,11 @@ mod common;
 use std::process::Command;
 
 /// The `qontinui_specs` runner bin, resolved by the package's one helper
-/// (`common::runner_bin`), which PANICS when it is missing. `CARGO_BIN_EXE_*`
+/// (`common::runner_bin`), which PANICS when it is missing or older than the
+/// runner source, naming the command that builds it
+/// (`cargo build --tests -p qontinui-runner -p runner-repo-tests --bin
+/// qontinui_specs`). CI does NOT pre-build it: both tests here are
+/// `#[ignore]`d, so whoever runs them with `--ignored` builds it first. `CARGO_BIN_EXE_*`
 /// is set only for a test's own package, and this test left the
 /// `qontinui-runner` package (plan
 /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
