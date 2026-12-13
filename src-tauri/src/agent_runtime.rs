@@ -85,7 +85,11 @@ use crate::capability_manifest::{self, ProvisionReport};
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` D6.
 mod launch_frame;
 mod pending_launches;
+// coord's spawn precedence on pulled rows, and the pass's merge by it (plan
+// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns` Phase 4).
+mod precedence;
 use launch_frame::{AppliedLaunch, LaunchFrame, LaunchSeam};
+use precedence::{deserialize_lenient_precedence, Precedence};
 // The ACP arm of the headless continuation (plan
 // `2026-11-13-acp-client-lane-for-acp-native-clis`): request parsing, refusal,
 // skill inlining and the continuation verdict live beside this file so the
@@ -186,6 +190,11 @@ pub struct LaunchPayload {
     /// agent.
     #[serde(default, deserialize_with = "deserialize_lenient_harness")]
     pub harness: Option<HarnessRequest>,
+    /// coord's spawn precedence for this launch ([`precedence`]); absent from
+    /// an older coord or when coord resolved nothing. Read only by the
+    /// pending-list pass's merge: a live frame's order is coord's own.
+    #[serde(default, deserialize_with = "deserialize_lenient_precedence")]
+    pub precedence: Option<Precedence>,
 }
 
 impl LaunchPayload {
@@ -415,7 +424,7 @@ pub struct GateContinuationPayload {
     /// The `dispatched_at` coord served beside this row in
     /// `pending-continuations` — the dispatch EPISODE the consume record names
     /// (plan `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
-    /// D1 correction). Stamped by [`poll_pending_continuations`] only, and
+    /// D1 correction). Stamped by [`poll_row_delivery`] only, and
     /// echoed verbatim on the outcome post.
     ///
     /// `serde(skip)`, never read off the frame: a WS frame's own keys are not
@@ -424,6 +433,11 @@ pub struct GateContinuationPayload {
     /// omits the field, which is coord's pre-guard behaviour.
     #[serde(skip)]
     pub dispatched_at: Option<String>,
+    /// coord's spawn precedence for this continuation or unit dispatch
+    /// ([`precedence`]); absent from an older coord or when coord resolved
+    /// nothing. Read only by the pending-list pass's merge.
+    #[serde(default, deserialize_with = "deserialize_lenient_precedence")]
+    pub precedence: Option<Precedence>,
 }
 
 /// The typed half of coord's re-delivery annotation. See
@@ -1608,7 +1622,7 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 20;
 ///
 /// Immediately after a successful connect we poll coord for any
 /// gate-continuation dispatches that landed in a disconnect GAP (frames the WS
-/// missed entirely). See [`poll_pending_continuations`]. This is the at-least-
+/// missed entirely). See [`fetch_pending_continuations`]. This is the at-least-
 /// once replay backstop for Fix (c)'s lost-frame defect: the WS is the fast
 /// path, the poll is the catch-up. Dedup against the process-wide
 /// [`dispatched_gate_ids`] set keeps a frame delivered by BOTH paths from
@@ -2450,11 +2464,24 @@ fn spawn_live_launch(payload: LaunchPayload) {
     spawn_run_task(payload, LaunchDelivery::LiveFrame, ack_spooled);
 }
 
-/// The run task for a launch [`deliver_launch`] registered: authorize (holding
-/// through a drain), admit under machine load, ack `consumed`, run.
+/// The run task for a launch [`deliver_launch`] registered: admit under
+/// machine load (synchronously, at delivery), authorize (holding through a
+/// drain), ack `consumed`, run.
 fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
     let agent_id = payload.agent_id;
     let stop = stop_registration.cancel.clone();
+    // Machine-load ADMISSION, taken here and synchronously, before the task is
+    // spawned: a pending-list pass delivers its rows in coord's precedence
+    // order, and only an admission taken in that order — reserving its
+    // projected-cost unit before the next row is judged — lets the lowest rank
+    // win the headroom (plan
+    // `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+    // Phase 4). Acted on inside the task, AFTER the registry authorization, so
+    // a registry refusal is still the one reported when both refuse.
+    let admitted_at_delivery = std::sync::Mutex::new(Some(admit_launch(
+        &live_terminal_predicate(),
+        &crate::resource_guard::AdmissionReading::live,
+    )));
     tokio::spawn(async move {
         // Owned by the task: its drop removes the stop entry on every exit
         // route below, a panic unwinding the task included.
@@ -2495,6 +2522,10 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
                 )
             },
             || {
+                // Held by the drain: give the delivery-time admission (and its
+                // unit) back now rather than pin headroom through the hold; the
+                // launch is re-admitted against a fresh reading once it ends.
+                drop(lock_recover(&admitted_at_delivery, "launch_admission").take());
                 crate::coord_drain_state::wait_until_allowed(
                     crate::coord_drain_state::SpawnOrigin::CoordDispatch,
                 )
@@ -2502,6 +2533,9 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
             &stop,
         )
         .await;
+        let admission = admitted_at_delivery
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let authz = match hold {
             LaunchHold::Admitted(authz) | LaunchHold::Refused(authz) => authz,
             LaunchHold::Stopped => {
@@ -2542,15 +2576,15 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         // `2026-09-12-pr-fixer-spawns-default-on-bounded-and-coordinated-with-the-author`
         // Phase 1c): the SAME memory + thread guard the gate-continuation path
         // applies (`AdmissionReading::live`: the lanes `probe_for_spawn`
-        // composes, charged with the continuations admitted and not yet
-        // running), deferring on any tripped lane. A launch takes no
-        // projected-cost unit of its own (see `admit_launch`), so a burst of
-        // LAUNCHES alone is bounded by the readings only. Evaluated BEFORE
-        // `run_agent_subprocess`, which is where the path rewrite, account
-        // resolution and worktree materialization all happen — so a refused
-        // launch leaves no worktree, no daemon and no
-        // proxy nonce behind; only the stop-token entry exists, released when
-        // its guard drops.
+        // composes, charged with every spawn admitted and not yet running),
+        // deferring on any tripped lane. Taken at delivery (above) unless a
+        // drain hold gave it back, in which case it is taken now. An admitted
+        // launch holds one projected-cost unit until its agent process starts
+        // (see `admit_launch`). Acted on BEFORE `run_agent_subprocess`, which
+        // is where the path rewrite, account resolution and worktree
+        // materialization all happen — so a refused launch leaves no worktree,
+        // no daemon and no proxy nonce behind; only the stop-token entry
+        // exists, released when its guard drops.
         //
         // A launch payload has no deferred ack (continuations have
         // `continuation-deferred`; launches only `spawn-complete` /
@@ -2558,21 +2592,27 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         // reason beginning `deferred_load:`, which coord treats as RE-OFFERABLE:
         // it abandons the allocation and retires the dispatch dedup marker, so
         // the work is offered again on a later pass rather than latched failed.
-        if let Err(reason) = admit_launch(
-            &live_terminal_predicate(),
-            &crate::resource_guard::AdmissionReading::live,
-        ) {
-            info!(
-                "agent_runtime: coord spawn-request agent_id={agent_id} deferred under \
-                 machine load, NOT launched — {reason}"
-            );
-            // Settled (delivered or spooled) BEFORE the registration is
-            // released, so a second delivery cannot start between the two;
-            // a later admission withdraws the spooled report.
-            report_launch_deferral(agent_id, &reason).await;
-            drop(stop_registration);
-            return;
-        }
+        let admission = admission.unwrap_or_else(|| {
+            admit_launch(
+                &live_terminal_predicate(),
+                &crate::resource_guard::AdmissionReading::live,
+            )
+        });
+        let spawn_unit = match admission {
+            Ok(unit) => unit,
+            Err(reason) => {
+                info!(
+                    "agent_runtime: coord spawn-request agent_id={agent_id} deferred under \
+                     machine load, NOT launched — {reason}"
+                );
+                // Settled (delivered or spooled) BEFORE the registration is
+                // released, so a second delivery cannot start between the two;
+                // a later admission withdraws the spooled report.
+                report_launch_deferral(agent_id, &reason).await;
+                drop(stop_registration);
+                return;
+            }
+        };
         // ADMITTED. Recorded while the stop entry is still held, so no later
         // delivery of this agent_id — live frame or replay — launches it again
         // in this process (`register_launch_stop`). Any refusal of this agent
@@ -2595,9 +2635,13 @@ fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
         // nonce, a live agent token and daemons, and a panic inside it must not
         // leak them. See [`AgentRunTeardown`].
         let teardown = AgentRunTeardown::global(agent_id);
+        // The projected-cost unit, parked for `run_agent_subprocess`'s first
+        // start to settle; settled at the latest when this guard drops.
+        let spawn_unit = LaunchSpawnUnit::hold(agent_id, spawn_unit);
         if let Err(e) = run_agent_subprocess(payload, stop).await {
             error!("agent_runtime: run_agent_subprocess failed: {e:#}");
         }
+        drop(spawn_unit);
         // The run task is fully done: per-agent teardown FIRST, then the stop
         // entry LAST — reverse declaration order, the order a panic drops them
         // in too. The teardown is keyed by agent_id alone, so it must run while
@@ -2805,6 +2849,10 @@ struct PendingContinuation {
     /// pending list.
     #[serde(default, deserialize_with = "deserialize_lenient_spawn_attempts")]
     continuation_spawn_attempts: u32,
+    /// coord's spawn precedence stamped on the row ([`precedence`]); wins over
+    /// the payload's own block in the pass's merge.
+    #[serde(default, deserialize_with = "deserialize_lenient_precedence")]
+    precedence: Option<Precedence>,
 }
 
 impl PendingContinuation {
@@ -4840,10 +4888,10 @@ enum ContinuationGuard {
 ///    wrong on an idle box too.
 ///
 ///    **First in COST as well as in verdict**, which is why the load verdict
-///    arrives as a closure rather than as a value. `poll_pending_continuations`
-///    `tokio::spawn`s one task per row coord returns — a route coord serves with
-///    no `LIMIT` — so a batch of rows stranded on `duplicate_anchor` runs this
-///    guard concurrently, once per row. Passing the reading as an
+///    arrives as a closure rather than as a value. `pending_list_pass`
+///    evaluates it once per row coord returns — a route coord serves with no
+///    `LIMIT` — so a batch of rows stranded on `duplicate_anchor` runs this
+///    guard once per row. Passing the reading as an
 ///    *argument expression* would evaluate every one of those readings before
 ///    this arm discarded them: on Windows that is a system-wide
 ///    `CreateToolhelp32Snapshot` per row (plus a `settings.json` stat/parse and
@@ -5100,29 +5148,43 @@ fn launch_deferral_reason(verdict: &crate::resource_guard::SpawnGate) -> Option<
 /// [`evaluate_continuation_guard`] applies, so the two unattended paths can
 /// never disagree about when the machine is too loaded.
 ///
-/// No count and no slot: an admitted launch is judged by what the machine has
-/// left, exactly as a continuation is (see [`evaluate_continuation_guard`] on
-/// why the count cap was retired). No duplicate arm: [`register_launch_stop`]
-/// is the launch path's duplicate gate. No anchor dedup: a launch payload has no
+/// No slot: an admitted launch is judged by what the machine has left,
+/// exactly as a continuation is (see [`evaluate_continuation_guard`] on why the
+/// count cap was retired). No duplicate arm: [`register_launch_stop`] is the
+/// launch path's duplicate gate. No anchor dedup: a launch payload has no
 /// anchor key.
 ///
-/// `Ok(())` admits; `Err(reason)` refuses with the `deferred_load:` reason to
-/// report.
+/// `Ok(unit)` admits and RESERVES one projected-cost unit
+/// ([`ContinuationRegistry::reserved_spawns`]), decided and recorded in one
+/// critical section exactly as a continuation's is, so a burst of launches —
+/// or a pending-list pass admitting launches and continuations in coord's
+/// precedence order — admits only as many as the projected headroom allows
+/// (plan `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+/// Phase 4). The unit settles when the launch's agent process first starts
+/// ([`settle_launch_spawn_unit`]), when the readings begin to show it, so a
+/// RUNNING launch is never charged twice; dropping it unsettled (any refusal
+/// after admission) gives it back. `Err(reason)` refuses with the
+/// `deferred_load:` reason to report.
 fn admit_launch(
     is_live: &dyn Fn(&str) -> bool,
     load_reading: &dyn Fn() -> crate::resource_guard::AdmissionReading,
-) -> Result<(), String> {
+) -> Result<AnchorReservation, String> {
     warn_if_retired_cap_env_set();
     prune_dead_continuations(is_live);
     let reading = load_reading();
-    // Charged with the continuations admitted and not yet running, exactly as
-    // the continuation guard charges them, so a continuation burst in flight
-    // also bounds launches. A launch takes no projected-cost unit itself: its
-    // run task spans the whole agent run, so a unit held there would charge a
-    // RUNNING session twice (once in the readings, once here). Residual,
-    // stated: a burst of LAUNCHES alone is bounded only by the readings.
-    let pending = lock_recover(continuation_sessions(), "continuation_sessions").reserved_spawns;
-    let (decision, shadowed) = launch_admission(&reading, pending);
+    // Charged with every spawn admitted and not yet running — continuations
+    // and launches alike — and, when admitted, charging one more, under ONE
+    // lock acquisition (pure arithmetic inside it), so concurrent admissions
+    // serialize exactly as the continuation guard's do.
+    let (decision, pending, shadowed) = {
+        let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
+        let pending = registry.reserved_spawns;
+        let (decision, shadowed) = launch_admission(&reading, pending);
+        if decision.is_ok() {
+            registry.reserved_spawns += 1;
+        }
+        (decision, pending, shadowed)
+    };
     crate::resource_guard::note_admission_shadowed_lane(shadowed.as_ref());
     if decision.is_err() {
         // The same projection the decision was taken from (pure arithmetic),
@@ -5144,7 +5206,49 @@ fn admit_launch(
             );
         }
     }
-    decision
+    // The unit counted above is owned by the permit from here on.
+    decision.map(|()| AnchorReservation::spawn_unit())
+}
+
+/// Admitted launches' projected-cost units, held from admission until the
+/// launch's agent process first starts ([`settle_launch_spawn_unit`]) or its
+/// run task ends ([`LaunchSpawnUnit`]'s drop), keyed by agent id. A launch is
+/// registered once per agent at a time ([`register_launch_stop`]), so one key
+/// holds at most one unit.
+fn launch_spawn_units(
+) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AnchorReservation>> {
+    static UNITS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, AnchorReservation>>,
+    > = std::sync::OnceLock::new();
+    UNITS.get_or_init(Default::default)
+}
+
+/// Give back `agent_id`'s projected-cost unit, if it still holds one: its
+/// agent process has started, so the readings now see it. Idempotent. The
+/// unit is dropped OUTSIDE this map's lock (its drop takes the registry's).
+fn settle_launch_spawn_unit(agent_id: uuid::Uuid) {
+    let unit = lock_recover(launch_spawn_units(), "launch_spawn_units").remove(&agent_id);
+    drop(unit);
+}
+
+/// The run task's hold on its launch's projected-cost unit: parks the unit
+/// where the first start can settle it ([`settle_launch_spawn_unit`]), and
+/// settles it on drop — the run's end, a panic included — if nothing did.
+struct LaunchSpawnUnit(uuid::Uuid);
+
+impl LaunchSpawnUnit {
+    fn hold(agent_id: uuid::Uuid, unit: AnchorReservation) -> Self {
+        let previous =
+            lock_recover(launch_spawn_units(), "launch_spawn_units").insert(agent_id, unit);
+        drop(previous);
+        Self(agent_id)
+    }
+}
+
+impl Drop for LaunchSpawnUnit {
+    fn drop(&mut self) {
+        settle_launch_spawn_unit(self.0);
+    }
 }
 
 /// PURE: [`admit_launch`]'s decision over one reading and its pending charge,
@@ -5200,6 +5304,18 @@ fn evaluate_continuation_guard_live(
         work_identity,
         is_live,
         &crate::resource_guard::AdmissionReading::live,
+    )
+}
+
+/// Step 1 of [`run_gate_continuation_inner`] for `payload`: the live guard
+/// over its anchor and work identity, against the live terminal registry.
+/// Synchronous, so [`dispatch_gate_continuation`] takes it in the pass's
+/// precedence order before spawning the run task.
+fn admit_continuation(payload: &GateContinuationPayload) -> (ContinuationGuard, AnchorReservation) {
+    evaluate_continuation_guard_live(
+        payload.anchor_key.as_deref(),
+        payload.work_identity.as_deref(),
+        &live_terminal_predicate(),
     )
 }
 
@@ -5476,6 +5592,15 @@ impl AnchorReservation {
         Self {
             held: None,
             counted: false,
+        }
+    }
+
+    /// A permit over no anchor that owns one projected-cost unit, minted only
+    /// by [`admit_launch`] right after the critical section that counted it.
+    fn spawn_unit() -> Self {
+        Self {
+            held: None,
+            counted: true,
         }
     }
 
@@ -6719,15 +6844,22 @@ async fn dispatch_gate_continuation(
                  no newer `retry`) — claimed as a new episode"
             );
         }
+        // ADMISSION, here and synchronously, before the task is spawned: the
+        // pending-list pass dispatches its rows in coord's precedence order,
+        // and only an admission taken in that order (with its projected-cost
+        // unit reserved before the next row is judged) lets the lowest rank
+        // win the headroom. The verdict and its permit travel into the task.
+        let admission = admit_continuation(&payload);
         // One task owns the whole claim → spawn → outcome handshake. The #469
-        // local guards run FIRST inside `run_gate_continuation_inner`, then the
-        // consume-CLAIM is awaited (contract item 4: claim only after the local
-        // cap passes), then spawn-or-skip, then the outcome POST.
+        // local guards are applied FIRST inside `run_gate_continuation_inner`,
+        // then the consume-CLAIM is awaited (contract item 4: claim only after
+        // the local cap passes), then spawn-or-skip, then the outcome POST.
         tokio::spawn(async move {
             if let Err(e) = run_gate_continuation_inner(
                 payload,
                 device_id,
                 ConsumeTarget::Gate(gate_id, attempt),
+                Some(admission),
             )
             .await
             {
@@ -6764,11 +6896,15 @@ async fn dispatch_gate_continuation(
         // replay payload, so the runner just spawns and acks the consume on a
         // successful handle (a failed spawn stays un-consumed → re-listed next
         // reconnect = at-least-once).
+        //
+        // Admitted here, synchronously, for the reason the gate arm gives.
+        let admission = admit_continuation(&payload);
         tokio::spawn(async move {
             if let Err(e) = run_gate_continuation_inner(
                 payload,
                 device_id,
                 ConsumeTarget::Dispatch(dispatch_id),
+                Some(admission),
             )
             .await
             {
@@ -7052,20 +7188,178 @@ impl ReplayTrigger {
     }
 }
 
-/// One pass over the pending lists: the gate-continuation list, the work-unit
-/// dispatches, then the agent launches ([`pending_launches`]). The only place
-/// any of the three polls is called; every caller goes
-/// through [`request_pending_replay`], except the backstop's wedge arm.
+/// One pass over the pending lists: FETCH the gate-continuation list, the
+/// work-unit dispatches and the agent launches ([`pending_launches`]), MERGE
+/// them by coord's precedence rank ([`merge_pass_rows`]), then dispatch every
+/// row in that order. The only place any of the three pulls is called; every
+/// caller goes through [`request_pending_replay`], except the backstop's wedge
+/// arm.
 ///
-/// Each poll, and each row inside one, notes a step on [`PENDING_REPLAY`], so
-/// the backstop's wedge decision reads a long pass that is still stepping as
+/// Admission runs in the merged order, synchronously in this pass: a
+/// continuation's guard ([`evaluate_continuation_guard`]) inside
+/// [`dispatch_gate_continuation`] and a launch's ([`admit_launch`]) inside
+/// [`start_launch_task`], each before its task is spawned and each reserving a
+/// projected-cost unit when it admits. So with headroom for one, the
+/// lowest-ranked row is the one admitted, whichever list it came from (plan
+/// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+/// Phase 4). Rows from an older coord carry no rank and keep today's order:
+/// continuations, unit dispatches, launches.
+///
+/// Each pull, and each row, notes a step on [`PENDING_REPLAY`], so the
+/// backstop's wedge decision reads a long pass that is still stepping as
 /// slow, not stuck.
 async fn pending_list_pass(device_id: uuid::Uuid) {
-    poll_pending_continuations(device_id).await;
+    let continuations = fetch_pending_continuations(device_id).await;
     PENDING_REPLAY.note_progress();
-    poll_pending_unit_dispatches(device_id).await;
+    let unit_dispatches = fetch_pending_unit_dispatches(device_id).await;
     PENDING_REPLAY.note_progress();
-    pending_launches::poll_pending_launches(device_id).await;
+    let launches = pending_launches::fetch_pending_launches(device_id).await;
+    PENDING_REPLAY.note_progress();
+
+    let (continuation_rows, listed_epoch, mut counts) = match continuations {
+        ContinuationPull::Listed { rows, listed_epoch } => {
+            let counts = PollRunCounts {
+                listed_n: rows.len(),
+                ..Default::default()
+            };
+            (rows, listed_epoch, Some(counts))
+        }
+        // No coord, or a failed pull that already self-reported: nothing to
+        // dispatch and no second report.
+        ContinuationPull::NotListed => (Vec::new(), 0, None),
+    };
+    let rows = merge_pass_rows(continuation_rows, unit_dispatches, launches);
+    if !rows.is_empty() {
+        info!("{}", pass_order_line(device_id, &rows));
+    }
+    // One outbox read for the whole pass (not one per launch row).
+    let spooled = if rows.iter().any(|r| matches!(r, PassRow::Launch(_))) {
+        pending_launches::spooled_ack_agents_now()
+    } else {
+        std::collections::HashSet::new()
+    };
+    for row in rows {
+        match row {
+            PassRow::Continuation(row) => {
+                let (payload, delivery) = poll_row_delivery(row, listed_epoch);
+                let outcome = dispatch_gate_continuation(payload, device_id, delivery).await;
+                if let Some(counts) = counts.as_mut() {
+                    counts.record(outcome);
+                }
+            }
+            PassRow::UnitDispatch(row) => {
+                // Outcome counts are aggregated for gate continuations only.
+                let _ = dispatch_gate_continuation(
+                    unit_dispatch_payload(row),
+                    device_id,
+                    ContinuationDelivery::Payload,
+                )
+                .await;
+            }
+            PassRow::Launch(row) => {
+                pending_launches::replay_launch_row(row, device_id, &spooled);
+            }
+        }
+        PENDING_REPLAY.note_progress();
+    }
+    if let Some(counts) = counts {
+        // Still self-report on an empty list: a zero-listed report every tick
+        // is the liveness evidence coord uses to tell "poll running, queue
+        // empty" apart from "poll dead".
+        post_continuation_poll_report(device_id, counts).await;
+    }
+}
+
+/// One row of a [`pending_list_pass`], from whichever of the three pulls
+/// listed it.
+#[derive(Debug)]
+enum PassRow {
+    /// A gate continuation (`pending-continuations`).
+    Continuation(PendingContinuation),
+    /// A work-unit DAG dispatch (`pending-unit-dispatches`).
+    UnitDispatch(PendingUnitDispatch),
+    /// An agent launch (`pending-launches`).
+    Launch(pending_launches::PendingLaunchRow),
+}
+
+impl PassRow {
+    /// coord's rank for this row: the row's own block, else its payload's.
+    fn rank(&self) -> Option<u32> {
+        match self {
+            Self::Continuation(r) => {
+                precedence::effective_rank(r.precedence.as_ref(), r.payload.precedence.as_ref())
+            }
+            Self::UnitDispatch(r) => {
+                precedence::effective_rank(r.precedence.as_ref(), r.payload.precedence.as_ref())
+            }
+            Self::Launch(r) => r.rank(),
+        }
+    }
+
+    /// The class beside the rank, for the pass's log line.
+    fn class(&self) -> Option<&str> {
+        match self {
+            Self::Continuation(r) => {
+                precedence::effective_class(r.precedence.as_ref(), r.payload.precedence.as_ref())
+            }
+            Self::UnitDispatch(r) => {
+                precedence::effective_class(r.precedence.as_ref(), r.payload.precedence.as_ref())
+            }
+            Self::Launch(r) => r.class(),
+        }
+    }
+
+    /// `kind=id`, naming the row in the pass's log line.
+    fn label(&self) -> String {
+        match self {
+            Self::Continuation(r) => format!("continuation gate_id={}", r.gate_id),
+            Self::UnitDispatch(r) => format!("unit_dispatch dispatch_id={}", r.dispatch_id),
+            Self::Launch(r) => format!("launch agent_id={}", r.agent_id),
+        }
+    }
+}
+
+/// The three pulls of one pass merged into the order their rows are
+/// dispatched (and so admitted) in: ranked rows first, lower rank first;
+/// unranked rows after them. Stable: equal ranks, and every unranked row,
+/// keep today's order — continuations, then unit dispatches, then launches,
+/// each in the order coord listed it.
+fn merge_pass_rows(
+    continuations: Vec<PendingContinuation>,
+    unit_dispatches: Vec<PendingUnitDispatch>,
+    launches: Vec<pending_launches::PendingLaunchRow>,
+) -> Vec<PassRow> {
+    let rows: Vec<PassRow> = continuations
+        .into_iter()
+        .map(PassRow::Continuation)
+        .chain(unit_dispatches.into_iter().map(PassRow::UnitDispatch))
+        .chain(launches.into_iter().map(PassRow::Launch))
+        .collect();
+    precedence::merge_by_rank(rows, PassRow::rank)
+}
+
+/// The pass's merged order on ONE log line, each row with its rank (`-` for
+/// none) and class.
+fn pass_order_line(device_id: uuid::Uuid, rows: &[PassRow]) -> String {
+    let order: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let rank = row
+                .rank()
+                .map_or_else(|| "-".to_string(), |n| n.to_string());
+            format!(
+                "{} rank={rank} class={}",
+                row.label(),
+                row.class().unwrap_or("-")
+            )
+        })
+        .collect();
+    format!(
+        "agent_runtime: pending-list pass for device_id={device_id} dispatches {} row(s) in \
+         precedence order: [{}]",
+        rows.len(),
+        order.join("; ")
+    )
 }
 
 /// How long a trigger waits for the pass it asked for, and how long the
@@ -7170,22 +7464,37 @@ async fn fetch_pending_request<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Poll coord for gate-continuation dispatches that landed while this runner was
-/// disconnected, and replay any we haven't already dispatched (Fix (c2)).
+/// What one pass's gate-continuation pull produced.
+#[derive(Debug)]
+enum ContinuationPull {
+    /// No coord configured, or the pull failed (that failure already
+    /// self-reported): nothing to dispatch, no further report.
+    NotListed,
+    /// coord answered: the rows (possibly none) and the claim epoch read
+    /// BEFORE the fetch (see [`gate_claim_verdict`]).
+    Listed {
+        rows: Vec<PendingContinuation>,
+        listed_epoch: u64,
+    },
+}
+
+/// Pull coord's gate-continuation dispatches that landed while this runner was
+/// disconnected (Fix (c2)), for [`pending_list_pass`] to merge and replay.
 ///
 /// `GET <coord_http_base>/coord/agents/pending-continuations?device_id=<uuid>`
-/// returns the dispatched-but-unconsumed rows in coord's replay window. For each row we
-/// stamp the row's `gate_id` onto the parsed payload (so the shared dispatch
-/// seam can dedupe + ack it) and route it through [`dispatch_gate_continuation`],
-/// which dedupes against the in-process set, spawns the continuation, and acks
+/// returns the dispatched-but-unconsumed rows in coord's replay window. The
+/// pass stamps each row's `gate_id` onto its payload ([`poll_row_delivery`])
+/// and routes it through [`dispatch_gate_continuation`], which dedupes against
+/// the in-process set, admits it, spawns the continuation, and acks
 /// `continuation-consumed`.
 ///
 /// **Best-effort, warn-and-continue**: coord unreachable, a non-2xx status, or a
-/// parse error all `warn!` once and return — the live WS subscription proceeds
-/// regardless (a missed poll is retried on the next connect).
-async fn poll_pending_continuations(device_id: uuid::Uuid) {
+/// parse error all `warn!` once, self-report the failure, and answer
+/// [`ContinuationPull::NotListed`] — the live WS subscription proceeds
+/// regardless (a missed poll is retried on the next pass).
+async fn fetch_pending_continuations(device_id: uuid::Uuid) -> ContinuationPull {
     let Some(base) = connected_coord_base() else {
-        return;
+        return ContinuationPull::NotListed;
     };
     let url = format!("{base}/coord/agents/pending-continuations?device_id={device_id}");
     // Read before the fetch: a claim made after this point may have consumed a
@@ -7197,7 +7506,7 @@ async fn poll_pending_continuations(device_id: uuid::Uuid) {
     let Some(client) = crate::coord_http::coord_client() else {
         warn!("agent_runtime: pending-continuations: no shared coord client");
         post_continuation_poll_report(device_id, PollRunCounts::fetch_failure()).await;
-        return;
+        return ContinuationPull::NotListed;
     };
     let body: PendingContinuationsResponse =
         match fetch_pending_list(client, &url, PENDING_LIST_FETCH_TIMEOUT).await {
@@ -7205,31 +7514,21 @@ async fn poll_pending_continuations(device_id: uuid::Uuid) {
             Err(why) => {
                 warn!("agent_runtime: pending-continuations {why} (continuing)");
                 post_continuation_poll_report(device_id, PollRunCounts::fetch_failure()).await;
-                return;
+                return ContinuationPull::NotListed;
             }
         };
     if body.pending.is_empty() {
         debug!("agent_runtime: pending-continuations poll: none pending for device_id={device_id}");
-        // Still self-report: a zero-listed report every tick is the liveness
-        // evidence coord uses to tell "poll running, queue empty" apart from
-        // "poll dead" (the failure mode this plan exists for).
-        post_continuation_poll_report(device_id, PollRunCounts::default()).await;
-        return;
+    } else {
+        info!(
+            "agent_runtime: pending-continuations poll: {} pending for device_id={device_id} — replaying",
+            body.pending.len()
+        );
     }
-    info!(
-        "agent_runtime: pending-continuations poll: {} pending for device_id={device_id} — replaying",
-        body.pending.len()
-    );
-    let mut counts = PollRunCounts {
-        listed_n: body.pending.len(),
-        ..Default::default()
-    };
-    for row in body.pending {
-        let (payload, delivery) = poll_row_delivery(row, listed_epoch);
-        counts.record(dispatch_gate_continuation(payload, device_id, delivery).await);
-        PENDING_REPLAY.note_progress();
+    ContinuationPull::Listed {
+        rows: body.pending,
+        listed_epoch,
     }
-    post_continuation_poll_report(device_id, counts).await;
 }
 
 /// Turn one `pending-continuations` row into what the dispatcher takes: the
@@ -7253,7 +7552,7 @@ fn poll_row_delivery(
     (payload, delivery)
 }
 
-/// Aggregate counts from one [`poll_pending_continuations`] run, feeding the
+/// Aggregate counts from one [`pending_list_pass`]'s continuation rows, feeding the
 /// coord self-report. `listed_n` = rows fetched; `dispatched_n` = ids NEWLY
 /// claimed this run; the skip counters are the per-reason drops (dedupe,
 /// sealed-but-relisted, not addressed to this instance, …), and
@@ -7425,6 +7724,10 @@ struct PendingUnitDispatch {
     #[serde(default)]
     #[allow(dead_code)]
     dispatched_at: Option<String>,
+    /// coord's spawn precedence stamped on the row ([`precedence`]); wins over
+    /// the payload's own block in the pass's merge.
+    #[serde(default, deserialize_with = "deserialize_lenient_precedence")]
+    precedence: Option<Precedence>,
 }
 
 /// The envelope of coord's `GET /coord/agents/pending-unit-dispatches` response.
@@ -7437,30 +7740,30 @@ struct PendingUnitDispatchesResponse {
     total: i64,
 }
 
-/// Poll coord for work-unit DAG dispatches that landed while this runner was
-/// disconnected, and replay any we haven't already dispatched. The sibling of
-/// [`poll_pending_continuations`] for the work-unit path — fired back-to-back with
-/// it on the SAME reconnect ticks.
+/// Pull coord's work-unit DAG dispatches that landed while this runner was
+/// disconnected, for [`pending_list_pass`] to merge and replay. The sibling of
+/// [`fetch_pending_continuations`] for the work-unit path, pulled in the SAME
+/// pass.
 ///
 /// `GET <coord_http_base>/coord/agents/pending-unit-dispatches?device_id=<uuid>`
-/// returns the dispatched-but-unconsumed rows for this device. For each row we
-/// stamp the row's `dispatch_id` onto the parsed payload (so the shared dispatch
-/// seam dedupes by `dispatch_id` + acks via the unit consume route) and route it
-/// through [`dispatch_gate_continuation`] — exactly as the gate pull stamps
-/// `gate_id`.
+/// returns the dispatched-but-unconsumed rows for this device. The pass stamps
+/// each row's `dispatch_id` onto its payload ([`unit_dispatch_payload`]) and
+/// routes it through [`dispatch_gate_continuation`] — exactly as the gate pull
+/// stamps `gate_id`.
 ///
 /// **Best-effort, warn-and-continue**: coord unreachable, a non-2xx status (incl.
-/// a 404 if coord's new endpoint is not deployed yet), or a parse error all
-/// `warn!`/`debug!` once and return — the live WS subscription proceeds regardless
-/// (a missed poll is retried on the next connect; at-least-once is preserved).
-async fn poll_pending_unit_dispatches(device_id: uuid::Uuid) {
+/// a 404 if coord's endpoint is not deployed), or a parse error all
+/// `warn!`/`debug!` once and answer an empty list — the live WS subscription
+/// proceeds regardless (a missed poll is retried on the next pass; at-least-once
+/// is preserved).
+async fn fetch_pending_unit_dispatches(device_id: uuid::Uuid) -> Vec<PendingUnitDispatch> {
     let Some(base) = connected_coord_base() else {
-        return;
+        return Vec::new();
     };
     let url = format!("{base}/coord/agents/pending-unit-dispatches?device_id={device_id}");
     let Some(client) = crate::coord_http::coord_client() else {
         warn!("agent_runtime: pending-unit-dispatches: no shared coord client");
-        return;
+        return Vec::new();
     };
     // The same bound as the gate-continuation pull, body included. The former
     // 5 s bound failed this pull 29 times on merytshost on 2026-11-02 (27
@@ -7475,36 +7778,36 @@ async fn poll_pending_unit_dispatches(device_id: uuid::Uuid) {
                     "agent_runtime: pending-unit-dispatches GET 404 (endpoint not deployed \
                      yet; continuing)"
                 );
-                return;
+                return Vec::new();
             }
             Err(why) => {
                 warn!("agent_runtime: pending-unit-dispatches {why} (continuing)");
-                return;
+                return Vec::new();
             }
         };
     if body.pending.is_empty() {
         debug!(
             "agent_runtime: pending-unit-dispatches poll: none pending for device_id={device_id}"
         );
-        return;
+    } else {
+        info!(
+            "agent_runtime: pending-unit-dispatches poll: {} pending for device_id={device_id} — \
+             replaying",
+            body.pending.len()
+        );
     }
-    info!(
-        "agent_runtime: pending-unit-dispatches poll: {} pending for device_id={device_id} — \
-         replaying",
-        body.pending.len()
-    );
-    for row in body.pending {
-        // The row's dispatch_id is authoritative; stamp it onto the payload so the
-        // shared seam dedupes by dispatch_id + acks the unit consume route even if
-        // coord omitted it inside `payload`.
-        let mut payload = row.payload;
-        payload.dispatch_id = Some(row.dispatch_id);
-        // Outcome counts are aggregated only on the gate-continuations poll.
-        // A unit dispatch has no gate-level re-delivery counter, so it is
-        // keyed on its payload exactly like a WS frame.
-        let _ = dispatch_gate_continuation(payload, device_id, ContinuationDelivery::Payload).await;
-        PENDING_REPLAY.note_progress();
-    }
+    body.pending
+}
+
+/// One `pending-unit-dispatches` row as the dispatcher takes it: the row's
+/// `dispatch_id` is authoritative and is stamped onto the payload, so the
+/// shared seam dedupes by `dispatch_id` and acks the unit consume route even
+/// if coord omitted it inside `payload`. A unit dispatch has no gate-level
+/// re-delivery counter, so it is keyed on its payload exactly like a WS frame.
+fn unit_dispatch_payload(row: PendingUnitDispatch) -> GateContinuationPayload {
+    let mut payload = row.payload;
+    payload.dispatch_id = Some(row.dispatch_id);
+    payload
 }
 
 /// POST the consume CLAIM (`{device_id}`, no outcome) for a dispatched gate
@@ -8915,7 +9218,9 @@ fn spawn_gate_continuation_task(payload: GateContinuationPayload, device_id: uui
         payload.anchor_key,
     );
     tokio::spawn(async move {
-        if let Err(e) = run_gate_continuation_inner(payload, device_id, ConsumeTarget::None).await {
+        if let Err(e) =
+            run_gate_continuation_inner(payload, device_id, ConsumeTarget::None, None).await
+        {
             error!("agent_runtime: run_gate_continuation (legacy) failed: {e:#}");
         }
     });
@@ -8941,10 +9246,15 @@ fn spawn_gate_continuation_task(payload: GateContinuationPayload, device_id: uui
 ///    reconnect). Both best-effort, 5s timeout.
 ///
 /// [`ConsumeTarget::None`] is the legacy path: steps 2 and 4 are skipped.
+///
+/// `admission` is step 1's guard verdict when the caller already took it
+/// ([`dispatch_gate_continuation`] takes it synchronously, in the pass's
+/// precedence order, through [`admit_continuation`]); `None` takes it here.
 async fn run_gate_continuation_inner(
     payload: GateContinuationPayload,
     device_id: uuid::Uuid,
     consume_target: ConsumeTarget,
+    admission: Option<(ContinuationGuard, AnchorReservation)>,
 ) -> anyhow::Result<()> {
     info!(
         "agent_runtime: continuation dispatch target_device_id={} presentation={:?} \
@@ -9029,11 +9339,10 @@ async fn run_gate_continuation_inner(
     // worktree failure, a presentation fn's early return — gives the anchor
     // back. The
     // two spawn successes disarm it explicitly inside the presentation fns.
-    let (guard_verdict, reservation) = evaluate_continuation_guard_live(
-        payload.anchor_key.as_deref(),
-        payload.work_identity.as_deref(),
-        &live_terminal_predicate(),
-    );
+    let (guard_verdict, reservation) = match admission {
+        Some(admitted) => admitted,
+        None => admit_continuation(&payload),
+    };
     match guard_verdict {
         ContinuationGuard::Proceed => {}
         ContinuationGuard::DuplicateAnchor(holder) => {
@@ -13070,6 +13379,10 @@ async fn acquire_continuation_workdir(
             // 2026-10-31-continuation-worktree-acquire-failure-strands-the-allocation-and-tells-the-session-nothing
             // D2/D3).
             transport_retry: policy.transport_retry,
+            // A gate continuation names its gate, so coord's intake hold
+            // passes the continuation it dispatched here (plan
+            // 2026-12-12-merge-train-sessions-take-precedence-over-other-spawns D3).
+            continuation_gate_id: policy.continuation_gate_id,
         })
         .await;
         let settled = settle_continuation_acquire(acquired);
@@ -13222,6 +13535,10 @@ struct ContinuationAcquirePolicy {
     /// The target's label in the acquire's log lines: `gate`, `work_unit` or
     /// `legacy`.
     target: &'static str,
+    /// The gate a gate continuation came from, sent as `continuation_gate_id`
+    /// on `/agents/allocate`; `None` for a work-unit dispatch or a legacy
+    /// continuation, which omit it.
+    continuation_gate_id: Option<uuid::Uuid>,
 }
 
 impl ContinuationAcquirePolicy {
@@ -13233,6 +13550,10 @@ impl ContinuationAcquirePolicy {
                 ConsumeTarget::Gate(..) => "gate",
                 ConsumeTarget::Dispatch(_) => "work_unit",
                 ConsumeTarget::None => "legacy",
+            },
+            continuation_gate_id: match target {
+                ConsumeTarget::Gate(gate_id, _) => Some(gate_id),
+                ConsumeTarget::Dispatch(_) | ConsumeTarget::None => None,
             },
         }
     }
@@ -14593,6 +14914,9 @@ async fn run_agent_subprocess(
                 // [`ack_launch_started`]). Detached, so the child's stdout pump
                 // is never held behind the ack's bounded retry.
                 if !child_ever_started {
+                    // Running now, so the readings see it: its admission's
+                    // projected-cost unit is given back (see `admit_launch`).
+                    settle_launch_spawn_unit(payload.agent_id);
                     tokio::spawn(ack_launch_started(payload.agent_id));
                 }
                 child_ever_started = true;
@@ -17766,48 +18090,79 @@ mod tests {
             prod.matches(&format!("{name}(")).count() - prod.matches(&format!("fn {name}(")).count()
         };
         let pass = replay_prod_fn_body(prod, "async fn pending_list_pass(");
-        for poll in ["poll_pending_continuations", "poll_pending_unit_dispatches"] {
-            assert_eq!(calls(poll), 1, "{poll} is called outside pending_list_pass");
-            assert!(
-                pass.contains(&format!("{poll}(device_id).await")),
-                "{poll} runs inside pending_list_pass"
+        for (fetch, call) in [
+            (
+                "fetch_pending_continuations",
+                "fetch_pending_continuations(device_id).await",
+            ),
+            (
+                "fetch_pending_unit_dispatches",
+                "fetch_pending_unit_dispatches(device_id).await",
+            ),
+            (
+                "fetch_pending_launches",
+                "pending_launches::fetch_pending_launches(device_id).await",
+            ),
+        ] {
+            assert_eq!(
+                calls(fetch),
+                1,
+                "{fetch} is called outside pending_list_pass"
             );
-            // The wedge decision reads a slow pass as alive only because each
-            // row of each poll notes a step; without it a long refused backlog
-            // (one deferral stamp per row) reads as wedged and the backstop
-            // pulls the list a second time beside it.
-            let poll_body = replay_prod_fn_body(prod, &format!("async fn {poll}("));
-            // Cut at the loop's own closing brace (column 4), so a note moved
-            // to after the loop, one step per poll instead of per row, fails.
-            // The newline is appended because a loop that is the fn's last
-            // statement ends the extracted body with no newline after its `}`.
-            let (_, rows) = poll_body
-                .split_once("for row in body.pending {")
-                .unwrap_or_else(|| panic!("{poll} loops over its rows"));
-            let rows = format!("{rows}\n");
-            let (loop_body, _) = rows
-                .split_once("\n    }\n")
-                .unwrap_or_else(|| panic!("{poll}'s row loop ends"));
+            assert!(pass.contains(call), "{fetch} runs inside pending_list_pass");
+        }
+        // All three pulls are fetched, then merged by coord's rank, BEFORE any
+        // row is dispatched (plan
+        // 2026-12-12-merge-train-sessions-take-precedence-over-other-spawns
+        // Phase 4): a dispatch between two pulls would admit it ahead of a
+        // lower-ranked row the next pull lists.
+        let merged = pass
+            .find("merge_pass_rows(")
+            .expect("the pass merges its pulls");
+        for fetched in [
+            "fetch_pending_continuations(",
+            "fetch_pending_unit_dispatches(",
+            "fetch_pending_launches(",
+        ] {
             assert!(
-                loop_body.contains("PENDING_REPLAY.note_progress();"),
-                "{poll} notes a step per row: {loop_body}"
+                pass.find(fetched).expect("fetched") < merged,
+                "{fetched} is pulled before the merge: {pass}"
             );
         }
+        for dispatch in [
+            "dispatch_gate_continuation(",
+            "replay_launch_row(",
+            "pass_order_line(",
+        ] {
+            assert!(
+                pass.find(dispatch).expect("dispatched") > merged,
+                "{dispatch} runs after the merge: {pass}"
+            );
+        }
+        // The wedge decision reads a slow pass as alive only because each
+        // pull and each row notes a step; without it a long refused backlog
+        // (one deferral stamp per row) reads as wedged and the backstop pulls
+        // the list a second time beside it. Cut at the row loop's own closing
+        // brace (column 4), so a note moved after the loop fails.
+        let (before_rows, rows) = pass
+            .split_once("    for row in rows {")
+            .expect("the pass loops over its merged rows");
         assert_eq!(
-            pass.matches("PENDING_REPLAY.note_progress();").count(),
-            2,
-            "pending_list_pass notes a step between each of its three polls: {pass}"
+            before_rows
+                .matches("PENDING_REPLAY.note_progress();")
+                .count(),
+            3,
+            "a step after each of the three pulls: {before_rows}"
         );
-        // The agent-launch poll lives in its own module; it runs only inside
-        // the pass (its per-row step is pinned in that module's tests).
+        let (row_loop, _) = rows.split_once("\n    }\n").expect("its row loop ends");
         assert!(
-            pass.contains("pending_launches::poll_pending_launches(device_id).await"),
-            "the agent-launch replay runs inside pending_list_pass: {pass}"
+            row_loop.contains("PENDING_REPLAY.note_progress();"),
+            "a step per row: {row_loop}"
         );
         assert_eq!(
-            calls("poll_pending_launches"),
+            calls("replay_launch_row"),
             1,
-            "poll_pending_launches is called outside pending_list_pass"
+            "a pulled launch is replayed only by the pass"
         );
         assert_eq!(
             calls("pending_list_pass"),
@@ -18449,6 +18804,7 @@ mod tests {
             transport_retry: std::time::Duration::from_secs(3),
             refuse_unisolated_fallback: gate,
             target: if gate { "gate" } else { "work_unit" },
+            continuation_gate_id: None,
         };
 
         let gate = super::acquire_continuation_workdir(
@@ -18523,6 +18879,14 @@ mod tests {
                 p.transport_retry, CONTINUATION_TRANSPORT_RETRY,
                 "{target:?}"
             );
+            // The gate a continuation came from rides the allocate (plan
+            // 2026-12-12-merge-train-sessions-take-precedence-over-other-spawns
+            // D3); a unit dispatch or a legacy continuation names none.
+            let expected_gate = match target {
+                super::ConsumeTarget::Gate(gate_id, _) => Some(gate_id),
+                _ => None,
+            };
+            assert_eq!(p.continuation_gate_id, expected_gate, "{target:?}");
         }
     }
 
@@ -20093,6 +20457,7 @@ mod tests {
             account: None,
             launch: LaunchFrame::default(),
             harness: None,
+            precedence: None,
         };
         let serialized = serde_json::to_value(serde_json::json!({
             "channel": format!("events.agent.spawn_requested.{}", payload.target_device_id),
@@ -23901,6 +24266,7 @@ mod tests {
             launch: LaunchFrame::default(),
             harness: None,
             dispatched_at: None,
+            precedence: None,
         };
         let workdir = std::env::temp_dir().to_string_lossy().to_string();
         let res = run_continuation_terminal(
@@ -24359,7 +24725,7 @@ mod tests {
         );
     }
 
-    /// One poll-loop row, exactly as [`poll_pending_continuations`] maps it
+    /// One poll-loop row, exactly as [`pending_list_pass`] maps it
     /// ([`poll_row_delivery`]) and as the dispatcher classifies it
     /// ([`gate_claim_verdict`] → [`gate_verdict_skip_outcome`]), folded into
     /// `counts`. Only the I/O around the claim (registry check, coord consume
@@ -25712,7 +26078,7 @@ mod tests {
         clear_continuation_registry();
         let live_all = |_id: &str| true;
 
-        let reason = match admit_launch(&live_all, &|| thread_reading(Some(300))) {
+        let reason = match admit_launch(&live_all, &|| thread_reading(Some(300))).map(drop) {
             Err(reason) => reason,
             other => panic!("300 threads must defer a launch, got {other:?}"),
         };
@@ -25749,7 +26115,7 @@ mod tests {
             )),
             "a memory-starved machine defers a launch, naming the lane, reading and floor"
         );
-        assert_eq!(admit_launch(&live_all, &calm_reading), Ok(()));
+        assert_eq!(admit_launch(&live_all, &calm_reading).map(drop), Ok(()));
     }
 
     /// The deferral report retries only undelivered attempts, boundedly.
@@ -25930,7 +26296,7 @@ mod tests {
             "500 live continuations on a calm machine must not defer on count"
         );
         assert_eq!(
-            admit_launch(&live_all, &calm_reading),
+            admit_launch(&live_all, &calm_reading).map(drop),
             Ok(()),
             "nor may a coord launch"
         );
@@ -27169,8 +27535,8 @@ mod tests {
     /// different properties and only one of them is about the incident: on the
     /// live path the closure is `resource_guard::AdmissionReading::live`, whose
     /// `lane_verdicts` read is a `settings.json` stat + parse, a `claude_accounts` load, a memory read
-    /// and — on Windows — a system-wide `CreateToolhelp32Snapshot`. `poll_pending_continuations`
-    /// spawns one task per row coord returns, on a route coord serves with no
+    /// and — on Windows — a system-wide `CreateToolhelp32Snapshot`. `pending_list_pass`
+    /// admits once per row coord returns, on a route coord serves with no
     /// `LIMIT`, so with the verdict passed as an argument expression a batch of
     /// N duplicate-anchor rows took N system-wide thread snapshots on a machine
     /// that is thread-starved by hypothesis — the guard amplifying the burst it
@@ -27470,10 +27836,11 @@ mod tests {
         let reading = || commit_reading(free_with_headroom_for(2));
 
         assert_eq!(
-            admit_launch(&live_all, &reading),
+            admit_launch(&live_all, &reading).map(drop),
             Ok(()),
-            "nothing pending: admitted"
+            "nothing pending: admitted (its unit given back as it drops)"
         );
+        assert_eq!(reserved_spawns_now(), 0);
         let held: Vec<_> = (0..2)
             .map(|i| {
                 evaluate_continuation_guard(Some(&format!("launch-{i}")), None, &live_all, &reading)
@@ -27481,20 +27848,344 @@ mod tests {
             })
             .collect();
         assert_eq!(reserved_spawns_now(), 2);
-        let reason =
-            admit_launch(&live_all, &reading).expect_err("headroom spent by pending continuations");
+        let reason = admit_launch(&live_all, &reading)
+            .map(drop)
+            .expect_err("headroom spent by pending continuations");
         assert!(
             reason.starts_with("deferred_load:commit_pressure:"),
             "{reason}"
         );
+        assert_eq!(reserved_spawns_now(), 2, "a refused launch takes no unit");
+        drop(held);
+        assert_eq!(admit_launch(&live_all, &reading).map(drop), Ok(()));
+        clear_continuation_registry();
+    }
+
+    /// An admitted launch RESERVES one projected-cost unit, exactly as an
+    /// admitted continuation does (plan
+    /// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+    /// Phase 4), so a burst of launches is bounded by the projection and not
+    /// only by the readings; the unit settles when the launch's agent first
+    /// starts ([`settle_launch_spawn_unit`]) or its run task's hold drops.
+    ///
+    /// Fail-first: before Phase 4 `admit_launch` took no unit, so all three
+    /// launches below were admitted against a reading with headroom for one.
+    #[test]
+    fn an_admitted_launch_reserves_a_unit_until_it_starts() {
+        let _env_lock = env_lock();
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let reading = || commit_reading(free_with_headroom_for(1));
+
+        let first = admit_launch(&live_all, &reading).expect("headroom for one: admitted");
+        assert_eq!(reserved_spawns_now(), 1, "the admission holds a unit");
+        for _ in 0..2 {
+            let reason = admit_launch(&live_all, &reading)
+                .map(drop)
+                .expect_err("the one unit of headroom is reserved");
+            assert!(reason.starts_with(DEFERRED_LOAD_REASON_PREFIX), "{reason}");
+        }
+        assert_eq!(reserved_spawns_now(), 1);
+
+        // Parked by the run task, settled by the first start, once.
+        let agent = uuid::Uuid::now_v7();
+        let hold = LaunchSpawnUnit::hold(agent, first);
+        assert_eq!(reserved_spawns_now(), 1);
+        settle_launch_spawn_unit(agent);
+        assert_eq!(reserved_spawns_now(), 0, "the start gives the unit back");
+        drop(hold);
         assert_eq!(
             reserved_spawns_now(),
-            2,
-            "a launch takes no unit of its own"
+            0,
+            "and the run's end gives back nothing more"
         );
-        drop(held);
-        assert_eq!(admit_launch(&live_all, &reading), Ok(()));
+
+        // A run that never starts gives it back when its hold drops.
+        let unstarted = admit_launch(&live_all, &reading).expect("headroom again");
+        let hold = LaunchSpawnUnit::hold(uuid::Uuid::now_v7(), unstarted);
+        assert_eq!(reserved_spawns_now(), 1);
+        drop(hold);
+        assert_eq!(reserved_spawns_now(), 0);
         clear_continuation_registry();
+    }
+
+    /// A pass row parsed off the wire, with `precedence` on the row.
+    fn ranked_continuation(gate: uuid::Uuid, rank: Option<u32>) -> PendingContinuation {
+        let mut row = serde_json::json!({
+            "gate_id": gate,
+            "payload": {
+                "target_device_id": "11111111-1111-1111-1111-111111111111",
+                "initial_prompt": "/implement-plan x",
+                "anchor_key": format!("anchor-{gate}"),
+                "source": "gate_continuation",
+            },
+        });
+        if let Some(rank) = rank {
+            row["precedence"] =
+                serde_json::json!({"class": "ordinary", "rank": rank, "reason": "r"});
+        }
+        serde_json::from_value(row).expect("pending continuation parses")
+    }
+
+    /// A `pending-unit-dispatches` row, `precedence` on its PAYLOAD.
+    fn ranked_unit_dispatch(dispatch: uuid::Uuid, rank: Option<u32>) -> PendingUnitDispatch {
+        let mut row = serde_json::json!({
+            "dispatch_id": dispatch,
+            "payload": {
+                "target_device_id": "11111111-1111-1111-1111-111111111111",
+                "initial_prompt": "/implement-phase x",
+                "anchor_key": format!("unit-{dispatch}"),
+                "source": "gate_continuation",
+            },
+        });
+        if let Some(rank) = rank {
+            row["payload"]["precedence"] = serde_json::json!({"class": "ordinary", "rank": rank});
+        }
+        serde_json::from_value(row).expect("pending unit dispatch parses")
+    }
+
+    /// A `pending-launches` row, `precedence` on the row.
+    fn ranked_launch(agent: uuid::Uuid, rank: Option<u32>) -> pending_launches::PendingLaunchRow {
+        let mut row = serde_json::json!({
+            "agent_id": agent,
+            "payload": {
+                "agent_id": agent,
+                "target_device_id": "11111111-1111-1111-1111-111111111111",
+                "worktrees": [],
+                "jwt": "j",
+                "jwt_exp": 1_900_000_000_i64,
+                "initial_prompt": "fix the red PR",
+                "claim_token": format!("agent:{agent}"),
+            },
+        });
+        if let Some(rank) = rank {
+            row["precedence"] =
+                serde_json::json!({"class": "merge", "rank": rank, "reason": "train", "tier": 0});
+        }
+        serde_json::from_value(row).expect("pending launch parses")
+    }
+
+    /// Which row a [`PassRow`] is, for asserting an order.
+    fn pass_row_id(row: &PassRow) -> uuid::Uuid {
+        match row {
+            PassRow::Continuation(r) => r.gate_id,
+            PassRow::UnitDispatch(r) => r.dispatch_id,
+            PassRow::Launch(r) => r.agent_id,
+        }
+    }
+
+    /// Run the pass's admission over `rows` IN ORDER, as `pending_list_pass`
+    /// does through `dispatch_gate_continuation` (the continuation guard over
+    /// the payload's anchor and work identity — `admit_continuation` with the
+    /// reading injected) and `start_launch_task` (`admit_launch`), every
+    /// admitted permit held as the spawned task holds it. Returns the ids in
+    /// the order they were judged, the admitted ids, and the held permits.
+    fn admit_pass_rows(
+        rows: &[PassRow],
+        reading: &dyn Fn() -> crate::resource_guard::AdmissionReading,
+    ) -> (Vec<uuid::Uuid>, Vec<uuid::Uuid>, Vec<AnchorReservation>) {
+        let live_all = |_id: &str| true;
+        let mut judged = Vec::new();
+        let mut admitted = Vec::new();
+        let mut held = Vec::new();
+        for row in rows {
+            judged.push(pass_row_id(row));
+            let permit = match row {
+                PassRow::Continuation(PendingContinuation { payload, .. })
+                | PassRow::UnitDispatch(PendingUnitDispatch { payload, .. }) => {
+                    match evaluate_continuation_guard(
+                        payload.anchor_key.as_deref(),
+                        payload.work_identity.as_deref(),
+                        &live_all,
+                        reading,
+                    ) {
+                        (ContinuationGuard::Proceed, permit) => Some(permit),
+                        _ => None,
+                    }
+                }
+                PassRow::Launch(_) => admit_launch(&live_all, reading).ok(),
+            };
+            if let Some(permit) = permit {
+                admitted.push(pass_row_id(row));
+                held.push(permit);
+            }
+        }
+        (judged, admitted, held)
+    }
+
+    /// With headroom for ONE spawn, three mixed lists — continuations, unit
+    /// dispatches and launches, ranked across lists — are judged in coord's
+    /// rank order, and the one admitted is the lowest rank, whichever list it
+    /// came from (plan
+    /// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+    /// Phase 4).
+    ///
+    /// Fail-first: with `merge_pass_rows` returning the lists concatenated
+    /// (today's order) the first continuation was admitted instead of the
+    /// rank-0 launch; with `admit_launch` reserving no unit (the pre-Phase-4
+    /// admission) the later launches were admitted too.
+    #[test]
+    fn with_headroom_for_one_three_mixed_lists_launch_in_rank_order() {
+        let _env_lock = env_lock();
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let ids: Vec<uuid::Uuid> = (0..6).map(|_| uuid::Uuid::now_v7()).collect();
+        let rows = merge_pass_rows(
+            vec![
+                ranked_continuation(ids[0], Some(4)),
+                ranked_continuation(ids[1], Some(2)),
+            ],
+            vec![ranked_unit_dispatch(ids[2], Some(1))],
+            vec![
+                ranked_launch(ids[3], Some(3)),
+                ranked_launch(ids[4], Some(0)),
+                ranked_launch(ids[5], Some(5)),
+            ],
+        );
+        let order: Vec<uuid::Uuid> = rows.iter().map(pass_row_id).collect();
+        assert_eq!(
+            order,
+            [ids[4], ids[2], ids[1], ids[3], ids[0], ids[5]],
+            "merged by rank across the three lists"
+        );
+
+        let reading = || commit_reading(free_with_headroom_for(1));
+        let (judged, admitted, held) = admit_pass_rows(&rows, &reading);
+        assert_eq!(judged, order, "admission runs in the merged order");
+        assert_eq!(
+            admitted,
+            [ids[4]],
+            "headroom for one admits the rank-0 launch and nothing after it"
+        );
+        assert_eq!(reserved_spawns_now(), 1);
+        drop(held);
+        assert_eq!(reserved_spawns_now(), 0);
+
+        // The same with a continuation ranked first: it takes the headroom and
+        // every launch after it defers.
+        let rows = merge_pass_rows(
+            vec![ranked_continuation(ids[0], Some(0))],
+            vec![ranked_unit_dispatch(ids[2], Some(7))],
+            vec![ranked_launch(ids[3], Some(1)), ranked_launch(ids[4], None)],
+        );
+        let (judged, admitted, held) = admit_pass_rows(&rows, &reading);
+        assert_eq!(judged, [ids[0], ids[3], ids[2], ids[4]]);
+        assert_eq!(admitted, [ids[0]]);
+        drop(held);
+        clear_continuation_registry();
+    }
+
+    /// Rows with no rank keep today's order — continuations, unit dispatches,
+    /// launches, each as listed — and follow every ranked row.
+    #[test]
+    fn rows_with_no_rank_keep_todays_order_after_the_ranked() {
+        let ids: Vec<uuid::Uuid> = (0..6).map(|_| uuid::Uuid::now_v7()).collect();
+        let rows = merge_pass_rows(
+            vec![
+                ranked_continuation(ids[0], None),
+                ranked_continuation(ids[1], None),
+            ],
+            vec![ranked_unit_dispatch(ids[2], None)],
+            vec![
+                ranked_launch(ids[3], Some(9)),
+                ranked_launch(ids[4], None),
+                ranked_launch(ids[5], None),
+            ],
+        );
+        let order: Vec<uuid::Uuid> = rows.iter().map(pass_row_id).collect();
+        assert_eq!(order, [ids[3], ids[0], ids[1], ids[2], ids[4], ids[5]]);
+    }
+
+    /// Frames from an old coord (no `precedence` anywhere) change nothing:
+    /// every row parses as before, carries no rank, and the pass dispatches
+    /// them in exactly today's order. The log line names each row with rank `-`.
+    #[test]
+    fn frames_from_an_old_coord_change_nothing() {
+        let ids: Vec<uuid::Uuid> = (0..5).map(|_| uuid::Uuid::now_v7()).collect();
+        let continuations = vec![
+            ranked_continuation(ids[0], None),
+            ranked_continuation(ids[1], None),
+        ];
+        let dispatches = vec![ranked_unit_dispatch(ids[2], None)];
+        let launches = vec![ranked_launch(ids[3], None), ranked_launch(ids[4], None)];
+        for c in &continuations {
+            assert_eq!((&c.precedence, &c.payload.precedence), (&None, &None));
+        }
+        assert!(dispatches[0].payload.precedence.is_none());
+        assert!(launches
+            .iter()
+            .all(|l| l.precedence.is_none() && l.payload.precedence.is_none()));
+        let rows = merge_pass_rows(continuations, dispatches, launches);
+        let order: Vec<uuid::Uuid> = rows.iter().map(pass_row_id).collect();
+        assert_eq!(order, ids, "today's order, untouched");
+        assert!(rows.iter().all(|r| r.rank().is_none()));
+
+        let device = uuid::Uuid::nil();
+        let line = pass_order_line(device, &rows);
+        assert_eq!(line.matches("rank=-").count(), 5, "{line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+    }
+
+    /// The pass's log line names every row with its rank and class, in the
+    /// merged order, on one line.
+    #[test]
+    fn the_pass_order_line_carries_each_rows_rank() {
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let rows = merge_pass_rows(
+            vec![ranked_continuation(a, Some(2))],
+            Vec::new(),
+            vec![ranked_launch(b, Some(1))],
+        );
+        let line = pass_order_line(uuid::Uuid::nil(), &rows);
+        let launch = line
+            .find(&format!("launch agent_id={b} rank=1 class=merge"))
+            .unwrap_or_else(|| panic!("{line}"));
+        let continuation = line
+            .find(&format!("continuation gate_id={a} rank=2 class=ordinary"))
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(launch < continuation, "{line}");
+    }
+
+    /// Admission is SYNCHRONOUS in the pass, before each task is spawned: the
+    /// continuation dispatcher takes the guard before its `tokio::spawn`, and
+    /// the launch seam takes `admit_launch` before its own. Pinned in the
+    /// source because the live readings cannot be injected through the pass.
+    ///
+    /// Mutant killed: move either admission back inside its spawned task.
+    #[test]
+    fn admission_is_taken_before_each_task_is_spawned() {
+        let prod = replay_prod_source();
+        let dispatch = replay_prod_fn_body(prod, "async fn dispatch_gate_continuation(");
+        for (arm, target) in [
+            ("gate", "ConsumeTarget::Gate(gate_id, attempt),"),
+            ("dispatch", "ConsumeTarget::Dispatch(dispatch_id),"),
+        ] {
+            let at = dispatch
+                .find(target)
+                .unwrap_or_else(|| panic!("the {arm} arm runs the continuation"));
+            let head = dispatch.get(..at).expect("char boundary");
+            let spawn = head.rfind("tokio::spawn(async move {").expect("spawned");
+            let admit = head
+                .rfind("let admission = admit_continuation(&payload);")
+                .unwrap_or_else(|| panic!("the {arm} arm admits"));
+            assert!(admit < spawn, "the {arm} arm admits before it spawns");
+            assert!(
+                dispatch
+                    .get(at + target.len()..)
+                    .expect("char boundary")
+                    .trim_start()
+                    .starts_with("Some(admission),"),
+                "the {arm} arm hands its admission to the task"
+            );
+        }
+        let launch = replay_prod_fn_body(prod, "fn start_launch_task(");
+        let spawn = launch.find("tokio::spawn(async move {").expect("spawned");
+        let admit = launch.find("admit_launch(").expect("admits");
+        assert!(
+            admit < spawn,
+            "a launch is admitted before its task is spawned"
+        );
     }
 
     /// Instance-targeting self-gate: a continuation spawns on EXACTLY the
@@ -29477,6 +30168,7 @@ mod tests {
                 launch: LaunchFrame::default(),
                 harness: None,
                 dispatched_at: None,
+                precedence: None,
             }
         }
         let gate = uuid::Uuid::now_v7();
