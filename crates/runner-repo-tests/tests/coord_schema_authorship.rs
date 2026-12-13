@@ -42,6 +42,8 @@
 //!   throwaway PG is the blessed pattern (`canonical-db-behind-alembic-head`).
 //! - Pure comment lines (`//`, `//!`, `*` doc-comment continuations, `/*`).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -56,7 +58,7 @@ const SRC_DIR: &str = "src";
 
 #[test]
 fn rust_does_not_author_coord_schema() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = common::runner_src_tauri();
     let src = root.join(SRC_DIR);
     let mut files = Vec::new();
     collect_rs(&src, &mut files);

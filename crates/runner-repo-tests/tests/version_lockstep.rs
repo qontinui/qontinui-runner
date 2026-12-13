@@ -15,7 +15,7 @@
 //!
 //! | Site | Consumer |
 //! |---|---|
-//! | `src-tauri/Cargo.toml` `[package] version` | `env!("CARGO_PKG_VERSION")` — the startup log line, crash reports (`crash_observability.rs`), the OTel resource `service.version` (`otel.rs`), the env-agent's `runner_crate_version` (`env_agent/collectors.rs`), the backup manifest `app_version`, and the `current_version` that `check_for_updates` hands the UI |
+//! | `src-tauri/Cargo.toml` `[package] version` | the runner's `env!("CARGO_PKG_VERSION")` — the startup log line, crash reports (`crash_observability.rs`), the OTel resource `service.version` (`otel.rs`), the env-agent's `runner_crate_version` (`env_agent/collectors.rs`), the backup manifest `app_version`, and the `current_version` that `check_for_updates` hands the UI |
 //! | `src-tauri/tauri.conf.json` `version` | Tauri names **every bundle** from this, so it decides the shipped asset filenames and therefore the updater manifest's download URLs |
 //! | `package.json` `version` | `vite.config.ts` `define` bakes it into `__APP_VERSION__` -> `src/lib/appInfo.ts` `APP_VERSION` -> the `runnerVersion` reported from `managers/event-handlers/executionHandlers.ts` |
 //! | `Cargo.lock` `qontinui-runner` entry | a `--locked` build fails outright when it disagrees with `Cargo.toml`; without `--locked` cargo silently rewrites it, leaving a dirty tree mid-CI |
@@ -41,20 +41,35 @@
 //! independent versions and are intentionally out of scope — only the shipped
 //! app's version is in lockstep.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
-/// The version cargo compiled this crate at — i.e. `[package] version` in
-/// `src-tauri/Cargo.toml`, read through the exact door the runtime consumers
-/// use rather than by re-parsing the manifest.
-const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `[package] version` in `src-tauri/Cargo.toml` — the value the runner's
+/// `env!("CARGO_PKG_VERSION")` compiles to.
+///
+/// Parsed from the manifest rather than read through `CARGO_PKG_VERSION`:
+/// this test lives in `crates/runner-repo-tests` (plan
+/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
+/// where `CARGO_PKG_VERSION` is THIS package's version, not the runner's.
+fn runner_manifest_version() -> String {
+    let path = common::runner_src_tauri().join("Cargo.toml");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let value: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    value
+        .get("package")
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("{} has no [package] version string", path.display()))
+        .to_string()
+}
 
-/// Repo root: `CARGO_MANIFEST_DIR` is `src-tauri/`, so its parent is the
-/// checkout root that holds `package.json` and `Cargo.lock`.
+/// The checkout root (holds `.github/`, `Cargo.lock`, `package.json`),
+/// from the package's one path helper.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent")
-        .to_path_buf()
+    common::repo_root()
 }
 
 /// Top-level `"version"` of a JSON file.
@@ -108,7 +123,7 @@ fn the_four_version_sites_agree() {
     let sites = [
         (
             "src-tauri/Cargo.toml [package] version",
-            CRATE_VERSION.to_string(),
+            runner_manifest_version(),
         ),
         (
             "src-tauri/tauri.conf.json version",

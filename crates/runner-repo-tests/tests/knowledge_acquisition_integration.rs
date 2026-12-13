@@ -4,7 +4,7 @@
 //! via HTTP without importing the knowledge_acquisition module (which is in the
 //! bin crate, not the lib crate).
 //!
-//! Run with: cargo test --test knowledge_acquisition_integration -- --ignored
+//! Run with: cargo test -p runner-repo-tests --test knowledge_acquisition_integration -- --ignored
 //!
 //! Requirements:
 //! - Network access

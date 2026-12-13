@@ -50,6 +50,8 @@
 //! make "a new pairing entry point silently forgot the marker" impossible to
 //! merge unnoticed.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 /// Defines `persist_pairing` itself; must stay marker-agnostic so the
@@ -83,7 +85,7 @@ const PERSIST_CALL: &str = "persist_pairing(";
 
 #[test]
 fn every_pairing_path_clears_the_interactive_signout_marker() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = common::runner_src_tauri().join("src");
     let mut files = Vec::new();
     collect_rs(&src, &mut files);
     files.sort();
@@ -123,7 +125,7 @@ fn every_pairing_path_clears_the_interactive_signout_marker() {
 
 #[test]
 fn only_allowlisted_sites_clear_the_interactive_signout_marker() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = common::runner_src_tauri().join("src");
 
     // The allowlist must not rot: every named file must still exist.
     for rel in CLEAR_ALLOWLIST {
@@ -320,7 +322,7 @@ fn strip_inline_comments(line: &str) -> String {
 /// `subject_isolation_harness` among them — and nothing a plain `mod x;` names.
 #[test]
 fn out_of_line_test_modules_are_recognised() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = common::runner_src_tauri().join("src");
     let mut files = Vec::new();
     collect_rs(&src, &mut files);
     let test_only = test_only_module_files(&src, &files);

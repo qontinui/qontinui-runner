@@ -184,7 +184,7 @@ cargo_build_jobs = 1
 #
 # - ci.yml's `test` job checks out with `fetch-depth: 0` + `filter: blob:none`
 #   so the workspace-assumption roster's SWAP RULE
-#   (src-tauri/tests/workspace_assumptions_are_enumerated.rs, merge_base_roster)
+#   (crates/runner-repo-tests/tests/workspace_assumptions_are_enumerated.rs, merge_base_roster)
 #   can read the roster at `merge-base HEAD origin/main`. This lane fetches only
 #   the candidate ref (src-tauri/src/ci_node/checkout.rs), which updates no
 #   remote-tracking ref, so its base is whatever `origin/main` (else local
@@ -348,11 +348,32 @@ name = "rust-clippy"
 # production-and-cost spawns-outrank-ci-and-builds), so it does not pay the
 # test-target check pass. On a Windows node its lint coverage is a subset of
 # ci.yml's. Lint levels come solely from
-# src-tauri/Cargo.toml [lints.clippy] (T1 correctness/suspicious = deny,
+# the root Cargo.toml [workspace.lints.clippy] (T1 correctness/suspicious = deny,
 # T3 style/perf = warn). Adding `-D warnings` here would fail every
 # dispatch on the ~200 pre-existing warn-tier lints CI deliberately
 # tolerates — breaking the verdict-parity this manifest exists for.
 command = ["cargo", "clippy"]
+working_dir = "src-tauri"
+timeout_secs = 7200
+
+[[steps]]
+# The two runner bins `runner-repo-tests` executes (`mock_claude_cli`,
+# `qontinui-pr`). `CARGO_BIN_EXE_*` is set only for a test's own package, so
+# `cargo test -p runner-repo-tests` does not build them; its tests resolve them
+# from `$QONTINUI_TEST_BIN_DIR`, else `$CARGO_TARGET_DIR/debug`, else
+# `<workspace>/target/debug`, and FAIL (never skip) when one is missing or is
+# not a build of this tree's current source (its dep-info says).
+# A PLAIN build, deliberately not `--tests`: this is a separate cargo
+# invocation from `rust-test`, and tauri-codegen makes every later invocation
+# see qontinui-runner Dirty (see ci.yml `Run Rust tests`), so a `--tests` build
+# here would compile the runner's test units twice. The plain build costs only
+# the runner lib once more without dev-dependency features. ci.yml's build
+# half avoids even that by building tests and bins in ONE invocation; this
+# manifest has no shell to pipe that through.
+# Plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+# Phase 4; pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+name = "rust-test-bins"
+command = ["cargo", "build", "-p", "qontinui-runner", "--bin", "mock_claude_cli", "--bin", "qontinui-pr"]
 working_dir = "src-tauri"
 timeout_secs = 7200
 
@@ -364,7 +385,14 @@ timeout_secs = 7200
 # Windows — so it needs no step of its own and stays in parity with ci.yml's
 # `cargo test` on both matrix legs. It touches nothing outside a temp fixture.
 name = "rust-test"
-command = ["cargo", "test"]
+# `-p runner-repo-tests`: the runner's integration tests left the
+# `qontinui-runner` package (plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
+# so a bare `cargo test` here would silently drop all of them --
+# `coord_schema_authorship` included, a policy-named invariant that must run on
+# every lane. Pinned by
+# crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+command = ["cargo", "test", "-p", "qontinui-runner", "-p", "runner-repo-tests"]
 working_dir = "src-tauri"
 # Skip keychain-backed auth paths in CI (ci.yml parity — keychain prompts
 # hang headless environments).

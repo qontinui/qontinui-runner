@@ -56,7 +56,9 @@
 //! run". That is conservative, because an unrecognised condition demands a
 //! target rather than excusing one.
 //!
-//! Sibling precedent: `src-tauri/tests/workflow_paths_self_inclusion.rs`.
+//! Sibling precedent: `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs`.
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -74,11 +76,10 @@ const MERGE_CANDIDATE_REFS: [&str; 3] = [
 /// The workflow whose jobs are named bare in the map.
 const BARE_JOB_WORKFLOW: &str = "ci";
 
+/// The checkout root (holds `.github/`, `Cargo.lock`, `package.json`),
+/// from the package's one path helper.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent")
-        .to_path_buf()
+    common::repo_root()
 }
 
 #[derive(serde::Deserialize)]

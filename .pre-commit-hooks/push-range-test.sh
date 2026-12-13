@@ -1234,11 +1234,13 @@ HOOK_OUT="$(cd "$WORK" && CARGO_SHIM_LOG="$SHIM_LOG" PATH="$SHIM_BIN:$PATH" \
 HOOK_RC=$?
 check "QONTINUI_PREPUSH_SKIP=1 -> exit 0" "0" "$HOOK_RC"
 # The shim records each invocation's argv, so the two halves are separable.
+# Only the subcommand is compared: fmt names its packages
+# (`fmt -p qontinui-runner -p runner-repo-tests`).
 # Spelled as ONE comparison of the actual subcommand list: an `&& echo x ||
 # echo x` pair reads like an assertion and cannot fail.
 check "QONTINUI_PREPUSH_SKIP=1 -> fmt ran and clippy did not" \
     "fmt" \
-    "$(sed 's/ |.*//' "$SHIM_LOG" | grep -E '^(fmt|clippy)$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    "$(sed 's/ |.*//; s/ .*//' "$SHIM_LOG" | grep -E '^(fmt|clippy)$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
 case "$HOOK_OUT" in
     *"skipping clippy (fmt above still ran)"*) pass_note "and it says clippy was the half skipped" ;;
     *) fail_note "expected the clippy-only skip note, got: $HOOK_OUT" ;;

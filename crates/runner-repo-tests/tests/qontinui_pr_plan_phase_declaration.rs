@@ -10,6 +10,8 @@
 //! - exit 3: the plan declares no phase — stdout empty, stderr `NO_PHASES`.
 //! - exit 2: missing / extra argument, or an unreadable / non-UTF-8 file.
 
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -18,7 +20,7 @@ use qontinui_runner_lib::plan_workunit_adapter::{
 };
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_qontinui-pr"))
+    Command::new(common::runner_bin("qontinui-pr"))
         .arg("plan-phase-declaration")
         .args(args)
         // A subject runner's root would be validated before dispatch.
@@ -43,7 +45,7 @@ fn plan_phase_declaration_prints_the_runners_own_declaration_as_one_json_line() 
         (
             "2026-09-04-coord-jetstream-durable-consumers-redis-subscriber-migration.md",
             include_str!(
-                "../src/plan_workunit_adapter/fixtures/2026-09-04-coord-jetstream-durable-consumers-redis-subscriber-migration.md"
+                "../../../src-tauri/src/plan_workunit_adapter/fixtures/2026-09-04-coord-jetstream-durable-consumers-redis-subscriber-migration.md"
             ),
         ),
     ];
@@ -139,7 +141,7 @@ fn plan_phase_declaration_usage_errors_and_unreadable_files_exit_2() {
 
 #[test]
 fn plan_phase_declaration_is_listed_in_help() {
-    let out = Command::new(env!("CARGO_BIN_EXE_qontinui-pr"))
+    let out = Command::new(common::runner_bin("qontinui-pr"))
         .arg("--help")
         .env_remove("QONTINUI_INSTANCE_ROOT")
         .output()

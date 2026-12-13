@@ -8989,7 +8989,7 @@ mod tests {",
     //
     // `every_fleet_coord_writer_attaches_device_auth` used to live here,
     // scoped to `fleet.rs` + `bin/qontinui_profile.rs`. It has been WIDENED,
-    // not deleted: `src-tauri/tests/coord_auth_pin.rs` runs the same predicate
+    // not deleted: `crates/runner-repo-tests/tests/coord_auth_pin.rs` runs the same predicate
     // over every coord-touching file in `src-tauri/src`, so the publishers
     // below are still pinned — along with the ~24 bare coord writers that the
     // file-scoped version explicitly disclaimed covering.
