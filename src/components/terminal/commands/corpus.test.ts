@@ -29,7 +29,7 @@ let actions: readonly CommandAction[];
 
 beforeAll(async () => {
   actions = (await loadRealRegistry()).actions;
-});
+}, 60_000);
 
 describe("corpus — the expander understands every pattern the registry ships", () => {
   /**

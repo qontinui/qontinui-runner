@@ -5,8 +5,8 @@
 # .github/workflows/ci.yml's `test` job. When ci.yml's gates change, update
 # this file in the same PR. Step order matches ci.yml: the frontend build
 # must precede every COMPILING cargo step (tauri::generate_context! reads
-# ../dist at compile time), and lint/typecheck fail fast before paying for
-# the build. What this lane runs differently from `test (windows-latest)`,
+# ../dist at compile time), and lint fails fast before paying for the build
+# (the typecheck is `pnpm run build`'s own `tsc`). What this lane runs differently from `test (windows-latest)`,
 # and why, is enumerated in the STEP PARITY block above [[steps]] — a gap
 # not listed there is drift, not a decision.
 #
@@ -214,14 +214,16 @@ cargo_build_jobs = 1
 #   flips the schemas sibling to `pin = "pin-file"`.
 #
 # - "Build Tauri app (development)" (`pnpm run tauri build --debug
-#   --no-bundle`): NOT mirrored for the first shadow soak. Its
-#   beforeBuildCommand also runs `bundle:profile-sidecar`, i.e. a full
-#   `cargo build --release` of the graph (scripts/bundle-profile-sidecar.mjs),
-#   on top of the debug build — and this lane compiles at CARGO_BUILD_JOBS=1.
-#   Unmeasured on a CI node, it is a likely timeout (false red) and the
-#   largest wall-clock and memory cost on a host that also serves interactive
-#   sessions. Add it once a soak has measured the rest of the lane's
-#   wall-clock on a real node.
+#   --no-bundle --config src-tauri/tauri.ci.conf.json`): NOT mirrored for the
+#   first shadow soak. The CI config drops only the frontend rebuild from
+#   tauri.conf.json's beforeBuildCommand. Its `bundle:profile-sidecar` half
+#   still runs a full `cargo build --release` of the runner lib, two CLI bins
+#   and the pty holder (scripts/bundle-profile-sidecar.mjs), on top of a second
+#   debug compile and link of the runner bin, and this lane compiles at
+#   CARGO_BUILD_JOBS=1. Unmeasured on a CI node, it is a likely timeout (false
+#   red) and the largest wall-clock and memory cost on a host that also serves
+#   interactive sessions. Add it, with the same `--config`, once a soak has
+#   measured the rest of the lane's wall-clock on a real node.
 #
 # - Hosted-infra setup ("Configure pagefile (Windows)", the Node 20 /
 #   pnpm / Rust toolchain setup actions, the Rust cache): not mirrored — a CI
@@ -257,9 +259,8 @@ cargo_build_jobs = 1
 #   such a test can fail HERE while passing on the clean Actions runner. A
 #   red of that shape is the ambient-state defect, not lane drift.
 #
-# - "CI-integrity guard policy" (ubuntu only in ci.yml) and "Live AI
-#   extractor smoke" (ubuntu only, continue-on-error, needs a secret): not
-#   part of `test (windows-latest)`, so a Windows shadow correctly omits them.
+# - "CI-integrity guard policy" (ubuntu only in ci.yml): not part of
+#   `test (windows-latest)`, so a Windows shadow correctly omits it.
 #
 # - "Setup Python (provisioning env e2e)" + "Provisioning env e2e" (both
 #   legs, hosted runners only; plan
@@ -297,6 +298,13 @@ command = [
 ]
 
 [[steps]]
+# ci.yml runs "Format Rust code check" directly after Setup Rust, ahead of every
+# install and build step, so a formatting error fails in seconds. Same here.
+name = "rust-fmt"
+command = ["cargo", "fmt", "--", "--check"]
+working_dir = "src-tauri"
+
+[[steps]]
 # ci.yml "Purge cached bundled-PostgreSQL units that do not match the pin",
 # in ci.yml's position (right after its rust-cache restore, before the
 # frontend install). This lane's persistent target dir is the case it exists
@@ -317,27 +325,19 @@ name = "frontend-lint"
 command = ["pnpm", "run", "lint"]
 
 [[steps]]
-# ci.yml "Verify component-action effect fixture" — node-only, sub-second,
-# placed before typecheck exactly as ci.yml places it.
+# ci.yml "Verify component-action effect fixture" — node-only, sub-second.
 name = "effect-fixture-check"
 command = ["pnpm", "run", "effect:fixture:check"]
-
-[[steps]]
-name = "frontend-typecheck"
-command = ["pnpm", "run", "typecheck"]
 
 [[steps]]
 name = "frontend-test"
 command = ["pnpm", "test"]
 
 [[steps]]
+# `pnpm run build` is `tsc && vite build`, so it is this lane's typecheck too,
+# as on ci.yml's windows leg (whose separate typecheck step was removed).
 name = "frontend-build"
 command = ["pnpm", "run", "build"]
-
-[[steps]]
-name = "rust-fmt"
-command = ["cargo", "fmt", "--", "--check"]
-working_dir = "src-tauri"
 
 [[steps]]
 name = "rust-clippy"

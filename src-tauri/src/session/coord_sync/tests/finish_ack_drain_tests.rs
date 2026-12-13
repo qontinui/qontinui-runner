@@ -4,6 +4,8 @@
 // reads `finished`. A child of `coord_sync::tests`, so it drives the real
 // `drain_tick` against the same fake coord, without growing `coord_sync.rs`.
 
+#![cfg(test)]
+
 use super::*;
 use crate::session::coord_sync_finish_ack::{
     unconfirmed_message, FINISHED_UNCONFIRMED_DROPPED, FINISHED_UNCONFIRMED_KIND,
@@ -402,7 +404,11 @@ async fn a_session_held_on_an_unconfirmed_finish_keeps_its_heartbeat_flowing() {
         .iter()
         .filter(|(id, _)| *id == s)
         .collect();
-    assert_eq!(sent.len(), 1, "exactly the newest heartbeat went out: {sent:?}");
+    assert_eq!(
+        sent.len(),
+        1,
+        "exactly the newest heartbeat went out: {sent:?}"
+    );
     assert_ne!(
         sent[0].1["progress"]["session_status"], "finished",
         "the finish was not retried inside its backoff"
@@ -428,7 +434,10 @@ async fn a_held_sessions_own_keepalive_is_not_serving_evidence() {
     queue_finish(&outbox, s, "csid-self-evidence", 42);
     let mut state = DrainState::default();
     drain_tick(&coord.inner, &mut state).await;
-    assert!(state.retry[&s].unconfirmed_finish.is_some(), "keep-alive is on");
+    assert!(
+        state.retry[&s].unconfirmed_finish.is_some(),
+        "keep-alive is on"
+    );
 
     rec.lock().await.finished_answer = Some((503, r#"{"error":"unavailable"}"#.to_string()));
     let machine = Uuid::from_u128(0xeb2155ed_4152_4a91_be82_5d4346f717fc);

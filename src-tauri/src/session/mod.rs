@@ -82,6 +82,7 @@ pub(crate) mod npm_claude_fixture; // A real-process npm-installed `claude` (`no
 pub mod observation_epoch; // The last instant the liveness poll could SEE the process table — bounds open-row restore admission (plan 2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set, Phase 2)
 pub mod operator_touch; // Operator-touch idempotency-key + payload builder, shared by every B2 trigger (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_pipe;
+pub mod pane_label; // The ONE composition of a pane's conversation label, `<name> · <id8>` (plan 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity, Phase 4)
 pub mod pane_store;
 pub mod past_sessions;
 pub mod permission_accept; // The ONE decision on whether the runner pad answers a PermissionRequest dialog, behind the permission_auto_accept dial (plan 2026-10-23-runner-sessions-stop-at-permission-dialogs-so-accept-them-by-default-with-a-tenant-switch, Phase 2)
@@ -93,6 +94,7 @@ pub mod respawn;
 pub mod restore_census; // Pre/post-restart session census — the G6 outcome check behind GET /control/sessions/restore-census
 pub mod restore_record_emitter;
 pub mod resume_door; // POST /control/sessions/resume — local resume of closed unfinished sessions (plan 2026-10-06-closed-sessions-whose-work-is-unfinished, Phase 4)
+pub mod served_residue; // The served-corpus residue rule the custody probe applies before calling a tree dirty — the runner half of qontinui-claude-config session-closeable.sh (plan 2026-11-03-the-runners-served-claude-corpus-makes-every-no-op-closeout-not-closeable, Phase 2)
 pub mod session_id; // The ONE Rust answer to "is this a usable provider session id?" — mirrors the frontend isValidSessionId (plan 2026-08-23-single-source-derived-facts, item 1 step 1)
 pub mod session_ledger; // Rebuild-safe, DISK-persisted open-session ledger — the post-rebuild "what did not come back" report (plan 2026-08-22-wip-custody, Phase 4)
 pub mod session_lifecycle_store;
@@ -105,6 +107,7 @@ pub mod spawn_prompt; // The spawn-time system-prompt carrier: ONE composed file
                       // Re-exported here so every `crate::session::tenant_pin::…` path is unchanged.
 pub use qontinui_runner_lib::tenant_pin;
 pub mod finish_heal; // Heal finished marks stamped synced over a write coord never applied; the finish read-back's coord.observed (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status, Phase 5)
+pub mod finish_net_retire; // Every runner finish door retires the finished session's implement→ship nets BEFORE writing the mark (plan 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net, Phase 1)
 pub mod finished_close; // The wind-down executor's `finished_close` arm: switch, cadence, candidates, published custody (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
 pub mod finished_close_guard; // The finished_close arm's close guard: every served close condition judged fresh per close, SHADOW in Phase 1 (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions)
 pub mod launch_consumed_spool; // Undelivered launch-ledger `consumed` acks spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded, Phase 1.3)
@@ -119,6 +122,7 @@ pub mod transcript_facts; // What a transcript says happened after a finish (pro
 pub mod transcript_last_turn; // When a transcript last had a TURN, cached per (len, mtime) — orders a migrated session's copies and stamps last_acted_at (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod transcript_trees; // The directories a session's transcript names (record cwds, write-tool targets, main + subagent sidechains) and the no-write proof — the finished_close custody gather's transcript source (plan 2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd, D6)
 pub mod transport;
+pub mod usage_totals; // Per-session, per-model token usage off live Claude Code transcripts -> `usage_totals` outbox rows (plan 2026-10-09-kpi-telemetry-and-dashboards, Phase 1)
 pub mod wind_down_executor; // The wind-down TICK — the only place that closes a session for wind-down, drained (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4) or finished (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
 pub mod wind_down_observer; // Wind-down eligibility observation — the one entry point readiness and the drain wind-down tick share (plan 2026-09-13-drained-runner-never-reaches-idle)
 pub mod workspace_tenant; // The workspace's own tenant declaration — tiers 1-3 of coord_mcp's authority order (plan 2026-09-20-per-tenant-coord-credentials-and-a-workspace-tenant-pin, D1/Phase 1)
@@ -505,6 +509,27 @@ pub enum SessionEventKind {
     /// fails if it is missed.
     #[serde(rename = "operator_input")]
     OperatorInput,
+    /// CUMULATIVE token usage of one Claude Code session, per model (plan
+    /// `2026-10-09-kpi-telemetry-and-dashboards`, Phase 1). Producer:
+    /// [`session_transcript_tailer::SessionTranscriptTailer`], from the totals
+    /// [`usage_totals::UsageLedger`] keeps off the live transcript.
+    ///
+    /// Drained to `POST /coord/sessions/{claude_code_session_id}/usage` with
+    /// body `{models:[…]}` — an idempotent upsert of cumulative totals per
+    /// `(session, model)`. The PATH key is the Claude Code session id the
+    /// payload carries, NOT the outbox lane (the coord `sessions.id`).
+    ///
+    /// Its own delivery posture in `coord_sync`: an older row of a session is
+    /// SUPERSEDED (ACKed unsent) by a newer pending one, since the newer
+    /// carries everything the older did; a transient failure (a 503 while
+    /// coord's table is not migrated, a 5xx, a timeout, a 429) neither blocks
+    /// the session's chain nor drops the row — it is retried on its own
+    /// backoff; a 4xx is ACK-dropped, because the next row re-sends the
+    /// totals anyway.
+    ///
+    /// ⚠️ Like [`Self::OperatorTouch`], this kind HAS a `push_record` arm;
+    /// never remove one without the other.
+    UsageTotals,
 }
 
 impl SessionEventKind {
@@ -533,6 +558,7 @@ impl SessionEventKind {
             SessionEventKind::LaunchConsumedAck => "launch_consumed_ack",
             SessionEventKind::GateContinuationOutcome => "gate_continuation_outcome",
             SessionEventKind::OperatorInput => "operator_input",
+            SessionEventKind::UsageTotals => "usage_totals",
         }
     }
 }

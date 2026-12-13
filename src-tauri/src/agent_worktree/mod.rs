@@ -2050,8 +2050,9 @@ pub async fn allocate_and_materialize_with_claim(
             release_all_claims_best_effort(coord_http_base, machine_id, &active_claims).await;
             if hand_back {
                 // An attempt that carried the id went unanswered (a timeout, a
-                // transport error, a 5xx), so it may still have committed rows
-                // no response named: hand back whatever this run's id holds.
+                // transport error, a 5xx), or answered 2xx with a body that
+                // did not decode, so it may have committed rows no response
+                // named: hand back whatever this run's id holds.
                 // Gated on the id having been SENT, not on the error's type, so
                 // an interactive single-attempt timeout hands back too and a
                 // run that dropped the id hands back nothing.
@@ -2572,9 +2573,14 @@ async fn materialize_allocation(
 /// [`AllocateError::Other`].
 ///
 /// The second value says whether the caller must hand the run back by its id
-/// on failure: true when an attempt CARRYING the id went unanswered (a
-/// transient outcome, which may have committed), and the id was never dropped
-/// (a coord that refused it stores no row under it).
+/// on failure: true when an attempt CARRYING the id may have committed rows no
+/// usable answer named, and the id was never dropped (a coord that refused it
+/// stores no row under it). Two outcomes say so: an unanswered attempt (a
+/// transient outcome, which may have committed), and a 2xx whose body does not
+/// decode, after which coord has almost certainly committed (coord finding
+/// `c939c5a0-690b-49d4-8436-d813a53d018d`). The undecodable 2xx is handed back
+/// rather than retried: a retry with the same id is answered
+/// `client_allocation_id_duplicate`, which carries no token either.
 async fn post_allocate(
     url: &str,
     body: &serde_json::Value,
@@ -2586,23 +2592,34 @@ async fn post_allocate(
     let mut with_id = body.clone();
     with_id["client_allocation_id"] = serde_json::json!(client_allocation_id);
     let send_id = AtomicBool::new(true);
-    let id_attempt_unanswered = AtomicBool::new(false);
+    let id_attempt_may_have_committed = AtomicBool::new(false);
     let budgeted = deadline.is_active();
     let result = acquire_retry::retry_transient_within(
         "agents/allocate",
         deadline,
         ALLOCATE_REQUEST_TIMEOUT,
         |timeout| {
-            let (with_id, send_id, unanswered) = (&with_id, &send_id, &id_attempt_unanswered);
+            let (with_id, send_id, may_have_committed) =
+                (&with_id, &send_id, &id_attempt_may_have_committed);
             async move {
                 let sending_id = send_id.load(Ordering::Relaxed);
                 let b = if sending_id { with_id } else { body };
                 match post_allocate_once(url, b, scope, timeout).await {
                     AllocateAttempt::Answer(a) => {
                         if sending_id && matches!(*a, acquire_retry::Attempt::Transient(_)) {
-                            unanswered.store(true, Ordering::Relaxed);
+                            may_have_committed.store(true, Ordering::Relaxed);
                         }
                         *a
+                    }
+                    AllocateAttempt::UndecodableSuccess(msg) => {
+                        // Coord answered 2xx, so it has almost certainly
+                        // committed rows under the id this attempt carried; no
+                        // token came back to name them. Final, and handed back
+                        // by the id.
+                        if sending_id {
+                            may_have_committed.store(true, Ordering::Relaxed);
+                        }
+                        acquire_retry::Attempt::Done(Err(AllocateError::Other(msg)))
                     }
                     AllocateAttempt::IdRefused(msg) => {
                         // Nothing was allocated. Re-send at once without the
@@ -2622,7 +2639,11 @@ async fn post_allocate(
                         );
                         match post_allocate_once(url, body, scope, resend).await {
                             AllocateAttempt::Answer(a) => *a,
-                            AllocateAttempt::IdRefused(m) | AllocateAttempt::IdDuplicate(m) => {
+                            // Sent without the id: there is no id to hand
+                            // the rows back by.
+                            AllocateAttempt::UndecodableSuccess(m)
+                            | AllocateAttempt::IdRefused(m)
+                            | AllocateAttempt::IdDuplicate(m) => {
                                 acquire_retry::Attempt::Done(Err(AllocateError::Other(m)))
                             }
                         }
@@ -2646,15 +2667,16 @@ async fn post_allocate(
     )
     .await;
     let hand_back = result.is_err()
-        && id_attempt_unanswered.load(Ordering::Relaxed)
+        && id_attempt_may_have_committed.load(Ordering::Relaxed)
         && send_id.load(Ordering::Relaxed);
     (result, hand_back)
 }
 
 /// One allocate attempt's result, with the two `client_allocation_id`
-/// refusals [`post_allocate`] handles itself split out.
+/// refusals and the undecodable 2xx [`post_allocate`] handles itself split
+/// out.
 enum AllocateAttempt {
-    /// Boxed: the coord response is large, and the two refusal arms carry only
+    /// Boxed: the coord response is large, and the other arms carry only
     /// a message (clippy `large_enum_variant`).
     Answer(Box<acquire_retry::Attempt<CoordAllocateResponse, AllocateError>>),
     /// Coord cannot store the id (503 `schema_migration_pending`) or refused it
@@ -2663,6 +2685,10 @@ enum AllocateAttempt {
     /// 409 `client_allocation_id_duplicate`: this device already holds rows
     /// made with this id; nothing new was allocated and no token came back.
     IdDuplicate(String),
+    /// A 2xx whose body does not decode as [`CoordAllocateResponse`]: coord
+    /// has almost certainly committed the allocation, but no token came back to
+    /// name its rows.
+    UndecodableSuccess(String),
 }
 
 /// Which `client_allocation_id` refusal, if any, a non-2xx allocate answer is.
@@ -2701,9 +2727,10 @@ fn with_optional_timeout(
 
 /// One allocate attempt. Transient: a transport error, a body that could not
 /// be READ (distinct from one read in full that does not parse, which is
-/// final), and a 5xx. Final: a `repo_not_registered` 409, any other non-2xx,
-/// and an unparseable body. The two `client_allocation_id` refusals come back
-/// split out ([`AllocateAttempt`]) for [`post_allocate`] to handle.
+/// final), and a 5xx. Final: a `repo_not_registered` 409 and any other
+/// non-2xx. The two `client_allocation_id` refusals and a 2xx whose body does
+/// not decode come back split out ([`AllocateAttempt`]) for [`post_allocate`]
+/// to handle.
 ///
 /// Every attempt goes through the shared coord client and is bounded: with a
 /// budget, by the attempt's timeout, because a hung send never returns and
@@ -2800,14 +2827,13 @@ async fn post_allocate_once(
         }
         return answer(Attempt::Done(Err(AllocateError::Other(msg))));
     }
-    answer(
-        match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
-            Ok(r) => Attempt::Done(Ok(r)),
-            Err(e) => Attempt::Done(Err(AllocateError::Other(format!(
-                "decode coord response: {e}"
-            )))),
-        },
-    )
+    match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
+        Ok(r) => answer(Attempt::Done(Ok(r))),
+        Err(e) => AllocateAttempt::UndecodableSuccess(format!(
+            "decode coord response ({}): {e}",
+            status.as_u16()
+        )),
+    }
 }
 
 /// One row of a `worktree` allocation, resolved before anything touches disk.

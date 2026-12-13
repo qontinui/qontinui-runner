@@ -119,39 +119,53 @@ export function extractWrapperActions(src) {
 //   }
 //
 // We pair each `/// METHOD /path — desc` doc line and the `async fn handle_X`
-// signature it documents with the FIRST dispatch site inside the handler body
-// — any of the entry points `extractRunnerActions` matches — refusing to
-// cross into the next `async fn`. Handlers without a dispatch site (e.g.
-// IPC-only handlers) are skipped intentionally — they don't belong in the
-// action vocabulary table.
+// signature it documents with EVERY dispatch site inside the handler body —
+// any of the entry points `extractRunnerActions` matches — and emit one row
+// per DISTINCT action. A handler with several arms (e.g. handle_element_state,
+// whose projection arm dispatches getElementState before its default arm's
+// getElementReactState) yields one row per action it can dispatch; pairing
+// with only the first site dropped the later arms' actions from the doc.
+// Handlers without a dispatch site (e.g. IPC-only handlers) are skipped
+// intentionally — they don't belong in the action vocabulary table.
 export function extractRouteTable(src) {
   // `(?:\/\/\/[^\n]*\n)*` admits further `///` lines between the route line
   // and the signature; `VIS` admits `pub ` / `pub(crate) ` in front of
-  // `async fn`. The negative lookahead `(?!\n${VIS}async fn )` prevents the
-  // lazy `[\s\S]*?` from running past the handler's closing brace into the
-  // next handler.
+  // `async fn`. The body runs from the signature to whichever comes first:
+  // the handler's column-0 closing `\n}`, or the next column-0 item start
+  // (`fn`, `async fn`, `mod`, `impl`, `#[`, `///`). So a handler whose close
+  // is not at column 0 is still scanned, bounded by the next item, rather
+  // than dropped. A column-0 `}` inside a multi-line string literal would end
+  // the body early (none occur in sdk_client.rs today).
   //
   // Not admitted (none occur in sdk_client.rs today; a handler using one is
-  // silently left out of the table): `pub(in path)` visibility, and a `#[...]`
-  // attribute between the doc comment and the signature.
+  // silently left out of the table): `pub(in path)` visibility, a `#[...]`
+  // attribute between the doc comment and the signature, and a handler
+  // indented inside an `impl`/`mod` (the header must start at column 0).
   const VIS = String.raw`(?:pub(?:\([a-z]+\))? )?`;
   const re = new RegExp(
     String.raw`\/\/\/\s+(GET|POST|PUT|DELETE|PATCH)\s+(\S+)(?:\s+—\s+([^\n]+))?\n` +
       String.raw`(?:\/\/\/[^\n]*\n)*` +
-      String.raw`${VIS}async fn (handle_[a-z0-9_]+)\b` +
-      String.raw`((?:(?!\n${VIS}async fn )[\s\S])*?)` +
-      DISPATCH_SITE,
+      String.raw`${VIS}async fn (handle_[a-z0-9_]+)\b`,
     "g",
   );
+  const nextItem = new RegExp(String.raw`\n(?:${VIS}(?:async fn |fn |mod |impl\b)|#\[|\/\/\/)`);
+  const site = new RegExp(DISPATCH_SITE, "g");
   const rows = [];
   for (const m of src.matchAll(re)) {
-    rows.push({
-      method: m[1],
-      path: m[2],
-      desc: (m[3] ?? "").trim(),
-      handler: m[4],
-      action: m[6],
-    });
+    const rest = src.slice(m.index + m[0].length);
+    const ends = [rest.indexOf("\n}"), rest.search(nextItem)].filter((i) => i >= 0);
+    const body = ends.length ? rest.slice(0, Math.min(...ends)) : rest;
+    const actions = new Set();
+    for (const d of body.matchAll(site)) actions.add(d[1]);
+    for (const action of actions) {
+      rows.push({
+        method: m[1],
+        path: m[2],
+        desc: (m[3] ?? "").trim(),
+        handler: m[4],
+        action,
+      });
+    }
   }
   // Sort by action, then path, for stable output.
   rows.sort((a, b) => a.action.localeCompare(b.action) || a.path.localeCompare(b.path));
