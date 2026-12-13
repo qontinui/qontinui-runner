@@ -1130,7 +1130,7 @@ mod tests {
                     fp.insert("snapshotTimestamp".to_string(), json!("FIXED"));
                 }
             }
-            serde_jcs::to_vec(&v).unwrap()
+            qontinui_types::canonical_hash::canonical_json(&v).into_bytes()
         };
 
         let baseline = normalize(&evaluate(&s, &spec));
@@ -1158,7 +1158,7 @@ mod tests {
                 fp.insert("snapshotTimestamp".to_string(), json!("FIXED"));
             }
         }
-        serde_jcs::to_string(&v).unwrap()
+        qontinui_types::canonical_hash::canonical_json(&v)
     }
 
     use proptest::prelude::*;
