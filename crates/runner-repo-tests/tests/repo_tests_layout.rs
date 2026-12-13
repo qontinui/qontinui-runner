@@ -241,18 +241,41 @@ fn the_cwd_detector_catches_what_it_names() {
     }
 }
 
-/// `common::runner_bin` must FAIL on a bin older than the runner source — a
-/// stale bin left in a shared target dir by an earlier build, or by a peer
-/// worktree, would otherwise run silently. Exercised on files this test owns,
-/// with mtimes it sets, so it holds whatever state the real target dir is in.
+/// `common::runner_bin` must FAIL on a bin that is not a build of this tree's
+/// current source — a stale bin left in a shared target dir by an earlier
+/// build, or a peer worktree's — and must NOT fail on an edit cargo does not
+/// rebuild that bin for. Exercised on files this test owns, with mtimes it
+/// sets, so it holds whatever state the real target dir is in.
 #[test]
-fn a_runner_bin_older_than_the_runner_source_fails_and_names_the_rebuild() {
+fn runner_bin_freshness_follows_the_bins_own_dep_info() {
     use std::time::{Duration, SystemTime};
     let dir = tempfile::tempdir().expect("tempdir");
-    let bin = dir.path().join("mock_claude_cli");
-    let src = dir.path().join("lib.rs");
-    std::fs::write(&bin, b"bin").unwrap();
-    std::fs::write(&src, b"// src").unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    let bin_dir = dir.path().join("debug");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let bin = bin_dir.join("mock_claude_cli");
+    let listed = tree.join("src").join("lib with space.rs");
+    let unlisted = tree.join("src").join("only_under_cfg_test.rs");
+    for path in [&bin, &listed, &unlisted] {
+        std::fs::write(path, b"x").unwrap();
+    }
+    let escape = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+    let dep_info = common::dep_info_path(&bin, "mock_claude_cli");
+    assert_eq!(dep_info, bin_dir.join("mock_claude_cli.d"));
+    std::fs::write(
+        &dep_info,
+        format!(
+            // `absent.rs` stands for an optional build-script input
+            // (`rerun-if-changed` on a file that may not exist): skipped.
+            "{}: {} {}\n\n{}:\n",
+            bin.display(),
+            escape(&listed),
+            escape(&tree.join("src").join("absent.rs")),
+            escape(&listed)
+        ),
+    )
+    .unwrap();
     let set = |path: &Path, at: SystemTime| {
         std::fs::File::options()
             .write(true)
@@ -261,48 +284,70 @@ fn a_runner_bin_older_than_the_runner_source_fails_and_names_the_rebuild() {
             .unwrap_or_else(|e| panic!("set mtime of {}: {e}", path.display()));
     };
     let now = SystemTime::now();
+    let hour = Duration::from_secs(3600);
+    let check = |name: &str| common::check_bin_fresh(name, &bin, &tree);
 
-    // Bin built an hour before the newest source edit: stale.
-    set(&bin, now - Duration::from_secs(3600));
-    set(&src, now);
-    let err = common::check_bin_fresh("mock_claude_cli", &bin, &[src.clone()])
-        .expect_err("a bin older than its source must be refused");
+    // Built after every file it lists: fresh.
+    set(&listed, now - hour);
+    set(&unlisted, now - hour);
+    set(&bin, now);
+    check("mock_claude_cli").expect("a bin newer than its dep-info files is fresh");
+
+    // A file the bin was NOT built from (a #[cfg(test)] module, main.rs,
+    // another src/bin) is edited: cargo does not rebuild this bin for it, so
+    // it must stay fresh.
+    set(&unlisted, now + hour);
+    check("mock_claude_cli").expect("an edit outside the bin's dep-info is not staleness");
+
+    // A file it WAS built from is edited: stale, and the rebuild is named.
+    set(&listed, now + hour);
+    let err = check("mock_claude_cli").expect_err("an edited dep-info file is staleness");
     assert!(err.contains("STALE"), "{err}");
+    assert!(err.contains("lib with space.rs"), "names the file: {err}");
     assert!(
         err.contains(common::BUILD_BINS_COMMAND),
         "names the rebuild: {err}"
     );
+    set(&listed, now - hour);
 
-    // Bin built after the newest source edit: fresh.
-    set(&bin, now);
-    set(&src, now - Duration::from_secs(3600));
-    common::check_bin_fresh("mock_claude_cli", &bin, &[src.clone()])
-        .expect("a bin newer than its source is fresh");
+    // A bin built from another checkout (nothing it lists is under this tree).
+    let other = dir.path().join("other-tree");
+    std::fs::create_dir_all(&other).unwrap();
+    let err = common::check_bin_fresh("mock_claude_cli", &bin, &other).unwrap_err();
+    assert!(err.contains("another"), "{err}");
 
-    // A bin CI does not pre-build names its own command, not the shared one.
-    set(&bin, now - Duration::from_secs(3600));
-    set(&src, now);
-    let err = common::check_bin_fresh("qontinui_specs", &bin, &[src]).unwrap_err();
+    // A bin CI does not pre-build names its own command.
+    let specs = bin_dir.join("qontinui_specs");
+    std::fs::write(&specs, b"x").unwrap();
+    let err = common::check_bin_fresh("qontinui_specs", &specs, &tree).unwrap_err();
     assert!(
-        err.contains(
-            "cargo build --tests -p qontinui-runner -p runner-repo-tests --bin qontinui_specs"
-        ),
+        err.contains("cargo build -p qontinui-runner --bin qontinui_specs"),
         "{err}"
     );
+
+    // No dep-info at all: what the bin was built from is unknown — fail.
+    std::fs::remove_file(&dep_info).unwrap();
+    let err = check("mock_claude_cli").expect_err("a missing dep-info is not freshness");
+    assert!(err.contains("dep-info"), "{err}");
+    assert!(err.contains(common::BUILD_BINS_COMMAND), "{err}");
 }
 
-/// The source set the freshness check reads is the real runner tree, not an
-/// empty walk that would make every bin look fresh.
+/// The dep-info parser reads cargo's real shape: a drive-letter target, `\ `
+/// escapes, Windows separators, relative deps, and the trailing `dep:` rules.
 #[test]
-fn the_runner_bin_freshness_check_reads_the_runner_source() {
-    let sources = common::runner_bin_sources();
+fn the_dep_info_parser_reads_cargos_shape() {
+    let base = Path::new("/ws");
+    let deps = common::parse_dep_info(
+        "D:/t/debug\\mock_claude_cli.exe: D:\\a\\src\\lib.rs src-tauri\\src\\x.rs /p/a\\ b.rs\n\nD:\\a\\src\\lib.rs:\n",
+        base,
+    )
+    .unwrap();
+    let shown: Vec<String> = deps.iter().map(|p| p.display().to_string()).collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
     assert!(
-        sources.len() > 100,
-        "only {} runner sources found — the freshness walk is not reading src-tauri/src",
-        sources.len()
+        shown[0].ends_with("lib.rs") && shown[0].contains("a"),
+        "{shown:?}"
     );
-    assert!(sources.iter().any(|p| p.ends_with("Cargo.toml")));
-    assert!(sources
-        .iter()
-        .any(|p| p.file_name().is_some_and(|n| n == "lib.rs")));
+    assert!(shown[2].ends_with("a b.rs"), "{shown:?}");
+    assert!(common::parse_dep_info("no rule here", base).is_err());
 }
