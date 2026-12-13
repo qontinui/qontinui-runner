@@ -4873,12 +4873,14 @@ impl SessionLifecycleStore {
 
     /// Clone of every record whose `state == "open"`.
     pub fn open_records(&self) -> Vec<TerminalSessionRecord> {
-        self.records_where(|r| r.state == "open")
+        self.cloned_where("open_records", |r| r.state == "open")
     }
 
-    /// Clone of every record, open and closed (closed rows are kept for
-    /// [`CLOSED_RETENTION_MS`], 24 h), taken under the store lock with no
-    /// admission filter. The restore set is
+    /// Clone of every record, open and closed, taken under the store lock
+    /// with no admission filter. A closed row is kept for at least
+    /// [`CLOSED_RETENTION_MS`] (24 h): the prune also keeps a live terminal's
+    /// newest closed row, and a closed row with no `closed_at`. The restore
+    /// set is
     /// [`restorable_records`](Self::restorable_records). A per-request path
     /// that needs only some records uses [`records_where`](Self::records_where),
     /// which clones only the records its predicate accepts.
@@ -4903,10 +4905,20 @@ impl SessionLifecycleStore {
         &self,
         keep: impl Fn(&TerminalSessionRecord) -> bool,
     ) -> Vec<TerminalSessionRecord> {
+        self.cloned_where("records_where", keep)
+    }
+
+    /// [`records_where`](Self::records_where), naming `reader` in the
+    /// poisoned-lock warning so the log says which reader met it.
+    fn cloned_where(
+        &self,
+        reader: &'static str,
+        keep: impl Fn(&TerminalSessionRecord) -> bool,
+    ) -> Vec<TerminalSessionRecord> {
         match self.map.lock() {
             Ok(m) => m.values().filter(|r| keep(r)).cloned().collect(),
             Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on records_where");
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on {}", reader);
                 Vec::new()
             }
         }
@@ -4967,7 +4979,9 @@ impl SessionLifecycleStore {
     /// write is still owed. Filtered under the lock so a late-delivery pass
     /// clones only those, not the whole registry.
     pub fn unsynced_finished_records(&self) -> Vec<TerminalSessionRecord> {
-        self.records_where(|r| r.finished_at.is_some() && !r.finish_synced)
+        self.cloned_where("unsynced_finished_records", |r| {
+            r.finished_at.is_some() && !r.finish_synced
+        })
     }
 
     /// Clone of every record that should be RESTORED on boot. This is the

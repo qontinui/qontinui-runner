@@ -3816,8 +3816,9 @@ pub(crate) fn self_id_health_snapshot() -> serde_json::Value {
 ///    [`SelfIdOutcome::AmbiguousWorkdir`] rather than picking one.
 ///
 /// `client_asserted` is the request's OWN `X-Coord-Caller-Session`, already
-/// parsed strictly ([`client_asserted_session`]), and classified against the
-/// runner's open records as [`ClientAssertion`]. On legs 1 and 3 it settles
+/// parsed strictly ([`client_asserted_session`]), and classified as
+/// [`ClientAssertion`] against the runner's records that anchor it, open or
+/// closed (each leg's [`resolver_snapshot`]). On legs 1 and 3 it settles
 /// an ambiguity between the runner's own candidates ([`settle_ambiguity`]),
 /// and — since plan
 /// `2026-09-30-session-attribution-is-too-sparse-to-derive-a-terminal-state`
@@ -16706,7 +16707,19 @@ mod self_id_chain_tests {
         prev.terminal_id = "term-1".to_string();
         let mut elsewhere_closed = closed(rec(ANCHOR_C, Some("D:/other"), 50));
         elsewhere_closed.terminal_id = "term-2".to_string();
-        let all = vec![live, prev, elsewhere_closed];
+        // Anchors are matched as parsed ids, not as strings, and a record in
+        // a state the store never writes still counts as not-open: a keep
+        // predicate comparing raw strings, or keeping only `state ==
+        // "closed"`, would drop one of these two and change a verdict.
+        const ANCHOR_E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+        const ANCHOR_F: &str = "ffffffff-0000-4000-8000-000000000006";
+        let padded_upper_e = format!(" {} ", ANCHOR_E.to_uppercase());
+        let mut upper = closed(rec(&padded_upper_e, Some(root), 40));
+        upper.terminal_id = "term-3".to_string();
+        let mut odd_state = rec(ANCHOR_F, Some(root), 30);
+        odd_state.state = "orphaned".to_string();
+        odd_state.terminal_id = "term-4".to_string();
+        let all = vec![live, prev, elsewhere_closed, upper, odd_state];
 
         let project = |asserted: Option<uuid::Uuid>| -> Vec<TerminalSessionRecord> {
             all.iter()
@@ -16730,14 +16743,32 @@ mod self_id_chain_tests {
             vec![ANCHOR_A, ANCHOR_C]
         );
         assert_eq!(ids(&project(Some(uuid_of(ANCHOR_D)))), vec![ANCHOR_A]);
+        assert_eq!(
+            ids(&project(Some(uuid_of(ANCHOR_E)))),
+            vec![ANCHOR_A.to_string(), padded_upper_e.clone()]
+        );
+        assert_eq!(
+            ids(&project(Some(uuid_of(ANCHOR_F)))),
+            vec![ANCHOR_A, ANCHOR_F]
+        );
 
         let on_root = |r: &TerminalSessionRecord| r.working_dir.as_deref() == Some(root);
+        // Both odd rows sit on this key and are not open, so the whole store
+        // classifies them as superseded: dropping either would read Unplaced.
+        for odd in [ANCHOR_E, ANCHOR_F] {
+            assert_eq!(
+                ClientAssertion::classify(&all, Some(uuid_of(odd)), on_root),
+                ClientAssertion::Superseded(uuid_of(odd))
+            );
+        }
         for asserted in [
             None,
             Some(uuid_of(ANCHOR_A)),
             Some(uuid_of(ANCHOR_B)),
             Some(uuid_of(ANCHOR_C)),
             Some(uuid_of(ANCHOR_D)),
+            Some(uuid_of(ANCHOR_E)),
+            Some(uuid_of(ANCHOR_F)),
         ] {
             let snap = project(asserted);
             assert_eq!(
@@ -16745,7 +16776,7 @@ mod self_id_chain_tests {
                 ClientAssertion::classify(&all, asserted, on_root),
                 "workdir classification diverged for {asserted:?}"
             );
-            for terminal in ["term-1", "term-2", "term-absent"] {
+            for terminal in ["term-1", "term-2", "term-3", "term-4", "term-absent"] {
                 assert_eq!(
                     settle_terminal_leg(&snap, terminal, asserted),
                     settle_terminal_leg(&all, terminal, asserted),
@@ -16767,11 +16798,30 @@ mod self_id_chain_tests {
             dir.path().join("terminal-sessions.json"),
         )
         .unwrap();
-        // The leg canonicalizes the workdir, so it must exist.
+        // A workdir of this test's own: `record_close` releases the workdir's
+        // coord-mcp proxy nonces in a process-wide registry, so a shared path
+        // could reach another test's state.
         let workdir = dir.path().to_string_lossy().into_owned();
         store.record_open(rec(ANCHOR_B, Some(&workdir), 100));
         store.record_close(ANCHOR_B, "pty-exit");
         store.record_open(rec(ANCHOR_A, Some(&workdir), 200));
+
+        // The leg's own snapshot is the small one: B's closed row is cloned
+        // only when B is the asserted id.
+        let snapshot_ids = |asserted: Option<uuid::Uuid>| -> Vec<String> {
+            let mut ids: Vec<String> = super::resolver_snapshot(&store, asserted)
+                .into_iter()
+                .map(|r| r.claude_session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(snapshot_ids(None), vec![ANCHOR_A]);
+        assert_eq!(snapshot_ids(Some(uuid_of(ANCHOR_D))), vec![ANCHOR_A]);
+        assert_eq!(
+            snapshot_ids(Some(uuid_of(ANCHOR_B))),
+            vec![ANCHOR_A, ANCHOR_B]
+        );
 
         assert_eq!(
             super::lifecycle_leg_in(&store, &workdir, Some(uuid_of(ANCHOR_B))),
@@ -16824,6 +16874,13 @@ mod self_id_chain_tests {
         assert_eq!(
             super::terminal_leg_in(&store, "term-1", Some(uuid_of(ANCHOR_B))),
             (Some(uuid_of(ANCHOR_A)), SelfIdOutcome::InjectedViaTerminal)
+        );
+        // From a terminal with no record, B's closed row places B on term-1,
+        // so the assertion is refused there too. A snapshot without that row
+        // would forward B as unrecorded.
+        assert_eq!(
+            super::terminal_leg_in(&store, "term-2", Some(uuid_of(ANCHOR_B))),
+            (None, SelfIdOutcome::TerminalRecordMissing)
         );
     }
 
