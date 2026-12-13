@@ -610,14 +610,16 @@ impl OpenTouchStore {
     }
 
     /// The in-memory half of [`Self::put_back`]: no file I/O, so it is safe
-    /// under the PTY writer lock. Once its `begin_tracking` persist has
-    /// succeeded, the store FILE already holds each of these touches (it is
-    /// `open ∪ in_flight`, and each was in one of the two), so only the
-    /// decided `failed_close` words are not yet on disk; the next persist (a
-    /// later `begin`, `settle` or `put_back`) writes them, and a touch whose
-    /// own persist had failed is written by that same next persist. A restart
-    /// before that loses only the wording: the reloaded open is then closed
-    /// afresh by whichever signal reaches it first.
+    /// under the PTY writer lock. For a touch whose `begin_tracking` persist
+    /// succeeded, the store FILE already holds it (it is `open ∪ in_flight`,
+    /// and the touch was in one of the two), so only the decided
+    /// `failed_close` words are not yet on disk. The next persist (a later
+    /// `begin_tracking`, `confirm`, `forget`, `settle` or `put_back`) writes
+    /// them, and also writes a touch whose own persist had failed. A restart
+    /// before that persist loses only the wording of the first kind: the
+    /// reloaded open is closed afresh by whichever signal reaches it first. A
+    /// touch whose own persist had failed is on disk nowhere, so such a
+    /// restart loses the touch itself, and coord's sweep bounds it.
     pub fn put_back_in_memory(&self, closes: Vec<PendingClose>) {
         let mut g = self.lock();
         for c in closes {
@@ -1868,6 +1870,10 @@ mod tests {
         assert!(
             !body.contains(".put_back("),
             "a persisting put_back on the keystroke path"
+        );
+        assert!(
+            !body.contains("persist") && !body.contains(".settle("),
+            "any other persisting exit on the keystroke path"
         );
     }
 
