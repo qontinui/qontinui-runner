@@ -283,7 +283,7 @@ except Exception:
 fi
 [ -z "$sid" ] && exit 0
 
-resp="$(printf '%s' "$payload" | curl -fsS --connect-timeout 2 --max-time 10 \
+resp="$(printf '%s' "$payload" | curl -q -fsS --connect-timeout 2 --max-time 10 \
   -X POST "http://127.0.0.1:${port}/sessions/${sid}/continuation-verdict" \
   -H 'Content-Type: application/json' \
   --data-binary @- 2>/dev/null || true)"

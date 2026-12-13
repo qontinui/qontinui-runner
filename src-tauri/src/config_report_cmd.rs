@@ -1864,10 +1864,13 @@ pub(crate) fn config_report_inputs() -> ConfigReportInputs {
     // rather than materialized: see `claude_settings_carrier_reading` on why a
     // diagnostic must not write the file it is describing.
     let hook_reg = crate::session::claude_hook::StopHookRegistration::from_env();
-    let hook_path = crate::session::claude_hook::settings_path(
+    // Named with the workspace-settings digest a spawn would merge, computed
+    // by READING the two workspace settings sources (no write).
+    let hook_path = crate::session::claude_hook::spawn_settings_path(
         &crate::session::claude_hook::session_restore_dir(),
         hook_reg,
         crate::session::claude_hook::LifecycleHooks::from_env(),
+        workspace_root.as_deref(),
     );
     let hook_exists = hook_path.is_file();
     let hook_env = std::env::var(crate::session::claude_hook::CLAUDE_SETTINGS_ENV).ok();
