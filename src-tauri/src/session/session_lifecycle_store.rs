@@ -4873,25 +4873,40 @@ impl SessionLifecycleStore {
 
     /// Clone of every record whose `state == "open"`.
     pub fn open_records(&self) -> Vec<TerminalSessionRecord> {
-        match self.map.lock() {
-            Ok(m) => m.values().filter(|r| r.state == "open").cloned().collect(),
-            Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on open_records");
-                Vec::new()
-            }
-        }
+        self.records_where(|r| r.state == "open")
     }
 
-    /// Clone of EVERY record — OPEN and CLOSED alike (closed rows are retained
-    /// until the 24 h prune). Unlike [`open_records`](Self::open_records) this
-    /// applies no state filter. Used by the DISPLAY-only "previous sessions"
-    /// listing ([`crate::session::past_sessions`]), which merges these with the
-    /// snapshot-history reader; it is NOT a restore surface.
+    /// Clone of every record, open and closed (closed rows are kept for
+    /// [`CLOSED_RETENTION_MS`], 24 h), taken under the store lock with no
+    /// admission filter. The restore set is
+    /// [`restorable_records`](Self::restorable_records). A per-request path
+    /// that needs only some records uses [`records_where`](Self::records_where),
+    /// which clones only the records its predicate accepts.
     pub fn all_records(&self) -> Vec<TerminalSessionRecord> {
         match self.map.lock() {
             Ok(m) => m.values().cloned().collect(),
             Err(e) => {
                 warn!(error = %e, "session_lifecycle_store: lock poisoned on all_records");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Clone of every record `keep` accepts, OPEN or CLOSED. The predicate
+    /// runs under the store lock and only accepted records are cloned, so a
+    /// caller that reads a small subset pays for that subset, not for every
+    /// closed row the 24 h retention holds ([`all_records`](Self::all_records)).
+    /// `keep` must be cheap and must not call back into this store, because
+    /// the lock is not re-entrant. A poisoned lock yields an empty `Vec`, as
+    /// [`all_records`](Self::all_records) does.
+    pub fn records_where(
+        &self,
+        keep: impl Fn(&TerminalSessionRecord) -> bool,
+    ) -> Vec<TerminalSessionRecord> {
+        match self.map.lock() {
+            Ok(m) => m.values().filter(|r| keep(r)).cloned().collect(),
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on records_where");
                 Vec::new()
             }
         }
@@ -4952,17 +4967,7 @@ impl SessionLifecycleStore {
     /// write is still owed. Filtered under the lock so a late-delivery pass
     /// clones only those, not the whole registry.
     pub fn unsynced_finished_records(&self) -> Vec<TerminalSessionRecord> {
-        match self.map.lock() {
-            Ok(m) => m
-                .values()
-                .filter(|r| r.finished_at.is_some() && !r.finish_synced)
-                .cloned()
-                .collect(),
-            Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on unsynced_finished_records");
-                Vec::new()
-            }
-        }
+        self.records_where(|r| r.finished_at.is_some() && !r.finish_synced)
     }
 
     /// Clone of every record that should be RESTORED on boot. This is the
@@ -7912,6 +7917,49 @@ mod tests {
         let mut m: HashMap<String, TerminalSessionRecord> = serde_json::from_slice(&raw).unwrap();
         edit(&mut m);
         std::fs::write(path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+    }
+
+    /// `records_where` clones exactly the records its predicate accepts, open
+    /// or closed. A rejected record never appears, an accepted CLOSED one
+    /// does, and a keep-all predicate agrees with `all_records`. On a poisoned
+    /// lock it answers empty, as `all_records` does.
+    #[test]
+    fn records_where_returns_exactly_the_accepted_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.record_open(rec("live"));
+        store.record_open(rec("gone"));
+        store.record_open(rec("kept-closed"));
+        store.record_close("gone", "pty-exit");
+        store.record_close("kept-closed", "pty-exit");
+
+        let mut ids: Vec<String> = store
+            .records_where(|r| r.state == "open" || r.claude_session_id == "kept-closed")
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["kept-closed".to_string(), "live".to_string()]);
+
+        let mut every: Vec<String> = store
+            .records_where(|_| true)
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        every.sort();
+        let mut all: Vec<String> = store
+            .all_records()
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        all.sort();
+        assert_eq!(every, all);
+        assert_eq!(every.len(), 3);
+        assert!(store.records_where(|_| false).is_empty());
+
+        store.poison_for_test();
+        assert!(store.records_where(|_| true).is_empty());
     }
 
     /// `get_checked` keeps apart what `get` collapses: a record, no record,
