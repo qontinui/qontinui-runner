@@ -29,6 +29,8 @@
 //! macro that changes what the line does. It catches what is plausible, a step
 //! added above the cap or the call moved down.
 
+mod common;
+
 use std::path::PathBuf;
 
 /// The runner's entry point.
@@ -38,8 +40,7 @@ const MAIN_FN: &str = "fn main() {";
 const CAP_CALL: &str = "malloc_tuning::apply_arena_cap_at_startup(";
 
 fn main_rs() -> PathBuf {
-    // CARGO_MANIFEST_DIR points at `src-tauri/` when running inside the crate.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")
+    common::runner_src_tauri().join("src/main.rs")
 }
 
 /// 1-based line numbers of every line `matches` accepts.

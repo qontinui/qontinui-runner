@@ -68,7 +68,7 @@
 # verdicts, so they create no sharing. They observe only their own config.
 #
 # MAINTENANCE. Enforced in part by
-# src-tauri/tests/ci_targets_map_covers_every_gating_job.rs: every gating
+# crates/runner-repo-tests/tests/ci_targets_map_covers_every_gating_job.rs: every gating
 # job has a target, every target names a gating job, every literal path
 # exists. Re-scoping is not mechanical. This map must be updated in the
 # same PR whenever a CI job is added, removed or re-scoped (a new workflow,
@@ -169,7 +169,7 @@ observes = [
 # vite.config.ts, tsconfig.json, tsconfig.node.json, eslint.config.js,
 # scripts/frontend-provenance.mjs (imported by vite.config.ts),
 # scripts/capture-component-effect-fixture.cjs and
-# src-tauri/tests/fixtures/control-components-effect.json (the effect
+# crates/runner-repo-tests/tests/fixtures/control-components-effect.json (the effect
 # fixture), scripts/tui-repaint-generator.{mjs,d.mts}
 # (src/components/terminal/transportCorpus.ts), specs/pages/**
 # (src/specs/specs.compile.test.ts), and the literal-path reads by *.test.ts:

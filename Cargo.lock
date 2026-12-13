@@ -7607,6 +7607,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "runner-repo-tests"
+version = "0.1.0"
+dependencies = [
+ "glob-match",
+ "libc",
+ "portable-pty",
+ "qontinui-runner",
+ "qontinui-types",
+ "regex",
+ "reqwest 0.13.2",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
 name = "rusb"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

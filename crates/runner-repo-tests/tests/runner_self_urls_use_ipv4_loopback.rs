@@ -78,6 +78,8 @@
 //! Prompt or asset text: spell `127.0.0.1:<port>`.
 //! Not a runner at all: add `// runner-localhost-ok: <what it targets>`.
 
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,7 +103,7 @@ enum Lang {
 }
 
 struct Root {
-    /// Relative to `CARGO_MANIFEST_DIR` (`src-tauri/`).
+    /// Relative to `src-tauri/` (`common::runner_src_tauri()`).
     rel: &'static str,
     exts: &'static [&'static str],
     /// A floor on files scanned, so a moved or emptied directory cannot pass vacuously.
@@ -612,7 +614,7 @@ fn declared_test_only_files(sources: &[(PathBuf, String)]) -> HashSet<PathBuf> {
 }
 
 fn manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    common::runner_src_tauri()
 }
 
 #[test]

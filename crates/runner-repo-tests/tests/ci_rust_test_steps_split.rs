@@ -54,15 +54,14 @@
 //! Sibling precedent, and the file to copy when adding another of these:
 //! `src-tauri/tests/workflow_paths_self_inclusion.rs`.
 
+mod common;
+
 use std::path::PathBuf;
 
-/// Repo root: `CARGO_MANIFEST_DIR` is `src-tauri/`, so its parent is the
-/// checkout root that holds `.github/`.
+/// The checkout root (holds `.github/`, `Cargo.lock`, `package.json`),
+/// from the package's one path helper.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent")
-        .to_path_buf()
+    common::repo_root()
 }
 
 fn ci_workflow() -> serde_yaml::Value {
@@ -246,14 +245,18 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // workspace member: a bare `cargo test --no-run` from `src-tauri` builds
     // only `qontinui-runner`'s tests, so the kernel's would never run in the
     // required job nor reach the ingest. So is the interim host CLI built on
-    // it (same plan, Phase 40). All three packages are named, each as a whole
+    // it (same plan, Phase 40). All four packages are named, each as a whole
     // token: `-p session-lifecycle` is a prefix of `-p session-lifecycle-cli`,
     // so a substring test would let the kernel's name go missing unnoticed.
     let build_tokens: Vec<&str> = build_run.split_whitespace().collect();
+    // `-p runner-repo-tests` holds the runner's integration tests (plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase
+    // 4), `coord_schema_authorship` among them: a policy-named invariant.
     for package in [
         "-p qontinui-runner",
         "-p session-lifecycle",
         "-p session-lifecycle-cli",
+        "-p runner-repo-tests",
     ] {
         let name = package.trim_start_matches("-p ");
         assert!(
@@ -2403,4 +2406,190 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
          or `set +e` wrapper, or `continue-on-error`): it is zero evidence. Gate it with a \
          bare `pnpm audit` line, or delete it: {non_failing_audits:?}"
     );
+}
+
+/// The three runner bins `runner-repo-tests` executes. `CARGO_BIN_EXE_*` is
+/// set only for a test's own package, so once the integration tests left
+/// `qontinui-runner` (plan
+/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4)
+/// nothing builds these bins for them unless a step names them.
+const TEST_BINS_BUILD: &str =
+    "cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs";
+
+/// Plan 2026-12-02 Phase 4: the build half builds the three runner bins the
+/// moved tests execute — ONE invocation, BEFORE `cargo test --no-run` — and
+/// exports `QONTINUI_TEST_BIN_DIR` for the run half. Without the build, those
+/// tests fail (the helper never skips); without the export they fall back to
+/// `<workspace>/target/debug`, which is right today only because
+/// `CARGO_TARGET_DIR` is unset in this job.
+#[test]
+fn the_build_half_builds_the_runner_bins_the_moved_tests_execute() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let build = command_lines(find_step(&steps, BUILD), BUILD);
+    let lines: Vec<&str> = build.lines().map(str::trim).collect();
+
+    let bins_at = lines
+        .iter()
+        .position(|l| *l == TEST_BINS_BUILD)
+        .unwrap_or_else(|| {
+            panic!("`{BUILD}` must run `{TEST_BINS_BUILD}` as one line. Body was:\n{build}")
+        });
+    let no_run_at = lines
+        .iter()
+        .position(|l| l.starts_with("cargo test --no-run"))
+        .unwrap_or_else(|| panic!("`{BUILD}` has no `cargo test --no-run` line:\n{build}"));
+    assert!(
+        bins_at < no_run_at,
+        "`{TEST_BINS_BUILD}` must come before `cargo test --no-run` in `{BUILD}`"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("--bin mock_claude_cli"))
+            .count(),
+        1,
+        "the three runner bins are built in exactly ONE cargo invocation"
+    );
+    assert!(
+        lines.iter().any(|l| *l
+            == r#"echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV""#),
+        "`{BUILD}` must export QONTINUI_TEST_BIN_DIR (the directory \
+         crates/runner-repo-tests/tests/common/mod.rs resolves the bins from) \
+         through $GITHUB_ENV for the run half. Body was:\n{build}"
+    );
+
+    // The run half executes `runner-repo-tests`' binaries from `src-tauri`,
+    // not from that package's dir; the step must say so, next to its `cd`.
+    let run_raw = run_body(find_step(&steps, RUN), RUN);
+    assert!(
+        run_raw.contains("runner-repo-tests") && run_raw.contains("cd src-tauri"),
+        "`{RUN}` must state that `runner-repo-tests`' binaries also run with cwd \
+         `src-tauri` (next to the KEEP THIS `cd`)"
+    );
+}
+
+/// The CI-node lane (`.qontinui/ci.toml`) runs ONE `cargo test` from
+/// `src-tauri`. A bare `cargo test` there tests only `qontinui-runner`, so
+/// after Phase 4 it would silently drop every moved integration test —
+/// `coord_schema_authorship` included. It must name both packages, and build
+/// the three runner bins in a step before it.
+#[test]
+fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
+    let path = repo_root().join(".qontinui").join("ci.toml");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let doc: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let steps = doc
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .expect(".qontinui/ci.toml has a [[steps]] array");
+    let named = |name: &str| -> (usize, Vec<String>) {
+        let (i, step) = steps
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.get("name").and_then(|n| n.as_str()) == Some(name))
+            .unwrap_or_else(|| panic!(".qontinui/ci.toml has no step `{name}`"));
+        let command = step
+            .get("command")
+            .and_then(|c| c.as_array())
+            .unwrap_or_else(|| panic!("step `{name}` has no command array"))
+            .iter()
+            .map(|a| a.as_str().expect("command args are strings").to_string())
+            .collect();
+        (i, command)
+    };
+
+    let (bins_at, bins) = named("rust-test-bins");
+    assert_eq!(
+        bins.join(" "),
+        TEST_BINS_BUILD,
+        "`rust-test-bins` must build exactly the three runner bins the moved tests run"
+    );
+    let (test_at, test) = named("rust-test");
+    assert_eq!(
+        test,
+        [
+            "cargo",
+            "test",
+            "-p",
+            "qontinui-runner",
+            "-p",
+            "runner-repo-tests"
+        ],
+        "`rust-test` must test both the runner package and runner-repo-tests"
+    );
+    assert!(
+        bins_at < test_at,
+        "`rust-test-bins` must run before `rust-test`"
+    );
+}
+
+/// `clippy-windows` is the per-PR `--all-targets` clippy pass over test code.
+/// `cd src-tauri && cargo clippy --all-targets` reaches only the
+/// `qontinui-runner` package, so after Phase 4 it must name
+/// `runner-repo-tests` too or the moved tests go unlinted per PR.
+#[test]
+fn clippy_windows_lints_the_moved_integration_tests() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "clippy-windows");
+    let body = command_lines(find_step(&steps, "Clippy check"), "Clippy check");
+    let clippy_line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("cargo clippy"))
+        .unwrap_or_else(|| panic!("`clippy-windows` runs no cargo clippy:\n{body}"));
+    let tokens: Vec<&str> = clippy_line.split_whitespace().collect();
+    for package in ["qontinui-runner", "runner-repo-tests"] {
+        assert!(
+            tokens.windows(2).any(|w| w == ["-p", package]),
+            "`clippy-windows` must lint `-p {package}`: {clippy_line}"
+        );
+    }
+    assert!(
+        tokens.contains(&"--all-targets"),
+        "`clippy-windows` must keep `--all-targets` (the moved package is all \
+         test targets): {clippy_line}"
+    );
+}
+
+/// Both crates take their lint tiers from ONE `[workspace.lints]` table, so the
+/// runner and its relocated tests cannot drift apart.
+#[test]
+fn the_runner_and_its_tests_share_the_workspace_lint_table() {
+    let read = |rel: &str| -> toml::Value {
+        let path = repo_root().join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+    };
+    let root = read("Cargo.toml");
+    let ws_lints = root
+        .get("workspace")
+        .and_then(|w| w.get("lints"))
+        .expect("root Cargo.toml has [workspace.lints]");
+    assert!(
+        ws_lints
+            .get("clippy")
+            .and_then(|c| c.get("correctness"))
+            .is_some(),
+        "[workspace.lints.clippy] carries the tiers (correctness at least)"
+    );
+    for member in [
+        "src-tauri/Cargo.toml",
+        "crates/runner-repo-tests/Cargo.toml",
+    ] {
+        let manifest = read(member);
+        let lints = manifest.get("lints").expect("a [lints] table");
+        assert_eq!(
+            lints.get("workspace").and_then(|v| v.as_bool()),
+            Some(true),
+            "{member} must opt into [workspace.lints] with `workspace = true`"
+        );
+        assert!(
+            lints.get("clippy").is_none() && lints.get("rust").is_none(),
+            "{member} must not carry its own lint tiers beside the workspace table"
+        );
+    }
 }
