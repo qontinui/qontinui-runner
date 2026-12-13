@@ -4965,8 +4965,9 @@ impl SessionLifecycleStore {
     /// newest closed row, and a closed row with no `closed_at`. The restore
     /// set is
     /// [`restorable_records`](Self::restorable_records). A per-request path
-    /// that needs only some records uses [`records_where`](Self::records_where),
-    /// which clones only the records its predicate accepts.
+    /// that needs only some records uses
+    /// [`records_where_checked`](Self::records_where_checked), which clones
+    /// only the records its predicate accepts.
     pub fn all_records(&self) -> Vec<TerminalSessionRecord> {
         match self.map.lock() {
             Ok(m) => m.values().cloned().collect(),
@@ -4982,17 +4983,33 @@ impl SessionLifecycleStore {
     /// caller that reads a small subset pays for that subset, not for every
     /// closed row the 24 h retention holds ([`all_records`](Self::all_records)).
     /// `keep` must be cheap and must not call back into this store, because
-    /// the lock is not re-entrant. A poisoned lock yields an empty `Vec`, as
-    /// [`all_records`](Self::all_records) does.
-    pub fn records_where(
+    /// the lock is not re-entrant.
+    ///
+    /// CHECKED, like [`all_records_checked`](Self::all_records_checked): a
+    /// poisoned lock is `Err(RegistryUnavailable)`, never an empty `Vec`. Its
+    /// reader (the coord-mcp caller-session resolver) treats "no record
+    /// contradicts the client's asserted id" as licence to forward that id,
+    /// and an unreadable registry cannot support that answer. The unchecked
+    /// `records_where` this replaced answered empty and so forwarded the
+    /// assertion unchecked (plan
+    /// `2026-12-13-a-poisoned-session-store-lock-lets-the-caller-session-resolver-forward-an-unchecked-assertion`).
+    pub fn records_where_checked(
         &self,
         keep: impl Fn(&TerminalSessionRecord) -> bool,
-    ) -> Vec<TerminalSessionRecord> {
-        self.cloned_where("records_where", keep)
+    ) -> Result<Vec<TerminalSessionRecord>, RegistryUnavailable> {
+        match self.map.lock() {
+            Ok(m) => Ok(m.values().filter(|r| keep(r)).cloned().collect()),
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on records_where_checked");
+                Err(RegistryUnavailable)
+            }
+        }
     }
 
-    /// [`records_where`](Self::records_where), naming `reader` in the
-    /// poisoned-lock warning so the log says which reader met it.
+    /// Clone of every record `keep` accepts, naming `reader` in the
+    /// poisoned-lock warning so the log says which reader met it. A poisoned
+    /// lock yields an empty `Vec`; a reader that must tell "unreadable" from
+    /// "no record" uses [`records_where_checked`](Self::records_where_checked).
     fn cloned_where(
         &self,
         reader: &'static str,
@@ -8026,12 +8043,13 @@ mod tests {
         std::fs::write(path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
     }
 
-    /// `records_where` clones exactly the records its predicate accepts, open
-    /// or closed. A rejected record never appears, an accepted CLOSED one
-    /// does, and a keep-all predicate agrees with `all_records`. On a poisoned
-    /// lock it answers empty, as `all_records` does.
+    /// `records_where_checked` clones exactly the records its predicate
+    /// accepts, open or closed. A rejected record never appears, an accepted
+    /// CLOSED one does, and a keep-all predicate agrees with `all_records`. On
+    /// a poisoned lock it answers `Err(RegistryUnavailable)` — never the empty
+    /// `Vec` that reads as "no record" — whatever the predicate.
     #[test]
-    fn records_where_returns_exactly_the_accepted_records() {
+    fn records_where_checked_returns_exactly_the_accepted_records() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("terminal-sessions.json");
         let store = SessionLifecycleStore::open(&path).unwrap();
@@ -8042,7 +8060,8 @@ mod tests {
         store.record_close("kept-closed", "pty-exit");
 
         let mut ids: Vec<String> = store
-            .records_where(|r| r.state == "open" || r.claude_session_id == "kept-closed")
+            .records_where_checked(|r| r.state == "open" || r.claude_session_id == "kept-closed")
+            .unwrap()
             .into_iter()
             .map(|r| r.claude_session_id)
             .collect();
@@ -8050,7 +8069,8 @@ mod tests {
         assert_eq!(ids, vec!["kept-closed".to_string(), "live".to_string()]);
 
         let mut every: Vec<String> = store
-            .records_where(|_| true)
+            .records_where_checked(|_| true)
+            .unwrap()
             .into_iter()
             .map(|r| r.claude_session_id)
             .collect();
@@ -8063,10 +8083,11 @@ mod tests {
         all.sort();
         assert_eq!(every, all);
         assert_eq!(every.len(), 3);
-        assert!(store.records_where(|_| false).is_empty());
+        assert!(store.records_where_checked(|_| false).unwrap().is_empty());
 
         store.poison_for_test();
-        assert!(store.records_where(|_| true).is_empty());
+        assert!(matches!(store.records_where_checked(|_| true), Err(RegistryUnavailable)));
+        assert!(matches!(store.records_where_checked(|_| false), Err(RegistryUnavailable)));
     }
 
     /// `get_checked` keeps apart what `get` collapses: a record, no record,
