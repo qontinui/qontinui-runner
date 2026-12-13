@@ -3059,7 +3059,7 @@ mod tests {
         // so for that template only the lines after the label are dispatch.
         for (name, body) in [("identity_shim.cmd", IDENTITY), ("shim.cmd", INSTALL)] {
             let body = match body.find("\n:scan_args_done") {
-                Some(at) if name == "identity_shim.cmd" => &body[at..],
+                Some(at) if name == "identity_shim.cmd" => body.get(at..).unwrap_or(body),
                 _ => body,
             };
             let code: Vec<&str> = body

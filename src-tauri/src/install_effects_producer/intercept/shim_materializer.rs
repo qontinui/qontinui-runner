@@ -4525,18 +4525,25 @@ mod cmd_shim_tests {
     struct NoMd(PathBuf);
 
     impl NoMd {
-        fn new(dir: &Path) -> Self {
+        /// `None` when the OS does not enforce the deny for this process (some
+        /// CI runners run as a principal the deny does not bind): the caller
+        /// skips rather than asserting on a refusal that cannot be arranged.
+        fn new(dir: &Path) -> Option<Self> {
             std::fs::create_dir_all(dir).unwrap();
             let mut cmd = Command::new("icacls");
             cmd.arg(dir).args(["/deny", "*S-1-1-0:(AD)"]);
             let out =
                 crate::process_helpers::output_with_timeout(cmd, BUDGET).expect("icacls runs");
             assert!(out.status.success(), "icacls /deny {dir:?}");
-            assert!(
-                std::fs::create_dir(dir.join("probe")).is_err(),
-                "the deny took no effect on {dir:?}"
-            );
-            Self(dir.to_path_buf())
+            // Built before the probe so Drop lifts the deny on every path.
+            let guard = Self(dir.to_path_buf());
+            let probe = dir.join("probe");
+            if std::fs::create_dir(&probe).is_ok() {
+                let _ = std::fs::remove_dir(&probe);
+                eprintln!("SKIP: the deny took no effect on {dir:?}");
+                return None;
+            }
+            Some(guard)
         }
     }
 
@@ -4564,8 +4571,12 @@ mod cmd_shim_tests {
             "claude",
         );
         let path = [s(&a), s(&rig.real)];
-        let denied_temp = NoMd::new(&rig.root.join("temp-denied"));
-        let denied_tmp = NoMd::new(&rig.root.join("tmp-denied"));
+        let (Some(denied_temp), Some(denied_tmp)) = (
+            NoMd::new(&rig.root.join("temp-denied")),
+            NoMd::new(&rig.root.join("tmp-denied")),
+        ) else {
+            return;
+        };
         let tmp_ok = rig.root.join("tmp-ok");
         std::fs::create_dir_all(&tmp_ok).unwrap();
         let (t, d, ok) = (s(&denied_temp.0), s(&denied_tmp.0), s(&tmp_ok));
@@ -4593,7 +4604,9 @@ mod cmd_shim_tests {
             .collect();
         assert!(leftovers.is_empty(), "left in the shim dir: {leftovers:?}");
         // All three refuse the md: the run is refused, and says why.
-        let denied_shim = NoMd::new(&a);
+        let Some(denied_shim) = NoMd::new(&a) else {
+            return;
+        };
         let (out, code) = run_typed(
             &rig,
             "claude -p hi",
