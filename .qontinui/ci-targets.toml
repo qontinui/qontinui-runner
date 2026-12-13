@@ -243,6 +243,18 @@ observes = [
   "scripts/tests/test_windows_backstop_check.py",
 ]
 
+[[targets]]
+# windows-backstop-check: main-push only. Reds main when the deferred Windows
+# test leg failed while its paired lanes passed and a deferred land is in the
+# window (an escape candidate). It reads the legs' results, not code, so what
+# it observes is its own script and the selector module it loads.
+name = "windows-backstop-check"
+observes = [
+  "scripts/ci/windows_backstop_check.py",
+  "scripts/ci/windows_scope.py",
+  "scripts/ci/windows-relevance.toml",
+]
+
 # ---------------------------------------------------------------------------
 # Unfiltered companion workflows
 # ---------------------------------------------------------------------------
