@@ -837,10 +837,14 @@ mod tests {
     ) -> (RecommendationRecorded, String) {
         let _amb = crate::test_env::isolated_ambient();
         let qid = Uuid::parse_str(FORK_QID).unwrap();
+        // The policy void is acknowledged so these fixtures exercise the
+        // recommendation disclosure alone: a reply silent on the void is
+        // its own UNKNOWN (and warning), covered by the policy_void tests.
         let mut reply = serde_json::json!({
             "question_id": qid,
             "response": null,
             "responded_at": null,
+            "policy_void_recorded": true,
         });
         for (k, v) in disclosure.as_object().unwrap() {
             reply[k] = v.clone();
@@ -899,7 +903,7 @@ mod tests {
                 if reason.contains("no fork-shape disclosure")),
             "{got:?}"
         );
-        assert_warned(&log, "is UNKNOWN");
+        assert_warned(&log, "if_overturned is UNKNOWN");
     }
 
     /// A confirmed write: a fork shape and no `recommendation_recorded` key.
@@ -1090,7 +1094,7 @@ mod tests {
                 if reason.contains("not one this client recognises")),
             "{got:?}"
         );
-        assert_warned(&log, "is UNKNOWN");
+        assert_warned(&log, "if_overturned is UNKNOWN");
     }
 
     /// A non-boolean `recommendation_recorded` is UNKNOWN (and still decodes:
@@ -1110,7 +1114,7 @@ mod tests {
             matches!(&got, RecommendationRecorded::Unknown { reason } if reason.contains("not a boolean")),
             "{got:?}"
         );
-        assert_warned(&log, "is UNKNOWN");
+        assert_warned(&log, "if_overturned is UNKNOWN");
     }
 
     /// Nothing sent, nothing to record: the reply's silence is not UNKNOWN.
