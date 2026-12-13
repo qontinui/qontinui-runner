@@ -76,9 +76,78 @@ pub fn is_test_only_file(text: &str) -> bool {
     false
 }
 
+/// The inline `#[cfg(test)] mod <name> {` blocks in `text`, as
+/// `(1-based line of the mod item, name)`.
+///
+/// What the extraction codemod moves out, so a hub file that has been
+/// extracted can refuse a new one (plan
+/// `2026-12-12-runner-shared-wiring-files-serialize-concurrent-prs` D5). A
+/// braceless `#[cfg(test)] mod x;` — the line the codemod leaves behind — is
+/// NOT inline and is not reported. Other attributes and comments between the
+/// `#[cfg(test)]` and the `mod` line are skipped, and a `pub`/`pub(..)`
+/// visibility is accepted. Line based: an attribute written inside a string
+/// literal at the start of a line would be read as code (a spurious finding,
+/// never a hidden one).
+pub fn inline_test_modules(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(rest) = line.trim_start().strip_prefix(TEST_ATTR) else {
+            continue;
+        };
+        // The item the attribute applies to: the first text after it that is
+        // not blank, a comment or another attribute.
+        let mut j = i;
+        let mut item = rest.trim();
+        loop {
+            if item.starts_with("#[") {
+                item = item.split_once(']').map_or("", |(_, after)| after).trim();
+                continue;
+            }
+            if !item.is_empty() && !item.starts_with("//") {
+                break;
+            }
+            j += 1;
+            match lines.get(j) {
+                Some(next) => item = next.trim(),
+                None => break,
+            }
+        }
+        if let Some(name) = inline_mod_name(item) {
+            out.push((j + 1, name.to_string()));
+        }
+    }
+    out
+}
+
+/// The in-file test attribute [`inline_test_modules`] keys on.
+const TEST_ATTR: &str = "#[cfg(test)]";
+
+/// `name` when `item` is `[pub[(..)]] mod name {…`, else `None`.
+fn inline_mod_name(item: &str) -> Option<&str> {
+    let mut rest = item;
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = match after.trim_start().strip_prefix('(') {
+            Some(vis) => vis.split_once(')')?.1,
+            None => after,
+        };
+        rest = rest.trim_start();
+    }
+    let rest = rest.strip_prefix("mod")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, tail) = rest.split_at(end);
+    (!name.is_empty() && tail.trim_start().starts_with('{')).then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_test_only_file;
+    use super::{inline_test_modules, is_test_only_file};
 
     #[test]
     fn the_codemod_header_marks_a_test_only_file() {
@@ -108,5 +177,57 @@ mod tests {
         // Inside a comment it is prose.
         assert!(!is_test_only_file("// #![cfg(test)]\nfn f() {}\n"));
         assert!(!is_test_only_file("/*\n#![cfg(test)]\n*/\nfn f() {}\n"));
+    }
+
+    #[test]
+    fn an_inline_test_module_is_found_and_a_braceless_one_is_not() {
+        let text = "fn prod() {}\n\
+            #[cfg(test)]\nmod tests;\n\
+            #[cfg(test)]\nmod inline {\n    fn t() {}\n}\n\
+            #[cfg(test)]\n#[allow(dead_code)]\n// why\npub(crate) mod vis_one {}\n\
+            #[cfg(test)] mod same_line { }\n\
+            #[cfg(test)]\nfn helper() {}\n\
+            #[cfg(test)]\nmod another_braceless; // trailing\n\
+            mod not_test {\n}\n";
+        assert_eq!(
+            inline_test_modules(text),
+            vec![
+                (5, "inline".to_string()),
+                (11, "vis_one".to_string()),
+                (12, "same_line".to_string()),
+            ]
+        );
+        assert!(inline_test_modules("#[cfg(test)]\nmod tests;\n").is_empty());
+        assert!(inline_test_modules("#[cfg(test)]\nmodule_fn {\n").is_empty());
+    }
+
+    /// The hub files whose inline test modules have been moved out to sibling
+    /// files (plan `2026-12-12-runner-shared-wiring-files-serialize-concurrent-prs`
+    /// D5, Phase 4a for `agent_runtime.rs`). A test-only change to one of them
+    /// must not touch it again, so a new inline `#[cfg(test)] mod <name> { … }`
+    /// is refused: write the test in the file's `<stem>/tests.rs` (or another
+    /// `<stem>/<name>.rs` opening `#![cfg(test)]`) and declare it braceless.
+    /// Phases 4b and 4c append `mcp_api.rs` and `commands/terminal.rs`.
+    const HUB_FILES_WITHOUT_INLINE_TESTS: &[(&str, &str)] =
+        &[("agent_runtime.rs", include_str!("agent_runtime.rs"))];
+
+    #[test]
+    fn hub_files_hold_no_inline_test_module() {
+        let offenders: Vec<String> = HUB_FILES_WITHOUT_INLINE_TESTS
+            .iter()
+            .flat_map(|(rel, text)| {
+                inline_test_modules(text)
+                    .into_iter()
+                    .map(move |(line, name)| format!("src/{rel}:{line}: mod {name} {{"))
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "inline `#[cfg(test)] mod … {{` block(s) in a hub file whose tests live in \
+             sibling files:\n{}\n\nMove the test into `<stem>/tests.rs` (or a new \
+             `<stem>/<name>.rs` opening `#![cfg(test)]`, declared `#[cfg(test)] mod <name>;`), \
+             or run qontinui-claude-config/scripts/extract-rust-test-modules.py on the file.",
+            offenders.join("\n")
+        );
     }
 }
