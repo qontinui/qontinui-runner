@@ -7993,8 +7993,14 @@ mod tests {
         assert!(store.records_where_checked(|_| false).unwrap().is_empty());
 
         store.poison_for_test();
-        assert!(matches!(store.records_where_checked(|_| true), Err(RegistryUnavailable)));
-        assert!(matches!(store.records_where_checked(|_| false), Err(RegistryUnavailable)));
+        assert!(matches!(
+            store.records_where_checked(|_| true),
+            Err(RegistryUnavailable)
+        ));
+        assert!(matches!(
+            store.records_where_checked(|_| false),
+            Err(RegistryUnavailable)
+        ));
     }
 
     /// `get_checked` keeps apart what `get` collapses: a record, no record,
