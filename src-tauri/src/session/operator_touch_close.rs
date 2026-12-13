@@ -169,9 +169,14 @@
 //! - **The transport budget.** Closes ride the outbox's best-effort posture:
 //!   a close that fails transport `BEST_EFFORT_MAX_ATTEMPTS` times, or that
 //!   coord refuses with a 4xx, is Ack-dropped.
-//! - **A dead close thread.** If the close thread cannot be spawned or dies,
-//!   input closes are put back with their decided words and retried by every
-//!   later signal on that terminal, finally by its death.
+//! - **A dead close thread.** If the close thread cannot be spawned or has
+//!   exited, input closes are put back (in memory) with their decided words
+//!   and retried by every later signal on that terminal, finally by its
+//!   death. A thread that dies by PANIC inside a batch is different: that
+//!   batch is already taken (`in_flight`) and stays invisible to every signal
+//!   until the next restart reloads it from the store file as an ordinary
+//!   open. Nothing respawns the thread, so every later batch takes the
+//!   put-back path above.
 //!
 //! coord's sweep (plan D5) bounds the open set in both cases: it closes every
 //! open touch of a closed session `abandoned` past its grace window.
@@ -583,20 +588,12 @@ impl OpenTouchStore {
     /// Their closes could not be appended: back to closable, each carrying
     /// the words its close had decided ([`OpenTouch::failed_close`]) so the
     /// retry keeps them, then persist.
+    ///
+    /// Off the keystroke path only: it rewrites and fsyncs the store file. The
+    /// keystroke path's failure arm ([`enqueue`]) uses
+    /// [`Self::put_back_in_memory`] instead.
     pub fn put_back(&self, closes: Vec<PendingClose>) {
-        {
-            let mut g = self.lock();
-            for c in closes {
-                let key = c.touch.idempotency_key.clone();
-                let mut t = g.in_flight.remove(&key).unwrap_or(c.touch);
-                t.failed_close = Some(FailedClose {
-                    resolution: c.resolution,
-                    actor_class: c.actor_class,
-                });
-                g.open.entry(key).or_insert(t);
-            }
-            g.publish();
-        }
+        self.put_back_in_memory(closes);
         if let Err(e) = self.persist() {
             static LAST_WARN_SECS: AtomicI64 = AtomicI64::new(i64::MIN);
             if once_a_minute(&LAST_WARN_SECS) {
@@ -607,6 +604,27 @@ impl OpenTouchStore {
                 );
             }
         }
+    }
+
+    /// The in-memory half of [`Self::put_back`]: no file I/O, so it is safe
+    /// under the PTY writer lock. The store FILE already holds every one of
+    /// these touches (it is `open ∪ in_flight`, and each was in one of the
+    /// two), so only the decided `failed_close` words are not yet on disk; the
+    /// next persist (a later `begin`, `settle` or `put_back`) writes them. A
+    /// restart before that loses only the wording: the reloaded open is then
+    /// closed afresh by whichever signal reaches it first.
+    pub fn put_back_in_memory(&self, closes: Vec<PendingClose>) {
+        let mut g = self.lock();
+        for c in closes {
+            let key = c.touch.idempotency_key.clone();
+            let mut t = g.in_flight.remove(&key).unwrap_or(c.touch);
+            t.failed_close = Some(FailedClose {
+                resolution: c.resolution,
+                actor_class: c.actor_class,
+            });
+            g.open.entry(key).or_insert(t);
+        }
+        g.publish();
     }
 
     /// Does `terminal_id` hold an `idle_at_prompt` open whose wait is still
@@ -1042,16 +1060,21 @@ fn queue() -> Option<&'static SyncSender<Pending>> {
 
 /// Hand a batch to the close thread; if it cannot take it, put the touches
 /// back so any close signal closes them.
+///
+/// The put-back is in memory only ([`OpenTouchStore::put_back_in_memory`]):
+/// this runs on the keystroke path under the PTY writer lock, and the failure
+/// arms are exactly the wedged-disk or dead-thread state, where every
+/// keystroke would otherwise repeat a take, a put-back and an fsync'd rewrite.
 fn enqueue(pending: Pending) {
     let Some(tx) = queue() else {
-        pending.store.put_back(pending.closes);
+        pending.store.put_back_in_memory(pending.closes);
         return;
     };
     match tx.try_send(pending) {
         Ok(()) => {}
         Err(TrySendError::Full(p)) | Err(TrySendError::Disconnected(p)) => {
             warn_queue_unavailable();
-            p.store.put_back(p.closes);
+            p.store.put_back_in_memory(p.closes);
         }
     }
 }
@@ -1929,6 +1952,50 @@ mod tests {
         let closes = orphan_closes(&after, &after.terminal_ids(), |_| false);
         assert_eq!(closes[0].resolution, Resolution::Answered);
         assert_eq!(closes[0].actor_class, Some(CloseActorClass::Unknown));
+    }
+
+    /// The keystroke path's put-back (the close queue is full or its thread is
+    /// gone) is in memory only: it holds the decided words for the next signal
+    /// but never rewrites the store file, which runs under the PTY writer
+    /// lock. The file still holds the touch, so a restart before the next
+    /// persist reloads it as an ordinary open and loses only the wording.
+    #[test]
+    fn the_in_memory_put_back_keeps_the_words_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ob_path = dir.path().join("outbox.jsonl");
+        let store = OpenTouchStore::open_beside(&ob_path);
+        store
+            .remember(open("t1", KIND_IDLE_AT_PROMPT, 60, t0()))
+            .unwrap();
+        let file = store_path_beside(&ob_path);
+        let before = std::fs::read(&file).unwrap();
+        let taken = closes_for_input(&store, "t1", &PtyWriteCaller::HttpWrite);
+        assert_eq!(taken.len(), 1);
+        store.put_back_in_memory(taken);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "the file is not rewritten"
+        );
+        // In memory the open is closable again, carrying its decided words,
+        // and the next signal keeps them.
+        let held = store.snapshot();
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0].failed_close,
+            Some(FailedClose {
+                resolution: Resolution::Answered,
+                actor_class: Some(CloseActorClass::Unknown),
+            })
+        );
+        let retry = closes_for_input(&store, "t1", &PtyWriteCaller::TauriTerminalWrite);
+        assert_eq!(retry[0].resolution, Resolution::Answered);
+        assert_eq!(retry[0].actor_class, Some(CloseActorClass::Unknown));
+        // A restart loses only the wording.
+        let after = OpenTouchStore::open_beside(&ob_path);
+        let reloaded = after.snapshot();
+        assert_eq!(reloaded.len(), 1);
+        assert!(reloaded[0].failed_close.is_none());
     }
 
     /// Persist-before-append: what `begin_tracking` remembers is on DISK,

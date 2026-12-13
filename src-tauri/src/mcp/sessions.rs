@@ -2292,7 +2292,7 @@ async fn operator_touch_notification(
     // 2026-10-05-operator-touch-close-path Phase 3), so it runs off the async
     // worker. A failed join is fail-open like every other step here.
     let key = id.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = spawn_blocking_tracked(move || {
         crate::terminal::operator_touch_watch::on_notification_signal(&key, &payload)
     })
     .await

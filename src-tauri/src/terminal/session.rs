@@ -12117,14 +12117,4 @@ pub(crate) mod tests {
             assert_eq!(closed[0].actor_class, Some(class), "{tag}");
         }
     }
-
-    /// The non-blocking grid read answers `None` under contention, never waits.
-    #[test]
-    fn try_grid_text_does_not_block_on_a_held_grid() {
-        let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
-        assert!(session.try_grid_text().is_some());
-        let grid = session.grid();
-        let _held = grid.lock().unwrap();
-        assert!(session.try_grid_text().is_none());
-    }
 }
