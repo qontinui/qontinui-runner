@@ -36,6 +36,8 @@
 //! attribute — forms it does not read fences from — fails the test instead of
 //! being skipped, because a skipped file is exactly how a doctest would hide.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +51,7 @@ fn sub<R: std::slice::SliceIndex<str, Output = str>>(s: &str, r: R) -> &str {
 }
 
 fn src_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    common::runner_src_tauri().join("src")
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +747,7 @@ fn sweep_lib() -> Sweep {
 }
 
 fn rel(p: &Path) -> String {
-    p.strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
+    p.strip_prefix(common::runner_src_tauri())
         .unwrap_or(p)
         .display()
         .to_string()

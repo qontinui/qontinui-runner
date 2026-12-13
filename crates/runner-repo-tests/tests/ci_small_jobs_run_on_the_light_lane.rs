@@ -30,14 +30,9 @@
 //!   runner that is not positively GitHub-hosted and names the runner when cargo is missing, so lost
 //!   coverage on a light host is a red rather than a green.
 
-use std::path::PathBuf;
+mod common;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent")
-        .to_path_buf()
-}
+use common::repo_root;
 
 fn workflow(stem: &str) -> serde_yaml::Value {
     let path = repo_root()
@@ -175,8 +170,7 @@ fn the_selftest_pr_filter_is_exactly_its_observes_and_push_is_unfiltered() {
         .collect();
     paths.sort();
 
-    let targets_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
+    let targets_path = repo_root()
         .join(".qontinui")
         .join("ci-targets.toml");
     let targets: toml::Table = std::fs::read_to_string(&targets_path)

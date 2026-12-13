@@ -14,7 +14,7 @@
 # WHAT IT IS NOT: a gate, or an ingest. It has no `pull_request` / `push`
 # trigger, so coord never sees it as a required context or a main baseline
 # (coord's `establishes_main_baseline` ignores `workflow_dispatch`; see
-# src-tauri/tests/workflow_paths_self_inclusion.rs), and it needs no
+# crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs), and it needs no
 # `.qontinui/ci-targets.toml` row (ci_targets_map_covers_every_gating_job.rs
 # counts `workflow_dispatch` as a non-gating trigger, and the map names gating
 # jobs "and nothing else").
@@ -333,11 +333,17 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             cargo build -p qontinui-pty-holder
           fi
+          # The three runner bins `runner-repo-tests` executes, as ci.yml's
+          # build half builds them (plan
+          # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+          # Phase 4): `CARGO_BIN_EXE_*` is set only for a test's own package.
+          cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs
+          echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
           # One cargo invocation that builds every test binary of the same
-          # three packages the `test` job builds, and records them for the run
+          # four packages the `test` job builds, and records them for the run
           # step. stdout is the JSON; cargo's progress goes to stderr (the log).
           cargo nextest list \
-            -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli \
+            -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests \
             --list-type binaries-only --message-format json \
             > "$RUNNER_TEMP/binaries-metadata.json"
           cargo metadata --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
