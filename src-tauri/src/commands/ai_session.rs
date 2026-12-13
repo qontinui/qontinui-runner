@@ -1633,6 +1633,7 @@ async fn reacquire_and_restore_session_worktree(
         edit_siblings: &edit_siblings,
         // An interactive spawn has a user waiting: no retry budget.
         transport_retry: std::time::Duration::ZERO,
+        continuation_gate_id: None,
     })
     .await
     {
