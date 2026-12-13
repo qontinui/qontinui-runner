@@ -56,7 +56,7 @@
 //! run". That is conservative, because an unrecognised condition demands a
 //! target rather than excusing one.
 //!
-//! Sibling precedent: `src-tauri/tests/workflow_paths_self_inclusion.rs`.
+//! Sibling precedent: `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs`.
 
 mod common;
 

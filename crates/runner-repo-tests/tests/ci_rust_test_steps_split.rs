@@ -52,7 +52,7 @@
 //! bounds EXIST and that the run bound stays the smaller of the two.
 //!
 //! Sibling precedent, and the file to copy when adding another of these:
-//! `src-tauri/tests/workflow_paths_self_inclusion.rs`.
+//! `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs`.
 
 mod common;
 
@@ -234,10 +234,24 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     let build_run = command_lines(build, BUILD);
     let run_run = command_lines(run, RUN);
 
+    // The build half BUILDS the tests and runs none: `cargo build --tests`
+    // (plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+    // Phase 4 review A1 — it replaced `cargo test --no-run` so the runner bins
+    // the moved tests execute ride in the SAME invocation). Either way, a
+    // build half that ran the suite would make the split measure nothing.
     assert!(
-        build_run.contains("--no-run"),
-        "`{BUILD}` must invoke `cargo test --no-run`; without it both steps run \
-         the suite and the split measures nothing"
+        build_run
+            .lines()
+            .any(|l| l.trim_start().starts_with(TEST_BUILD_PREFIX)),
+        "`{BUILD}` must build the tests with `{TEST_BUILD_PREFIX} …` and run none. \
+         Body was:\n{build_run}"
+    );
+    assert!(
+        !build_run
+            .lines()
+            .any(|l| l.trim_start().starts_with("cargo test") && !l.contains("--no-run")),
+        "`{BUILD}` must not RUN tests; both steps would run the suite and the \
+         split would measure nothing"
     );
 
     // The session-lifecycle kernel crate (plan
@@ -287,8 +301,8 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     assert!(
         run_run.contains("cargo-test-build.log"),
         "`{RUN}` must recover the test-binary paths from the build half's log \
-         (`cargo-test-build.log`), which is where cargo printed one \
-         `Executable `<path>`` line per target under `--no-run`"
+         (`cargo-test-build.log`), where scripts/ci/cargo-test-executables.mjs \
+         wrote one `Executable `<path>`` line per test target"
     );
     assert!(
         run_run.contains("Running `%s`") || run_run.contains("Running `"),
@@ -976,7 +990,11 @@ fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     let steps = job_steps(&doc, "test");
 
     let fmt = command_lines(find_step(&steps, FMT), FMT);
-    for package in PACKAGES {
+    // `runner-repo-tests` (plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase
+    // 4) is formatted here too; it is not clippy'd in `Clippy check` (that is
+    // `clippy-windows`' `--all-targets` pass), so it is not in PACKAGES.
+    for package in PACKAGES.iter().copied().chain(["runner-repo-tests"]) {
         let line = format!("cargo fmt -p {package} -- --check");
         assert!(
             fmt.lines().any(|l| l.trim() == line),
@@ -2408,48 +2426,81 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     );
 }
 
-/// The three runner bins `runner-repo-tests` executes. `CARGO_BIN_EXE_*` is
-/// set only for a test's own package, so once the integration tests left
+/// The start of the build half's one cargo invocation: every test target
+/// (`--tests`) in test mode, as `cargo test --no-run` selects them, without
+/// running any.
+const TEST_BUILD_PREFIX: &str = "cargo build --tests";
+
+/// The runner bins `runner-repo-tests` executes on every PR. `CARGO_BIN_EXE_*`
+/// is set only for a test's own package, so once the integration tests left
 /// `qontinui-runner` (plan
 /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4)
 /// nothing builds these bins for them unless a step names them.
-const TEST_BINS_BUILD: &str =
-    "cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs";
+/// `qontinui_specs` is deliberately absent: both its tests are `#[ignore]`d
+/// (they need Postgres), so pre-building it would be compile time nothing
+/// uses (review A4).
+const TEST_BINS: [&str; 2] = ["--bin mock_claude_cli", "--bin qontinui-pr"];
 
-/// Plan 2026-12-02 Phase 4: the build half builds the three runner bins the
-/// moved tests execute — ONE invocation, BEFORE `cargo test --no-run` — and
-/// exports `QONTINUI_TEST_BIN_DIR` for the run half. Without the build, those
-/// tests fail (the helper never skips); without the export they fall back to
-/// `<workspace>/target/debug`, which is right today only because
+/// Plan 2026-12-02 Phase 4, review A1: the build half builds the test binaries
+/// AND the runner bins the moved tests execute in ONE cargo invocation. A
+/// separate `cargo build --bin …` resolves features without the
+/// dev-dependencies (src-tauri's dev-dep tokio adds `test-util`), so it
+/// compiled the runner lib a second time under another hash; and cargo's
+/// `build` prints no `Executable` lines, so its JSON must go through the
+/// filter that writes them, or the run half finds no binaries. It also
+/// exports `QONTINUI_TEST_BIN_DIR` for the run half: without it the tests fall
+/// back to `<workspace>/target/debug`, right today only because
 /// `CARGO_TARGET_DIR` is unset in this job.
 #[test]
-fn the_build_half_builds_the_runner_bins_the_moved_tests_execute() {
+fn the_build_half_builds_the_tests_and_the_runner_bins_in_one_invocation() {
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
     let build = command_lines(find_step(&steps, BUILD), BUILD);
     let lines: Vec<&str> = build.lines().map(str::trim).collect();
 
-    let bins_at = lines
+    let cargo_lines: Vec<&&str> = lines
         .iter()
-        .position(|l| *l == TEST_BINS_BUILD)
-        .unwrap_or_else(|| {
-            panic!("`{BUILD}` must run `{TEST_BINS_BUILD}` as one line. Body was:\n{build}")
-        });
-    let no_run_at = lines
-        .iter()
-        .position(|l| l.starts_with("cargo test --no-run"))
-        .unwrap_or_else(|| panic!("`{BUILD}` has no `cargo test --no-run` line:\n{build}"));
-    assert!(
-        bins_at < no_run_at,
-        "`{TEST_BINS_BUILD}` must come before `cargo test --no-run` in `{BUILD}`"
-    );
+        .filter(|l| CARGO_INVOCATION.is_match(l))
+        // `echo "=== … before cargo test ==="` banners name cargo, run none.
+        .filter(|l| !l.starts_with("echo "))
+        .filter(|l| !l.contains("-p qontinui-pty-holder"))
+        .collect();
     assert_eq!(
-        lines
-            .iter()
-            .filter(|l| l.contains("--bin mock_claude_cli"))
-            .count(),
+        cargo_lines.len(),
         1,
-        "the three runner bins are built in exactly ONE cargo invocation"
+        "`{BUILD}` must build the runner's tests and bins in exactly ONE cargo \
+         invocation (the pty-holder build aside): a second one resolves features \
+         differently and compiles the runner lib twice. Cargo lines: {cargo_lines:?}"
+    );
+    let line = cargo_lines[0];
+    assert!(line.starts_with(TEST_BUILD_PREFIX), "{line}");
+    for bin in TEST_BINS {
+        assert!(
+            line.contains(bin),
+            "`{BUILD}`'s one cargo invocation must build `{bin}`: {line}"
+        );
+    }
+    assert!(
+        !line.contains("--bin qontinui_specs"),
+        "`qontinui_specs` is not pre-built: both its tests are #[ignore]d: {line}"
+    );
+    // The plain runner bin stays out: `--bins` (or `--bin qontinui-runner`)
+    // would compile and link the very binary the move took out of this step.
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        !tokens.contains(&"--bins")
+            && !tokens.contains(&"--all-targets")
+            && !tokens.windows(2).any(|w| w == ["--bin", "qontinui-runner"]),
+        "`{BUILD}` must not build the plain `qontinui-runner` bin: {line}"
+    );
+    assert!(
+        line.contains("--message-format=json-render-diagnostics")
+            && line.contains("scripts/ci/cargo-test-executables.mjs")
+            && line.contains("cargo-test-build.log"),
+        "`{BUILD}` must pipe cargo's JSON through scripts/ci/cargo-test-executables.mjs \
+         into cargo-test-build.log: `cargo build` prints no `Executable` lines, and \
+         the run half, the contract smoke, the expiry summariser and the OOM \
+         annotator all read that log. Line: {line}"
     );
     assert!(
         lines.iter().any(|l| *l
@@ -2469,11 +2520,35 @@ fn the_build_half_builds_the_runner_bins_the_moved_tests_execute() {
     );
 }
 
+/// The filter the build half pipes cargo's JSON through is unit-tested in the
+/// job that runs the CI-tooling tests; a filter regression would otherwise
+/// show up only as "No test binaries" in the run half.
+#[test]
+fn the_executables_filter_is_unit_tested_in_ci() {
+    let doc = ci_workflow();
+    let tooling = doc["jobs"]
+        .as_mapping()
+        .expect("jobs is a mapping")
+        .values()
+        .flat_map(|job| job["steps"].as_sequence().cloned().unwrap_or_default())
+        .filter_map(|step| step["run"].as_str().map(str::to_string))
+        .any(|run| {
+            run.contains("node --test")
+                && run.contains("scripts/__tests__/cargo-test-executables.test.mjs")
+        });
+    assert!(
+        tooling,
+        "a ci.yml step must run `node --test scripts/__tests__/cargo-test-executables.test.mjs`"
+    );
+}
+
 /// The CI-node lane (`.qontinui/ci.toml`) runs ONE `cargo test` from
 /// `src-tauri`. A bare `cargo test` there tests only `qontinui-runner`, so
 /// after Phase 4 it would silently drop every moved integration test —
 /// `coord_schema_authorship` included. It must name both packages, and build
-/// the three runner bins in a step before it.
+/// the runner bins in a step before it — with `--tests` over the same two
+/// packages, so that step resolves features as `rust-test` does and the
+/// runner lib is not compiled under a second hash (review A1).
 #[test]
 fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
     let path = repo_root().join(".qontinui").join("ci.toml");
@@ -2503,9 +2578,22 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
 
     let (bins_at, bins) = named("rust-test-bins");
     assert_eq!(
-        bins.join(" "),
-        TEST_BINS_BUILD,
-        "`rust-test-bins` must build exactly the three runner bins the moved tests run"
+        bins,
+        [
+            "cargo",
+            "build",
+            "--tests",
+            "-p",
+            "qontinui-runner",
+            "-p",
+            "runner-repo-tests",
+            "--bin",
+            "mock_claude_cli",
+            "--bin",
+            "qontinui-pr"
+        ],
+        "`rust-test-bins` must build the runner bins the moved tests run, with \
+         `--tests` over the packages `rust-test` tests (one feature resolution)"
     );
     let (test_at, test) = named("rust-test");
     assert_eq!(

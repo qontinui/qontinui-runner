@@ -713,7 +713,7 @@ jobs:
       # predate this step and have not been verified against this job's exact
       # environment; wiring them in is a separate, separately-verified change.
       - name: Run CI-tooling unit tests (ci-flake-analyze, ci-test-results-ingest, ci-expiry-phase-summary, export-test-coverage, uibridge-session-info-lib)
-        run: node --test scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs
+        run: node --test scripts/__tests__/cargo-test-executables.test.mjs scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs
 
       # `frontend-provenance.mjs` is what start-temp-runner hands a built
       # binary's embedded hashes to; a silent no-op there (its CLI guard once
@@ -753,6 +753,11 @@ jobs:
           # interim host CLI built on it (lifecycle plan Phase 40).
           cargo fmt -p session-lifecycle -- --check
           cargo fmt -p session-lifecycle-cli -- --check
+          # The runner's integration tests and source-scanning guards, moved
+          # out of the runner package (plan
+          # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+          # Phase 4). Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+          cargo fmt -p runner-repo-tests -- --check
 
       # SELF-HOSTED ONLY. Three things a hosted VM hands every job and a
       # persistent host has to be told:
@@ -1568,34 +1573,48 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             cargo build -p qontinui-pty-holder
           fi
-          # The three runner bins `runner-repo-tests` executes. That package
-          # holds the runner's integration tests, moved out of the runner package
-          # (plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-          # Phase 4) so that `cargo test --no-run -p qontinui-runner` stops
-          # compiling and linking the runner's non-test bins (~13 min ubuntu,
-          # ~18 min windows). `CARGO_BIN_EXE_*` is set only for a test's OWN
-          # package, so these three are built here, in ONE invocation in the
-          # compile half (the run half still invokes no cargo), and found
-          # through `QONTINUI_TEST_BIN_DIR` by
-          # crates/runner-repo-tests/tests/common/mod.rs, which FAILS (never
-          # skips) when one is missing. CARGO_TARGET_DIR is unset in this job,
-          # so the workspace's `target/` is where cargo puts them. Pinned by
-          # the shape test.
-          cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs
+          # ONE cargo invocation builds every test binary AND the two runner
+          # bins `runner-repo-tests` executes (`mock_claude_cli`, `qontinui-pr`).
+          #
+          # Why `cargo build --tests` and not `cargo test --no-run`: the runner's
+          # integration tests left the runner package (plan
+          # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+          # Phase 4) so that building them no longer compiles and links the
+          # runner's plain non-test bin. `CARGO_BIN_EXE_*` is set only for a
+          # test's OWN package, so the bins those tests run must be built by
+          # name — and `cargo test --no-run --bin X` builds X's TEST HARNESS,
+          # not X. A second `cargo build --bin ...` would resolve features
+          # without the dev-dependencies (src-tauri's dev-dep tokio adds
+          # `test-util`), compiling the runner lib twice under two hashes, and
+          # tauri-codegen makes any later invocation see the package Dirty (see
+          # `Run Rust tests`). `cargo build --tests` selects the same test
+          # targets `cargo test --no-run` does, and the `--bin`s ride in the
+          # same feature resolution. The plain `qontinui-runner` bin is NOT
+          # selected: no `--bins`, and no package here has an integration test
+          # that would pull it in.
+          #
+          # `cargo build` prints no `Executable` lines, so its JSON goes
+          # through scripts/ci/cargo-test-executables.mjs, which prints
+          # `  Executable \`<path>\`` — cargo's own `--verbose` shape — for
+          # every test-profile artifact (fresh ones included) and passes every
+          # human line through. The run half, the Windows contract smoke, the
+          # expiry summariser and the OOM annotator read this log unchanged.
+          #
+          # Packages: `-p session-lifecycle` (the kernel crate, plan
+          # 2026-10-28-one-session-lifecycle-authority, Phase 37) and
+          # `-p session-lifecycle-cli` (Phase 40) build their tests HERE so
+          # their binaries reach the run half and the ingest; their fixtures
+          # are embedded at compile time, so the run half's `src-tauri` cwd
+          # does not matter to them. `-p runner-repo-tests`: the runner's
+          # integration tests and source-scanning guards,
+          # `coord_schema_authorship` among them; they find the two bins
+          # through `QONTINUI_TEST_BIN_DIR`
+          # (crates/runner-repo-tests/tests/common/mod.rs FAILS, never skips,
+          # when one is missing or older than the runner source).
+          # CARGO_TARGET_DIR is unset in this job, so the workspace's `target/`
+          # is where cargo puts them. Pinned by the shape test.
+          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests --bin mock_claude_cli --bin qontinui-pr --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
-          # `-p session-lifecycle`: the session-lifecycle kernel crate (plan
-          # 2026-10-28-one-session-lifecycle-authority, Phase 37; first slice
-          # plan 2026-11-04-runner-finished-close-closes-nothing-on-any-box,
-          # Phase 2a) builds its tests HERE, so its binaries are among the
-          # `Executable` lines the run half executes and reach the test-results
-          # ingest. Its fixtures are embedded at compile time, so the run half's
-          # `src-tauri` cwd does not matter to it. `-p session-lifecycle-cli`:
-          # the interim host CLI on that kernel (same plan, Phase 40), built
-          # here for the same reason, on both legs, so it compiles on Windows
-          # too; its fixtures are embedded the same way. `-p runner-repo-tests`:
-          # the runner's integration tests and source-scanning guards (Phase 4
-          # above), `coord_schema_authorship` among them. Pinned by the shape test.
-          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
         shell: bash
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 1:
@@ -1676,9 +1695,11 @@ jobs:
       # above, not for this.)
       #
       # So the run half executes the binaries the build half ALREADY produced.
-      # cargo prints one `Executable \`<path>\`` line per test target under
-      # `--no-run`; this step recovers those paths from the build log and runs
-      # them. No cargo, no freshness check, no rebuild — ever. That is also what
+      # The build half logs one `Executable \`<path>\`` line per test target
+      # (cargo's own `--verbose` shape, rebuilt from its JSON artifact records
+      # by scripts/ci/cargo-test-executables.mjs); this step recovers those
+      # paths from the build log and runs them. No cargo, no freshness check,
+      # no rebuild — ever. That is also what
       # finally makes the bound below mean what it says.
       #
       # THE BOUND WAS SIZED at 20 against run 35043646051 **attempt 2** — the

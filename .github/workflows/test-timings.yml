@@ -333,11 +333,15 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             cargo build -p qontinui-pty-holder
           fi
-          # The three runner bins `runner-repo-tests` executes, as ci.yml's
-          # build half builds them (plan
+          # The two runner bins `runner-repo-tests` executes (plan
           # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
           # Phase 4): `CARGO_BIN_EXE_*` is set only for a test's own package.
-          cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs
+          # Built WITH `--tests` over the same four packages so the bins share
+          # the test build's feature resolution (dev-dependency features
+          # included) and the runner lib is not compiled under a second hash;
+          # nextest below reuses those units. ci.yml does both in one
+          # invocation; nextest cannot build a non-test bin, so here it is two.
+          cargo build --tests -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests --bin mock_claude_cli --bin qontinui-pr
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
           # One cargo invocation that builds every test binary of the same
           # four packages the `test` job builds, and records them for the run

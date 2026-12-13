@@ -433,8 +433,13 @@ echo "[pre-push] cargo fmt (auto-apply)"
 # that was already dirty before fmt and then got reformatted too would not show
 # up as a change in the name set. Falls back to a constant when the fingerprint
 # can't be taken, so a diagnostic can never be the thing that blocks a push.
+# The trees fmt formats: the runner package (cwd) and the runner's relocated
+# integration tests, `crates/runner-repo-tests` (plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
+# which a bare `cargo fmt` from src-tauri does not reach.
+FMT_PATHS=(src-tauri crates/runner-repo-tests)
 fmt_fingerprint() {
-  git -C "$ROOT" diff HEAD -- src-tauri | git hash-object --stdin || echo "unavailable"
+  git -C "$ROOT" diff HEAD -- "${FMT_PATHS[@]}" | git hash-object --stdin || echo "unavailable"
 }
 fmt_before="$(fmt_fingerprint)"
 
@@ -451,7 +456,7 @@ fmt_before="$(fmt_fingerprint)"
 dirty_before=()
 while IFS= read -r -d '' _path; do
   dirty_before+=("$_path")
-done < <(git -C "$ROOT" diff --name-only -z -- src-tauri 2>/dev/null)
+done < <(git -C "$ROOT" diff --name-only -z -- "${FMT_PATHS[@]}" 2>/dev/null)
 dirty_hashes() {
   [[ "${#dirty_before[@]}" -gt 0 ]] || return 0
   printf '%s\n' "${dirty_before[@]}" | git -C "$ROOT" hash-object --stdin-paths 2>/dev/null || true
@@ -459,7 +464,9 @@ dirty_hashes() {
 dirty_hashes_before="$(dirty_hashes)"
 
 fmt_rc=0
-cargo fmt || fmt_rc=$?
+# One invocation, both packages: a bare `cargo fmt` from src-tauri reaches only
+# qontinui-runner, not the relocated integration tests (FMT_PATHS above).
+cargo fmt -p qontinui-runner -p runner-repo-tests || fmt_rc=$?
 if [[ "$fmt_rc" -ne 0 ]]; then
   # Formatting never blocks (T2 above). A parse error fmt trips on is either in
   # the pushed code — clippy below reports it as a compile error — or in an
@@ -479,7 +486,7 @@ done
 to_stage=()
 while IFS= read -r -d '' _path; do
   [[ -n "${_was_dirty[$_path]+x}" ]] || to_stage+=("$_path")
-done < <(git -C "$ROOT" diff --name-only -z -- src-tauri 2>/dev/null)
+done < <(git -C "$ROOT" diff --name-only -z -- "${FMT_PATHS[@]}" 2>/dev/null)
 # The caller's dirty files fmt rewrote: same order on both sides, so compare
 # line by line. An unreadable hash on either side names the file (over-report).
 left_dirty=()
