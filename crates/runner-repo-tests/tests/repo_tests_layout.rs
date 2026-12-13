@@ -336,18 +336,110 @@ fn runner_bin_freshness_follows_the_bins_own_dep_info() {
 /// escapes, Windows separators, relative deps, and the trailing `dep:` rules.
 #[test]
 fn the_dep_info_parser_reads_cargos_shape() {
-    let base = Path::new("/ws");
-    let deps = common::parse_dep_info(
-        "D:/t/debug\\mock_claude_cli.exe: D:\\a\\src\\lib.rs src-tauri\\src\\x.rs /p/a\\ b.rs\n\nD:\\a\\src\\lib.rs:\n",
-        base,
-    )
-    .unwrap();
-    let shown: Vec<String> = deps.iter().map(|p| p.display().to_string()).collect();
-    assert_eq!(shown.len(), 3, "{shown:?}");
+    // Per platform, so each dep is an absolute path THERE, plus one relative.
+    let (base, abs, rel, spaced, spaced_want) = if cfg!(windows) {
+        (
+            r"D:\ws",
+            r"D:\a\src\lib.rs",
+            r"src-tauri\src\x.rs",
+            r"D:\p\a\ b.rs",
+            r"D:\p\a b.rs",
+        )
+    } else {
+        (
+            "/ws",
+            "/a/src/lib.rs",
+            "src-tauri/src/x.rs",
+            r"/p/a\ b.rs",
+            "/p/a b.rs",
+        )
+    };
+    let base = Path::new(base);
+    let want = vec![
+        PathBuf::from(abs),
+        base.join(rel),
+        PathBuf::from(spaced_want),
+    ];
     assert!(
-        shown[0].ends_with("lib.rs") && shown[0].contains("a"),
-        "{shown:?}"
+        want[1].starts_with(base),
+        "a relative dep resolves under the base"
     );
-    assert!(shown[2].ends_with("a b.rs"), "{shown:?}");
+
+    // One line, with the trailing per-dep rules cargo appends.
+    let one_line = format!("D:/t/debug/mock_claude_cli.exe: {abs} {rel} {spaced}\n\n{abs}:\n");
+    assert_eq!(common::parse_dep_info(&one_line, base).unwrap(), want);
+
+    // The same rule continued over lines with a trailing `\`: joined, not cut.
+    let continued =
+        format!("D:/t/debug/mock_claude_cli.exe: {abs} \\\n {rel} \\\n {spaced}\n\n{abs}:\n");
+    assert_eq!(common::parse_dep_info(&continued, base).unwrap(), want);
+
+    // A file ending mid-continuation is an error, never a shorter list.
+    let cut = format!("D:/t/debug/mock_claude_cli.exe: {abs} \\");
+    assert!(common::parse_dep_info(&cut, base).is_err());
     assert!(common::parse_dep_info("no rule here", base).is_err());
+}
+
+/// A directory listed in the dep-info (`src-tauri/capabilities`, `../dist`)
+/// counts as its newest FILE, recursively, as cargo scans it — not as the
+/// directory's own mtime.
+#[test]
+fn a_directory_dep_counts_as_its_newest_file() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nested = dir.path().join("a").join("b");
+    std::fs::create_dir_all(&nested).unwrap();
+    let deep = nested.join("deep.json");
+    std::fs::write(&deep, b"{}").unwrap();
+    let t = SystemTime::now() + Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&deep)
+        .and_then(|f| f.set_modified(t))
+        .unwrap();
+    assert_eq!(common::newest_mtime(dir.path()).unwrap(), Some(t));
+    assert_eq!(
+        common::newest_mtime(&dir.path().join("absent")).unwrap(),
+        None,
+        "a missing path is None (skipped), not an error"
+    );
+}
+
+/// The same checkout spelled through a link is not "another checkout".
+#[test]
+fn a_linked_spelling_of_this_tree_is_still_this_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("src")).unwrap();
+    std::fs::write(real.join("src").join("lib.rs"), b"x").unwrap();
+    let link = dir.path().join("link");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&real)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&real, &link).is_ok();
+    assert!(
+        made,
+        "could not create a link to exercise the canonical arm"
+    );
+    let dep = link.join("src").join("lib.rs");
+    assert!(
+        common::path_is_under(&dep, &real),
+        "a dep spelled through a link to this tree must count as this tree"
+    );
+    assert!(common::path_is_under(
+        &real.join("src").join("lib.rs"),
+        &real
+    ));
+    assert!(!common::path_is_under(&dep, &dir.path().join("elsewhere")));
+    // Remove the link by itself before the tempdir's recursive delete.
+    #[cfg(windows)]
+    std::fs::remove_dir(&link).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(&link).unwrap();
 }

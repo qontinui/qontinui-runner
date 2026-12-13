@@ -123,15 +123,35 @@ pub fn dep_info_path(bin: &Path, name: &str) -> PathBuf {
 }
 
 /// The dependency paths of a Makefile-style dep-info file, as cargo and rustc
-/// write it: `TARGET: DEP DEP …` on the first line, with a space inside a path
-/// escaped as `\ ` (a lone `\` is a Windows path separator, kept as is). The
+/// write it: `TARGET: DEP DEP …` as the first rule, with a space inside a path
+/// escaped as `\ ` (a lone `\` is a Windows path separator, kept as is). A
+/// rule continued onto the next line with a trailing `\` is joined first; a
+/// file that ends mid-continuation is an error, never a shorter list. The
 /// separator after TARGET is the first `: ` — a drive letter's colon is
 /// followed by a slash, never a space. A relative dep is relative to `base`.
 pub fn parse_dep_info(text: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
-    let first = text.lines().next().unwrap_or_default();
-    let (_, deps) = first
+    let mut rule = String::new();
+    let mut lines = text.lines();
+    loop {
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("the first rule never ends: {rule:?}"))?;
+        // A trailing `\` continues the rule — unless it is the `\` of an
+        // escaped space, which `lines()` cannot end on.
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                rule.push_str(head);
+                rule.push(' ');
+            }
+            None => {
+                rule.push_str(line);
+                break;
+            }
+        }
+    }
+    let (_, deps) = rule
         .split_once(": ")
-        .ok_or_else(|| format!("no `TARGET: DEPS` rule on the first line: {first:?}"))?;
+        .ok_or_else(|| format!("no `TARGET: DEPS` rule on the first line: {rule:?}"))?;
     let mut out = Vec::new();
     let mut current = String::new();
     let mut chars = deps.chars().peekable();
@@ -169,13 +189,66 @@ fn comparable(path: &Path) -> String {
     }
 }
 
+/// `path` canonicalized (links resolved), with Windows' `\\?\` verbatim
+/// prefix stripped so it compares with a plain spelling; `None` when it cannot
+/// be resolved.
+fn canonical(path: &Path) -> Option<String> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    let s = resolved.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    Some(comparable(Path::new(s)))
+}
+
+/// Whether `dep` lies under directory `tree`: lexically, or — so a symlinked
+/// and a real spelling of the same checkout are not read as two checkouts —
+/// after canonicalizing both.
+pub fn path_is_under(dep: &Path, tree: &Path) -> bool {
+    let with_slash = |s: String| s.trim_end_matches('/').to_string() + "/";
+    if comparable(dep).starts_with(&with_slash(comparable(tree))) {
+        return true;
+    }
+    match (canonical(dep), canonical(tree)) {
+        (Some(d), Some(t)) => d.starts_with(&with_slash(t)),
+        _ => false,
+    }
+}
+
+/// The newest modification time of `path`: its own for a file; for a
+/// directory, the newest of every FILE beneath it, recursively — cargo scans
+/// a directory dep that way, so the directory's own mtime (which moves when
+/// an entry is added or removed) is not what it rebuilds on. `Ok(None)` when
+/// `path` does not exist or a directory holds no file; any other error is
+/// returned, never skipped.
+pub fn newest_mtime(path: &Path) -> std::io::Result<Option<std::time::SystemTime>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return meta.modified().map(Some);
+    }
+    let mut newest = None;
+    for entry in std::fs::read_dir(path)? {
+        let child = newest_mtime(&entry?.path())?;
+        newest = newest.max(child);
+    }
+    Ok(newest)
+}
+
 /// `Err(message)` when runner bin `name` at `bin` cannot be shown to be a
 /// build of THIS tree's current source, naming [`build_command_for`] `name`:
-/// - its dep-info ([`dep_info_path`]) is missing or unreadable;
-/// - no file it was built from is under `tree_src` (the bin is a build of a
-///   different checkout — a peer worktree's, in a shared target dir);
-/// - a file it was built from is newer than the bin (a listed path that does
-///   not exist is skipped: see the loop).
+/// - its dep-info ([`dep_info_path`]) is missing, unreadable or unparseable;
+/// - no file it was built from is under `tree_src` ([`path_is_under`]): the
+///   bin is a build of a different checkout — a peer worktree's, in a shared
+///   target dir;
+/// - a file it was built from (for a directory, any file beneath it) is newer
+///   than the bin, or its mtime cannot be read.
+///
+/// A listed path that does NOT EXIST is skipped: build.rs names optional
+/// inputs with `rerun-if-changed` (`dist/build-id.txt` before a frontend
+/// build), and no rebuild makes those appear, so failing on one would be a
+/// failure the named rebuild could not clear. Only `NotFound` is skipped.
 ///
 /// Split out of [`runner_bin`] so `repo_tests_layout.rs` can exercise it on
 /// files it controls.
@@ -204,9 +277,7 @@ pub fn check_bin_fresh(name: &str, bin: &Path, tree_src: &Path) -> Result<(), St
             dep_info.display()
         ))
     })?;
-    let tree = comparable(tree_src);
-    let tree = tree.trim_end_matches('/').to_string() + "/";
-    if !deps.iter().any(|d| comparable(d).starts_with(&tree)) {
+    if !deps.iter().any(|d| path_is_under(d, tree_src)) {
         return Err(stale(format!(
             "none of the {} files it was built from is under {} — it is a build of another \
              checkout",
@@ -215,20 +286,13 @@ pub fn check_bin_fresh(name: &str, bin: &Path, tree_src: &Path) -> Result<(), St
         )));
     }
     for dep in &deps {
-        // A listed path that does not exist cannot be newer than the bin, and
-        // it is not always a deleted source: build.rs names optional inputs
-        // with `rerun-if-changed` (`dist/build-id.txt` before a frontend
-        // build), and no rebuild makes those appear. So it is skipped, never
-        // a failure the named rebuild could not clear.
-        let Ok(meta) = std::fs::metadata(dep) else {
-            continue;
-        };
-        let mtime = meta.modified().map_err(|e| {
+        let mtime = newest_mtime(dep).map_err(|e| {
             stale(format!(
                 "the mtime of {} cannot be read ({e})",
                 dep.display()
             ))
         })?;
+        let Some(mtime) = mtime else { continue };
         if mtime > bin_mtime {
             let behind = mtime
                 .duration_since(bin_mtime)
