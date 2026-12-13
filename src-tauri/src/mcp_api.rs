@@ -16924,6 +16924,9 @@ mod self_id_chain_tests {
     /// the stale id as unplaced and forward it over the single candidate.
     #[test]
     fn the_workdir_leg_snapshot_keeps_the_closed_row_a_stale_assertion_names() {
+        // Reaches the workspace-root resolver through settings; hold the
+        // ambient fixture so that read never targets a peer's config dir.
+        let _amb = crate::test_env::isolated_ambient();
         let dir = tempfile::tempdir().unwrap();
         let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
             dir.path().join("terminal-sessions.json"),
@@ -16976,6 +16979,9 @@ mod self_id_chain_tests {
     /// whose snapshot dropped the closed row would forward the stale id.
     #[test]
     fn the_terminal_leg_snapshot_keeps_the_closed_row_a_stale_assertion_names() {
+        // Reaches the workspace-root resolver through settings; hold the
+        // ambient fixture so that read never targets a peer's config dir.
+        let _amb = crate::test_env::isolated_ambient();
         let dir = tempfile::tempdir().unwrap();
         let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
             dir.path().join("terminal-sessions.json"),
@@ -17028,6 +17034,9 @@ mod self_id_chain_tests {
     /// stale id was forwarded as unrecorded.
     #[test]
     fn a_poisoned_store_withholds_every_assertion_on_both_legs() {
+        // The workdir leg resolves the workspace root through settings; hold
+        // the ambient fixture so that read never targets a peer's config dir.
+        let _amb = crate::test_env::isolated_ambient();
         let dir = tempfile::tempdir().unwrap();
         let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
             dir.path().join("terminal-sessions.json"),
