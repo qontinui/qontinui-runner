@@ -56,24 +56,36 @@ fn precedence_from_value(value: &serde_json::Value) -> Option<Precedence> {
     })
 }
 
-/// The rank a row launches in: the row's own block when it carries a rank,
-/// else its payload's.
+/// The ONE block a row's precedence is read from: the row's own when it
+/// carries a rank, else its payload's when that does, else whichever block is
+/// present (row first). Rank and class are both read from this block, so a
+/// row never launches on one block's rank while logging another's class.
+fn effective_block<'a>(
+    row: Option<&'a Precedence>,
+    payload: Option<&'a Precedence>,
+) -> Option<&'a Precedence> {
+    let ranked = |p: &&Precedence| p.rank.is_some();
+    row.filter(ranked)
+        .or_else(|| payload.filter(ranked))
+        .or(row)
+        .or(payload)
+}
+
+/// The rank a row launches in, from [`effective_block`].
 pub(super) fn effective_rank(
     row: Option<&Precedence>,
     payload: Option<&Precedence>,
 ) -> Option<u32> {
-    row.and_then(|p| p.rank)
-        .or_else(|| payload.and_then(|p| p.rank))
+    effective_block(row, payload).and_then(|p| p.rank)
 }
 
 /// The class shown beside a rank in the pass's log line, from the same block
-/// the rank came from where it has one.
+/// [`effective_rank`] read.
 pub(super) fn effective_class<'a>(
     row: Option<&'a Precedence>,
     payload: Option<&'a Precedence>,
 ) -> Option<&'a str> {
-    row.and_then(|p| p.class.as_deref())
-        .or_else(|| payload.and_then(|p| p.class.as_deref()))
+    effective_block(row, payload).and_then(|p| p.class.as_deref())
 }
 
 /// Order `rows` (given in today's order) by `rank`: ranked rows first, lower
@@ -153,6 +165,36 @@ mod tests {
             Some(9)
         );
         assert_eq!(effective_rank(None, None), None);
+    }
+
+    /// Class comes from the block the rank came from: a row block carrying a
+    /// class but no rank does not lend its class to the payload's rank.
+    ///
+    /// Mutant killed: pick the class independently of the rank.
+    #[test]
+    fn rank_and_class_come_from_one_block() {
+        let block = |class: &str, rank: Option<u32>| Precedence {
+            class: Some(class.to_string()),
+            rank,
+            reason: None,
+        };
+        let row = block("ordinary", None);
+        let payload = block("merge", Some(0));
+        assert_eq!(effective_rank(Some(&row), Some(&payload)), Some(0));
+        assert_eq!(effective_class(Some(&row), Some(&payload)), Some("merge"));
+        let ranked_row = block("ordinary", Some(5));
+        assert_eq!(effective_rank(Some(&ranked_row), Some(&payload)), Some(5));
+        assert_eq!(
+            effective_class(Some(&ranked_row), Some(&payload)),
+            Some("ordinary")
+        );
+        // No rank anywhere: the row's class is still shown.
+        let unranked = block("merge", None);
+        assert_eq!(
+            effective_class(Some(&row), Some(&unranked)),
+            Some("ordinary")
+        );
+        assert_eq!(effective_class(None, Some(&unranked)), Some("merge"));
     }
 
     /// Ranked first in rank order, ties and unranked rows in arrival order.

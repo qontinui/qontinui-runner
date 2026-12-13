@@ -2443,7 +2443,25 @@ fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery, ack_spooled:
     // delivery of a launch whose agent is RUNNING re-sends `consumed`, so a
     // lost ack is healed by the next replay pass rather than re-listed.
     let agent_id = payload.agent_id;
-    let outcome = deliver_launch(payload, delivery, ack_spooled, start_launch_task);
+    // Machine-load ADMISSION for a pending-list pass row is taken HERE,
+    // synchronously and in the pass's order: the pass delivers its rows in
+    // coord's precedence order, and only an admission taken in that order —
+    // reserving its projected-cost unit before the next row is judged — lets
+    // the lowest rank win the headroom (plan
+    // `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+    // Phase 4). A live WS frame has no order to keep, so it is NOT admitted
+    // here: the WS pump must not run the load reads inline, and its task admits
+    // itself, as it always has. A duplicate delivery's admission is dropped
+    // unused, which releases its unit.
+    let pre_admission = (delivery == LaunchDelivery::PendingReplay).then(|| {
+        admit_launch(
+            &live_terminal_predicate(),
+            &crate::resource_guard::AdmissionReading::live,
+        )
+    });
+    let outcome = deliver_launch(payload, delivery, ack_spooled, move |payload, stop| {
+        start_launch_task(payload, stop, pre_admission)
+    });
     if outcome == LaunchDeliveryOutcome::Running {
         // One live attempt and no spool: the start already settled (and, if it
         // had to, spooled) this ack; this only shortcuts a lost one.
@@ -2464,24 +2482,21 @@ fn spawn_live_launch(payload: LaunchPayload) {
     spawn_run_task(payload, LaunchDelivery::LiveFrame, ack_spooled);
 }
 
-/// The run task for a launch [`deliver_launch`] registered: admit under
-/// machine load (synchronously, at delivery), authorize (holding through a
-/// drain), ack `consumed`, run.
-fn start_launch_task(payload: LaunchPayload, stop_registration: LaunchStop) {
+/// The run task for a launch [`deliver_launch`] registered: authorize
+/// (holding through a drain), admit under machine load, ack `consumed`, run.
+///
+/// `pre_admission` is the admission a pending-list pass took in rank order
+/// ([`spawn_run_task`]); `None` (a live frame) admits inside the task. Either
+/// way it is ACTED on after the registry authorization, so a registry refusal
+/// is still the one reported when both refuse.
+fn start_launch_task(
+    payload: LaunchPayload,
+    stop_registration: LaunchStop,
+    pre_admission: Option<Result<AnchorReservation, String>>,
+) {
     let agent_id = payload.agent_id;
     let stop = stop_registration.cancel.clone();
-    // Machine-load ADMISSION, taken here and synchronously, before the task is
-    // spawned: a pending-list pass delivers its rows in coord's precedence
-    // order, and only an admission taken in that order — reserving its
-    // projected-cost unit before the next row is judged — lets the lowest rank
-    // win the headroom (plan
-    // `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
-    // Phase 4). Acted on inside the task, AFTER the registry authorization, so
-    // a registry refusal is still the one reported when both refuse.
-    let admitted_at_delivery = std::sync::Mutex::new(Some(admit_launch(
-        &live_terminal_predicate(),
-        &crate::resource_guard::AdmissionReading::live,
-    )));
+    let admitted_at_delivery = std::sync::Mutex::new(pre_admission);
     tokio::spawn(async move {
         // Owned by the task: its drop removes the stop entry on every exit
         // route below, a panic unwinding the task included.
@@ -4414,6 +4429,15 @@ struct ContinuationRegistry {
     /// The account-migration hop's permit is NOT counted: that session's
     /// `claude` is already running and already in the readings.
     ///
+    /// **Launches hold units too** (plan
+    /// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+    /// Phase 4): a coord agent launch [`admit_launch`] admits reserves one
+    /// ([`AnchorReservation::spawn_unit`]) until its agent STARTS
+    /// ([`settle_launch_spawn_unit`], at the Claude spawn and before the ACP
+    /// run) or the launch ends unstarted. So a pass that mixes continuations
+    /// and launches charges every admitted, not-yet-running row of either kind,
+    /// in the order the rows were admitted.
+    ///
     /// **Residual, stated.** The unit settles when the session REGISTERS
     /// (its transcript exists), not when the readings have caught up with its
     /// memory and threads: a freshly started `claude` is well under
@@ -5319,6 +5343,41 @@ fn admit_continuation(payload: &GateContinuationPayload) -> (ContinuationGuard, 
     )
 }
 
+/// [`admit_continuation`] for [`dispatch_gate_continuation`]'s in-order
+/// admission, or `None` when [`run_gate_continuation_inner`] will leave the
+/// row before its Step 1 anyway: a payload for another device (its Step 0),
+/// or a presentation runtime still booting (its Step 0b). Both are cheap,
+/// synchronous reads, so a row that is about to be skipped or deferred never
+/// takes, and briefly holds, a projected-cost unit and an anchor that a
+/// lower-ranked row in the same pass could have used.
+fn admit_continuation_in_order(
+    payload: &GateContinuationPayload,
+    device_id: uuid::Uuid,
+    consume_target: ConsumeTarget,
+) -> Option<(ContinuationGuard, AnchorReservation)> {
+    if payload.target_device_id != device_id
+        || continuation_runtime_booting(&payload.presentation, consume_target)
+    {
+        return None;
+    }
+    Some(admit_continuation(payload))
+}
+
+/// Step 0b's predicate: a re-deliverable continuation (not the legacy
+/// `ConsumeTarget::None`) whose presentation runtime is still booting.
+fn continuation_runtime_booting(
+    presentation: &Presentation,
+    consume_target: ConsumeTarget,
+) -> bool {
+    !matches!(consume_target, ConsumeTarget::None)
+        && presentation_runtime_verdict(
+            presentation,
+            crate::tauri_app_handle::runtime_ready(),
+            continuation_runtime_age(),
+            presentation_boot_grace(),
+        ) == PresentationRuntime::Booting
+}
+
 /// The `/health` `spawnAdmission` block: what unattended admission would decide
 /// RIGHT NOW, and from which readings — so "why was this continuation
 /// deferred?" is answerable from data on the box, not only from the stamp a
@@ -5328,6 +5387,11 @@ fn admit_continuation(payload: &GateContinuationPayload) -> (ContinuationGuard, 
 /// [`crate::resource_guard::probe_for_spawn`] gates on, so the route and the gate
 /// cannot compute different verdicts. It writes no shadowed-lane log, so a
 /// polled route costs nothing beyond the (memoized) readings.
+///
+/// Its projection charges every reserved unit — admitted continuations not
+/// yet registered, and admitted coord agent launches whose agent has not yet
+/// started ([`admit_launch`]) — so a launch and a continuation admitted in the
+/// same pass are both visible here before either `claude` runs.
 pub(crate) fn spawn_admission_health_json() -> serde_json::Value {
     let lanes = crate::resource_guard::lane_verdicts();
     let (live, reserved) = {
@@ -5342,7 +5406,7 @@ pub(crate) fn spawn_admission_health_json() -> serde_json::Value {
     )
 }
 
-/// Admitted, not-yet-running continuations — the pending charge
+/// Admitted, not-yet-running continuations AND launches — the pending charge
 /// [`admit_launch`] applies — for the launch capacity the host-lane sample
 /// publishes ([`crate::launch_capacity::live_with_memory`]).
 pub(crate) fn reserved_spawns_now() -> usize {
@@ -5365,7 +5429,8 @@ fn verdict_word(gate: &crate::resource_guard::SpawnGate) -> &'static str {
 /// which is exactly the fail-open verdict the gate applies.
 ///
 /// `verdict` / `deferStamp` are the PROJECTED composed verdict — the readings
-/// with `reserved_spawns` admitted, not-yet-running continuations charged at
+/// with `reserved_spawns` admitted, not-yet-running continuations and coord
+/// agent launches (a launch's unit settles when its agent starts) charged at
 /// `cost` — so the route says what the next admission would decide, exactly as
 /// [`evaluate_continuation_guard`] would. The per-lane `verdict`s stay the
 /// raw readings' own.
@@ -6849,19 +6914,14 @@ async fn dispatch_gate_continuation(
         // and only an admission taken in that order (with its projected-cost
         // unit reserved before the next row is judged) lets the lowest rank
         // win the headroom. The verdict and its permit travel into the task.
-        let admission = admit_continuation(&payload);
+        let target = ConsumeTarget::Gate(gate_id, attempt);
+        let admission = admit_continuation_in_order(&payload, device_id, target);
         // One task owns the whole claim → spawn → outcome handshake. The #469
         // local guards are applied FIRST inside `run_gate_continuation_inner`,
         // then the consume-CLAIM is awaited (contract item 4: claim only after
         // the local cap passes), then spawn-or-skip, then the outcome POST.
         tokio::spawn(async move {
-            if let Err(e) = run_gate_continuation_inner(
-                payload,
-                device_id,
-                ConsumeTarget::Gate(gate_id, attempt),
-                Some(admission),
-            )
-            .await
+            if let Err(e) = run_gate_continuation_inner(payload, device_id, target, admission).await
             {
                 error!("agent_runtime: run_gate_continuation (gate_id={gate_id}) failed: {e:#}");
                 // An errored run is no longer in-flight. Release its in-process
@@ -6898,15 +6958,10 @@ async fn dispatch_gate_continuation(
         // reconnect = at-least-once).
         //
         // Admitted here, synchronously, for the reason the gate arm gives.
-        let admission = admit_continuation(&payload);
+        let target = ConsumeTarget::Dispatch(dispatch_id);
+        let admission = admit_continuation_in_order(&payload, device_id, target);
         tokio::spawn(async move {
-            if let Err(e) = run_gate_continuation_inner(
-                payload,
-                device_id,
-                ConsumeTarget::Dispatch(dispatch_id),
-                Some(admission),
-            )
-            .await
+            if let Err(e) = run_gate_continuation_inner(payload, device_id, target, admission).await
             {
                 error!(
                     "agent_runtime: run_gate_continuation (dispatch_id={dispatch_id}) failed: {e:#}"
@@ -7198,8 +7253,11 @@ impl ReplayTrigger {
 /// Admission runs in the merged order, synchronously in this pass: a
 /// continuation's guard ([`evaluate_continuation_guard`]) inside
 /// [`dispatch_gate_continuation`] and a launch's ([`admit_launch`]) inside
-/// [`start_launch_task`], each before its task is spawned and each reserving a
-/// projected-cost unit when it admits. So with headroom for one, the
+/// [`spawn_run_task`], each before its task is spawned and each reserving a
+/// projected-cost unit when it admits. (A live WS launch frame is admitted
+/// inside its own task instead, so the WS pump runs no load reads; a
+/// continuation addressed to another device, or one whose presentation
+/// runtime is still booting, takes no admission at all.) So with headroom for one, the
 /// lowest-ranked row is the one admitted, whichever list it came from (plan
 /// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
 /// Phase 4). Rows from an older coord carry no rank and keep today's order:
@@ -7208,6 +7266,17 @@ impl ReplayTrigger {
 /// Each pull, and each row, notes a step on [`PENDING_REPLAY`], so the
 /// backstop's wedge decision reads a long pass that is still stepping as
 /// slow, not stuck.
+///
+/// **Accepted residuals, stated** (review of Phase 4, findings A4 and A7):
+/// - A4: a launch's admission is decided on the readings at DELIVERY, then
+///   acted on after the task's boot-read and drain-authorization awaits, so
+///   the reading it rests on can be stale by then. The unit it reserved is
+///   what keeps a burst bounded meanwhile; a launch held through a drain drops
+///   its delivery-time admission and re-admits when the hold lifts.
+/// - A7: the `DeferredLaunch` pressure observation is recorded where
+///   [`admit_launch`] refuses, at admission, so it is written even when the
+///   registry authorization then refuses the same launch and that refusal is
+///   the one reported to coord.
 async fn pending_list_pass(device_id: uuid::Uuid) {
     let continuations = fetch_pending_continuations(device_id).await;
     PENDING_REPLAY.note_progress();
@@ -9285,6 +9354,11 @@ async fn run_gate_continuation_inner(
     // continuation whose spawn then fails is never re-driven. Placed before the
     // guards so anchor dedupe runs against the real terminal registry once it
     // exists. `Absent` (no runtime long past boot) proceeds unchanged.
+    //
+    // A delivery through `dispatch_gate_continuation` has already read this
+    // predicate (and Step 0's) in `admit_continuation_in_order`, and took no
+    // admission when either holds; the check here is still the one that
+    // defers, so the row is left pending exactly as before.
     let runtime_age = continuation_runtime_age();
     if !matches!(consume_target, ConsumeTarget::None)
         && presentation_runtime_verdict(
@@ -14856,6 +14930,10 @@ async fn run_agent_subprocess(
         // An ACP spawn runs ONCE under the ACP arm: no Claude session pin, no
         // restart loop (a partially-run agent session is not safely replayable).
         if let Some(agent) = acp_agent.as_ref() {
+            // The ACP run starts here and spans the whole agent run, which the
+            // readings then see: give its admission's projected-cost unit back
+            // now (see `admit_launch`), or it is charged twice until the end.
+            settle_launch_spawn_unit(payload.agent_id);
             match acp_continuation::run_agent_spawn_acp(
                 payload.agent_id,
                 &primary_wt,
@@ -28158,33 +28236,100 @@ mod tests {
         let prod = replay_prod_source();
         let dispatch = replay_prod_fn_body(prod, "async fn dispatch_gate_continuation(");
         for (arm, target) in [
-            ("gate", "ConsumeTarget::Gate(gate_id, attempt),"),
-            ("dispatch", "ConsumeTarget::Dispatch(dispatch_id),"),
+            (
+                "gate",
+                "let target = ConsumeTarget::Gate(gate_id, attempt);",
+            ),
+            (
+                "dispatch",
+                "let target = ConsumeTarget::Dispatch(dispatch_id);",
+            ),
         ] {
-            let at = dispatch
+            let decl = dispatch
                 .find(target)
-                .unwrap_or_else(|| panic!("the {arm} arm runs the continuation"));
-            let head = dispatch.get(..at).expect("char boundary");
-            let spawn = head.rfind("tokio::spawn(async move {").expect("spawned");
-            let admit = head
-                .rfind("let admission = admit_continuation(&payload);")
+                .unwrap_or_else(|| panic!("the {arm} arm names its target"));
+            let tail = dispatch.get(decl..).expect("char boundary");
+            let admit = tail
+                .find("let admission = admit_continuation_in_order(&payload, device_id, target);")
                 .unwrap_or_else(|| panic!("the {arm} arm admits"));
+            let spawn = tail
+                .find("tokio::spawn(async move {")
+                .unwrap_or_else(|| panic!("the {arm} arm spawns"));
             assert!(admit < spawn, "the {arm} arm admits before it spawns");
-            assert!(
-                dispatch
-                    .get(at + target.len()..)
-                    .expect("char boundary")
-                    .trim_start()
-                    .starts_with("Some(admission),"),
-                "the {arm} arm hands its admission to the task"
-            );
+            let handed = tail
+                .find("run_gate_continuation_inner(payload, device_id, target, admission)")
+                .unwrap_or_else(|| panic!("the {arm} arm hands its admission to the task"));
+            assert!(spawn < handed);
         }
+        // Steps 0 and 0b are read before admission: a row about to be
+        // skipped or deferred takes no unit.
+        let in_order = replay_prod_fn_body(prod, "fn admit_continuation_in_order(");
+        let device = in_order
+            .find("payload.target_device_id != device_id")
+            .expect("step 0 read");
+        let booting = in_order
+            .find("continuation_runtime_booting(")
+            .expect("step 0b read");
+        let admit = in_order
+            .find("admit_continuation(payload)")
+            .expect("admits");
+        assert!(device < admit && booting < admit);
+        // A pass row's launch is admitted before `deliver_launch` starts its
+        // task; a live frame is not (the WS pump runs no load reads inline).
+        let run = replay_prod_fn_body(prod, "fn spawn_run_task(");
+        let admit = run.find("admit_launch(").expect("a pass row is admitted");
+        let deliver = run.find("deliver_launch(").expect("delivered");
+        assert!(
+            admit < deliver,
+            "a pass row is admitted before its task starts"
+        );
+        let gate = run
+            .get(..admit)
+            .expect("char boundary")
+            .rfind("(delivery == LaunchDelivery::PendingReplay).then(")
+            .expect("only a pass row is admitted up front");
+        assert!(gate < admit);
+        let live = replay_prod_fn_body(prod, "fn spawn_live_launch(");
+        assert!(
+            !live.contains("admit_launch("),
+            "the WS pump does not admit"
+        );
+        // The task's own admission is the fallback a live frame takes.
         let launch = replay_prod_fn_body(prod, "fn start_launch_task(");
         let spawn = launch.find("tokio::spawn(async move {").expect("spawned");
-        let admit = launch.find("admit_launch(").expect("admits");
-        assert!(
-            admit < spawn,
-            "a launch is admitted before its task is spawned"
+        let fallback = launch
+            .find("admission.unwrap_or_else(|| {")
+            .or_else(|| launch.find("admission.unwrap_or_else(||"))
+            .expect("a live frame admits inside its task");
+        assert!(spawn < fallback, "the fallback admission runs in the task");
+    }
+
+    /// An ACP launch gives its admission's unit back before its run starts,
+    /// as the Claude arm does at its spawn: the ACP run spans the whole agent
+    /// run, so a unit still held through it would charge the launch twice
+    /// (the unit plus the readings) until the run ends.
+    ///
+    /// Mutant killed: drop the ACP arm's settle (the original Phase 4 shape).
+    #[test]
+    fn an_acp_launch_settles_its_unit_before_its_run() {
+        let prod = replay_prod_source();
+        let run = replay_prod_fn_body(prod, "async fn run_agent_subprocess(");
+        let arm = run
+            .find("if let Some(agent) = acp_agent.as_ref() {")
+            .expect("the ACP arm");
+        let tail = run.get(arm..).expect("char boundary");
+        let settle = tail
+            .find("settle_launch_spawn_unit(payload.agent_id);")
+            .expect("the ACP arm settles the unit");
+        let acp = tail
+            .find("acp_continuation::run_agent_spawn_acp(")
+            .expect("the ACP run");
+        assert!(settle < acp, "the unit is settled before the ACP run");
+        assert_eq!(
+            run.matches("settle_launch_spawn_unit(payload.agent_id);")
+                .count(),
+            2,
+            "both the Claude spawn and the ACP run settle"
         );
     }
 
