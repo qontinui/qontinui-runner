@@ -2592,7 +2592,9 @@ async fn health(
         // with a sibling terminal's session) — and the WORKDIR leg's:
         // `no_lifecycle_record` / `record_unregistered` /
         // `record_anchor_not_uuid` / `ambiguous_workdir` /
-        // `resolver_state_missing`. `recent_misses` carries a bounded
+        // `resolver_state_missing`; and `resolver_store_unreadable`, which
+        // BOTH legs emit when the lifecycle store's lock is poisoned (should
+        // read 0). `recent_misses` carries a bounded
         // sample (proxy workdir + the record dirs on hand) so a
         // `no_lifecycle_record` verdict can be told apart from a
         // wrong-granularity one.
@@ -3377,6 +3379,17 @@ pub(crate) enum SelfIdOutcome {
     /// there would name a SIBLING terminal, not the caller. See
     /// [`caller_chain_after_workdir_lookup`].
     AmbiguousTaskRunWorkdir,
+    /// The lifecycle store is present but UNREADABLE (its lock is poisoned),
+    /// so a resolver leg could not take its snapshot. Refused with no header:
+    /// the legs forward a client-asserted id only when no record contradicts
+    /// it, and an unreadable store cannot say whether one does. Before this
+    /// arm the poisoned read answered an empty snapshot, the assertion read
+    /// as unrecorded, and a stale id was forwarded unchecked (plan
+    /// `2026-12-13-a-poisoned-session-store-lock-lets-the-caller-session-resolver-forward-an-unchecked-assertion`).
+    /// Emitted by BOTH legs, like [`Self::ResolverStateMissing`], and for the
+    /// same reason not in [`TERMINAL_LEG_OUTCOMES`]. Should read **0**: a
+    /// poisoned lock takes a panic while the store lock is held.
+    ResolverStoreUnreadable,
 }
 
 impl SelfIdOutcome {
@@ -3412,6 +3425,7 @@ impl SelfIdOutcome {
                 "injected_via_client_assertion_over_single_candidate"
             }
             Self::AmbiguousTaskRunWorkdir => "ambiguous_task_run_workdir",
+            Self::ResolverStoreUnreadable => "resolver_store_unreadable",
         }
     }
 
@@ -3458,12 +3472,13 @@ impl SelfIdOutcome {
             Self::InjectedViaClientAssertionUnrecordedWorkdir => 21,
             Self::InjectedViaClientAssertionOverSingleCandidate => 22,
             Self::AmbiguousTaskRunWorkdir => 23,
+            Self::ResolverStoreUnreadable => 24,
         }
     }
 
     /// Every outcome, in counter-slot order — `ALL[i].index() == i`, asserted
     /// in the tests so the two orderings cannot drift.
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Injected,
         Self::InjectedViaTerminal,
         Self::InjectedViaLifecycle,
@@ -3488,13 +3503,14 @@ impl SelfIdOutcome {
         Self::InjectedViaClientAssertionUnrecordedWorkdir,
         Self::InjectedViaClientAssertionOverSingleCandidate,
         Self::AmbiguousTaskRunWorkdir,
+        Self::ResolverStoreUnreadable,
     ];
 }
 
 /// Per-outcome counters, indexed by [`SelfIdOutcome::index`] (which is the
 /// declaration order of [`SelfIdOutcome::ALL`]).
-fn self_id_counters() -> &'static [std::sync::atomic::AtomicU64; 24] {
-    static COUNTERS: std::sync::OnceLock<[std::sync::atomic::AtomicU64; 24]> =
+fn self_id_counters() -> &'static [std::sync::atomic::AtomicU64; 25] {
+    static COUNTERS: std::sync::OnceLock<[std::sync::atomic::AtomicU64; 25]> =
         std::sync::OnceLock::new();
     COUNTERS.get_or_init(Default::default)
 }
@@ -3707,6 +3723,8 @@ fn terminal_leg_no_terminal_counter() -> &'static std::sync::atomic::AtomicU64 {
 /// though leg 1 can emit it: the lifecycle leg emits it too, so counting it as
 /// leg-1 engagement would let a store-wiring fault on the OTHER leg report
 /// this one as healthy — the exact false-calm this surface exists to prevent.
+/// [`SelfIdOutcome::ResolverStoreUnreadable`] (a poisoned store) is left out
+/// for the same reason: both legs emit it.
 ///
 /// The two client-pick outcomes here are the TERMINAL-keyed ones only; their
 /// workdir twins are leg 3's, and a shared variant would have put leg 1 back
@@ -4471,7 +4489,11 @@ fn terminal_leg_in(
     terminal_id: &str,
     client_asserted: Option<uuid::Uuid>,
 ) -> (Option<uuid::Uuid>, SelfIdOutcome) {
-    let records = resolver_snapshot(store, client_asserted);
+    let Ok(records) = resolver_snapshot(store, client_asserted) else {
+        // Final, like every known-terminal verdict: no fallthrough to the
+        // workdir chain, and the assertion is not consulted.
+        return (None, SelfIdOutcome::ResolverStoreUnreadable);
+    };
     settle_terminal_leg(&records, terminal_id, client_asserted)
 }
 
@@ -4652,7 +4674,11 @@ fn lifecycle_leg_in(
     workdir: &str,
     client_asserted: Option<uuid::Uuid>,
 ) -> (Option<uuid::Uuid>, SelfIdOutcome) {
-    let all = resolver_snapshot(store, client_asserted);
+    let Ok(all) = resolver_snapshot(store, client_asserted) else {
+        // No records to census, so no `recent_misses` sample — the same
+        // shape as `ResolverStateMissing`.
+        return (None, SelfIdOutcome::ResolverStoreUnreadable);
+    };
     let records = open_only(&all);
     let target_canon = std::fs::canonicalize(workdir).ok();
     // The CENSUSED form: the selector already counts the funnel on its way to
@@ -4737,11 +4763,20 @@ fn anchor_as_caller_session(claude_session_id: &str) -> Option<uuid::Uuid> {
 /// A resolver leg's one store snapshot per request: the records
 /// [`resolver_retains`] keeps, cloned under the store lock. Both legs take it
 /// here ([`terminal_leg_in`], [`lifecycle_leg_in`]).
+///
+/// CHECKED: an unreadable store (a poisoned lock) is `Err`, never an empty
+/// snapshot. An empty snapshot contradicts no assertion, so it would let a
+/// leg forward the client's id — a stale one included — as unrecorded; each
+/// leg answers `Err` with [`SelfIdOutcome::ResolverStoreUnreadable`] and no
+/// header instead.
 fn resolver_snapshot(
     store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
     client_asserted: Option<uuid::Uuid>,
-) -> Vec<crate::session::session_lifecycle_store::TerminalSessionRecord> {
-    store.records_where(|rec| resolver_retains(rec, client_asserted))
+) -> Result<
+    Vec<crate::session::session_lifecycle_store::TerminalSessionRecord>,
+    crate::session::session_lifecycle_store::RegistryUnavailable,
+> {
+    store.records_where_checked(|rec| resolver_retains(rec, client_asserted))
 }
 
 /// Whether a resolver leg's snapshot keeps `rec` ([`resolver_snapshot`]). It
@@ -15075,8 +15110,9 @@ mod self_id_chain_tests {
         // `client_pick_not_candidate_*`); +2 for the uncontradicted-assertion
         // arm, one per leg (`injected_via_client_assertion_unrecorded_*`); +1
         // for the single-candidate override split out of the workdir one; +1
-        // for the primary chain's ambiguous task-run workdir.
-        assert_eq!(SelfIdOutcome::ALL.len(), 24);
+        // for the primary chain's ambiguous task-run workdir; +1 for an
+        // unreadable (poisoned) lifecycle store.
+        assert_eq!(SelfIdOutcome::ALL.len(), 25);
     }
 
     /// FIX 5: the counter slot is a compiler-checked `match`, not a search of
@@ -16810,6 +16846,7 @@ mod self_id_chain_tests {
         // is cloned only when B is the asserted id.
         let snapshot_ids = |asserted: Option<uuid::Uuid>| -> Vec<String> {
             let mut ids: Vec<String> = super::resolver_snapshot(&store, asserted)
+                .unwrap()
                 .into_iter()
                 .map(|r| r.claude_session_id)
                 .collect();
@@ -16885,6 +16922,59 @@ mod self_id_chain_tests {
             super::terminal_leg_in(&store, "term-2", Some(uuid_of(ANCHOR_B))),
             (None, SelfIdOutcome::TerminalRecordMissing)
         );
+    }
+
+    /// Both legs on an UNREADABLE store (a poisoned lock): no caller-session
+    /// id is forwarded — not the stale (`Superseded`) one the store's closed
+    /// row names, and not an id no record names either, since an unreadable
+    /// store cannot say whether a record contradicts it — and the verdict is
+    /// the typed `resolver_store_unreadable`. Before the checked snapshot the
+    /// poisoned read was an empty snapshot, which contradicts nothing, so the
+    /// stale id was forwarded as unrecorded.
+    #[test]
+    fn a_poisoned_store_withholds_every_assertion_on_both_legs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+            dir.path().join("terminal-sessions.json"),
+        )
+        .unwrap();
+        let workdir = dir.path().to_string_lossy().into_owned();
+        // B is this terminal's and this workdir's PREVIOUS session.
+        let mut prev = rec(ANCHOR_B, Some(&workdir), 100);
+        prev.terminal_id = "term-1".to_string();
+        store.record_open(prev);
+        store.record_close(ANCHOR_B, "pty-exit");
+
+        // Readable: the stale id is refused on both legs (the guard this arm
+        // must not lose to a poisoned lock).
+        assert_eq!(
+            super::terminal_leg_in(&store, "term-1", Some(uuid_of(ANCHOR_B))).0,
+            None
+        );
+        assert_eq!(
+            super::lifecycle_leg_in(&store, &workdir, Some(uuid_of(ANCHOR_B))).0,
+            None
+        );
+
+        store.poison_for_test();
+
+        for asserted in [Some(uuid_of(ANCHOR_B)), Some(uuid_of(ANCHOR_D)), None] {
+            let terminal = super::terminal_leg_in(&store, "term-1", asserted);
+            assert_eq!(
+                terminal.0, None,
+                "terminal leg forwarded {asserted:?} from an unreadable store"
+            );
+            let lifecycle = super::lifecycle_leg_in(&store, &workdir, asserted);
+            assert_eq!(
+                lifecycle.0, None,
+                "workdir leg forwarded {asserted:?} from an unreadable store"
+            );
+            assert_eq!(terminal.1, SelfIdOutcome::ResolverStoreUnreadable);
+            assert_eq!(lifecycle.1, SelfIdOutcome::ResolverStoreUnreadable);
+        }
+        assert!(super::resolver_snapshot(&store, Some(uuid_of(ANCHOR_B))).is_err());
+        // Emitted by both legs, so not counted as leg-1 engagement.
+        assert!(!TERMINAL_LEG_OUTCOMES.contains(&SelfIdOutcome::ResolverStoreUnreadable));
     }
 
     /// The same guard on leg 1: a terminal's PREVIOUS session (its closed
@@ -17029,10 +17119,16 @@ mod self_id_chain_tests {
                 "injected_via_client_assertion_unrecorded_terminal",
             ]
         );
-        assert!(
-            !TERMINAL_LEG_OUTCOMES.contains(&SelfIdOutcome::ResolverStateMissing),
-            "shared with the lifecycle leg — counting it would be false calm"
-        );
+        for shared in [
+            SelfIdOutcome::ResolverStateMissing,
+            SelfIdOutcome::ResolverStoreUnreadable,
+        ] {
+            assert!(
+                !TERMINAL_LEG_OUTCOMES.contains(&shared),
+                "`{}` is shared with the lifecycle leg — counting it would be false calm",
+                shared.label()
+            );
+        }
         // The client-pick outcomes are leg-keyed for the same reason: a
         // settled TERMINAL ambiguity is leg-1 engagement and must count as
         // such, while the workdir twins belong to leg 3 and must not.
