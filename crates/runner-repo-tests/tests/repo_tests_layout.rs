@@ -5,8 +5,8 @@
 //!
 //! 1. `the_runner_package_has_no_integration_tests` — while the
 //!    `qontinui-runner` package has ANY integration test target, cargo builds
-//!    its non-test bins for `cargo test --no-run`, which is the ~13 min
-//!    (ubuntu) / ~18 min (windows) compile the move removed. A `.rs` file put
+//!    its non-test bins for `cargo test --no-run` — the compile the move
+//!    removed. A `.rs` file put
 //!    back under `src-tauri/tests/`, or a `[[test]]` table added to
 //!    `src-tauri/Cargo.toml`, brings it back silently: the build still goes
 //!    green, only slower. This test makes it red instead.
@@ -45,8 +45,8 @@ fn the_runner_package_has_no_integration_tests() {
     assert!(
         stray.is_empty(),
         "src-tauri/tests/ holds .rs files again: {:?}. While the qontinui-runner package has \
-         any integration test, `cargo test --no-run` compiles and links its non-test bins too \
-         (~13 min ubuntu, ~18 min windows). Put the test in crates/runner-repo-tests/tests/ \
+         any integration test, `cargo test --no-run` compiles and links its non-test bins too. \
+         Put the test in crates/runner-repo-tests/tests/ \
          and root its paths with `mod common;` (plan \
          2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).",
         stray
@@ -239,4 +239,70 @@ fn the_cwd_detector_catches_what_it_names() {
     ] {
         assert!(cwd_relative_reads(ok).is_empty(), "false positive: {ok}");
     }
+}
+
+/// `common::runner_bin` must FAIL on a bin older than the runner source — a
+/// stale bin left in a shared target dir by an earlier build, or by a peer
+/// worktree, would otherwise run silently. Exercised on files this test owns,
+/// with mtimes it sets, so it holds whatever state the real target dir is in.
+#[test]
+fn a_runner_bin_older_than_the_runner_source_fails_and_names_the_rebuild() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("mock_claude_cli");
+    let src = dir.path().join("lib.rs");
+    std::fs::write(&bin, b"bin").unwrap();
+    std::fs::write(&src, b"// src").unwrap();
+    let set = |path: &Path, at: SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(at))
+            .unwrap_or_else(|e| panic!("set mtime of {}: {e}", path.display()));
+    };
+    let now = SystemTime::now();
+
+    // Bin built an hour before the newest source edit: stale.
+    set(&bin, now - Duration::from_secs(3600));
+    set(&src, now);
+    let err = common::check_bin_fresh("mock_claude_cli", &bin, &[src.clone()])
+        .expect_err("a bin older than its source must be refused");
+    assert!(err.contains("STALE"), "{err}");
+    assert!(
+        err.contains(common::BUILD_BINS_COMMAND),
+        "names the rebuild: {err}"
+    );
+
+    // Bin built after the newest source edit: fresh.
+    set(&bin, now);
+    set(&src, now - Duration::from_secs(3600));
+    common::check_bin_fresh("mock_claude_cli", &bin, &[src.clone()])
+        .expect("a bin newer than its source is fresh");
+
+    // A bin CI does not pre-build names its own command, not the shared one.
+    set(&bin, now - Duration::from_secs(3600));
+    set(&src, now);
+    let err = common::check_bin_fresh("qontinui_specs", &bin, &[src]).unwrap_err();
+    assert!(
+        err.contains(
+            "cargo build --tests -p qontinui-runner -p runner-repo-tests --bin qontinui_specs"
+        ),
+        "{err}"
+    );
+}
+
+/// The source set the freshness check reads is the real runner tree, not an
+/// empty walk that would make every bin look fresh.
+#[test]
+fn the_runner_bin_freshness_check_reads_the_runner_source() {
+    let sources = common::runner_bin_sources();
+    assert!(
+        sources.len() > 100,
+        "only {} runner sources found — the freshness walk is not reading src-tauri/src",
+        sources.len()
+    );
+    assert!(sources.iter().any(|p| p.ends_with("Cargo.toml")));
+    assert!(sources
+        .iter()
+        .any(|p| p.file_name().is_some_and(|n| n == "lib.rs")));
 }
