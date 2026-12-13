@@ -5605,7 +5605,7 @@ COMMENT ON COLUMN coord.device_resource_samples.cpu_busy_permille IS 'Whole-host
 -- Name: COLUMN device_resource_samples.cgroup_slices; Type: COMMENT; Schema: coord; Owner: -
 --
 
-COMMENT ON COLUMN coord.device_resource_samples.cgroup_slices IS 'Per-slice cgroup v2 memory reading at sample time, a JSON object keyed by slice name (ci-runners.slice, agent-builds.slice, qontinui-runner.slice): {memory_current, memory_high, memory_max, events:{high,max,oom_kill}}. Bytes are numbers; the string "max" is the cgroup v2 spelling of NO LIMIT and is kept verbatim. events are monotonic counters since cgroup creation, so rising is a comparison across samples. A slice absent from the machine is absent from the map. NULL = NOT MEASURED (non-Linux host, no unified cgroup hierarchy, a failed read, or a publisher build that predates the field); see slice_source. NEVER 0 and never an empty map standing in for unmeasured. Feeds device_resource_headroom_breach (plan 2026-10-19-ci-nodes-run-the-tauri-runner-always-on-as-ci-node-role Phase 0b).';
+COMMENT ON COLUMN coord.device_resource_samples.cgroup_slices IS 'Per-slice cgroup v2 reading at sample time, a JSON object. Each top-level key ending in .slice is a watched slice (ci-runners.slice, agent-builds.slice, qontinui-runner.slice), and its value carries {memory_current, memory_high, memory_max, events:{high,max,oom_kill}, cpu:{usage_delta_usec, interval_usec}}. Bytes are numbers; the string "max" is the cgroup v2 spelling of NO LIMIT and is kept verbatim. events are monotonic counters since cgroup creation, so rising is a comparison across samples. cpu.usage_delta_usec is the CPU time the slice used since the previous read, in microseconds summed over CPUs, over cpu.interval_usec; cpu is absent on the first read after a publisher start, after a gap the publisher treats as stale, and when the slice has no delta that read (it appeared, was recreated or its counter went backwards). A slice is absent from the map when it does not exist on the machine or none of its memory files was readable, and a key the publisher could not measure is absent, never 0. ONE top-level key is NOT a slice: cpu_attribution, when present the split of the host''s CPU over the same interval into session work, CI and the rest (session_usec, ci_usec, unattributed_usec, host_usec, interval_usec and more; the full key set is in qontinui-runner src-tauri/src/fleet/slice_telemetry/cpu.rs). A consumer that enumerates slices takes only the keys ending in .slice. A map that names no slice (empty, or holding only cpu_attribution) beside slice_source linux_cgroup_v2 is a MEASUREMENT: the tree was read and no watched slice yielded a memory reading. NULL = NOT MEASURED: a non-Linux host or one with no unified cgroup hierarchy (slice_source not_supported), a non-host lane row, a value coord rejected (not an object, or over its size, key-count, depth or NUL caps), or a row from a publisher that does not send the field (any publisher but the runner, such as the supervisor, or a runner build that predates it). NEVER 0 and never an empty map standing in for unmeasured. Feeds the s11 axis of device_resource_headroom_breach, graded by coord''s resource_headroom_slice (plan 2026-10-19-ci-nodes-run-the-tauri-runner-always-on-as-ci-node-role Phase 0b).';
 
 
 --
@@ -8189,6 +8189,33 @@ CREATE TABLE coord.machine_dispatch_roles_versions (
 --
 
 COMMENT ON TABLE coord.machine_dispatch_roles_versions IS 'Append-only immutable snapshots of coord.machine_dispatch_roles, mirroring every column. Never UPDATE or DELETE a row here: a rollback is a forward edit that INSERTs a new version, mirroring coord.prompt_document_versions. Every write that creates or mutates a machine_dispatch_roles row must INSERT the matching snapshot in the SAME transaction, including the first one, or current_version=1 describes history that does not exist. Any migration that adds a column to the parent must add it here too, in the same migration.';
+
+
+--
+-- Name: machine_role_label_holds; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.machine_role_label_holds (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    host text NOT NULL,
+    label text NOT NULL,
+    repo text NOT NULL,
+    state text NOT NULL,
+    detail text,
+    restore_attempts integer DEFAULT 0 NOT NULL,
+    next_restore_at timestamp with time zone,
+    held_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_machine_role_label_holds_state CHECK ((state = ANY (ARRAY['pending'::text, 'held'::text, 'restore_failed'::text, 'restored'::text])))
+);
+
+
+--
+-- Name: TABLE machine_role_label_holds; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.machine_role_label_holds IS 'Standing delabel record of a dispatch role that closes the ci lane: one row per (tenant, host, label, repo) coord removed and keeps off, restored when the role reopens ci (plan 2026-10-02-fleet-machine-roles-workhorse-bench-ci-node, Phase 4). Written by coord only; alembic authors the DDL.';
 
 
 --
@@ -12971,9 +12998,11 @@ CREATE TABLE coord.tenant_merge_settings (
     calibration_floor_bp integer,
     verification_salt bytea,
     verification_demotion_mode text DEFAULT 'shadow'::text NOT NULL,
+    front_of_queue text,
     CONSTRAINT ck_tenant_merge_settings_expedite_max_changed_lines CHECK (((expedite_max_changed_lines IS NULL) OR (expedite_max_changed_lines > 0))),
     CONSTRAINT ck_tenant_merge_settings_expedite_max_files CHECK (((expedite_max_files IS NULL) OR (expedite_max_files > 0))),
     CONSTRAINT ck_tenant_merge_settings_expedited_land CHECK (((expedited_land IS NULL) OR (expedited_land = ANY (ARRAY['on'::text, 'shadow'::text, 'off'::text])))),
+    CONSTRAINT ck_tenant_merge_settings_front_of_queue CHECK (((front_of_queue IS NULL) OR (front_of_queue = ANY (ARRAY['on'::text, 'off'::text])))),
     CONSTRAINT ck_tms_credibility_weighted_pass_min_range CHECK (((credibility_weighted_pass_min IS NULL) OR ((credibility_weighted_pass_min >= (0)::double precision) AND (credibility_weighted_pass_min <= (1)::double precision)))),
     CONSTRAINT tenant_merge_settings_calibration_floor_bp_check CHECK (((calibration_floor_bp >= 1) AND (calibration_floor_bp <= 10000))),
     CONSTRAINT tenant_merge_settings_verification_demotion_mode_check CHECK ((verification_demotion_mode = ANY (ARRAY['shadow'::text, 'live'::text]))),
@@ -13045,9 +13074,11 @@ CREATE TABLE coord.tenant_repo_profiles (
     expedite_max_changed_lines integer,
     expedite_review_arm boolean,
     config_yaml_read_sha text,
+    front_of_queue text,
     CONSTRAINT ck_tenant_repo_profiles_expedite_max_changed_lines CHECK (((expedite_max_changed_lines IS NULL) OR (expedite_max_changed_lines > 0))),
     CONSTRAINT ck_tenant_repo_profiles_expedite_max_files CHECK (((expedite_max_files IS NULL) OR (expedite_max_files > 0))),
     CONSTRAINT ck_tenant_repo_profiles_expedited_land CHECK (((expedited_land IS NULL) OR (expedited_land = ANY (ARRAY['on'::text, 'shadow'::text, 'off'::text])))),
+    CONSTRAINT ck_tenant_repo_profiles_front_of_queue CHECK (((front_of_queue IS NULL) OR (front_of_queue = ANY (ARRAY['on'::text, 'off'::text])))),
     CONSTRAINT ck_trp_credibility_weighted_pass_min_override_range CHECK (((credibility_weighted_pass_min_override IS NULL) OR ((credibility_weighted_pass_min_override >= (0)::double precision) AND (credibility_weighted_pass_min_override <= (1)::double precision)))),
     CONSTRAINT tenant_repo_profiles_source_check CHECK ((profile_source = ANY (ARRAY['audit'::text, 'user_edit'::text, 'drift_accept'::text, 'manual'::text, 'preset'::text, 'preset_provisional'::text])))
 );
@@ -15592,7 +15623,8 @@ CREATE TABLE coord.worktree_census (
     build_target_dir text,
     build_slot text,
     build_target_volume_path text,
-    worktree_volume_path text
+    worktree_volume_path text,
+    dir_created_at timestamp with time zone
 );
 
 
@@ -15628,7 +15660,8 @@ CREATE TABLE coord.worktree_census_history (
     started_at timestamp with time zone NOT NULL,
     ended_at timestamp with time zone,
     build_target_volume_path text,
-    worktree_volume_path text
+    worktree_volume_path text,
+    dir_created_at timestamp with time zone
 );
 
 
@@ -15723,7 +15756,8 @@ CREATE TABLE coord.worktree_census_latest (
     state_since timestamp with time zone NOT NULL,
     last_observed_at timestamp with time zone NOT NULL,
     build_target_volume_path text,
-    worktree_volume_path text
+    worktree_volume_path text,
+    dir_created_at timestamp with time zone
 )
 WITH (fillfactor='70');
 
@@ -21020,6 +21054,26 @@ CREATE TABLE project.saved_api_requests (
     credential_id text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: saved_session_lists; Type: TABLE; Schema: project; Owner: -
+--
+
+CREATE TABLE project.saved_session_lists (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    device_id uuid NOT NULL,
+    runner_instance text,
+    runner_port integer,
+    runner_build_id text,
+    title text,
+    created_by_user_id uuid NOT NULL,
+    captured_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    tab_count integer NOT NULL,
+    session_count integer NOT NULL,
+    layout jsonb NOT NULL
 );
 
 
@@ -27179,6 +27233,14 @@ ALTER TABLE ONLY coord.machine_dispatch_roles_versions
 
 
 --
+-- Name: machine_role_label_holds machine_role_label_holds_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.machine_role_label_holds
+    ADD CONSTRAINT machine_role_label_holds_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: maintenance_agent_requests maintenance_agent_requests_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28854,6 +28916,14 @@ ALTER TABLE ONLY coord.machine_dispatch_roles
 
 ALTER TABLE ONLY coord.machine_dispatch_roles_versions
     ADD CONSTRAINT uq_machine_dispatch_roles_versions_role_version UNIQUE (role_id, version);
+
+
+--
+-- Name: machine_role_label_holds uq_machine_role_label_holds_tenant_host_label_repo; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.machine_role_label_holds
+    ADD CONSTRAINT uq_machine_role_label_holds_tenant_host_label_repo UNIQUE (tenant_id, host, label, repo);
 
 
 --
@@ -31058,6 +31128,14 @@ ALTER TABLE ONLY project.rule_influence_log
 
 ALTER TABLE ONLY project.saved_api_requests
     ADD CONSTRAINT saved_api_requests_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: saved_session_lists saved_session_lists_pkey; Type: CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.saved_session_lists
+    ADD CONSTRAINT saved_session_lists_pkey PRIMARY KEY (id);
 
 
 --
@@ -37287,6 +37365,13 @@ CREATE INDEX ix_process_events_tenant_occurred_at ON coord.process_events USING 
 --
 
 CREATE INDEX ix_process_flow_snapshots_computed_at ON coord.process_flow_snapshots USING btree (computed_at);
+
+
+--
+-- Name: ix_process_forecasts_resolved_family_issued; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_process_forecasts_resolved_family_issued ON coord.process_forecasts USING btree (tenant_id, object_type, issued_at DESC) WHERE (resolved_at IS NOT NULL);
 
 
 --
@@ -43695,6 +43780,20 @@ CREATE INDEX ix_render_logs_session_timestamp ON project.render_logs USING btree
 
 
 --
+-- Name: ix_saved_session_lists_device_id_expires_at; Type: INDEX; Schema: project; Owner: -
+--
+
+CREATE INDEX ix_saved_session_lists_device_id_expires_at ON project.saved_session_lists USING btree (device_id, expires_at);
+
+
+--
+-- Name: ix_saved_session_lists_expires_at; Type: INDEX; Schema: project; Owner: -
+--
+
+CREATE INDEX ix_saved_session_lists_expires_at ON project.saved_session_lists USING btree (expires_at);
+
+
+--
 -- Name: ix_scheduled_workflow_runs_next_fire_at; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -47994,6 +48093,14 @@ ALTER TABLE ONLY project.rule_influence_log
 
 ALTER TABLE ONLY project.rule_influence_log
     ADD CONSTRAINT rule_influence_log_workflow_id_fkey FOREIGN KEY (workflow_id) REFERENCES project.unified_workflows(id) ON DELETE SET NULL;
+
+
+--
+-- Name: saved_session_lists saved_session_lists_created_by_user_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.saved_session_lists
+    ADD CONSTRAINT saved_session_lists_created_by_user_id_fkey FOREIGN KEY (created_by_user_id) REFERENCES auth.users(id) ON DELETE CASCADE;
 
 
 --
