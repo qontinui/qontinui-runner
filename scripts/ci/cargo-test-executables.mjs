@@ -21,9 +21,9 @@
 //   `executable` -> one line `  Executable \`<executable>\``, byte-identical in
 //   shape to `cargo test --no-run --verbose` (fresh artifacts included: cargo
 //   reports those too, with `"fresh": true`). These are BUFFERED and written
-//   at end of input, sorted by path, as cargo's own `--no-run` list is printed
-//   after the build rather than in completion order — so the run half executes
-//   the binaries in the same order on every run;
+//   at end of input, sorted by path — not to imitate any order of cargo's,
+//   but so the run half executes the binaries in the same order on every run
+//   rather than in this build's completion order;
 // - a JSON `compiler-artifact` for a non-test bin -> `  Built bin \`<path>\``,
 //   streamed, so the log names the runner bins the tests will execute;
 // - any other JSON cargo message (`build-script-executed`, non-executable
