@@ -2499,7 +2499,7 @@ fn the_build_half_builds_the_tests_and_the_runner_bins_in_one_invocation() {
             && line.contains("cargo-test-build.log"),
         "`{BUILD}` must pipe cargo's JSON through scripts/ci/cargo-test-executables.mjs \
          into cargo-test-build.log: `cargo build` prints no `Executable` lines, and \
-         the run half, the contract smoke, the expiry summariser and the OOM \
+         the run half, `Provisioning env e2e`, the expiry summariser and the OOM \
          annotator all read that log. Line: {line}"
     );
     assert!(
@@ -2546,9 +2546,12 @@ fn the_executables_filter_is_unit_tested_in_ci() {
 /// `src-tauri`. A bare `cargo test` there tests only `qontinui-runner`, so
 /// after Phase 4 it would silently drop every moved integration test —
 /// `coord_schema_authorship` included. It must name both packages, and build
-/// the runner bins in a step before it — with `--tests` over the same two
-/// packages, so that step resolves features as `rust-test` does and the
-/// runner lib is not compiled under a second hash (review A1).
+/// the runner bins in a step before it. That step is a PLAIN build, never
+/// `--tests`: it is a separate cargo invocation from `rust-test`, and
+/// tauri-codegen makes every later invocation see qontinui-runner Dirty, so a
+/// `--tests` build there compiles the runner's test units twice; the plain
+/// one costs only the lib once more (round-2 review A3). `test-timings.yml`
+/// is held to the same shape, for the same reason.
 #[test]
 fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
     let path = repo_root().join(".qontinui").join("ci.toml");
@@ -2582,18 +2585,16 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
         [
             "cargo",
             "build",
-            "--tests",
             "-p",
             "qontinui-runner",
-            "-p",
-            "runner-repo-tests",
             "--bin",
             "mock_claude_cli",
             "--bin",
             "qontinui-pr"
         ],
-        "`rust-test-bins` must build the runner bins the moved tests run, with \
-         `--tests` over the packages `rust-test` tests (one feature resolution)"
+        "`rust-test-bins` must be a PLAIN build of the runner bins the moved \
+         tests run: `--tests` in a separate invocation compiles the runner's \
+         test units twice"
     );
     let (test_at, test) = named("rust-test");
     assert_eq!(
@@ -2611,6 +2612,25 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
     assert!(
         bins_at < test_at,
         "`rust-test-bins` must run before `rust-test`"
+    );
+
+    // test-timings.yml: the bins build is separate from `cargo nextest list`.
+    let timings_path = repo_root()
+        .join(".github")
+        .join("workflows")
+        .join("test-timings.yml");
+    let timings = std::fs::read_to_string(&timings_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", timings_path.display()));
+    let bins_lines: Vec<&str> = timings
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && l.contains("--bin mock_claude_cli"))
+        .collect();
+    assert_eq!(
+        bins_lines,
+        ["cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr"],
+        "test-timings.yml must build the runner bins with ONE plain build (no \
+         `--tests`: nextest is a separate invocation)"
     );
 }
 

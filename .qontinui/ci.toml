@@ -361,16 +361,19 @@ timeout_secs = 7200
 # `qontinui-pr`). `CARGO_BIN_EXE_*` is set only for a test's own package, so
 # `cargo test -p runner-repo-tests` does not build them; its tests resolve them
 # from `$QONTINUI_TEST_BIN_DIR`, else `$CARGO_TARGET_DIR/debug`, else
-# `<workspace>/target/debug`, and FAIL (never skip) when one is missing or
-# older than the runner source. Built WITH `--tests` over the two packages
-# `rust-test` tests, so the bins share that build's feature resolution
-# (dev-dependency features included) and `rust-test` reuses the same runner-lib
-# units instead of compiling the lib under a second hash. ci.yml does this in
-# ONE invocation; this manifest has no shell to pipe through, so it is two.
+# `<workspace>/target/debug`, and FAIL (never skip) when one is missing or is
+# not a build of this tree's current source (its dep-info says).
+# A PLAIN build, deliberately not `--tests`: this is a separate cargo
+# invocation from `rust-test`, and tauri-codegen makes every later invocation
+# see qontinui-runner Dirty (see ci.yml `Run Rust tests`), so a `--tests` build
+# here would compile the runner's test units twice. The plain build costs only
+# the runner lib once more without dev-dependency features. ci.yml's build
+# half avoids even that by building tests and bins in ONE invocation; this
+# manifest has no shell to pipe that through.
 # Plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
 # Phase 4; pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
 name = "rust-test-bins"
-command = ["cargo", "build", "--tests", "-p", "qontinui-runner", "-p", "runner-repo-tests", "--bin", "mock_claude_cli", "--bin", "qontinui-pr"]
+command = ["cargo", "build", "-p", "qontinui-runner", "--bin", "mock_claude_cli", "--bin", "qontinui-pr"]
 working_dir = "src-tauri"
 timeout_secs = 7200
 

@@ -1597,8 +1597,9 @@ jobs:
           # through scripts/ci/cargo-test-executables.mjs, which prints
           # `  Executable \`<path>\`` — cargo's own `--verbose` shape — for
           # every test-profile artifact (fresh ones included) and passes every
-          # human line through. The run half, the Windows contract smoke, the
-          # expiry summariser and the OOM annotator read this log unchanged.
+          # human line through. The run half, `Provisioning env e2e` (it
+          # recovers the qontinui_runner test binary), the expiry summariser
+          # and the OOM annotator read this log unchanged.
           #
           # Packages: `-p session-lifecycle` (the kernel crate, plan
           # 2026-10-28-one-session-lifecycle-authority, Phase 37) and
@@ -1610,7 +1611,8 @@ jobs:
           # `coord_schema_authorship` among them; they find the two bins
           # through `QONTINUI_TEST_BIN_DIR`
           # (crates/runner-repo-tests/tests/common/mod.rs FAILS, never skips,
-          # when one is missing or older than the runner source).
+          # when one is missing or not a build of this tree's current source,
+          # read from the dep-info cargo writes beside it).
           # CARGO_TARGET_DIR is unset in this job, so the workspace's `target/`
           # is where cargo puts them. Pinned by the shape test.
           cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests --bin mock_claude_cli --bin qontinui-pr --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
