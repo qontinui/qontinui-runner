@@ -173,10 +173,11 @@
 //!   exited, input closes are put back (in memory) with their decided words
 //!   and retried by every later signal on that terminal, finally by its
 //!   death. A thread that dies by PANIC inside a batch is different: that
-//!   batch is already taken (`in_flight`) and stays invisible to every signal
-//!   until the next restart reloads it from the store file as an ordinary
-//!   open. Nothing respawns the thread, so every later batch takes the
-//!   put-back path above.
+//!   batch, and every batch still buffered in the queue behind it (up to
+//!   `QUEUE_CAPACITY`), is already taken (`in_flight`) and stays invisible to
+//!   every signal until the next restart reloads it from the store file as an
+//!   ordinary open. Nothing respawns the thread, so every later batch takes
+//!   the put-back path above.
 //!
 //! coord's sweep (plan D5) bounds the open set in both cases: it closes every
 //! open touch of a closed session `abandoned` past its grace window.
@@ -339,7 +340,8 @@ const STORE_FILE_VERSION: u32 = 1;
 /// the module docs.
 ///
 /// A touch a close signal has TAKEN moves to `in_flight` until its close is
-/// durably appended ([`Self::settle`]) or fails ([`Self::put_back`]). The file
+/// durably appended ([`Self::settle`]) or fails ([`Self::put_back`], or
+/// [`Self::put_back_in_memory`] on the keystroke path). The file
 /// is written from `open ∪ in_flight`, so a crash between the take and the
 /// append loses neither the open nor its close — the restart reloads it and
 /// closes it by whatever signal reaches it first (`abandoned` when its terminal
@@ -542,7 +544,8 @@ impl OpenTouchStore {
     }
 
     /// Take every open on `terminal_id` into flight. The caller records the
-    /// closes, then [`Self::settle`]s them — or [`Self::put_back`]s on failure.
+    /// closes, then [`Self::settle`]s them — or [`Self::put_back`]s on failure
+    /// ([`Self::put_back_in_memory`] on the keystroke path).
     pub fn take_for_terminal(&self, terminal_id: &str) -> Vec<OpenTouch> {
         self.take_where(|t| t.terminal_id == terminal_id)
     }
@@ -607,12 +610,14 @@ impl OpenTouchStore {
     }
 
     /// The in-memory half of [`Self::put_back`]: no file I/O, so it is safe
-    /// under the PTY writer lock. The store FILE already holds every one of
-    /// these touches (it is `open ∪ in_flight`, and each was in one of the
-    /// two), so only the decided `failed_close` words are not yet on disk; the
-    /// next persist (a later `begin`, `settle` or `put_back`) writes them. A
-    /// restart before that loses only the wording: the reloaded open is then
-    /// closed afresh by whichever signal reaches it first.
+    /// under the PTY writer lock. Once its `begin_tracking` persist has
+    /// succeeded, the store FILE already holds each of these touches (it is
+    /// `open ∪ in_flight`, and each was in one of the two), so only the
+    /// decided `failed_close` words are not yet on disk; the next persist (a
+    /// later `begin`, `settle` or `put_back`) writes them, and a touch whose
+    /// own persist had failed is written by that same next persist. A restart
+    /// before that loses only the wording: the reloaded open is then closed
+    /// afresh by whichever signal reaches it first.
     pub fn put_back_in_memory(&self, closes: Vec<PendingClose>) {
         let mut g = self.lock();
         for c in closes {
@@ -1833,6 +1838,37 @@ mod tests {
         let registry = entry.find("current_registry()").expect("registry lookup");
         assert!(count < armed && armed < registry);
         assert!(entry.contains("close_on_input(&registry, terminal_id, caller)"));
+    }
+
+    /// SOURCE GUARD: the failure arms of `enqueue` sit behind a process-global
+    /// queue no unit test can wedge, so pin them instead. Both must put the
+    /// touches back IN MEMORY — `enqueue` runs under the PTY writer lock, and
+    /// the persisting `put_back` there would repeat an fsync'd rewrite on every
+    /// keystroke while the close thread is wedged or gone.
+    #[test]
+    fn enqueues_failure_arms_put_back_in_memory_never_through_the_persisting_put_back() {
+        let src = crate::terminal::operator_touch_watch::code_only(include_str!(
+            "operator_touch_close.rs"
+        ));
+        let body = src
+            .split_once("fn enqueue(pending: Pending) {")
+            .expect("enqueue exists")
+            .1
+            .split_once("\n}\n")
+            .expect("enqueue body")
+            .0;
+        assert!(
+            body.contains("pending.store.put_back_in_memory(pending.closes)"),
+            "the no-queue arm"
+        );
+        assert!(
+            body.contains("p.store.put_back_in_memory(p.closes)"),
+            "the full / disconnected arm"
+        );
+        assert!(
+            !body.contains(".put_back("),
+            "a persisting put_back on the keystroke path"
+        );
     }
 
     /// A failed INPUT close keeps its words: the open is put back carrying
