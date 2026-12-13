@@ -17,7 +17,9 @@ rem     -> run the REAL provider without it.
 rem   * FAIL-CLOSED on the argument check: arguments that cannot be captured
 rem     and read back as written are refused (exit 255, nothing run).
 rem   * TRANSPARENT: stdio inherited; the user sees the real exit code.
-rem   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 -> pure passthrough.
+rem   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 -> passthrough, checked
+rem     AFTER the argument capture and operator check, so a nested call whose
+rem     arguments fail that check is refused (exit 255) like any other.
 rem   * DON'T DOUBLE-PIN: user already chose a session (--session-id, --resume,
 rem     --continue, --from-pr, ...) -> passthrough.
 rem
