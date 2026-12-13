@@ -336,12 +336,14 @@ jobs:
           # The two runner bins `runner-repo-tests` executes (plan
           # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
           # Phase 4): `CARGO_BIN_EXE_*` is set only for a test's own package.
-          # Built WITH `--tests` over the same four packages so the bins share
-          # the test build's feature resolution (dev-dependency features
-          # included) and the runner lib is not compiled under a second hash;
-          # nextest below reuses those units. ci.yml does both in one
-          # invocation; nextest cannot build a non-test bin, so here it is two.
-          cargo build --tests -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests --bin mock_claude_cli --bin qontinui-pr
+          # A PLAIN build, deliberately not `--tests`: nextest below is a
+          # separate cargo invocation, and tauri-codegen makes every later
+          # invocation see qontinui-runner Dirty (ci.yml `Run Rust tests`), so a
+          # `--tests` build here would compile the runner's test units twice.
+          # The plain build costs only the runner lib once more without
+          # dev-dependency features. ci.yml's build half builds tests and bins
+          # in ONE invocation; nextest cannot build a non-test bin.
+          cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
           # One cargo invocation that builds every test binary of the same
           # four packages the `test` job builds, and records them for the run
