@@ -595,6 +595,17 @@ mod tests {
                 })
                 .collect()
         };
+        // A file opening `#![cfg(test)]` (an extracted test module) is test
+        // code end to end: it carries no in-file `#[cfg(test)]` block to skip
+        // (plan `2026-10-01-oversized-source-files-owe-a-decomposition` Phase 2b).
+        if crate::source_lex::is_test_only_file(src) {
+            return ScannedSource {
+                production: vec![String::new(); lines.len()],
+                test_lines: lines.iter().map(|l| l.to_string()).collect(),
+                errors: Vec::new(),
+                starts_in_code,
+            };
+        }
         let mut production = Vec::with_capacity(lines.len());
         let mut test_lines = Vec::new();
         let mut errors = Vec::new();
@@ -1385,6 +1396,9 @@ mod tests {
     /// indentation — with no brace lexing at all.
     fn indent_production(src: &str) -> Vec<String> {
         let lines: Vec<&str> = src.lines().collect();
+        if crate::source_lex::is_test_only_file(src) {
+            return vec![String::new(); lines.len()];
+        }
         let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         let mut i = 0;
         while i < lines.len() {
@@ -1454,6 +1468,28 @@ mod tests {
             "#[cfg(test)]\nmod tests {\n    fn t() { target(); }\n}\nfn prod() { target(); }\n";
         let lexed = scan_source(agree).production;
         assert!(partition_disagreement(agree, &lexed, |l| l.contains("target(")).is_none());
+    }
+
+    /// An extracted test module (`foo/tests.rs`, opening `#![cfg(test)]`) has
+    /// no production lines for either partition, so its allocating calls are
+    /// not doors; the same body in a production file is still scanned (the
+    /// control).
+    #[test]
+    fn an_extracted_test_only_file_is_not_scanned_as_production() {
+        let body = "fn t() {\n    let _ = materialize_worktrees(x);\n}\n";
+        let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{body}");
+        let is_call = |l: &str| l.contains("materialize_worktrees(");
+        let scanned = scan_source(&extracted);
+        assert!(
+            !scanned.production.iter().any(|l| is_call(l)),
+            "a `#![cfg(test)]` file's call was read as production"
+        );
+        assert!(scanned.errors.is_empty(), "{:?}", scanned.errors);
+        assert!(partition_disagreement(&extracted, &scanned.production, is_call).is_none());
+        assert!(
+            scan_source(body).production.iter().any(|l| is_call(l)),
+            "control: the scan sees the same call in a production file"
+        );
     }
 
     /// Does `line` start a Rust item at indentation `indent` or shallower?
