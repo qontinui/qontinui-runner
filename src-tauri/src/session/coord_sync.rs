@@ -3920,11 +3920,15 @@ async fn helper_task_outcome(rec: &OutboxRecord, resp: reqwest::Response) -> Pus
     write_failure_outcome(status, format!("{status}: {detail}"))
 }
 
-/// The close route answers 200 for every outcome (plan
+/// The close route answers 200 for every DECIDED outcome (plan
 /// `2026-10-05-operator-touch-close-path` Phase 2a). Two of them record NO
 /// close — `touch_not_found` (a foreign or other-device key; never retried,
 /// plan D1) and `token_carries_no_tenant` — so they are counted and warned at
-/// most once a minute rather than acked silently. Any 2xx is acked.
+/// most once a minute rather than acked silently. Any 2xx is acked. The
+/// non-2xx answers (409 `touch_kind_mismatch`, 503 while the schema is pending
+/// or the database is unavailable, 422 on a refused body, 403 for a non-device
+/// principal) are not outcomes: they take the generic
+/// `write_failure_outcome` classification below, like every other kind.
 async fn operator_touch_close_outcome(rec: &OutboxRecord, resp: reqwest::Response) -> PushOutcome {
     use crate::session::operator_touch_close::{
         is_unrecorded_close_outcome, note_unrecorded_close,
