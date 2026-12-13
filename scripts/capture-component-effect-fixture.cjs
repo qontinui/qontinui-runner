@@ -32,8 +32,8 @@
 //      the serializer under test, and `components_envelope_tests` pins it.
 //
 // The captured body is committed at
-// `src-tauri/tests/fixtures/control-components-effect.json` and deserialized by
-// `src-tauri/tests/component_effect_fixture.rs` into
+// `crates/runner-repo-tests/tests/fixtures/control-components-effect.json` and deserialized by
+// `crates/runner-repo-tests/tests/component_effect_fixture.rs` into
 // `Vec<qontinui_types::ui_bridge::UIBridgeComponent>`. So the pair spans the
 // whole seam: SDK annotation -> runner serializer -> Rust type.
 //
@@ -56,7 +56,7 @@ const ts = require("typescript");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const UTILS_TS = path.join(REPO_ROOT, "src/hooks/ui-bridge-events/utils.ts");
-const FIXTURE = path.join(REPO_ROOT, "src-tauri/tests/fixtures/control-components-effect.json");
+const FIXTURE = path.join(REPO_ROOT, "crates/runner-repo-tests/tests/fixtures/control-components-effect.json");
 
 const UPDATE = process.argv.includes("--update");
 
@@ -92,7 +92,7 @@ const FIXTURE_SOURCES = [
  * message diagnostic.
  *
  * These are deliberately NOT asserted here. The layering is: this script
- * CAPTURES faithfully and reports drift; `src-tauri/tests/
+ * CAPTURES faithfully and reports drift; `crates/runner-repo-tests/tests/
  * component_effect_fixture.rs` ASSERTS. Asserting in both places would mean a
  * deleted annotation could never be carried through to the Rust test at all —
  * the capture would refuse to regenerate — and a check whose failure mode
@@ -248,7 +248,7 @@ function readFixtureRegistration({ componentId: FIXTURE_COMPONENT_ID, file: SOUR
       `no \`useUIComponent({ id: "${FIXTURE_COMPONENT_ID}", ... })\` call found in ` +
         `${path.relative(REPO_ROOT, SOURCE_FILE)}. The effect boundary fixture is gone — ` +
         `re-point FIXTURE_SOURCES at components that are still registered, and update ` +
-        `scripts/contract-smoke.ps1 Probe 2b + src-tauri/tests/component_effect_fixture.rs to match.`,
+        `scripts/contract-smoke.ps1 Probe 2b + crates/runner-repo-tests/tests/component_effect_fixture.rs to match.`,
     );
   }
 

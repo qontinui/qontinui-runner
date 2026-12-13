@@ -8,13 +8,14 @@
 //! `clippy::string_slice` and replaced the single-lint `row_get_ratchet.rs`.
 //! The design is qontinui-coord's `crates/coord/src/expect_ratchet.rs`
 //! (qontinui-coord#2164), with this repo's walk (`src-tauri/src` +
-//! `src-tauri/tests` + `src-tauri/build.rs`, `clorinde` excluded) and its
+//! `crates/runner-repo-tests/tests` + `src-tauri/build.rs`, `clorinde`
+//! excluded) and its
 //! `clippy.toml` shadow check.
 //!
 //! The mechanism is the same for every entry of [`RATCHETS`]. A panic class
 //! (`Row::get` on a NULL / type / index mismatch; a `&str` byte slice on a
 //! non-char-boundary; an owned `tokio::runtime::Runtime` dropped from an async
-//! context) is DENIED in `src-tauri/Cargo.toml` `[lints.clippy]`
+//! context) is DENIED in the root `Cargo.toml` `[workspace.lints.clippy]`
 //! (and for `Row::get` / `Runtime` the repo-root `clippy.toml`
 //! `disallowed-methods` / `disallowed-types` entry names the path), so a NEW site cannot land. The sites that existed when
 //! each gate landed are grandfathered one item (a fn, or a static) at a time
@@ -201,7 +202,10 @@ mod tests {
 
     /// The directories the sweep script counts over — kept in lockstep with
     /// `RATCHET_DIRS` in `scripts/row-get-expect-sweep.py`.
-    const DIRS: [&str; 2] = ["src-tauri/src", "src-tauri/tests"];
+    /// The integration tests moved to `crates/runner-repo-tests/tests` (plan
+    /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+    /// Phase 4); that package opts into the same `[workspace.lints]`.
+    const DIRS: [&str; 2] = ["src-tauri/src", "crates/runner-repo-tests/tests"];
     /// Directory names skipped anywhere in the walk — lockstep with
     /// `EXCLUDED_DIR_NAMES` in the sweep script.
     const EXCLUDED_DIR_NAMES: [&str; 1] = ["clorinde"];
@@ -215,7 +219,8 @@ mod tests {
     /// a renamed directory) must fail loudly rather than report a clean zero.
     const MIN_FILES_WALKED: usize = 1000;
 
-    /// `src-tauri` — where `Cargo.toml` with the `[lints]` tables lives.
+    /// `src-tauri` — the runner package's manifest dir (its `[lints]` opts
+    /// into the root `Cargo.toml`'s `[workspace.lints]`).
     fn manifest_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     }

@@ -196,7 +196,10 @@ jobs:
           CARGO_BUILD_JOBS: 1
         run: |
           cd src-tauri
-          cargo clippy --all-targets
+          # `-p runner-repo-tests`: the runner's integration tests live there
+          # since plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+          # Phase 4; its Linux-only test code is linted nowhere else.
+          cargo clippy --all-targets -p qontinui-runner -p runner-repo-tests
 
   # DIFF-SCOPED T3 style gate (reviewdog). Runs plain `cargo clippy` with JSON
   # output and pipes it through reviewdog with -filter-mode=diff_context so it

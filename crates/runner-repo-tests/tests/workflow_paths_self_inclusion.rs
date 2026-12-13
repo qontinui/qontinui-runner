@@ -67,6 +67,8 @@
 //! declaration. What still argues for a `cargo test` is that it runs
 //! unconditionally, with no `paths:` filter of its own to keep honest.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 /// Triggers that accept a `paths:` filter and that we hold to the invariant.
@@ -78,13 +80,10 @@ use std::path::{Path, PathBuf};
 /// exactly such a workflow.
 const FILTERED_TRIGGERS: [&str; 3] = ["push", "pull_request", "pull_request_target"];
 
-/// Repo root: `CARGO_MANIFEST_DIR` is `src-tauri/`, so its parent is the
-/// checkout root that holds `.github/`.
+/// The checkout root (holds `.github/`, `Cargo.lock`, `package.json`),
+/// from the package's one path helper.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent")
-        .to_path_buf()
+    common::repo_root()
 }
 
 /// The `on:` mapping of a parsed workflow.

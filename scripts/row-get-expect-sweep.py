@@ -166,9 +166,12 @@ FN_LINE = re.compile(
 # attribute count is taken over the same set so the number printed here IS the
 # baseline. `src-tauri/clorinde` is generated ("Do not modify") and is not
 # under `src-tauri/src`, but the walk excludes any `clorinde` component anyway.
-# `src-tauri/tests` is walked because `cargo-guard.sh clippy` defaults to
-# `--all-targets`, which lints the integration tests too.
-RATCHET_DIRS = ("src-tauri/src", "src-tauri/tests")
+# `crates/runner-repo-tests/tests` (the runner's integration tests, moved out of
+# the runner package by plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4) is
+# walked because that package opts into the same `[workspace.lints]` and the
+# clippy legs lint it with `-p runner-repo-tests --all-targets`.
+RATCHET_DIRS = ("src-tauri/src", "crates/runner-repo-tests/tests")
 # Single files outside those directories that the lints reach: the build
 # script is linted by `[lints]` like any other target (and is compiled again as
 # a test module through `#[path = "../build.rs"]`).

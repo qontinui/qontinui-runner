@@ -514,19 +514,19 @@ mod tests {
     /// the `win32kfull.sys` token leak). Not hand-made: plan [policy: testing].
     const OBJECT_TYPES_26200: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/os_health/object_types_26200.bin"
+        "/src/os_health/fixtures/object_types_26200.bin"
     ));
     /// The REAL `NtQuerySystemInformation(SystemPoolTagInformation)` buffer
     /// from the same capture.
     const POOL_TAGS_26200: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/os_health/pool_tags_26200.bin"
+        "/src/os_health/fixtures/pool_tags_26200.bin"
     ));
     /// The capture's own expectations, written by the reference reader that
     /// took the buffers.
     const CAPTURE_26200: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/os_health/capture_26200.json"
+        "/src/os_health/fixtures/capture_26200.json"
     ));
 
     #[test]
