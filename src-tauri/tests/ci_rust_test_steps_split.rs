@@ -2709,10 +2709,19 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
          || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}",
         "`windows-scope` must run on merge-candidate pushes only"
     );
-    assert!(job_needs(&doc, "windows-scope").is_empty(), "`windows-scope` waits on nothing");
+    assert!(
+        job_needs(&doc, "windows-scope").is_empty(),
+        "`windows-scope` waits on nothing"
+    );
     assert_eq!(job_runs_on(&doc, "windows-scope"), LIGHT_LANE_RUNS_ON);
-    assert_eq!(job_runs_on(&doc, "windows-backstop-check"), LIGHT_LANE_RUNS_ON);
-    assert_eq!(job_runs_on(&doc, "windows-deferral-selftest"), LIGHT_LANE_RUNS_ON);
+    assert_eq!(
+        job_runs_on(&doc, "windows-backstop-check"),
+        LIGHT_LANE_RUNS_ON
+    );
+    assert_eq!(
+        job_runs_on(&doc, "windows-deferral-selftest"),
+        LIGHT_LANE_RUNS_ON
+    );
 
     // SHADOW: no job reads the selector's decision before the arming PR.
     let jobs = doc
@@ -2743,7 +2752,11 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
         "`windows-backstop-check` must run on every main push, red legs included"
     );
 
-    for job in ["windows-scope", "windows-backstop-check", "windows-deferral-selftest"] {
+    for job in [
+        "windows-scope",
+        "windows-backstop-check",
+        "windows-deferral-selftest",
+    ] {
         for step in job_steps(&doc, job) {
             if let Some(run) = step.get("run").and_then(|r| r.as_str()) {
                 assert!(
