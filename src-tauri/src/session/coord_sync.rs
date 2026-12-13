@@ -6445,7 +6445,7 @@ mod tests {
         let tenant = Uuid::from_bytes([0x37; 16]);
         let sid = start_with_tenant(&registry, tenant);
 
-        operator_touch::emit(
+        let returned = operator_touch::emit(
             &registry,
             sid,
             KIND_IDLE_AT_PROMPT,
@@ -6454,6 +6454,11 @@ mod tests {
         )
         .unwrap();
         let (key, recorded_at) = open_row_key(&outbox, sid);
+        assert_eq!(
+            returned.as_deref(),
+            Some(key.as_str()),
+            "emit hands back the key of the very row it appended"
+        );
         let held = coord.open_touches().snapshot();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].idempotency_key, key);

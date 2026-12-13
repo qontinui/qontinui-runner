@@ -115,6 +115,7 @@ pub mod models;
 pub mod monitors;
 pub mod observations_api;
 pub mod online_learning_api;
+pub mod operator_touches; // GET /operator-touches/idle-at-prompt — the idle_at_prompt touch keys this runner emitted (plan 2026-10-01 overlord Phase 4)
 pub mod orchestration_loop_api;
 pub mod orchestration_report;
 pub mod orchestration_run_api;
