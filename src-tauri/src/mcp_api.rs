@@ -16806,8 +16806,8 @@ mod self_id_chain_tests {
         store.record_close(ANCHOR_B, "pty-exit");
         store.record_open(rec(ANCHOR_A, Some(&workdir), 200));
 
-        // The leg's own snapshot is the small one: B's closed row is cloned
-        // only when B is the asserted id.
+        // The snapshot helper both legs call is the small one: B's closed row
+        // is cloned only when B is the asserted id.
         let snapshot_ids = |asserted: Option<uuid::Uuid>| -> Vec<String> {
             let mut ids: Vec<String> = super::resolver_snapshot(&store, asserted)
                 .into_iter()
@@ -16849,9 +16849,12 @@ mod self_id_chain_tests {
             dir.path().join("terminal-sessions.json"),
         )
         .unwrap();
+        // A workdir of this test's own, for the reason the workdir-leg test
+        // gives: closing a workdir's last open row releases its proxy nonces.
+        let workdir = dir.path().to_string_lossy().into_owned();
         // B opens and closes BEFORE A opens: `record_open` closes the other
         // open rows on its terminal, so this order keeps B's own close.
-        let mut prev = rec(ANCHOR_B, Some("D:/repo"), 100);
+        let mut prev = rec(ANCHOR_B, Some(&workdir), 100);
         prev.terminal_id = "term-1".to_string();
         store.record_open(prev);
         store.record_close(ANCHOR_B, "pty-exit");
@@ -16868,7 +16871,7 @@ mod self_id_chain_tests {
             )
         );
 
-        let mut live = rec(ANCHOR_A, Some("D:/repo"), 200);
+        let mut live = rec(ANCHOR_A, Some(&workdir), 200);
         live.terminal_id = "term-1".to_string();
         store.record_open(live);
         assert_eq!(
