@@ -278,6 +278,118 @@ mod tests {
         );
     }
 
+    /// Step 9 of the overlord playbook, its journal line, up to the next
+    /// `## ` section. `split_once` rather than slicing at `find`'s offsets:
+    /// `clippy::string_slice` is denied in test code too.
+    fn journal_step(pb: &str) -> &str {
+        let (_, step9) = pb.split_once("9. **Journal the cycle**").expect("step 9");
+        step9.split_once("\n## ").map_or(step9, |(head, _)| head)
+    }
+
+    /// Phase 4's contract: verbs only through the brief, the touch key read
+    /// before the classifier runs, receipts verified by read, and one
+    /// absorbed touch per stop that a later class-E row proves resolved.
+    #[test]
+    fn the_bundled_overlord_playbook_carries_the_phase_4_contract() {
+        let pb = OVERLORD_PLAYBOOK;
+        assert!(pb.contains("## Verbs, receipts and the absorbed touch (Phase 4)"));
+        assert!(pb.contains("`plan_phase: \"overlord <brief_version>\"`"));
+        // The brief retired the gate-register nudge; its verb table decides.
+        assert!(!pb.contains("gate-register nudge"));
+        assert!(pb.contains("The brief's verb table decides which verbs exist"));
+        // The items are wired into the cycle's steps.
+        assert!(pb.contains("item 1 in step 6, before each subagent"));
+        assert!(pb.contains("read its touch key (Phase 4, item 1)"));
+        assert!(pb.contains("Then run Phase 4's items"));
+        assert!(pb.contains("Item 5 also takes a finished or closed"));
+        // A nudged session that finished itself is classified once more.
+        assert!(pb.contains("row now reads `finished` or closed"));
+        assert!(pb.contains("fleet read drops a closed row: `coord_session_census`"));
+        assert!(pb.contains("It is a candidate once"));
+        // Items 2 and 3 act only on this cycle's rows.
+        assert!(pb.contains("act only on the row each step-6 run recorded this cycle"));
+        assert!(pb.contains("never on a chain whose newest row already records an"));
+        // Item 1: the live pane's key, read before the classifier.
+        assert!(pb.contains("/operator-touches/idle-at-prompt"));
+        assert!(pb.contains("`currentEpisodeTouchKey`"));
+        assert!(pb.contains("the entry whose `alive` is true"));
+        assert!(pb.contains("Read it before that session's subagent starts"));
+        assert!(pb.contains("its current episode's"));
+        // Items 2 and 3: receipts by read; ids at the top level or in evidence.
+        assert!(pb.contains("`coord_sent_messages`"));
+        assert!(pb.contains("else `evidence.message_id`"));
+        assert!(pb.contains("may not list here"));
+        assert!(pb.contains("a verb other than `escalate`"));
+        assert!(pb.contains("An `escalate` row is item 3's"));
+        assert!(pb.contains("`coord_get_answer`"));
+        assert!(pb.contains("else `evidence.question_id`"));
+        assert!(pb.contains("Never record a message"));
+        // Items 4 and 5: resolution is a class-E row, never a key comparison.
+        assert!(pb.contains("`question:<that question id>`"));
+        assert!(pb.contains("only when this cycle's row for that session is class E"));
+        assert!(pb.contains("is not resolution, whatever its `blocker_key`"));
+        assert!(pb.contains("`coord_operator_touch_classify`"));
+        assert!(pb.contains("the reason this playbook maps its"));
+        assert!(!pb.contains("the touch reason the brief gives"));
+        assert!(pb.contains("An open chain is a class-A chain your"));
+        assert!(
+            pb.contains("finished or closed session that step 3 added for it and step 5 skipped")
+        );
+        assert!(pb.contains("For a session that is not finished or closed, an A or B"));
+        assert!(pb.contains("next bullet decides a finished or closed session"));
+        assert!(pb.contains("journal `dropped` with `finished_not_e`"));
+        assert!(pb.contains("journal `dropped` with `involvement_unread`"));
+        assert!(
+            pb.contains("The operator took part when the chain's own row or a newer one relays")
+        );
+        assert!(pb.contains("(`evidence.answer_relay_of` set while"));
+        assert!(pb.contains("a policy-first relay sets both"));
+        assert!(pb.contains("`evidence.pending_question_ids`, or a non-null"));
+        assert!(pb.contains("journal `dropped` with `operator_involved`"));
+        assert!(
+            pb.contains("the pane leaves no row, and a run that relays an operator's answer while")
+        );
+        assert!(pb.contains("So an absorbed touch does not prove"));
+        assert!(!pb.contains("upper bound"));
+        assert!(pb.contains("`evidence.pending_question_ids`"));
+        assert!(pb.contains("not reach it absorbs nothing this cycle"));
+        assert!(pb.contains("the write is presumed lost"));
+        assert!(pb.contains("write forfeits that chain"));
+        assert!(pb.contains("retried on its own in step 7 of the next three cycles that reach"));
+        assert!(pb.contains("`did_work` also the `outcome_observed_at` and `touch_key` it carried"));
+        assert!(pb.contains("A failed read counts as a lost retry"));
+        assert!(pb.contains("never classify the touch again"));
+        assert!(pb.contains("journal `dropped` with `write_lost`"));
+        assert!(pb.contains("with the written row under `intervention`"));
+        assert!(pb.contains("`false_escalation` → `question_policy_already_answers`"));
+        assert!(pb.contains("`premature_done` → `handback_incomplete`"));
+        assert!(pb.contains("`touch_not_found`"));
+        assert!(pb.contains("one absorbed touch"));
+        assert!(pb.contains("Never absorb a B, E or U stop"));
+        assert!(pb.contains("`supersedes_not_latest`"));
+        // Every word Phase 4 journals is on step 9's journal line.
+        let step9 = journal_step(pb);
+        for word in [
+            "touch_key_unknown",
+            "queued",
+            "receipt_unread",
+            "question_withdrawn",
+            "question_unread",
+            "unresolved",
+            "dropped",
+            "absorbed",
+            "classify_refused",
+            "touch_unmapped",
+            "did_work",
+            "write_lost",
+        ] {
+            assert!(
+                step9.contains(&format!("`{word}`")),
+                "step 9's journal line does not carry `{word}`"
+            );
+        }
+    }
+
     /// The contract lines Phase 3 writes down, each one a behaviour the
     /// overlord's acceptance measures: the arming, the scope, the
     /// stopped-session definition, the entry probe across every ledger door,

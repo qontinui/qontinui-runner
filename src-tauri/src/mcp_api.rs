@@ -14288,6 +14288,11 @@ pub fn create_router(
         // executor writes drift reports via the `record_regression_run`
         // Tauri command.
         .merge(crate::regression_api::routes())
+        // Plan 2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations
+        // Phase 4 — `GET /operator-touches/idle-at-prompt`: the `idle_at_prompt`
+        // touch keys this runner emitted, per terminal, for the overlord to
+        // classify the touch a stop raised. Read-only.
+        .merge(crate::mcp::operator_touches::routes())
         // Section 5b of UI Bridge redesign — `/trace/...` Trace API. Gated
         // on `settings.trace_api.enabled` (default false) because it
         // depends on the Alembic migration `section_5b_01_ui_bridge_causal_columns`

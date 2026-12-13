@@ -99,6 +99,102 @@ const UNREADABLE_PROBE_BACKOFF_MS: i64 = 60_000;
 /// backoff above). `0` = no backoff in force.
 static PROBE_NOT_BEFORE_MS: Mutex<i64> = Mutex::new(0);
 
+/// How many emitted `idle_at_prompt` touches [`EMITTED_IDLE_TOUCHES`] keeps
+/// per terminal. A reader wants the touch of ONE stop; a few episodes of
+/// history let it name that stop's touch after the session has idled again.
+pub const IDLE_TOUCH_HISTORY: usize = 8;
+
+/// One `idle_at_prompt` touch this runner emitted (plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 4). `key` is the caller-form idempotency key the runner enqueued it
+/// under (coord stores it tenant-prefixed; its classify door takes this
+/// caller form): the only address `coord_operator_touch_classify` accepts
+/// for a touch older than its 15-minute `kind` window, and the `touch_key`
+/// an overlord intervention row names when it absorbed this stop.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmittedIdleTouch {
+    pub key: String,
+    /// Start of the idle episode the touch was emitted for (wall-clock ms).
+    pub idle_since_ms: i64,
+    /// When the touch was enqueued (wall-clock ms).
+    pub emitted_at_ms: i64,
+}
+
+/// Per live terminal id, the touches emitted for it, newest first, at most
+/// [`IDLE_TOUCH_HISTORY`]. In memory only: a runner restart forgets them, so
+/// an empty list is UNKNOWN to a reader, never "no touch". Pruned with
+/// [`LAST_SETTLED_SINCE_MS`], for terminals no longer live.
+static EMITTED_IDLE_TOUCHES: Mutex<Option<HashMap<String, Vec<EmittedIdleTouch>>>> =
+    Mutex::new(None);
+
+/// Record one emitted touch for `terminal_id`, newest first, bounded.
+fn record_emitted_idle_touch(terminal_id: &str, touch: EmittedIdleTouch) {
+    let mut guard = EMITTED_IDLE_TOUCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(terminal_id.to_string())
+        .or_default();
+    list.insert(0, touch);
+    list.truncate(IDLE_TOUCH_HISTORY);
+}
+
+/// The touches this runner emitted for `terminal_id`, newest first.
+pub fn emitted_idle_touches(terminal_id: &str) -> Vec<EmittedIdleTouch> {
+    let guard = EMITTED_IDLE_TOUCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|m| m.get(terminal_id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// PURE: the touch emitted for the idle episode that began at
+/// `episode_since_ms`, if this runner emitted one. Exact match: an episode is
+/// identified by its start, which is what the watcher keys its emission on.
+pub fn touch_for_episode(
+    touches: &[EmittedIdleTouch],
+    episode_since_ms: i64,
+) -> Option<&EmittedIdleTouch> {
+    touches.iter().find(|t| t.idle_since_ms == episode_since_ms)
+}
+
+/// PURE: keep the touch ledger of live terminals only, so a closed
+/// terminal's touches cannot outlive it.
+fn retain_live_touches(
+    map: &mut HashMap<String, Vec<EmittedIdleTouch>>,
+    live: &std::collections::HashSet<&String>,
+) {
+    map.retain(|tid, _| live.contains(tid));
+}
+
+/// Record the touch an idle episode's emit enqueued. `None` means the
+/// emitter is disarmed and enqueued nothing, so nothing is recorded.
+/// Returns whether a touch was recorded.
+fn record_enqueued_idle_touch(
+    terminal_id: &str,
+    idle_since_ms: i64,
+    emitted_at_ms: i64,
+    key: Option<String>,
+) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    record_emitted_idle_touch(
+        terminal_id,
+        EmittedIdleTouch {
+            key,
+            idle_since_ms,
+            emitted_at_ms,
+        },
+    );
+    true
+}
+
 /// What one idle candidate's episode resolves to, given whether its pane is
 /// proven to host a `claude` process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +323,13 @@ pub fn scan_idle_touches_once() {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(map) = guard.as_mut() {
             map.retain(|tid, _| live.contains(tid));
+        }
+        drop(guard);
+        let mut emitted = EMITTED_IDLE_TOUCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = emitted.as_mut() {
+            retain_live_touches(map, &live);
         }
     }
 
@@ -390,7 +493,17 @@ pub fn scan_idle_touches_once() {
             Some(session.pinned_session_id()),
             Some(&tid),
         ) {
-            Ok(_) => settle_episode(tid, since_ms),
+            Ok(key) => {
+                // The key is what a reader classifies this stop's touch by
+                // (`GET /operator-touches/idle-at-prompt`).
+                record_enqueued_idle_touch(
+                    &tid,
+                    since_ms,
+                    chrono::Utc::now().timestamp_millis(),
+                    key,
+                );
+                settle_episode(tid, since_ms);
+            }
             Err(e) => {
                 warn!(
                     terminal_id = %tid,
@@ -643,6 +756,90 @@ pub fn on_notification_signal(key: &str, payload: &Value) -> NotificationOutcome
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tick's record decision: an enqueued key is recorded with the
+    /// episode it was emitted for, and a disarmed emit records nothing.
+    #[test]
+    fn an_enqueued_key_is_recorded_and_a_disarmed_emit_records_nothing() {
+        let terminal = format!("t-enqueued-{}", uuid::Uuid::new_v4());
+        assert!(!record_enqueued_idle_touch(&terminal, 1_000, 2_000, None));
+        assert!(emitted_idle_touches(&terminal).is_empty());
+        assert!(record_enqueued_idle_touch(
+            &terminal,
+            1_000,
+            2_000,
+            Some("k".to_string())
+        ));
+        assert_eq!(
+            emitted_idle_touches(&terminal),
+            vec![EmittedIdleTouch {
+                key: "k".to_string(),
+                idle_since_ms: 1_000,
+                emitted_at_ms: 2_000,
+            }]
+        );
+    }
+
+    /// The prune keeps a live terminal's touches and drops a closed one's.
+    #[test]
+    fn the_prune_drops_the_touches_of_terminals_no_longer_live() {
+        let live_id = "t-live".to_string();
+        let gone_id = "t-gone".to_string();
+        let touch = |key: &str, since: i64| EmittedIdleTouch {
+            key: key.to_string(),
+            idle_since_ms: since,
+            emitted_at_ms: since,
+        };
+        let mut map = HashMap::new();
+        map.insert(live_id.clone(), vec![touch("a", 1)]);
+        map.insert(gone_id.clone(), vec![touch("b", 2)]);
+        let live: std::collections::HashSet<&String> = [&live_id].into_iter().collect();
+        retain_live_touches(&mut map, &live);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&live_id], vec![touch("a", 1)]);
+        assert!(!map.contains_key(&gone_id));
+    }
+
+    fn emitted(key: &str, since: i64) -> EmittedIdleTouch {
+        EmittedIdleTouch {
+            key: key.to_string(),
+            idle_since_ms: since,
+            emitted_at_ms: since + 60_000,
+        }
+    }
+
+    /// The ledger keeps each terminal's touches newest first, bounded at
+    /// [`IDLE_TOUCH_HISTORY`], and never mixes two terminals' touches.
+    #[test]
+    fn the_emitted_touch_ledger_is_newest_first_bounded_and_per_terminal() {
+        let terminal = format!("t-ledger-{}", uuid::Uuid::new_v4());
+        let other = format!("t-ledger-{}", uuid::Uuid::new_v4());
+        for i in 0..(IDLE_TOUCH_HISTORY as i64 + 3) {
+            record_emitted_idle_touch(&terminal, emitted(&format!("k{i}"), i));
+        }
+        record_emitted_idle_touch(&other, emitted("other", 1));
+        let touches = emitted_idle_touches(&terminal);
+        assert_eq!(touches.len(), IDLE_TOUCH_HISTORY);
+        let newest = IDLE_TOUCH_HISTORY as i64 + 2;
+        assert_eq!(touches[0].key, format!("k{newest}"));
+        assert_eq!(touches[IDLE_TOUCH_HISTORY - 1].key, "k3");
+        assert_eq!(emitted_idle_touches(&other), vec![emitted("other", 1)]);
+        assert!(emitted_idle_touches("t-never-emitted").is_empty());
+    }
+
+    /// An episode is named by its start: the touch for the episode that
+    /// began at `since` is found exactly, and no other touch stands in for
+    /// an episode this runner did not record one for.
+    #[test]
+    fn a_touch_is_found_by_the_exact_start_of_its_episode() {
+        let touches = vec![emitted("new", 200_000), emitted("old", 50_000)];
+        assert_eq!(
+            touch_for_episode(&touches, 50_000).map(|t| t.key.as_str()),
+            Some("old")
+        );
+        assert_eq!(touch_for_episode(&touches, 50_001), None);
+        assert_eq!(touch_for_episode(&[], 50_000), None);
+    }
 
     /// `IDLE_THRESHOLD_MS` must stay derived from the shared bucket constant,
     /// not re-typed as an independent literal that could drift from it.

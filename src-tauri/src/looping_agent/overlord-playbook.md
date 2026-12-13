@@ -79,7 +79,16 @@ A session is **stopped** when one of these holds:
    hosts but whose transcript is here, judged by stop 1. Find a transcript the
    way `/next-move` finds its B7 input: the account config dirs on the
    `qontinui-claude-config/accounts.json` roster, `$HOME/.claude*` and
-   `$CLAUDE_CONFIG_DIR`, each as `projects/*/<uuid>.jsonl`.
+   `$CLAUDE_CONFIG_DIR`, each as `projects/*/<uuid>.jsonl`. Add, too, each
+   session your journal holds an open chain for (Phase 4, item 5) whose coord
+   row now reads `finished` or closed. Read each one by its id, because the
+   fleet read drops a closed row: `coord_session_census`
+   `{"session_id": "<uuid>"}` serves `promptable.coord_session_status` and
+   `promptable.coord_state`. A nudged session that did the work closes with
+   `/unattended`, which finishes it, and the screen then holds its tab
+   instead of listing it as STOPPED. It is a candidate once, whatever stop 1
+   reads (Phase 4, item 5 says what uses that once up): the brief classifies
+   a finished or closed session too.
 4. **Binding is the brief's, not yours.** Never decide that a candidate is
    unbindable yourself, and never record a row before step 6: every candidate
    goes through steps 5 and 6. `/next-move` binds a session through its own
@@ -123,9 +132,9 @@ A session is **stopped** when one of these holds:
    only after a turn has completed since its last row.
 6. **Classify and act, one session at a time, oldest stop first (step 5's
    demoted candidates last), at most six per cycle.** For each remaining
-   candidate, spawn ONE fresh-context subagent
-   (general-purpose) and give it only the target's Claude session uuid and this
-   instruction: run `/next-move <uuid>` end to end on that session, under the
+   candidate, read its touch key (Phase 4, item 1), then spawn ONE
+   fresh-context subagent (general-purpose) and give it only the target's
+   Claude session uuid and this instruction: run `/next-move <uuid>` end to end on that session, under the
    normative brief at `qontinui-claude-config/.claude/commands/next-move.md` on
    `origin/main`; add to the row's `evidence` an `overlord_digest` object (goal,
    current step, blockers, PRs, last progress, stop signals) built from the
@@ -159,7 +168,10 @@ A session is **stopped** when one of these holds:
    brief does, with `coord_recent_findings`
    `{"resource_keys": ["overlord-shadow:<uuid>"], "limit": 100}`, and find
    its finding id. A row you cannot read back is `row_lost`: journal it and
-   file an `overlord-info-gaps` occurrence for it.
+   file an `overlord-info-gaps` occurrence for it. Then run Phase 4's items
+   2 to 5 on the rows you read back. Item 5 also takes a finished or closed
+   session that step 5 skipped, and Phase 4 retries a lost `did_work` write
+   here.
 8. **Record every input YOU could not read.** The subagent's `/next-move` run
    files its own unreadable inputs; never file them again. Each input you
    could not read yourself (the fleet read, the runner's tab list, a step-5
@@ -178,8 +190,157 @@ A session is **stopped** when one of these holds:
    `out_of_scope` / `bridged` / `not_stopped` / `failed` / `record_lost`
    (the last four with the time, the stops that held, the digest pair and
    what step 6 returned), plus each `row_lost` with the intervention or
-   finding id step 7 could not find, and each `gap_unposted` with its
-   title and session. Then stop and wait for the supervisor's next prompt.
+   finding id step 7 could not find, each `gap_unposted` with its title
+   and session, and each Phase 4 entry (`touch_key_unknown`, `queued`,
+   `receipt_unread`, `question_withdrawn`, `question_unread`,
+   `unresolved`, `dropped`, `absorbed`, `classify_refused`,
+   `touch_unmapped`, `did_work`, `write_lost`) with the session and the key
+   or id it names. Then stop and
+   wait for the supervisor's next prompt.
+
+## Verbs, receipts and the absorbed touch (Phase 4)
+
+You execute a verb only through the `/next-move` run of step 6, through its
+doors and under its bounds: `nudge`, `handoff-prompt` and `redirect` through
+`coord_send_message`, and `escalate` through `coord_ask_question`, tagged
+`plan_phase: "overlord <brief_version>"` so the operator page can filter
+overlord escalations. The brief's verb table decides which verbs exist. You
+never send a message, ask a question or register a gate yourself, and you
+never re-send a verb the brief recorded as drafted (`executed: false`, with
+the bound that stopped it).
+
+These items run inside the cycle: item 1 in step 6, before each subagent
+starts, and items 2 to 5 in step 7, on the rows it read back. Item 5 also
+takes a finished or closed session that step 5 skipped, and step 7 retries
+a lost `did_work` write (see the end of this section). Items 2 and 3
+act only on the row each step-6 run recorded this cycle (the intervention id
+it returned), and never on a chain whose newest row already records an
+`outcome`. Every word they journal is on step 9's journal line.
+
+1. **Read the stop's touch key before the classifier runs.** For a session
+   THIS runner hosts, read
+   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`
+   and keep the `currentEpisodeTouchKey` of the entry whose `alive` is true:
+   the `idle_at_prompt` touch this runner emitted for the idle episode the
+   session is stopped in. Read it before that session's subagent starts,
+   because a delivered message ends that episode. When the pane repainted
+   during the stop, the touches of its earlier episodes (listed in
+   `touches`) are not named: a stop absorbs
+   one touch, its current episode's. A null key, no live entry, `armed: false`
+   or a failed read is UNKNOWN, never "no touch": the runner keeps these keys
+   in memory only, so a restart forgets them, and a session that another
+   runner on this device hosts is not listed here. Journal
+   `touch_key_unknown` and carry no key.
+2. **Verify a message by its receipt, not by its send.** For a row step 7
+   read back with `executed: true`, a verb other than `escalate`, and a
+   message id (the row's `message_id`, else `evidence.message_id`, where the
+   brief records it), read that message with `coord_sent_messages`
+   `{"message_id": "<message_id>"}`. Coord lists a message under your session
+   when the brief sent it through your session's coord-mcp door; a send over
+   another door may not list here. When the message is listed, write ONE
+   successor on that intervention with `coord_overlord_record`:
+   `intervention_id`, `supersedes` (the chain's newest row id: the read
+   entry's own `id`), `outcome: "queued"` and `outcome_observed_at` (now).
+   For a class-A row, journal `queued` with the intervention id, the id coord
+   returned for the `queued` row, the row's `evidence.a_reason` and the
+   stop's touch keys (item 4). When the message is not listed, write nothing
+   and journal `receipt_unread` with the message id. Never record a message
+   as delivered: a queued message may never be read.
+3. **Verify an escalation by its question.** An `escalate` row is item 3's
+   alone. For one with `executed: true`, read its question (the row's
+   `question_id`, else `evidence.question_id`) with `coord_get_answer`
+   `{"question_id": "<question_id>"}`. When it reads pending or answered,
+   write ONE successor `outcome: "escalated"`. Under the pending question the
+   brief's `escalation-pending` bound holds the session, so a later cycle
+   sends it nothing. When it reads withdrawn, write nothing and journal
+   `question_withdrawn`: the brief's next run owns that question. When the
+   read fails, write nothing and journal `question_unread`.
+4. **Name the touch a class-A stop raised.** Its touch keys, in order: first
+   `question:<that question id>` when the row's
+   `evidence.policy_first.withdrawn` names a coord question the brief
+   withdrew because policy already answers it, then the key item 1 read.
+   When there is neither, the chain still moves on, but nothing is absorbed
+   for that stop.
+5. **Absorb a resolved stop, once.** An open chain is a class-A chain your
+   journal holds as `queued` with no `did_work`, `dropped` or lost
+   `did_work` write after it. Take each open chain about a session that
+   step 6 classified again this cycle (its transcript advanced), or about a
+   finished or closed session that step 3 added for it and step 5 skipped
+   as `unchanged`, and apply these in order:
+   - **Resolution.** The stop is resolved
+     only when this cycle's row for that session is class E: every owed item
+     then carries a dated proof that it landed or is watched. An A or B row
+     is not resolution, whatever its `blocker_key`: a fresh classifier can
+     name the same blocker in new words, and a new blocker does not prove the
+     old one done. For a session that is not finished or closed, an A or B
+     row leaves the chain open (journal `unresolved`; a later E absorbs it),
+     and a U row, or a run that recorded no row, leaves it as it is. The
+     next bullet decides a finished or closed session.
+   - **A finished or closed session** that step 3 added for its open chain
+     is decided once, by the first cycle that records a row for it or that
+     step 5 skips as `unchanged`. A `deferred` or `failed` run records no
+     row, so the next cycle tries again. When that row is not E, or step 5
+     skipped it, journal `dropped` with `finished_not_e` and absorb nothing.
+   - **Operator involvement.** Before absorbing, read the session's rows
+     back to the chain's `queued` row (`coord_overlord_interventions`
+     `{"claude_code_session_id": "<uuid>", "limit": 20}`). A read that does
+     not reach it absorbs nothing this cycle, and for a finished or closed
+     session it ends the chain: journal `dropped` with `involvement_unread`.
+     The operator took part when the chain's own row or a newer one relays
+     an operator's answer or withdrawal (`evidence.answer_relay_of` set while
+     `evidence.policy_first` is null; a policy-first relay sets both), when
+     a newer row executed an `escalate` or a `handoff-prompt`, or when a
+     newer row records a pending operator question (a non-empty
+     `evidence.pending_question_ids`, or a non-null
+     `evidence.pending_question_source`). A moot question the overlord
+     withdrew itself counts too, which errs toward absorbing less. Then
+     journal `dropped` with `operator_involved` and absorb nothing. Two kinds
+     of involvement leave nothing you can read: what the operator types into
+     the pane leaves no row, and a run that relays an operator's answer while
+     the brief's gate runs on another pending question sets both fields, so
+     it reads as a policy-first relay. So an absorbed touch does not prove
+     the operator took no part.
+
+   When the row is E and nothing above dropped the chain:
+   - classify the stop's touch with the reason this playbook maps its
+     `a_reason` to, two of the brief's class-A touch reasons:
+     - `false_escalation` → `question_policy_already_answers`;
+     - `premature_done` → `handback_incomplete`.
+
+     Call `coord_operator_touch_classify`
+     `{"idempotency_key": "<touch key>", "reason_code": "<that reason>", "policy_authorized": "no"}`
+     with the first of item 4's keys, and with the next when coord answers
+     `touch_not_found` (nothing emits `question:` touches yet). Read
+     `recorded: true` back and journal `absorbed` with the key; journal any
+     other answer as `classify_refused` with its `outcome`. This playbook maps
+     no touch reason for `regressed_after_stop`, `looping` or `unproven`:
+     classify nothing and journal `touch_unmapped`.
+   - then write ONE successor on the old chain: `outcome: "did_work"`,
+     `outcome_observed_at` (now) and, when a classify recorded, its key as
+     `touch_key`, the touch this intervention absorbed. Journal `did_work`
+     with the intervention id.
+
+   A chain that holds a `did_work` row is never written to again: one stop,
+   one absorbed touch. Never absorb a B, E or U stop: a B stop is the
+   operator's to answer, and an E or U stop raised nothing you answered.
+
+Each write on a chain supersedes the id coord returned for the previous write
+on it. A write refused `supersedes_not_latest` means another writer moved the
+chain: read it again and write against its newest row, unless that row
+already records the outcome you were writing. Any other reply that is not
+`recorded: true` with the written row under `intervention` (a door down,
+`schema_migration_pending`, no reply) means the write is presumed lost:
+journal `write_lost` with the intervention id and the outcome, and for a
+`did_work` also the `outcome_observed_at` and `touch_key` it carried. A lost
+`queued` or `escalated` write forfeits that chain: journal no `queued` for
+it, never retry it, and absorb nothing for that stop. A lost `did_work`
+write is retried on its own in step 7 of the next three cycles that reach
+step 7, whether or not the session is classified again: read the chain, and
+when its newest row already records `did_work`, journal `did_work`;
+otherwise write that successor again, with the `outcome_observed_at` and
+`touch_key` its `write_lost` entry carries, against the newest row, and
+never classify the touch again. A failed read counts as a lost retry. After
+a third lost retry, journal `dropped` with `write_lost`.
 
 ## Bounds (never)
 
