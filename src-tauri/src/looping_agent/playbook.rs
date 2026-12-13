@@ -18,11 +18,19 @@
 /// `qontinui-dev-notes/playbooks/merge-shepherd-playbook.md`).
 pub const MERGE_SHEPHERD_PLAYBOOK: &str = include_str!("merge-shepherd-playbook.md");
 
-/// Resolve a bundled playbook by `playbook_ref`. Phase 1 knows exactly one;
-/// Phase 2 layers web-served records over this as the fallback.
+/// The bundled Overlord playbook: the OFFLINE FALLBACK for coord's
+/// `agent_playbook/overlord` document, which is the truth (plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 3).
+pub const OVERLORD_PLAYBOOK: &str = include_str!("overlord-playbook.md");
+
+/// Resolve a bundled playbook by `playbook_ref`. Every built-in agent needs its
+/// own arm here: [`resolve_playbook`] hands an unknown ref the Merge Shepherd's
+/// body, so an agent missing from this match would silently run as a shepherd.
 pub fn playbook_for(playbook_ref: &str) -> Option<&'static str> {
     match playbook_ref {
-        "merge-shepherd" => Some(MERGE_SHEPHERD_PLAYBOOK),
+        super::registry::MERGE_SHEPHERD_ID => Some(MERGE_SHEPHERD_PLAYBOOK),
+        super::registry::OVERLORD_ID => Some(OVERLORD_PLAYBOOK),
         _ => None,
     }
 }
@@ -244,6 +252,134 @@ mod tests {
         assert!(pb.contains("Never end your turn only waiting for a Fixer"));
         assert!(pb.contains("release again without `pushed_head`"));
         assert!(pb.contains("take the slot under the alert lease alone"));
+    }
+
+    /// Phase 3 of plan
+    /// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`:
+    /// without its own arm the overlord's ref would fall through
+    /// [`resolve_playbook`] to the Merge Shepherd's body (V8), and an agent that
+    /// acts on other sessions would run the merge train instead.
+    #[test]
+    fn the_overlord_has_its_own_bundled_playbook_not_the_shepherds() {
+        let pb = playbook_for("overlord").expect("the overlord has a bundled arm");
+        assert_ne!(pb, MERGE_SHEPHERD_PLAYBOOK);
+        assert!(!pb.contains("# Merge Shepherd"));
+        assert_eq!(pb, OVERLORD_PLAYBOOK);
+        // Offline, the overlord resolves to its own body, not the shepherd's.
+        assert_eq!(resolve_playbook(None, "overlord"), OVERLORD_PLAYBOOK);
+        assert_eq!(
+            resolve_playbook(Some("  \n"), "overlord"),
+            OVERLORD_PLAYBOOK
+        );
+        // Coord's document still wins over the bundled copy.
+        assert_eq!(
+            resolve_playbook(Some("# Overlord v2"), "overlord"),
+            "# Overlord v2"
+        );
+    }
+
+    /// The contract lines Phase 3 writes down, each one a behaviour the
+    /// overlord's acceptance measures: the arming, the scope, the
+    /// stopped-session definition, the entry probe across every ledger door,
+    /// the unbindable-session verdict left to the brief, the cost bound over
+    /// every candidate, the independent classifier and the bounds.
+    #[test]
+    fn the_bundled_overlord_playbook_carries_the_phase_3_contract() {
+        let pb = OVERLORD_PLAYBOOK;
+        assert!(pb.starts_with("# Overlord"));
+        assert!(pb.contains("`agent_playbook/overlord`"));
+        // Arming: coord's rule or an operator's local enable, never itself.
+        assert!(pb.contains("by an operator's explicit local enable of this agent"));
+        assert!(pb.contains("`QONTINUI_LOOPING_AGENT_ALLOW_SECONDARY=1`"));
+        // Scope (c): one device, never itself or a looping agent; a foreign
+        // session is journalled, never filed as a gap.
+        assert!(pb.contains("you classify only this device's sessions"));
+        assert!(pb.contains("skip it and journal it `out_of_scope`"));
+        assert!(pb.contains("**Never yourself, and never a looping agent.**"));
+        // The three stopped arms.
+        assert!(pb.contains("older than the 30-minute"));
+        assert!(pb.contains("it holds a pending operator question"));
+        assert!(pb.contains("its process has exited while its coord row is not `finished`"));
+        // Entry probe (implementation note 4).
+        assert!(pb.contains("**Entry probe.** Call `coord_overlord_interventions`"));
+        assert!(pb.contains("this cycle classifies NOTHING"));
+        // ...but only after every ledger door failed (finding 6e558994).
+        assert!(pb.contains("`select:mcp__coord-mcp__coord_overlord_interventions`"));
+        assert!(pb.contains("`POST https://coord.qontinui.io/mcp`"));
+        assert!(pb.contains("`GET https://coord.qontinui.io/coord/overlord/interventions?limit=1`"));
+        assert!(
+            pb.contains("Only when EVERY door fails, or one answers `schema_migration_pending`")
+        );
+        // The unbindable verdict (note 1) is the brief's: its three doors, a
+        // reader error is UNKNOWN, an off-runner session is never U.
+        assert!(pb.contains("**Binding is the brief's, not yours.**"));
+        assert!(pb.contains("`/coord/sessions/fleet`"));
+        assert!(pb.contains("`include_closed=true`"));
+        assert!(pb.contains("`coord_resolve_session`"));
+        assert!(pb.contains("`coord_orient`"));
+        assert!(pb.contains("it never makes\n   an off-runner session U"));
+        assert!(pb.contains("`session absent from /coord/sessions/fleet`"));
+        assert!(pb.contains("`stop_class: U` row with\n   `verb: leave`"));
+        // Cost bound: the digest pair over EVERY candidate, no reclassification
+        // when unchanged, and the six-per-cycle cap counts U runs too.
+        assert!(pb.contains("For EVERY candidate, before any row is written"));
+        assert!(pb.contains("class it returns, U included"));
+        assert!(pb.contains("`transcript_digest`"));
+        assert!(pb.contains("`transcript_lines`"));
+        assert!(pb.contains("do NOT reclassify it"));
+        // A run that recorded no row is journalled, and the journal (not
+        // only the ledger) decides `unchanged`; a tab with no transcript
+        // and no row yet is still classified once.
+        assert!(pb.contains("with the newest journal entry for that session that records a run"));
+        assert!(pb.contains("`not_stopped`"));
+        assert!(pb.contains("`record_lost`"));
+        assert!(pb.contains("with no row yet, send it to step 6"));
+        // A `not_stopped` skip expires on the playbook's own horizon (served
+        // policy defines no window to read), a demotion holds only while the
+        // pair is unchanged, and a run that recorded no row returns the
+        // brief's own report line, with what it did when it lost its record.
+        assert!(pb.contains("younger than 4 hours, this playbook's own re-check"));
+        assert!(pb.contains("pair is a new stop and keeps its place"));
+        assert!(pb.contains("demoted candidates last"));
+        assert!(pb.contains("the `NOT STOPPED` line alone"));
+        // A run the brief recorded on the finding bridge is `bridged`, read
+        // back where the brief wrote it, and never re-run on the same pair;
+        // the not-stopped re-run fires on a stop the entry did not record,
+        // which needs the entry's time and the stops that held.
+        assert!(pb.contains("`finding-bridge` with the finding id"));
+        assert!(pb.contains("a `bridged` entry with the same pair skips it"));
+        assert!(pb.contains("overlord-shadow:<uuid>"));
+        assert!(pb.contains("stop 2 or 3 holds that the entry did not record"));
+        assert!(pb.contains("recorded no ledger row: journal it with the time (UTC)"));
+        assert!(pb.contains("held when it ran (step 3's stops 1, 2 and 3)"));
+        assert!(pb.contains("(the last four with the time, the stops that held"));
+        assert!(pb.contains("or the `RECORD LOST` line with the"));
+        assert!(pb.contains("and the full record the brief"));
+        assert!(pb.contains("marked unrecorded: a journal copy is"));
+        // Live rows under the normative brief, by an independent classifier,
+        // carrying the per-session digest on `evidence`.
+        assert!(pb.contains("`/next-move <uuid>`"));
+        assert!(pb.contains("LIVE intervention row (`mode: live`)"));
+        assert!(pb.contains("`overlord_digest`"));
+        assert!(pb.contains(
+            "the classification is\n   independent only if the classifier never saw yours"
+        ));
+        assert!(pb.contains("`overlord-info-gaps`"));
+        // The subagent files its own gaps; the overlord files only its own,
+        // read back by key first.
+        assert!(pb.contains("files its own unreadable inputs; never file them again"));
+        assert!(pb.contains("`coord_recent_findings`"));
+        // Every word a step journals is on the cycle's journal line.
+        assert!(pb.contains("plus each `row_lost` with the"));
+        assert!(pb.contains("each `gap_unposted` with its"));
+        // An in-scope gap title, never the out-of-scope one.
+        assert!(pb.contains("`transcript not found under any account config dir`"));
+        assert!(!pb.contains("transcript not on the classifying device"));
+        // Bounds.
+        assert!(pb.contains("Never act on a U"));
+        assert!(pb.contains("Never spawn a session and never close one"));
+        assert!(pb.contains("Never write an operator label"));
+        assert!(pb.contains("You never arm, disarm or\nre-count yourself"));
     }
 
     #[test]
