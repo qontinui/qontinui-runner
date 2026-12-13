@@ -336,6 +336,7 @@ pub fn user_chose_session(args: &[String]) -> bool {
 ///   * `plugin` (alias `plugins`): neither `plugin eval` nor `plugin
 ///     install` registers any of the three, so `claude plugin install foo`
 ///     failed in every pinned terminal and a pinned `plugin eval` never
+///
 ///     started the children it runs.
 /// Every word but four is a registered command or alias; `project` is hidden
 /// but registered (2.1.334 prints that `claude project purge` is now
