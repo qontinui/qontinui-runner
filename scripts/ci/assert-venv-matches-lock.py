@@ -58,15 +58,26 @@ def installed_distributions() -> dict[str, str]:
     return out
 
 
+# Poetry serialises its never-satisfiable EmptyMarker as this literal, which is
+# not PEP 508 and which `packaging` refuses to parse.
+POETRY_EMPTY_MARKER = "<empty>"
+
+
+def _evaluate(marker: str, env: dict[str, str] | None) -> bool:
+    if marker.strip() == POETRY_EMPTY_MARKER:
+        return False
+    return Marker(marker).evaluate(env)
+
+
 def _applies(markers, groups: set[str], env: dict[str, str] | None) -> bool:
     """Does a lock entry's `markers` select it for any of `groups`?"""
     if not markers:
         return True
     if isinstance(markers, str):
-        return Marker(markers).evaluate(env)
+        return _evaluate(markers, env)
     # Poetry writes only groups whose marker is not "any": a group listed in
     # `groups` but absent from the table applies unconditionally.
-    return any(g not in markers or Marker(markers[g]).evaluate(env) for g in groups)
+    return any(g not in markers or _evaluate(markers[g], env) for g in groups)
 
 
 def check(
@@ -76,23 +87,39 @@ def check(
     env: dict[str, str] | None = None,
 ) -> list[str]:
     problems: list[str] = []
-    locked: dict[str, str] = {}
+    # A lock may list one name several times, each version behind a disjoint
+    # platform marker (torch 2.11.0 vs 2.11.0+cu128). The locked version of a
+    # name is therefore the one(s) whose marker selects this platform; only
+    # when none does are all of its versions accepted.
+    all_versions: dict[str, set[str]] = {}
+    selected_versions: dict[str, set[str]] = {}
     required: set[str] = set()
     # Path dependencies are installed from a sibling checkout's HEAD, so their
     # version is the sibling's own and is not a property of this lock.
     path_deps: set[str] = set()
     for pkg in lock["package"]:
         name = norm(pkg["name"])
-        locked[name] = pkg["version"]
+        markers = pkg.get("markers")
+        pkg_groups = set(pkg.get("groups", ["main"]))
+        in_groups = pkg_groups & groups
+        all_versions.setdefault(name, set()).add(pkg["version"])
+        # Select by the requested groups; an entry in none of them is judged
+        # by its own groups (it may still be installed, e.g. by another sync).
+        if _applies(markers, in_groups or pkg_groups, env):
+            selected_versions.setdefault(name, set()).add(pkg["version"])
         if pkg.get("source", {}).get("type") in ("directory", "file"):
             path_deps.add(name)
-        in_groups = set(pkg.get("groups", ["main"])) & groups
-        if in_groups and _applies(pkg.get("markers"), in_groups, env):
+        if in_groups and _applies(markers, in_groups, env):
             required.add(name)
-    for name, want in sorted(locked.items()):
+    locked = {
+        name: " or ".join(sorted(selected_versions.get(name) or versions))
+        for name, versions in all_versions.items()
+    }
+    for name, versions in sorted(all_versions.items()):
+        allowed = selected_versions.get(name) or versions
         have = installed.get(name)
-        if have is not None and have != want and name not in path_deps:
-            problems.append(f"{name}: installed {have}, lock {want}")
+        if have is not None and have not in allowed and name not in path_deps:
+            problems.append(f"{name}: installed {have}, lock {locked[name]}")
     for name in sorted(required - installed.keys()):
         problems.append(f"{name}: locked {locked[name]} but not installed")
     for name in sorted(installed.keys() - locked.keys() - BUILD_TOOLING):
