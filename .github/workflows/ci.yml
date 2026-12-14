@@ -3170,7 +3170,9 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v5
+      # id: the npm half's steps run only when this checkout succeeded.
+      - id: checkout
+        uses: actions/checkout@v5
 
       # checkout-sibling writes $GITHUB_WORKSPACE/../qontinui-schemas, which
       # actions/checkout never cleans, and refuses a destination that already
@@ -3332,19 +3334,21 @@ jobs:
       # A hosted image ships node; a nawa org runner is not known to, and both
       # the gate script and pnpm need it. Caches off: this job installs no
       # dependencies, the gate only audits lockfiles.
-      # `!cancelled()` on these two steps and the gate: a red `cargo audit`
-      # above must not skip the npm verdict (an advisory has kept it red on
-      # every PR for days). The job is still red when either step fails, and
-      # a setup that did not run leaves the gate failing closed, as UNKNOWN.
+      # These two steps and the gate run on `!cancelled()` and a successful
+      # checkout, not on `success()`: a red `cargo audit` above (a new RustSec
+      # advisory reds it on every PR at once, with no Cargo.lock change) must
+      # not skip the npm verdict. After a failed checkout they skip, so the
+      # gate never judges a tree this job did not check out. A failed setup
+      # leaves the job red whatever the gate then prints.
       - name: Setup Node.js
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         uses: actions/setup-node@v5
         with:
           node-version: "20"
           package-manager-cache: false
 
       - name: Setup pnpm
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         uses: pnpm/action-setup@v4
         with:
           version: 10.33.2
@@ -3362,8 +3366,9 @@ jobs:
       # pnpm.auditConfig ignore is refused as drift, and pnpm.configDependencies
       # is removed from the audited copy (a config dependency's pnpmfile could
       # filter or forge the report).
-      # The exit code names the arm (3 diff, 4 absolute, 5 both, 1 no verdict,
-      # 2 BASE unresolved).
+      # The exit code names the arm (3 diff, 4 absolute, 5 both, 2 BASE
+      # unresolved, 1 no verdict: an UNKNOWN audit, a failed self-test, or an
+      # unexpected error). The gate prints the HEAD and BASE shas it audited.
       # BASE (PR merge-base / trunk push `before` / merge-base with main for
       # merge-candidate refs, where an unresolvable BASE is UNKNOWN) is
       # resolved inside the script, fetching as needed. The step replaced
@@ -3371,7 +3376,7 @@ jobs:
       # Logic: scripts/ci-pnpm-audit-gate.mjs. Plan
       # 2026-11-02-only-cargo-lock-is-gated-by-a-dependency-audit (PR B).
       - name: pnpm audit gate
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}

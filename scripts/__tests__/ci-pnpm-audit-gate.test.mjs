@@ -9,19 +9,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  AUDIT_RETRY_DELAY_MS,
   AuditUnreadable,
   EXIT,
+  GIT_SPAWN_OPTIONS,
   GRACE_DAYS,
   GateUsageError,
   WAIVERS_FILE,
   auditConfigDrift,
   auditEnv,
+  auditSpawnOptions,
   auditableManifest,
   lockPackageCount,
   escapeAnnotation,
@@ -898,7 +901,11 @@ test("summaryBlock() survives a very large number of backtick runs", () => {
   assert.ok(block.startsWith("### pnpm audit gate"));
 });
 
-/** Does this Node's JSON.parse error quote `needle` from the source? (V8 quotes ~10 characters; older V8 none.) */
+/**
+ * Does this Node's JSON.parse error quote `needle` from the source? Node 20+'s V8 quotes the
+ * source around the error offset (about 10 characters each side, or all of a short source);
+ * Node 18's quoted none.
+ */
 function jsonErrorQuotes(text, needle) {
   try {
     JSON.parse(text);
@@ -909,8 +916,10 @@ function jsonErrorQuotes(text, needle) {
 }
 
 test("e2e (any OS): a waivers file whose JSON error quotes a workflow command prints it as no command", () => {
-  // Two files, because V8 quotes only the first ~10 characters of the source:
+  // Two files, each short enough for V8 to quote whole (it quotes only about 10 characters
+  // either side of the error, so one file could not carry both commands into the output):
   // one puts a `::` command on its own line, one starts with a legacy `##[` command.
+  let quoted = 0;
   for (const [waivers, needle, inert] of [
     ["[" + NL + "::add-mask::FAIL", "::add-mask", "?::add-mask"],
     ["##[add-mask]FAIL", "##[add-mas", "##?[add-mas"],
@@ -922,8 +931,13 @@ test("e2e (any OS): a waivers file whose JSON error quotes a workflow command pr
     assert.ok(r.summary && r.summary.startsWith("### pnpm audit gate"), String(r.summary));
     assert.ok(!r.summary.includes("##["), r.summary);
     // Not vacuous: where this Node quotes the source, the quoted command is IN the output, made inert.
-    if (jsonErrorQuotes(waivers, needle)) assert.ok(r.stdout.includes(inert), `${inert} not in: ${r.stdout}`);
+    if (jsonErrorQuotes(waivers, needle)) {
+      quoted += 1;
+      assert.ok(r.stdout.includes(inert), `${inert} not in: ${r.stdout}`);
+    }
   }
+  // A Node that quotes neither source would leave the inert-output checks unrun: fail rather than pass vacuously.
+  assert.ok(quoted > 0, `this Node (${process.version}) quotes neither source in a JSON.parse error, so nothing here was checked`);
 });
 
 test("e2e: a waiver reason carrying a legacy ##[ command is printed inert", { skip: E2E_SKIP }, () => {
@@ -956,4 +970,89 @@ test("exitForError(): 2 only for a usage error, 1 (no verdict) for anything else
   assert.equal(exitForError(new GateUsageError("x")), EXIT.usage);
   assert.equal(exitForError(new TypeError("x")), EXIT.noVerdict);
   assert.equal(exitForError(new Error("git show failed")), EXIT.noVerdict);
+});
+
+test("an in-grace advisory whose waiver lapses before it ages is told it will fail", () => {
+  // Created 2 days ago: the grace ends in 5 days, but the waiver covers only through tomorrow.
+  const a = advisory(1, "ws", "high", { created: daysAgo(2) });
+  const r = runGate(unchanged(report(a), [{ ghsa: G.a, package: "ws", reason: "fix lands next week", expires: daysAhead(1) }]).deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  const all = r.annotations.join(" | ");
+  assert.match(all, new RegExp(`fails this gate in \\d+ day\\(s\\): waiver ${G.a} lapses after ${daysAhead(1)}`), all);
+  assert.ok(!all.includes("covers it until"), all);
+});
+
+test("the second audit attempt waits first; a first-try success does not wait", () => {
+  const h = changed({ lockA: report(), lockB: "ERR_PNPM_AUDIT_BAD_RESPONSE The audit endpoint responded with 503" });
+  const events = [];
+  const audit = h.deps.audit;
+  h.deps.audit = (files) => {
+    events.push("audit");
+    return audit(files);
+  };
+  h.deps.pause = () => events.push("pause");
+  assert.equal(runGate(h.deps).verdict, "unknown");
+  assert.deepEqual(events, ["audit", "pause", "audit"]);
+
+  const ok = unchanged(report());
+  let paused = 0;
+  ok.deps.pause = () => (paused += 1);
+  assert.equal(runGate(ok.deps).exitCode, EXIT.pass);
+  assert.equal(paused, 0);
+  assert.ok(AUDIT_RETRY_DELAY_MS >= 5_000 && AUDIT_RETRY_DELAY_MS <= 60_000, String(AUDIT_RETRY_DELAY_MS));
+});
+
+test("every child process runs under a timeout that kills it", () => {
+  const env = { X: "1" };
+  const audit = auditSpawnOptions("some-dir", env);
+  assert.equal(audit.cwd, "some-dir");
+  assert.equal(audit.env, env);
+  for (const [name, opts] of [["git", GIT_SPAWN_OPTIONS], ["pnpm audit", audit]]) {
+    assert.ok(Number.isFinite(opts.timeout) && opts.timeout > 0 && opts.timeout <= 10 * 60 * 1000, `${name}: ${opts.timeout}`);
+    assert.equal(opts.killSignal, "SIGKILL", name);
+  }
+});
+
+test("the run names the commits it judged, by sha", () => {
+  const h = unchanged(report());
+  const log = [];
+  h.deps.log = (l) => log.push(l);
+  runGate(h.deps);
+  assert.ok(log.includes("pnpm-audit-gate: auditing HEAD sha-HEAD (HEAD) against BASE sha-BASE (BASE)"), log.join(" | "));
+});
+
+test("e2e (any OS): an unexpected error exits 1 (no verdict), not 2, and still writes the summary", () => {
+  // A RUNNER_TEMP that does not exist makes the audit's temp dir fail: an error no arm anticipates.
+  const missing = join(tmpdir(), `pnpm-audit-gate-missing-${process.pid}`, "runner-temp");
+  const r = runCli([], { parentEnv: { ...process.env, RUNNER_TEMP: missing }, summary: true });
+  assert.equal(r.status, EXIT.noVerdict, r.stdout);
+  assert.match(r.stdout, /::error title=pnpm audit gate::/);
+  assert.match(r.summary ?? "", /no verdict \(exit 1\)/, String(r.summary));
+});
+
+test("e2e (any OS): run through a linked directory, the CLI still runs (no silent exit 0)", () => {
+  const root = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-link-"));
+  const link = join(root, "linked");
+  try {
+    // A copy, not the repo's own scripts/, so cleanup can never reach the checkout through the link.
+    const real = join(root, "real");
+    mkdirSync(real);
+    copyFileSync(SCRIPT, join(real, "ci-pnpm-audit-gate.mjs"));
+    symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
+    const work = join(root, "work");
+    mkdirSync(work);
+    const env = e2eEnv(process.env);
+    delete env.GITHUB_ACTIONS;
+    delete env.GITHUB_STEP_SUMMARY;
+    const r = spawnSync(process.execPath, [join(link, "ci-pnpm-audit-gate.mjs"), "--base", "no-such-rev"], { cwd: work, env, encoding: "utf8" });
+    assert.equal(r.status, EXIT.usage, r.stdout + r.stderr);
+    assert.match(r.stdout, /no-such-rev does not resolve/);
+  } finally {
+    try {
+      unlinkSync(link);
+    } catch {
+      // Not created.
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });

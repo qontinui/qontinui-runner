@@ -2421,17 +2421,37 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     );
     // The npm half of the job runs even when `cargo audit` above it is red,
     // so a Rust advisory can never skip the npm verdict; `!cancelled()` and
-    // nothing looser, so the steps still stop on a cancel.
+    // nothing looser, so the steps still stop on a cancel; and only after
+    // this job's own checkout succeeded, so the gate never judges a tree the
+    // job did not check out (a persistent self-hosted runner keeps the
+    // previous job's).
+    const NPM_HALF_IF: &str = "${{ !cancelled() && steps.checkout.outcome == 'success' }}";
     for name in ["Setup Node.js", "Setup pnpm", GATE] {
         assert_eq!(
             find_step(&security, name)
                 .get("if")
                 .and_then(|v| v.as_str()),
-            Some("${{ !cancelled() }}"),
-            "`{name}` must carry exactly `if: ${{{{ !cancelled() }}}}`, so a red \
-             `cargo audit` does not skip the npm verdict"
+            Some(NPM_HALF_IF),
+            "`{name}` must carry exactly `if: {NPM_HALF_IF}`, so a red `cargo audit` \
+             does not skip the npm verdict and a failed checkout does"
         );
     }
+    let checkout_ids: Vec<&str> = security
+        .iter()
+        .filter(|s| {
+            s.get("uses")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.starts_with("actions/checkout@"))
+        })
+        .map(|s| s.get("id").and_then(|v| v.as_str()).unwrap_or("<no id>"))
+        .collect();
+    assert_eq!(
+        checkout_ids,
+        ["checkout"],
+        "`security` must check out once, as step id `checkout`, which the npm half's \
+         `if:` reads (an unknown step id expands to the empty string, so the npm half \
+         would never run)"
+    );
     let expected_env: serde_yaml::Value = serde_yaml::from_str(
         "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n\
          PUSH_BEFORE: ${{ github.event.before }}\n",
