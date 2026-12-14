@@ -112,6 +112,9 @@ pub enum ReplayRefusal {
     /// A relative `--add-dir` on Windows whose launch directory is an MSYS
     /// path (`/c/...`): a PowerShell pane cannot resolve it (review r2, N5).
     MsysLaunchDirectory { index: usize },
+    /// An `--add-dir` on Windows that is itself an MSYS path (`/c/...`): typed
+    /// into a PowerShell pane it names another directory (review A5 on #3707).
+    MsysPath { index: usize },
     /// The session was launched in print mode (`-p`/`--print`).
     PrintMode,
     /// More than [`MAX_ARGV_TOKENS`] tokens.
@@ -152,6 +155,11 @@ impl std::fmt::Display for ReplayRefusal {
                 f,
                 "launch argument {index} (flag --add-dir) is relative and the launch directory is \
                  an MSYS path"
+            ),
+            ReplayRefusal::MsysPath { index } => write!(
+                f,
+                "launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \
+                 pane cannot resolve"
             ),
             ReplayRefusal::PrintMode => {
                 write!(f, "the session was launched in print mode (-p/--print)")
@@ -456,17 +464,18 @@ fn is_drive_path(dir: &str) -> bool {
         && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
 }
 
-/// Whether `cwd` is an MSYS path (`/c/...`, `/c`): Git Bash's spelling of a
+/// Whether `path` is an MSYS path (`/c/...`, `/c`): Git Bash's spelling of a
 /// Windows directory, which a PowerShell pane cannot use.
-fn is_msys_path(cwd: &str) -> bool {
-    let b = cwd.as_bytes();
+fn is_msys_path(path: &str) -> bool {
+    let b = path.as_bytes();
     b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
 }
 
 /// An `--add-dir` value (bare, or the whole `--add-dir=<dir>` token) with a
 /// relative directory resolved against the absolute launch directory. On
-/// Windows a drive-letter path is absolute, and a relative one under an MSYS
-/// launch directory is refused (review r2, N5).
+/// Windows a drive-letter path is absolute, and an MSYS one — the directory
+/// itself (review A5 on #3707) or, for a relative one, the launch directory
+/// (review r2, N5) — is refused.
 fn resolve_add_dir(
     token: &str,
     index: usize,
@@ -477,6 +486,9 @@ fn resolve_add_dir(
         Some(dir) => ("--add-dir=", dir),
         None => ("", token),
     };
+    if windows && is_msys_path(dir) {
+        return Err(ReplayRefusal::MsysPath { index });
+    }
     if dir.starts_with('/') {
         return Ok(token.to_string());
     }
@@ -1063,6 +1075,21 @@ mod tests {
         assert_eq!(
             w(&["--add-dir", "lib"], Some("/c/proj")),
             Err(ReplayRefusal::MsysLaunchDirectory { index: 1 })
+        );
+        // Review A5 on #3707: an absolute MSYS `--add-dir` is refused too —
+        // PowerShell would read `/c/work/lib` as `\c\work\lib` on the
+        // current drive — while off Windows it is an ordinary absolute path.
+        assert_eq!(
+            w(&["--add-dir", "/c/work/lib"], Some("C:/proj")),
+            Err(ReplayRefusal::MsysPath { index: 1 })
+        );
+        assert_eq!(
+            w(&["--verbose", "--add-dir=/d"], None),
+            Err(ReplayRefusal::MsysPath { index: 1 })
+        );
+        assert_eq!(
+            replay_args_on(&argv(&["--add-dir", "/c/work/lib"]), SID, None, false).unwrap(),
+            argv(&["--add-dir", "/c/work/lib"])
         );
         assert_eq!(
             w(&["--add-dir", "lib"], None),
