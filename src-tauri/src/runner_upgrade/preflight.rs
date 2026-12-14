@@ -1903,6 +1903,7 @@ pub(crate) mod tests {
             wind_down_arm: None,
             finish_reason: None,
             finish_synced: false,
+            resume_flags: None,
             finish_coord_session_id: None,
             finish_coord_readdressed: false,
             spawn_device_default: None,
