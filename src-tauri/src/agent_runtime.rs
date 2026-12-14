@@ -9583,10 +9583,8 @@ async fn run_gate_continuation_inner(
             if payload.presentation == Presentation::Headless {
                 crate::session::continuation_outcome_outbox::take_episode(gate_id);
             }
-            // The withheld decision is `gate_outcome_to_post`'s; the failed-spawn
-            // decision stays `settle_failed_gate_spawn`'s (D5).
-            match (&result, gate_outcome_to_post(&result, outcome_withheld)) {
-                (Ok(_), Some(resolution)) => {
+            match gate_step4_action(&result, outcome_withheld) {
+                GateStep4::Post(resolution) => {
                     post_spawn_outcome(
                         gate_id,
                         device_id,
@@ -9602,7 +9600,7 @@ async fn run_gate_continuation_inner(
                 // in `settle_failed_gate_spawn`, which the unit test drives. A
                 // seam refusal after a claim that never reached coord is
                 // deferred unclaimed, which is not a failure, so it returns `Ok`.
-                (Err(e), Some(_)) => {
+                GateStep4::Settle(e) => {
                     if let FailedSpawnDisposition::DeferUnclaimed(_) = settle_failed_gate_spawn(
                         gate_id,
                         errored_claim,
@@ -9625,7 +9623,7 @@ async fn run_gate_continuation_inner(
                         return Ok(());
                     }
                 }
-                (_, None) => error!(
+                GateStep4::Withhold => error!(
                     "agent_runtime: gate={gate_id} continuation outcome WITHHELD — the stalled \
                      pane's close did not complete and its child may still run; neither spawned \
                      nor spawn_failed is posted while the hold lasts"
@@ -11133,13 +11131,29 @@ async fn run_unobserved_condition_check<S>(
     (end, unobserved_condition_check_failure(end, started))
 }
 
-/// The gate outcome Step 4 posts: `None` — post nothing — while a start is
-/// unobserved and its child may be running.
-fn gate_outcome_to_post(
+/// What Step 4 does for a gate continuation. While a start is unobserved and
+/// its child may be running, it posts nothing ([`GateStep4::Withhold`]).
+/// Otherwise a success posts its resolution, and a failure goes to
+/// `settle_failed_gate_spawn` (D5), which decides between `spawn_failed` and
+/// deferring the gate unclaimed.
+#[derive(Debug)]
+enum GateStep4<'a> {
+    Post(SpawnResolution),
+    Settle(&'a anyhow::Error),
+    Withhold,
+}
+
+fn gate_step4_action(
     result: &anyhow::Result<Option<uuid::Uuid>>,
     unobserved: bool,
-) -> Option<SpawnResolution> {
-    (!unobserved).then(|| spawn_resolution_outcome(result))
+) -> GateStep4<'_> {
+    if unobserved {
+        return GateStep4::Withhold;
+    }
+    match result {
+        Ok(_) => GateStep4::Post(spawn_resolution_outcome(result)),
+        Err(e) => GateStep4::Settle(e),
+    }
 }
 
 /// Whether Step 4 acks a work-unit dispatch consumed: only on a success whose
@@ -29045,16 +29059,21 @@ mod tests {
     fn an_unobserved_start_posts_no_gate_outcome_and_acks_no_dispatch() {
         let ok: anyhow::Result<Option<uuid::Uuid>> = Ok(Some(uuid::Uuid::new_v4()));
         let err: anyhow::Result<Option<uuid::Uuid>> = Err(anyhow::anyhow!("x"));
-        assert_eq!(gate_outcome_to_post(&ok, true), None);
-        assert_eq!(gate_outcome_to_post(&err, true), None);
-        assert_eq!(
-            gate_outcome_to_post(&ok, false).map(|r| r.outcome),
-            Some(ContinuationOutcome::Spawned)
-        );
-        assert_eq!(
-            gate_outcome_to_post(&err, false).map(|r| r.outcome),
-            Some(ContinuationOutcome::SpawnFailed)
-        );
+        assert!(matches!(gate_step4_action(&ok, true), GateStep4::Withhold));
+        assert!(matches!(gate_step4_action(&err, true), GateStep4::Withhold));
+        assert!(matches!(
+            gate_step4_action(&ok, false),
+            GateStep4::Post(SpawnResolution {
+                outcome: ContinuationOutcome::Spawned,
+                ..
+            })
+        ));
+        // A failure is never posted here: it goes to `settle_failed_gate_spawn`
+        // (D5), which may defer the gate unclaimed instead of failing it.
+        assert!(matches!(
+            gate_step4_action(&err, false),
+            GateStep4::Settle(e) if e.to_string() == "x"
+        ));
         assert!(!dispatch_consume_ack(&ok, true));
         assert!(dispatch_consume_ack(&ok, false));
         assert!(!dispatch_consume_ack(&err, false));
