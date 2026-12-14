@@ -132,7 +132,7 @@ impl PreEvidenceSnapshot {
     /// Whether `terminal_id` is positively gone: the live set was read and
     /// does not hold it. A blank id (a record held for an account choice,
     /// detached from any pane) is never "gone".
-    fn is_dead_terminal(&self, terminal_id: &str) -> bool {
+    pub(super) fn is_dead_terminal(&self, terminal_id: &str) -> bool {
         !terminal_id.trim().is_empty()
             && self
                 .live_terminals
