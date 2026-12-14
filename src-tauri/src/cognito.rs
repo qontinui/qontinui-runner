@@ -1071,7 +1071,9 @@ mod tests {
     /// Start an attempt on a free port and wait for it to register. The port
     /// from `free_port` is released before the attempt binds it, so another
     /// process can take it in between; that attempt ends with a bind error and
-    /// is retried on a fresh port instead of failing the test.
+    /// is retried on a fresh port instead of failing the test. Both pending
+    /// sign-in tests register through here; an attempt that ends early for any
+    /// reason other than a bind race panics with the attempt's own error.
     fn start_registered_attempt(
         url: &'static str,
     ) -> (
@@ -1085,7 +1087,12 @@ mod tests {
             if let Some(pending) = wait_for_pending_or_exit(url, &attempt) {
                 return (port, attempt, pending);
             }
-            let _ = attempt.join();
+            let result = attempt.join().expect("attempt thread");
+            let err = result.expect_err("an attempt with no browser cannot succeed");
+            assert!(
+                err.contains("could not bind loopback callback"),
+                "attempt ended before registering for a reason other than a bind race: {err}"
+            );
         }
         panic!("no attempt for {url} registered after 5 ports");
     }
@@ -1128,9 +1135,8 @@ mod tests {
         let _guard = PENDING_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let port = free_port();
-        let first = start_attempt(port, "https://auth.example/authorize?attempt=first");
-        wait_for_pending("https://auth.example/authorize?attempt=first");
+        let (port, first, _) =
+            start_registered_attempt("https://auth.example/authorize?attempt=first");
 
         // The 2026-11-15 shape: a retry inside the first attempt's window.
         // Before P1.2 it failed with `Address already in use`.
