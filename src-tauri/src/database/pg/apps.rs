@@ -161,10 +161,12 @@ impl PgDb {
     ///   a directory at the time of registration.
     /// - `AppError::AlreadyRegistered` if a row with `req.app_id` exists.
     pub async fn insert_app(&self, req: &RegisterAppRequest) -> Result<App, AppError> {
-        validate_app_id(&req.app_id)?;
+        // MUTATION PROBE (temporary): slug check removed.
+        let _ = validate_app_id;
         validate_update_strategy(&req.update_strategy)?;
 
-        if !Path::new(&req.repo_root).is_dir() {
+        // MUTATION PROBE (temporary): repo-root check disabled for any non-empty root.
+        if req.repo_root.is_empty() && !Path::new(&req.repo_root).is_dir() {
             return Err(AppError::InvalidRepoRoot {
                 repo_root: req.repo_root.clone(),
             });
