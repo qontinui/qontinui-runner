@@ -979,30 +979,37 @@ export function gitReadFile(rev, path, spawn = spawnSync) {
   return show.stdout;
 }
 
-const realGit = {
-  revParse: gitResolveRev,
-  isShallow: () => gitRun(["rev-parse", "--is-shallow-repository"]).stdout.trim() === "true",
-  fetch(refspecs, { depth, refetch = false }) {
-    // A --depth fetch of a commit that is already present RE-TRUNCATES its
-    // history (measured: fetching main == HEAD at depth 1 dropped HEAD^), so a
-    // sha we already hold is never re-fetched with a depth.
-    if (depth !== "unshallow" && !refetch) {
-      refspecs = refspecs.filter((r) => !/^[0-9a-f]{40}$/.test(r) || gitRun(["cat-file", "-e", `${r}^{commit}`]).status !== 0);
-      if (!refspecs.length) return true;
-    }
-    const args = ["fetch", "--no-tags", "--quiet"];
-    // Depth flags only on an already-shallow clone: --depth on a full clone
-    // would MAKE it shallow.
-    if (realGit.isShallow()) args.push(depth === "unshallow" ? "--unshallow" : `--depth=${depth}`);
-    else if (depth === "unshallow") return true;
-    return gitRun([...args, "origin", ...refspecs], { stdio: ["ignore", "inherit", "inherit"] }).status === 0;
-  },
-  mergeBase(a, b) {
-    const r = gitRun(["merge-base", a, b]);
-    return r.status === 0 ? r.stdout.trim() : null;
-  },
-  isAncestor: (a, b) => gitRun(["merge-base", "--is-ancestor", a, b]).status === 0,
-};
+/** resolveBase's git operations, every one through gitRun. `spawn` is injectable for tests. */
+export function makeRealGit(spawn = spawnSync) {
+  const run = (args, opts = {}) => gitRun(args, opts, spawn);
+  const git = {
+    revParse: (rev) => gitResolveRev(rev, spawn),
+    isShallow: () => run(["rev-parse", "--is-shallow-repository"]).stdout.trim() === "true",
+    fetch(refspecs, { depth, refetch = false }) {
+      // A --depth fetch of a commit that is already present RE-TRUNCATES its
+      // history (measured: fetching main == HEAD at depth 1 dropped HEAD^), so a
+      // sha we already hold is never re-fetched with a depth.
+      if (depth !== "unshallow" && !refetch) {
+        refspecs = refspecs.filter((r) => !/^[0-9a-f]{40}$/.test(r) || run(["cat-file", "-e", `${r}^{commit}`]).status !== 0);
+        if (!refspecs.length) return true;
+      }
+      const args = ["fetch", "--no-tags", "--quiet"];
+      // Depth flags only on an already-shallow clone: --depth on a full clone
+      // would MAKE it shallow.
+      if (git.isShallow()) args.push(depth === "unshallow" ? "--unshallow" : `--depth=${depth}`);
+      else if (depth === "unshallow") return true;
+      return run([...args, "origin", ...refspecs], { stdio: ["ignore", "inherit", "inherit"] }).status === 0;
+    },
+    mergeBase(a, b) {
+      const r = run(["merge-base", a, b]);
+      return r.status === 0 ? r.stdout.trim() : null;
+    },
+    isAncestor: (a, b) => run(["merge-base", "--is-ancestor", a, b]).status === 0,
+  };
+  return git;
+}
+
+const realGit = makeRealGit();
 
 /**
  * The audit child's environment: the parent's, minus every npm_config_*
@@ -1048,11 +1055,16 @@ export function escapeAnnotation(line) {
   return m[1] + m[2].replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 
-function main(argv) {
+/**
+ * The CLI. The second argument overrides its real dependencies, for tests:
+ * `git` (resolveBase's operations), `makeDeps` (runGate's), `env` (the
+ * process environment) and `write` (stdout).
+ */
+export function main(argv, { git = realGit, makeDeps = realDeps, env = process.env, write = (t) => process.stdout.write(t) } = {}) {
   // Every line goes out through logLine(): the boundary that keeps a value
   // inside a line (a JSON parse error quoting the waivers file, a pnpm error)
   // from forming a workflow-command line of its own.
-  const say = (l) => process.stdout.write(`${logLine(l)}\n`);
+  const say = (l) => write(`${logLine(l)}\n`);
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: { base: { type: "string" }, head: { type: "string", default: "HEAD" } } }));
@@ -1063,38 +1075,38 @@ function main(argv) {
   let result;
   try {
     let base = values.base;
-    if (!base && process.env.GITHUB_ACTIONS === "true") {
+    if (!base && env.GITHUB_ACTIONS === "true") {
       const r = resolveBase(
         {
-          eventName: process.env.GITHUB_EVENT_NAME,
-          ref: process.env.GITHUB_REF,
-          prBaseSha: process.env.PR_BASE_SHA,
-          before: process.env.PUSH_BEFORE,
+          eventName: env.GITHUB_EVENT_NAME,
+          ref: env.GITHUB_REF,
+          prBaseSha: env.PR_BASE_SHA,
+          before: env.PUSH_BEFORE,
         },
-        realGit,
+        git,
         say,
       );
       base = r.base;
       say(`pnpm-audit-gate: BASE=${r.base} (${r.how})`);
     } else if (!base) {
       // Local run: no fetch into the caller's clone, only what it already holds.
-      base = realGit.mergeBase(values.head, MAIN_REF);
+      base = git.mergeBase(values.head, MAIN_REF);
       if (!base) {
         process.stderr.write("usage: ci-pnpm-audit-gate.mjs --base <rev> [--head <rev>]  (no local origin/main to take a merge-base with)\n");
         return EXIT.usage;
       }
       say(`pnpm-audit-gate: BASE=${base} (local merge-base of ${values.head} with origin/main, not fetched)`);
     }
-    result = runGate({ base, head: values.head, ...realDeps(say) });
+    result = runGate({ base, head: values.head, ...makeDeps(say) });
   } catch (e) {
     const code = exitForError(e);
     say(escapeAnnotation(`::error title=pnpm audit gate::${e.message}`));
-    writeSummary([`pnpm-audit-gate: no verdict (exit ${code}): ${e.message}`]);
+    writeSummary([`pnpm-audit-gate: no verdict (exit ${code}): ${e.message}`], env);
     return code;
   }
   for (const l of result.lines) say(l);
   for (const a of result.annotations) say(escapeAnnotation(a));
-  writeSummary(result.lines);
+  writeSummary(result.lines, env);
   return result.exitCode;
 }
 
@@ -1103,10 +1115,10 @@ export function realDeps(log, sleep = sleepMs) {
   return { resolveRev: gitResolveRev, readFile: gitReadFile, audit: pnpmAudit, log, pause: () => sleep(AUDIT_RETRY_DELAY_MS) };
 }
 
-function writeSummary(lines) {
-  if (!process.env.GITHUB_STEP_SUMMARY) return;
+function writeSummary(lines, env) {
+  if (!env.GITHUB_STEP_SUMMARY) return;
   try {
-    appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryBlock(lines));
+    appendFileSync(env.GITHUB_STEP_SUMMARY, summaryBlock(lines));
   } catch {
     // The summary is a convenience; the log carries the verdict.
   }

@@ -3171,8 +3171,10 @@ jobs:
     # self-test, then the audit itself). The gate bounds each git call at
     # 3 min and each audit attempt at 90 s (two attempts per audited side, 15 s
     # apart; BASE is audited only when the lockfile or package.json changed),
-    # so a registry stall costs at most about 6.5 min of audit. A run that
-    # still hits this bound is killed here, which is red too, never a pass.
+    # so a registry stall costs at most about 6.5 min of audit, and a stalled
+    # git fetch up to 3 min each (at most four fetches in a run). Together
+    # with cargo-audit that can pass this bound; a run that hits it is killed
+    # here, which is red too, never a pass.
     timeout-minutes: 20
 
     steps:

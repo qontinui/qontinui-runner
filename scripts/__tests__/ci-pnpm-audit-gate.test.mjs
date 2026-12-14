@@ -33,6 +33,8 @@ import {
   gitResolveRev,
   gitRun,
   logLine,
+  main,
+  makeRealGit,
   parseAudit,
   parseWaivers,
   pnpmAudit,
@@ -1136,4 +1138,81 @@ test("gitResolveRev(): no such revision is null; a git that did not run throws",
   const hung = spawnSpy(() => ({ status: null, error: Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" }) }));
   assert.throws(() => gitResolveRev("HEAD", hung.spawn), /git rev-parse HEAD failed: spawnSync git ETIMEDOUT/);
   assert.ok(bounded(hung.calls[0].opts));
+});
+
+test("makeRealGit(): every git operation resolveBase uses spawns under the timeout", () => {
+  const spy = spawnSpy((args) => {
+    if (args[0] === "cat-file") return { status: 1, stdout: "" }; // not held yet, so it is fetched
+    if (args[1] === "--is-shallow-repository") return { status: 0, stdout: "true\n" };
+    if (args[0] === "merge-base" && args[1] !== "--is-ancestor") return { status: 0, stdout: `${"c".repeat(40)}\n` };
+    if (args[0] === "rev-parse") return { status: 0, stdout: `${"d".repeat(40)}\n` };
+    return { status: 0, stdout: "" };
+  });
+  const git = makeRealGit(spy.spawn);
+  const sha = "a".repeat(40);
+  assert.equal(git.fetch([sha], { depth: 1 }), true);
+  assert.equal(git.fetch([sha], { depth: "unshallow" }), true);
+  assert.equal(git.mergeBase("HEAD", "origin/main"), "c".repeat(40));
+  assert.equal(git.isAncestor(sha, "HEAD"), true);
+  assert.equal(git.isShallow(), true);
+  assert.equal(git.revParse("HEAD"), "d".repeat(40));
+  const fetches = spy.calls.filter((c) => c.args[0] === "fetch");
+  assert.deepEqual(fetches.map((c) => c.args), [
+    ["fetch", "--no-tags", "--quiet", "--depth=1", "origin", sha],
+    ["fetch", "--no-tags", "--quiet", "--unshallow", "origin", sha],
+  ]);
+  for (const kind of ["fetch", "cat-file", "merge-base", "rev-parse"]) assert.ok(spy.calls.some((c) => c.args[0] === kind), `no ${kind} call`);
+  for (const c of spy.calls) {
+    assert.equal(c.cmd, "git");
+    assert.ok(bounded(c.opts), `${c.args.join(" ")}: ${JSON.stringify({ timeout: c.opts.timeout, killSignal: c.opts.killSignal })}`);
+  }
+});
+
+/** main() with every real dependency replaced: a harness's runGate deps, an injected env and stdout. */
+function mainWith(h, { argv = ["--base", "BASE", "--head", "HEAD"], env = {}, git } = {}) {
+  const out = [];
+  const paused = [];
+  const makeDeps = (log) => ({ resolveRev: h.deps.resolveRev, readFile: h.deps.readFile, audit: h.deps.audit, log, pause: () => paused.push("pause") });
+  const code = main(argv, { makeDeps, env, write: (t) => out.push(t), ...(git ? { git } : {}) });
+  return { code, out: out.join(""), paused };
+}
+
+test("main(): runs the gate with its dependencies, pausing before the retry, and writes the summary through its env", () => {
+  const h = unchanged((n) => (n === 1 ? { stdout: "" } : { stdout: report() }));
+  const dir = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-main-"));
+  try {
+    const summary = join(dir, "summary.md");
+    const r = mainWith(h, { env: { GITHUB_STEP_SUMMARY: summary } });
+    assert.equal(r.code, EXIT.pass, r.out);
+    assert.deepEqual(r.paused, ["pause"], "one pause, before the second audit attempt");
+    assert.equal(h.calls.length, 2);
+    assert.match(r.out, /auditing HEAD sha-HEAD \(HEAD\) against BASE sha-BASE \(BASE\)/);
+    assert.match(r.out, /PASS: neither arm fired/);
+    assert.match(readFileSync(summary, "utf8"), /PASS: neither arm fired/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("main(): in CI with no --base it resolves BASE through its git and env", () => {
+  const h = unchanged(report());
+  const head = "e".repeat(40);
+  const prBase = "f".repeat(40);
+  const seen = [];
+  const git = {
+    revParse: (rev) => (rev === "HEAD" ? head : null),
+    fetch: (refspecs, opts) => (seen.push(["fetch", refspecs, opts.depth]), true),
+    isShallow: () => false,
+    mergeBase: (a, b) => (seen.push(["merge-base", a, b]), "BASE"),
+    isAncestor: () => false,
+  };
+  const env = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request", PR_BASE_SHA: prBase };
+  const r = mainWith(h, { argv: ["--head", "HEAD"], env, git });
+  assert.equal(r.code, EXIT.pass, r.out);
+  assert.match(r.out, new RegExp(`BASE=BASE \\(merge-base of HEAD with PR base ${prBase}\\)`));
+  assert.deepEqual(seen, [
+    ["fetch", [head], 2],
+    ["fetch", [prBase], 1],
+    ["merge-base", head, prBase],
+  ]);
 });
