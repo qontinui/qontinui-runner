@@ -467,11 +467,11 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
 /// re-keyed to that id over it ([`SessionLifecycleStore::rekey_where`]).
 ///
 /// The occupant is the session's earlier record, so what belongs to the
-/// SESSION (its name, fleet handle, tenant, task run, gate continuation and
-/// first-open time) comes from it when it has a value; what belongs to the
-/// PANE (terminal, page, zone, title, account, grade) stays `rec`'s. Without
-/// this the eviction would drop a continuation's gate identity, and the
-/// session could no longer report it.
+/// SESSION (its name, fleet handle, tenant, task run, gate continuation,
+/// relaunch flags and first-open time) comes from it when it has a value; what
+/// belongs to the PANE (terminal, page, zone, title, account, grade) stays
+/// `rec`'s. Without this the eviction would drop a continuation's gate
+/// identity, and the session could no longer report it.
 pub(crate) fn inherit_session_fields(
     rec: &mut TerminalSessionRecord,
     occupant: &TerminalSessionRecord,
@@ -486,7 +486,18 @@ pub(crate) fn inherit_session_fields(
     prefer(&mut rec.handle, &occupant.handle);
     prefer(&mut rec.tenant_id, &occupant.tenant_id);
     prefer(&mut rec.task_run_id, &occupant.task_run_id);
-    prefer(&mut rec.gate_id, &occupant.gate_id);
+    // The relaunch flags were derived from the session's FIRST launch, which
+    // only the occupant saw; the fresh pin's `None` would let the next
+    // non-startup report close the slot for good (review A1 on #3707).
+    prefer(&mut rec.resume_flags, &occupant.resume_flags);
+    // The dispatch episode travels WITH the gate (`gate_dispatched_at`'s
+    // contract, as in `record_open`): adopting the occupant's gate adopts its
+    // episode too, even `None`, so the gate is never reported under an episode
+    // it was not claimed under (review A2 on #3707).
+    if occupant.gate_id.is_some() {
+        rec.gate_id = occupant.gate_id.clone();
+        rec.gate_dispatched_at = occupant.gate_dispatched_at.clone();
+    }
     prefer(
         &mut rec.gate_consuming_device_id,
         &occupant.gate_consuming_device_id,
@@ -1147,7 +1158,9 @@ pub struct TerminalSessionRecord {
     /// secret, and this file is plaintext (review r1, H1). Written ONLY by
     /// [`SessionLifecycleStore::set_resume_flags`] — first write wins — and
     /// never by `record_open`: a re-record carries no flags and must not erase
-    /// them. `None` = never derived (a record that predates the field, a launch
+    /// them. A re-key over the session's record on a dead pane carries the
+    /// stored value across ([`inherit_session_fields`]), never derives one.
+    /// `None` = never derived (a record that predates the field, a launch
     /// with no identity shim in the chain, a session first seen on a resume):
     /// the relaunch then uses the default resume command, exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
