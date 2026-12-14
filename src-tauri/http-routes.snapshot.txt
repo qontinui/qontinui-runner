@@ -919,6 +919,7 @@ MERGE extraction::routes
 MERGE file_browser::routes
 MERGE file_registry::routes
 MERGE findings_api::routes
+MERGE finished_close_door::routes
 MERGE fleet_capacity_api::routes
 MERGE followups::router
 MERGE forms::routes
@@ -1361,6 +1362,7 @@ POST /task-runs/{id}/stop stop_task_run
 POST /task-runs/{id}/unpause unpause_task_run
 POST /terminals create_terminal_detached
 POST /terminals/transport-stats reset_transport_stats_handler
+POST /terminals/{id}/graceful-exit finished_close_graceful_exit_handler
 POST /terminals/{id}/move move_terminal_handler
 POST /terminals/{id}/resize resize_terminal_handler
 POST /terminals/{id}/submit-prompt submit_prompt_handler
