@@ -734,7 +734,9 @@ pub(crate) async fn run_continuation_acp(
     };
 
     let bound_port = headless_continuation_bound_port(crate::coord_mcp::resolve_bound_api_port);
-    let coord_mcp = crate::coord_mcp::provision_coord_mcp_for_session(&workdir, bound_port, None);
+    let coord_mcp =
+        crate::coord_mcp::provision_coord_mcp_for_session_off_worker(&workdir, bound_port, None)
+            .await;
     let served = crate::served_corpus::probe_async(&workdir).await;
     let briefing =
         crate::terminal::runner_context(crate::terminal::spawn_seam_api_port(), coord_mcp, &served);

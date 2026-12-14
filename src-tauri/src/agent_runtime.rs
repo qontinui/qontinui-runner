@@ -10254,7 +10254,8 @@ async fn run_continuation_terminal(
             .try_state::<Arc<crate::commands::AppState>>()
             .map(|s| crate::mcp::types::runner_api_port(s.inner()));
         let coord_mcp =
-            crate::coord_mcp::provision_coord_mcp_for_session(workdir, bound_port, None);
+            crate::coord_mcp::provision_coord_mcp_for_session_off_worker(workdir, bound_port, None)
+                .await;
         // What `<workdir>/.claude/` serves, for the briefing's `[served-corpus: …]`
         // header line. Bounded, off the runtime worker, fail-soft to UNKNOWN.
         let served = crate::served_corpus::probe_async(workdir).await;
@@ -13529,7 +13530,9 @@ async fn run_continuation_headless(
     // memory clause is gated on, and provisioning runs before the spawn here so
     // the honest value is available (plan
     // `2026-08-21-memory-clause-liveness-gate-is-coarser-than-the-session`).
-    let coord_mcp = crate::coord_mcp::provision_coord_mcp_for_session(workdir, bound_port, None);
+    let coord_mcp =
+        crate::coord_mcp::provision_coord_mcp_for_session_off_worker(workdir, bound_port, None)
+            .await;
     // No per-spawn pin here: a gate continuation carries no account field —
     // the `pick_best_account` call above is the whole selection.
     let launch = launch.resolve();
