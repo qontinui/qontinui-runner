@@ -2375,56 +2375,19 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     let security = job_steps(&doc, "security");
     let gate = find_step(&security, GATE);
     let body = command_lines(gate, GATE);
-    for needed in [
-        "node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs",
-        "node scripts/ci-pnpm-audit-gate.mjs",
-    ] {
-        assert!(
-            body.contains(needed),
-            "`{GATE}` must run `{needed}`; its body is: {body}"
-        );
-    }
-    // Join `\`-continued lines, so a wrapper on a continuation line is read
-    // with the command it belongs to.
-    let joined = body.replace("\\\n", " ");
-    assert!(
-        !joined.contains("||")
-            && !joined.lines().any(|l| l.trim_start().starts_with("if "))
-            && !body.contains("set +e"),
-        "`{GATE}` must not swallow a failure (a `||` fallback, an `if` or `set +e` \
-         wrapper; the old step's `|| true` made it zero evidence): {body}"
-    );
-    // The gate must be the body's LAST command, run in the foreground and not
-    // piped: anything after it (`; true`, a trailing `exit 0` or `true` line)
-    // would replace its exit status, and so would a pipe (the step runs under
-    // `bash -e` with no pipefail, so `| tee` reports tee's status). The split is
-    // on the `&&` and `;` tokens, so a redirect such as `2>&1` survives it.
-    let last_line = joined
-        .lines()
-        .map(str::trim)
-        .rev()
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .unwrap_or("");
-    let last_command = last_line
-        .rsplit("&&")
-        .next()
-        .and_then(|c| c.rsplit(';').next())
-        .map(str::trim)
-        .unwrap_or("");
-    assert!(
-        last_command.starts_with("node scripts/ci-pnpm-audit-gate.mjs")
-            && !last_command.contains('|')
-            && !last_command.ends_with('&'),
-        "`{GATE}` must end with the gate itself, in the foreground and unpiped, so its \
-         exit status is the step's; the last command is `{last_command}` in: {body}"
-    );
-    assert!(
-        !joined.split(['\n', ';', '&', '|']).any(|segment| {
-            let segment = segment.trim_start();
-            segment == "exit" || segment.starts_with("exit ") || segment.starts_with("trap ")
-        }),
-        "`{GATE}` must not `exit` or set a `trap` (either can end the step 0 \
-         whatever the gate says): {body}"
+    // The body is matched EXACTLY, as the shared heavy-leg steps are above.
+    // Every other spelling can hand the step a status that is not the gate's:
+    // a `||` fallback or `set +e` (the old step's `|| true` made it zero
+    // evidence), a trailing `; true`, a pipe (the step runs under `bash -e`
+    // with no pipefail, so `| tee` reports tee's status), a backgrounded `&`,
+    // an `exit`, a `trap` or a function shadowing `node`. A list of forbidden
+    // tokens cannot name them all; an exact match closes every one at once.
+    assert_eq!(
+        body.trim(),
+        "node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs && node scripts/ci-pnpm-audit-gate.mjs",
+        "`{GATE}` must run exactly the gate's own tests and then the gate, so the \
+         gate's exit status is the step's (no fallback, pipe, background, `exit`, \
+         `trap` or wrapper)"
     );
     assert!(
         gate.get("continue-on-error").is_none(),

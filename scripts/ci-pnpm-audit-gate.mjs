@@ -141,10 +141,11 @@ const HAS_UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/;
 /**
  * A PR-controlled value as it may be printed (a waiver field, a package.json
  * value, an advisory path built from lockfile names): one line, no backticks,
- * at most `max` characters.
+ * at most `max` characters, and a cut is marked with a trailing `…`.
  */
 export function printable(v, max = 120) {
-  return String(v).replace(UNPRINTABLE_RE, "?").slice(0, max);
+  const s = String(v).replace(UNPRINTABLE_RE, "?");
+  return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
 /** package.json text without a leading UTF-8 BOM, which pnpm strips before parsing and JSON.parse rejects. */
@@ -261,7 +262,8 @@ function describe(a, extra = "") {
   // Paths and the module name come from lockfile names, so they are printed through printable().
   const shown = a.paths.slice(0, MAX_PATHS_SHOWN).map((p) => printable(p, 400)).join(", ") || "?";
   const more = a.paths.length > MAX_PATHS_SHOWN ? ` (+${a.paths.length - MAX_PATHS_SHOWN} more)` : "";
-  return `  ${printable(a.severity).padEnd(8)} ${printable(a.advisoryId)}  ${printable(a.module, 214)}  vulnerable ${printable(a.vulnerable)}  patched ${printable(a.patched)}${extra}  path ${shown}${more}`;
+  // The registry's merged version ranges can run long; they are capped high so a range is not cut short.
+  return `  ${printable(a.severity).padEnd(8)} ${printable(a.advisoryId)}  ${printable(a.module, 214)}  vulnerable ${printable(a.vulnerable, 2000)}  patched ${printable(a.patched, 2000)}${extra}  path ${shown}${more}`;
 }
 
 const table = (rows, extra = () => "") => (rows.length ? rows.map((a) => describe(a, extra(a))) : ["  (none)"]);
@@ -504,12 +506,11 @@ export function npmrcAuditKeys(text) {
   return out;
 }
 
-/** A key as it may be printed: credential-shaped keys are masked entirely. */
+/** A key as it may be printed: credential-shaped keys are masked entirely, the rest go through printable(). */
 export function printableKey(key) {
-  return /_auth|token|password/i.test(key) ? "<credential key>" : key;
+  return /_auth|token|password/i.test(key) ? "<credential key>" : printable(key);
 }
 
-/** HEAD's `pnpm.configDependencies` names, or [] (none, or package.json unparseable). */
 /** Parse package.json text as pnpm reads it (a leading BOM stripped). Throws on invalid JSON. */
 function parseManifest(pkgText) {
   return JSON.parse(withoutBom(pkgText));
