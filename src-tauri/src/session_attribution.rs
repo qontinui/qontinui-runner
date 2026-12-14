@@ -362,7 +362,19 @@ pub async fn run_attribution_cycle() -> Result<(), String> {
     // cycle: every lifecycle-hosted session is an operator terminal session
     // running under the device's DEFAULT binding (coord-spawned agent
     // sessions publish through their own agent identity, not this walker).
-    let tenant_id = crate::fleet::resolve_tenant_id();
+    //
+    // Gated on a presentable binding, once per cycle: a default naming a
+    // tenant this device holds no usable slot for would otherwise be declared
+    // in the body while the bearer lookup found nothing, sending the row
+    // unauthenticated under that tenant's id (`/coord/wip-attribution` is on
+    // coord's anonymous-mutating census). Unbacked → `TenantScope::Unbacked`,
+    // which declares nothing and presents nothing. The body tenant and the bearer come from this ONE
+    // scope, so they cannot disagree.
+    let scope = crate::auth::TenantScope::for_bound_device_default(
+        crate::fleet::resolve_tenant_id(),
+        &crate::auth::device_holds_usable_binding,
+    );
+    let tenant_id = scope.declared_tenant();
 
     // The workspace directory names every transcript path is anchored on.
     // Resolved ONCE per cycle, next to the tenant, rather than per file path:
@@ -474,24 +486,21 @@ pub async fn run_attribution_cycle() -> Result<(), String> {
                 file,
                 tenant_id,
             };
-            // Tenant-scoped: `payload.tenant_id` is this device's resolved
-            // binding and coord attributes the row under it, so the bearer is
-            // selected from the same tenant's slot. A slot miss sends
-            // unauthenticated (never another tenant's JWT) — see
-            // `auth::select_device_bearer`.
+            // Tenant-scoped: when `payload.tenant_id` is set the scope is
+            // `Owned` and the bearer comes from that tenant's slot. An
+            // unbacked default declares nothing and is `Unresolved`: the
+            // default slot on a single-bound device, no credential on a
+            // multi-bound one (`auth::select_scoped_bearer`'s D2 table).
             //
-            // `for_device_default`, not `for_session`: this is a machine-wide
-            // WIP scan whose declared tenant IS the device's own binding
-            // (`fleet::resolve_tenant_id`). A machine that names no default is
-            // the legitimate single-tenant shape, so its absence is `Device` —
-            // nothing failed to resolve, and degrading a whole-device scan to
-            // unauthenticated would buy nothing.
-            match crate::auth::attach_device_auth_for(
-                client.post(&url).json(&payload),
-                crate::auth::TenantScope::for_device_default(tenant_id),
-            )
-            .send()
-            .await
+            // `for_bound_device_default`, not `for_session`: this is a
+            // machine-wide WIP scan whose declared tenant IS the device's own
+            // binding (`fleet::resolve_tenant_id`). A machine that names no
+            // default is the legitimate single-tenant shape, so its absence is
+            // `Device` — nothing failed to resolve, and degrading a
+            // whole-device scan to unauthenticated would buy nothing.
+            match crate::auth::attach_device_auth_for(client.post(&url).json(&payload), scope)
+                .send()
+                .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     posted += 1;

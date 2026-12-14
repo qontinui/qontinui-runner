@@ -619,9 +619,6 @@ pub fn export_all_schemas() -> Value {
     add!("LLMCostSummary", qe::LLMCostSummary);
     add!("CostTrendDataPoint", qe::CostTrendDataPoint);
     add!("CostTrendResponse", qe::CostTrendResponse);
-    add!("HistoricalActionQuery", qe::HistoricalActionQuery);
-    add!("HistoricalActionResult", qe::HistoricalActionResult);
-    add!("PlaybackFrameRequest", qe::PlaybackFrameRequest);
 
     // ── qontinui-types: state_machine (Session 4d) ──
     add!("StandardActionType", qsm::StandardActionType);
@@ -1128,8 +1125,13 @@ mod tests {
         // Phase 9) = 621.
         // + CommandOutput (the scheduler Command task's output policy,
         // qontinui-schemas#356) = 622.
-        // The codegen's "Processing N top-level types" line should read 622 here.
-        assert_eq!(obj.len(), 622, "Expected 622 schema entries");
+        // - the 3 Historical Playback execution types (HistoricalActionQuery,
+        // HistoricalActionResult, PlaybackFrameRequest — no product reader
+        // or writer; plan
+        // 2026-12-04-historical-playback-schema-deletion-successor Phase 1,
+        // first attempted in qontinui-runner#2802, unmerged) = 619.
+        // The codegen's "Processing N top-level types" line should read 619 here.
+        assert_eq!(obj.len(), 619, "Expected 619 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1140,6 +1142,9 @@ mod tests {
             "VerificationAgentContext",
             "WorkerCoordinationMessage",
             "ExtendIterationsRequest",
+            "HistoricalActionQuery",
+            "HistoricalActionResult",
+            "PlaybackFrameRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),

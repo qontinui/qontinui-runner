@@ -3,7 +3,7 @@ import { LAYOUT_PRESETS, FLOW_GRID_ID, type SessionState } from "./useZoneLayout
 import { stepShownTab, type LayoutRequestSource, type TerminalWorkMode } from "./terminalWorkMode";
 import type { UIAction } from "./useUIState";
 import type { Metrics } from "./useEventHistory";
-import { deliverApprovals } from "./approveAll";
+import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
 import { applyWorkModeRequest } from "./terminalWorkModeControl";
 import { runRegistryAction } from "./commands";
 import {
@@ -89,7 +89,7 @@ interface UseKeyboardShortcutsParams {
   };
   incrementMetric: (key: keyof Metrics, amount?: number) => void;
   addHistoryEvent: (action: string, detail: string, zoneIdx?: number, color?: string) => void;
-  terminalRefs: Map<string, React.RefObject<{ writeToTerminal: (data: string) => void } | null>>;
+  terminalRefs: Map<string, React.RefObject<ApprovalWriteTarget | null>>;
   workflowGen: {
     rightPanelMode: string | null;
     showSidebar: boolean;
@@ -264,6 +264,7 @@ export function useKeyboardShortcuts({
           waiting.map((t) => t.id),
           terminalRefs,
           "y\r",
+          "operator_action",
         ).then((report) => {
           if (report.delivered > 0) incrementMetric("totalApprovals", report.delivered);
           addHistoryEvent(

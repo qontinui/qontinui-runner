@@ -57,6 +57,7 @@ import { useTabHotSlice } from "../useTerminalHotStore";
 import { CompactZoneCard } from "./CompactZoneCard";
 import { ZoneLabel } from "./ZoneLabel";
 import { ZONE_CELL_CONTAINER_CLASS } from "./headerReserve";
+import { TabPaneLabel } from "../PaneLabelView";
 import { ZoneQuickActions } from "./ZoneQuickActions";
 import {
   STATE_BORDER_COLORS,
@@ -697,9 +698,15 @@ function ZoneCellInner({
               state={state}
               zoneIndex={zoneIdx}
               lastLines={lastLines}
-              onQuickApprove={() => writeToTerminalById(terminalRefs, tab.id, "y\r")}
-              onQuickReject={() => writeToTerminalById(terminalRefs, tab.id, "n\r")}
-              onSendCommand={(text) => writeToTerminalById(terminalRefs, tab.id, `${text}\r`)}
+              onQuickApprove={() =>
+                writeToTerminalById(terminalRefs, tab.id, "y\r", "operator_action")
+              }
+              onQuickReject={() =>
+                writeToTerminalById(terminalRefs, tab.id, "n\r", "operator_action")
+              }
+              onSendCommand={(text) =>
+                writeToTerminalById(terminalRefs, tab.id, `${text}\r`, "operator_action")
+              }
               duration={hot.stateDuration}
               isStale={isStale ?? false}
               searchQuery={outputSearchQuery}
@@ -833,6 +840,13 @@ function ZoneCellInner({
                   badge={reviewBadge}
                 />
               )}
+              {/* Phase 4 (plan 2026-10-27-click-resume-forks-a-live-
+                  conversation-and-pane-titles-hide-its-identity): the solo
+                  pane names its conversation too, `<name> · <id8>` first and
+                  the OSC activity title secondary. */}
+              <span className="min-w-0 text-[10px] text-[#a9b1d6]">
+                <TabPaneLabel tab={tab} primaryClassName="font-medium" />
+              </span>
             </div>
           )}
           {showFilterBar && (

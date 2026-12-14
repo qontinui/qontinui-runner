@@ -738,6 +738,22 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
 
+      # Format check FIRST, right after the toolchain it needs: it compiles
+      # nothing and takes seconds, so an unformatted file reds the leg before
+      # apt, the caches, the frontend and the Rust build (plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+      # Phase 3; ordering only, the executed set is unchanged). The sibling
+      # checkouts it resolves against (`cargo metadata`) are above.
+      - name: Format Rust code check
+        run: |
+          cd src-tauri
+          cargo fmt -- --check
+          # The session-lifecycle kernel crate is a separate workspace member,
+          # which a bare `cargo fmt` from src-tauri does not reach; so is the
+          # interim host CLI built on it (lifecycle plan Phase 40).
+          cargo fmt -p session-lifecycle -- --check
+          cargo fmt -p session-lifecycle-cli -- --check
+
       # SELF-HOSTED ONLY. Three things a hosted VM hands every job and a
       # persistent host has to be told:
       #
@@ -1075,13 +1091,18 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # Lint, the effect fixture and vitest run on the WINDOWS leg only. On
+      # Linux they are owned by the required `frontend-tests` job (`Frontend
+      # unit tests (vitest)`), which has no `needs`, `if` or `paths`, so it
+      # runs on every event this job does, on the same pinned node 20 / pnpm
+      # 10.33.2 / frozen lockfile. Running them here too ran each twice on
+      # Linux. Windows keeps them until a paired-lane certificate says the two
+      # OSes agree (plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+      # Phase 2 and D3).
       - name: Lint frontend code
+        if: matrix.platform == 'windows-latest'
         run: pnpm run lint
 
-      # Typecheck before the bundler runs. Fails fast on consumer-side
-      # camelCase / deny_unknown_fields drift from qontinui-schemas before
-      # paying for `vite build`. Closes Item 4 of the
-      # schemas-camelcase-cascade-2026-04-18 plan.
       # Component-action `effect` boundary fixture (plan
       # 2026-09-04-effect-calculus-joins-the-component-action-registry, Phase 1).
       # Re-derives the /control/components body by running the REAL
@@ -1090,6 +1111,7 @@ jobs:
       # -- the fixture the Rust test `component_effect_fixture` reads. Node-only
       # and sub-second, so it runs before the expensive steps.
       - name: Verify component-action effect fixture
+        if: matrix.platform == 'windows-latest'
         run: pnpm run effect:fixture:check
 
       # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
@@ -1107,35 +1129,31 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
         shell: bash
 
-      - name: Typecheck frontend code
-        run: pnpm run typecheck
-
       # Frontend unit tests (vitest). Until 2026-06-03 nothing in CI ran the
       # vitest suite, so frontend-logic regressions (e.g. the
       # ui-bridge-auto@0.1.6 regression-generator field drift that broke
       # generateRegressionSuite for every IR, or the specs.compile guard
       # silently walking an empty directory) merged green and rotted on main.
-      # Runs after typecheck (cheap fail-fast first) and before the vite
-      # build / cargo steps.
+      # Windows only; see the note above `Lint frontend code`.
       - name: Run frontend unit tests
+        if: matrix.platform == 'windows-latest'
         run: pnpm test
 
       # Build the frontend before any cargo step. tauri::generate_context!()
       # in src-tauri/src/lib.rs reads tauri.conf.json at compile time and
       # panics if frontendDist (../dist) is missing — which broke `Clippy
       # check`, `Run Rust tests`, and `Build Tauri app` on every platform.
+      #
+      # Windows runs `pnpm run build` (= `tsc && vite build`), which is that
+      # leg's typecheck: the separate `Typecheck frontend code` step ran the
+      # same `tsc` twice in one job and was removed. Ubuntu runs `vite build`
+      # alone, because `frontend-tests` runs `pnpm run build` (so `tsc`) on
+      # Linux. The Tauri build below still needs the real `dist/`. `pnpm exec`
+      # skips package.json's `prebuild` toolchain guard on ubuntu; that is
+      # deliberate and safe: a missing vite fails `pnpm exec`, and build.rs's
+      # `refuse_unbuilt_embedded_frontend` refuses a stub `dist/`.
       - name: Build frontend
-        run: pnpm run build
-
-      - name: Format Rust code check
-        run: |
-          cd src-tauri
-          cargo fmt -- --check
-          # The session-lifecycle kernel crate is a separate workspace member,
-          # which a bare `cargo fmt` from src-tauri does not reach; so is the
-          # interim host CLI built on it (lifecycle plan Phase 40).
-          cargo fmt -p session-lifecycle -- --check
-          cargo fmt -p session-lifecycle-cli -- --check
+        run: ${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}
 
       - name: Clippy check
         # UBUNTU ONLY. Windows clippy moved to the parallel `clippy-windows`
@@ -2176,64 +2194,6 @@ jobs:
           echo "poison removed; COORD_HTTP_URL / QONTINUI_ROOT / QONTINUI_SERVER_MODE / QONTINUI_RUNNER_TIER blanked"
         shell: bash
 
-      - name: Live AI extractor smoke
-        # Single live API call per PR — Haiku 4.5, ~$0.001 each. Ubuntu-only so the
-        # 3-platform matrix doesn't 3x the cost for no extra signal. continue-on-error
-        # is true because Haiku output is non-deterministic; we want the signal
-        # without flake-blocking PRs.
-        #
-        # The secret presence check runs INSIDE the shell, not in `if:` — the
-        # `secrets` context is not available to step-level `if:` (only job-level
-        # `if:` and step `env:`/`run:`/`with:`). Setting an empty env var is
-        # safe; we early-exit before running anything.
-        #
-        # ⚠️ NO CARGO HERE, for the same reason as `Run Rust tests`: the package
-        # is an input to itself, so a second cargo invocation finds it Dirty and
-        # recompiles the main crate. On this leg that would be an unthrottled
-        # (no CARGO_BUILD_JOBS) recompile inside a step with no bound of its
-        # own. The step used to run `cargo test --bin qontinui-runner …`. The
-        # secret is unset today, so it exits above before any of this runs, and
-        # the rebuild would land on whoever sets it. It runs the bin's
-        # unit-test binary the build step already produced instead. That
-        # binary's `Executable` line in the build log names
-        # `deps/qontinui_runner-<16 hex>`. The lib is `qontinui_runner_lib-…`,
-        # which the pattern below does not match.
-        if: matrix.platform == 'ubuntu-22.04'
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        shell: bash
-        run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "ANTHROPIC_API_KEY secret not set — skipping live AI smoke test."
-            exit 0
-          fi
-          # KEEP THIS `cd` — cargo runs a test binary from the package manifest
-          # directory, and so must we (see `Run Rust tests`).
-          cd src-tauri
-          BUILD_LOG="$GITHUB_WORKSPACE/cargo-test-build.log"
-          BIN=""
-          if [ -f "$BUILD_LOG" ]; then
-            ESC=$(printf '\033')
-            BIN=$(sed -e "s/${ESC}\[[0-9;]*m//g" "$BUILD_LOG" \
-              | sed -n 's/^[[:space:]]*Executable `\(.*[/\\]qontinui_runner-[0-9a-f]\{16\}\(\.exe\)\{0,1\}\)`[[:space:]]*$/\1/p' \
-              | head -n 1)
-          fi
-          if [ -z "$BIN" ]; then
-            echo "::warning title=Live AI smoke not run::found no qontinui_runner bin test binary in $BUILD_LOG. This is UNKNOWN, not a pass."
-            exit 1
-          fi
-          # `--exact` on a renamed test matches nothing, and libtest exits 0 on
-          # `0 passed`. A smoke that ran nothing would read as green, so it has
-          # to show the one pass.
-          "${BIN//\\//}" --ignored --exact \
-            util::path_extraction::tests::test_extract_paths_via_ai_real_call \
-            2>&1 | tee "$RUNNER_TEMP/live-ai-smoke.log"
-          if ! grep -q 'test result: ok\. 1 passed' "$RUNNER_TEMP/live-ai-smoke.log"; then
-            echo "::warning title=Live AI smoke ran no test::the smoke binary did not report exactly one passing test. The test was probably renamed. This is UNKNOWN, not a pass."
-            exit 1
-          fi
-        continue-on-error: true
-
       - name: Build Tauri app (development)
         id: tauri_build
         # @tauri-apps/cli 2.11 changes that affect this step:
@@ -2245,7 +2205,59 @@ jobs:
         #      the build with "A public key has been found, but no private
         #      key." CI doesn't ship artifacts, so skip bundling entirely with
         #      `--no-bundle` — compilation + link is the sanity gate we want.
-        run: pnpm run tauri build --debug --no-bundle
+        #
+        # `--config src-tauri/tauri.ci.conf.json` replaces tauri.conf.json's
+        # `beforeBuildCommand` (`npm run build && npm run bundle:profile-sidecar`)
+        # with its second half only. The first half rebuilt the frontend that
+        # `Build frontend` already built in this job, so it goes: the `dist/`
+        # this build embeds is the one `Build frontend` produced, and
+        # `refuse_unbuilt_embedded_frontend` (src-tauri/build.rs) still refuses a
+        # missing or stub one. The second half STAYS, although `--no-bundle`
+        # never reads the three sidecars it builds: its `cargo build --release`
+        # of the runner lib, the `qontinui_profile` and `qontinui-pr` bins and
+        # the pty holder is ci.yml's only release-profile compile and the only
+        # one a merge candidate runs (published-parity.yml's `negative-control`
+        # runs the whole hook, but only on PRs its path filter matches), so
+        # without it their `cfg(not(debug_assertions))` code (secure_storage.rs,
+        # crates/pty-holder handoff.rs, ...) would compile on no candidate, and
+        # on no PR outside that filter. It also keeps release artifacts in the
+        # shared `test` cache that published-parity.yml's prebuild restores.
+        # Dropping it narrows this gate, which needs a certificate this change
+        # does not have. The
+        # config is a FILE, not an inline JSON string: pnpm runs the `tauri`
+        # script under its own script shell (cmd on Windows), where an argument
+        # with embedded quotes is fragile, and a path has none. release.yml
+        # bundles and keeps the whole hook. Plan
+        # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+        # Phase 1; `the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild`.
+        run: |
+          touch "$RUNNER_TEMP/tauri-build-start"
+          pnpm run tauri build --debug --no-bundle --config src-tauri/tauri.ci.conf.json
+        shell: bash
+
+      # The Windows contract smoke below runs the exe this build wrote. Prove
+      # the build itself produced it: present, non-empty, and written after the
+      # build step started (not a stale exe from a cache or an earlier step).
+      # LATENT HAZARD: on a self-hosted leg `target/` persists between runs. If
+      # cargo ever judged the custom-protocol bin Fresh, it would re-uplift the
+      # old exe (hard link, old mtime) and `-nt` would red a correct build.
+      # Today that cannot happen: the upstream tauri-codegen OUT_DIR defect
+      # described at `Run Rust tests` makes every later cargo run rebuild the
+      # package. When that defect is fixed, revisit this check.
+      - name: Assert the Tauri build wrote the runner exe
+        run: |
+          exe=target/debug/qontinui-runner
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          if [ ! -s "$exe" ]; then
+            echo "::error title=Tauri build wrote no exe::$exe is missing or empty after Build Tauri app (development)."
+            exit 1
+          fi
+          if [ ! "$exe" -nt "$RUNNER_TEMP/tauri-build-start" ]; then
+            echo "::error title=Tauri build exe is stale::$exe is older than the Build Tauri app (development) step's start."
+            exit 1
+          fi
+          ls -l "$exe"
+        shell: bash
 
       # SDK↔runner behavior-contract gate. Boots the just-built debug exe
       # supervisor-free (`-DirectExe`), walks every UI_BRIDGE_ROUTES entry from
@@ -2338,7 +2350,7 @@ jobs:
       # is `#[ignore]`d in the suite because it needs a host Python 3 with
       # `venv` (and a host node, which `Setup Node.js` already provides); these
       # two steps supply the Python and run the built bin test binary directly,
-      # as `Live AI extractor smoke` does — no cargo.
+      # found by its `Executable` line in the build log — no cargo.
       #
       # POSITION: after every step that runs Python. `setup-python` changes
       # what `python3`/`python` resolve to, PATH and, on Linux,
@@ -2875,20 +2887,19 @@ jobs:
       - name: Clippy holder crates
         run: cargo clippy -p qontinui-pty-holder --all-targets
 
-  # Gating frontend unit-test lane (vitest).
-  #
-  # The matrix `test` job above also runs `pnpm test`, but it is wedged between
-  # the heavy Rust/Tauri steps (sibling clones, swapfile, ~40-70 min cargo) and
-  # only completes after that whole leg. A frontend-logic regression therefore
-  # can't fail fast and the signal is entangled with cargo flakiness/timeouts.
-  # This standalone job runs ONLY the frontend toolchain (pnpm install + vitest)
-  # on ubuntu-latest in ~1-2 min, giving a fast independent gate. It deliberately
-  # does NOT clone sibling repos or install the Rust toolchain: the vitest suite
-  # imports @qontinui/* exclusively from npm (see vitest.config.ts — the stale
-  # sibling-repo aliases were removed) and never reads the auto-generated
-  # src/lib/spec-registry.ts (that static import is a typecheck/build concern,
-  # not a test-time one). 764 tests across 64 files all pass on main as of this
-  # job's introduction, so it is born green and is a real required check.
+  # Gating frontend lane: the Linux owner of lint, the component-action effect
+  # fixture, typecheck + vite build (`pnpm run build`) and vitest. The ubuntu
+  # `test` leg no longer runs them (it runs `vite build` alone, for the Tauri
+  # build's `dist/`); the windows leg keeps its own lint, build and vitest.
+  # Being its own job, a frontend regression fails in about 7 min instead of
+  # after the heavy Rust/Tauri leg (summed from main run 48949460451's step
+  # times: lint 116 s, `pnpm run build` 65 s, vitest 202 s, setup ~25 s;
+  # timeout-minutes 15 leaves about twice that), and its signal is not
+  # entangled with cargo flakiness. It deliberately does NOT clone sibling
+  # repos or install the Rust
+  # toolchain: lint, the fixture, `tsc` and `vite build` all pass with no
+  # sibling checkout beside the repo, and the vitest suite imports @qontinui/*
+  # exclusively from npm (see vitest.config.ts).
   frontend-tests:
     name: Frontend unit tests (vitest)
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
@@ -2927,6 +2938,23 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      # This job OWNS the Linux frontend checks: lint, the component-action
+      # effect fixture, the typecheck (`pnpm run build` = `tsc && vite build`)
+      # and vitest. The ubuntu `test` leg no longer runs them (it runs
+      # `vite build` alone for the Tauri build's `dist/`); the windows leg
+      # keeps its own copies. Keep this job free of `needs`, `if` and
+      # `paths`: that is what makes it run on every event the ubuntu leg runs
+      # on, and so what lets the ubuntu leg drop them.
+      # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`.
+      - name: Lint frontend code
+        run: pnpm run lint
+
+      - name: Verify component-action effect fixture
+        run: pnpm run effect:fixture:check
+
+      - name: Build frontend
+        run: pnpm run build
 
       - name: Run frontend unit tests
         run: pnpm test
@@ -3301,21 +3329,11 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
-      # A hosted image ships node; a nawa org runner is not known to, and pnpm
-      # needs it, so without this the audit below could run nothing behind its
-      # `|| true`. Caches off: this job installs no dependencies.
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: "20"
-          package-manager-cache: false
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.2
-          dest: ${{ runner.environment == 'self-hosted' && format('{0}/setup-pnpm', runner.temp) || '~/setup-pnpm' }}
-
-      - name: Run pnpm audit
-        run: pnpm audit --audit-level=moderate || true
+      # No `pnpm audit` step. It ran `--audit-level=moderate || true`, so it
+      # could never fail. `pnpm audit --audit-level=high` on main's lockfile
+      # exits 1 (high and critical advisories; re-measure with that command), so a gating audit
+      # would red every PR. The step was deleted rather than kept behind
+      # `|| true`, and the advisories are recorded for follow-up (plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+      # Phase 3).
 

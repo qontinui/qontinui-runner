@@ -686,6 +686,86 @@ jobs:
             *) echo "::error::Unexpected working-tree changes after the lock refresh: '$changed'"; git status --porcelain; exit 1 ;;
           esac
 
+      # python-bridge/poetry.lock is resolved against the qontinui, multistate
+      # and qontinui-train checkouts these pins name, and Poetry reads a path
+      # dependency's metadata from the checkout, not from the lock's content
+      # hash. So when any of those pins moves, re-resolve against the NEW trees
+      # and fail this run if the lock would change: a bump that invalidates the
+      # lock must be visible, not frozen into the next executor build. The fix
+      # (relock with Poetry 2.4.1, commit it with the pin) belongs on the bump PR.
+      - name: Detect a moving python-bridge sibling pin
+        id: pybridge
+        if: steps.scan.outputs.self_heal == 'true' && steps.schemas.outputs.refresh_skipped_for_ready != 'true'
+        shell: bash
+        env:
+          MANIFEST: .github/sibling-pins.conf
+        run: |
+          set -euo pipefail
+          read_pin() { tr -d '\r' < "$2" | awk -v r="$1" '{ sub(/#.*/, "") } $1 == r && NF == 2 { print $2 }'; }
+          moves=false
+          for repo in qontinui/qontinui qontinui/multistate qontinui/qontinui-train; do
+            old="$(read_pin "$repo" "$MANIFEST")"
+            new="$(read_pin "$repo" "$RUNNER_TEMP/sibling-pins.fresh.conf")"
+            if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then moves=true; fi
+          done
+          echo "moves=$moves" >> "$GITHUB_OUTPUT"
+          if [ "$moves" = "true" ]; then
+            # checkout-sibling reads the manifest from the workspace.
+            cp "$RUNNER_TEMP/sibling-pins.fresh.conf" "$MANIFEST"
+          fi
+
+      - name: Check out the python-bridge siblings at the new pins
+        if: steps.pybridge.outputs.moves == 'true'
+        shell: bash
+        run: echo "python-bridge sibling pins move; checking the siblings out beside the runner"
+
+      - name: Check out sibling qontinui
+        if: steps.pybridge.outputs.moves == 'true'
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/qontinui
+
+      - name: Check out sibling multistate
+        if: steps.pybridge.outputs.moves == 'true'
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/multistate
+
+      - name: Check out sibling qontinui-train
+        if: steps.pybridge.outputs.moves == 'true'
+        uses: ./.github/actions/checkout-sibling
+        with:
+          repo: qontinui/qontinui-train
+
+      # Skipped when the schemas step above already checked it out (the action
+      # refuses an existing destination).
+      - name: Check out sibling qontinui-schemas
+        if: steps.pybridge.outputs.moves == 'true' && steps.schemas.outputs.moved != 'true'
+        uses: ./.github/actions/checkout-sibling
+
+      - name: Install Poetry
+        if: steps.pybridge.outputs.moves == 'true'
+        uses: snok/install-poetry@a783c322200f0519c7926aa6faa857c4e23e9263 # v1.4.2
+        with:
+          version: 2.4.1
+
+      # ADVISORY on purpose: this workflow commits only the manifest and
+      # Cargo.lock, so failing here would stop the bump PR (and the ui-bridge /
+      # web bumps with it) from ever opening. The enforcing gate is the lock
+      # check in build-python-executor.yml on the bump PR itself. The relock is
+      # reverted so it can never ride into the bump commit.
+      - name: Check python-bridge lock against the new pins (advisory)
+        if: steps.pybridge.outputs.moves == 'true'
+        working-directory: python-bridge
+        shell: bash
+        run: |
+          set -uo pipefail
+          poetry lock || echo "::warning::poetry lock failed against the moved pins; build-python-executor.yml will report it on the bump PR."
+          if ! git diff --quiet -- poetry.lock; then
+            echo "::warning::python-bridge/poetry.lock would change with the moved qontinui/multistate/qontinui-train pins. Relock with Poetry 2.4.1 and push it onto the bump PR."
+          fi
+          git checkout -- poetry.lock
+
       # One long-lived branch, force-rebuilt from the triggering commit every
       # run, so N days of sibling movement converge on ONE pull request rather
       # than N. Pins current => this step is skipped entirely, so a quiet day

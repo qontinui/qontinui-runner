@@ -1927,6 +1927,9 @@ const REVIEWED_NOT_DOOR: &[(&str, &str)] = &[
     ("POST", "/ui-bridge/design/evaluate/baseline"),
     ("GET", "/ui-bridge/design/evaluate/contexts"),
     ("POST", "/ui-bridge/design/evaluate/diff"),
+    // Reads computed styles of the registered elements and diffs them against
+    // declared tokens; relays to the webview, mutates nothing.
+    ("POST", "/ui-bridge/design/tokens/drift"),
     ("GET", "/ui-bridge/diagnostics/readiness"),
     // Not a runner route: a stand-in PHONE's pairing route in
     // `device_pairing_door_tests`, which the runner calls and never serves. The
@@ -1937,6 +1940,7 @@ const REVIEWED_NOT_DOOR: &[(&str, &str)] = &[
     ("POST", "/ui-bridge/sdk/design/evaluate/baseline"),
     ("GET", "/ui-bridge/sdk/design/evaluate/contexts"),
     ("POST", "/ui-bridge/sdk/design/evaluate/diff"),
+    ("POST", "/ui-bridge/sdk/design/tokens/drift"),
     ("GET", "/ui-bridge/sdk/transition/{id}/can-execute"),
 ];
 
@@ -2068,6 +2072,21 @@ async fn tunnel_host_admitted_only_while_tunnel_up() {
 fn loopback_laundering_routes_are_doors() {
     assert!(is_credential_door("POST", "/api-request/test"));
     assert!(is_credential_door("POST", "/ui-bridge/ai/network-probe"));
+}
+
+/// The debug pane-driving doors sit outside `/terminals/*` (their first
+/// segment is `__debug`), so each needs its own entry — pinned so a rename of
+/// either route cannot silently hand it to a Foreign origin.
+#[test]
+fn debug_terminal_routes_are_doors() {
+    assert!(is_credential_door(
+        "POST",
+        "/__debug/terminals/{id}/graceful-exit"
+    ));
+    assert!(is_credential_door(
+        "POST",
+        "/__debug/terminals/{id}/wire-hold"
+    ));
 }
 
 #[test]

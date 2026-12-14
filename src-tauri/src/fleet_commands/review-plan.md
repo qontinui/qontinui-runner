@@ -68,6 +68,18 @@ For each item in the plan, verify it was actually implemented:
    - API endpoints match frontend calls
    - Type definitions are consistent across language boundaries (Rust/TS/Python)
 
+5. **The built page, read as its users** — for a plan that built or reordered
+   a page, screen or panel, give the built page's evidence (captured frames and
+   a snapshot, as file paths) and the audience profiles it names to the
+   `user-advocate` agent, with nothing of your own reading. Where no such
+   agent is available, give the same evidence to a fresh general-purpose
+   subagent with that agent's brief, limited to reading (no writes, no
+   commands); skip this item, and say so, only when no copy of that brief is
+   available or no subagent can be spawned. An
+   every-visit question the profile states that the first screen does not
+   answer is an unfinished feature for Phase 4, not a style note; a question
+   the reviewer derived and the profile does not state is a note.
+
 ### Phase 4: Fix Everything
 
 **Do not just report issues — fix them.** Work through findings by priority:

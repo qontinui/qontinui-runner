@@ -445,13 +445,32 @@ Two thread-through styles, mirroring the `tabId` split:
   (`ActionQueryParams.window_label`, which also scopes its pre/post detector and
   disabled-state queries so the element id resolves in the right window's
   registry). Rust callers holding a label call `ui_bridge_request_sync_in_window`.
+- **Component actions** — `POST /control/component/{id}/action/{action_id}`
+  (`elements.rs`) and its sibling `…/{action_id}/predict` (`effects.rs`) take
+  `?windowLabel=` from the QUERY only (empty = absent), stamped by
+  `component_action_ipc_payload` / `predict_ipc_payload` via
+  `target_window_payload`. A body `windowLabel` is NOT a route: the flat body
+  keys are the action's params, and `move-terminal-to-window` declares
+  `windowLabel` as its own param, so it is left in `params` untouched. The WS fast path (`try_ws_dispatch_for_app`) stays
+  window-agnostic and receives the payload without the label: it reaches an
+  external SDK app registered under the component id, never a runner window.
+  This is how an agent reads or drives a pop-out's own component actions, e.g.
+  `terminal-page/action/get-roster-resync-stats?windowLabel=term-2`. (Plan
+  2026-11-23-runner-terminal-page-popout-ui-bridge-and-resync-lag, D2.)
 - **Read/convenience family** — `find-by-text`, `click-by-text`,
   `click-by-selector`, `read-value`, `type-into` (`elements.rs`) read an optional
-  `windowLabel` **body** field and evaluate through
-  `helpers::evaluate_js_expression_in_window`, which routes the IPC `page_evaluate`
-  to that window (no main-window direct-eval fallback for pop-outs — that path is
-  main-coupled). Omitting `windowLabel` is byte-identical to the single-window
-  default. (Phase 4, plan 2026-06-07-multi-window-sdk-automation.)
+  `windowLabel` **body** field. Omitting `windowLabel` is byte-identical to the
+  single-window default. (Phase 4, plan 2026-06-07-multi-window-sdk-automation.)
+  `find-by-text`, `click-by-text`, `click-by-selector` and `read-value` evaluate
+  no JS: they dispatch an IPC request to the SDK's primitive, with a payload
+  built by `elements::text_action_ipc_payload` (or, for `read-value`,
+  `elements::read_value_ipc_payload`), which hoists `windowLabel` to the
+  chokepoint and forwards only the route's params. The relay
+  `/sdk/page/read-value` fallback builds its payload with
+  `read_value_ipc_payload` too, so both doors send one request shape.
+  `type-into` evaluates JS through `helpers::evaluate_js_expression_in_window`,
+  which routes the IPC `page_evaluate` to that window (no main-window
+  direct-eval fallback for pop-outs — that path is main-coupled).
   `type-into` is the one two-step member: it evaluates only a RESOLUTION
   expression, then dispatches the value mutation as `execute_action` `type`
   through `ui_bridge_request_sync_in_window` with the same label, so the SDK's
@@ -460,7 +479,7 @@ Two thread-through styles, mirroring the `tabId` split:
   than a 200 carrying `typed: false`, and the success payload is the SDK's
   declared `{typed, element}` plus `index` — the old `valueLength` field is
   gone; read a value back with `POST /control/page/read-value`.
-  Every member of this family (plus `POST /control/page/summary`) parses the
+  `type-into`, the family's one JS-evaluating member (plus `POST /control/page/summary`), parses the
   evaluated result through `helpers::parse_eval_result`. **An unparseable
   result is HTTP 500**, naming the route and echoing the offending text — it
   is a runner-side failure, not a result. These routes used to answer HTTP 200

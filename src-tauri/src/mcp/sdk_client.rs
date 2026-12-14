@@ -2512,6 +2512,91 @@ fn record_journey_snapshot(
     );
 }
 
+/// Which surface answered `GET /ui-bridge/sdk/snapshot`, served as
+/// `data.source`. Both arms are labelled, so an absent label means a runner
+/// that predates the label (UNKNOWN), never "the app". Which arm answers is
+/// decided by [`ipc_fallback_refusal`] alone; this only names the outcome.
+///
+/// Plan `2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door`
+/// Phase 2 item 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotSource {
+    /// A connected SDK app answered (the active connection or `?app_id=`).
+    SdkApp,
+    /// No SDK app was connected at dispatch time ([`DispatchError::NotConnected`]),
+    /// so the runner's own UI answered.
+    RunnerUi,
+}
+
+impl SnapshotSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SdkApp => "sdk_app",
+            Self::RunnerUi => "runner_ui",
+        }
+    }
+}
+
+/// A snapshot body served with `data.source` added, WITHOUT touching the
+/// shared body: the journey ledger holds the same `Arc` and digests it later
+/// on its worker, so the label is applied only while the response is
+/// serialized, and the digest is the unlabelled snapshot's (no deep copy).
+///
+/// A body whose `data` is not a JSON object is served unchanged, with no
+/// label: inventing a `data` object would change the answer's shape. That
+/// answer reads UNKNOWN, exactly as an older runner's does. A `source` key the
+/// app already put in `data` is replaced, so the key is never duplicated.
+struct SourceLabelledSnapshot {
+    body: Arc<serde_json::Value>,
+    source: SnapshotSource,
+}
+
+impl Serialize for SourceLabelledSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        struct LabelledData<'a> {
+            data: &'a serde_json::Map<String, serde_json::Value>,
+            source: SnapshotSource,
+        }
+        impl Serialize for LabelledData<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let kept = self.data.iter().filter(|(k, _)| k.as_str() != "source");
+                let mut map = serializer.serialize_map(Some(kept.clone().count() + 1))?;
+                for (k, v) in kept {
+                    map.serialize_entry(k, v)?;
+                }
+                map.serialize_entry("source", self.source.as_str())?;
+                map.end()
+            }
+        }
+
+        let labelled = self.body.as_object().and_then(|obj| {
+            obj.get("data")
+                .and_then(serde_json::Value::as_object)
+                .map(|data| (obj, data))
+        });
+        let Some((obj, data)) = labelled else {
+            return self.body.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for (k, v) in obj {
+            if k == "data" {
+                map.serialize_entry(
+                    k,
+                    &LabelledData {
+                        data,
+                        source: self.source,
+                    },
+                )?;
+            } else {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
 /// The origin of the app an element action dispatched now lands on, decided
 /// the way `AppDispatcher::dispatch_active` decides where it goes. When the app
 /// registry routes the active connection's app id over the WebSocket relay
@@ -2801,6 +2886,9 @@ async fn handle_element_action(
 /// GET /ui-bridge/sdk/snapshot — Full UI snapshot
 ///
 /// Falls back to the runner's own control endpoint when no SDK app is connected.
+/// Every 200 names the surface that answered in `data.source`: `"sdk_app"` or
+/// `"runner_ui"` ([`SnapshotSource`]), added after the journey ledger took the
+/// body, so the ledger's digest is the unlabelled snapshot's.
 ///
 /// When `?app_id=<...>` is present, snapshot the named registered app
 /// directly (via `AppDispatcher::dispatch`) instead of relying on the
@@ -2885,7 +2973,11 @@ async fn handle_snapshot(
                 let version = app_version_for(&state, app_id).await;
                 let data = Arc::new(data);
                 record_journey_snapshot(&state, app_id, tab_id, version, &data, filtered);
-                (StatusCode::OK, Json(data)).into_response()
+                let labelled = SourceLabelledSnapshot {
+                    body: data,
+                    source: SnapshotSource::SdkApp,
+                };
+                (StatusCode::OK, Json(labelled)).into_response()
             }
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
@@ -2911,7 +3003,11 @@ async fn handle_snapshot(
             if let Some((app_id, version)) = active_app {
                 record_journey_snapshot(&state, &app_id, tab_id, version, &data, filtered);
             }
-            (StatusCode::OK, Json(data)).into_response()
+            let labelled = SourceLabelledSnapshot {
+                body: data,
+                source: SnapshotSource::SdkApp,
+            };
+            (StatusCode::OK, Json(labelled)).into_response()
         }
         Err(sdk_err) => {
             // An app WAS the target and failed, a phone refusing an unpaired runner
@@ -2934,7 +3030,11 @@ async fn handle_snapshot(
                         &body,
                         false,
                     );
-                    (StatusCode::OK, Json(body)).into_response()
+                    let labelled = SourceLabelledSnapshot {
+                        body,
+                        source: SnapshotSource::RunnerUi,
+                    };
+                    (StatusCode::OK, Json(labelled)).into_response()
                 }
                 Err(e) => (
                     StatusCode::BAD_GATEWAY,
@@ -5109,6 +5209,50 @@ async fn handle_design_audit(
     }
 }
 
+/// POST /ui-bridge/sdk/design/style-guide/infer — Infer a draft style guide
+async fn handle_design_infer_style_guide(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "inferStyleGuide",
+        ws_payload,
+        Method::POST,
+        "/design/style-guide/infer",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/tokens/drift — Diff used values against declared tokens
+async fn handle_design_tokens_drift(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "diffDesignTokens",
+        ws_payload,
+        Method::POST,
+        "/design/tokens/drift",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
 /// POST /ui-bridge/sdk/design/style-guide/load — Load a style guide
 async fn handle_design_load_style_guide(
     State(state): State<Arc<ApiState>>,
@@ -6566,14 +6710,23 @@ async fn handle_execute_batch_action(
     Json(response)
 }
 
-/// The steps of a `ControlBatchRequest` that act on an element
-/// (`type: "action"`); `wait` and `snapshot` steps act on nothing.
+/// The steps of a `ControlBatchRequest` that act: an element `action` or a
+/// `componentAction`; `wait` and `snapshot` steps act on nothing. The step array
+/// is `actions`, or its alias `steps` when `actions` is absent, as ui-bridge
+/// core's `controlBatch` reads it.
 fn control_batch_action_steps(body: &serde_json::Value) -> Vec<serde_json::Value> {
-    body.get("actions")
+    ["actions", "steps"]
+        .into_iter()
+        .find_map(|key| body.get(key))
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .filter(|step| step.get("type").and_then(|t| t.as_str()) == Some("action"))
+        .filter(|step| {
+            matches!(
+                step.get("type").and_then(|t| t.as_str()),
+                Some("action" | "componentAction")
+            )
+        })
         .cloned()
         .collect()
 }
@@ -7925,6 +8078,14 @@ pub fn routes() -> Router<Arc<ApiState>> {
         )
         .route("/ui-bridge/sdk/design/audit", post(handle_design_audit))
         .route(
+            "/ui-bridge/sdk/design/style-guide/infer",
+            post(handle_design_infer_style_guide),
+        )
+        .route(
+            "/ui-bridge/sdk/design/tokens/drift",
+            post(handle_design_tokens_drift),
+        )
+        .route(
             "/ui-bridge/sdk/design/style-guide/load",
             post(handle_design_load_style_guide),
         )
@@ -8821,7 +8982,11 @@ async fn handle_read_value(
             if let Some(refusal) = ipc_fallback_refusal(&e, "page/read-value") {
                 return Json(refusal);
             }
-            let payload = serde_json::json!({ "params": body });
+            // The SAME payload builder the direct `/control/page/read-value`
+            // handler uses, so both doors send one request shape: `windowLabel`
+            // hoisted to the top level (where `ui_bridge_request_sync` routes
+            // on it) and only the read params forwarded to `readValuePrimitive`.
+            let payload = crate::mcp::ui_bridge::elements::read_value_ipc_payload(&body);
             match ui_bridge_request_sync(&state, "read_value", payload).await {
                 Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
@@ -9527,6 +9692,147 @@ mod tests {
         ]
     }
 
+    // ------------------------------------------------------------------
+    // GET /ui-bridge/sdk/snapshot labels its answering surface in `data.source`
+    // (plan 2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door
+    // Phase 2 item 3)
+    // ------------------------------------------------------------------
+
+    fn served(body: &Arc<serde_json::Value>, source: SnapshotSource) -> serde_json::Value {
+        serde_json::to_value(SourceLabelledSnapshot {
+            body: Arc::clone(body),
+            source,
+        })
+        .expect("a labelled snapshot serializes")
+    }
+
+    #[test]
+    fn snapshot_from_a_connected_app_is_labelled_sdk_app() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "web", "elements": [{ "id": "a" }], "scenes": [] },
+        }));
+        let out = served(&body, SnapshotSource::SdkApp);
+        assert_eq!(out["data"]["source"], "sdk_app");
+        assert_eq!(out["data"]["appId"], "web");
+        assert_eq!(out["data"]["elements"][0]["id"], "a");
+        assert_eq!(out["data"]["scenes"], serde_json::json!([]));
+        assert_eq!(out["success"], true);
+    }
+
+    #[test]
+    fn snapshot_from_the_runner_fallback_is_labelled_runner_ui() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "qontinui-runner", "elements": [] },
+        }));
+        let out = served(&body, SnapshotSource::RunnerUi);
+        assert_eq!(out["data"]["source"], "runner_ui");
+        assert_eq!(out["data"]["appId"], "qontinui-runner");
+    }
+
+    /// The journey ledger holds the same `Arc` and digests it on its worker,
+    /// later: labelling the response must leave that body unlabelled.
+    #[test]
+    fn labelling_leaves_the_ledgers_shared_body_unlabelled() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "web", "elements": [] },
+        }));
+        let ledger_copy = Arc::clone(&body);
+        let before = (*ledger_copy).clone();
+        let out = served(&body, SnapshotSource::SdkApp);
+        assert_eq!(out["data"]["source"], "sdk_app");
+        assert_eq!(*ledger_copy, before, "the digested body is unchanged");
+        assert!(ledger_copy["data"].get("source").is_none());
+    }
+
+    /// The runner's label wins over a `source` the app put in `data`, and the
+    /// key is emitted once (with a duplicate key, which value a reader sees
+    /// depends on its parser).
+    #[test]
+    fn an_app_supplied_data_source_is_replaced_not_duplicated() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "source": "app-said", "appId": "web" },
+        }));
+        let text = serde_json::to_string(&SourceLabelledSnapshot {
+            body,
+            source: SnapshotSource::SdkApp,
+        })
+        .unwrap();
+        assert_eq!(text.matches("\"source\"").count(), 1, "{text}");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["data"]["source"], "sdk_app");
+    }
+
+    /// A body whose `data` is not an object is served as it came: no `data`
+    /// object is invented, so the missing label reads UNKNOWN.
+    #[test]
+    fn a_body_without_a_data_object_is_served_unchanged() {
+        for raw in [
+            serde_json::json!({ "success": true, "data": [1, 2] }),
+            serde_json::json!({ "success": true }),
+            serde_json::json!({ "elements": [] }),
+            serde_json::json!("bare"),
+        ] {
+            let body = Arc::new(raw.clone());
+            assert_eq!(served(&body, SnapshotSource::SdkApp), raw);
+        }
+    }
+
+    /// Each of `handle_snapshot`'s three 200 arms records the journey snapshot
+    /// BEFORE it labels the response, and the labels match the arms: two
+    /// connected-app arms (`?app_id=` and the active connection), then the
+    /// fallback that `ipc_fallback_refusal` allowed.
+    #[test]
+    fn handle_snapshot_labels_each_arm_after_recording_it() {
+        let src = include_str!("sdk_client.rs");
+        let body = src
+            .split("\nasync fn handle_snapshot(")
+            .nth(1)
+            .expect("handle_snapshot")
+            .split("\nasync fn ")
+            .next()
+            .unwrap();
+        let mut labels: Vec<(usize, &str)> = ["SnapshotSource::SdkApp", "SnapshotSource::RunnerUi"]
+            .iter()
+            .flat_map(|needle| body.match_indices(needle))
+            .collect();
+        labels.sort();
+        let names: Vec<&str> = labels.iter().map(|(_, n)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "SnapshotSource::SdkApp",
+                "SnapshotSource::SdkApp",
+                "SnapshotSource::RunnerUi"
+            ]
+        );
+        let records: Vec<usize> = body
+            .match_indices("record_journey_snapshot(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(records.len(), 3);
+        let gate = body
+            .find("ipc_fallback_refusal(&")
+            .expect("the fallback gate");
+        for ((label, _), record) in labels.iter().zip(&records) {
+            assert!(
+                record < label,
+                "the label is applied after the ledger took the body"
+            );
+        }
+        assert!(
+            gate < labels[2].0,
+            "the runner_ui label is on the gated fallback arm"
+        );
+        assert!(
+            labels[1].0 < gate,
+            "both sdk_app labels precede the fallback gate"
+        );
+    }
+
     #[test]
     fn ipc_fallback_allowed_only_for_not_connected() {
         assert!(
@@ -10033,6 +10339,81 @@ async fn ",
             }
             assert_eq!(sent, body, "{transport:?}: the body is forwarded whole");
         }
+    }
+}
+
+/// Which steps of a `ControlBatchRequest` the SDK batch route's journey record
+/// counts as acting (plan
+/// `2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door`,
+/// Phase 2): a `componentAction` step acts on a component the way an `action`
+/// step acts on an element, and ui-bridge core reads the step array under
+/// either `actions` or `steps`. `record_sdk_batch` needs a live `ApiState`, so
+/// these tests pin the two pure halves it composes.
+#[cfg(test)]
+mod sdk_batch_journey_tests {
+    use super::control_batch_action_steps;
+    use crate::journey::cursor::{ActionSpec, TriggerTarget};
+    use serde_json::json;
+
+    fn component_step(component: &str, action: &str) -> serde_json::Value {
+        json!({ "type": "componentAction", "componentId": component, "actionId": action })
+    }
+
+    fn element_step(element: &str) -> serde_json::Value {
+        json!({ "type": "action", "elementId": element, "action": "click" })
+    }
+
+    #[test]
+    fn element_and_component_steps_act_but_wait_and_snapshot_do_not() {
+        let body = json!({ "actions": [
+            { "type": "wait", "ms": 10 },
+            component_step("grid", "refresh"),
+            { "type": "snapshot" },
+            element_step("save"),
+        ]});
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh"), element_step("save")],
+            "the acting steps, in order, with the wait and the snapshot dropped"
+        );
+    }
+
+    #[test]
+    fn the_steps_spelling_is_read_when_actions_is_absent() {
+        let body = json!({ "steps": [component_step("grid", "refresh"), element_step("save")] });
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh"), element_step("save")]
+        );
+    }
+
+    #[test]
+    fn actions_wins_when_both_spellings_are_present() {
+        // The first present key, as `resolve_batch_steps` reads the twin's body.
+        let body = json!({
+            "actions": [component_step("grid", "refresh")],
+            "steps": [element_step("elsewhere")],
+        });
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh")]
+        );
+    }
+
+    #[test]
+    fn a_component_first_batch_is_recorded_on_its_component() {
+        let body = json!({ "steps": [component_step("grid", "refresh"), element_step("save")] });
+        let spec = ActionSpec::batch(&control_batch_action_steps(&body))
+            .expect("two acting steps are a batch that acted");
+        assert_eq!(spec.action_type, "batch:2");
+        assert_eq!(
+            spec.target,
+            TriggerTarget::Component {
+                component_id: "grid".into(),
+                action_id: "refresh".into(),
+            },
+            "the batch is one trigger on its FIRST acting step, a component here"
+        );
     }
 }
 

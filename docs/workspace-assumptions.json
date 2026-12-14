@@ -352,6 +352,15 @@
     {
       "class": "os_bound_tooling",
       "file": "src/ai_provider/claude_cli.rs",
+      "symbol": "cmd_s_c_line",
+      "excerpt": "refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \\",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Builds the `cmd.exe /d /s /c` line for the one-shot `claude --print` (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/ai_provider/claude_cli.rs",
       "symbol": "run_claude_cli_with_file",
       "excerpt": "crate::process_helpers::no_window(\"powershell.exe\").args([",
       "count": 1,
@@ -928,6 +937,60 @@
       "excerpt": "cfg(windows)-only fn `write_user_path` has no cfg(not(windows)) sibling in this file",
       "count": 1,
       "disposition": "unreviewed"
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/renderer_watchdog.rs",
+      "symbol": "exe_name_is_webview2",
+      "excerpt": "cfg(windows)-only fn `exe_name_is_webview2` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Case-insensitive match of a PROCESSENTRY32.szExeFile C array against msedgewebview2.exe, read as raw bytes so it works whether the element type is u8 or i8. A Win32 struct field and a Windows-only process name, so there is no non-Windows sibling to write; off Windows the WebView2 process model it names does not exist and the sample is UNKNOWN."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/renderer_watchdog.rs",
+      "symbol": "is_descendant_of",
+      "excerpt": "cfg(windows)-only fn `is_descendant_of` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Pure parent-chain walk deciding whether a WebView2 pid is under this process, bounded at 1024 hops so pid reuse cannot spin it. It is cfg(windows) only because the `parent_of` map it walks comes from the Toolhelp snapshot; nothing off Windows builds that map, and the empty Snapshot returned there is UNKNOWN rather than a zero-descendant reading."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/renderer_watchdog.rs",
+      "symbol": "own_process_working_set",
+      "excerpt": "cfg(windows)-only fn `own_process_working_set` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "GetProcessMemoryInfo on the current process, carried BESIDE the subtree total as Snapshot::own_process_bytes and never summed into it or checked against a ceiling — diagnostic only. Off Windows nothing publishes it, and the heartbeat field it travels in (`renderer_own_process_bytes`) is omitted from the payload entirely at zero via skip_serializing_if = is_zero_u64 — the field's PRESENCE is the signal, so this value is a true absence on the wire rather than a 0. Not to be confused with `renderer_memory_bytes`, the subtree total, which is always serialized including 0."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/renderer_watchdog.rs",
+      "symbol": "process_command_line",
+      "excerpt": "cfg(windows)-only fn `process_command_line` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "NtQueryInformationProcess -> PEB -> RTL_USER_PROCESS_PARAMETERS.CommandLine read, used only for the --type= kind classification and cached once per pid; every failure is None, which classifies as WebViewProcessKind::Unknown and never touches the byte counts the detector runs on. Deliberately not a Get-CimInstance shell-out. There is no such chain to read off Windows, where the whole sample is UNKNOWN."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/renderer_watchdog.rs",
+      "symbol": "process_facts",
+      "excerpt": "cfg(windows)-only fn `process_facts` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Windows-only pid -> (first_seen_unix_ms, kind) cache behind PROCESS_FACTS, retained to the live pid list each tick so it cannot grow across a long uptime. There are no pids to remember off Windows: the non-Windows arm of its only caller returns an empty Snapshot that the sample loop skips as UNKNOWN on its empty-processes predicate."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/renderer_watchdog.rs",
+      "symbol": "process_working_set",
+      "excerpt": "cfg(windows)-only fn `process_working_set` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "OpenProcess(WORKING_SET_ACCESS) + GetProcessMemoryInfo for one descendant pid, returning None when the process exited or the open was refused — a None is COUNTED into Snapshot::unreadable_processes rather than swallowed, because an understated total is a missed detection. The Win32 handle-and-rights model is the whole function, so a non-Windows sibling would have nothing to do: there is no subtree to enumerate there."
     },
     {
       "class": "os_bound_tooling",
@@ -1984,6 +2047,87 @@
       "excerpt": "if lower.contains(\"frontend\") || lower.contains(\"ui-bridge\") {",
       "count": 1,
       "disposition": "unreviewed"
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"it equals a version qontinui-claude-config origin/main held and replaced, but this \\",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"it equals neither qontinui-claude-config origin/main nor its checkout's copy\"",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"neither qontinui-claude-config origin/main nor its checkout holds it\".to_string()",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "\"qontinui-claude-config\",",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::classify",
+      "excerpt": "match unreadable(ccfg.as_deref(), \"qontinui-claude-config\") {",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "Classifier::never_reason",
+      "excerpt": "(\"qontinui-claude-config\", self.refs.ccfg.as_deref()),",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Names the two provisioner-source histories in the never-provisioned reason; an absent checkout yields an UNKNOWN reason, never residue."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "ServedRefs::under",
+      "excerpt": "ccfg: workspace_root.map(|w| w.join(\"qontinui-claude-config\")),",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Locates the reference checkout under the resolved workspace root; None or a missing dir is UNKNOWN downstream (fail closed), never a pass."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "const NEVER",
+      "excerpt": "const NEVER: &str = \"no runner provisioner source (the qontinui-claude-config or qontinui-runner history) has ever held this path\";",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Prose of the never-provisioned verdict reason; no path is opened from it."
+    },
+    {
+      "class": "repo_layout",
+      "file": "src/session/served_residue.rs",
+      "symbol": "static CANONICAL",
+      "excerpt": "r\"^qontinui-claude-config:\\.claude/(?:commands/[A-Za-z0-9._-]+\\.md|skills/[A-Za-z0-9._-]+/SKILL\\.md)$\",",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The provenance stamp grammar: canonical= names the qontinui-claude-config source by the stamp's own vocabulary (crate::provenance), not a filesystem path."
     },
     {
       "class": "repo_layout",

@@ -347,10 +347,16 @@ cr_phase() {
 }
 # cr_rpc_unknown -> CR_SENT, the clause for a request that may be in flight.
 cr_rpc_unknown() {
-  local until="UNKNOWN (no \$EPOCHREALTIME)" s
+  local until="UNKNOWN (no \$EPOCHREALTIME)" s b
   cr_ms "$CR_RPC_T0"
   if [ -n "$CR_MS" ] && [ -n "$CR_RPC_BUDGET" ]; then
-    s=$(( CR_MS / 1000 + CR_RPC_BUDGET ))
+    # The budget is what is left of the ONE deadline (ct_remaining), so it is
+    # fractional ("59.992"): bash arithmetic refuses that, which killed the
+    # INTERRUPTED line itself. Round UP - curl -m stops no earlier than that.
+    b="${CR_RPC_BUDGET%%.*}"; b="${b:-0}"
+    case "$b" in *[!0-9]*) b=0 ;; esac
+    [ "$b" = "$CR_RPC_BUDGET" ] || b=$(( b + 1 ))
+    s=$(( CR_MS / 1000 + b ))
     TZ=UTC printf -v until '%(%Y-%m-%dT%H:%M:%SZ)T' "$s" 2>/dev/null || until="its start + ${CR_RPC_BUDGET}s"
   fi
   CR_SENT="the request was in flight, so whether the door received it is UNKNOWN; this client would have stopped waiting at $until, but a server that already received it may still apply it after that - for a WRITE, read back before any re-issue, read back again later if the first read misses, and prefer a re-issue that is idempotent"
@@ -427,7 +433,19 @@ cr_interrupted() {
     case "$CR_PHASE" in
       startup|probing)
         for rung in L1 L2 L3 L4 L5 L6; do
-          axis_row_status_to st "$rung" 2>/dev/null || st=UNPROBED
+          # axis_row_status_to is DEFINED far below this trap, so a startup
+          # interrupt (e.g. TMPD's `mktemp -d`) reaches it before the function
+          # exists. Calling it then is a PATH search plus a fork per rung --
+          # the non-builtin work this handler forbids -- and it was the only
+          # cascade-specific step between the stderr INTERRUPTED line and this
+          # VERDICT when main's i8/c8 case read a SIGKILL at the 10 s backstop
+          # (run 42156245884). `declare -F` is a builtin; nothing is probed in
+          # startup anyway, so the answer is UNPROBED either way.
+          if declare -F axis_row_status_to >/dev/null; then
+            axis_row_status_to st "$rung" 2>/dev/null || st=UNPROBED
+          else
+            st=UNPROBED
+          fi
           case "$st" in
             PROBED|LIVE) probed="${probed:+$probed, }$rung" ;;
             *)           notprobed="${notprobed:+$notprobed, }$rung" ;;
@@ -1295,6 +1313,20 @@ if [ -z "$ENVELOPE_LIB" ]; then
 fi
 # shellcheck source=../../../scripts/lib/envelope.sh
 . "$ENVELOPE_LIB"
+
+# The call/tools verbs' TENANT guard, and the tenant helpers the cascade shares
+# with it (is_uuid, tenant_label, the identity-answer parse, the census row).
+# Plan 2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant, D6: a module,
+# because the verb block below runs and exits before the cascade defines its
+# helpers. Required exactly as envelope.sh is: without it neither the verbs
+# nor the cascade can name a tenant.
+__resolve_fleet_script "lib/coord-revive-call-tenant.sh"; CALL_TENANT_LIB="$__RFS_PATH"
+if [ -z "$CALL_TENANT_LIB" ]; then
+  echo "$DOOR_SCRIPT_NAME: ERROR: scripts/lib/coord-revive-call-tenant.sh not found — $(__fleet_script_searched "lib/coord-revive-call-tenant.sh"). Cannot establish which tenant any door acts in (LOCAL fault, NOT a coord verdict: this says NOTHING about whether coord is reachable)." >&2
+  exit 127
+fi
+# shellcheck source=../../../scripts/lib/coord-revive-call-tenant.sh
+. "$CALL_TENANT_LIB"
 
 # `${NAME:-default}` expansion for every nonce read out of a .mcp.json (read_cfg
 # below): the runner writes the coord-mcp entry as
@@ -2681,10 +2713,21 @@ usage: coord-revive.sh                          run the transport cascade (defau
                                                 a per-door table - the only sanctioned form of
                                                 "coord was unavailable". Exit 5 = UNKNOWN: the
                                                 sample was taken under this box's own load.
-       coord-revive.sh tools                    list the tools this session's own nonce may call
-       coord-revive.sh call <tool> ['<json-object>']
+       coord-revive.sh [--tenant-ok <uuid>] tools
+                                                list the tools the nearest .mcp.json's nonce may call
+       coord-revive.sh [--tenant-ok <uuid>] call <tool> ['<json-object>']
                                                 EXECUTE one coord MCP tool over that nonce - whatever
-                                                it is allowed, reads AND writes; verify a write by read
+                                                it is allowed, reads AND writes; verify a write by read.
+                                                Each prints `TENANT: acting ...; expected ...` first;
+                                                a WRITE (any tool not in lib/coord-read-only-tools.txt)
+                                                whose door acts in a tenant other than the session's
+                                                expected one, or in an unknown one on a multi-bound
+                                                device, is REFUSED unsent: exit 8 TENANT_MISMATCH /
+                                                TENANT_UNKNOWN (a NAMED $QONTINUI_TENANT_ID refuses
+                                                reads too; one that is not a uuid is exit 8
+                                                TENANT_INVALID, refused before any door is
+                                                resolved). --tenant-ok <the acting uuid> (or
+                                                COORD_REVIVE_CALL_TENANT_OK) acknowledges that one tenant
        coord-revive.sh observe <steering_cache|file_mirror> <reporter>
                                                 RECORD that a read was served from a local mirror rung:
                                                 one tools/list over that nonce declaring the mirror rung,
@@ -2693,8 +2736,11 @@ usage: coord-revive.sh                          run the transport cascade (defau
                                                 reported, 2 counted locally, 4 bad arguments.
 A TERM / INT / HUP before the verdict prints ONE `-> INTERRUPTED (SIG..., phase=...)`
 line instead of nothing, and exits 143 / 130 / 129; an outer `timeout N` must exceed
-COORD_REVIVE_CALL_TIMEOUT (default 60 s, the request only) plus door resolution.
-All three verbs read the nearest .mcp.json above $PWD and never mint a nonce. Its
+COORD_REVIVE_CALL_TIMEOUT (default 60 s: ONE deadline for the session census, the
+tenant pre-flight and the request together) plus door resolution.
+All three verbs read the nearest .mcp.json above $PWD - which from another session's
+worktree is THAT session's - and never mint a nonce. The OK line's source= says
+own-mcp-json only when it is this session's own (else nearest-mcp-json-above-pwd). Its
 coord-mcp entry may be PROXY-shaped (loopback url + nonce header) or a STDIO
 coord-mcp-shim.py entry (command/args naming --credential <file>): the shim's own
 --print-door mode reads that credential file, re-read on every call.
@@ -2987,20 +3033,71 @@ build_rpc() {
     if [ "$1" = "tools/list" ]; then
       jq -cn '{jsonrpc:"2.0",id:1,method:"tools/list",params:{}}'
     else
-      jq -cn --arg n "$2" --argjson a "$3"         'if ($a|type) != "object" then error("arguments must be a JSON object ({...}), not \($a|type)")
-         else {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$n,arguments:$a}} end'
+      # The arguments go in on STDIN (`input`), never on jq's argv: a native
+      # jq.exe inherits Windows' 32767-character command line, and a
+      # whole-body prompt-document replace (~41 KB) died there. Exactly ONE
+      # JSON value is accepted: `input` alone would take the first of several
+      # (or of a value followed by junk) and send it truncated, where
+      # `--argjson` refused. jq would also send a NaN literal as null and an
+      # Infinity one as DBL_MAX, and a non-UTF-8 byte as U+FFFD; the python arm
+      # refuses all three, so this arm refuses them too. The arms are NOT
+      # identical on every input: a leading BOM is skipped here and refused
+      # there; Git Bash's grep 3.0 lets an encoded surrogate or a code point
+      # above U+10FFFF through (glibc grep 3.11 refused both, measured under
+      # WSL 2026-12-01); empty arguments are refused here and read as {} there,
+      # but never reach either from the call verb, which substitutes {} first.
+      # `grep -axv '.*'` in a UTF-8 locale matches a line holding an invalid
+      # sequence (`.` matches only whole characters); grep ships everywhere
+      # this script runs, where iconv does not (absent from Git Bash). The
+      # check first proves itself on a known-bad byte: without a C.UTF-8
+      # locale grep falls back to bytes and would pass everything. When the
+      # probe fails the check is skipped with a note on stderr, which the call
+      # verb discards when the build succeeds -- so on such a box an invalid
+      # byte still goes out as U+FFFD; the python arm is unaffected.
+      printf '\377' | LC_ALL=C.UTF-8 grep -qaxv '.*' 2>/dev/null
+      local utf8_probe=$?
+      if [ "$utf8_probe" -eq 0 ]; then
+        printf '%s' "$3" | LC_ALL=C.UTF-8 grep -qaxv '.*' 2>/dev/null
+        case $? in
+          0) echo "arguments are not UTF-8" >&2; return 1 ;;
+          1) ;;
+          *) echo "arguments could not be checked for UTF-8 (grep failed)" >&2; return 1 ;;
+        esac
+      else
+        case $utf8_probe in
+          1) echo "coord-revive: UTF-8 check skipped on this box (no C.UTF-8 locale); jq will send any invalid byte as U+FFFD" >&2 ;;
+          *) echo "coord-revive: UTF-8 check skipped on this box (grep rc=$utf8_probe); jq will send any invalid byte as U+FFFD" >&2 ;;
+        esac
+      fi
+      printf '%s' "$3" | jq -cn --arg n "$2" '[inputs] as $all | if ($all|length) != 1 then error("arguments must be ONE JSON object, got \($all|length) values")
+         else $all[0] as $a | if ($a|type) != "object" then error("arguments must be a JSON object ({...}), not \($a|type)")
+         elif ([$a | .. | numbers | select(isnan or isinfinite)] | length) > 0 then error("arguments carry a non-finite number (NaN/Infinity), which is not JSON")
+         else {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$n,arguments:$a}} end end'
     fi
   else
-    RPC_METHOD="$1" RPC_TOOL="$2" RPC_ARGS="$3" "$JSON_READER" -c 'import json,os,sys
+    # Arguments on STDIN, as on the jq arm, rather than in an environment
+    # variable whose size limit is platform-defined. The build is captured
+    # first so build_rpc returns PYTHON's status: piped straight into `tr`, a
+    # refused non-object returned tr's 0 with an empty payload, which the call
+    # verb then staged and sent instead of answering BAD_ARGUMENTS.
+    local rpc_out
+    rpc_out="$(printf '%s' "$3" | RPC_METHOD="$1" RPC_TOOL="$2" "$JSON_READER" -c 'import json,os,sys
 m=os.environ["RPC_METHOD"]
 if m=="tools/list":
     print(json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":{}})); sys.exit(0)
-try: a=json.loads(os.environ.get("RPC_ARGS") or "{}")
+try: raw=sys.stdin.buffer.read().decode("utf-8")
+except UnicodeDecodeError as e:
+    sys.stderr.write("arguments are not UTF-8: %s\n" % e); sys.exit(1)
+try: a=json.loads(raw or "{}")
 except Exception as e:
     sys.stderr.write("arguments are not valid JSON: %s\n" % e); sys.exit(1)
 if not isinstance(a,dict):
     sys.stderr.write("arguments must be a JSON object ({...}), not %s\n" % type(a).__name__); sys.exit(1)
-print(json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":{"name":os.environ["RPC_TOOL"],"arguments":a}}))' | tr -d '\r'
+try: out=json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":{"name":os.environ["RPC_TOOL"],"arguments":a}}, allow_nan=False)
+except ValueError as e:
+    sys.stderr.write("arguments carry a non-finite number (NaN, Infinity or an overflow such as 1e1000), which is not JSON: %s\n" % e); sys.exit(1)
+print(out)')" || return 1
+    printf '%s\n' "$rpc_out" | tr -d '\r'
   fi
 }
 
@@ -3166,6 +3263,35 @@ if [ "${1:-}" = "--floor-claim" ]; then
   [ $# -eq 0 ] || { echo "coord-revive: --floor-claim runs the cascade and takes no verb or argument" >&2; verb_usage; exit 4; }
 fi
 
+# --tenant-ok <uuid> (or COORD_REVIVE_CALL_TENANT_OK): acknowledge the ONE
+# tenant this call acts in, so the tenant guard sends it although it is not the
+# session's expected tenant. It must EQUAL the acting tenant read on the call;
+# a non-uuid is BAD_ARGUMENTS here, a different uuid a refusal there. Plan
+# 2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant, D3.
+CT_TENANT_OK="${COORD_REVIVE_CALL_TENANT_OK:-}"; CT_TENANT_OK_SRC="COORD_REVIVE_CALL_TENANT_OK"
+if [ "${1:-}" = "--tenant-ok" ]; then
+  CT_TENANT_OK="${2:-}"; CT_TENANT_OK_SRC="--tenant-ok"
+  shift; [ $# -gt 0 ] && shift
+  case "${1:-}" in
+    call|tools) ;;
+    *) echo "coord-revive: --tenant-ok <uuid> must be followed by the call or tools verb" >&2; verb_usage; exit 4 ;;
+  esac
+fi
+case "${1:-}" in call|tools) ;; *) CT_TENANT_OK="" ;; esac
+# Read through the named tenant's rule (_ct_trim: surrounding ASCII whitespace
+# only), as the PowerShell twin reads -TenantOk (ConvertTo-CoordTenantName). A
+# value that is not a uuid after it is still BAD_ARGUMENTS, and so is one that
+# was only whitespace: it was given, so it is never read as no acknowledgement.
+# The value shown is masked per BYTE (LC_ALL=C), as TENANT_INVALID's is, so one
+# non-ASCII character can show as several '?'; PowerShell masks per UTF-16
+# unit. Only the verdicts are pinned across the twins, not the shown text.
+CT_TENANT_OK_RAW="$CT_TENANT_OK"
+[ -z "$CT_TENANT_OK_RAW" ] || CT_TENANT_OK="$(_ct_trim "$CT_TENANT_OK_RAW")"
+if [ -n "$CT_TENANT_OK_RAW" ] && ! is_uuid "$CT_TENANT_OK"; then
+  echo "coord-revive: ${1:-call} -> BAD_ARGUMENTS ($CT_TENANT_OK_SRC '$(printf '%s' "$CT_TENANT_OK_RAW" | LC_ALL=C tr -c ' -~' '?' | one_line 80)' is not a tenant uuid). Local, before any request was sent." >&2
+  exit 4
+fi
+
 if [ $# -gt 0 ]; then
   case "$1" in
     call|tools) ;;
@@ -3180,6 +3306,10 @@ if [ $# -gt 0 ]; then
     [ -n "$V_TOOL" ] || { echo "coord-revive: call needs a tool name" >&2; verb_usage; exit 4; }
     [ $# -le 2 ] || { echo "coord-revive: call takes ONE JSON argument - quote the object as a single argument" >&2; verb_usage; exit 4; }
     V_ARGS="${2:-}"
+    # `-` reads the object from this script's own stdin, so a body past the
+    # native command-line cap (32767 chars on Windows) need not ride argv
+    # (parity with coord-owner-call.sh --call <tool> -, #3443).
+    if [ "$V_ARGS" = "-" ]; then V_ARGS="$(cat)"; fi
     [ -n "$V_ARGS" ] || V_ARGS='{}'
     V_METHOD="tools/call"
   else
@@ -3204,6 +3334,11 @@ if [ $# -gt 0 ]; then
     not_started "could not stage the request body under $TMPD"
   fi
 
+  # A non-uuid $QONTINUI_TENANT_ID is refused HERE, before any config file
+  # or credential is read -- where the PowerShell twin refuses it (plan
+  # 2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant, D3).
+  V_TOOL_LABEL="${V_TOOL:-}"; [ "$VERB" = tools ] && V_TOOL_LABEL="tools/list"
+  call_tenant_refuse_invalid_name "$VERB" "$V_TOOL_LABEL" || exit 8
   find_own_cfg; V_FOC=$?
   if [ "$V_FOC" -eq 2 ]; then
     echo "coord-revive: $VERB -> CONFIG_UNREADABLE ($CFG_UNREADABLE_PATH: $CFG_UNREADABLE). The walk up from $PWD STOPPED there rather than reading a further .mcp.json, which would describe a different config. NOTHING was sent - a LOCAL fault, not a coord verdict." >&2
@@ -3214,6 +3349,11 @@ if [ $# -gt 0 ]; then
     echo "  This session has no provisioned nonce to ride - a LOCAL fact, not a coord verdict. This verb does not mint one (that would evict a live peer's workdir slot): use a session the runner provisioned, /gate for a gate write, or the PowerShell coord-read.ps1 read verbs." >&2
     exit 1
   fi
+  # What the walk from $PWD found, before any fallback rewrites it: the OK
+  # line's source= label compares it with the walk from the session's own
+  # workdir (cfg_ownership_label, D5).
+  # shellcheck disable=SC2034  # read by cfg_ownership_label in the module
+  CT_WALK_PAIR="$OWN_CFG_PATH|$PX_PATH"
 
   # A STDIO shim entry: the shim stages the credential's headers into a private
   # file and names the door; the block below appends the caller session to it.
@@ -3242,7 +3382,27 @@ if [ $# -gt 0 ]; then
   # is deliberately NOT re-indented under the loop: scripts/
   # caller-session-header-test.sh locates the staging group by its two-space
   # `{` / `} ... > "$TMPD/vhdr"` lines.
-  V_POST_ATTEMPT=0
+  # v_take_preflight_verdict: the verdict below becomes the identity
+  # PRE-FLIGHT's (DAT_* from door_acting_tenant) - for a write whose pre-flight
+  # was not carried (gate 11), and for a read whose not-carried pre-flight ran
+  # out the one deadline. The bound named is the one that capped that request:
+  # the call's own COORD_REVIVE_CALL_TIMEOUT when what was left of it was below
+  # the probe budget, else the probe budget.
+  v_take_preflight_verdict() {
+    V_PREFLIGHT=1
+    VCE="$DAT_CE"; VCODE="${DAT_CODE:-000}"
+    VBODY="$(cat "$DAT_BODY" 2>/dev/null)"
+    VCURLERR="$(one_line 200 < "$DAT_ERR" 2>/dev/null)"
+    V_BUDGET="$DAT_BUDGET"
+    if awk -v b="$DAT_BUDGET" -v p="${PROBE_TIMEOUT:-15}" 'BEGIN { exit !(p ~ /^[0-9]+(\.[0-9]+)?$/ && b + 0 < p + 0) }'; then
+      V_BUDGET="$CALL_TIMEOUT"
+    fi
+  }
+  V_POST_ATTEMPT=0; V_PREFLIGHT=""; V_BUDGET="$CALL_TIMEOUT"
+  # ONE deadline for the census, the identity pre-flight(s) and the call POST
+  # (lib/coord-revive-call-tenant.sh ct_deadline_start): COORD_REVIVE_CALL_TIMEOUT
+  # bounds the verb's requests together, not each one.
+  ct_deadline_start "$CALL_TIMEOUT"
   while :; do
   V_POST_ATTEMPT=$((V_POST_ATTEMPT + 1))
 
@@ -3286,6 +3446,39 @@ if [ $# -gt 0 ]; then
     echo "coord-revive: $VERB -> AUTH_HEADER_STAGING_FAILED (could not write the header file under $TMPD - LOCAL fault, says nothing about coord; NOTHING was sent)" >&2
     exit 7
   fi
+  # THE TENANT GUARD, once per POST attempt over the header file this attempt
+  # sends (plan 2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant, D3/D4;
+  # lib/coord-revive-call-tenant.sh). 8 = refused, nothing sent
+  # (TENANT_MISMATCH / TENANT_UNKNOWN; TENANT_INVALID is refused earlier, before
+  # find_own_cfg, and never reaches this gate); 10 = the identity pre-flight over a
+  # stdio door was itself not carried, so move to the proxy entry above it
+  # exactly as for a not-carried POST below; 11 = the pre-flight of a WRITE,
+  # or of any call under a NAMED tenant, was not carried to an answer (no
+  # stdio->proxy move left), so nothing was sent and the DOOR's own verdict is
+  # rendered below from the pre-flight's outcome -- never a TENANT_* one.
+  call_tenant_gate "$V_POST_ATTEMPT"; V_CTG=$?
+  case "$V_CTG" in
+    0) ;;
+    11)
+      rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
+      v_take_preflight_verdict
+      break ;;
+    12)
+      rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
+      echo "coord-revive: $VERB -> NOT_STARTED_LOCAL_RESOURCE (the tenant pre-flight failed on THIS box: $CT_LOCAL_REASON - a LOCAL fault that says nothing about coord or the door $CFG_URL; NOTHING was sent, so re-issuing once the box is fixed is safe)" >&2
+      exit 7 ;;
+    13)
+      rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
+      echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the identity pre-flight over $CFG_URL could run; NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+      exit 1 ;;
+    10)
+      CFG_URL="$PX_URL"; CFG_KEY="$PX_KEY"; CFG_KEY_HEADER="$PX_KEY_HEADER"
+      OWN_CFG_PATH="$PX_PATH"; OWN_CFG_KIND=proxy; CFG_CRED_PATH=""; V_DOOR_HDRS=""
+      rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
+      cr_phase door_resolution
+      continue ;;
+    *) rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"; exit 8 ;;
+  esac
   # Each file curl's redirections name must exist BEFORE curl runs: a
   # redirection bash cannot open stops the command before it starts, and that
   # used to surface as `UNREACHABLE (curl exit 1 ...)` - true, but it lost the
@@ -3317,11 +3510,32 @@ if [ $# -gt 0 ]; then
   # goes through a file read with the builtin `read`: the same fork count as the
   # `$( )` this replaced.
   VCODE=""; VCE=""
-  CR_RPC_BUDGET="$CALL_TIMEOUT"
+  # What is left of the one deadline. Spent (under 0.1 s) -> refused unsent,
+  # never `-m 0`, which curl reads as NO limit.
+  V_BUDGET="$(ct_remaining)"; [ -n "$V_BUDGET" ] || V_BUDGET="$CALL_TIMEOUT"
+  if [ "$V_BUDGET" = 0 ] && [ "${DAT_CARRIED:-}" = no ]; then
+    # The identity pre-flight WAS sent and the door did not carry it to an
+    # answer before the one deadline (an UNNAMED read proceeds past a
+    # not-carried pre-flight; a write, or a call under a named tenant, never
+    # gets here). What spent the budget is the
+    # DOOR, so the verdict is the door's own (a TIMEOUT, exit 1) - "a
+    # not-carried pre-flight gets the door's own verdict" - and the call was
+    # NOT sent. CALL_BUDGET_EXHAUSTED is kept for a budget spent before
+    # anything reached the door (the census).
+    rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
+    v_take_preflight_verdict
+    break
+  fi
+  if [ "$V_BUDGET" = 0 ]; then
+    rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
+    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent by the census and identity pre-flight before the call over $CFG_URL could be sent; NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+    exit 1
+  fi
+  CR_RPC_BUDGET="$V_BUDGET"
   cr_phase rpc
   # `command curl`: see the observe POST above.
   command curl -sS -o "$(curl_path "$TMPD/vbody")" -w '%{http_code}' \
-    --connect-timeout "$PROBE_CONNECT_TIMEOUT" -m "$CALL_TIMEOUT" \
+    --connect-timeout "$PROBE_CONNECT_TIMEOUT" -m "$V_BUDGET" \
     -X POST "$CFG_URL" -H "Content-Type: application/json" \
     -H "@$(curl_path "$TMPD/vhdr")" --data-binary "@$(curl_path "$TMPD/rpc")" 2>"$TMPD/verr" > "$TMPD/vcode" {CR_ERR_FD}>&- &
   CR_CHILD=$!
@@ -3349,6 +3563,24 @@ if [ $# -gt 0 ]; then
   fi
   break
   done
+  # V_PREFLIGHT: the verdict below is the identity PRE-FLIGHT's, not the call's
+  # (call_tenant_gate returned 11): the call itself was never sent, so every
+  # "may have been carried" / "presumed LOST" tail is replaced by a not-sent
+  # one, and the exit is the door's (1), or 7 when this box lost the answer.
+  V_TAIL_CARRIED="the call MAY have been carried - read the state it would have written before re-issuing it"
+  V_TAIL_LOST="the call was NOT carried - a write here is presumed LOST, re-issue and verify by read"
+  V_RC_CARRIED=6
+  if [ -n "$V_PREFLIGHT" ]; then
+    V_PRE_WHAT="the write"; [ "${CT_CLASS:-write}" = write ] || V_PRE_WHAT="the call"
+    V_TAIL_CARRIED="the identity PRE-FLIGHT was sent and its answer lost on this box, so $V_PRE_WHAT was NOT sent - re-issuing it is safe once the box has room"
+    V_TAIL_LOST="the identity PRE-FLIGHT was not carried, so $V_PRE_WHAT was NOT sent - re-issue it once this door answers"
+    V_RC_CARRIED=7
+    case "$VCE:$VCODE" in
+      0:200)
+        echo "coord-revive: $VERB -> HTTP_200_NOT_MCP (the identity pre-flight over $CFG_URL answered 200 without a JSON-RPC object - treat the door as dead: $(printf '%s' "$VBODY" | one_line 200); $V_PRE_WHAT was NOT sent)" >&2
+        exit 1 ;;
+    esac
+  fi
   case "$VCE:$VCODE" in
     0:200)
       # A JSON-RPC surface answers 200 for in-band errors too; the reader
@@ -3367,10 +3599,11 @@ if [ $# -gt 0 ]; then
           if [ "$(printf '%s' "$VBODY" | rpc_result_rows)" = "0" ]; then
             echo "coord-revive: $VERB -> 0 rows under known list keys (hits/records/results/items/findings/documents/work_units/gates/tools/alerts) - UNKNOWN(envelope) until confirmed against a known-present record; do not read this as an empty corpus" >&2
           fi
+          call_tenant_after "$TMPD/vbody"
           if [ "$OWN_CFG_KIND" = stdio ]; then
-            echo "coord-revive: $VERB -> OK over $CFG_URL (credential $CFG_CRED_PATH named by the stdio shim entry in $OWN_CFG_PATH, read by $CFG_DOOR_SHIM --print-door; source=own-mcp-json-stdio-shim, nothing minted)" >&2; exit 0
+            echo "coord-revive: $VERB -> OK over $CFG_URL (credential $CFG_CRED_PATH named by the stdio shim entry in $OWN_CFG_PATH, read by $CFG_DOOR_SHIM --print-door; $(cfg_ownership_label stdio), nothing minted)" >&2; exit 0
           fi
-          echo "coord-revive: $VERB -> OK over $CFG_URL (nonce from $OWN_CFG_PATH, header $CFG_KEY_HEADER; source=own-mcp-json, nothing minted)" >&2; exit 0 ;;
+          echo "coord-revive: $VERB -> OK over $CFG_URL (nonce from $OWN_CFG_PATH, header $CFG_KEY_HEADER; $(cfg_ownership_label proxy), nothing minted)" >&2; exit 0 ;;
         3) echo "coord-revive: $VERB -> RPC_ERROR (the tool answered with a JSON-RPC error - printed above; that is ITS answer, the door carried the call)" >&2; exit 3 ;;
         *) echo "coord-revive: $VERB -> HTTP_200_NOT_MCP (200 without a JSON-RPC result or error - treat the door as dead: $(printf '%s' "$VBODY" | one_line 200))" >&2; exit 1 ;;
       esac ;;
@@ -3378,10 +3611,10 @@ if [ $# -gt 0 ]; then
       # The answer was received and could not be stored, whatever status line
       # came with it: never read a body this box does not hold. classify()
       # names it; the exit is the CARRIED class, never the not-carried one.
-      VV="$(classify "$VCE" "$VCODE" "$VBODY" "$PROBE_CONNECT_TIMEOUT" "$CALL_TIMEOUT" "$VCURLERR")"
+      VV="$(classify "$VCE" "$VCODE" "$VBODY" "$PROBE_CONNECT_TIMEOUT" "$V_BUDGET" "$VCURLERR")"
       [ -n "$VCURLERR" ] && VV="$VV [curl: $VCURLERR]"
-      echo "coord-revive: $VERB -> $VV (door $CFG_URL from ${CFG_CRED_PATH:-$OWN_CFG_PATH}; the call MAY have been carried - read the state it would have written before re-issuing it)" >&2
-      exit 6 ;;
+      echo "coord-revive: $VERB -> $VV (door $CFG_URL from ${CFG_CRED_PATH:-$OWN_CFG_PATH}; $V_TAIL_CARRIED)" >&2
+      exit "$V_RC_CARRIED" ;;
     *:401)
       # TWO different 401s arrive here and they have OPPOSITE recoveries, so the
       # body decides before the wording does. `runner_credential_*` is the
@@ -3409,14 +3642,14 @@ if [ $# -gt 0 ]; then
       echo "  Recovery for THIS caller: the file was re-read just now, so the key on disk is itself stale - run 'bash coord-revive.sh' (no verb) for the full cascade, which finds a sibling key or a bearer. Recovery for the NATIVE MCP client: it cannot re-read .mcp.json, so start a NEW SESSION. NEVER restart the runner over this, and this verb never mints (a /coord-mcp/provision-session mint evicts the live peer holding this workdir's slot)." >&2
       exit 1 ;;
     *)
-      VV="$(classify "$VCE" "$VCODE" "$VBODY" "$PROBE_CONNECT_TIMEOUT" "$CALL_TIMEOUT" "$VCURLERR")"
+      VV="$(classify "$VCE" "$VCODE" "$VBODY" "$PROBE_CONNECT_TIMEOUT" "$V_BUDGET" "$VCURLERR")"
       [ -n "$VCURLERR" ] && VV="$VV [curl: $VCURLERR]"
       case "$VV" in
         CARRIED_ANSWER_UNREAD*)
-          echo "coord-revive: $VERB -> $VV (door $CFG_URL from ${CFG_CRED_PATH:-$OWN_CFG_PATH}; the call MAY have been carried - read the state it would have written before re-issuing it)" >&2
-          exit 6 ;;
+          echo "coord-revive: $VERB -> $VV (door $CFG_URL from ${CFG_CRED_PATH:-$OWN_CFG_PATH}; $V_TAIL_CARRIED)" >&2
+          exit "$V_RC_CARRIED" ;;
       esac
-      echo "coord-revive: $VERB -> $VV (door $CFG_URL from ${CFG_CRED_PATH:-$OWN_CFG_PATH}; the call was NOT carried - a write here is presumed LOST, re-issue and verify by read)" >&2
+      echo "coord-revive: $VERB -> $VV (door $CFG_URL from ${CFG_CRED_PATH:-$OWN_CFG_PATH}; $V_TAIL_LOST)" >&2
       exit 1 ;;
   esac
 fi
@@ -4566,10 +4799,9 @@ fi
 # so absence degrades to today's call rather than failing. Resolved LAZILY: the
 # census costs one loopback GET, paid only by a run that reaches L4's mint.
 SESSION_TENANT=""; SESSION_TENANT_SRC=""; SESSION_TENANT_NOTE=""; SESSION_TENANT_DONE=""
-is_uuid() {
-  local re='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
-  [[ "$1" =~ $re ]]
-}
+# is_uuid and the census GET + terminal-row select (census_terminal_row) live in
+# lib/coord-revive-call-tenant.sh, shared with the call verbs' tenant guard; the
+# census is read ONCE per run whichever of them asks first.
 resolve_session_tenant() {
   [ -n "$SESSION_TENANT_DONE" ] && return 0
   SESSION_TENANT_DONE=1
@@ -4580,66 +4812,28 @@ resolve_session_tenant() {
     fi
     SESSION_TENANT_NOTE="\$QONTINUI_TENANT_ID is set but is not a uuid (not sent); "
   fi
-  if [ -z "${QONTINUI_TERMINAL_ID:-}" ]; then
-    SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}\$QONTINUI_TERMINAL_ID is unset, so the runner's session census cannot name this session (not a runner-spawned terminal)"
+  census_terminal_row
+  if [ "$CENSUS_STATE" != row ]; then
+    SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}${CENSUS_REASON}"
     return 0
   fi
-  local url="$RUNNER_DEFAULT_ORIGIN/control/sessions/info"
-  local body="$TMPD/sessinfo" code ce
-  : > "$body"
-  code=$(curl -sS -o "$(curl_path "$body")" -w '%{http_code}' \
-    --connect-timeout "$PROBE_CONNECT_TIMEOUT" -m "$PROBE_TIMEOUT" "$url" 2>/dev/null)
-  ce=$?
-  if [ "$ce" != "0" ] || [ "$code" != "200" ]; then
-    SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}the session census $url did not answer 200 (curl exit $ce, HTTP ${code:-none}), so this session's tenant is UNKNOWN"
-    return 0
-  fi
-  # One typed line out: `tenant <uuid> <row|credential>` or `unknown <reason>`.
-  # A missing key is a NAMED reason, never an empty tenant - the census is read
-  # with a predicate (find this terminal), which the envelope helper's path reads
-  # cannot express, so the absence arms are spelled out here instead.
-  local out
-  if [ "$JSON_READER" = jq ]; then
-    out="$(jq -r --arg term "$QONTINUI_TERMINAL_ID" '
-      if (.data | type) != "object" then "unknown census_envelope_absent"
-      elif .data.status != "ok" then "unknown census_unavailable:\(.data.reason // "no_reason")"
-      else ([.data.sessions[]? | select(.identity.terminalId? == $term)] | first) as $s
-        | if $s == null then "unknown terminal_not_listed"
-          elif ($s.tenancy | type) != "object" then "unknown tenancy_block_absent"
-          elif (($s.tenancy.row.tenantId // "") | type) == "string" and ($s.tenancy.row.tenantId // "") != "" then "tenant \($s.tenancy.row.tenantId) row"
-          elif $s.tenancy.credential.status? == "resolved" and (($s.tenancy.credential.tenantId // "") != "") then "tenant \($s.tenancy.credential.tenantId) credential"
-          else "unknown tenant_unstated:credential=\($s.tenancy.credential.status? // "absent")/\($s.tenancy.credential.reason? // "none")"
-          end
-      end' < "$body" 2>/dev/null)"  # envelope-ok: a predicate search over the census rows; every absent key maps to a named `unknown` reason above, never to an empty tenant
+  # A missing key is a NAMED reason, never an empty tenant.
+  local t src
+  if [ "$CENSUS_TENANCY" != object ]; then
+    SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}session census: tenancy_block_absent"; return 0
+  elif [ -n "$CENSUS_ROW_TENANT" ]; then
+    t="$CENSUS_ROW_TENANT"; src=row
+  elif [ "$CENSUS_CRED_STATUS" = resolved ] && [ -n "$CENSUS_CRED_TENANT" ]; then
+    t="$CENSUS_CRED_TENANT"; src=credential
   else
-    out="$(QT="$QONTINUI_TERMINAL_ID" "$JSON_READER" -c 'import json,os,sys
-try: d=json.load(sys.stdin)
-except Exception: print("unknown census_unparseable"); sys.exit(0)
-data=d.get("data") if isinstance(d,dict) else None  # envelope-ok: an absent data object prints the named census_envelope_absent reason below, never a tenant
-if not isinstance(data,dict): print("unknown census_envelope_absent"); sys.exit(0)
-if data.get("status")!="ok": print("unknown census_unavailable:%s" % (data.get("reason") or "no_reason")); sys.exit(0)
-rows=[r for r in (data.get("sessions") or []) if isinstance(r,dict) and isinstance(r.get("identity"),dict) and r["identity"].get("terminalId")==os.environ["QT"]]
-if not rows: print("unknown terminal_not_listed"); sys.exit(0)
-t=rows[0].get("tenancy")
-if not isinstance(t,dict): print("unknown tenancy_block_absent"); sys.exit(0)
-row=(t.get("row") or {}).get("tenantId")
-cred=t.get("credential") or {}
-if isinstance(row,str) and row: print("tenant %s row" % row)
-elif cred.get("status")=="resolved" and isinstance(cred.get("tenantId"),str) and cred.get("tenantId"): print("tenant %s credential" % cred["tenantId"])
-else: print("unknown tenant_unstated:credential=%s/%s" % (cred.get("status") or "absent", cred.get("reason") or "none"))' < "$body" 2>/dev/null)"  # envelope-ok: the same predicate search as the jq arm; every absent key is a named `unknown` reason
+    SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}session census: tenant_unstated:credential=${CENSUS_CRED_STATUS:-absent}/${CENSUS_CRED_REASON:-none}"
+    return 0
   fi
-  case "$out" in
-    "tenant "*)
-      local t src
-      t="$(printf '%s' "$out" | cut -d' ' -f2)"; src="$(printf '%s' "$out" | cut -d' ' -f3)"
-      if is_uuid "$t"; then
-        SESSION_TENANT="$t"; SESSION_TENANT_SRC="runner session census (tenancy.$src.tenantId)"
-      else
-        SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}the session census named a tenant that is not a uuid (not sent)"
-      fi ;;
-    "unknown "*) SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}session census: ${out#unknown }" ;;
-    *) SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}session census answered but could not be read (no JSON reader output)" ;;
-  esac
+  if is_uuid "$t"; then
+    SESSION_TENANT="$t"; SESSION_TENANT_SRC="runner session census (tenancy.$src.tenantId)"
+  else
+    SESSION_TENANT_NOTE="${SESSION_TENANT_NOTE}the session census named a tenant that is not a uuid (not sent)"
+  fi
 }
 # describe_sent_tenant <sent> -> what a mint actually SENT: the tenant and where
 # it came from, or that none was sent and why.
@@ -4707,7 +4901,7 @@ print(int(v) if isinstance(v,(int,float)) and not isinstance(v,bool) else "")' 2
 # the slug says UNKNOWN -- never guessed.
 BID_TENANT=""; BID_SLUG=""; BID_SLUGS=""; BID_REASON=""
 bearer_identity() { # <bearer>
-  local hdr="$TMPD/bid-hdr" body="$TMPD/bid-body" code ce payload out py
+  local hdr="$TMPD/bid-hdr" body="$TMPD/bid-body" code ce payload
   BID_TENANT=""; BID_SLUG=""; BID_SLUGS=""; BID_REASON=""
   { printf 'Authorization: Bearer %s\n' "$1" > "$hdr"; } 2>/dev/null
   if [ ! -s "$hdr" ]; then BID_REASON="header staging failed under $TMPD (LOCAL)"; return 0; fi
@@ -4721,60 +4915,13 @@ bearer_identity() { # <bearer>
   if [ "$ce" != "0" ] || [ "$code" != "200" ]; then
     BID_REASON="coord_query_identity over this bearer answered curl exit $ce / HTTP ${code:-none}"; return 0
   fi
-  case "$JSON_READER" in
-    jq) py="$(command -v python3 || command -v python || true)" ;;
-    *) py="$JSON_READER" ;;
-  esac
-  if [ -z "$py" ]; then BID_REASON="no python to read the identity answer (LOCAL)"; return 0; fi
-  # One line out: `ok <tenant> <slug|-> <uuid=slug ...>` or `reason <text>`.
-  # Slugs are kept only when they are plain words: they are printed.
-  out="$(BID_BODY="$(curl_path "$body")" "$py" -c 'import json,os,re,sys
-raw=open(os.environ["BID_BODY"],encoding="utf-8",errors="replace").read()
-m=re.search(r"^data:\s*(\{.*\})\s*$", raw, re.M)
-try: d=json.loads(m.group(1) if m else raw)
-except Exception: print("reason not JSON"); sys.exit(0)
-r=d.get("result") if isinstance(d,dict) else None  # envelope-ok: a missing result prints a named reason below, never a tenant
-if not isinstance(r,dict) or r.get("isError"): print("reason the identity call carried no usable result"); sys.exit(0)
-objs=[r.get("structuredContent")]+[c.get("text") for c in (r.get("content") or []) if isinstance(c,dict)]
-o=None
-for x in objs:
-    if isinstance(x,str):
-        try: x=json.loads(x)
-        except Exception: continue
-    if isinstance(x,dict) and isinstance(x.get("tenant_id"),str) and x.get("tenant_id"):
-        o=x; break
-if o is None: print("reason the identity answer carried no string tenant_id"); sys.exit(0)
-word=re.compile(r"[A-Za-z0-9._-]{1,64}")
-uuid=re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
-def w(v): return v if isinstance(v,str) and word.fullmatch(v) else "-"
-t=o["tenant_id"]
-if not uuid.fullmatch(t): print("reason the acting tenant_id is not a uuid"); sys.exit(0)
-pairs=[]
-b=o.get("device_tenant_bindings")
-for x in ((b or {}).get("tenant_ids") or []) if isinstance(b,dict) else []:
-    if isinstance(x,dict) and isinstance(x.get("tenant_id"),str) and uuid.fullmatch(x["tenant_id"]) and w(x.get("tenant_slug"))!="-":
-        pairs.append("%s=%s" % (x["tenant_id"].lower(), x["tenant_slug"]))
-print("ok %s %s %s" % (t, w(o.get("tenant_slug")), " ".join(pairs)))' 2>/dev/null | tr -d '\r')"
-  case "$out" in
-    "ok "*)
-      out="${out#ok }"; BID_TENANT="${out%% *}"; out="${out#* }"
-      BID_SLUG="${out%% *}"; [ "$BID_SLUG" = "-" ] && BID_SLUG=""
-      case "$out" in *" "*) BID_SLUGS="${out#* }" ;; *) BID_SLUGS="" ;; esac ;;
-    "reason "*) BID_REASON="${out#reason }" ;;
-    *) BID_REASON="the identity answer could not be read (LOCAL)" ;;
-  esac
+  # The one identity-answer parser (lib/coord-revive-call-tenant.sh), shared
+  # with the call verbs' pre-flight and nonce_acting_tenant.
+  identity_parse "$body"
+  # shellcheck disable=SC2034  # BID_SLUG / BID_SLUGS are read by slug_of in the module
+  BID_TENANT="$IDP_TENANT" BID_SLUG="$IDP_SLUG" BID_SLUGS="$IDP_PAIRS" BID_REASON="$IDP_REASON"
 }
-# slug_of <tenant> -> the slug coord named for it in the identity read, or nothing.
-slug_of() {
-  local want p
-  want="$(printf '%s' "$1" | tr 'A-F' 'a-f')"
-  [ -n "$want" ] || return 0
-  [ "$(printf '%s' "$BID_TENANT" | tr 'A-F' 'a-f')" = "$want" ] && [ -n "$BID_SLUG" ] && { printf '%s' "$BID_SLUG"; return 0; }
-  for p in $BID_SLUGS; do [ "${p%%=*}" = "$want" ] && { printf '%s' "${p#*=}"; return 0; }; done
-  return 0
-}
-tenant_label() { local g; g="$(slug_of "$1")"; printf '%s (%s)' "${g:-slug UNKNOWN}" "$1"; }
-tenant_label_or() { if [ -n "$1" ]; then tenant_label "$1"; else printf '%s' "$2"; fi; } # <tenant> <when-empty>
+# slug_of / tenant_label / tenant_label_or live in lib/coord-revive-call-tenant.sh.
 # tenant_lines <bearer> <what-was-sent> -> LIVE_TENANT_NOTE (the TENANT: line) and
 # LIVE_TENANT_DIFFERS (a `TENANT DIFFERS from expected <slug> (<id>)` line, or
 # empty), for live_exit to print. The EXPECTED tenant is this session's
@@ -4919,53 +5066,18 @@ fi
 # the nonce staged in a private header file exactly as probe_door stages it.
 NACT=""; NACT_REASON=""
 nonce_acting_tenant() {
-  local url="$1" key="$2" hdr="$TMPD/nact-hdr" body="$TMPD/nact-body" code ce payload
+  local hdr="$TMPD/nact-src"
   NACT=""; NACT_REASON=""
-  { printf 'X-Coord-Mcp-Proxy-Key: %s\n' "$key" > "$hdr"; } 2>/dev/null
-  if [ ! -s "$hdr" ]; then NACT_REASON="header staging failed under $TMPD (LOCAL)"; return 0; fi
-  payload="$(build_rpc tools/call coord_query_identity '{}')"
-  : > "$body"
-  code=$(curl -sS -o "$(curl_path "$body")" -w '%{http_code}' --connect-timeout "$PROBE_CONNECT_TIMEOUT" -m "$PROBE_TIMEOUT" \
-    -X POST "$url" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
-    -H 'x-qontinui-transport: loopback_proxy' -H 'x-qontinui-reporter: coord-revive' \
-    -H 'x-qontinui-reporter-step: probe' \
-    -H "@$(curl_path "$hdr")" -d "$payload" 2>/dev/null)
-  ce=$?
+  # The nonce and the rung declaration staged in a private file; the module's
+  # door_acting_tenant sends a copy of it plus `x-qontinui-reporter-step: probe`.
+  { printf 'X-Coord-Mcp-Proxy-Key: %s\n' "$2" > "$hdr"
+    printf 'x-qontinui-transport: loopback_proxy\n' >> "$hdr"
+    printf 'x-qontinui-reporter: coord-revive\n' >> "$hdr"; } 2>/dev/null
+  if [ ! -s "$hdr" ]; then rm -f "$hdr"; NACT_REASON="header staging failed under $TMPD (LOCAL)"; return 0; fi
+  door_acting_tenant "$1" "$hdr"
   rm -f "$hdr"
-  if [ "$ce" != "0" ] || [ "$code" != "200" ]; then
-    NACT_REASON="coord_query_identity over the nonce answered curl exit $ce / HTTP ${code:-none}"; return 0
-  fi
-  local out py
-  # python, not jq: the answer may be SSE-framed, and the tenant sits inside a
-  # JSON string inside content[]. A JSON_READER that is itself python is reused.
-  case "$JSON_READER" in
-    jq) py="$(command -v python3 || command -v python || true)" ;;
-    *) py="$JSON_READER" ;;
-  esac
-  if [ -z "$py" ]; then NACT_REASON="no python to read the identity answer (LOCAL)"; return 0; fi
-  out="$(NACT_BODY="$(curl_path "$body")" "$py" -c 'import json,os,re,sys
-raw=open(os.environ["NACT_BODY"],encoding="utf-8",errors="replace").read()
-# An SSE-framed answer carries the JSON on its data: line.
-m=re.search(r"^data:\s*(\{.*\})\s*$", raw, re.M)
-try: d=json.loads(m.group(1) if m else raw)
-except Exception: print("reason: not JSON"); sys.exit(0)
-if not isinstance(d,dict): print("reason: not a JSON-RPC object"); sys.exit(0)
-if "error" in d: print("reason: JSON-RPC error %s" % json.dumps(d.get("error"))[:160]); sys.exit(0)
-r=d.get("result")  # envelope-ok: a missing result prints a named reason below, never a tenant
-if not isinstance(r,dict): print("reason: no result object"); sys.exit(0)
-if r.get("isError"): print("reason: the tool reported isError"); sys.exit(0)
-texts=[c.get("text") for c in (r.get("content") or []) if isinstance(c,dict) and isinstance(c.get("text"),str)]
-for t in texts:
-    try: o=json.loads(t)
-    except Exception: continue
-    v=o.get("tenant_id") if isinstance(o,dict) else None
-    if isinstance(v,str) and v: print("tenant: "+v); sys.exit(0)
-print("reason: the identity answer carried no string tenant_id")' 2>/dev/null)"
-  case "$out" in
-    "tenant: "*) NACT="${out#tenant: }" ;;
-    "reason: "*) NACT_REASON="${out#reason: }" ;;
-    *) NACT_REASON="no python to read the identity answer (LOCAL)" ;;
-  esac
+  NACT="$DAT_TENANT"
+  [ -n "$DAT_TENANT" ] || NACT_REASON="${DAT_REASON/over this door/over the nonce}"
 }
 
 # ----- L4 source 3: the runner's IN-PROCESS nonce mint --------------------------

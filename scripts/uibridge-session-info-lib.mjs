@@ -843,6 +843,180 @@ export function planMenuAnswer(tail, gate, opts = {}) {
   };
 }
 
+/** The Claude Code banner's title line, e.g. `Claude Code v2.1.337`. */
+const PROVIDER_BANNER = /Claude\s*Code\s*v\d/;
+
+/**
+ * Is the provider READY FOR INPUT in this decoded buffer tail? Pure.
+ *
+ * Restore-health `confirmed` is NOT this: it is written from the provider's
+ * user-level SessionStart hook, which fires BEFORE Claude Code draws its
+ * workspace-trust dialog (plan
+ * `2026-12-05-session-info-oracle-answers-gates-after-confirm-and-reads-a-laid-out-page`,
+ * finding db6a44ec). A prompt submitted then is swallowed by the dialog, and
+ * its Enter picks the dialog's default (`No, exit`).
+ *
+ * Ready means the LAST `❯` in the tail is the input prompt:
+ * - it lies after the last launch-gate title (known or refused);
+ * - it lies after the Claude Code banner;
+ * - it sits between the input box's two rules — a `─` between the banner and
+ *   it, and a `─` after it (a rule may decode to a single `─`, because
+ *   `terminalBufferText` drops CSI repeat sequences);
+ * - the text after it on its line is not a numbered option (`1.`).
+ * The gate menus use the same glyph, and an unknown dialog drawn after the
+ * banner would too; requiring the LAST glyph to be the boxed input prompt is
+ * what keeps T0.3's Enter from choosing a menu's default.
+ *
+ * @param {string} tail decoded buffer tail (`terminalBufferText`)
+ * @returns {{ready: boolean, reason: string}}
+ */
+export function providerReadyIn(tail) {
+  const text = String(tail ?? "");
+  let gateEnd = 0;
+  for (const gate of [...KNOWN_LAUNCH_GATES, ...REFUSED_LAUNCH_GATES]) {
+    gateEnd = Math.max(gateEnd, lastMatchEnd(text, gate.match));
+  }
+  const after = text.slice(gateEnd);
+  const banner = after.search(PROVIDER_BANNER);
+  if (banner < 0) {
+    return {
+      ready: false,
+      reason:
+        gateEnd > 0
+          ? "a launch gate is the last thing drawn — no Claude Code banner after it"
+          : "no Claude Code banner drawn yet",
+    };
+  }
+  const cursor = after.lastIndexOf(MENU_CURSOR);
+  if (cursor < banner) {
+    return { ready: false, reason: "the banner is drawn but the input prompt is not" };
+  }
+  const line = after.slice(cursor + MENU_CURSOR.length).split("\n")[0];
+  if (/^\s*\d+\./.test(line)) {
+    return {
+      ready: false,
+      reason: `the last ${MENU_CURSOR} is on a numbered option ('${line.trim().slice(0, 60)}') — a menu is open`,
+    };
+  }
+  // A dialog drawn in a box after the banner (`╭─ Do you want to proceed? ❯ Yes
+  // No ─╯`) has rules around its cursor too, and v2.1.319+ menus carry no
+  // option numbers — so any box corner or side after the banner is a dialog,
+  // never the ready input box (v2.1.337 draws the box with bare `─` rules).
+  // An older CLI that boxed its input fails CLOSED here, loudly.
+  const boxed = after.slice(banner).search(/[╭╮╰╯│]/);
+  if (boxed >= 0) {
+    return {
+      ready: false,
+      reason: "a boxed dialog is drawn after the banner — not the ready input box",
+    };
+  }
+  if (!after.slice(banner, cursor).includes("─") || !after.slice(cursor).includes("─")) {
+    return {
+      ready: false,
+      reason: `the last ${MENU_CURSOR} is not inside the input box's rules — a menu or dialog is open`,
+    };
+  }
+  return {
+    ready: true,
+    reason: "the input prompt is the last thing drawn, after every launch gate",
+  };
+}
+
+// ===========================================================================
+// UI Bridge layout — is the subject actually laid out on the page?
+// ===========================================================================
+
+/**
+ * Whether a UI Bridge element is laid out (has a box on the page). Pure.
+ *
+ * The SDK answers `visibilityReason: "no-layout"` for a zero-area rect —
+ * which is what every terminal element reads while the runner shows another
+ * page (it lands on Projects). An arm whose subject is not laid out has read
+ * the wrong page, so its verdict is UNKNOWN, never PASS or FAIL.
+ *
+ * - `{laidOut:false}` — `state.visibilityReason === "no-layout"`, or a rect
+ *   with zero width or height;
+ * - `{laidOut:true}` — a rect with area;
+ * - `{laidOut:null}` — neither could be read (no element, no state, no rect).
+ *
+ * @param {any} element a registry or `element/<id>` entry
+ * @returns {{laidOut: boolean|null, reason: string}}
+ */
+export function layoutVerdict(element) {
+  const id = element?.id ? String(element.id) : "the element";
+  const state = element?.state;
+  if (!state || typeof state !== "object") {
+    return { laidOut: null, reason: `${id} carries no state, so its layout is UNKNOWN` };
+  }
+  if (state.visibilityReason === "no-layout") {
+    return { laidOut: false, reason: `${id} reads visibilityReason 'no-layout'` };
+  }
+  const rect = state.rect ?? state.boundingRect ?? element?.rect ?? null;
+  const w = Number(rect?.width);
+  const h = Number(rect?.height);
+  if (!rect || !Number.isFinite(w) || !Number.isFinite(h)) {
+    return { laidOut: null, reason: `${id} carries no readable rect, so its layout is UNKNOWN` };
+  }
+  if (w <= 0 || h <= 0) {
+    return { laidOut: false, reason: `${id} has a ${w}x${h} rect (not laid out)` };
+  }
+  return { laidOut: true, reason: `${id} is laid out (${w}x${h})` };
+}
+
+/**
+ * Is a session-info panel open, closed, or UNKNOWN? Pure.
+ *
+ * The trigger TOGGLES, so a caller may click it only when the panel is proven
+ * CLOSED: clicking a panel that is open but unreadable would close it.
+ *
+ * - panel not registered → `false` (closed; a click opens it);
+ * - panel registered and laid out → `true`;
+ * - panel registered but not laid out (0x0 / `no-layout`) or with an unreadable
+ *   layout: the trigger's `aria-expanded` decides. `"false"` → `false` (a closed
+ *   panel an older build kept registered — finding 7ab419d9); `"true"` → `null`
+ *   (the panel is open on a page that is not shown, so its rows are UNKNOWN,
+ *   never a failure); unreadable → `null`.
+ *
+ * @param {{ panel: object|null, trigger: object|null }} arg the registry
+ *   elements as `GET /ui-bridge/control/element/<id>` serves them (null =
+ *   not registered)
+ * @returns {{ open: boolean|null, reason: string }}
+ */
+export function panelOpenVerdict({ panel, trigger }) {
+  if (!panel) return { open: false, reason: "the panel is not registered (closed)" };
+  const layout = layoutVerdict(panel);
+  if (layout.laidOut === true) return { open: true, reason: layout.reason };
+  let expanded = null;
+  for (const bag of [trigger?.attributes, trigger?.state?.attributes]) {
+    const v = bag?.["aria-expanded"];
+    if (v !== undefined && v !== null) {
+      expanded = String(v);
+      break;
+    }
+  }
+  if (expanded === "false") {
+    return {
+      open: false,
+      reason: `${layout.reason}, and the trigger reads aria-expanded='false' (a closed panel left registered)`,
+    };
+  }
+  if (expanded === "true") {
+    return {
+      open: null,
+      reason: `${layout.reason} while the trigger reads aria-expanded='true': the panel is open on a page that is not shown, so its rows are UNKNOWN`,
+    };
+  }
+  return {
+    open: null,
+    reason: `${layout.reason}, and the trigger's aria-expanded is unreadable, so whether the panel is open is UNKNOWN`,
+  };
+}
+
+/** The terminal page's tab list: laid out exactly when the terminal page is shown. */
+export const TERMINAL_PAGE_MARKER_ID = "terminal-page-tab-list";
+/** The sidebar item that navigates to the terminal page. */
+export const TERMINAL_NAV_ID = "nav:terminal";
+
 // ===========================================================================
 // Phase 4 — fixture spawn (D5, Phase 1 spelling M1)
 // ===========================================================================
@@ -1255,14 +1429,29 @@ export const SPAWN_TENANT_PICKER_ID = "terminal.spawn-tenant-picker";
  *   present is UNKNOWN; so is a block with nothing to say whose `display` is
  *   null (a runner predating `tenancy.display` could still have resolved one).
  *
- * @param {{pickerPresent: boolean|null|undefined, tenancy: any}} input
+ * - `pageLaidOut` is whether the terminal page the picker lives on is laid
+ *   out (`layoutVerdict` of the zone's trigger). The picker is UNREGISTERED
+ *   while another page is shown, so its absence means "<= 1 binding" only on
+ *   a page that is laid out: anything but `true` there is UNKNOWN, never
+ *   `absent` (finding db6a44ec: a 4-bound pairing read "absent, as expected").
+ *
+ * @param {{pickerPresent: boolean|null|undefined, tenancy: any, pageLaidOut?: boolean|null}} input
  * @returns {{expect:"present"|"absent"|"unknown", reason:string}}
  */
-export function tenantBadgeExpectation({ pickerPresent, tenancy }) {
+export function tenantBadgeExpectation({ pickerPresent, tenancy, pageLaidOut }) {
   if (typeof pickerPresent !== "boolean") {
     return {
       expect: "unknown",
       reason: `whether ${SPAWN_TENANT_PICKER_ID} is registered could not be read, so showSwitcher is UNKNOWN`,
+    };
+  }
+  if (!pickerPresent && pageLaidOut !== true) {
+    return {
+      expect: "unknown",
+      reason:
+        `${SPAWN_TENANT_PICKER_ID} is not registered, but the terminal page is ` +
+        `${pageLaidOut === false ? "not laid out" : "of UNKNOWN layout"} — the picker's absence ` +
+        `there says nothing about showSwitcher`,
     };
   }
   if (!pickerPresent) {
@@ -1697,6 +1886,14 @@ export function tenantValueSpanAttrs(data) {
 }
 
 /**
+ * The value the tree route serves for a content-axis attribute (`title`,
+ * `aria-label`) inside a `data-bridge-redact` boundary
+ * (`src/hooks/ui-bridge-events/elementDomTree.ts`). The instrument cannot read
+ * the real value, so a comparison against it is UNKNOWN, never PASS or FAIL.
+ */
+export const REDACTED_ATTR_VALUE = "[REDACTED]";
+
+/**
  * Compare the Tenant row's hover title with what `/control/sessions/info`
  * says the row must disclose. Mirrors `tenantRowTitle` (`useSessionInfo.ts`)
  * for the two legs a session cannot be seen to verify anywhere else:
@@ -1724,6 +1921,14 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
       {
         status: "UNKNOWN",
         detail: `${label}: /control/sessions/info carries no tenancy.display, so the row's title has no tenancy to compare against`,
+      },
+    ];
+  }
+  if (title === REDACTED_ATTR_VALUE) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: the title reads ${REDACTED_ATTR_VALUE} — the span sits inside a data-bridge-redact boundary, so the UI Bridge cannot read it`,
       },
     ];
   }
@@ -1865,4 +2070,99 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
     );
   }
   return findings;
+}
+
+/** JSON with object keys sorted, so two reads of one value compare equal whatever their key order. */
+function stableJson(v) {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/**
+ * The verdict of ONE T4b reading of a zone: `/control/sessions/info` read
+ * BEFORE the tree read, the tree read of the Tenant row, and
+ * `/control/sessions/info` read AFTER it. The frontend polls tenancy and the
+ * title carries the coord-row leg, which moves, so the title is compared only
+ * against a tenancy that both reads agree on; a tenancy that changed between
+ * them is UNKNOWN ("tenancy changed during the read"), never a FAIL. Only
+ * the legs the title renders (`display`, `coordRow`) are compared.
+ *
+ * - a child whose overflow marker reads [REDACTED] (a redaction boundary) → UNKNOWN;
+ * - tree read failed, or no single value span → FAIL (the Bridge gap);
+ * - either info read unusable, or the session missing / unavailable in it → UNKNOWN;
+ * - tenancy differs between the reads → UNKNOWN;
+ * - otherwise `tenantRowTitleFindings` against the agreed tenancy.
+ *
+ * Pure. Every finding is `{status: "PASS"|"FAIL"|"UNKNOWN", detail}`.
+ *
+ * @param {{before:any, after:any, tree:{ok:boolean, error?:string|null, data?:any},
+ *          claudeSessionId:string, label:string}} input
+ */
+export function tenantTitleReadVerdict({ before, after, tree, claudeSessionId, label }) {
+  if (!tree?.ok) {
+    return [{ status: "FAIL", detail: `${label}: tree read — ${tree?.error ?? "no answer"}` }];
+  }
+  // Inside a data-bridge-redact boundary the tree route redacts the value axis
+  // too, so the span's own `data-session-info-overflow` marker reads
+  // [REDACTED] and no child can be picked as the value span. That is the
+  // instrument's blind spot, not a Bridge gap: UNKNOWN, never FAIL.
+  const kids = Array.isArray(tree.data?.tree?.children) ? tree.data.tree.children : [];
+  if (kids.some((c) => c?.attrs?.[SESSION_INFO_OVERFLOW_ATTR] === REDACTED_ATTR_VALUE)) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: the row's children read ${SESSION_INFO_OVERFLOW_ATTR}=${REDACTED_ATTR_VALUE} — the row sits inside a data-bridge-redact boundary, so the UI Bridge cannot read its title`,
+      },
+    ];
+  }
+  const span = tenantValueSpanAttrs(tree.data);
+  if (!span.ok) return [{ status: "FAIL", detail: `${label}: ${span.reason}` }];
+
+  const sessionIn = (info, when) => {
+    if (!info?.ok)
+      return {
+        error: `/control/sessions/info ${when} the tree read: ${info?.error ?? "no answer"}`,
+      };
+    if (info.status !== "ok") {
+      return {
+        error: `/control/sessions/info ${when} the tree read reported status='${info.status}' reason='${info.reason}'`,
+      };
+    }
+    const s = (info.sessions ?? []).find(
+      (x) => x?.identity?.claudeSessionId === claudeSessionId && x.available,
+    );
+    return s
+      ? { session: s }
+      : {
+          error: `no available /control/sessions/info projection for ${claudeSessionId} ${when} the tree read`,
+        };
+  };
+  const b = sessionIn(before, "before");
+  if (b.error) return [{ status: "UNKNOWN", detail: `${label}: ${b.error}` }];
+  const a = sessionIn(after, "after");
+  if (a.error) return [{ status: "UNKNOWN", detail: `${label}: ${a.error}` }];
+  // Only the legs the title renders (tenantRowTitle reads `display` and
+  // `coordRow`); a refresh of any other leg (repoExpected timestamps, the
+  // credential posture) does not move the title and must not mask a FAIL.
+  const rendered = (s) =>
+    stableJson({ display: s.tenancy?.display, coordRow: s.tenancy?.coordRow });
+  if (rendered(b.session) !== rendered(a.session)) {
+    return [
+      {
+        status: "UNKNOWN",
+        detail: `${label}: tenancy changed during the read (the /control/sessions/info reads before and after the tree read differ), so the title has no settled tenancy to compare against`,
+      },
+    ];
+  }
+  return tenantRowTitleFindings({
+    title: span.attrs.title ?? null,
+    tenancy: a.session.tenancy ?? null,
+    label,
+  });
 }

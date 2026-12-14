@@ -88,7 +88,10 @@ pub struct TerminalManager {
 }
 
 /// How [`TerminalManager::close_all`] treats the panes at shutdown — STATED by
-/// the caller (the close request that started the teardown), never inferred.
+/// the door that started the teardown, never inferred: a close request states
+/// it in its body ([`CloseMode::from_request_body`]); the runner upgrade's
+/// handoff exit and a SIGTERM / SIGHUP each state [`CloseMode::Handoff`]
+/// (`crate::runner_upgrade::routes`, `crate::shutdown_signals`).
 /// Plan `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`, D1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloseMode {
@@ -96,10 +99,15 @@ pub enum CloseMode {
     /// request that did not ask for a handoff.
     #[default]
     Kill,
-    /// Restart: a holder-backed pane is DETACHED and its process left running
-    /// for the next runner's boot sweep to adopt; an in-process pane is still
-    /// killed. Only an explicit `{"handoff":"holders"}` close request asks
-    /// for it.
+    /// Restart or stop: a holder-backed pane is DETACHED and its process left
+    /// running for the next runner's boot sweep to adopt; an in-process pane
+    /// is still killed. A close request asks for it only with an explicit
+    /// `{"handoff":"holders"}`; the runner upgrade's handoff exit runs it; a
+    /// SIGTERM / SIGHUP always runs it, because a signal death never ended a
+    /// holder running in its own scope or session (one that fell back into
+    /// the unit's cgroup dies with the unit either way). A successor is NOT
+    /// implied: after a plain `systemctl --user stop` the detached panes wait
+    /// for whichever runner next boots on this instance.
     Handoff,
 }
 
@@ -675,11 +683,24 @@ impl TerminalManager {
 
     /// Every live remote tab's identity keyed by local terminal id — what a
     /// reconnecting webview reads to re-badge tabs `terminal_list` cannot.
+    ///
+    /// `last_reattach` is read from each tab's pane NOW, not from the
+    /// identity recorded at attach: a reattach happens later, on every relay
+    /// reconnect, and only the pane knows the latest one.
     pub fn remote_identities(&self) -> HashMap<TerminalId, super::types::RemoteTabIdentity> {
-        self.remote_identities
+        let mut map = self
+            .remote_identities
             .lock()
             .map(|m| m.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(panes) = self.remote_panes.lock() {
+            for (id, identity) in map.iter_mut() {
+                if let Some(pane) = panes.get(id) {
+                    identity.last_reattach = pane.last_reattach();
+                }
+            }
+        }
+        map
     }
 
     /// Create a new terminal session, returning its info.
@@ -1218,36 +1239,31 @@ impl TerminalManager {
         }
     }
 
-    /// Update the title of a terminal session and emit a
-    /// `terminal-title-changed` Tauri event so other webview windows
-    /// (and the backend relay's WS subscribers) stay in sync.
+    /// Record a terminal's OSC-0/2 current-activity title and emit a
+    /// `terminal-title-changed` event (`{id, activityTitle}`) so other webview
+    /// windows (and the backend relay's WS subscribers) stay in sync.
     ///
     /// Phase 2 of the bi-directional title sync (plan
     /// `2026-05-11-runner-dispatch-and-terminal-ux-fixes-plan.md`): the
-    /// frontend's xterm.js `onTitleChange` callback now invokes
-    /// `terminal_set_title` so backend `/terminals` titles match what the
-    /// user sees in the UI. Without this, `TerminalSession.title` was
-    /// frozen at spawn time and drifted from the OSC 0 title the child
-    /// emits at runtime.
+    /// frontend's xterm.js `onTitleChange` callback invokes
+    /// `terminal_set_title` with the title the child emits at runtime.
+    ///
+    /// Since plan
+    /// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+    /// D3 that title is the pane's ACTIVITY, not its identity. Current Claude
+    /// Code CLIs emit their current activity (e.g. the description of the last
+    /// subagent launched) as the OSC title, and mirroring it into the lifecycle
+    /// record's `title` — as this method did from plan
+    /// `2026-07-03-runner-session-tracking-drift-and-guardrails` Phase 3 item 4
+    /// until 2026-10-27 — erased the conversation's name. So it is stored only
+    /// as [`TerminalSession::activity_title`] and NEVER written into the
+    /// record, whose `title` only `reconcile::refresh_titles` (the provider's
+    /// name) writes.
     pub fn set_title(&self, id: &str, title: String, app_handle: &AppHandle) -> Result<(), String> {
         let session = self
             .get(id)
             .ok_or_else(|| format!("Terminal session not found: {}", id))?;
-        session.set_title(title.clone());
-        // Durable-title sync (plan 2026-07-03-runner-session-tracking-drift-
-        // and-guardrails Phase 3 item 4): mirror the rename into the lifecycle
-        // registry so a restart restores the pane under its CURRENT name, not
-        // the spawn-time one. No-ops cleanly when the terminal has no open
-        // record (plain shell never recorded) or the store isn't managed.
-        {
-            use tauri::Manager;
-            if let Some(store) = app_handle
-                .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
-            {
-                store.update_title_by_terminal(id, &title);
-            }
-        }
-        let payload = serde_json::json!({ "id": id, "title": title });
+        let payload = Self::record_activity_title(&session, id, title);
         if let Err(e) = app_handle.emit("terminal-title-changed", &payload) {
             error!("Failed to emit terminal-title-changed: {}", e);
         }
@@ -1260,6 +1276,35 @@ impl TerminalManager {
             &payload,
         );
         Ok(())
+    }
+
+    /// The pure half of [`Self::set_title`]: store the activity title on the
+    /// session and build the `terminal-title-changed` payload. Touches no
+    /// lifecycle record — the property D3 rests on, pinned on the source by
+    /// `osc_title_relay_never_writes_the_lifecycle_record`.
+    fn record_activity_title(
+        session: &TerminalSession,
+        id: &str,
+        title: String,
+    ) -> serde_json::Value {
+        session.set_activity_title(Some(title));
+        serde_json::json!({ "id": id, "activityTitle": session.activity_title() })
+    }
+
+    /// Every live terminal's current-activity title, keyed by terminal id.
+    /// Terminals whose child has emitted no OSC title are absent.
+    pub fn activity_titles(&self) -> HashMap<String, String> {
+        let sessions = match self.sessions.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                error!("Sessions lock poisoned: {}", e);
+                return HashMap::new();
+            }
+        };
+        sessions
+            .iter()
+            .filter_map(|(id, s)| s.activity_title().map(|t| (id.clone(), t)))
+            .collect()
     }
 
     /// Move a terminal session onto a different page and emit a
@@ -1868,6 +1913,95 @@ mod tests {
 
     use super::{apply_trust_arm, command_implies_bypass_permissions, TerminalManager, TrustArm};
 
+    // ── D3 (plan 2026-10-27-click-resume-forks-a-live-conversation-and-
+    //    pane-titles-hide-its-identity, Phase 4): the OSC title is activity ──
+
+    /// The body of the `manager.rs` function whose signature starts with
+    /// `signature`, sliced out of this file up to its closing brace.
+    fn fn_body(signature: &str) -> String {
+        // Read at run time, not embedded at compile time: the codegen
+        // premise guard refuses a compile-time include macro in a file that
+        // names the schemars attribute.
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/terminal/manager.rs"
+        ))
+        .expect("manager.rs is readable");
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("`{signature}` is in manager.rs"));
+        let rest = src.get(start..).expect("`find` returns a char boundary");
+        let end = rest
+            .find("\n    }")
+            .unwrap_or_else(|| panic!("`{signature}` has a closing brace"));
+        rest.get(..end)
+            .expect("`find` returns a char boundary")
+            .to_string()
+    }
+
+    /// OSC title churn lands on the session's `activity_title` and in the
+    /// `terminal-title-changed` payload — as `activityTitle`, never as
+    /// `title`, so no listener can mistake activity for identity.
+    ///
+    /// That the churn never reaches the lifecycle RECORD is pinned on the
+    /// source by `osc_title_relay_never_writes_the_lifecycle_record`: neither
+    /// half of the relay takes a store, so no store assertion here could fail.
+    #[test]
+    fn osc_title_churn_lands_on_the_activity_title_and_the_event_only() {
+        use crate::terminal::session::tests::make_test_session;
+        use std::sync::{Arc, Mutex};
+
+        let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        for osc in [
+            "✳ Claude Code",
+            "Fix Phase 5b round 11",
+            "Review the diff",
+            r"D:\qontinui-root",
+        ] {
+            let payload = TerminalManager::record_activity_title(&session, "term-1", osc.into());
+            assert_eq!(payload["id"], "term-1");
+            assert_eq!(payload["activityTitle"], osc);
+            assert!(
+                payload.get("title").is_none(),
+                "the event carries no `title`: a listener must not mistake activity for identity"
+            );
+            assert_eq!(session.activity_title().as_deref(), Some(osc));
+        }
+    }
+
+    /// The relay must not reach for the lifecycle store at all. Before D3,
+    /// `set_title` mirrored every OSC title into the record via
+    /// `update_title_by_terminal` (plan 2026-07-03 Phase 3 item 4), which is
+    /// how a subagent description replaced the lead session's name on
+    /// 2026-10-27. Pinned on the source because `set_title` needs a live
+    /// `AppHandle`, which no unit test can build — and on BOTH halves of the
+    /// relay, so moving the old write into `record_activity_title` fails too.
+    /// The old body reached the store as
+    /// `app_handle.try_state::<Arc<SessionLifecycleStore>>()` and then
+    /// `store.update_title_by_terminal(id, &title)`; every one of those
+    /// spellings is forbidden.
+    #[test]
+    fn osc_title_relay_never_writes_the_lifecycle_record() {
+        let relay = fn_body("pub fn set_title(&self, id: &str");
+        assert!(relay.contains("record_activity_title"), "{relay}");
+        let pure = fn_body("fn record_activity_title(");
+        assert!(pure.contains("set_activity_title"), "{pure}");
+        for (name, body) in [("set_title", relay), ("record_activity_title", pure)] {
+            for forbidden in [
+                "update_title_by_terminal",
+                "SessionLifecycleStore",
+                "session_lifecycle_store",
+                "try_state",
+                ".state::<",
+            ] {
+                assert!(
+                    !body.contains(forbidden),
+                    "{name} must not write the record title (found `{forbidden}`)"
+                );
+            }
+        }
+    }
+
     /// Review (adoption) M1: the late-delivery wiring end to end on a REAL
     /// manager. `bind_coord_session` must fire the observer with the
     /// terminal's PINNED harness id (not its terminal id), and
@@ -2032,6 +2166,61 @@ mod tests {
         assert_eq!(tm.coord_session_id_for_pinned(&pinned), Some(old));
     }
 
+    /// A5 Phase 3: `remote_identities` reports the pane's LATEST reattach,
+    /// not the attach-time snapshot (which never has one).
+    #[test]
+    fn remote_identities_carry_the_panes_latest_reattach() {
+        use crate::terminal::remote_pane_io::tests::RecordingSink;
+        use crate::terminal::remote_pane_io::{
+            AttachedRing, ReattachArm, RemoteFrameSink, RemotePaneIo,
+        };
+        use crate::terminal::types::RemoteTabIdentity;
+        use std::sync::Arc;
+
+        let tm = TerminalManager::new();
+        tm.set_remote_identity(
+            "tab",
+            RemoteTabIdentity {
+                device_id: "device-1".into(),
+                device_label: "spaceship".into(),
+                session_id: "session-1".into(),
+                remote_terminal_id: "remote-term".into(),
+                grant_jti: "jti-1".into(),
+                history_available: false,
+                tenant: None,
+                last_reattach: None,
+            },
+        );
+        let sink: Arc<dyn RemoteFrameSink> = Arc::new(RecordingSink::default());
+        let pane = Arc::new(RemotePaneIo::new(
+            "jti-1",
+            "remote-term",
+            "grant.jwt",
+            sink,
+            80,
+            24,
+            AttachedRing::default(),
+        ));
+        tm.set_remote_pane("tab", pane.clone());
+        assert_eq!(tm.remote_identities()["tab"].last_reattach, None);
+
+        let _ = pane.reattach_frame("reattach:jti-1");
+        let ring = AttachedRing {
+            buffer: Vec::new(),
+            start_offset: 0,
+            total_bytes_produced: 1_000_000,
+            history_start: Some(0),
+        };
+        pane.record_reattach("reattach:jti-1", &ring, 64 * 1024);
+        let got = tm.remote_identities()["tab"]
+            .last_reattach
+            .clone()
+            .expect("the pane's record");
+        assert_eq!(got.arm, ReattachArm::ReattachFromHave);
+        let v = serde_json::to_value(tm.remote_identities()).unwrap();
+        assert_eq!(v["tab"]["lastReattach"]["arm"], "reattach_from_have");
+    }
+
     /// Every close path clears BOTH remote maps. `close` and `close_all`
     /// always did; `close_after_graceful_exit` cleared only the identity, so
     /// a remote tab torn down by `graceful_exit` leaked its pane.
@@ -2057,6 +2246,7 @@ mod tests {
                     grant_jti: "jti-1".into(),
                     history_available: false,
                     tenant: None,
+                    last_reattach: None,
                 },
             );
             let sink: Arc<dyn RemoteFrameSink> = Arc::new(RecordingSink::default());
