@@ -317,11 +317,12 @@ fn runner_bin_freshness_follows_the_bins_own_dep_info() {
     assert!(err.contains("another"), "{err}");
 
     // A bin CI does not pre-build names its own command.
-    let specs = bin_dir.join("qontinui_specs");
-    std::fs::write(&specs, b"x").unwrap();
-    let err = common::check_bin_fresh("qontinui_specs", &specs, &tree).unwrap_err();
+    assert!(!common::PREBUILT_BINS.contains(&"not_prebuilt"));
+    let other_bin = bin_dir.join("not_prebuilt");
+    std::fs::write(&other_bin, b"x").unwrap();
+    let err = common::check_bin_fresh("not_prebuilt", &other_bin, &tree).unwrap_err();
     assert!(
-        err.contains("cargo build -p qontinui-runner --bin qontinui_specs"),
+        err.contains("cargo build -p qontinui-runner --bin not_prebuilt"),
         "{err}"
     );
 

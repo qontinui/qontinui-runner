@@ -50,7 +50,7 @@ pub fn runner_src_tauri() -> PathBuf {
 }
 
 /// The environment variable CI exports after building the runner bins the
-/// tests execute (`mock_claude_cli`, `qontinui-pr`) in the same cargo
+/// tests execute (`mock_claude_cli`, `qontinui-pr`, `qontinui_specs`) in the same cargo
 /// invocation that builds the test binaries. `CARGO_BIN_EXE_*` is set
 /// only for a test's OWN package, so a test here cannot use it for a runner
 /// bin.
@@ -90,10 +90,10 @@ pub fn bin_file_name(name: &str) -> String {
 }
 
 /// The runner bins CI builds with the test binaries, because a test that runs
-/// on every PR executes them. `qontinui_specs` is NOT among them: both its
-/// tests are `#[ignore]`d (they need a live Postgres), so pre-building it would
-/// be compile time nothing uses; [`build_command_for`] names its own command.
-pub const PREBUILT_BINS: [&str; 2] = ["mock_claude_cli", "qontinui-pr"];
+/// on every PR executes them. `qontinui_specs` is among them since its tests
+/// stopped being `#[ignore]`d (each takes an embedded test database); a bin
+/// outside this list gets its own command from [`build_command_for`].
+pub const PREBUILT_BINS: [&str; 3] = ["mock_claude_cli", "qontinui-pr", "qontinui_specs"];
 
 /// The command that builds every bin in [`PREBUILT_BINS`]. Named in every
 /// failure [`runner_bin`] raises for one of them, so the remedy is one
@@ -101,7 +101,7 @@ pub const PREBUILT_BINS: [&str; 2] = ["mock_claude_cli", "qontinui-pr"];
 /// build, while CI's build half already builds these bins in its one
 /// `cargo build --tests` invocation.
 pub const BUILD_BINS_COMMAND: &str =
-    "cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr";
+    "cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs";
 
 /// The build command to name when runner bin `name` is missing or stale:
 /// [`BUILD_BINS_COMMAND`] for a pre-built bin, else the same shape for `name`

@@ -13,10 +13,10 @@ publish = false
 # `qontinui-runner` package compiled and linked its NON-test bins too (cargo
 # builds a package's bins for its integration tests). Here the tests live in
 # their own package, so building them builds no runner bin they do not run.
-# The tests that run a runner bin (`mock_claude_cli`, `qontinui-pr`, and the
-# `#[ignore]`d `qontinui_specs`) resolve it through `tests/common/mod.rs`,
+# The tests that run a runner bin (`mock_claude_cli`, `qontinui-pr`,
+# `qontinui_specs`) resolve it through `tests/common/mod.rs`,
 # which reads `QONTINUI_TEST_BIN_DIR` and FAILS when the bin is missing or is
-# not a build of this tree's current source (per its cargo dep-info); CI builds the first two in the same cargo
+# not a build of this tree's current source (per its cargo dep-info); CI builds all three in the same cargo
 # invocation as the test binaries.
 #
 # This package has no lib and no bin: every target is under `tests/`. Every
@@ -29,7 +29,8 @@ publish = false
 workspace = true
 
 [dev-dependencies]
-# The runner's LIB (`qontinui_runner_lib`), for `arena_cap_holds` and
+# The runner's LIB (`qontinui_runner_lib`), for `arena_cap_holds`,
+# `qontinui_specs` (its embedded-Postgres test harness) and
 # `qontinui_pr_plan_phase_declaration`. Depending on a package's lib builds
 # none of its bins.
 qontinui-runner = { path = "../../src-tauri" }
@@ -42,6 +43,8 @@ serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+# `qontinui_specs` seeds its embedded test database directly.
+tokio-postgres = "0.7"
 toml = "1"
 
 [target.'cfg(unix)'.dev-dependencies]

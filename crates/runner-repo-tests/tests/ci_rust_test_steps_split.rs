@@ -2436,10 +2436,13 @@ const TEST_BUILD_PREFIX: &str = "cargo build --tests";
 /// `qontinui-runner` (plan
 /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4)
 /// nothing builds these bins for them unless a step names them.
-/// `qontinui_specs` is deliberately absent: both its tests are `#[ignore]`d
-/// (they need Postgres), so pre-building it would be compile time nothing
-/// uses (review A4).
-const TEST_BINS: [&str; 2] = ["--bin mock_claude_cli", "--bin qontinui-pr"];
+/// `qontinui_specs` is among them since its tests stopped being `#[ignore]`d
+/// (each takes an embedded test database), so they run on every PR.
+const TEST_BINS: [&str; 3] = [
+    "--bin mock_claude_cli",
+    "--bin qontinui-pr",
+    "--bin qontinui_specs",
+];
 
 /// Plan 2026-12-02 Phase 4, review A1: the build half builds the test binaries
 /// AND the runner bins the moved tests execute in ONE cargo invocation. A
@@ -2480,10 +2483,6 @@ fn the_build_half_builds_the_tests_and_the_runner_bins_in_one_invocation() {
             "`{BUILD}`'s one cargo invocation must build `{bin}`: {line}"
         );
     }
-    assert!(
-        !line.contains("--bin qontinui_specs"),
-        "`qontinui_specs` is not pre-built: both its tests are #[ignore]d: {line}"
-    );
     // The plain runner bin stays out: `--bins` (or `--bin qontinui-runner`)
     // would compile and link the very binary the move took out of this step.
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -2590,7 +2589,9 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
             "--bin",
             "mock_claude_cli",
             "--bin",
-            "qontinui-pr"
+            "qontinui-pr",
+            "--bin",
+            "qontinui_specs"
         ],
         "`rust-test-bins` must be a PLAIN build of the runner bins the moved \
          tests run: `--tests` in a separate invocation compiles the runner's \
@@ -2635,7 +2636,7 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
         .collect();
     assert_eq!(
         bins_lines,
-        ["cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr"],
+        ["cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs"],
         "test-timings.yml must build the runner bins with ONE plain build (no \
          `--tests`: nextest is a separate invocation)"
     );
