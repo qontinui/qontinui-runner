@@ -2613,6 +2613,13 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
         bins_at < test_at,
         "`rust-test-bins` must run before `rust-test`"
     );
+    let (_, fmt) = named("rust-fmt");
+    assert!(
+        fmt.windows(2)
+            .any(|w| w[0] == "-p" && w[1] == "runner-repo-tests"),
+        "`rust-fmt` must format-check runner-repo-tests: a bare `cargo fmt` from \
+         src-tauri reaches only the runner package (got {fmt:?})"
+    );
 
     // test-timings.yml: the bins build is separate from `cargo nextest list`.
     let timings_path = repo_root()

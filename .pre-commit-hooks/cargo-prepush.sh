@@ -6,7 +6,7 @@
 # #[cfg(test)] code passes this hook and fails that job (see the T1 note below).
 # Tiered per plan 2026-07-05-lint-tiers-and-diff-scoped-gates: formatting
 # auto-applies (never blocks), and clippy runs plain (no `-D warnings`) so only
-# deny-tier (correctness/suspicious) lints from Cargo.toml [lints.clippy] block.
+# deny-tier (correctness/suspicious) lints from Cargo.toml [workspace.lints.clippy] block.
 #
 # The two halves are DECOUPLED, and the skip switch governs only the expensive
 # one. `cargo fmt` takes seconds and can only help you; `cargo clippy` builds
@@ -541,7 +541,7 @@ fi
 # `deny`-tier (correctness/suspicious) lint still exits non-zero and blocks,
 # while `warn`-tier (style/complexity/perf) lints are emitted but do not fail
 # the push. See plan 2026-07-05-lint-tiers-and-diff-scoped-gates.
-echo "[pre-push] cargo clippy (levels from Cargo.toml [lints.clippy]; deny-tier blocks)"
+echo "[pre-push] cargo clippy (levels from Cargo.toml [workspace.lints.clippy]; deny-tier blocks)"
 
 # Capture clippy's output as well as showing it, so the failure message below can
 # name the ACTUAL cause instead of asserting one.
