@@ -2211,12 +2211,12 @@ mod tests {
         // production items after it must still be scanned.
         const MARK: &str = "\n#[cfg(test)]\nmod ";
         let mut from = 0;
-        while let Some(off) = src[from..].find(MARK) {
+        while let Some(off) = src.get(from..).and_then(|rest| rest.find(MARK)) {
             let at = from + off;
-            let item = &src[at + MARK.len()..];
+            let item = src.get(at + MARK.len()..).unwrap_or("");
             let line = item.split('\n').next().unwrap_or("");
             if !line.trim_end().ends_with(';') {
-                return &src[..at];
+                return src.get(..at).unwrap_or("");
             }
             from = at + MARK.len();
         }

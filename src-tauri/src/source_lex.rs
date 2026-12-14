@@ -44,25 +44,37 @@ const TEST_ONLY_FILE_HEADER: &str = "#![cfg(test)]";
 /// skipped; anything else decides. A leading byte-order mark is ignored.
 pub fn is_test_only_file(text: &str) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut in_block = false;
+    // Block comments NEST in Rust: `/* a /* b */ #![cfg(test)]\n*/` is still
+    // one open comment over the header, so the depth is counted, never a flag.
+    let mut depth = 0usize;
     for line in text.lines() {
         let mut rest = line.trim();
         loop {
-            if in_block {
-                match rest.split_once("*/") {
-                    Some((_, after)) => {
-                        in_block = false;
-                        rest = after.trim_start();
+            if depth > 0 {
+                let open = rest.find("/*");
+                match (open, rest.find("*/")) {
+                    (Some(o), Some(c)) if o < c => {
+                        depth += 1;
+                        rest = rest.get(o + 2..).unwrap_or("");
                     }
-                    None => {
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        rest = rest.get(c + 2..).unwrap_or("").trim_start();
+                    }
+                    (Some(o), None) => {
+                        depth += 1;
+                        rest = rest.get(o + 2..).unwrap_or("");
+                    }
+                    (None, None) => {
                         rest = "";
                         break;
                     }
                 }
+                continue;
             }
             match rest.strip_prefix("/*") {
                 Some(after) => {
-                    in_block = true;
+                    depth = 1;
                     rest = after;
                 }
                 None => break,
@@ -123,7 +135,7 @@ fn test_cfg_attr_rest(line: &str) -> Option<&str> {
     if !line.starts_with("#[cfg(") {
         return None;
     }
-    let (inner, after) = split_bracket(&line[1..])?;
+    let (inner, after) = split_bracket(line.strip_prefix('#')?)?;
     let names_test = inner
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .any(|w| w == "test");
@@ -141,7 +153,7 @@ fn split_bracket(s: &str) -> Option<(&str, &str)> {
             ']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    return Some((&s[1..k], &s[k + 1..]));
+                    return Some((s.get(1..k)?, s.get(k + 1..)?));
                 }
             }
             _ => {}
@@ -156,21 +168,27 @@ fn skip_to_item(mut s: &str) -> (usize, &str) {
     let mut newlines = 0;
     loop {
         let trimmed = s.trim_start();
-        newlines += s[..s.len() - trimmed.len()].matches('\n').count();
+        newlines += s
+            .get(..s.len() - trimmed.len())
+            .unwrap_or("")
+            .matches('\n')
+            .count();
         s = trimmed;
         let (consumed, rest) = if s.starts_with("//") {
             match s.find('\n') {
-                Some(k) => (&s[..k], &s[k..]),
+                Some(k) => s.split_at_checked(k).unwrap_or((s, "")),
                 None => (s, ""),
             }
         } else if s.starts_with("/*") {
             match s.find("*/") {
-                Some(k) => (&s[..k + 2], &s[k + 2..]),
+                Some(k) => s.split_at_checked(k + 2).unwrap_or((s, "")),
                 None => (s, ""),
             }
         } else if s.starts_with("#[") {
-            match split_bracket(&s[1..]) {
-                Some((_, after)) => (&s[..s.len() - after.len()], after),
+            match s.strip_prefix('#').and_then(split_bracket) {
+                Some((_, after)) => s
+                    .split_at_checked(s.len() - after.len())
+                    .unwrap_or((s, "")),
                 None => (s, ""),
             }
         } else {
@@ -218,6 +236,7 @@ mod tests {
             "\n// moved\n//! doc\n/* a\n   block */\n  #![cfg(test)]\nfn t() {}\n"
         ));
         assert!(is_test_only_file("/* one-line */ #![cfg(test)]\n"));
+        assert!(is_test_only_file("/* a /* nested */ c */ #![cfg(test)]\n"));
         assert!(is_test_only_file("\u{feff}#![cfg(test)]\n"));
     }
 
@@ -235,6 +254,10 @@ mod tests {
         // Inside a comment it is prose.
         assert!(!is_test_only_file("// #![cfg(test)]\nfn f() {}\n"));
         assert!(!is_test_only_file("/*\n#![cfg(test)]\n*/\nfn f() {}\n"));
+        // Block comments nest: the header is still inside the outer comment.
+        assert!(!is_test_only_file(
+            "/* a /* b */ #![cfg(test)]\n*/\nfn prod() {}\n"
+        ));
     }
 
     #[test]
