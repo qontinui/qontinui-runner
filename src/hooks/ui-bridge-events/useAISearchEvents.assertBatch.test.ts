@@ -21,7 +21,13 @@ vi.mock("@qontinui/ui-bridge/ai", async (importOriginal) => ({
   AssertionExecutor: class {
     updateElements(): void {}
     async assert() {
-      return { target: "t", targetDescription: "t", expected: true, actual: true, ...verdicts.shift()! };
+      return {
+        target: "t",
+        targetDescription: "t",
+        expected: true,
+        actual: true,
+        ...verdicts.shift()!,
+      };
     }
   },
 }));
@@ -45,15 +51,23 @@ function makeDispatcher() {
   return { handle: createAISearchHandler(context), sendResponse };
 }
 
-async function batch(assertions: string[]) {
+async function send(params: Record<string, unknown>) {
   const { handle, sendResponse } = makeDispatcher();
   const handled = await handle({
     requestId: "r",
     type: "ai_assert_batch",
-    params: { assertions },
+    params,
   } as unknown as UIBridgeRequestPayload);
   expect(handled).toBe(true);
-  const reply = (sendResponse.mock.calls[0] as unknown as [{ success: boolean; data: Record<string, unknown> }])[0];
+  return (
+    sendResponse.mock.calls[0] as unknown as [
+      { success: boolean; error?: string; data: Record<string, unknown> },
+    ]
+  )[0];
+}
+
+async function batch(assertions: string[], mode?: unknown) {
+  const reply = await send(mode === undefined ? { assertions } : { assertions, mode });
   expect(reply.success).toBe(true);
   return reply.data;
 }
@@ -67,7 +81,11 @@ describe("ai_assert_batch three-state fold", () => {
   });
 
   it("a failed assertion decides the batch even beside an unknown one", async () => {
-    verdicts.push({ outcome: "passed" }, { outcome: "unknown", code: "input_missing" }, { outcome: "failed" });
+    verdicts.push(
+      { outcome: "passed" },
+      { outcome: "unknown", code: "input_missing" },
+      { outcome: "failed" },
+    );
     const data = await batch(["a", "b", "c"]);
     expect(data.outcome).toBe("failed");
     expect(data.outcomeCounts).toEqual({ passed: 1, failed: 1, unknown: 1 });
@@ -80,5 +98,43 @@ describe("ai_assert_batch three-state fold", () => {
     const data = await batch(["a", "b"]);
     expect(data.outcome).toBe("passed");
     expect(data.outcomeCounts).toEqual({ passed: 2, failed: 0, unknown: 0 });
+  });
+});
+
+describe("ai_assert_batch mode", () => {
+  it("an 'any' batch passes when one assertion holds", async () => {
+    verdicts.push({ outcome: "passed" }, { outcome: "failed" });
+    const data = await batch(["a", "b"], "any");
+    expect(data.outcome).toBe("passed");
+    expect(data.outcomeCounts).toEqual({ passed: 1, failed: 1, unknown: 0 });
+  });
+
+  it("the same pair under 'all' (the default) is failed", async () => {
+    verdicts.push({ outcome: "passed" }, { outcome: "failed" });
+    expect((await batch(["a", "b"])).outcome).toBe("failed");
+    verdicts.push({ outcome: "passed" }, { outcome: "failed" });
+    expect((await batch(["a", "b"], "all")).outcome).toBe("failed");
+  });
+
+  it("an empty 'any' batch is still unknown(no_results)", async () => {
+    const data = await batch([], "any");
+    expect(data.outcome).toBe("unknown");
+    expect(data.unknownCodes).toEqual(["no_results"]);
+  });
+
+  it("an unrecognised mode is refused, not folded as 'all'", async () => {
+    verdicts.push({ outcome: "passed" });
+    const reply = await send({ assertions: ["a"], mode: "some" });
+    expect(reply.success).toBe(false);
+    expect(reply.error).toContain("mode");
+    expect(verdicts).toHaveLength(1);
+  });
+
+  it("the reply carries the SDK result's durationMs and timestamp", async () => {
+    verdicts.push({ outcome: "passed" });
+    const data = await batch(["a"]);
+    expect(typeof data.durationMs).toBe("number");
+    expect(data.durationMs as number).toBeGreaterThanOrEqual(0);
+    expect(typeof data.timestamp).toBe("number");
   });
 });
