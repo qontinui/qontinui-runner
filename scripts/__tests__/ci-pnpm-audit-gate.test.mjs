@@ -391,6 +391,23 @@ test("pnpm.auditConfig drift and any in-package ignore fail before an audit (exi
   assert.equal(auditConfigDrift({ "package.json": ignoring }, { "package.json": ignoring }).failures.length, 1);
 });
 
+test("an in-package ignore in any form but an empty list is refused, even unchanged from BASE", () => {
+  const withCfg = (auditConfig) => JSON.stringify({ name: "x", pnpm: { auditConfig } });
+  for (const [k, v] of [
+    ["ignoreGhsas", G.a],
+    ["ignoreCves", "CVE-2020-8203"],
+    ["ignoreGhsas", { [G.a]: true }],
+    ["ignoreGhsas", null],
+  ]) {
+    const pkg = withCfg({ [k]: v });
+    const { failures } = auditConfigDrift({ "package.json": pkg }, { "package.json": pkg });
+    assert.equal(failures.length, 1, `${k}: ${JSON.stringify(v)}`);
+    assert.match(failures[0], new RegExp(`pnpm\\.auditConfig\\.${k} is not empty`));
+  }
+  const empty = withCfg({ ignoreGhsas: [], ignoreCves: [] });
+  assert.deepEqual(auditConfigDrift({ "package.json": empty }, { "package.json": empty }).failures, []);
+});
+
 test(".npmrc values never appear in any output; credential keys are masked", () => {
   const SECRET = "npm_SuperSecretToken123";
   const HOST = "private.example.internal";

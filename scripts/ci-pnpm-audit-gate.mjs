@@ -46,8 +46,10 @@
  * (delete it).
  *
  * Refused as configuration drift (exit 1): any change to package.json
- * `pnpm.auditConfig` between BASE and HEAD, and any `ignoreGhsas` /
- * `ignoreCves` entry at HEAD at all. pnpm audit honours those, so they would
+ * `pnpm.auditConfig` between BASE and HEAD, and an `ignoreGhsas` /
+ * `ignoreCves` at HEAD that is anything but an empty list. pnpm audit
+ * honours a list of either, and a bare `ignoreGhsas` string as a substring
+ * match, so they would
  * drop an advisory before either arm sees it; the waivers file is the one
  * exemption door. A change to a registry/audit key of the repo's .npmrc only
  * WARNS: that file never reaches the audit, and only key names are printed,
@@ -614,8 +616,10 @@ function configDependencyNames(pkgText) {
  * removed, because for every command, `audit` included, pnpm installs those
  * packages and applies each pnpm-plugin's pnpmfile `updateConfig` hook, which
  * could lower the audit level, add ignores, or print a forged report.
- * pnpm 10.33.2 refuses `--ignore-pnpmfile` on `audit` ("Unknown option"), so
- * the copy is the only place to stop it. The text is parsed as pnpm parses it
+ * pnpm 10.33.2 refuses `--ignore-pnpmfile` on `audit` ("Unknown option").
+ * `--config.ignore-pnpmfile=true` is accepted and skips the hooks, but pnpm
+ * still installs the config dependencies, so the copy is where they are
+ * stopped: nothing of theirs is fetched or run. The text is parsed as pnpm parses it
  * (a leading BOM stripped), and the key is removed whatever its value. Text
  * with nothing to remove (or that does not parse) is returned unchanged, byte
  * for byte.
@@ -646,6 +650,7 @@ function auditConfigOf(pkgText) {
  * Pure: how HEAD's audit configuration differs from BASE's, and whether HEAD
  * carries an in-package ignore at all.
  *   failures — pnpm.auditConfig changes, and any ignoreGhsas/ignoreCves at HEAD
+ *              that is not an empty list
  *   warnings — .npmrc registry/audit key changes (KEY NAMES only, never values)
  */
 export function auditConfigDrift(base, head) {
@@ -658,9 +663,14 @@ export function auditConfigDrift(base, head) {
   if (b !== h) failures.push(`package.json pnpm.auditConfig changed: ${printable(b, 2000)} -> ${printable(h, 2000)}`);
   if (headCfg && typeof headCfg === "object") {
     for (const k of ["ignoreGhsas", "ignoreCves"]) {
-      if (Array.isArray(headCfg[k]) && headCfg[k].length) {
-        failures.push(`package.json pnpm.auditConfig.${k} is not empty (${headCfg[k].map((v) => printable(v)).join(", ")}); use ${WAIVERS_FILE}, which expires`);
-      }
+      const v = headCfg[k];
+      // pnpm 10.33.2 honours a list of either, and a bare ignoreGhsas string as a
+      // substring match (includes()). A bare ignoreCves string ignores nothing
+      // there (difference() walks it by character), but it is refused too, so a
+      // later pnpm cannot start honouring it unseen.
+      if (v === undefined || (Array.isArray(v) && v.length === 0)) continue;
+      const shown = Array.isArray(v) ? v.map((x) => printable(x)).join(", ") : printable(JSON.stringify(v), 400);
+      failures.push(`package.json pnpm.auditConfig.${k} is not empty (${shown}); use ${WAIVERS_FILE}, which expires`);
     }
   }
   const configDeps = configDependencyNames(head["package.json"]);
