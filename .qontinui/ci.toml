@@ -196,7 +196,10 @@ cargo_build_jobs = 1
 #   the Actions leg green is this divergence, not a defect.
 #
 # DECLARED DIVERGENCES — ci.yml runs these in the `test` job, this lane does
-# not. The manifest has NO per-OS step selector (CiManifest is a flat
+# not. (Since plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+# Phase 6 the windows Tauri build and the windows-only smoke steps below
+# run in ci.yml's `clippy-windows` job instead; `test` keeps the ubuntu Tauri
+# build. This lane mirrors neither, for the reasons given per step.) The manifest has NO per-OS step selector (CiManifest is a flat
 # `steps` list with deny_unknown_fields) and no shell strings, so an
 # OS-conditional step cannot be expressed without either failing on the
 # other OS or inventing a wrapper. Adding a selector is a runner-first
