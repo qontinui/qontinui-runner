@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error_monitor::types::ParserType;
 use crate::process_capture::ProcessConfig;
@@ -180,6 +180,11 @@ pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
         // `--hostname 0.0.0.0` lets the runner (and, in container/WSL setups,
         // other hosts on the bridge) reach the dev server; the Next.js
         // default of `localhost` rejects non-loopback peers.
+        //
+        // Neither these args nor `build_args` name a bundler: the spawn adds
+        // the `--webpack` / `--turbopack` the app's own `dev` / `build` script
+        // passes (`mirror_next_bundler_flag`), so it follows the app's
+        // `package.json` without a stored-config migration.
         services.push(ProcessConfig {
             id: dev_service_id(workspace, FRONTEND_SERVICE_ID_SUFFIX),
             name: "Frontend (Next.js)".to_string(),
@@ -436,6 +441,117 @@ pub fn upgrade_and_dedupe_configs(configs: &mut Vec<ProcessConfig>, workspace: &
     changed
 }
 
+/// The Next.js bundler flags a `package.json` script may pass to `next dev`
+/// or `next build`.
+const NEXT_BUNDLER_FLAGS: [&str; 2] = ["--webpack", "--turbopack"];
+
+/// Mirror the bundler flag a Next.js app's own `package.json` script declares
+/// onto a spawn of `npx next dev` or `npx next build`.
+///
+/// The runner's frontend service runs `npx next dev` and `npx next build`
+/// itself, not the app's `dev` / `build` scripts, so a `--webpack` or
+/// `--turbopack` those scripts pass would otherwise never reach the spawn. This
+/// reads `<cwd>/package.json`, takes the script for the same subcommand
+/// (`scripts.dev` or `scripts.build`), finds its `&&` segment that runs
+/// `next <subcommand>`, and when that segment carries one of the two flags,
+/// returns `args` with that flag inserted directly after the subcommand.
+///
+/// It acts only when `command` is `npx` (in any case, with a `.cmd` or `.exe`
+/// suffix stripped, and with or without a directory), `args` start with
+/// `next dev` or `next build`, and `args` hold
+/// neither flag already. In every other case it returns `args` unchanged; an
+/// unreadable or unparseable `package.json`, or a missing script, also logs a
+/// warning naming the path.
+///
+/// Both spawn paths call it (`ManagedProcess::build_command` and
+/// `ProcessCaptureManager::run_build_command`) and read the file each time, so
+/// a `package.json` change reaches a service at its next (re)start, and neither
+/// the defaults nor the stored configs carry the flag.
+pub(crate) fn mirror_next_bundler_flag(cwd: &Path, command: &str, args: &[String]) -> Vec<String> {
+    // A path-qualified npx, or `npx.exe`, is the same program.
+    let program = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    let stem = program
+        .strip_suffix(".cmd")
+        .or_else(|| program.strip_suffix(".exe"))
+        .unwrap_or(&program);
+    if stem != "npx" {
+        return args.to_vec();
+    }
+    let subcommand = match args {
+        [next, sub, ..] if next == "next" && (sub == "dev" || sub == "build") => sub.as_str(),
+        _ => return args.to_vec(),
+    };
+    if args
+        .iter()
+        .any(|arg| NEXT_BUNDLER_FLAGS.contains(&arg.as_str()))
+    {
+        return args.to_vec();
+    }
+
+    let manifest = cwd.join("package.json");
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(e) => {
+            warn!(
+                "Dev-mode: cannot read {} to mirror its `next {}` bundler flag: {}",
+                manifest.display(),
+                subcommand,
+                e
+            );
+            return args.to_vec();
+        }
+    };
+    let package: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(package) => package,
+        Err(e) => {
+            warn!(
+                "Dev-mode: cannot parse {} to mirror its `next {}` bundler flag: {}",
+                manifest.display(),
+                subcommand,
+                e
+            );
+            return args.to_vec();
+        }
+    };
+    let Some(script) = package
+        .get("scripts")
+        .and_then(|scripts| scripts.get(subcommand))
+        .and_then(|script| script.as_str())
+    else {
+        warn!(
+            "Dev-mode: {} has no `scripts.{}` to mirror a `next {}` bundler flag from",
+            manifest.display(),
+            subcommand,
+            subcommand
+        );
+        return args.to_vec();
+    };
+
+    let flag = script
+        .split("&&")
+        .map(|segment| segment.split_whitespace().collect::<Vec<_>>())
+        .find(|tokens| {
+            tokens
+                .windows(2)
+                .any(|pair| pair[0] == "next" && pair[1] == subcommand)
+        })
+        .and_then(|tokens| {
+            tokens
+                .into_iter()
+                .find(|token| NEXT_BUNDLER_FLAGS.contains(token))
+        });
+
+    let mut mirrored = args.to_vec();
+    if let Some(flag) = flag {
+        mirrored.insert(2, flag.to_string());
+    }
+    mirrored
+}
+
 /// Check if the current environment is development mode.
 pub fn is_dev_mode() -> bool {
     crate::runtime_env::detect_environment() == "development"
@@ -468,6 +584,179 @@ mod tests {
         // Embedding service is only emitted when this script exists.
         fs::write(python_bridge.join("embedding_server.py"), "# stub\n").unwrap();
         tmp
+    }
+
+    /// The frontend entry, as `get_default_dev_services` emits it for `ws`.
+    fn frontend_default(ws: &Path) -> ProcessConfig {
+        get_default_dev_services(ws)
+            .into_iter()
+            .find(|s| s.id == dev_service_id(ws, FRONTEND_SERVICE_ID_SUFFIX))
+            .expect("the frontend entry is emitted when frontend/package.json exists")
+    }
+
+    /// The frontend entry's dev args (`Dev`) or build args (`Build`) as stored,
+    /// and as `mirror_next_bundler_flag` returns them once the frontend's
+    /// `package.json` holds `package_json` (`None` deletes the file).
+    fn mirror_frontend(package_json: Option<&str>, spawn: Spawn) -> (Vec<String>, Vec<String>) {
+        let tmp = make_workspace();
+        let frontend = frontend_default(tmp.path());
+        let manifest = Path::new(&frontend.cwd).join("package.json");
+        match package_json {
+            Some(text) => fs::write(&manifest, text).unwrap(),
+            None => fs::remove_file(&manifest).unwrap(),
+        }
+        let (command, args) = match spawn {
+            Spawn::Dev => (frontend.command.clone(), frontend.args.clone()),
+            Spawn::Build => (
+                frontend
+                    .build_command
+                    .clone()
+                    .expect("the frontend entry has a build command"),
+                frontend.build_args.clone(),
+            ),
+        };
+        let mirrored = mirror_next_bundler_flag(Path::new(&frontend.cwd), &command, &args);
+        (args, mirrored)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Spawn {
+        Dev,
+        Build,
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Web's `dev` script passing `--webpack` puts it directly after
+    /// `next dev` in the frontend's dev spawn.
+    #[test]
+    fn dev_script_webpack_flag_reaches_the_dev_spawn() {
+        let (_, mirrored) = mirror_frontend(
+            Some(r#"{"scripts":{"dev":"next dev --webpack --port 3001 --hostname 0.0.0.0"}}"#),
+            Spawn::Dev,
+        );
+        assert_eq!(
+            mirrored,
+            strings(&[
+                "next",
+                "dev",
+                "--webpack",
+                "--port",
+                "3001",
+                "--hostname",
+                "0.0.0.0"
+            ])
+        );
+    }
+
+    /// Web's composite `build` script: the flag comes from the `&&` segment
+    /// that runs `next build`.
+    #[test]
+    fn composite_build_script_flag_reaches_the_build_spawn() {
+        let (_, mirrored) = mirror_frontend(
+            Some(
+                r#"{"scripts":{"build":"node scripts/inject-build-id.mjs pre && next build --webpack && node scripts/inject-build-id.mjs post"}}"#,
+            ),
+            Spawn::Build,
+        );
+        assert_eq!(mirrored, strings(&["next", "build", "--webpack"]));
+    }
+
+    #[test]
+    fn scripts_without_a_bundler_flag_leave_the_args_unchanged() {
+        let package = r#"{"scripts":{
+            "dev":"next dev --port 3001 --hostname 0.0.0.0",
+            "build":"node scripts/inject-build-id.mjs pre && next build && node scripts/inject-build-id.mjs post"}}"#;
+        for spawn in [Spawn::Dev, Spawn::Build] {
+            let (stored, mirrored) = mirror_frontend(Some(package), spawn);
+            assert_eq!(mirrored, stored);
+        }
+    }
+
+    #[test]
+    fn turbopack_flag_is_mirrored() {
+        let (_, mirrored) = mirror_frontend(
+            Some(r#"{"scripts":{"dev":"next dev --turbopack --port 3001"}}"#),
+            Spawn::Dev,
+        );
+        assert_eq!(
+            mirrored,
+            strings(&[
+                "next",
+                "dev",
+                "--turbopack",
+                "--port",
+                "3001",
+                "--hostname",
+                "0.0.0.0"
+            ])
+        );
+    }
+
+    /// Args that already name a bundler are left alone: the flag is not
+    /// added twice, and a different one is not added beside it.
+    #[test]
+    fn a_bundler_flag_already_in_the_args_is_not_added_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"dev":"next dev --webpack"}}"#,
+        )
+        .unwrap();
+        for args in [
+            strings(&["next", "dev", "--webpack", "--port", "3001"]),
+            strings(&["next", "dev", "--port", "3001", "--turbopack"]),
+        ] {
+            assert_eq!(mirror_next_bundler_flag(tmp.path(), "npx", &args), args);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_garbled_package_json_or_script_leaves_the_args_unchanged() {
+        for package_json in [
+            None,
+            Some("{ not json"),
+            Some(r#"{"scripts":{"lint":"next lint"}}"#),
+        ] {
+            for spawn in [Spawn::Dev, Spawn::Build] {
+                let (stored, mirrored) = mirror_frontend(package_json, spawn);
+                assert_eq!(mirrored, stored, "package.json {package_json:?}");
+            }
+        }
+    }
+
+    /// Only an `npx` spawn (any case, `.cmd` stripped) of `next dev` or
+    /// `next build` is mirrored.
+    #[test]
+    fn only_an_npx_next_dev_or_build_spawn_is_mirrored() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"dev":"next dev --webpack","start":"next start --webpack"}}"#,
+        )
+        .unwrap();
+        let dev = strings(&["next", "dev"]);
+        assert_eq!(
+            mirror_next_bundler_flag(tmp.path(), "NPX.cmd", &dev),
+            strings(&["next", "dev", "--webpack"])
+        );
+        let with_flag = strings(&["next", "dev", "--webpack"]);
+        for npx in ["npx.exe", "nodejs/npx.cmd", "/usr/local/bin/npx"] {
+            assert_eq!(
+                mirror_next_bundler_flag(tmp.path(), npx, &dev),
+                with_flag,
+                "{npx}"
+            );
+        }
+        assert_eq!(mirror_next_bundler_flag(tmp.path(), "npm", &dev), dev);
+        assert_eq!(
+            mirror_next_bundler_flag(tmp.path(), "bin/npx-wrapper", &dev),
+            dev
+        );
+        let start = strings(&["next", "start"]);
+        assert_eq!(mirror_next_bundler_flag(tmp.path(), "npx", &start), start);
     }
 
     /// The embedding service MUST launch under Poetry, not bare `python`. Its

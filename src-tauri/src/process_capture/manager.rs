@@ -1900,6 +1900,14 @@ impl ProcessCaptureManager {
     ) -> Result<(), String> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
+        // An `npx next build` carries the bundler flag the app's own
+        // `package.json` `build` script declares, in both platform arms.
+        let build_args = crate::dev_services::mirror_next_bundler_flag(
+            std::path::Path::new(cwd),
+            build_cmd,
+            build_args,
+        );
+
         let mut cmd;
 
         #[cfg(windows)]
@@ -1923,7 +1931,7 @@ impl ProcessCaptureManager {
         {
             // console-ok: the non-Windows arm; the Windows one above is suppressed.
             cmd = tokio::process::Command::new(build_cmd);
-            cmd.args(build_args);
+            cmd.args(&build_args);
         }
 
         cmd.current_dir(cwd);
