@@ -92,7 +92,8 @@
  *   0  pass: neither arm fired
  *   1  no verdict could be reached, which FAILS the gate: the audit could not
  *      be performed (UNKNOWN), pnpm-lock.yaml is absent at HEAD, the waivers
- *      file is not a JSON array, or audit-config drift
+ *      file is not a JSON array, audit-config drift, or an unexpected error
+ *      (in CI the step also exits 1 when this script's own tests fail)
  *   2  bad usage, an unresolvable revision, or BASE could not be determined
  *      (UNKNOWN — never a pass)
  *   3  the DIFF arm fired (only)
@@ -103,7 +104,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -524,7 +525,13 @@ export function decide({ diff, absolute, head, now, diffSkippedWhy }) {
   for (const a of absolute.inGrace) {
     const left = Math.max(0, Math.ceil((graceEndsAt(a) - now.getTime()) / DAY_MS));
     const w = absolute.graceWaivers?.get(a);
-    const outcome = w ? `ages in ${left} day(s); waiver ${w.ghsa} covers it until ${w.expires}` : `fails this gate in ${left} day(s) unless fixed or waived`;
+    let outcome = `fails this gate in ${left} day(s) unless fixed or waived`;
+    if (w && utcDay(w.expires) + DAY_MS <= graceEndsAt(a)) {
+      // A waiver covers through its `expires` day, so it lapses at the next UTC midnight.
+      outcome = `fails this gate in ${left} day(s): waiver ${w.ghsa} lapses after ${w.expires}, before the advisory ages; fix it, or renew the waiver`;
+    } else if (w) {
+      outcome = `ages in ${left} day(s); waiver ${w.ghsa} covers it until ${w.expires}`;
+    }
     annotations.push(`::warning title=pnpm audit gate::${a.severity} ${a.advisoryId} in ${a.module} ${outcome} (advisory dated ${advisoryDate(a).slice(0, 10)})`);
   }
   for (const w of absolute.unusedWaivers) {
@@ -681,9 +688,11 @@ export function auditConfigDrift(base, head) {
 // ------------------------------------------------------------------- gate
 
 /** Run one side's audit, tried twice; returns a Map or throws AuditUnreadable. */
-export function auditWithRetry(files, audit, log, label) {
+export function auditWithRetry(files, audit, log, label, pause = () => {}) {
   let lastErr;
   for (let attempt = 1; attempt <= 2; attempt++) {
+    // A registry 429 or 503 is usually brief: wait before the second attempt rather than retrying into it.
+    if (attempt > 1) pause();
     try {
       const res = audit(files);
       if (res.error) throw new AuditUnreadable(`could not run pnpm: ${res.error.message ?? res.error}`);
@@ -729,10 +738,14 @@ function noVerdict(verdict, message) {
  * Returns { exitCode, verdict, fired, lines, annotations, diff?, absolute? }.
  * Throws GateUsageError.
  */
-export function runGate({ base, head, resolveRev, readFile, audit, now = new Date(), log = () => {} }) {
-  for (const rev of [base, head]) {
-    if (!resolveRev(rev)) throw new GateUsageError(`revision ${rev} does not resolve to a commit`);
-  }
+export function runGate({ base, head, resolveRev, readFile, audit, now = new Date(), log = () => {}, pause = () => {} }) {
+  const shas = [base, head].map((rev) => {
+    const sha = resolveRev(rev);
+    if (!sha) throw new GateUsageError(`revision ${rev} does not resolve to a commit`);
+    return sha;
+  });
+  // The commits judged, by sha: a verdict names the tree it read.
+  log(`pnpm-audit-gate: auditing HEAD ${shas[1]} (${head}) against BASE ${shas[0]} (${base})`);
   const read = (rev, names) => Object.fromEntries(names.map((n) => [n, readFile(rev, n)]));
   const baseFiles = read(base, [...GATED_FILES, ".npmrc"]);
   const headFiles = read(head, [...GATED_FILES, ".npmrc"]);
@@ -769,7 +782,7 @@ export function runGate({ base, head, resolveRev, readFile, audit, now = new Dat
       GATED_FILES.filter((n) => files[n] !== null).map((n) => [n, n === "package.json" ? auditableManifest(files[n]) : files[n]]),
     );
   try {
-    const headAdvisories = auditWithRetry(only(headFiles), audit, log, "head");
+    const headAdvisories = auditWithRetry(only(headFiles), audit, log, "head", pause);
     let diff = null;
     let diffSkippedWhy = "";
     if (GATED_FILES.every((n) => baseFiles[n] === headFiles[n])) {
@@ -780,7 +793,7 @@ export function runGate({ base, head, resolveRev, readFile, audit, now = new Dat
         log(`pnpm-audit-gate: no pnpm-lock.yaml at ${base}; every head advisory counts as introduced.`);
         baseAdvisories = new Map();
       } else {
-        baseAdvisories = auditWithRetry(only(baseFiles), audit, log, "base");
+        baseAdvisories = auditWithRetry(only(baseFiles), audit, log, "base", pause);
       }
       diff = diffArm(baseAdvisories, headAdvisories);
     }
@@ -893,12 +906,38 @@ export function resolveBase(ctx, git, log = () => {}) {
 
 // ---------------------------------------------------------------- real I/O
 
-/** Bounds on the gate's child processes: a hang fails the run (as UNKNOWN) instead of holding the job to its timeout. */
+/**
+ * Bounds on the gate's child processes, so a hang ends the run (exit 1 or 2,
+ * never a pass) instead of holding the job to its timeout. A timed-out audit
+ * is unreadable and retried once, after AUDIT_RETRY_DELAY_MS.
+ */
 const GIT_TIMEOUT_MS = 5 * 60 * 1000;
 const AUDIT_TIMEOUT_MS = 3 * 60 * 1000;
+export const AUDIT_RETRY_DELAY_MS = 15 * 1000;
+
+export const GIT_SPAWN_OPTIONS = Object.freeze({ encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
+
+/** The `pnpm audit` child's spawn options (cwd `dir`, environment `env`). */
+export function auditSpawnOptions(dir, env) {
+  return {
+    cwd: dir,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    shell: process.platform === "win32",
+    env,
+    // A stalled registry connection surfaces as res.error, which auditWithRetry treats as unreadable.
+    timeout: AUDIT_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  };
+}
+
+/** Block the (single-threaded, synchronous) gate for `ms`. */
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 function git(args, opts = {}) {
-  return spawnSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL", ...opts });
+  return spawnSync("git", args, { ...GIT_SPAWN_OPTIONS, ...opts });
 }
 
 function gitResolveRev(rev) {
@@ -908,7 +947,7 @@ function gitResolveRev(rev) {
 
 function gitReadFile(rev, path) {
   if (git(["cat-file", "-e", `${rev}:${path}`]).status !== 0) return null;
-  return execFileSync("git", ["show", `${rev}:${path}`], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
+  return execFileSync("git", ["show", `${rev}:${path}`], { ...GIT_SPAWN_OPTIONS });
 }
 
 const realGit = {
@@ -961,16 +1000,7 @@ function pnpmAudit(files) {
     writeFileSync(join(root, "empty-npmrc"), "");
     for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
     // No --prod: every scope is gated (plan PR B, re-decided 2026-12-05).
-    const res = spawnSync("pnpm", ["audit", "--json", "--ignore-workspace", `--registry=${AUDIT_REGISTRY}`], {
-      cwd: dir,
-      encoding: "utf8",
-      maxBuffer: 256 * 1024 * 1024,
-      shell: process.platform === "win32",
-      env: auditEnv(process.env, root),
-      // A stalled registry connection surfaces as res.error, which the caller treats as unreadable and retries.
-      timeout: AUDIT_TIMEOUT_MS,
-      killSignal: "SIGKILL",
-    });
+    const res = spawnSync("pnpm", ["audit", "--json", "--ignore-workspace", `--registry=${AUDIT_REGISTRY}`], auditSpawnOptions(dir, auditEnv(process.env, root)));
     return { stdout: res.stdout, error: res.error };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1025,23 +1055,46 @@ function main(argv) {
       }
       say(`pnpm-audit-gate: BASE=${base} (local merge-base of ${values.head} with origin/main, not fetched)`);
     }
-    result = runGate({ base, head: values.head, resolveRev: gitResolveRev, readFile: gitReadFile, audit: pnpmAudit, log: say });
+    result = runGate({
+      base,
+      head: values.head,
+      resolveRev: gitResolveRev,
+      readFile: gitReadFile,
+      audit: pnpmAudit,
+      log: say,
+      pause: () => sleepMs(AUDIT_RETRY_DELAY_MS),
+    });
   } catch (e) {
+    const code = exitForError(e);
     say(escapeAnnotation(`::error title=pnpm audit gate::${e.message}`));
-    return exitForError(e);
+    writeSummary([`pnpm-audit-gate: no verdict (exit ${code}): ${e.message}`]);
+    return code;
   }
   for (const l of result.lines) say(l);
   for (const a of result.annotations) say(escapeAnnotation(a));
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    try {
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryBlock(result.lines));
-    } catch {
-      // The summary is a convenience; the log above carries the verdict.
-    }
-  }
+  writeSummary(result.lines);
   return result.exitCode;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function writeSummary(lines) {
+  if (!process.env.GITHUB_STEP_SUMMARY) return;
+  try {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryBlock(lines));
+  } catch {
+    // The summary is a convenience; the log carries the verdict.
+  }
+}
+
+/**
+ * Whether this module is the process entry. Real paths on both sides:
+ * import.meta.url is already resolved through symlinks and junctions, and
+ * argv[1] is not, so comparing the raw path would skip main() and exit 0,
+ * silently, when the script is run through a linked path.
+ */
+function isEntry() {
+  return Boolean(process.argv[1]) && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+}
+
+if (isEntry()) {
   process.exit(main(process.argv.slice(2)));
 }
