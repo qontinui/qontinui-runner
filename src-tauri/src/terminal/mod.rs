@@ -53,7 +53,7 @@ mod scan_gate;
 pub mod scan_interval;
 pub mod session;
 pub mod session_carry;
-pub mod session_start_sideband; // OSC 9999 `session_start` report: the SessionStart hook's id + launch argv over the PTY (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6 / D11)
+pub mod session_start_sideband; // OSC 9999 `session_start` report: the SessionStart hook's id and source over the PTY (never the argv) (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6 / D11)
 pub(crate) mod spawn_pages;
 pub mod spawn_refusal;
 pub mod transcript;
