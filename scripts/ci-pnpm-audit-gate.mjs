@@ -1065,12 +1065,21 @@ export function escapeAnnotation(line) {
 }
 
 /**
- * The CLI. It builds its git and runGate dependencies itself, from four
- * primitives the second argument replaces for tests: `spawn` (every git and
+ * The four primitives main() and realDeps() build on: `spawn` (every git and
  * pnpm child), `sleep` (the retry pause), `env` (the process environment) and
- * `write` (stdout).
+ * `write` (stdout). Each one `deps` does not name takes its production value,
+ * and this is the only place those values are written.
  */
-export function main(argv, { spawn = spawnSync, sleep = sleepMs, env = process.env, write = (t) => process.stdout.write(t) } = {}) {
+export function primitives({ spawn = spawnSync, sleep = sleepMs, env = process.env, write = (t) => process.stdout.write(t) } = {}) {
+  return { spawn, sleep, env, write };
+}
+
+/**
+ * The CLI. It builds its git and runGate dependencies itself, from
+ * primitives(deps): a test replaces any of the four through `deps`.
+ */
+export function main(argv, deps = {}) {
+  const { spawn, sleep, env, write } = primitives(deps);
   const git = makeRealGit(spawn);
   // Every line goes out through logLine(): the boundary that keeps a value
   // inside a line (a JSON parse error quoting the waivers file, a pnpm error)
@@ -1121,8 +1130,9 @@ export function main(argv, { spawn = spawnSync, sleep = sleepMs, env = process.e
   return result.exitCode;
 }
 
-/** runGate's real dependencies (everything but base and head), over `sleep`, `spawn` and `env`. */
-export function realDeps(log, { sleep = sleepMs, spawn = spawnSync, env = process.env } = {}) {
+/** runGate's real dependencies (everything but base and head), over primitives(deps)' `sleep`, `spawn` and `env`. */
+export function realDeps(log, deps = {}) {
+  const { sleep, spawn, env } = primitives(deps);
   return {
     resolveRev: (rev) => gitResolveRev(rev, spawn),
     readFile: (rev, path) => gitReadFile(rev, path, spawn),
