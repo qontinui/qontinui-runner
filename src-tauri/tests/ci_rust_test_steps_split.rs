@@ -2246,9 +2246,13 @@ fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
     );
 
     // 6. Both windows jobs, and the ubuntu leg, are required contexts.
-    let contributing = std::fs::read_to_string(repo_root().join("CONTRIBUTING.md"))
-        .expect("read CONTRIBUTING.md");
-    for context in ["test (ubuntu-22.04)", "test (windows-latest)", "Clippy (windows)"] {
+    let contributing =
+        std::fs::read_to_string(repo_root().join("CONTRIBUTING.md")).expect("read CONTRIBUTING.md");
+    for context in [
+        "test (ubuntu-22.04)",
+        "test (windows-latest)",
+        "Clippy (windows)",
+    ] {
         assert!(
             contributing
                 .lines()
