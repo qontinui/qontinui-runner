@@ -127,6 +127,7 @@ describe("ai_assert_batch mode", () => {
     const reply = await send({ assertions: ["a"], mode: "some" });
     expect(reply.success).toBe(false);
     expect(reply.error).toContain("mode");
+    expect((reply as unknown as { code?: string }).code).toBe("INVALID_REQUEST");
     expect(verdicts).toHaveLength(1);
   });
 
