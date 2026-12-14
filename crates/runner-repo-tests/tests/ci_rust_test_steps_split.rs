@@ -1359,7 +1359,8 @@ fn every_heavy_rust_job_emits_one_resource_report() {
         body.contains("--build-outcome \"${{ steps.run_rust_tests.outcome }}\""),
         "`{REPORT}` in job `test` must also pass the run half's outcome: {body}"
     );
-    // ... and the Tauri debug build, a third full compile+link on both legs.
+    // ... and the Tauri debug build, a third full compile+link (ubuntu leg only
+    // since Phase 6; `skipped` on the windows leg).
     const TAURI_BUILD: &str = "Build Tauri app (development)";
     assert_eq!(
         find_step(&steps, TAURI_BUILD)
@@ -2773,8 +2774,10 @@ fn the_runner_and_its_tests_share_the_workspace_lint_table() {
 /// 3. nothing in `clippy-windows` reads `matrix.`: it has no matrix, so a
 ///    `matrix.platform == 'windows-latest'` gate carried over from the anchor
 ///    would evaluate false and SKIP the smoke, which coord reads as passing;
-/// 4. the order: clippy, then the build, the exe assert, the two cheap PS 5.1
-///    harness checks, the smoke, the self-hosted cleanup, and the report last;
+/// 4. the order: the two cheap PS 5.1 harness checks first (they need no exe,
+///    so a broken harness fails before ~1 h of compile and a clippy red cannot
+///    skip them), then clippy, the build, the exe assert, the smoke, the
+///    self-hosted cleanup, and the report last;
 /// 5. the smoke keeps its DB-less boot (`QONTINUI_ALLOW_NO_DB`) and runs the
 ///    exe this job built;
 /// 6. the restore-only `shared-key: "test"` cache precedes the build (without
@@ -2858,11 +2861,12 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
 
     // 4. Order.
     let order = [
+        "Build frontend",
+        EFFECT,
+        SUMMARY,
         CLIPPY,
         TAURI_BUILD,
         ASSERT_EXE,
-        EFFECT,
-        SUMMARY,
         SMOKE,
         STOP,
         REPORT,

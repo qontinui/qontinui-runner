@@ -22,8 +22,9 @@ description: >-
 inputs:
   require-webview2:
     description: >-
-      "true" fails the job when the WebView2 runtime is absent. The `test` job's
-      contract smoke renders through it (`uiBridgeIpcObserved:true`).
+      "true" fails the job when the WebView2 runtime is absent. The contract smoke
+      (in ci.yml's `clippy-windows` job) renders through it
+      (`uiBridgeIpcObserved:true`).
     required: false
     default: "false"
 
