@@ -2443,23 +2443,25 @@ fn spawn_run_task(payload: LaunchPayload, delivery: LaunchDelivery, ack_spooled:
     // delivery of a launch whose agent is RUNNING re-sends `consumed`, so a
     // lost ack is healed by the next replay pass rather than re-listed.
     let agent_id = payload.agent_id;
-    // Machine-load ADMISSION for a pending-list pass row is taken HERE,
-    // synchronously and in the pass's order: the pass delivers its rows in
+    // Machine-load ADMISSION for a pending-list pass row is taken in the START
+    // closure: `deliver_launch` runs it synchronously, and only on its
+    // `Started` arm, so it is still in the pass's order, while a duplicate
+    // (in flight, running, ack-spooled or recently ended) takes no live
+    // reading and records no pressure stop. The pass delivers its rows in
     // coord's precedence order, and only an admission taken in that order —
     // reserving its projected-cost unit before the next row is judged — lets
     // the lowest rank win the headroom (plan
     // `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
     // Phase 4). A live WS frame has no order to keep, so it is NOT admitted
     // here: the WS pump must not run the load reads inline, and its task admits
-    // itself, as it always has. A duplicate delivery's admission is dropped
-    // unused, which releases its unit.
-    let pre_admission = (delivery == LaunchDelivery::PendingReplay).then(|| {
-        admit_launch(
-            &live_terminal_predicate(),
-            &crate::resource_guard::AdmissionReading::live,
-        )
-    });
+    // itself, as it always has.
     let outcome = deliver_launch(payload, delivery, ack_spooled, move |payload, stop| {
+        let pre_admission = (delivery == LaunchDelivery::PendingReplay).then(|| {
+            admit_launch(
+                &live_terminal_predicate(),
+                &crate::resource_guard::AdmissionReading::live,
+            )
+        });
         start_launch_task(payload, stop, pre_admission)
     });
     if outcome == LaunchDeliveryOutcome::Running {
@@ -7197,13 +7199,16 @@ impl ReplayTrigger {
 /// backstop's wedge decision reads a long pass that is still stepping as
 /// slow, not stuck.
 ///
-/// **Accepted residuals, stated** (review of Phase 4, findings A4 and A7):
+/// **Accepted residuals, stated** (review of Phase 4):
 /// - A4: a launch's admission is decided on the readings at DELIVERY, then
 ///   acted on after the task's boot-read and drain-authorization awaits, so
 ///   the reading it rests on can be stale by then. The unit it reserved is
 ///   what keeps a burst bounded meanwhile; a launch held through a drain drops
 ///   its delivery-time admission and re-admits when the hold lifts.
-/// - A7: the `DeferredLaunch` pressure observation is recorded where
+/// - A7: pulled launch rows are replayed some time after their fetch, so a row
+///   can have changed on coord by then; the `already_refused` / superseded
+///   handling of the launch acks covers it.
+/// - The `DeferredLaunch` pressure observation is recorded where
 ///   [`admit_launch`] refuses, at admission, so it is written even when the
 ///   registry authorization then refuses the same launch and that refusal is
 ///   the one reported to coord.
@@ -8793,15 +8798,8 @@ async fn run_gate_continuation_inner(
     // predicate (and Step 0's) in `admit_continuation_in_order`, and took no
     // admission when either holds; the check here is still the one that
     // defers, so the row is left pending exactly as before.
-    let runtime_age = continuation_runtime_age();
-    if !matches!(consume_target, ConsumeTarget::None)
-        && presentation_runtime_verdict(
-            &payload.presentation,
-            crate::tauri_app_handle::runtime_ready(),
-            runtime_age,
-            presentation_boot_grace(),
-        ) == PresentationRuntime::Booting
-    {
+    if continuation_runtime_booting(&payload.presentation, consume_target) {
+        let runtime_age = continuation_runtime_age();
         // Log-only, deliberately NO `continuation-deferred` stamp: that stamp is
         // rate-limited to one per gate per hour (`should_post_deferred_stamp`),
         // so a boot-minute stamp would mask the next real reason (a
@@ -25973,21 +25971,41 @@ mod tests {
             .find("admit_continuation(payload)")
             .expect("admits");
         assert!(device < admit && booting < admit);
-        // A pass row's launch is admitted before `deliver_launch` starts its
-        // task; a live frame is not (the WS pump runs no load reads inline).
+        // A pass row's launch is admitted INSIDE `deliver_launch`'s start
+        // closure (synchronous, `Started` arm only), so a duplicate row takes
+        // no admission; a live frame is not admitted up front at all.
         let run = replay_prod_fn_body(prod, "fn spawn_run_task(");
-        let admit = run.find("admit_launch(").expect("a pass row is admitted");
         let deliver = run.find("deliver_launch(").expect("delivered");
+        let admit = run.find("admit_launch(").expect("a pass row is admitted");
+        let start = run
+            .find("start_launch_task(payload, stop, pre_admission)")
+            .expect("the closure starts the task");
         assert!(
-            admit < deliver,
-            "a pass row is admitted before its task starts"
+            deliver < admit && admit < start,
+            "the admission sits in the start closure, not before the duplicate gate"
         );
         let gate = run
             .get(..admit)
             .expect("char boundary")
             .rfind("(delivery == LaunchDelivery::PendingReplay).then(")
             .expect("only a pass row is admitted up front");
-        assert!(gate < admit);
+        assert!(deliver < gate && gate < admit);
+        // The start closure runs only on `deliver_launch`'s `Started` arm.
+        let gate_fn = replay_prod_fn_body(prod, "fn deliver_launch<S>(");
+        assert_eq!(
+            gate_fn.matches("start(payload, registration);").count(),
+            1,
+            "the closure runs on exactly one arm"
+        );
+        let started = gate_fn
+            .find("start(payload, registration);")
+            .expect("started");
+        assert!(gate_fn
+            .get(started..)
+            .expect("char boundary")
+            .trim_start_matches("start(payload, registration);")
+            .trim_start()
+            .starts_with("LaunchDeliveryOutcome::Started"));
         let live = replay_prod_fn_body(prod, "fn spawn_live_launch(");
         assert!(
             !live.contains("admit_launch("),
