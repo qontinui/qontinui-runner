@@ -2404,3 +2404,49 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
          bare `pnpm audit` line, or delete it: {non_failing_audits:?}"
     );
 }
+
+/// Plan `2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer`
+/// D2(a): `CI-integrity guard policy` needs only bash, git, python3 and
+/// PyYAML, so it runs directly after `extract_repos Python port agrees on the
+/// shared cases`, the step whose comment sets that convention. Per the plan, a
+/// red candidate holds the lane until its first red is reported, so a step
+/// that compiles nothing must not wait behind the Rust and Tauri builds to
+/// report. The step keeps its ubuntu-only `if:` and its two commands.
+#[test]
+fn the_ci_integrity_guard_runs_right_after_checkout() {
+    const GUARD: &str = "CI-integrity guard policy";
+    const EXTRACT: &str = "extract_repos Python port agrees on the shared cases";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    assert_eq!(
+        position(&steps, GUARD),
+        position(&steps, EXTRACT) + 1,
+        "`{GUARD}` must directly follow `{EXTRACT}`"
+    );
+    assert!(
+        position(&steps, GUARD) < position(&steps, "Setup Rust"),
+        "`{GUARD}` must run before `Setup Rust` and everything that compiles"
+    );
+    let guard = find_step(&steps, GUARD);
+    assert_eq!(
+        guard.get("if").and_then(|v| v.as_str()),
+        Some("matrix.platform == 'ubuntu-22.04'"),
+        "`{GUARD}` stays ubuntu-only (the shared step list also runs on Windows)"
+    );
+    let body = run_body(guard, GUARD);
+    for line in [
+        "bash scripts/tests/ci-integrity/run-scenarios.sh",
+        "python3 scripts/tests/ci-integrity/test-surface.py",
+    ] {
+        assert!(body.contains(line), "`{GUARD}` must still run `{line}`");
+    }
+    // Running ahead of the self-hosted package check, the guard names a host
+    // without PyYAML itself, before its scenarios fail on the import.
+    const PROBE: &str = "python3 -c 'import yaml'";
+    let probe_at = body.find(PROBE);
+    let scenarios_at = body.find("bash scripts/tests/ci-integrity/run-scenarios.sh");
+    assert!(
+        matches!((probe_at, scenarios_at), (Some(p), Some(s)) if p < s),
+        "`{GUARD}` must probe `{PROBE}` before it runs its scenarios"
+    );
+}
