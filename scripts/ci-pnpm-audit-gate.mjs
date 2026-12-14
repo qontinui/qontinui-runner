@@ -916,11 +916,12 @@ export function resolveBase(ctx, git, log = () => {}) {
 
 /**
  * Bounds on the gate's child processes, so a hang ends the gate's own run
- * (exit 1 or 2, never a pass): each git call at most GIT_TIMEOUT_MS, each
- * audit attempt at most AUDIT_TIMEOUT_MS (a real audit of this repo took
- * about 4 s locally, pnpm's start-up included, and pnpm 10.33.2's own
- * fetch-timeout defaults to 60 s). A timed-out audit is unreadable
- * and retried once, after AUDIT_RETRY_DELAY_MS. The job's timeout-minutes
+ * with no verdict (exit 1, never a pass): each git call at most
+ * GIT_TIMEOUT_MS, each audit attempt at most AUDIT_TIMEOUT_MS (a real audit
+ * of this repo took about 4 s locally, pnpm's start-up included, and pnpm
+ * 10.33.2's own fetch-timeout defaults to 60 s). A git call killed at its
+ * bound throws, whichever git operation it was; a timed-out audit is
+ * unreadable and retried once, after AUDIT_RETRY_DELAY_MS. The job's timeout-minutes
  * stays the outer bound (see ci.yml); a kill there is red as well.
  */
 const GIT_TIMEOUT_MS = 3 * 60 * 1000;
@@ -981,7 +982,14 @@ export function gitReadFile(rev, path, spawn = spawnSync) {
 
 /** resolveBase's git operations, every one through gitRun. `spawn` is injectable for tests. */
 export function makeRealGit(spawn = spawnSync) {
-  const run = (args, opts = {}) => gitRun(args, opts, spawn);
+  // A git that did not run (killed at its timeout, say) is not a negative
+  // answer: it throws, so the run ends with no verdict instead of falling
+  // back to a weaker BASE.
+  const run = (args, opts = {}) => {
+    const r = gitRun(args, opts, spawn);
+    if (r.error) throw new Error(`git ${args[0]} failed: ${gitFailure(r)}`);
+    return r;
+  };
   const git = {
     revParse: (rev) => gitResolveRev(rev, spawn),
     isShallow: () => run(["rev-parse", "--is-shallow-repository"]).stdout.trim() === "true",
@@ -1009,7 +1017,6 @@ export function makeRealGit(spawn = spawnSync) {
   return git;
 }
 
-const realGit = makeRealGit();
 
 /**
  * The audit child's environment: the parent's, minus every npm_config_*
@@ -1026,10 +1033,10 @@ export function auditEnv(parentEnv, scratch) {
   return env;
 }
 
-/** Audit `files` (name -> content) with pnpm in a fresh temp dir. `spawn` is injectable for tests. */
-export function pnpmAudit(files, spawn = spawnSync) {
+/** Audit `files` (name -> content) with pnpm in a fresh temp dir. `spawn` and `env` are injectable for tests. */
+export function pnpmAudit(files, spawn = spawnSync, env = process.env) {
   // $RUNNER_TEMP in CI: a fresh directory no unrelated pnpm-workspace.yaml sits above.
-  const root = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), "pnpm-audit-gate-"));
+  const root = mkdtempSync(join(env.RUNNER_TEMP || tmpdir(), "pnpm-audit-gate-"));
   try {
     const dir = join(root, "tree");
     mkdirSync(dir);
@@ -1037,7 +1044,7 @@ export function pnpmAudit(files, spawn = spawnSync) {
     writeFileSync(join(root, "empty-npmrc"), "");
     for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
     // No --prod: every scope is gated (plan PR B, re-decided 2026-12-05).
-    const res = spawn("pnpm", ["audit", "--json", "--ignore-workspace", `--registry=${AUDIT_REGISTRY}`], auditSpawnOptions(dir, auditEnv(process.env, root)));
+    const res = spawn("pnpm", ["audit", "--json", "--ignore-workspace", `--registry=${AUDIT_REGISTRY}`], auditSpawnOptions(dir, auditEnv(env, root)));
     return { stdout: res.stdout, stderr: res.stderr, error: res.error };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1056,11 +1063,13 @@ export function escapeAnnotation(line) {
 }
 
 /**
- * The CLI. The second argument overrides its real dependencies, for tests:
- * `git` (resolveBase's operations), `makeDeps` (runGate's), `env` (the
- * process environment) and `write` (stdout).
+ * The CLI. It builds its git and runGate dependencies itself, from four
+ * primitives the second argument replaces for tests: `spawn` (every git and
+ * pnpm child), `sleep` (the retry pause), `env` (the process environment) and
+ * `write` (stdout).
  */
-export function main(argv, { git = realGit, makeDeps = realDeps, env = process.env, write = (t) => process.stdout.write(t) } = {}) {
+export function main(argv, { spawn = spawnSync, sleep = sleepMs, env = process.env, write = (t) => process.stdout.write(t) } = {}) {
+  const git = makeRealGit(spawn);
   // Every line goes out through logLine(): the boundary that keeps a value
   // inside a line (a JSON parse error quoting the waivers file, a pnpm error)
   // from forming a workflow-command line of its own.
@@ -1097,7 +1106,7 @@ export function main(argv, { git = realGit, makeDeps = realDeps, env = process.e
       }
       say(`pnpm-audit-gate: BASE=${base} (local merge-base of ${values.head} with origin/main, not fetched)`);
     }
-    result = runGate({ base, head: values.head, ...makeDeps(say) });
+    result = runGate({ base, head: values.head, ...realDeps(say, { sleep, spawn, env }) });
   } catch (e) {
     const code = exitForError(e);
     say(escapeAnnotation(`::error title=pnpm audit gate::${e.message}`));
@@ -1110,9 +1119,15 @@ export function main(argv, { git = realGit, makeDeps = realDeps, env = process.e
   return result.exitCode;
 }
 
-/** runGate's real dependencies (everything but base and head). `sleep` is injectable for tests. */
-export function realDeps(log, sleep = sleepMs) {
-  return { resolveRev: gitResolveRev, readFile: gitReadFile, audit: pnpmAudit, log, pause: () => sleep(AUDIT_RETRY_DELAY_MS) };
+/** runGate's real dependencies (everything but base and head), over `sleep`, `spawn` and `env`. */
+export function realDeps(log, { sleep = sleepMs, spawn = spawnSync, env = process.env } = {}) {
+  return {
+    resolveRev: (rev) => gitResolveRev(rev, spawn),
+    readFile: (rev, path) => gitReadFile(rev, path, spawn),
+    audit: (files) => pnpmAudit(files, spawn, env),
+    log,
+    pause: () => sleep(AUDIT_RETRY_DELAY_MS),
+  };
 }
 
 function writeSummary(lines, env) {
