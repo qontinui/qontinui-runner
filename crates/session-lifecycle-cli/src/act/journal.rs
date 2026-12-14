@@ -68,7 +68,7 @@ impl std::fmt::Display for JournalError {
             JournalError::Corrupt { line, why } => {
                 write!(f, "journal corrupt at line {line}: {why}")
             }
-            JournalError::Unsafe(e) => write!(f, "journal path refused: {e}"),
+            JournalError::Unsafe(e) => write!(f, "path refused: {e}"),
         }
     }
 }
@@ -270,8 +270,13 @@ fn lock_exclusive(f: &File) -> Result<(), JournalError> {
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
+    if dir.as_os_str().is_empty() {
         return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(m) => return judge_existing_dir(dir, &m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -281,6 +286,41 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
         b.mode(0o700);
     }
     b.create(dir)?;
+    // A recursive create answers Ok for a leaf that appeared meanwhile (a
+    // planted link to a dir among them), so judge what is there now.
+    judge_existing_dir(dir, &fs::symlink_metadata(dir)?)
+}
+
+/// An existing state directory must be a real directory (never a link to
+/// one) and, on unix, owned by this user with no group or other write bit,
+/// because the files inside it are opened by name.
+fn judge_existing_dir(dir: &Path, m: &fs::Metadata) -> Result<(), JournalError> {
+    if !m.file_type().is_dir() {
+        return Err(JournalError::Unsafe(format!(
+            "{} is not a real directory (a link or a file)",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if m.uid() != me {
+            return Err(JournalError::Unsafe(format!(
+                "{} is owned by uid {}, not this user ({me})",
+                dir.display(),
+                m.uid()
+            )));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(JournalError::Unsafe(format!(
+                "{} is group- or other-writable (mode {:o})",
+                dir.display(),
+                m.mode() & 0o7777
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -339,7 +379,9 @@ pub(crate) mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        fs::create_dir_all(&d).expect("tmp dir");
+        // Private, as a real state dir must be: under a 0002 umask a plain
+        // `create_dir_all` leaves it group-writable and the journal refuses it.
+        create_private_dir(&d).expect("tmp dir");
         d
     }
 
@@ -467,6 +509,26 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_state_dir_that_is_a_link_or_writable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("dirjudge");
+        let real = base.join("real");
+        fs::create_dir(&real).expect("mkdir");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(
+            matches!(create_private_dir(&link), Err(JournalError::Unsafe(_))),
+            "a link to a dir"
+        );
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(create_private_dir(&real).is_err(), "world-writable");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(create_private_dir(&real).is_ok(), "a private dir");
+        assert!(create_private_dir(&base.join("new/sub")).is_ok(), "created");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_file_is_owner_only_and_a_symlink_is_refused() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let d = tmp("perm");
@@ -485,7 +547,7 @@ pub(crate) mod tests {
         let victim = d.join("victim");
         fs::write(&victim, "").expect("victim");
         let k = Journal::at(&d.join("sub2"), "dev-1").expect("journal");
-        fs::create_dir_all(d.join("sub2")).expect("dir");
+        create_private_dir(&d.join("sub2")).expect("dir");
         symlink(&victim, k.path()).expect("link");
         assert!(matches!(
             k.append(1, "a", "o", None, None, json!({})),
