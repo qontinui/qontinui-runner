@@ -347,10 +347,8 @@ mod tests {
         out
     }
 
-    /// A file's non-comment lines, joined — so a needle quoted in a comment
-    /// does not count as wiring.
-    /// Whether a manifest's non-comment text has a `[lints]` table whose
-    /// first key is `workspace = true` (the only spelling that inherits the
+    /// Whether a manifest's non-comment text has a `[lints]` table with the
+    /// key `workspace = true` (the only spelling that inherits the
     /// workspace table; any other key there would be refused by cargo).
     fn lints_table_opts_into_workspace(manifest_code: &str) -> bool {
         let mut in_lints = false;
@@ -382,6 +380,8 @@ mod tests {
         ));
     }
 
+    /// A file's non-comment lines, joined — so a needle quoted in a comment
+    /// does not count as wiring.
     fn code_lines(root: &Path, rel: &str) -> String {
         let text = std::fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("{rel} — a gate's wiring lives there: {e}"));

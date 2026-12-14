@@ -199,6 +199,7 @@ fn mock_cli_path() -> String {
         .into_owned()
 }
 
+/// Spawn the mock CLI and return (child, stdin writer, stdout reader).
 fn spawn_mock_cli(
     extra_args: &[&str],
 ) -> (
