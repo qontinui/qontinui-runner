@@ -2449,7 +2449,7 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         );
         let at = position(&fe_steps, name);
         assert!(
-            last.map_or(true, |l| at > l),
+            last.is_none_or(|l| at > l),
             "`frontend-tests` must run lint, effect fixture, build, vitest in that order"
         );
         last = Some(at);
@@ -2548,10 +2548,23 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     // of the job writes to $GITHUB_ENV or $GITHUB_PATH.
     assert_eq!(
         sorted_keys(gate),
-        ["env", "name", "run"],
-        "`{GATE}` must carry only `name`, `env` and `run` (a `shell:`, \
-         `continue-on-error` or `if:` changes what its status means)"
+        ["env", "if", "name", "run"],
+        "`{GATE}` must carry only `name`, `if`, `env` and `run` (a `shell:` or \
+         `continue-on-error` changes what its status means)"
     );
+    // The npm half of the job runs even when `cargo audit` above it is red,
+    // so a Rust advisory can never skip the npm verdict; `!cancelled()` and
+    // nothing looser, so the steps still stop on a cancel.
+    for name in ["Setup Node.js", "Setup pnpm", GATE] {
+        assert_eq!(
+            find_step(&security, name)
+                .get("if")
+                .and_then(|v| v.as_str()),
+            Some("${{ !cancelled() }}"),
+            "`{name}` must carry exactly `if: ${{{{ !cancelled() }}}}`, so a red \
+             `cargo audit` does not skip the npm verdict"
+        );
+    }
     let expected_env: serde_yaml::Value = serde_yaml::from_str(
         "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n\
          PUSH_BEFORE: ${{ github.event.before }}\n",
@@ -2583,10 +2596,6 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
         gate.get("continue-on-error").is_none(),
         "`{GATE}` must not carry `continue-on-error`; a gate that cannot fail the \
          job is zero evidence"
-    );
-    assert!(
-        gate.get("if").is_none(),
-        "`{GATE}` must run on every `security` run; an `if:` would let it skip"
     );
     assert!(
         doc["jobs"]["security"].get("continue-on-error").is_none(),

@@ -612,7 +612,7 @@ If a rule fires unexpectedly — e.g. a `.github/workflows/*.yml` job was rename
 
 - [ ] Local build / test passed on whatever platform you're authoring on (`pnpm install && pnpm run lint && pnpm run build`, `cargo fmt -- --check`, `cargo clippy -- -D warnings`, `cargo check`, relevant `cargo test`)
 - [ ] `ci.yml` `test` matrix green on each platform leg, OR red leg has a tracked exemption per "Platform escape valve" linked in the PR description
-- [ ] `ci.yml` `security` job green (cargo-audit, plus the pnpm audit gate: no high/critical advisory introduced by your change, none older than 7 days unwaived)
+- [ ] `ci.yml` `security` job green (cargo-audit, plus the pnpm audit gate: no high/critical advisory introduced by your change, none older than 7 days unwaived). The pnpm audit gate runs even when cargo-audit is red, so a red `security` job is `confirmed-not-yours` only when the `pnpm audit gate` step itself passed
 - [ ] `forbid-runner-schema.yml` green
 - [ ] `schema-pg-sql-fresh.yml` green if it ran (or didn't run because no paths matched)
 - [ ] Any new red compared against current `main` and either confirmed-not-yours-with-link or fixed
