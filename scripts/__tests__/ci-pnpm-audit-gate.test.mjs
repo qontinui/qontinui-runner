@@ -35,6 +35,7 @@ import {
   logLine,
   main,
   makeRealGit,
+  primitives,
   parseAudit,
   parseWaivers,
   pnpmAudit,
@@ -1363,4 +1364,22 @@ test("a git killed by a signal (no spawn error) throws from every operation, rev
   ]) {
     assert.throws(call, /killed by SIGKILL/, name);
   }
+});
+
+test("primitives() defaults to the production spawn, sleep, env and stdout, and keeps what it is given", () => {
+  const p = primitives();
+  assert.equal(p.spawn, spawnSync);
+  assert.equal(p.sleep, sleepMs);
+  assert.equal(p.env, process.env);
+  const writes = [];
+  const realWrite = process.stdout.write;
+  process.stdout.write = (t) => (writes.push(String(t)), true);
+  try {
+    p.write("x\n");
+  } finally {
+    process.stdout.write = realWrite;
+  }
+  assert.deepEqual(writes, ["x\n"]);
+  const given = { spawn: () => {}, sleep: () => {}, env: {}, write: () => {} };
+  assert.deepEqual(primitives(given), given);
 });
