@@ -186,9 +186,7 @@ fn skip_to_item(mut s: &str) -> (usize, &str) {
             }
         } else if s.starts_with("#[") {
             match s.strip_prefix('#').and_then(split_bracket) {
-                Some((_, after)) => s
-                    .split_at_checked(s.len() - after.len())
-                    .unwrap_or((s, "")),
+                Some((_, after)) => s.split_at_checked(s.len() - after.len()).unwrap_or((s, "")),
                 None => (s, ""),
             }
         } else {
