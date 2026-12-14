@@ -40,6 +40,7 @@ import {
   pnpmAudit,
   printable,
   realDeps,
+  sleepMs,
   resolveBase,
   runGate,
   summaryBlock,
@@ -1339,4 +1340,27 @@ test("main(): run locally with no --base it takes the merge-base with origin/mai
   assert.equal(r.code, EXIT.pass, r.out);
   assert.match(r.out, new RegExp(`BASE=${mergeSha} \\(local merge-base of HEAD with origin/main, not fetched\\)`));
   assertAllBounded(repo.calls);
+});
+
+test("sleepMs() blocks for the time it is given", () => {
+  const t0 = performance.now();
+  sleepMs(60);
+  assert.ok(performance.now() - t0 >= 55, `slept ${performance.now() - t0} ms`);
+});
+
+test("a git killed by a signal (no spawn error) throws from every operation, rev-parse and file reads included", () => {
+  const signalled = () => ({ status: null, signal: "SIGKILL", stdout: "" });
+  const git = makeRealGit(spawnSpy(signalled).spawn);
+  const sha = "a".repeat(40);
+  for (const [name, call] of [
+    ["mergeBase", () => git.mergeBase("HEAD", "origin/main")],
+    ["isAncestor", () => git.isAncestor(sha, "HEAD")],
+    ["isShallow", () => git.isShallow()],
+    ["fetch", () => git.fetch([sha], { depth: 1 })],
+    ["revParse", () => git.revParse("HEAD")],
+    ["gitResolveRev", () => gitResolveRev("HEAD", spawnSpy(signalled).spawn)],
+    ["gitReadFile", () => gitReadFile("BASE", "pnpm-lock.yaml", spawnSpy(signalled).spawn)],
+  ]) {
+    assert.throws(call, /killed by SIGKILL/, name);
+  }
 });

@@ -945,7 +945,7 @@ export function auditSpawnOptions(dir, env) {
 }
 
 /** Block the (single-threaded, synchronous) gate for `ms`. */
-function sleepMs(ms) {
+export function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
@@ -955,14 +955,16 @@ export function gitRun(args, opts = {}, spawn = spawnSync) {
 }
 
 function gitFailure(r) {
-  return r.error ? String(r.error.message ?? r.error) : `exit ${r.status}: ${printable(String(r.stderr ?? "").trim(), 400)}`;
+  if (r.error) return String(r.error.message ?? r.error);
+  if (r.signal) return `killed by ${r.signal}`;
+  return `exit ${r.status}: ${printable(String(r.stderr ?? "").trim(), 400)}`;
 }
 
 /** The commit `rev` names, or null when it names none. `spawn` is injectable for tests. */
 export function gitResolveRev(rev, spawn = spawnSync) {
   const r = gitRun(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], {}, spawn);
-  // A git that did not run (a timeout, say) is not "no such revision".
-  if (r.error) throw new Error(`git rev-parse ${rev} failed: ${gitFailure(r)}`);
+  // A git that did not run, or was killed (a timeout, say), is not "no such revision".
+  if (r.error || r.signal) throw new Error(`git rev-parse ${rev} failed: ${gitFailure(r)}`);
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
@@ -982,12 +984,12 @@ export function gitReadFile(rev, path, spawn = spawnSync) {
 
 /** resolveBase's git operations, every one through gitRun. `spawn` is injectable for tests. */
 export function makeRealGit(spawn = spawnSync) {
-  // A git that did not run (killed at its timeout, say) is not a negative
-  // answer: it throws, so the run ends with no verdict instead of falling
-  // back to a weaker BASE.
+  // A git that did not run or was killed (at its timeout, or by any other
+  // signal) is not a negative answer: it throws, so the run ends with no
+  // verdict instead of falling back to a weaker BASE.
   const run = (args, opts = {}) => {
     const r = gitRun(args, opts, spawn);
-    if (r.error) throw new Error(`git ${args[0]} failed: ${gitFailure(r)}`);
+    if (r.error || r.signal) throw new Error(`git ${args[0]} failed: ${gitFailure(r)}`);
     return r;
   };
   const git = {
