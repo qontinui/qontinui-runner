@@ -92,36 +92,94 @@ pub fn inline_test_modules(text: &str) -> Vec<(usize, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some(rest) = line.trim_start().strip_prefix(TEST_ATTR) else {
+        let Some(after_attr) = test_cfg_attr_rest(line.trim_start()) else {
             continue;
         };
         // The item the attribute applies to: the first text after it that is
-        // not blank, a comment or another attribute.
-        let mut j = i;
-        let mut item = rest.trim();
-        loop {
-            if item.starts_with("#[") {
-                item = item.split_once(']').map_or("", |(_, after)| after).trim();
-                continue;
-            }
-            if !item.is_empty() && !item.starts_with("//") {
-                break;
-            }
-            j += 1;
-            match lines.get(j) {
-                Some(next) => item = next.trim(),
-                None => break,
-            }
+        // not blank, a `//` or `/* */` comment, or another attribute (which
+        // may span several lines). Bounded so a malformed file cannot run on.
+        let window_end = (i + 1 + ITEM_SEARCH_LINES).min(lines.len());
+        let mut rest = after_attr.to_string();
+        for next in &lines[i + 1..window_end] {
+            rest.push('\n');
+            rest.push_str(next);
         }
-        if let Some(name) = inline_mod_name(item) {
-            out.push((j + 1, name.to_string()));
+        let (skipped_newlines, item) = skip_to_item(&rest);
+        if let Some(name) = inline_mod_name(item.lines().next().unwrap_or("").trim()) {
+            out.push((i + skipped_newlines + 1, name.to_string()));
         }
     }
     out
 }
 
-/// The in-file test attribute [`inline_test_modules`] keys on.
-const TEST_ATTR: &str = "#[cfg(test)]";
+/// How many lines after a test attribute [`inline_test_modules`] looks for
+/// the item it applies to.
+const ITEM_SEARCH_LINES: usize = 64;
+
+/// The text after a test-gating `#[cfg(..)]` at the start of `line`, or `None`.
+/// `#[cfg(test)]` and any `#[cfg(..)]` naming `test` as a word count, except a
+/// negated `not(test)` (which is production code).
+fn test_cfg_attr_rest(line: &str) -> Option<&str> {
+    if !line.starts_with("#[cfg(") {
+        return None;
+    }
+    let (inner, after) = split_bracket(&line[1..])?;
+    let names_test = inner
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == "test");
+    let negated = inner.replace(' ', "").contains("not(test)");
+    (names_test && !negated).then_some(after)
+}
+
+/// For `s` starting with `[`, the text inside the matching `]` and the text
+/// after it; `None` when it is not closed.
+fn split_bracket(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (k, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((&s[1..k], &s[k + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Skip blanks, comments and attributes at the start of `s`; returns how many
+/// newlines were skipped and the remaining text.
+fn skip_to_item(mut s: &str) -> (usize, &str) {
+    let mut newlines = 0;
+    loop {
+        let trimmed = s.trim_start();
+        newlines += s[..s.len() - trimmed.len()].matches('\n').count();
+        s = trimmed;
+        let (consumed, rest) = if s.starts_with("//") {
+            match s.find('\n') {
+                Some(k) => (&s[..k], &s[k..]),
+                None => (s, ""),
+            }
+        } else if s.starts_with("/*") {
+            match s.find("*/") {
+                Some(k) => (&s[..k + 2], &s[k + 2..]),
+                None => (s, ""),
+            }
+        } else if s.starts_with("#[") {
+            match split_bracket(&s[1..]) {
+                Some((_, after)) => (&s[..s.len() - after.len()], after),
+                None => (s, ""),
+            }
+        } else {
+            return (newlines, s);
+        };
+        newlines += consumed.matches('\n').count();
+        s = rest;
+    }
+}
 
 /// `name` when `item` is `[pub[(..)]] mod name {…`, else `None`.
 fn inline_mod_name(item: &str) -> Option<&str> {
@@ -199,6 +257,25 @@ mod tests {
         );
         assert!(inline_test_modules("#[cfg(test)]\nmod tests;\n").is_empty());
         assert!(inline_test_modules("#[cfg(test)]\nmodule_fn {\n").is_empty());
+    }
+
+    /// Attribute layouts rustfmt produces, and test gates other than a bare
+    /// `cfg(test)`, still name an inline module; a negated gate does not.
+    #[test]
+    fn an_inline_test_module_behind_any_attribute_layout_is_found() {
+        let text =
+            "#[cfg(test)]\n#[allow(\n    clippy::a,\n    clippy::b,\n)]\nmod multi_line_attr {}\n\
+            #[cfg(test)]\n/* why\n   this */\nmod after_block_comment {}\n\
+            #[cfg(all(test, unix))]\nmod all_gate {}\n\
+            #[cfg(not(test))]\nmod production {}\n";
+        assert_eq!(
+            inline_test_modules(text),
+            vec![
+                (6, "multi_line_attr".to_string()),
+                (10, "after_block_comment".to_string()),
+                (12, "all_gate".to_string()),
+            ]
+        );
     }
 
     /// The hub files whose inline test modules have been moved out to sibling
