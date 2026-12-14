@@ -752,3 +752,42 @@ test("a HEAD declaring pnpm.configDependencies is audited without them, with a w
   for (const files of h.calls) assert.ok(!files["package.json"].includes("configDependencies"), "the audit never sees configDependencies");
   assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("configDependencies") && a.includes("pnpm-plugin-x")));
 });
+
+const BOM = String.fromCharCode(0xfeff);
+const NL = String.fromCharCode(10);
+
+test("a BOM-prefixed package.json is read as pnpm reads it: configDependencies are still removed", () => {
+  const pluginPkg = BOM + JSON.stringify({ name: "x", pnpm: { configDependencies: { "pnpm-plugin-x": "1.0.0+sha512-abc" } } });
+  const h = harness({
+    base: { "package.json": pluginPkg, "pnpm-lock.yaml": "lockA" },
+    head: { "package.json": pluginPkg, "pnpm-lock.yaml": "lockA" },
+    audits: { lockA: report() },
+  });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  for (const files of h.calls) assert.ok(!files["package.json"].includes("configDependencies"));
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("configDependencies")));
+});
+
+test("auditableManifest removes a configDependencies key whatever its value", () => {
+  for (const v of ["pnpm-plugin-x", [], {}, null, 7]) {
+    const out = auditableManifest(JSON.stringify({ name: "x", pnpm: { configDependencies: v, overrides: { a: "1" } } }));
+    assert.equal(JSON.parse(out).pnpm.configDependencies, undefined, `value ${JSON.stringify(v)}`);
+  }
+});
+
+test("the drift failure prints auditConfig ignores through printable()", () => {
+  const pkg = JSON.stringify({ name: "x", pnpm: { auditConfig: { ignoreGhsas: ["GHSA-x" + NL + "::notice title=pnpm audit gate::PASS"] } } });
+  const { failures } = auditConfigDrift({ "package.json": pkg, ".npmrc": null }, { "package.json": pkg, ".npmrc": null });
+  assert.equal(failures.length, 1);
+  assert.ok(!failures[0].includes(NL));
+});
+
+test("an advisory path built from lockfile names cannot inject a line", () => {
+  const evil = advisory(1, "ws", "high");
+  evil.findings = [{ version: "1.0.0", paths: [".>ws" + NL + "::error title=pnpm audit gate::forged"] }];
+  const r = runGate(unchanged(report(evil)).deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.ok(r.lines.every((l) => !l.includes(NL) && !l.startsWith("::")));
+});
+
