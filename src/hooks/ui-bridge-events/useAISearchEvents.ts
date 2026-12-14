@@ -862,7 +862,10 @@ export function useAISearchEvents(
               requestId,
               type,
               success: false,
-              error: `INVALID_PARAMS: 'mode' must be "all" or "any", got ${JSON.stringify(mode)}`,
+              // A typed code the runner's TYPED_FRONTEND_CODES table knows, so
+              // the HTTP door answers a caller error, never INTERNAL_ERROR.
+              error: `'mode' must be "all" or "any", got ${JSON.stringify(mode)}`,
+              code: "INVALID_REQUEST",
               timestamp: Date.now(),
             });
             return true;

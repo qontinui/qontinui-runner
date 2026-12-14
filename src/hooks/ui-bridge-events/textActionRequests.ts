@@ -74,7 +74,7 @@ function parsePosition(
     ok: false,
     outcome: {
       success: false,
-      error: `'position' must be an object with finite numeric 'x' and 'y', got ${JSON.stringify(position)}`,
+      error: `'position' must be an object with finite numeric 'x' and 'y' (CSS px from the target's border-box top-left), got ${JSON.stringify(position)}`,
       code: "INVALID_PARAMS",
     },
   };
