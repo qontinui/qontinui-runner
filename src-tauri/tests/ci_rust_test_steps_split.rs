@@ -2527,20 +2527,37 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
         "`{GATE}` must not swallow a failure (a `||` fallback, an `if` or `set +e` \
          wrapper; the old step's `|| true` made it zero evidence): {body}"
     );
-    // The gate must be the body's LAST command: anything after it (`; true`,
-    // a trailing `exit 0` or `true` line) would replace its exit status.
-    let last_command = joined
+    // The gate must be the body's LAST command, run in the foreground and not
+    // piped: anything after it (`; true`, a trailing `exit 0` or `true` line)
+    // would replace its exit status, and so would a pipe (the step runs under
+    // `bash -e` with no pipefail, so `| tee` reports tee's status). The split is
+    // on the `&&` and `;` tokens, so a redirect such as `2>&1` survives it.
+    let last_line = joined
         .lines()
         .map(str::trim)
         .rev()
         .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .and_then(|l| l.rsplit([';', '&']).next())
+        .unwrap_or("");
+    let last_command = last_line
+        .rsplit("&&")
+        .next()
+        .and_then(|c| c.rsplit(';').next())
         .map(str::trim)
         .unwrap_or("");
     assert!(
-        last_command.starts_with("node scripts/ci-pnpm-audit-gate.mjs"),
-        "`{GATE}` must end with the gate itself, so its exit status is the step's; \
-         the last command is `{last_command}` in: {body}"
+        last_command.starts_with("node scripts/ci-pnpm-audit-gate.mjs")
+            && !last_command.contains('|')
+            && !last_command.ends_with('&'),
+        "`{GATE}` must end with the gate itself, in the foreground and unpiped, so its \
+         exit status is the step's; the last command is `{last_command}` in: {body}"
+    );
+    assert!(
+        !joined.split(['\n', ';', '&', '|']).any(|segment| {
+            let segment = segment.trim_start();
+            segment == "exit" || segment.starts_with("exit ") || segment.starts_with("trap ")
+        }),
+        "`{GATE}` must not `exit` or set a `trap` (either can end the step 0 \
+         whatever the gate says): {body}"
     );
     assert!(
         gate.get("continue-on-error").is_none(),

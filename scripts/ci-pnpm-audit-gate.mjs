@@ -115,7 +115,7 @@ export const WAIVERS_FILE = "scripts/pnpm-audit-waivers.json";
 export const AUDIT_REGISTRY = "https://registry.npmjs.org/";
 /**
  * Severities that are judged. An unrecognised or missing severity is judged too (it needs a human).
- * Defensive only: pnpm 10's `--json` report already drops any advisory whose severity is not
+ * Defensive only: pnpm 10.33.2's (the version ci.yml pins) `--json` report already drops any advisory whose severity is not
  * low, moderate, high or critical, so through pnpm only those four reach the gate.
  */
 export const IGNORED_SEVERITIES = new Set(["moderate", "low", "info"]);
@@ -138,9 +138,18 @@ const NPM_NAME_RE = /^(@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/i;
 const UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/g;
 const HAS_UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/;
 
-/** A waiver-file value as it may be printed: one line, no backticks, at most 120 characters. */
-export function printable(v) {
-  return String(v).replace(UNPRINTABLE_RE, "?").slice(0, 120);
+/**
+ * A PR-controlled value as it may be printed (a waiver field, a package.json
+ * value, an advisory path built from lockfile names): one line, no backticks,
+ * at most `max` characters.
+ */
+export function printable(v, max = 120) {
+  return String(v).replace(UNPRINTABLE_RE, "?").slice(0, max);
+}
+
+/** package.json text without a leading UTF-8 BOM, which pnpm strips before parsing and JSON.parse rejects. */
+function withoutBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
 export class AuditUnreadable extends Error {}
@@ -249,9 +258,10 @@ function bySeverity(a, b) {
 }
 
 function describe(a, extra = "") {
-  const shown = a.paths.slice(0, MAX_PATHS_SHOWN).join(", ") || "?";
+  // Paths and the module name come from lockfile names, so they are printed through printable().
+  const shown = a.paths.slice(0, MAX_PATHS_SHOWN).map((p) => printable(p, 400)).join(", ") || "?";
   const more = a.paths.length > MAX_PATHS_SHOWN ? ` (+${a.paths.length - MAX_PATHS_SHOWN} more)` : "";
-  return `  ${a.severity.padEnd(8)} ${a.advisoryId}  ${a.module}  vulnerable ${a.vulnerable}  patched ${a.patched}${extra}  path ${shown}${more}`;
+  return `  ${printable(a.severity).padEnd(8)} ${printable(a.advisoryId)}  ${printable(a.module, 214)}  vulnerable ${printable(a.vulnerable)}  patched ${printable(a.patched)}${extra}  path ${shown}${more}`;
 }
 
 const table = (rows, extra = () => "") => (rows.length ? rows.map((a) => describe(a, extra(a))) : ["  (none)"]);
@@ -500,14 +510,30 @@ export function printableKey(key) {
 }
 
 /** HEAD's `pnpm.configDependencies` names, or [] (none, or package.json unparseable). */
+/** Parse package.json text as pnpm reads it (a leading BOM stripped). Throws on invalid JSON. */
+function parseManifest(pkgText) {
+  return JSON.parse(withoutBom(pkgText));
+}
+
+/** Does this parsed package.json declare `pnpm.configDependencies` at all (whatever its value)? */
+function hasConfigDependencies(pkg) {
+  return (
+    pkg !== null && typeof pkg === "object" && pkg.pnpm !== null && typeof pkg.pnpm === "object" && Object.hasOwn(pkg.pnpm, "configDependencies")
+  );
+}
+
+/** HEAD's `pnpm.configDependencies` names: null when package.json declares none (or does not parse), else its keys. */
 function configDependencyNames(pkgText) {
-  if (pkgText === null || pkgText === undefined) return [];
+  if (pkgText === null || pkgText === undefined) return null;
+  let pkg;
   try {
-    const deps = JSON.parse(pkgText)?.pnpm?.configDependencies;
-    return deps && typeof deps === "object" ? Object.keys(deps) : [];
+    pkg = parseManifest(pkgText);
   } catch {
-    return [];
+    return null;
   }
+  if (!hasConfigDependencies(pkg)) return null;
+  const deps = pkg.pnpm.configDependencies;
+  return deps && typeof deps === "object" ? Object.keys(deps) : [String(deps)];
 }
 
 /**
@@ -516,12 +542,20 @@ function configDependencyNames(pkgText) {
  * packages and applies each pnpm-plugin's pnpmfile `updateConfig` hook, which
  * could lower the audit level, add ignores, or print a forged report.
  * pnpm 10.33.2 refuses `--ignore-pnpmfile` on `audit` ("Unknown option"), so
- * the copy is the only place to stop it. Text with nothing to remove (or that
- * does not parse) is returned unchanged, byte for byte.
+ * the copy is the only place to stop it. The text is parsed as pnpm parses it
+ * (a leading BOM stripped), and the key is removed whatever its value. Text
+ * with nothing to remove (or that does not parse) is returned unchanged, byte
+ * for byte.
  */
 export function auditableManifest(pkgText) {
-  if (!configDependencyNames(pkgText).length) return pkgText;
-  const pkg = JSON.parse(pkgText);
+  if (pkgText === null || pkgText === undefined) return pkgText;
+  let pkg;
+  try {
+    pkg = parseManifest(pkgText);
+  } catch {
+    return pkgText;
+  }
+  if (!hasConfigDependencies(pkg)) return pkgText;
   delete pkg.pnpm.configDependencies;
   return `${JSON.stringify(pkg, null, 2)}\n`;
 }
@@ -529,7 +563,7 @@ export function auditableManifest(pkgText) {
 function auditConfigOf(pkgText) {
   if (pkgText === null) return null;
   try {
-    return JSON.parse(pkgText)?.pnpm?.auditConfig ?? null;
+    return parseManifest(pkgText)?.pnpm?.auditConfig ?? null;
   } catch {
     return "<unparseable package.json>";
   }
@@ -552,14 +586,14 @@ export function auditConfigDrift(base, head) {
   if (headCfg && typeof headCfg === "object") {
     for (const k of ["ignoreGhsas", "ignoreCves"]) {
       if (Array.isArray(headCfg[k]) && headCfg[k].length) {
-        failures.push(`package.json pnpm.auditConfig.${k} is not empty (${headCfg[k].join(", ")}); use ${WAIVERS_FILE}, which expires`);
+        failures.push(`package.json pnpm.auditConfig.${k} is not empty (${headCfg[k].map((v) => printable(v)).join(", ")}); use ${WAIVERS_FILE}, which expires`);
       }
     }
   }
   const configDeps = configDependencyNames(head["package.json"]);
-  if (configDeps.length) {
+  if (configDeps !== null) {
     warnings.push(
-      `package.json pnpm.configDependencies (${configDeps.map(printable).join(", ")}) is removed from the audited copy: ` +
+      `package.json pnpm.configDependencies (${configDeps.map((v) => printable(v)).join(", ") || "empty"}) is removed from the audited copy: ` +
         "pnpm would install those packages and run their pnpmfile hooks inside the audit. Review the change on its own merits.",
     );
   }

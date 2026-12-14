@@ -3537,10 +3537,13 @@ jobs:
       # absent at BASE fails (skipped when package.json + pnpm-lock.yaml are
       # unchanged). (b) ABSOLUTE, always: an advisory at HEAD older than 7 days
       # fails unless scripts/pnpm-audit-waivers.json carries an unexpired
-      # waiver for it (expiry at most 30 days out; an expired or over-long
-      # waiver fails too). The 7-day grace keeps an advisory published
-      # overnight from redding an unchanged tree (#2501). An audit that cannot
-      # run fails as UNKNOWN; a pnpm.auditConfig ignore is refused as drift.
+      # waiver for it (expiry at most 30 days out; an over-long or malformed
+      # waiver fails, an expired one stops covering and only warns). The
+      # 7-day grace keeps an advisory published overnight from redding an
+      # unchanged tree (#2501). An audit that cannot run fails as UNKNOWN; a
+      # pnpm.auditConfig ignore is refused as drift, and pnpm.configDependencies
+      # is removed from the audited copy (a config dependency's pnpmfile could
+      # filter or forge the report).
       # The exit code names the arm (3 diff, 4 absolute, 5 both, 1 no verdict,
       # 2 BASE unresolved).
       # BASE (PR merge-base / trunk push `before` / merge-base with main for
