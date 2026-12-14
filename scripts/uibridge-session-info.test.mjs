@@ -2179,17 +2179,27 @@ function compareRow(element, field, expected, label) {
 async function ensurePanelOpen(zoneIndex) {
   const panelId = infoElementId("panel", zoneIndex);
   const triggerId = infoElementId("trigger", zoneIndex);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // OPEN means registered AND laid out, never registered alone: a runner build
+  // whose dropdown owns the panel's registration keeps a closed panel in the
+  // registry as a 0x0 `no-layout` element with no rows, and reading
+  // "registered" as "open" skipped the click and read a 404 for every row
+  // (finding 7ab419d9). An UNKNOWN layout is not open either.
+  const isOpen = async () => {
     const probe = await fetchElement(panelId);
-    if (probe.ok) return { ok: true, error: null };
+    if (!probe.ok) return { open: false, why: `${panelId} is not registered` };
+    const layout = layoutVerdict(probe.element);
+    return { open: layout.laidOut === true, why: layout.reason };
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if ((await isOpen()).open) return { ok: true, error: null };
     const click = await clickElement(triggerId);
     if (!click.ok) return { ok: false, error: `click ${triggerId}: ${click.error}` };
     await sleep(PANEL_SETTLE_MS);
   }
-  const probe = await fetchElement(panelId);
-  return probe.ok
+  const last = await isOpen();
+  return last.open
     ? { ok: true, error: null }
-    : { ok: false, error: `${panelId} did not appear after two clicks on ${triggerId}` };
+    : { ok: false, error: `${panelId} is not open after two clicks on ${triggerId}: ${last.why}` };
 }
 
 const T4B_WHAT = "the Tenant row's hover title names every bound tenant and the coord session row";

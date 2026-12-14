@@ -1451,18 +1451,33 @@ impl SessionsInfoResponse {
 ///
 /// The live registry spells "an operator renamed this" as the ABSENCE of the
 /// key, which [`crate::session::session_lifecycle_store::durable_name_source`]
-/// already resolves on the write side. Here we only interpret what is stored:
-/// `"derived"` is Claude Code's own auto-name, any other present value is
-/// operator-chosen, and ABSENT is honestly [`NAME_SOURCE_UNKNOWN`] — on the
-/// durable record `None` means "never observed", and reporting that as
-/// `"operator"` would invent a provenance (R2).
+/// already resolves on the write side. Here we only interpret what is stored,
+/// against the vocabulary Claude Code actually writes:
+///
+/// - `"derived"` (the cwd/branch-derived name) and `"auto"` (the AI-generated
+///   title, measured on Claude Code's session registry 2026-12-13) are both
+///   Claude's own naming → `"derived"`;
+/// - `"user"` (Claude Code's spelling of a `/rename`) and `"operator"` (the
+///   write side's resolution of an absent key) → `"operator"`;
+/// - any OTHER present value is a provenance this build does not know, and is
+///   reported [`NAME_SOURCE_UNKNOWN`] rather than guessed — reading every
+///   unknown value as operator-chosen is what made an `"auto"` title render as
+///   an operator rename;
+/// - ABSENT is honestly [`NAME_SOURCE_UNKNOWN`] — on the durable record `None`
+///   means "never observed", and reporting that as `"operator"` would invent a
+///   provenance (R2).
 fn wire_name_source(stored: Option<&str>) -> &'static str {
     match stored.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(NAME_SOURCE_DERIVED) => NAME_SOURCE_DERIVED,
-        Some(_) => NAME_SOURCE_OPERATOR,
-        None => NAME_SOURCE_UNKNOWN,
+        Some(NAME_SOURCE_DERIVED | CLAUDE_NAME_SOURCE_AUTO) => NAME_SOURCE_DERIVED,
+        Some(NAME_SOURCE_OPERATOR | CLAUDE_NAME_SOURCE_USER) => NAME_SOURCE_OPERATOR,
+        Some(_) | None => NAME_SOURCE_UNKNOWN,
     }
 }
+
+/// Claude Code's registry spelling of an AI-generated session title.
+const CLAUDE_NAME_SOURCE_AUTO: &str = "auto";
+/// Claude Code's registry spelling of an operator `/rename`.
+const CLAUDE_NAME_SOURCE_USER: &str = "user";
 
 /// Trim `Some("")` to `None` — a blank stored string is "not reported", never a
 /// value (the same normalization the store applies on write).
@@ -2603,7 +2618,10 @@ mod tests {
         for (raw, wire) in [
             (Some("user"), NAME_SOURCE_OPERATOR),
             (None, NAME_SOURCE_OPERATOR),
+            (Some("operator"), NAME_SOURCE_OPERATOR),
             (Some("derived"), NAME_SOURCE_DERIVED),
+            (Some("auto"), NAME_SOURCE_DERIVED),
+            (Some("something-new"), NAME_SOURCE_UNKNOWN),
         ] {
             let live = live_named(raw);
             let env =
