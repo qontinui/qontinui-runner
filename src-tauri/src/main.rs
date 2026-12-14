@@ -142,6 +142,10 @@ mod spawn_key_guard;
 // The runner upgrades itself: preflight, executor, rollback guard, probation
 // (plan 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, Phase 5).
 mod runner_upgrade;
+// Shared by the source-scanning guards. The lib owns it; re-bound here so the
+// bin's guards say `crate::source_lex::…` (`crate_roots_ratchet`).
+#[cfg(test)]
+pub(crate) use qontinui_runner_lib::source_lex;
 // `embedded_pg` lives in the LIB crate as of P4 (lib-side consumers need it).
 // Re-bound here as `pub(crate)` so every existing `crate::embedded_pg::...`
 // path in this binary - including mcp_api.rs's /health reporting - keeps
