@@ -64,6 +64,11 @@
 //! `POST /control/session-open` confirmation). Neither → nothing is relaunched:
 //! a pane with no known session (a plain shell) has nothing to resume. A
 //! session marked finished is not relaunched either — it said its work is done.
+//! Nor is a gate continuation (its record carries a gate): the pane's exit has
+//! already reported the gate `work_unreported` and freed its cap slot, and a
+//! relaunched pane would not be re-registered, so it would run outside the
+//! registry and over the cap, reporting to a gate coord already closed. coord
+//! re-delivers the continuation instead.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -206,6 +211,14 @@ pub enum NoRelaunch {
     InvalidSessionId,
     /// The session was marked finished.
     Finished,
+    /// The session is a gate continuation: its record carries a gate. The
+    /// pane's exit already reported the gate `work_unreported` and freed the
+    /// continuation's cap slot, and the restore would not re-register a
+    /// relaunched pane (`SessionLifecycleStore::adopt_restored_gate`), so a
+    /// relaunch would run it outside the registry, over the device's cap,
+    /// reporting to a gate coord already closed. coord re-delivers it instead
+    /// (review A3 on #3707).
+    GateContinuation,
 }
 
 /// Pick the session to relaunch for `terminal_id` (module docs, "Which
@@ -229,6 +242,9 @@ pub fn relaunch_target(
     }
     if rec.finished_at.is_some() {
         return Err(NoRelaunch::Finished);
+    }
+    if rec.gate_id.is_some() {
+        return Err(NoRelaunch::GateContinuation);
     }
     Ok(RelaunchTarget {
         session_id: rec.claude_session_id,
@@ -449,7 +465,7 @@ pub fn on_holder_lost(
             info!(
                 terminal_id,
                 ?why,
-                "holder relaunch: the lost holder's pane has no session to relaunch"
+                "holder relaunch: the lost holder's pane is not relaunched (`why` says why)"
             );
             return;
         }
@@ -600,6 +616,28 @@ mod tests {
         assert_eq!(
             relaunch_target(TERM, None, |_| None, Some(done)),
             Err(NoRelaunch::Finished)
+        );
+    }
+
+    /// Review A3 on #3707: a gate continuation is never relaunched — its exit
+    /// already reported the gate and freed its slot — whether it is found by
+    /// the reported id or as the confirmed record.
+    #[test]
+    fn holder_relaunch_a_gate_continuation_is_not_relaunched() {
+        let mut cont = open_record("cont", TERM);
+        cont.gate_id = Some("0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11".into());
+        assert_eq!(
+            relaunch_target(TERM, None, |_| None, Some(cont.clone())),
+            Err(NoRelaunch::GateContinuation)
+        );
+        assert_eq!(
+            relaunch_target(
+                TERM,
+                Some(&report("cont")),
+                |_| Some(cont.clone()),
+                Some(open_record("confirmed", TERM)),
+            ),
+            Err(NoRelaunch::GateContinuation)
         );
     }
 
