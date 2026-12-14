@@ -1245,7 +1245,10 @@ jobs:
       # Build the frontend before any cargo step. tauri::generate_context!()
       # in src-tauri/src/lib.rs reads tauri.conf.json at compile time and
       # panics if frontendDist (../dist) is missing — which broke `Clippy
-      # check`, `Run Rust tests`, and `Build Tauri app` on every platform.
+      # check`, `Run Rust tests`, and `Build Tauri app` on every platform
+      # (the windows Tauri build runs in `clippy-windows` since plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # Phase 6, which builds the frontend the same way).
       #
       # Windows runs `pnpm run build` (= `tsc && vite build`), which is that
       # leg's typecheck: the separate `Typecheck frontend code` step ran the
@@ -1332,7 +1335,10 @@ jobs:
       # `Unpoison ambient state` step below, so the poison covers exactly the
       # test step: `QONTINUI_SERVER_MODE=1` means "this runner has no webview
       # and must never be given one" (`webview_recovery::is_server_mode`), which
-      # the windows contract smoke's exe boot must not inherit.
+      # no later runner boot may inherit. (The windows contract smoke's exe
+      # boot, the one that motivated this, runs in `clippy-windows` since plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # Phase 6.)
       #
       # Until the companion PR lands this step makes `Run Rust tests` RED —
       # that red is the plan's Phase 0 inventory running on CI, and the merge
@@ -2883,6 +2889,12 @@ jobs:
           # `test` job's, and candidate/PR saves would otherwise add another
           # ~2.6 GB consumer to the 10 GB repo cache cap (the eviction problem
           # runner PR #792 fixes for the `test` job's cache).
+          # UNMEASURED since Phase 6 (below): this step's post-save now also
+          # sees the restored `test` dependencies and the Tauri debug build in
+          # target/, so a main save (on a key miss: a Cargo.lock or toolchain
+          # change, or eviction) can be gigabytes larger. Read this entry's size
+          # after the first such main save; if it grew, make this save-if false
+          # too or record the accepted size here.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # RESTORE-ONLY: the `test` job's dependency cache, for `Build Tauri app
@@ -2917,6 +2929,40 @@ jobs:
       # compiles lib.rs, so the frontend must be built first.
       - name: Build frontend
         run: pnpm run build
+
+      # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
+      # tested with no runner. ~1s and needs no exe, so it and the summary
+      # check below run BEFORE `Clippy check` and the Tauri build: a broken
+      # harness fails in the job's first minutes, not after ~1 h of compile,
+      # and a clippy or build red cannot skip it. The verdict
+      # library was fixed for Windows PowerShell 5.1 in #1460, which landed
+      # after this branch was first cut -- this rebuild picks that up.
+      - name: Contract-smoke effect-probe verdict (PS 5.1)
+        # `-NoProfile -ExecutionPolicy Bypass` (here and on the two smoke steps
+        # below). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
+        # but a Windows CLIENT host's default policy (Restricted) refuses `-File`.
+        # NoProfile: a self-hosted account persists between jobs, and a profile
+        # one job wrote must not run inside the next.
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
+        shell: bash
+
+      # Guards the smoke's own REPORTING before we trust a word of it. The
+      # summary once printed "193 pass / 193 total, 8 skip" + "fail=" on a run
+      # with a genuinely failing probe (runner#1008, job 92967302466): PS 5.1's
+      # scalar `Count` adapter does not cover PSCustomObject, so a Where-Object
+      # matching exactly ONE row yielded $null. Only the exit code told the
+      # truth, and the summary is the half a human reads.
+      #
+      # `powershell -File`, NOT `pwsh`, and deliberately so: the bug is specific
+      # to Windows PowerShell 5.1, which is the interpreter the smoke step below
+      # actually runs under. On pwsh 7 these assertions would pass against code
+      # that still breaks the real gate.
+      #
+      # Ordered BEFORE the smoke: it takes ~1s and needs no runner, so a broken
+      # harness fails here instead of after a full exe boot + 198 route probes.
+      - name: Contract-smoke summary invariants (PS 5.1)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-smoke-summary.ps1
+        shell: bash
 
       - name: Clippy check
         id: clippy
@@ -2994,38 +3040,6 @@ jobs:
             exit 1
           fi
           ls -l "$exe"
-        shell: bash
-
-      # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
-      # tested with no runner. ~1s, and a broken verdict should fail before a
-      # full exe boot, so it runs ahead of the smoke. The verdict
-      # library was fixed for Windows PowerShell 5.1 in #1460, which landed
-      # after this branch was first cut -- this rebuild picks that up.
-      - name: Contract-smoke effect-probe verdict (PS 5.1)
-        # `-NoProfile -ExecutionPolicy Bypass` (here and on the two smoke steps
-        # below). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
-        # but a Windows CLIENT host's default policy (Restricted) refuses `-File`.
-        # NoProfile: a self-hosted account persists between jobs, and a profile
-        # one job wrote must not run inside the next.
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
-        shell: bash
-
-      # Guards the smoke's own REPORTING before we trust a word of it. The
-      # summary once printed "193 pass / 193 total, 8 skip" + "fail=" on a run
-      # with a genuinely failing probe (runner#1008, job 92967302466): PS 5.1's
-      # scalar `Count` adapter does not cover PSCustomObject, so a Where-Object
-      # matching exactly ONE row yielded $null. Only the exit code told the
-      # truth, and the summary is the half a human reads.
-      #
-      # `powershell -File`, NOT `pwsh`, and deliberately so: the bug is specific
-      # to Windows PowerShell 5.1, which is the interpreter the smoke step below
-      # actually runs under. On pwsh 7 these assertions would pass against code
-      # that still breaks the real gate.
-      #
-      # Ordered BEFORE the smoke: it takes ~1s and needs no runner, so a broken
-      # harness fails here instead of after a full exe boot + 198 route probes.
-      - name: Contract-smoke summary invariants (PS 5.1)
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-smoke-summary.ps1
         shell: bash
 
       # SDK↔runner behavior-contract gate. Boots the just-built debug exe
