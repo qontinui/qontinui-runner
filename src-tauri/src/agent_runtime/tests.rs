@@ -137,8 +137,7 @@ async fn a_pending_list_slower_than_the_bound_is_a_body_read_failure_not_a_parse
     let client = reqwest::Client::new();
     let (head, tail) = (r#"{"pending":[],"#, r#""total":0}"#);
 
-    let url =
-        serve_in_two_parts("200 OK", head, tail, std::time::Duration::from_secs(30)).await;
+    let url = serve_in_two_parts("200 OK", head, tail, std::time::Duration::from_secs(30)).await;
     let err = super::fetch_pending_list::<super::PendingContinuationsResponse>(
         &client,
         &url,
@@ -151,8 +150,7 @@ async fn a_pending_list_slower_than_the_bound_is_a_body_read_failure_not_a_parse
     assert!(err.contains("timed out at the 3s bound"), "{err}");
     assert!(!err.contains("parse failed"), "{err}");
 
-    let url =
-        serve_in_two_parts("200 OK", head, tail, std::time::Duration::from_millis(600)).await;
+    let url = serve_in_two_parts("200 OK", head, tail, std::time::Duration::from_millis(600)).await;
     let body: super::PendingContinuationsResponse =
         super::fetch_pending_list(&client, &url, std::time::Duration::from_secs(60))
             .await
@@ -214,7 +212,7 @@ fn the_pending_list_replay_on_connect_is_spawned_not_awaited() {
 fn replay_prod_source() -> &'static str {
     let source = include_str!("../agent_runtime.rs");
     source
-        .split_once("#[cfg(test)]\nmod tests")
+        .split_once("#[cfg(test)]\nmod tests;")
         .expect("the test module marker")
         .0
 }
@@ -352,9 +350,7 @@ fn every_pending_list_trigger_goes_through_the_coalescer() {
     }
     let exit = replay_prod_fn_body(prod, "pub(crate) fn notify_continuation_terminal_exit(");
     assert!(
-        exit.contains(
-            "request_pending_replay(device_id, ReplayTrigger::CapacityFreed, handle)"
-        ),
+        exit.contains("request_pending_replay(device_id, ReplayTrigger::CapacityFreed, handle)"),
         "the capacity-freed trigger asks for a replay: {exit}"
     );
     assert!(!exit.contains("pending_list_pass("), "{exit}");
@@ -891,8 +887,7 @@ fn a_fallback_session_is_told_its_cwd_in_both_presentations() {
         "D:/w",
         None,
     );
-    let head =
-        super::compose_continuation_headless_full_prompt("do it", None, &[], "D:/w", None);
+    let head = super::compose_continuation_headless_full_prompt("do it", None, &[], "D:/w", None);
     assert_eq!(term, "RUNNER-CTX");
     assert_eq!(head, "do it");
 }
@@ -1079,8 +1074,7 @@ fn every_other_acquire_outcome_keeps_the_fallback() {
 #[test]
 fn only_a_failed_acquire_carries_a_note_cause() {
     use crate::agent_worktree::AllocateError;
-    let failed =
-        super::settle_continuation_acquire::<u8>(Err(AllocateError::Other("boom".into())));
+    let failed = super::settle_continuation_acquire::<u8>(Err(AllocateError::Other("boom".into())));
     assert_eq!(failed, super::ContinuationAcquire::Failed("boom".into()));
     assert_eq!(failed.because(), "worktree acquire failed: boom");
     assert!(super::settle_continuation_acquire::<u8>(Ok(None))
@@ -1153,10 +1147,8 @@ async fn continuation_terminal_create_off_worker_keeps_the_create_error_and_repo
     );
 
     let panicked: Result<(), String> =
-        crate::spawn_off_worker::run_terminal_create_off_worker(|| {
-            panic!("stand-in create panic")
-        })
-        .await;
+        crate::spawn_off_worker::run_terminal_create_off_worker(|| panic!("stand-in create panic"))
+            .await;
     let msg = panicked.expect_err("a panicked create must be an Err");
     assert!(
         msg.starts_with("terminal create task did not complete: "),
@@ -1926,12 +1918,8 @@ fn agent_identity_rejects_empty_and_whitespace() {
 #[test]
 fn agent_identity_env_overrides_placeholder_host() {
     // A cloud runner (host stub) names its owner via env.
-    let (n, e) = pick_autonomous_git_identity(
-        s("Fleet Owner"),
-        s("owner@qontinui.dev"),
-        s("x"),
-        s("x@x"),
-    );
+    let (n, e) =
+        pick_autonomous_git_identity(s("Fleet Owner"), s("owner@qontinui.dev"), s("x"), s("x@x"));
     assert_eq!(n, "Fleet Owner");
     assert_eq!(e, "owner@qontinui.dev");
 }
@@ -2572,9 +2560,7 @@ fn continuation_command_never_emits_both_system_prompt_flags() {
         let flags: Vec<usize> = cmd
             .iter()
             .enumerate()
-            .filter(|(_, a)| {
-                *a == "--append-system-prompt" || *a == "--append-system-prompt-file"
-            })
+            .filter(|(_, a)| *a == "--append-system-prompt" || *a == "--append-system-prompt-file")
             .map(|(i, _)| i)
             .collect();
         let term = cmd.iter().position(|a| a == "--").unwrap();
@@ -3491,8 +3477,8 @@ fn gate_continuation_parses_with_and_without_presentation() {
             "source": "gate_continuation",
         }),
     });
-    let p = parse_gate_continuation_payload(&no_pres)
-        .expect("payload without presentation must parse");
+    let p =
+        parse_gate_continuation_payload(&no_pres).expect("payload without presentation must parse");
     assert_eq!(
         p.presentation,
         Presentation::Terminal,
@@ -3514,8 +3500,8 @@ fn gate_continuation_parses_with_and_without_presentation() {
         "channel": format!("events.agent.spawn_requested.{device}"),
         "payload": serde_json::to_string(&inner).unwrap(),
     });
-    let p = parse_gate_continuation_payload(&with_pres)
-        .expect("payload with presentation must parse");
+    let p =
+        parse_gate_continuation_payload(&with_pres).expect("payload with presentation must parse");
     assert_eq!(p.presentation, Presentation::Headless);
     assert_eq!(p.anchor_key.as_deref(), Some("anchor-x"));
 
@@ -3868,10 +3854,9 @@ fn local_paths_strip_owner_slug() {
     // `agent_worktree_root(<canonical>)/<agent_id>/<repo>`. This must equal
     // what Site 2 (`agent_worktree::local_worktree_target`) produces, so
     // both spawn sites land identically.
-    let canonical = crate::agent_worktree::canonical_paths::default_canonical_path(
-        "qontinui/qontinui-runner",
-    )
-    .unwrap();
+    let canonical =
+        crate::agent_worktree::canonical_paths::default_canonical_path("qontinui/qontinui-runner")
+            .unwrap();
     let agent_id = uuid::Uuid::nil();
     let p = crate::agent_worktree::canonical_paths::agent_worktree_root(&canonical)
         .join(agent_id.to_string())
@@ -3899,8 +3884,7 @@ fn provision_agent_defs_overlay_never_copies_a_file_onto_itself() {
     let body = b"# a local, untracked overlay definition\n";
     std::fs::write(agents.join("local-overlay-only.md"), body).unwrap();
 
-    let report =
-        provision_agent_definitions_from_root(root.path(), &checkout.to_string_lossy());
+    let report = provision_agent_definitions_from_root(root.path(), &checkout.to_string_lossy());
 
     assert_eq!(
         std::fs::read(agents.join("local-overlay-only.md")).unwrap(),
@@ -3915,11 +3899,9 @@ fn provision_agent_defs_overlay_never_copies_a_file_onto_itself() {
     );
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     assert!(
-        report
-            .detail
-            .as_deref()
-            .is_some_and(|d| d
-                .contains("served in place: the destination is the overlay checkout itself")),
+        report.detail.as_deref().is_some_and(
+            |d| d.contains("served in place: the destination is the overlay checkout itself")
+        ),
         "the detail names why: {:?}",
         report.detail
     );
@@ -3938,8 +3920,7 @@ fn provision_agent_defs_overlay_never_copies_through_a_symlinked_claude_dir() {
     std::fs::write(agents.join("local-overlay-only.md"), body).unwrap();
     std::os::unix::fs::symlink(&checkout_claude, root.path().join(".claude")).unwrap();
 
-    let report =
-        provision_agent_definitions_from_root(root.path(), &root.path().to_string_lossy());
+    let report = provision_agent_definitions_from_root(root.path(), &root.path().to_string_lossy());
 
     assert_eq!(
         std::fs::read(agents.join("local-overlay-only.md")).unwrap(),
@@ -4007,8 +3988,7 @@ fn provision_agent_defs_refreshes_a_copy_this_runner_shipped() {
     let reviewer = "code-reviewer.md";
     std::fs::write(dst.join(reviewer), b"stale but unknown").unwrap();
 
-    let report =
-        provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
+    let report = provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
 
     assert_eq!(
         std::fs::read(dst.join("local-agent.md")).unwrap(),
@@ -4183,8 +4163,7 @@ fn provision_agent_defs_overlay_skips_a_destination_symlinked_to_its_source() {
     std::os::unix::fs::symlink(src.join("linked-overlay.md"), dst.join("linked-overlay.md"))
         .unwrap();
 
-    let report =
-        provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
+    let report = provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
 
     assert_eq!(std::fs::read(src.join("linked-overlay.md")).unwrap(), body);
     assert_eq!(
@@ -4826,8 +4805,7 @@ fn provision_agent_defs_never_overlay_a_retired_definition() {
         let dst = wt.path().join(".claude").join("agents");
 
         let wt_cwd = wt.path().to_string_lossy().into_owned();
-        let report =
-            provision_agent_definitions_retiring(root.path(), &wt_cwd, &[line.as_str()]);
+        let report = provision_agent_definitions_retiring(root.path(), &wt_cwd, &[line.as_str()]);
 
         assert_eq!(
             (report.expected, report.written),
@@ -5345,8 +5323,8 @@ fn resolve_claude_bin_skips_the_persistent_identity_dir() {
     // Reentrant with the fixture's own hold, which gives the ambient home.
     let _env_lock = env_lock();
     let _amb = crate::test_env::isolated_ambient();
-    let persistent = qontinui_runner_lib::profile_cli::identity_shim_dir()
-        .expect("the fixture provides a home");
+    let persistent =
+        qontinui_runner_lib::profile_cli::identity_shim_dir().expect("the fixture provides a home");
     let tmp = tempfile::tempdir().unwrap();
     let real_dir = tmp.path().join("real");
     std::fs::create_dir_all(&persistent).unwrap();
@@ -5634,14 +5612,8 @@ fn a_session_opened_on_a_checkout_reaches_the_embedded_floor() {
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     let cwd = repo.to_string_lossy().into_owned();
 
-    let resolved = qontinui_types::paths::resolve_workspace_root(
-        None,
-        None,
-        None,
-        None,
-        Some(&repo),
-        None,
-    );
+    let resolved =
+        qontinui_types::paths::resolve_workspace_root(None, None, None, None, Some(&repo), None);
     assert_eq!(
         resolved.kind,
         qontinui_types::paths::WorkspaceRootKind::SessionRepoParent
@@ -5657,14 +5629,8 @@ fn a_session_opened_on_a_checkout_reaches_the_embedded_floor() {
     let plain = parent.path().join("plain-folder");
     std::fs::create_dir_all(&plain).unwrap();
     let cwd = plain.to_string_lossy().into_owned();
-    let resolved = qontinui_types::paths::resolve_workspace_root(
-        None,
-        None,
-        None,
-        None,
-        Some(&plain),
-        None,
-    );
+    let resolved =
+        qontinui_types::paths::resolve_workspace_root(None, None, None, None, Some(&plain), None);
     let report = provision_agent_definitions(resolved, &cwd);
     assert_eq!(report.rung, crate::capability_manifest::Rung::Unresolved);
     let written = std::fs::read_dir(plain.join(".claude").join("agents"))
@@ -5722,14 +5688,7 @@ fn the_no_root_row_names_the_input_at_fault() {
     let wt = tempfile::tempdir().unwrap();
     let cwd = wt.path().to_string_lossy().into_owned();
     let blank = provision_agent_definitions(
-        qontinui_types::paths::resolve_workspace_root(
-            Some("   "),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ),
+        qontinui_types::paths::resolve_workspace_root(Some("   "), None, None, None, None, None),
         &cwd,
     );
     let why = blank.skipped[0].reason.describe();
@@ -5817,8 +5776,7 @@ fn a_floor_that_cannot_write_names_the_write_failure() {
     // `.claude/agents` is a FILE, so the floor cannot create its directory.
     std::fs::create_dir_all(wt.path().join(".claude")).unwrap();
     std::fs::write(wt.path().join(".claude").join("agents"), "not a dir").unwrap();
-    let report =
-        provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
+    let report = provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
     let why = report.skipped[0].reason.describe();
     assert!(why.contains("is not on disk here"), "{why}");
     assert!(why.contains("failed:"), "{why}");
@@ -5842,8 +5800,7 @@ fn a_floor_that_kept_every_tracked_definition_names_the_repository_copies() {
     crate::provision_guard::test_support::git_init(wt.path());
     crate::provision_guard::test_support::git_add(wt.path(), &agents);
 
-    let report =
-        provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
+    let report = provision_agent_definitions_from_root(root.path(), &wt.path().to_string_lossy());
     let why = report.skipped[0].reason.describe();
     // The sentence `overlay_absent_statement` renders for a floor that only
     // KEPT definitions: the repository's copies, not the built-in one.
@@ -5994,13 +5951,7 @@ fn a_qontinui_continuation_keeps_the_root_first_order_unverified() {
     // No root: the refusal is the root's own sentence, verbatim, so it
     // names the next action rather than a variable the operator never set.
     assert_eq!(
-        continuation_fallback_workdir(
-            Err(UNRESOLVED.to_string()),
-            &repos,
-            foreign,
-            refuse,
-            "off"
-        ),
+        continuation_fallback_workdir(Err(UNRESOLVED.to_string()), &repos, foreign, refuse, "off"),
         Err(UNRESOLVED.to_string())
     );
     assert_eq!(
@@ -6037,14 +5988,9 @@ fn a_foreign_repo_without_a_worktree_is_refused_not_placed() {
     assert_eq!(continuation_acquire_failure_detail(&err), err);
 
     // With no root at all, the refusal still carries the root's own sentence.
-    let err = continuation_fallback_workdir(
-        Err(UNRESOLVED.to_string()),
-        &repos,
-        foreign,
-        resolve,
-        "off",
-    )
-    .unwrap_err();
+    let err =
+        continuation_fallback_workdir(Err(UNRESOLVED.to_string()), &repos, foreign, resolve, "off")
+            .unwrap_err();
     assert!(err.starts_with("no_isolated_worktree: "), "{err}");
     assert!(err.ends_with(UNRESOLVED), "{err}");
     assert!(!err.contains("outside the workspace root"), "{err}");
@@ -6070,16 +6016,14 @@ fn a_foreign_repo_without_a_worktree_is_refused_not_placed() {
 fn a_repo_with_no_verified_checkout_is_refused_not_rooted() {
     let repos = vec!["portofino-pizzeria/mobile".to_string()];
     let resolve = |repo: &str| {
-        Err::<std::path::PathBuf, _>(
-            crate::agent_worktree::canonical_paths::CheckoutUnresolved {
-                repo: repo.to_string(),
-                tried: vec![(
-                    std::path::PathBuf::from("D:/portofino-pizzeria/mobile"),
-                    "owner-root convention: not a git checkout".to_string(),
-                )],
-                detail: None,
-            },
-        )
+        Err::<std::path::PathBuf, _>(crate::agent_worktree::canonical_paths::CheckoutUnresolved {
+            repo: repo.to_string(),
+            tried: vec![(
+                std::path::PathBuf::from("D:/portofino-pizzeria/mobile"),
+                "owner-root convention: not a git checkout".to_string(),
+            )],
+            detail: None,
+        })
     };
     let err = continuation_fallback_workdir(
         Ok(std::path::PathBuf::from("D:/qontinui-root")),
@@ -6280,8 +6224,7 @@ fn headless_agent_args_follow_an_allow_list_posture() {
     let posture = SessionPermissionSetting::AllowList {
         tools: vec!["Read".to_string(), "Bash(git status)".to_string()],
     };
-    let args =
-        headless_agent_args(&posture, &AppliedLaunch::default(), pinned_session_args(id));
+    let args = headless_agent_args(&posture, &AppliedLaunch::default(), pinned_session_args(id));
     assert_eq!(
         args,
         vec![
@@ -6743,8 +6686,7 @@ fn pending_continuations_empty_response_parses() {
     let empty: PendingContinuationsResponse =
         serde_json::from_value(serde_json::json!({ "pending": [], "total": 0 })).unwrap();
     assert!(empty.pending.is_empty());
-    let bare: PendingContinuationsResponse =
-        serde_json::from_value(serde_json::json!({})).unwrap();
+    let bare: PendingContinuationsResponse = serde_json::from_value(serde_json::json!({})).unwrap();
     assert!(bare.pending.is_empty());
     assert_eq!(bare.total, 0);
 }
@@ -6840,10 +6782,7 @@ fn a_later_redelivery_attempt_claims_afresh_and_is_monotone() {
 /// `continuation_spawn_attempts` set to `spawn_attempts` (absent on `None`)
 /// and the payload carrying NO `retry` block — coord's re-drive leaves the
 /// persisted payload unchanged, which is the shape of the incident.
-fn pending_row(
-    gate: uuid::Uuid,
-    spawn_attempts: Option<serde_json::Value>,
-) -> PendingContinuation {
+fn pending_row(gate: uuid::Uuid, spawn_attempts: Option<serde_json::Value>) -> PendingContinuation {
     let mut row = serde_json::json!({
         "gate_id": gate,
         "dispatched_at": "2026-10-08T22:00:53Z",
@@ -6888,9 +6827,7 @@ fn poll_one_row(row: PendingContinuation, counts: &mut PollRunCounts) -> GateCla
         .gate_id
         .expect("poll_row_delivery stamps the row's gate_id");
     let verdict = gate_claim_verdict(gate, delivery, delivery.attempt(&payload));
-    counts.record(
-        gate_verdict_skip_outcome(gate, verdict).unwrap_or(DispatchOutcome::Dispatched),
-    );
+    counts.record(gate_verdict_skip_outcome(gate, verdict).unwrap_or(DispatchOutcome::Dispatched));
     verdict
 }
 
@@ -7562,9 +7499,7 @@ fn work_unreported_detail_classifies_how_the_session_ended() {
         format!("exit=unknown code=none after=0s terminal={tid}")
     );
     // What coord persists still matches the runner's own marker test.
-    assert!(
-        ContinuationOutcome::WorkUnreported.matches_recorded(&format!("work_unreported: {d}"))
-    );
+    assert!(ContinuationOutcome::WorkUnreported.matches_recorded(&format!("work_unreported: {d}")));
 }
 
 #[test]
@@ -8300,10 +8235,7 @@ fn report_spool_in(
         crate::session::local_store::OutboxWriter::open(dir.join("outbox.jsonl")).unwrap(),
     );
     (
-        crate::session::closeout_spool::CloseoutSpool::new(
-            outbox.clone(),
-            uuid::Uuid::new_v4(),
-        ),
+        crate::session::closeout_spool::CloseoutSpool::new(outbox.clone(), uuid::Uuid::new_v4()),
         outbox,
     )
 }
@@ -8719,11 +8651,7 @@ fn reading_with(
                 graded: graded_threads,
                 warn_ceiling: ceilings.warn,
                 critical_ceiling: ceilings.critical,
-                verdict: crate::resource_guard::evaluate_threads(
-                    graded_threads,
-                    true,
-                    ceilings,
-                ),
+                verdict: crate::resource_guard::evaluate_threads(graded_threads, true, ceilings),
             },
         }),
         cost: TEST_SPAWN_COST,
@@ -8923,8 +8851,7 @@ fn migration_hop_holds_the_slot_with_its_work_identity() {
 /// a multi-byte identity must not panic the deferral arm.
 #[test]
 fn stamp_truncation_survives_a_multibyte_work_identity() {
-    let reason =
-        duplicate_anchor_stamp_reason(&AnchorHolder::Reserved, Some("ééééééééééééééééé"));
+    let reason = duplicate_anchor_stamp_reason(&AnchorHolder::Reserved, Some("ééééééééééééééééé"));
     assert_eq!(
         reason,
         "duplicate_anchor:reserved:work_identity=éééééééééééé"
@@ -9129,8 +9056,7 @@ fn released_reservation_frees_the_anchor_and_registration_takes_it_over() {
     //    remove this entry anyway — see
     //    `stale_reservation_drop_cannot_steal_a_foreign_reservation`).
     let x1_dead = |id: &str| id != "term-x1";
-    let (verdict, later) =
-        evaluate_continuation_guard(Some(anchor), None, &x1_dead, &calm_reading);
+    let (verdict, later) = evaluate_continuation_guard(Some(anchor), None, &x1_dead, &calm_reading);
     assert_eq!(verdict, ContinuationGuard::Proceed);
     assert!(
         anchor_is_reserved(anchor),
@@ -9994,8 +9920,7 @@ fn launch_admission_counts_reserved_continuations() {
     );
     let held: Vec<_> = (0..2)
         .map(|i| {
-            evaluate_continuation_guard(Some(&format!("launch-{i}")), None, &live_all, &reading)
-                .1
+            evaluate_continuation_guard(Some(&format!("launch-{i}")), None, &live_all, &reading).1
         })
         .collect();
     assert_eq!(reserved_spawns_now(), 2);
@@ -10550,9 +10475,7 @@ fn never_started_detail_is_one_line_and_keeps_the_cause_under_coords_cut() {
     let last = last_output_line(raw);
     assert_eq!(
         last.as_deref(),
-        Some(
-            "/tmp/qontinui-identity-2b19d73c13053e92/claude: line 74: exec: claude: not found"
-        )
+        Some("/tmp/qontinui-identity-2b19d73c13053e92/claude: line 74: exec: claude: not found")
     );
     let detail = never_started_detail(&NeverStartedEvidence {
         exit_code: Some(1),
@@ -10573,8 +10496,9 @@ fn never_started_detail_is_one_line_and_keeps_the_cause_under_coords_cut() {
     assert_eq!(first_line(&reason), reason);
     let persisted: String = first_line(&reason).chars().take(200).collect();
     assert!(persisted.contains("exec: claude: not found"), "{persisted}");
-    assert!(ContinuationOutcome::SpawnFailed
-        .matches_recorded(&format!("spawn_failed: {persisted}")));
+    assert!(
+        ContinuationOutcome::SpawnFailed.matches_recorded(&format!("spawn_failed: {persisted}"))
+    );
 
     // A very long line keeps its TAIL, where the cause is.
     let long = format!(
@@ -10764,9 +10688,8 @@ fn decide_spawn_on_409_superseded_without_winner_still_skips() {
 fn decide_spawn_on_409_rerouted_skips_with_target() {
     let target = uuid::Uuid::now_v7();
     let from = uuid::Uuid::now_v7();
-    let body = format!(
-        r#"{{"error":"rerouted","target_device_id":"{target}","rerouted_from":"{from}"}}"#
-    );
+    let body =
+        format!(r#"{{"error":"rerouted","target_device_id":"{target}","rerouted_from":"{from}"}}"#);
     assert_eq!(
         decide_spawn(409, &body),
         SpawnDecision::SkipRerouted {
@@ -11055,9 +10978,7 @@ fn restored_gate_record_reregisters_and_restamps_its_generation() {
 /// registers nothing.
 #[test]
 fn reopened_gate_record_without_a_restore_marker_is_not_adopted() {
-    use crate::session::session_lifecycle_store::{
-        SessionLifecycleStore, TerminalSessionRecord,
-    };
+    use crate::session::session_lifecycle_store::{SessionLifecycleStore, TerminalSessionRecord};
     let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     clear_continuation_registry();
     let dir = tempfile::tempdir().unwrap();
@@ -11155,8 +11076,9 @@ fn a_shell_hosted_continuation_withholds_the_shells_exit_code() {
         WorkExit::classify(Some(agent_exit_facts(&s, crashed_shell))),
         WorkExit::Crashed
     );
-    assert!(continuation_exit_detail(&s, Some(crashed_shell), None)
-        .starts_with("exit=crashed code=1 "));
+    assert!(
+        continuation_exit_detail(&s, Some(crashed_shell), None).starts_with("exit=crashed code=1 ")
+    );
 }
 
 /// Only the boot-restore door registers a shell-hosted entry; the
@@ -11484,7 +11406,7 @@ fn backstop_poll_secs_default_floor_and_override() {
 fn the_live_pre_checks_read_both_resource_lanes() {
     let source = include_str!("../agent_runtime.rs");
     let (prod, _) = source
-        .split_once("#[cfg(test)]\nmod tests")
+        .split_once("#[cfg(test)]\nmod tests;")
         .expect("the test module marker");
     let body_of = |signature: &str| -> &str {
         let (_, rest) = prod
