@@ -88,3 +88,49 @@ def test_group_missing_from_marker_table_applies_unconditionally():
     assert avml.check(lock, {}, {"main"}, LINUX) == [
         "dual: locked 1.0 but not installed"
     ]
+
+
+def test_poetry_empty_marker_never_applies():
+    # Poetry writes `markers = "<empty>"` for a package no platform selects
+    # (the nvidia-* CUDA wheels in python-bridge/poetry.lock); it is not
+    # PEP 508, so it must not reach packaging.Marker.
+    lock = {"package": [
+        {"name": "nvidia-nvtx", "version": "1.0", "groups": ["main"],
+         "markers": "<empty>"},
+        {"name": "tabled", "version": "1.0", "groups": ["main", "ml"],
+         "markers": {"main": "<empty>", "ml": 'sys_platform == "linux"'}},
+    ]}
+    assert avml.check(lock, {}, {"main"}, LINUX) == []
+    assert avml.check(lock, {}, {"ml"}, LINUX) == [
+        "tabled: locked 1.0 but not installed"
+    ]
+
+
+def test_duplicate_name_is_checked_against_this_platforms_entry():
+    # python-bridge/poetry.lock lists cuda-bindings twice: 12.9.7 for linux
+    # and 13.5.0 behind a marker linux never satisfies. Whichever comes last
+    # in the file must not decide the expected version.
+    lock = {"package": [
+        {"name": "cuda-bindings", "version": "12.9.7", "groups": ["main"],
+         "markers": 'sys_platform == "linux"'},
+        {"name": "cuda-bindings", "version": "13.5.0", "groups": ["main"],
+         "markers": {"main": 'sys_platform != "linux"'}},
+    ]}
+    assert avml.check(lock, {"cuda-bindings": "12.9.7"}, {"main"}, LINUX) == []
+    assert avml.check(lock, {"cuda-bindings": "13.5.0"}, {"main"}, LINUX) == [
+        "cuda-bindings: installed 13.5.0, lock 12.9.7"
+    ]
+    assert avml.check(lock, {}, {"main"}, LINUX) == [
+        "cuda-bindings: locked 12.9.7 but not installed"
+    ]
+
+
+def test_duplicate_selected_only_in_an_unrequested_group_is_not_accepted():
+    lock = {"package": [
+        {"name": "x", "version": "1", "groups": ["main", "ml"],
+         "markers": {"main": 'sys_platform != "linux"', "ml": 'sys_platform == "linux"'}},
+        {"name": "x", "version": "2", "groups": ["main"],
+         "markers": {"main": 'sys_platform == "linux"'}},
+    ]}
+    assert avml.check(lock, {"x": "1"}, {"main"}, LINUX) == ["x: installed 1, lock 2"]
+    assert avml.check(lock, {}, {"main"}, LINUX) == ["x: locked 2 but not installed"]
