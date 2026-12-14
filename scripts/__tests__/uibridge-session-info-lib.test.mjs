@@ -30,6 +30,7 @@ import {
   isRunnerImage,
   killTargetRunner,
   layoutVerdict,
+  panelOpenVerdict,
   listenerInodeForPort,
   openResidue,
   parseZoneViewState,
@@ -2062,5 +2063,35 @@ describe("tenantTitleReadVerdict", () => {
       tree: tree(TITLE_OK.replace(`, ${TC}`, "")),
     });
     assert.equal(fs[0].status, "FAIL");
+  });
+});
+
+describe("panelOpenVerdict (finding 7ab419d9)", () => {
+  const laidOut = { id: "p", state: { rect: { width: 288, height: 300 } } };
+  const noLayout = {
+    id: "p",
+    state: { visibilityReason: "no-layout", rect: { width: 0, height: 0 } },
+  };
+  const unreadable = { id: "p" };
+  const trig = (v) => ({ id: "t", attributes: { "aria-expanded": v } });
+
+  test("an unregistered panel is closed, so a click may open it", () => {
+    assert.equal(panelOpenVerdict({ panel: null, trigger: trig("false") }).open, false);
+  });
+  test("a registered, laid-out panel is open", () => {
+    assert.equal(panelOpenVerdict({ panel: laidOut, trigger: null }).open, true);
+  });
+  test("a 0x0 panel whose trigger reads collapsed is a stale registration: closed", () => {
+    assert.equal(panelOpenVerdict({ panel: noLayout, trigger: trig("false") }).open, false);
+  });
+  test("a 0x0 panel whose trigger reads expanded is UNKNOWN, never clicked shut", () => {
+    assert.equal(panelOpenVerdict({ panel: noLayout, trigger: trig("true") }).open, null);
+  });
+  test("an unreadable layout with an unreadable trigger is UNKNOWN", () => {
+    assert.equal(panelOpenVerdict({ panel: unreadable, trigger: null }).open, null);
+  });
+  test("aria-expanded is read from state.attributes too", () => {
+    const t = { id: "t", state: { attributes: { "aria-expanded": "false" } } };
+    assert.equal(panelOpenVerdict({ panel: noLayout, trigger: t }).open, false);
   });
 });

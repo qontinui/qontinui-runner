@@ -963,6 +963,55 @@ export function layoutVerdict(element) {
   return { laidOut: true, reason: `${id} is laid out (${w}x${h})` };
 }
 
+/**
+ * Is a session-info panel open, closed, or UNKNOWN? Pure.
+ *
+ * The trigger TOGGLES, so a caller may click it only when the panel is proven
+ * CLOSED: clicking a panel that is open but unreadable would close it.
+ *
+ * - panel not registered → `false` (closed; a click opens it);
+ * - panel registered and laid out → `true`;
+ * - panel registered but not laid out (0x0 / `no-layout`) or with an unreadable
+ *   layout: the trigger's `aria-expanded` decides. `"false"` → `false` (a closed
+ *   panel an older build kept registered — finding 7ab419d9); `"true"` → `null`
+ *   (the panel is open on a page that is not shown, so its rows are UNKNOWN,
+ *   never a failure); unreadable → `null`.
+ *
+ * @param {{ panel: object|null, trigger: object|null }} arg the registry
+ *   elements as `GET /ui-bridge/control/element/<id>` serves them (null =
+ *   not registered)
+ * @returns {{ open: boolean|null, reason: string }}
+ */
+export function panelOpenVerdict({ panel, trigger }) {
+  if (!panel) return { open: false, reason: "the panel is not registered (closed)" };
+  const layout = layoutVerdict(panel);
+  if (layout.laidOut === true) return { open: true, reason: layout.reason };
+  let expanded = null;
+  for (const bag of [trigger?.attributes, trigger?.state?.attributes]) {
+    const v = bag?.["aria-expanded"];
+    if (v !== undefined && v !== null) {
+      expanded = String(v);
+      break;
+    }
+  }
+  if (expanded === "false") {
+    return {
+      open: false,
+      reason: `${layout.reason}, and the trigger reads aria-expanded='false' (a closed panel left registered)`,
+    };
+  }
+  if (expanded === "true") {
+    return {
+      open: null,
+      reason: `${layout.reason} while the trigger reads aria-expanded='true': the panel is open on a page that is not shown, so its rows are UNKNOWN`,
+    };
+  }
+  return {
+    open: null,
+    reason: `${layout.reason}, and the trigger's aria-expanded is unreadable, so whether the panel is open is UNKNOWN`,
+  };
+}
+
 /** The terminal page's tab list: laid out exactly when the terminal page is shown. */
 export const TERMINAL_PAGE_MARKER_ID = "terminal-page-tab-list";
 /** The sidebar item that navigates to the terminal page. */

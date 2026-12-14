@@ -38,7 +38,8 @@ use serde::Serialize;
 use crate::database::pg::session_pr_ops::SessionPrRow;
 use crate::session::claude_session_registry::LiveClaudeSession;
 use crate::session::session_lifecycle_store::{
-    SessionLifecycleStore, TerminalSessionRecord, NAME_SOURCE_DERIVED, NAME_SOURCE_OPERATOR,
+    is_claude_chosen_name_source, SessionLifecycleStore, TerminalSessionRecord,
+    CLAUDE_NAME_SOURCE_USER, NAME_SOURCE_DERIVED, NAME_SOURCE_OPERATOR,
 };
 
 /// `name.source` when nothing ever reported a name provenance for this session
@@ -1468,16 +1469,11 @@ impl SessionsInfoResponse {
 ///   provenance (R2).
 fn wire_name_source(stored: Option<&str>) -> &'static str {
     match stored.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(NAME_SOURCE_DERIVED | CLAUDE_NAME_SOURCE_AUTO) => NAME_SOURCE_DERIVED,
+        Some(s) if is_claude_chosen_name_source(Some(s)) => NAME_SOURCE_DERIVED,
         Some(NAME_SOURCE_OPERATOR | CLAUDE_NAME_SOURCE_USER) => NAME_SOURCE_OPERATOR,
         Some(_) | None => NAME_SOURCE_UNKNOWN,
     }
 }
-
-/// Claude Code's registry spelling of an AI-generated session title.
-const CLAUDE_NAME_SOURCE_AUTO: &str = "auto";
-/// Claude Code's registry spelling of an operator `/rename`.
-const CLAUDE_NAME_SOURCE_USER: &str = "user";
 
 /// Trim `Some("")` to `None` — a blank stored string is "not reported", never a
 /// value (the same normalization the store applies on write).

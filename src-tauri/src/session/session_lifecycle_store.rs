@@ -499,11 +499,32 @@ pub const NAME_SOURCE_OPERATOR: &str = "operator";
 /// [`TerminalSessionRecord::name_source`] value meaning "Claude Code invented
 /// this name itself" (its `<dir>-<2hex>` auto-derivation).
 pub const NAME_SOURCE_DERIVED: &str = "derived";
+/// Claude Code's registry `nameSource` for an AI-generated session title
+/// (measured on the live registry 2026-12-13, plan
+/// `2026-12-05-session-info-oracle-answers-gates-after-confirm-and-reads-a-laid-out-page`
+/// Phase 2b). Claude chose the name, exactly as with [`NAME_SOURCE_DERIVED`].
+pub const CLAUDE_NAME_SOURCE_AUTO: &str = "auto";
+/// Claude Code's registry `nameSource` for an operator `/rename`.
+pub const CLAUDE_NAME_SOURCE_USER: &str = "user";
+
+/// THE one rule for "did Claude Code choose this name itself?" — its cwd
+/// derivation (`derived`) or its AI title (`auto`). Every consumer that prefers
+/// an operator-chosen name over Claude's own asks this, so the two spellings
+/// cannot drift apart between the wire, the identity stamp, the registry merge
+/// and the ledger's display name. Absent or any other value is NOT Claude's
+/// choice (absent is the old CLI's spelling of a `/rename`).
+pub fn is_claude_chosen_name_source(source: Option<&str>) -> bool {
+    matches!(
+        source.map(str::trim),
+        Some(NAME_SOURCE_DERIVED | CLAUDE_NAME_SOURCE_AUTO)
+    )
+}
 
 /// Map Claude Code's live-registry `nameSource` into the durable vocabulary.
 ///
-/// The registry writes the key ONLY for its own auto-derivation; an operator
-/// `/rename` is spelled by the key's ABSENCE. Storing that absence as `None`
+/// The registry spells Claude's own naming `derived` (cwd) or `auto` (AI
+/// title) and an operator `/rename` `user`; older CLIs spelled the rename by
+/// the key's ABSENCE. Storing that absence as `None`
 /// would be a genuine ambiguity here, because `None` on the durable record
 /// already means "never observed" — and under the stickiness rule a `None`
 /// never overwrites, so a session that was auto-named and then `/rename`d
@@ -513,10 +534,10 @@ pub const NAME_SOURCE_DERIVED: &str = "derived";
 /// observation removes both problems: the rename overwrites `"derived"`, and a
 /// stored `None` keeps its one honest meaning, "not observed".
 ///
-/// A present-but-unrecognized value is passed through VERBATIM rather than
-/// collapsed — a future CLI variant is not this function's to interpret, and
-/// consumers already apply the registry's own rule (anything but `"derived"` is
-/// operator-chosen).
+/// A present value is passed through VERBATIM rather than collapsed — a future
+/// CLI variant is not this function's to interpret. Consumers classify it with
+/// [`is_claude_chosen_name_source`]; the session-info wire maps an unrecognized
+/// value to `unknown`.
 pub fn durable_name_source(registry_value: Option<&str>) -> String {
     match registry_value.map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => v.to_string(),
@@ -16362,3 +16383,26 @@ mod gate_continuation_tests {
 #[cfg(test)]
 #[path = "session_lifecycle_store_sync_zone_tests.rs"]
 mod sync_zone_tests;
+
+#[cfg(test)]
+mod claude_chosen_name_source_tests {
+    use super::is_claude_chosen_name_source;
+
+    /// Claude's own naming is `derived` (cwd) or `auto` (AI title); a `/rename`
+    /// (`user`, or the old CLI's absent key) and anything unrecognized is not.
+    #[test]
+    fn derived_and_auto_are_claude_chosen_and_nothing_else_is() {
+        for (raw, claude) in [
+            (Some("derived"), true),
+            (Some("auto"), true),
+            (Some(" auto "), true),
+            (Some("user"), false),
+            (Some("operator"), false),
+            (Some("something-new"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(is_claude_chosen_name_source(raw), claude, "{raw:?}");
+        }
+    }
+}

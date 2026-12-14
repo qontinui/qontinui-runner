@@ -124,6 +124,7 @@ import {
   isAncestorFromExit,
   killTargetRunner,
   layoutVerdict,
+  panelOpenVerdict,
   openResidue,
   parseZoneViewState,
   pickFixtureSessionId,
@@ -2179,27 +2180,33 @@ function compareRow(element, field, expected, label) {
 async function ensurePanelOpen(zoneIndex) {
   const panelId = infoElementId("panel", zoneIndex);
   const triggerId = infoElementId("trigger", zoneIndex);
-  // OPEN means registered AND laid out, never registered alone: a runner build
-  // whose dropdown owns the panel's registration keeps a closed panel in the
-  // registry as a 0x0 `no-layout` element with no rows, and reading
-  // "registered" as "open" skipped the click and read a 404 for every row
-  // (finding 7ab419d9). An UNKNOWN layout is not open either.
-  const isOpen = async () => {
-    const probe = await fetchElement(panelId);
-    if (!probe.ok) return { open: false, why: `${panelId} is not registered` };
-    const layout = layoutVerdict(probe.element);
-    return { open: layout.laidOut === true, why: layout.reason };
+  // OPEN means registered AND laid out, never registered alone, and the toggle
+  // is clicked only when the panel is proven CLOSED (`panelOpenVerdict`): a
+  // build whose dropdown owned the panel's registration kept a closed panel
+  // registered as a 0x0 `no-layout` element with no rows, and reading
+  // "registered" as "open" read a 404 for every row (finding 7ab419d9).
+  const read = async () => {
+    const [panel, trigger] = await Promise.all([fetchElement(panelId), fetchElement(triggerId)]);
+    return panelOpenVerdict({
+      panel: panel.ok ? panel.element : null,
+      trigger: trigger.ok ? trigger.element : null,
+    });
   };
   for (let attempt = 0; attempt < 2; attempt++) {
-    if ((await isOpen()).open) return { ok: true, error: null };
+    const v = await read();
+    if (v.open === true) return { ok: true, error: null };
+    if (v.open === null) return { ok: null, error: `${panelId}: ${v.reason}` };
     const click = await clickElement(triggerId);
     if (!click.ok) return { ok: false, error: `click ${triggerId}: ${click.error}` };
     await sleep(PANEL_SETTLE_MS);
   }
-  const last = await isOpen();
-  return last.open
-    ? { ok: true, error: null }
-    : { ok: false, error: `${panelId} is not open after two clicks on ${triggerId}: ${last.why}` };
+  const last = await read();
+  if (last.open === true) return { ok: true, error: null };
+  if (last.open === null) return { ok: null, error: `${panelId}: ${last.reason}` };
+  return {
+    ok: false,
+    error: `${panelId} is not open after two clicks on ${triggerId}: ${last.reason}`,
+  };
 }
 
 const T4B_WHAT = "the Tenant row's hover title names every bound tenant and the coord session row";
@@ -2235,6 +2242,9 @@ async function runTenantTitleArm(opened, id, label) {
     const rowId = infoElementId("tenant", zone.zoneIndex);
     const readOnce = async (tag) => {
       const reopened = await ensurePanelOpen(zone.zoneIndex);
+      if (reopened.ok === null) {
+        return [{ status: "UNKNOWN", detail: `${zl}${tag}: ${reopened.error}` }];
+      }
       if (!reopened.ok) return [{ status: "FAIL", detail: `${zl}${tag}: ${reopened.error}` }];
       const before = await fetchSessionsInfo();
       const tree = await fetchElementTree(rowId, 1);
@@ -2374,6 +2384,10 @@ async function runDropdownPass(ctx, phase, ids) {
     }
     // Re-open: T3 left only the LAST zone's panel up (see `ensurePanelOpen`).
     const reopened = await ensurePanelOpen(zone.zoneIndex);
+    if (reopened.ok === null) {
+      t4.push({ ok: false, unknown: true, detail: `zone ${zone.zoneIndex}: ${reopened.error}` });
+      continue;
+    }
     if (!reopened.ok) {
       t4.push({ ok: false, detail: `zone ${zone.zoneIndex}: ${reopened.error}` });
       continue;
