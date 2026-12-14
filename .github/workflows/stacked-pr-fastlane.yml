@@ -208,8 +208,9 @@ jobs:
   # crate exactly as check does and then applies the lint tiers on top, so it is
   # a strict superset for the same single compile — running both would pay for
   # two dep graphs (different flag sets => different artifacts) to learn one
-  # extra thing. Lint levels come solely from src-tauri/Cargo.toml
-  # [lints.clippy] (T1 correctness/suspicious are `deny` there and fail this
+  # extra thing. Lint levels come solely from the root Cargo.toml
+  # [workspace.lints.clippy], which src-tauri opts into (T1
+  # correctness/suspicious are `deny` there and fail this
   # job; T3 style/complexity/perf stay `warn`), which is the same invocation and
   # the same contract as ci.yml's ubuntu `Clippy check` step.
   #

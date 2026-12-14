@@ -68,7 +68,11 @@ mod tests {
         baseline: usize,
         /// `(file relative to the repo root, needle)` pairs that must each
         /// appear in that file's non-comment lines for the gate to count as
-        /// wired.
+        /// wired. The lint levels live in the root `Cargo.toml`'s
+        /// `[workspace.lints]` (plan
+        /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+        /// Phase 4); that `src-tauri` still OPTS IN to them is pinned
+        /// separately in `the_gate_is_still_wired`.
         gate_wiring: &'static [(&'static str, &'static str)],
     }
 
@@ -99,14 +103,8 @@ mod tests {
             gate_wiring: &[
                 ("clippy.toml", "disallowed-methods"),
                 ("clippy.toml", "tokio_postgres::Row::get"),
-                (
-                    "src-tauri/Cargo.toml",
-                    "disallowed_methods = { level = \"deny\"",
-                ),
-                (
-                    "src-tauri/Cargo.toml",
-                    "unfulfilled_lint_expectations = \"deny\"",
-                ),
+                ("Cargo.toml", "disallowed_methods = { level = \"deny\""),
+                ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
         },
         // Plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate: the
@@ -149,11 +147,8 @@ mod tests {
             // (`action_wire::snapshot_target_root`).
             baseline: 413,
             gate_wiring: &[
-                ("src-tauri/Cargo.toml", "string_slice = { level = \"deny\""),
-                (
-                    "src-tauri/Cargo.toml",
-                    "unfulfilled_lint_expectations = \"deny\"",
-                ),
+                ("Cargo.toml", "string_slice = { level = \"deny\""),
+                ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
         },
         // Plan 2026-09-12-residual-work-from-the-april-2026-plan-audit, Phase 1:
@@ -180,14 +175,8 @@ mod tests {
             gate_wiring: &[
                 ("clippy.toml", "disallowed-types"),
                 ("clippy.toml", "tokio::runtime::Runtime"),
-                (
-                    "src-tauri/Cargo.toml",
-                    "disallowed_types = { level = \"deny\"",
-                ),
-                (
-                    "src-tauri/Cargo.toml",
-                    "unfulfilled_lint_expectations = \"deny\"",
-                ),
+                ("Cargo.toml", "disallowed_types = { level = \"deny\""),
+                ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
         },
     ];
@@ -360,6 +349,39 @@ mod tests {
 
     /// A file's non-comment lines, joined — so a needle quoted in a comment
     /// does not count as wiring.
+    /// Whether a manifest's non-comment text has a `[lints]` table whose
+    /// first key is `workspace = true` (the only spelling that inherits the
+    /// workspace table; any other key there would be refused by cargo).
+    fn lints_table_opts_into_workspace(manifest_code: &str) -> bool {
+        let mut in_lints = false;
+        for line in manifest_code.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_lints = line == "[lints]";
+                continue;
+            }
+            if in_lints && !line.is_empty() {
+                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact == "workspace=true" {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn lints_opt_in_detection() {
+        assert!(lints_table_opts_into_workspace(
+            "[package]\nname = \"x\"\n[lints]\nworkspace = true\n"
+        ));
+        assert!(!lints_table_opts_into_workspace(
+            "[lints]\n[dependencies]\nfoo = { workspace = true }\n"
+        ));
+        assert!(!lints_table_opts_into_workspace(
+            "[package]\nname = \"x\"\n"
+        ));
+    }
+
     fn code_lines(root: &Path, rel: &str) -> String {
         let text = std::fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("{rel} — a gate's wiring lives there: {e}"));
@@ -461,6 +483,16 @@ mod tests {
                 );
             }
         }
+        // The levels above live in the root `[workspace.lints]`; they reach
+        // the runner only while `src-tauri/Cargo.toml`'s `[lints]` table says
+        // `workspace = true`. Without that opt-in every needle still matches
+        // and the gate is silently off for the runner package.
+        assert!(
+            lints_table_opts_into_workspace(&code_lines(&root, "src-tauri/Cargo.toml")),
+            "`src-tauri/Cargo.toml` no longer opts into the root `[workspace.lints]` \
+             (`[lints]` with `workspace = true`) — every ratchet's deny level is unwired \
+             for the runner package"
+        );
         // clippy stops at the FIRST clippy.toml it finds walking up from
         // CARGO_MANIFEST_DIR, so a file beside src-tauri/Cargo.toml would
         // silently shadow the root one — including its disallowed-methods.

@@ -170,9 +170,7 @@ fn the_selftest_pr_filter_is_exactly_its_observes_and_push_is_unfiltered() {
         .collect();
     paths.sort();
 
-    let targets_path = repo_root()
-        .join(".qontinui")
-        .join("ci-targets.toml");
+    let targets_path = repo_root().join(".qontinui").join("ci-targets.toml");
     let targets: toml::Table = std::fs::read_to_string(&targets_path)
         .expect("read .qontinui/ci-targets.toml")
         .parse()
