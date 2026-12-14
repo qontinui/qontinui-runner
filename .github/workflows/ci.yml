@@ -3355,6 +3355,12 @@ jobs:
     # 63 successful runs, 2026-08-08..08-20: p50 3.3m, p90 3.5m, max 4.3m.
     # 20 min = ~5.7x p90 / 4.6x the worst observed success, leaving room for a
     # slow advisory-DB fetch. Previously unbounded, i.e. the 360-minute default.
+    # Those runs predate the pnpm audit gate (node and pnpm setup, the gate's
+    # self-test, then the audit itself). The gate bounds each git call at
+    # 3 min and each audit attempt at 90 s (two attempts per audited side, 15 s
+    # apart; BASE is audited only when the lockfile or package.json changed),
+    # so a registry stall costs at most about 6.5 min of audit. A run that
+    # still hits this bound is killed here, which is red too, never a pass.
     timeout-minutes: 20
 
     steps:
